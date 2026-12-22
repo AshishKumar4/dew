@@ -12,15 +12,14 @@ from typing import TYPE_CHECKING
 import jax
 import numpy as np
 
-from dew.batch import Variables
-from dew.inference.pages import Pages, States, prefix_hashes
-from dew.inference.serving_kernel import Dense, Paged, Placement, row_state
+from dew.inference.pages import Pages, States
+from dew.inference.serving_kernel import Dense, Paged, Placement, prefix_rows, row_state
 from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
 from dew.sampling.strategies import written_slots
 
 if TYPE_CHECKING:
     from dew.inference.serving import Ticket
-    from dew.sampling.strategies import Speculative
+    from dew.sampling.strategies import DecoderState, Speculative
 
 
 def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False,
@@ -58,8 +57,6 @@ class Row:
     pages: list[int] = field(default_factory=list)
     prefilled: int = 0
     """Prompt tokens the cache holds for the row: shared prefix pages and pieces run."""
-    weights: int = 0
-    """The weights the row's prompt keys are written under: how many reloads came before its seat."""
     group: int = 0
     """The group of slots the row is seated in, whose part of a paged pool its pages are."""
     context: np.ndarray | None = None
@@ -81,6 +78,9 @@ class Row:
     restore: int | None = None
     """The `States` entry the row's slot starts from after its shared prefix pages, before its first piece;
     None where it starts afresh."""
+    ran: int = 0
+    """The prompt tokens after which the row's slot holds its drafter's last states (`Admission.ran`): those
+    its own pieces ran, and a shared prefix's where a state was restored with them."""
     snapshots: tuple[int, ...] = ()
     """The prompt lengths, page boundaries past its shared prefix, after which the row's state is kept for a
     later prompt that shares its pages (`PagedRows.boundaries`)."""
@@ -143,8 +143,8 @@ class DenseRows:
         self.chunk = chunk
         self.placement: Placement = Dense(groups, continuing=chunk is not None)
 
-    def check(self, cache: Variables) -> None:
-        if is_paged(cache):
+    def check(self, decoder: DecoderState) -> None:
+        if is_paged(decoder.cache):
             raise ValueError("a dense server's model keeps a paged cache; serve it with its KVCache")
 
     def refuse(self, length: int, budget: int) -> None:
@@ -222,12 +222,10 @@ class PagedRows:
         """The pages between the states a prompt keeps; None keeps its deepest shared boundary's alone."""
         self.placement: Placement = Paged(len(pages), continuing=chunk is not None
                                           or any(part.prefix_cache for part in pages))
-        self.weights = 0
-        """How many reloads the rows have seen; a row seated before the last one keeps older keys."""
         self.short = 0
         """The pages the last seating lacked for a request a free slot waited for (`seat`)."""
 
-    def check(self, cache: Variables) -> None:
+    def check(self, decoder: DecoderState) -> None:
         """The pool holds paged attention's keys and values, and every other
         cached leaf is a row's own state (a recurrent mixer's memory, latent
         attention's index keys), kept in the row's slot (`row_state`). A shared
@@ -237,16 +235,16 @@ class PagedRows:
         deep as one is kept, starting from it. A cross-attention layer's
         context is not left by the prompt: every piece carries it and writes
         it again, and the pages are named under its digest."""
-        if not is_paged(cache):
+        if not is_paged(decoder.cache):
             raise ValueError("the model did not take the paged layout: none of its layers keeps a page table")
-        leaves = jax.tree_util.tree_leaves_with_path(cache)
+        leaves = jax.tree_util.tree_leaves_with_path(decoder.cache)
         if any(part.prefix_cache for part in self.pages) and any(row_state(path) for path, _ in leaves):
             # A state gives way to a host slot as a reclaimed page does, as many as the bytes of the pages'
             # host slots hold: a row's state is a whole recurrent memory, a page a few tokens' keys.
             page = sum(_nbytes(leaf) // leaf.shape[row_axis(path) + 1] for path, leaf in leaves
                        if leaf_name(path) in POOLED)
-            state = sum(_nbytes(leaf) // leaf.shape[row_axis(path)] for path, leaf in leaves
-                        if row_state(path))
+            state = sum(_nbytes(leaf) // leaf.shape[row_axis(path)]
+                        for path, leaf in jax.tree_util.tree_leaves_with_path(prefix_rows(decoder)))
             for part in self.pages:
                 # A state of no bytes (a one-tap convolution's empty tail) fits wherever a page does.
                 part.states = States(self.states, host=part.host * page // state if state else part.host)
@@ -259,7 +257,7 @@ class PagedRows:
     def boundaries(self, row: Row, size: int) -> tuple[int, ...]:
         """The page boundaries past the row's shared prefix after which its state is kept: its deepest
         shareable one, the pages before its last token, and every `every` pages below it."""
-        deepest = (len(row.prompt) - 1) // size
+        deepest = self.pages[row.group].whole(len(row.prompt) - 1)
         kept = {page * size for page in {deepest, *(range(self.every, deepest, self.every) if self.every
                                                      else ())}}
         return tuple(sorted(boundary for boundary in kept if boundary > row.prefilled))
@@ -313,7 +311,8 @@ class PagedRows:
                     row.pages, row.prefilled, entry, row.writing = reserved
                     row.held = row.due = row.prefilled
                     row.restore = None if entry is None else group * self.states + entry
-                    row.weights = self.weights
+                    row.ran = 0 if entry is None else row.prefilled
+                    row.group = group
                     if part.states is not None:
                         row.snapshots = self.boundaries(row, part.size)
                     break
@@ -336,31 +335,26 @@ class PagedRows:
         return row.pages
 
     def prefilled(self, row: Row) -> None:
-        """The row's prompt keys are written by the step this admission joins: its pages are shared
-        where every key came from the weights served now, and not where it was seated before a
-        reload and its earlier pieces kept the old weights' keys."""
-        if row.weights == self.weights:
-            self.pages[row.group].publish(row.prompt, row.pages, row.salt)
+        """The row's prompt keys are written by the step this admission joins: its pages are shared."""
+        self.pages[row.group].publish(row.prompt, row.pages, row.salt)
         self.pages[row.group].written(row.writing)
         row.writing = ()
 
     def finished(self, row: Row, history: np.ndarray) -> int | None:
         """A finished row's `history` (its prompt and every draw its cache holds) named for a later prompt
         that continues it, as a prompt's own prefix is (`prefilled`): its full pages by their prefix hashes
-        (`Pages.publish`), where its keys came from the weights served now; and the `States` entry, global
-        over the groups, that keeps its state at that end where rows hold state beside pages and the history
-        ends at a page's end (`kept`'s), a page's prefix hash naming it; None where none does. A history
+        (`Pages.publish`); and the `States` entry, global over the groups, that keeps its state at that end
+        where rows hold state beside pages and the history ends at a page's end (`kept`'s), a page's prefix
+        hash naming it; None where none does. A history
         gives way to every prompt's prefix (`Pages.publish`'s and `States.take`'s `transient`): it takes room
         no prefix holds, so a pool that serves no conversation keeps the prefixes it kept."""
-        if row.weights != self.weights:
-            return None
         part = self.pages[row.group]
         # Named to give way first: a history keeps no page or state any prompt's prefix would.
         part.publish(history, row.pages, row.salt, transient=True)
-        if part.states is None or not len(history) or len(history) % part.size:
+        pages = part.whole(len(history))
+        if part.states is None or not pages or pages * part.size != len(history):
             return None
-        entry = part.states.take(prefix_hashes(history, part.size, len(history) // part.size, row.salt)[-1],
-                                 transient=True)
+        entry = part.states.take(part.names(history, pages, row.salt)[-1], transient=True)
         return None if entry is None else row.group * self.states + entry
 
     def release(self, row: Row) -> None:
@@ -372,12 +366,11 @@ class PagedRows:
     def kept(self, row: Row) -> int | None:
         """The `States` entry, global over the groups, that keeps the row's state after its prompt's first
         `row.prefilled` tokens, a page boundary its piece ended at (`boundaries`); None where one is held
-        already, or the row's keys came from weights a reload replaced."""
+        already."""
         part = self.pages[row.group]
-        if part.states is None or row.weights != self.weights:
+        if part.states is None:
             return None
-        digest = prefix_hashes(row.prompt, part.size, row.prefilled // part.size, row.salt)[-1]
-        entry = part.states.take(digest)
+        entry = part.states.take(part.names(row.prompt, row.prefilled // part.size, row.salt)[-1])
         return None if entry is None else row.group * self.states + entry
 
     def withdrawn(self) -> set[int]:
@@ -391,7 +384,6 @@ class PagedRows:
         return held
 
     def reloaded(self) -> None:
-        self.weights += 1
         for part in self.pages:
             part.forget()
 

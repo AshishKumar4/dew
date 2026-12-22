@@ -49,12 +49,14 @@ from dataclasses import dataclass, field
 import numpy as np
 
 
-def prefix_hashes(tokens: np.ndarray, page_size: int, pages: int, salt: bytes = b"") -> list[bytes]:
-    """The chained hash of each of the first `pages` full pages of `tokens`, the chain seeded by `salt`."""
+def prefix_hashes(tokens: np.ndarray, page_size: int, pages: int, salt: bytes = b"",
+                  lookahead: int = 0) -> list[bytes]:
+    """The chained hash of each of the first `pages` full pages of `tokens`, the chain seeded by `salt`, each
+    page's with the `lookahead` tokens after it (`Pages.lookahead`)."""
     hashes: list[bytes] = []
     previous = salt
     for index in range(pages):
-        block = np.ascontiguousarray(tokens[index * page_size:(index + 1) * page_size], np.int64)
+        block = np.ascontiguousarray(tokens[index * page_size:(index + 1) * page_size + lookahead], np.int64)
         previous = hashlib.blake2b(previous + block.tobytes(), digest_size=16).digest()
         hashes.append(previous)
     return hashes
@@ -277,8 +279,14 @@ class Pages:
     numbered from one: its part of the pool lays `pool` pages, the null page (`NULL_PAGE`) before them."""
 
     def __init__(self, count: int, size: int, *, prefix_cache: bool, states: States | None = None,
-                 host: int = 0) -> None:
+                 host: int = 0, lookahead: int = 0) -> None:
         self.size = size
+        self.lookahead = lookahead
+        """The tokens past a page that its keys depend on, each page's hash naming them beside its own: a
+        prediction depth's cache begins at the token its first predecessors reach, so the last slots of the
+        page at depth `d` hold the `d + 1` tokens after it (`dew.sampling.strategies.reseed`), as many as the
+        depths a server's rows draft with, 0 for none. As vLLM's cache drops the page its drafter's lookahead
+        runs past, two prompts that part right after a page share up to the page before it."""
         self.count = count
         self.prefix_cache = prefix_cache
         self.states = states
@@ -318,13 +326,22 @@ class Pages:
         """Pages a new request can take: free ones and cached ones no row holds."""
         return len(self._free) + len(self._cached)
 
+    def whole(self, length: int) -> int:
+        """The full pages of a row of `length` tokens whose every key those tokens name (`lookahead`)."""
+        return max(0, length - self.lookahead) // self.size
+
+    def names(self, tokens: np.ndarray, pages: int, salt: bytes = b"") -> list[bytes]:
+        """The hashes naming the first `pages` full pages of `tokens` (`prefix_hashes`)."""
+        return prefix_hashes(tokens, self.size, pages, salt, self.lookahead)
+
     def shared(self, prompt: np.ndarray, salt: bytes = b"") -> list[int]:
         """The cached pages that hold `prompt`'s leading full pages under `salt`, in order, as deep as a
         state after the last of them is held where the pool's rows keep states (`States`), and the pages a
         row seated this step writes in it (`reserve`'s `whole`).
 
         The last prompt token is never covered, since its logits score the
-        first draw and have to be computed.
+        first draw and have to be computed; nor are the `lookahead` tokens
+        before it, whose states the drafter's next ones read.
         """
         return self._matched(prompt, salt)[0]
 
@@ -343,7 +360,7 @@ class Pages:
         depth, last = 0, None
         if not self.prefix_cache:
             return [], None, 0
-        for digest in prefix_hashes(prompt, self.size, (len(prompt) - 1) // self.size, salt):
+        for digest in self.names(prompt, self.whole(len(prompt) - 1), salt):
             page = self._located(digest)
             if page is None:
                 break
@@ -360,9 +377,9 @@ class Pages:
         (`reserve`'s `whole`)."""
         if not self.prefix_cache:
             return False
-        pages = (len(prompt) - 1) // self.size
         shared = self._matched(prompt, salt)[2] // self.size
-        return shared < pages and prefix_hashes(prompt, self.size, shared + 1, salt)[-1] in self._writing
+        return (shared < self.whole(len(prompt) - 1)
+                and self.names(prompt, shared + 1, salt)[-1] in self._writing)
 
     def reserve(self, prompt: np.ndarray, total: int, salt: bytes = b"", *,
                 whole: bool = False) -> tuple[list[int], int, int | None, tuple[bytes, ...]] | None:
@@ -387,7 +404,7 @@ class Pages:
         for page in resident:
             self._hold(page)
         entry = None if self.states is None or last is None else self.states.entry(last)
-        hashes = prefix_hashes(prompt, self.size, len(prompt) // self.size, salt) if self.prefix_cache else []
+        hashes = self.names(prompt, self.whole(len(prompt)), salt) if self.prefix_cache else []
         # A page on the host comes back into a fresh device page, named by its hash there again; every
         # host copy the row reads leaves the host's ledger first, so no spill the fresh pages cause evicts it.
         landing = {index: (-1 - page, hashes[index]) for index, page in enumerate(shared) if page < 0}
@@ -455,8 +472,7 @@ class Pages:
         the pages a `transient` call names (a finished request's history, `_transient`) give way first."""
         if not self.prefix_cache:
             return
-        for digest, page in zip(prefix_hashes(prompt, self.size, len(prompt) // self.size, salt), pages,
-                                strict=False):
+        for digest, page in zip(self.names(prompt, self.whole(len(prompt)), salt), pages, strict=False):
             if digest not in self._by_hash and page not in self._hash_of:
                 self._by_hash[digest] = page
                 self._hash_of[page] = digest

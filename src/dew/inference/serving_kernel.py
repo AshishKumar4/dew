@@ -88,6 +88,7 @@ from dew.sampling.strategies import (
     row_step,
 )
 from dew.sampling.text import (
+    Continued,
     counted,
     decode_ops,
     drafter_context,
@@ -178,6 +179,11 @@ class Admission:
     passes: jax.Array
     steps: jax.Array
     automatons: jax.Array
+    ran: jax.Array
+    """How many of the tokens before each piece its row's slot holds the drafter's last states after: all of
+    them (`cursors`) where the row's own piece ran them, or a state kept with its prefix was restored
+    (`prefix_rows`); 0 where the piece starts its row, or follows shared pages alone, whose keys its
+    drafter's go on from (`dew.inference.pages.Pages.lookahead`)."""
     pending: jax.Array
     """Each row's last draw its next speculative block feeds first (`DecoderState.pending`), -1 for none: a
     preempted row's, whose prefill holds every draw before it, the draw itself the last of `steps`."""
@@ -469,20 +475,29 @@ def prefill_program() -> OuterProgram:
     return outer_program(_prefilled_rows, static_argnums=(0, 2, 3, 6))
 
 
-def prefilling(program: OuterProgram) -> Callable[..., tuple[DecoderState, jax.Array]]:
+class Prefilling:
     """`program` (`prefill_program`) as a server calls it: its executables, one for each placement, size of
     admission and trace context, stating the mesh's own copy of the weights settled as a step's state
     theirs (`settled_executable`, `Dispatched`; row 17550)."""
-    executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
-    def prefilled(model, params, pad_id, placement, admission, progress):
-        arguments = (model, params, pad_id, placement, admission, progress)
+    def __init__(self, program: OuterProgram):
+        self.program = program
+        self._executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
+
+    def prepared(self, *arguments) -> tuple[jax.stages.Compiled, bool]:
+        """The executable a call with `arguments` runs, compiled where it is not yet, and whether it states
+        its weights settled."""
+        placement, admission = arguments[3], arguments[4]
         key = (placement, _admitted_size(admission), jax_config.trace_context())
-        if (held := executables.get(key)) is None:
-            held = executables[key] = settled_executable(program.executable, arguments)
-        executable, settled = held
-        return program.invoked(executable, (*arguments, settled), {}, params, admission, progress)
-    return prefilled
+        if (held := self._executables.get(key)) is None:
+            held = self._executables[key] = settled_executable(self.program.executable, arguments)
+        return held
+
+    def __call__(self, model, params, pad_id, placement, admission, progress
+                 ) -> tuple[DecoderState, jax.Array]:
+        arguments = (model, params, pad_id, placement, admission, progress)
+        executable, settled = self.prepared(*arguments)
+        return self.program.invoked(executable, (*arguments, settled), {}, params, admission, progress)
 
 
 def _admitted_size(admission: Admission | None) -> tuple[tuple[int, ...], ...] | None:
@@ -530,13 +545,12 @@ class Paged:
             empty_cache(model, params, rows, ops.depths, ops.record is not None, adapters),
             rounding_keys(jax.random.wrap_key_data(admission.keys, impl=self.prng)))
         # Each row continues its slot's state at its cursor, over the pool's pages its table names
-        # (`continued_rows`).
-        cache = continued_rows(
-            state.decoder.cache, allocated, admission.cursors, tables=admission.tables,
-            rows=lambda path, leaf: _taken(leaf, admission.slots, self.groups, row_axis(path)))
+        # (`continued_rows`), and its drafter the states its row's last piece left (`Continued`).
+        cache, continued = _continuing(state.decoder, state.decoder.cache, allocated, admission, self.groups,
+                                       ops, tables=admission.tables)
         counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
-                                    adapters=adapters, passes=counts)
+                                    adapters=adapters, passes=counts, continued=continued)
         fresh = drafting_state(fresh, self.plan)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
@@ -546,6 +560,21 @@ class Paged:
             return _placed(resident, updated, admission.slots, self.groups, row_axis(path))
 
         return jax.tree_util.tree_map_with_path(merged, state.decoder, fresh), real
+
+
+def _continuing(decoder: DecoderState, held: Variables, fresh: Variables, admission: Admission, groups: int,
+                ops: DecodeOps, *, tables: jax.Array | None = None) -> tuple[Variables, Continued | None]:
+    """The cache an admission's pieces run over, each row going on from what its slot of `held` holds of it,
+    or `fresh` where it starts (`continued_rows`); and what the prediction depths read of the tokens before
+    each piece (`Continued`), from the slots' states in `decoder`, None where the rows draft with none."""
+    def rows(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
+        return _taken(leaf, admission.slots, groups, row_axis(path))
+
+    drafting = bool(ops.depths)
+    cache = continued_rows(held, fresh, admission.cursors, tables=tables, rows=rows,
+                           ran=admission.ran if drafting else None)
+    return cache, Continued.of(decoder, admission.cursors, admission.ran,
+                               lambda leaf: _taken(leaf, admission.slots, groups)) if drafting else None
 
 
 Placement = Dense | Paged
@@ -751,7 +780,7 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
         states = ran.states
         if ops.record is not None:
             states = ran.layout.apart(drafter_context(model, params, ran.updated))
-        cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, ran, states[1],
+        cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran, states[1],
                                            progress)
 
         def place(rows: jax.Array, prompted: jax.Array) -> jax.Array:
@@ -769,16 +798,18 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
 
 
 def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placement: Placement,
-                       admission: Admission, ran: _Mixed, states: jax.Array, progress: Progress
-                       ) -> tuple[Variables, DecoderState]:
-    """The cache a mixed forward left (`ran`) with the admitted rows' drafting state in their slots, and the
-    admitted rows' own decoder state: their drafter's caches seeded over the prompts from the pieces' `states`
-    as a prefill of their own seeds them (`drafting_seeded`), over fresh rows at the prompts' width, or a
-    paged cache's pages their tables name."""
+                       admission: Admission, before: DecoderState, ran: _Mixed, states: jax.Array,
+                       progress: Progress) -> tuple[Variables, DecoderState]:
+    """The cache a mixed forward from `before` left (`ran`) with the admitted rows' drafting state in their
+    slots, and the admitted rows' own decoder state: their drafter's caches seeded over the prompts from the
+    pieces' `states` as a prefill of their own seeds them (`drafting_seeded`), over fresh rows at the prompts'
+    width; or, where a piece may go on from others, over a paged cache's pages their tables name, or a dense
+    row's own slots."""
     cache, paged = ran.updated["cache"], isinstance(placement, Paged)
+    continuing = paged or placement.continuing
     pieces, width = admission.prompts.tokens.shape
     # A dense row's leaves merge into the resident cache's first slots, as its prefill's do (`_placed`).
-    own = model if paged else merge_sized(model, width)
+    own = model if continuing else merge_sized(model, width)
     ops = decode_ops(own, params, pad_id, drafting_depths(model, placement.plan), progress)
     fresh = flatten_dict(drafting_cache(own, params, pieces, ops.depths, ops.record is not None))
     resident = flatten_dict(cache)
@@ -786,15 +817,13 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
     keys = ran.layout.admitted.keys
     assert keys is not None, "a mixed step carries its requests' keys"
     opened = with_rounding_keys(offloaded_like(own, unflatten_dict(fresh)), keys)
-    if paged:
-        opened = continued_rows(
-            held, opened, admission.cursors, tables=admission.tables,
-            rows=lambda path, leaf: _taken(leaf, admission.slots, placement.groups, row_axis(path)))
+    opened, continued = (opened, None) if not continuing else _continuing(
+        before, held, opened, admission, placement.groups, ops, tables=admission.tables if paged else None)
     embeddings = sown_embeddings(ran.updated)
     seated = drafting_seeded(
         ops, DecoderState(opened, ran.prompted, hidden=states[:, -1]), states,
         None if embeddings is None else ran.layout.apart(embeddings)[1],
-        real_slots(admission.prompts.token_fields, (pieces, width)))
+        real_slots(admission.prompts.token_fields, (pieces, width)), continued=continued)
     drafted = jax.tree_util.tree_map_with_path(
         lambda path, rows, prompted: prompted if paged and leaf_name(path) in POOLED else _placed(
             rows, prompted, admission.slots, placement.groups, row_axis(path)), held, seated.cache)
@@ -1199,36 +1228,49 @@ def row_state(path) -> bool:
     return leaf_name(path) not in POOLED | {TABLE} | ROW_CURSORS | CROSS_CACHE
 
 
+def prefix_rows(decoder: DecoderState) -> Variables:
+    """What a prefix's pages leave out of the rows that read it, by the decoder state's field, None in the
+    place of every other leaf: each row state leaf of the cache (`row_state`), and where the rows draft
+    speculative blocks, the drafter's last states (`DecoderState.hidden`, `drafts`) and every cursor, a
+    prediction depth's holding fewer tokens than its row (`dew.sampling.text.Continued`)."""
+    drafting = decoder.pending is not None
+
+    def kept(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array | None:
+        return leaf if row_state(path) or (drafting and leaf_name(path) in ROW_CURSORS) else None
+
+    fields = {"cache": decoder.cache, **({"hidden": decoder.hidden, "drafts": decoder.drafts}
+                                         if drafting else {})}
+    return jax.tree_util.tree_map_with_path(kept, fields)
+
+
 def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Array,
               entries: jax.Array) -> tuple[Slots, Slots]:
-    """The state with each row state leaf's `slots` rows set to `states`' `entries` (`row_state`), the rest
-    as it is; a slot past the rows is dropped."""
+    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, the rest as it is; a
+    slot past the rows is dropped."""
     state = joined(resident, carried)
 
     def restored(path, held, leaf):
-        if held is None:
-            return leaf
         # A run's bank holds its layers first, both in the store and in the slots (`row_axis`).
         layers = (slice(None),) * row_axis(path)
         return leaf.at[(*layers, slots)].set(held[(*layers, entries)].astype(leaf.dtype), mode="drop")
 
-    cache = jax.tree_util.tree_map_with_path(restored, states, state.decoder.cache,
-                                             is_leaf=lambda x: x is None)
-    return split_donated(dataclasses.replace(state, decoder=dataclasses.replace(state.decoder, cache=cache)))
+    rows = jax.tree_util.tree_map_with_path(restored, states, prefix_rows(state.decoder))
+    # A leaf the store keeps none of stays the slots'.
+    cache = jax.tree.map(lambda leaf, row: leaf if row is None else row, state.decoder.cache,
+                         rows.pop("cache"))
+    return split_donated(dataclasses.replace(
+        state, decoder=dataclasses.replace(state.decoder, cache=cache, **rows)))
 
 
 def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Array,
               entries: jax.Array) -> Variables:
-    """`states` with `entries` set to the row state leaves' `slots` rows (`row_state`); an entry past the
-    store is dropped."""
+    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`); an entry past the store
+    is dropped."""
     def captured(path, held, leaf):
-        if held is None:
-            return None
         layers = (slice(None),) * row_axis(path)
         return held.at[(*layers, entries)].set(leaf[(*layers, slots)].astype(held.dtype), mode="drop")
 
-    cache = joined(resident, carried).decoder.cache
-    return jax.tree_util.tree_map_with_path(captured, states, cache, is_leaf=lambda x: x is None)
+    return jax.tree_util.tree_map_with_path(captured, states, prefix_rows(joined(resident, carried).decoder))
 
 
 def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:

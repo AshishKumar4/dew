@@ -23,7 +23,7 @@ import json
 import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Generic, Literal, TypedDict
+from typing import Generic, Literal, NamedTuple, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -455,7 +455,8 @@ def adapter_field(adapters: jax.Array | None) -> AdapterField:
 def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops: DecodeOps,
                   cache: Variables | None = None, rounding: jax.Array | None = None,
                   progress: Progress = END, adapters: jax.Array | None = None,
-                  passes: CheckedPasses | None = None) -> tuple[DecoderState, jax.Array]:
+                  passes: CheckedPasses | None = None, continued: Continued | None = None
+                  ) -> tuple[DecoderState, jax.Array]:
     """The state after the prompt, and which rows hold a real token.
 
     A `Selective` decoder skips the prompt-wide head, the largest array a
@@ -469,6 +470,7 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     of an adapter set's model, held as int32, which every forward of the row names
     (`DecoderState.adapters`); `passes` the count of a looped model's passes the prompt and every later call
     of the row run, one for every row or a row's own, as its request was checked (`DecoderState.passes`).
+    `continued` is what the drafter reads of the tokens before each row's (`drafting_seeded`).
     """
     adapters = None if adapters is None else jnp.asarray(adapters, jnp.int32)
     batch, width = inputs.tokens.shape
@@ -518,7 +520,8 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
         history = write_cache(jnp.zeros((batch, model.max_seq_len), inputs.tokens.dtype),
                               inputs.tokens, slots)
         state = dataclasses.replace(state, tokens=history, lengths=lengths, rebuilt=jnp.zeros(batch, bool))
-    return drafting_seeded(ops, state, states, sown_embeddings(updated), real, logical), last >= 0
+    seeded = drafting_seeded(ops, state, states, sown_embeddings(updated), real, logical, continued)
+    return seeded, last >= 0
 
 
 def sown_embeddings(updated: Mapping) -> jax.Array | None:
@@ -527,15 +530,36 @@ def sown_embeddings(updated: Mapping) -> jax.Array | None:
     return next(iter(jax.tree.leaves(updated.get("embeddings", {}))), None)
 
 
+class Continued(NamedTuple):
+    """Where a prompt's piece begins, per row, for the drafter that reads it (`drafting_seeded`)."""
+
+    cursors: jax.Array
+    """The prompt tokens before the piece `[rows]`."""
+    ran: jax.Array
+    """As many of them as `states` stand after `[rows]`: all of them, or 0 where the row starts, or follows
+    pages another prompt wrote (`dew.inference.pages.Pages.lookahead`)."""
+    states: tuple[jax.Array, ...]
+    """Each prediction depth's predecessor at the token before the piece, the target's own first
+    (`DecoderState.hidden`, `drafts`), read where `ran` counts any."""
+
+    @classmethod
+    def of(cls, state: DecoderState, cursors: jax.Array, ran: jax.Array,
+           rows: Callable[[jax.Array], jax.Array]) -> Continued:
+        """The rows' pieces from the predecessors `state` holds of them, read by `rows`."""
+        assert state.hidden is not None, "a model that returns its states holds its last one"
+        return cls(cursors, ran, tuple(map(rows, (state.hidden, *state.drafts))))
+
+
 def drafting_seeded(ops: DecodeOps, state: DecoderState, states: jax.Array | None,
-                    embeddings: jax.Array | None, real: jax.Array, logical: jax.Array | None = None
-                    ) -> DecoderState:
+                    embeddings: jax.Array | None, real: jax.Array, logical: jax.Array | None = None,
+                    continued: Continued | None = None) -> DecoderState:
     """`state`, whose rows a forward took through their prompts, with what `ops`' drafter keeps of them: the
     prediction depths' cache over the prompts (`_seeded_depths`) and their predecessors, or a block
     drafter's windows, from the forward's `states` `[B, W, D]` at each prompt's `real` tokens `[B, W]` and
     the `embeddings` it sowed there, the tokens at their `logical` places where a caller gave them. A
     prompt's own prefill and a server's mixed step, whose forward runs the prompts beside its rows'
-    blocks, both seed a row so."""
+    blocks, both seed a row so. `continued` says where each row's tokens follow others (a prompt's next
+    piece, what comes after a shared prefix); None where every row starts."""
     batch, width = real.shape
     if ops.depths > 1 and states is not None:
         # Every later depth needs a predecessor slot in the carry from the
@@ -543,8 +567,8 @@ def drafting_seeded(ops: DecodeOps, state: DecoderState, states: jax.Array | Non
         # held; a depth without enough history never reads it.
         assert state.hidden is not None, "a model that returns its states holds its last one"
         state = dataclasses.replace(state, drafts=(state.hidden,) * (ops.depths - 1))
-    if ops.depths and width > 1 and states is not None and embeddings is not None:
-        state = _seeded_depths(ops, state, states, embeddings, real, logical, batch, width)
+    if ops.depths and states is not None and embeddings is not None:
+        state = _seeded_depths(ops, state, states, embeddings, real, logical, batch, width, continued)
     if ops.record is not None and states is not None:
         state = ops.record(state, states, real)
     return state
@@ -597,8 +621,9 @@ def drafter_context(model: nn.Module, params: Variables, updated: Mapping,
 
 def _seeded_depths(ops: DecodeOps, state: DecoderState, states: jax.Array,
                    embeddings: jax.Array, real: jax.Array, logical: jax.Array | None,
-                   batch: int, width: int) -> DecoderState:
-    """`state` with each prediction depth's cache seeded over the prompt.
+                   batch: int, width: int, continued: Continued | None = None) -> DecoderState:
+    """`state` with each prediction depth's cache seeded over the prompt, or over the piece of it the call
+    ran, from the predecessors the tokens before it left (`continued`).
 
     A padded prompt's real tokens are compacted to the front first, so a
     depth reads the target's hidden state at one position with the token at
@@ -609,15 +634,17 @@ def _seeded_depths(ops: DecodeOps, state: DecoderState, states: jax.Array,
     # Without supplied coordinates a token's position is its rank among
     # the row's real tokens, which is what the cache assigns; the physical
     # slot a padded prompt put it in is not a coordinate.
-    coordinates = (jnp.broadcast_to(jnp.arange(width)[None, :], (batch, width)) if logical is None
+    before = jnp.zeros(batch, jnp.int32) if continued is None else continued.cursors
+    coordinates = (before[:, None] + jnp.arange(width)[None, :] if logical is None
                    else gather_positions(logical.astype(jnp.int32), order))
-    compact = gather_positions(states, order)
+    # A row that starts reads no predecessor, whatever its slot's last row left there.
+    carry = () if continued is None else tuple(
+        jnp.where((continued.ran > 0).reshape(-1, *(1,) * (held.ndim - 1)), held, 0)
+        for held in continued.states)
     state, carried = strategies.reseed(
-        ops, state, (compact[:, 0],) + (None,) * (ops.depths - 1), compact[:, 1:],
-        gather_positions(embeddings, order)[:, 1:],
-        jnp.arange(width - 1)[None, :] < (lengths - 1)[:, None],
-        coordinates[:, 1:], jnp.maximum(lengths - 2, 0),
-        prior_tokens=jnp.ones(batch, jnp.int32))
+        ops, state, carry, gather_positions(states, order), gather_positions(embeddings, order),
+        jnp.arange(width)[None, :] < lengths[:, None], coordinates, jnp.maximum(lengths - 1, 0),
+        prior_tokens=before if continued is None else continued.ran)
     return dataclasses.replace(state, drafts=carried[1:])
 
 
@@ -666,6 +693,14 @@ def drafting_depths(model: nn.Module, strategy: Strategy | None) -> int | None:
     if not isinstance(strategy, Speculative | strategies.TreeSpeculative) or looping:
         return None
     return prediction_depths(model)
+
+
+def chained_depths(model: nn.Module, strategy: Strategy | None) -> int:
+    """The prediction depths whose caches a decode under `strategy` keeps, each one token further behind its
+    row's (`strategies.reseed`), 0 where it drafts with none or with the model's block drafter, which keeps
+    every token's (`decode_ops`)."""
+    blocks = isinstance(model, BlockDrafting) and model.drafts_blocks
+    return 0 if blocks or not isinstance(model, Exposing) else drafting_depths(model, strategy) or 0
 
 
 def rebuild_position(model: nn.Module) -> int | None:

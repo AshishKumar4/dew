@@ -26,6 +26,15 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the next size compiles on a background thread while the server serves, and a row that needs pages sooner
   preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
   through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A server drawing speculative blocks prefills prompts in pieces (`chunk`), reuses their prefixes
+  (`PagedKV.prefix_cache`) and prefills on a mesh of their own (`prefill_mesh`), each of which it refused.
+  Rows that draft with prediction depths share a page where the few tokens their depths read past it agree.
+- `Server.reload` takes effect for the rows running, speculative ones among them: each prefills its prompt and
+  its draws again under the new weights and draws on, where a sampled row drew on over the old weights' cache
+  and a speculative server refused. A reload costs one prefill a running row.
+- `Server.from_task`'s `admission` caps the prompts a step prefills and defaults to every slot: a step takes as
+  many as its devices have room for its compiled workspace, and a prompt too long for that alone goes in
+  pieces, where up to eight prompts of any length went together and could run out of memory.
 - A server that draws speculative blocks prefills an admitted prompt in the forward that verifies its other
   rows' blocks, where it ran each prompt in a forward of its own: the projections read their weights once for
   both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row

@@ -25,7 +25,7 @@ from dew.nn.kv_cache import KVCache, is_paged, unpaged
 from dew.nn.protocols import Layered, Serving, cache_ceiling
 from dew.nn.sharding import whole
 from dew.sampling.strategies import Sample, Speculative, Strategy
-from dew.sampling.text import empty_cache, rebuild_position
+from dew.sampling.text import chained_depths, empty_cache, rebuild_position
 
 
 def unserved_modes(model: nn.Module, *, paged: bool = False, chunked: bool = False,
@@ -161,10 +161,11 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
 def _reuses_prefixes(model: nn.Module, kv_cache: KVCache | None, strategy: Strategy,
                      prefill_mesh: Mesh | None) -> bool:
     """Whether a server keeps a prefix cache it was not told to keep or not (`from_task`'s `prefix_cache`):
-    where its layout pages (the model's own, or `kv_cache`), its rows sample a token a step on its own mesh,
-    and serving it paged with a reused prefix computes what the model computes (`unserved_modes`)."""
+    where its layout pages (the model's own, or `kv_cache`), its rows draw a token or a speculative block a
+    step on its own mesh, and serving it paged with a reused prefix computes what the model computes
+    (`unserved_modes`)."""
     layout = kv_cache if kv_cache is not None else model.kv_cache if isinstance(model, Layered) else None
-    return (layout is not None and layout.page_size is not None and isinstance(strategy, Sample)
+    return (layout is not None and layout.page_size is not None and isinstance(strategy, Sample | Speculative)
             and prefill_mesh is None and unserved_modes(model, paged=True, prefix=True) is None)
 
 
@@ -280,20 +281,15 @@ def _pages_some(task: TextGeneration, paged: KVCache, capacity: int) -> bool:
         return is_paged(jax.eval_shape(opened, task.placed))
 
 
-def _served_plan(strategy: Strategy, chunk: int | None, prefix_cache: bool) -> Speculative | None:
+def _served_plan(strategy: Strategy) -> Speculative | None:
     """The speculative blocks a server's rows draw (`Dense.plan`), or None where they sample a token a step
-    (`Sample`); a beam search, and speculation where its rows cannot run it, refused by name. Speculative
-    rows serve on a mesh as on one device: each block's device checks reach the next model call through
-    a mixture's `shard_map` (jax-ml/jax#40907, fixed in the pinned jax)."""
+    (`Sample`); a beam search refused by name. Speculative rows serve on a mesh as on one device: each block's
+    device checks reach the next model call through a mixture's `shard_map` (jax-ml/jax#40907, fixed in the
+    pinned jax)."""
     if not isinstance(strategy, Sample | Speculative):
         raise ValueError("a server runs the row-wise sampler or speculative blocks; a beam search is "
                          "batch-wide")
-    if isinstance(strategy, Sample):
-        return None
-    if chunk is not None or prefix_cache:
-        raise ValueError("speculative rows prefill each prompt whole, its drafting state seeded by its "
-                         "own prefill; serve without chunk and prefix_cache")
-    return strategy
+    return None if isinstance(strategy, Sample) else strategy
 
 
 def _served_layout(model: nn.Module, kv_cache: KVCache | None,
@@ -346,13 +342,14 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
     prefix_cache = (_reuses_prefixes(task.model, layout, strategy, prefill_mesh)
                     if kept.prefix_cache is None else kept.prefix_cache)
-    plan = _served_plan(strategy, chunk, prefix_cache)
+    plan = _served_plan(strategy)
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("chunk must be a positive number of prompt tokens per piece")
     model, layout, rounded = _served_layout(task.model, layout, capacity)
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
-                              ahead=call_writes(decode_steps, plan, admitting=True))
+                              ahead=call_writes(decode_steps, plan, admitting=True),
+                              lookahead=chained_depths(model, plan))
     if plan is not None:
         # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
         # which its next block writes again (`kv_cache.committed`).
@@ -362,12 +359,12 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
 
 def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, groups: int, chunk: int | None,
                 prefix_cache: bool, states: int | None, every: int | None,
-                host: int = 0, *, ahead: int = 0) -> tuple[nn.Module, Rows]:
+                host: int = 0, *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
     where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
-    prompt the call seating a row writes, `call_writes`). A
-    pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM` slots, what whole rows short
-    of the crossover hold, and grows with the pages its rows take (`Server._grow_pool`) to every row's whole
+    prompt the call seating a row writes, `call_writes`, `lookahead` the tokens past a page its keys depend on,
+    `Pages.lookahead`). A pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM` slots,
+    what whole rows short of the crossover hold, and grows with the pages its rows take (`Server._grow_pool`) to every row's whole
     capacity, which it never needs past; a pool of named pages holds those."""
     if host and not prefix_cache:
         raise ValueError("a host tier keeps a prefix cache's pages; serve with "
@@ -388,7 +385,8 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
         if part * groups != layout.pages or not part:
             raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows "
                              "into, each holding one at least")
-    pages = [Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups)
+    pages = [Pages(part, layout.page_size, prefix_cache=prefix_cache, host=host // groups,
+                   lookahead=lookahead)
              for _ in range(groups)]
     # Only a model that declares its layout has a paged one; the default pages nothing. Each part lays its
     # pages and the null page every unassigned table entry names (`Pages.pool`).

@@ -481,6 +481,16 @@ def admission(stats: CompiledMemory, held: int = 0, built: int = 0) -> tuple[int
     return stats.argument - built, placed_beside(stats, held), stats.temp
 
 
+def workspace_share(headroom: int | None, terms: tuple[int, int, int] | None) -> float | None:
+    """The share of what a compiled step places (`admission`'s bytes beside its temporaries, and those) that
+    its devices have room for, from its `headroom` (`step_admitted`): 1 where all of it, or where no device
+    states its memory; None where a step short of room states none of its own."""
+    if headroom is None or headroom >= 0:
+        return 1.0
+    moving = 0 if terms is None else terms[1] + terms[2]
+    return max(0.0, (moving + headroom) / moving) if moving > 0 else None
+
+
 def placed_beside(stats: CompiledMemory, held: int) -> int:
     """The bytes a step's fit check places beside its temporaries (`step_headroom`): the allocations of its
     outputs that write over no donated argument, each in the allocator's granules (`CompiledMemory.placed`;

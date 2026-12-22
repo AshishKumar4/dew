@@ -449,15 +449,16 @@ def row_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
 
 def continued_rows(held: Mapping[str, object], fresh: Mapping[str, object], cursors: jax.Array, *,
                    tables: jax.Array | None = None,
-                   rows: Callable[[tuple[jax.tree_util.KeyEntry, ...], jax.Array], jax.Array] | None = None
-                   ) -> Mapping[str, object]:
+                   rows: Callable[[tuple[jax.tree_util.KeyEntry, ...], jax.Array], jax.Array] | None = None,
+                   ran: jax.Array | None = None) -> Mapping[str, object]:
     """A decode cache whose rows continue what `held` holds of them, the one way a row resumes from the
     tokens its cache holds (a prompt's next piece, a prefix its pages share): each row's next slot its
     cursor `cursors` (the count of tokens it holds; 0 starts it), its page table `tables` where its layout
     pages, the pooled leaves `held`'s (the pages and slots every row reads, `POOLED`), and its own leaves (a
     recurrent mixer's memory, its documents' records) `held`'s where it continues and `fresh`'s, as the
     model allocates them, where it starts. `rows` reads a leaf's rows of `held` where the caller seats them
-    elsewhere (a server's slots); the rows in place where None."""
+    elsewhere (a server's slots); the rows in place where None. A row whose own pieces `ran` some of those
+    tokens (`[rows]`) goes on from its own cursors: a drafter's, which holds fewer than its row (`reseed`)."""
     continues = cursors > 0
 
     def view(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, new: jax.Array) -> jax.Array:
@@ -466,8 +467,10 @@ def continued_rows(held: Mapping[str, object], fresh: Mapping[str, object], curs
             return jnp.broadcast_to(tables, new.shape)
         if name in ROW_CURSORS:
             # A text row's next position is its count of tokens (`POSITION`).
-            return jnp.broadcast_to(cursors, new.shape)
-        if name in POOLED:
+            counts = jnp.broadcast_to(cursors, new.shape)
+            return counts if ran is None or rows is None else jnp.where(ran > 0, rows(path, leaf), counts)
+        # Whole rows a caller seats elsewhere are theirs to read, as any leaf of a row's own.
+        if name in POOLED and (tables is not None or rows is None):
             return leaf
         axis = row_axis(path)
         kept = leaf if rows is None else rows(path, leaf)
