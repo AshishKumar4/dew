@@ -45,7 +45,7 @@ from dew.mesh import anchor_mesh_scope, explicit_placement, mesh_axes, spec_part
 from dew.nn.flops import document_fork_lengths, forked_flops
 from dew.nn.inspection import watched_positions
 from dew.nn.scatter import slice_sequence
-from dew.nn.sharding import placed_alike, reductions_dropped, whole_along
+from dew.nn.sharding import placed_alike, reductions_dropped
 from dew.objectives.base import Aux, EMASpec, Objective, Pooled
 from dew.objectives.routing import ExpertBalance
 from dew.rl.surrogate import preference_logsigmoid_terms
@@ -82,26 +82,6 @@ def _completions(batch, scored: jax.Array) -> tuple[jax.Array, jax.Array]:
     half = slice_sequence(jnp.asarray(batch[HALVES_KEY], jnp.int32), 1)
     marked = (slice_sequence(jnp.asarray(batch[MASK_KEY]), 1) != 0) & (scored > 0)
     return marked & (half == 1), marked & (half == 2)
-
-
-def pair_numbers(batch, halved: bool = False) -> tuple[jax.Array, int]:
-    """Each token's pair among the batch's windows `[R, W]`, from 1, 0 on padding, and the most pairs a
-    batch of its shape holds: each window's own pairs (`PAIRS_KEY`, numbered from 1 in the window, its
-    tail's finals by their pair's number) after the windows' before it; where `halved`, each odd window
-    the rejected half of the pair the one before it holds the chosen of (`DPOObjective.windows`, a pair's
-    halves a window each), the pair its two windows' own whether or not they hold one. Numbered from the
-    windows a step reads alone, so rows stacked from several batches or repeated to fill one stay pairs of
-    their own."""
-    local = whole_along(whole_along(jnp.asarray(batch[PAIRS_KEY], jnp.int32), 1), 0)
-    rows, width = local.shape
-    count = rows * max(width // 2, 1)
-    real = local > 0
-    if halved:
-        # A pair's two windows its own number, a pair a row as the batch held it.
-        return jnp.where(real, (jnp.arange(rows, dtype=jnp.int32) // 2 + 1)[:, None], 0), count
-    # The pairs a window opens, and the last number before it.
-    opened = jnp.max(local, axis=1)
-    return jnp.where(real, (jnp.cumsum(opened) - opened)[:, None] + local, 0), count
 
 
 def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], local_fn, out_tree):
@@ -203,10 +183,9 @@ class DPOObjective(TokenScorer):
     model that reads one document a row, a pair a row, its halves each a
     window on an axis of the pair's (`[B, 2, W]`, `PreferencePair`), so whatever
     deals the rows deals whole pairs. The loss reads both as windows `[R, W]`
-    (`windows`) and reduces each pair's halves by its number across them
-    (`pair_numbers`), one path. The completion mask says which targets
-    count. Validation scores the chosen responses' perplexity under the
-    policy.
+    (`windows`) and reduces each pair's halves by its number across them,
+    one path. The completion mask says which targets count. Validation scores
+    the chosen responses' perplexity under the policy.
 
     `balance` trains the routers of a mixture as `ExpertBalance` describes
     (`dew.objectives.routing`), over the completion tokens each pair's forward

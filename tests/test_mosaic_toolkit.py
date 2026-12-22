@@ -201,11 +201,16 @@ def test_a_residency_holding_its_roles_unmoved_is_taken_though_no_split_of_them_
         assert [mosaic_sm90.WGMMA.programs(2, 100, 24, moves=m) for m in (None, False)] == [2, 1]
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100"])
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
 def test_a_programs_register_split_holds_within_its_launch(target):
     """Each split of a program's registers among consumers, a correction's half share and a lowered floor
     from setmaxnreg's least to four steps past the entry share holds within the registers the program
-    launches with, each a setmaxnreg count; one leaving a role below the least is refused, not clamped."""
+    launches with, each a setmaxnreg count; one leaving a role below the least is refused, not clamped. A
+    fused placed launch's dQ reader holds the registers its derivation certified it at, not a step more or
+    less, and all that compute warpgroups at the most a thread takes leave it (it was a step short)."""
+    from dew.nn.kernels.templates import mosaic_sm90
+    from dew.nn.kernels.templates.attention_mosaic_dkv import dq_reader_budget
+
     with generation.assumed(target):
         steps = resources.facts().raises()
         for consumers, joined in itertools.product((1, 2, 3), ((), (0.5,))):
@@ -221,6 +226,21 @@ def test_a_programs_register_split_holds_within_its_launch(target):
         assert resources.role_registers((1, 1, 64 / 144, 0), floor=160) == (144, 144, 64, 160)
         with pytest.raises(ValueError):
             resources.role_registers((1, 1, 0.1, 0))
+        ceiling, capped = resources.raise_ceiling(), set()
+        for consumers, reader in itertools.product((1, 2), range(steps.lowest, ceiling + 1, steps.step)):
+            pool = resources.entry_registers(consumers + 2) * (consumers + 2)
+            for lowered in (None, steps.lowest, 128):
+                if pool - reader - (lowered or 0) < (consumers + (lowered is None)) * steps.lowest:
+                    continue  # no split leaves each compute warpgroup setmaxnreg's least
+                budget = dq_reader_budget(mosaic_sm90.WGMMA, consumers, 64, 64, reader, lowered)
+                *compute, held, floor = resources.role_registers(
+                    (*(1,) * consumers, budget.weight, 0), floor=budget.floor)
+                most = compute[0] == ceiling
+                assert floor == budget.floor and len(set(compute)) == 1
+                assert held == (min(ceiling, pool - ceiling * consumers - floor) if most else reader), (
+                    consumers, reader, lowered, compute, held)
+                capped.add(most)
+        assert capped == {True, False}
 
 
 @pytest.mark.parametrize("consumers", [1, 2])

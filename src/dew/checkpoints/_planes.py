@@ -137,17 +137,6 @@ def sample_compressible(plane: np.ndarray, codec: PlaneCodec) -> bool:
     return len(compressed) < codec.compress_threshold * len(sample)
 
 
-def decide_compress(array, codec: PlaneCodec) -> dict[str, bool]:
-    """Choose Zstd vs raw per plane from a bounded prefix sample of `array`'s first hosted slice."""
-    pnames = plane_names_for(array.dtype)
-    if not array.slices:
-        return dict.fromkeys(pnames, True)
-    first = np.ascontiguousarray(array.slices[0][1]).ravel()
-    elem_cap = max(1, codec.sample_bytes // max(1, np.dtype(array.dtype).itemsize))
-    prefix = first[:min(elem_cap, first.size)]
-    return {name: sample_compressible(plane, codec) for name, plane in split_planes(prefix)}
-
-
 def decide_compress_device(value: jax.Array, codec: PlaneCodec, *,
                            replica_id: int | None = None) -> dict[str, bool]:
     """Choose Zstd vs raw per plane by transferring only a bounded `sample_bytes` prefix from one shard."""
