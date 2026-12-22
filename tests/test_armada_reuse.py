@@ -3,7 +3,6 @@ cache with its read token, keeps the files whose rows ran green on exactly these
 lookups over tasks of the target's, and a task reuses each kept row it finds fresh and runs the rest; the
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
-import contextlib
 import json
 import os
 import shutil
@@ -318,6 +317,19 @@ def flaky_row(root: Path) -> tuple[Path, str]:
     return root / "tests/test_a.py", flaky
 
 
+class Cancelled(BaseException):
+    """A task ended from outside: nothing it would have done next is done."""
+
+
+def agent_publishes(stored: dict[str, bytes], artifacts: Path) -> int:
+    """How many records the node's agent publishes of what an ended task left it, none over one kept."""
+    left = [path for path in (artifacts / "compile-cache-outbox").rglob("*") if path.is_file()]
+    for path in left:
+        stored.setdefault(f"/{path.relative_to(artifacts / 'compile-cache-outbox')}", path.read_bytes())
+        path.unlink()
+    return len(left)
+
+
 def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
     """trainci's controller answering each red's request: the epoch it named begun after earlier reds."""
     for asked in (each for row in rows for each in row["pending_revocations"]):
@@ -327,7 +339,7 @@ def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
             "reds": [*before.get("reds", ()), asked["epoch"]]}).encode()
 
 
-@pytest.mark.parametrize("writer", ["task", "controller", "controller of a task ended at its verdict"])
+@pytest.mark.parametrize("writer", ["task", "controller", "controller of a task cancelled"])
 def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
         ci, tmp_path, monkeypatch, cache_worker, writer):
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
@@ -339,7 +351,8 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     green runs, and a task handed a plan's kept token from before the red runs the row (review, 2026-11-12: a
     red that executed another set revoked nothing by its own key). Each holds whichever begins a red's epoch
     (`writer`): the task, or trainci's controller for one its outbox has authority over, which the task leaves
-    every epoch to, whether it recorded its rows or ended as it wrote its verdict."""
+    every epoch to. The red is told, its request with it, before anything it ran on is read; a task cancelled
+    before it sent that leaves it for its node's agent."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     test_a, flaky = flaky_row(tmp_path)
@@ -350,6 +363,8 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     whole, revoked = ["tests/test_a.py tests/test_b.py tests/test_c.py"], ["tests/test_a.py",
                                                                          "tests/test_b.py tests/test_c.py"]
     assert planned() == whole and len(entries) == 1
+    artifacts = tmp_path / ".verdict/artifacts"
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
 
     def red_run() -> None:
         monkeypatch.setenv("FAIL", "1")
@@ -361,18 +376,33 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
         write, told, kept = ci.running.write_verdict, [], evidence()
 
         def writing(out: Path, rows: list[dict]) -> None:
-            # What the agent reads of an attempt ended from here on, its evidence kept already.
+            # What the agent reads of an attempt ended from here on.
             if not told and any(row["exitCode"] for row in rows):
                 told.append(json.loads(json.dumps(rows)))
-                assert evidence().keys() > kept.keys()
+                read.setattr(ci.run_keys.followed, "recorded", recorded)
             write(out, rows)
 
-        with monkeypatch.context() as patched:
+        def cancelled(*args, **named) -> None:
+            raise Cancelled
+
+        def unread(*args, **named) -> None:
+            raise AssertionError("a red's inputs are read before its verdict is written")
+
+        recorded = ci.run_keys.followed.recorded
+        with monkeypatch.context() as read, monkeypatch.context() as patched:
+            read.setattr(ci.run_keys.followed, "recorded", unread)
             patched.setattr(ci.running, "write_verdict", writing)
-            if writer.endswith("verdict"):
-                patched.setattr(ci.run_keys, "record", lambda *args, **named: set())
-            rows = armada_task(ci, monkeypatch, verdict, policy="off")
-        assert [row["exitCode"] for row in rows] == [1, 0, 0]
+            if writer.endswith("cancelled"):
+                patched.setattr(ci.run_keys, "kept_evidence", cancelled)
+                with pytest.raises(Cancelled):
+                    armada_task(ci, monkeypatch, verdict, policy="off")
+                rows = json.loads(verdict.read_text())["rows"]
+                assert evidence() == kept and agent_publishes(stored, artifacts) == 1
+            else:
+                rows = armada_task(ci, monkeypatch, verdict, policy="off")
+                assert [row["exitCode"] for row in rows] == [1, 0, 0]
+                assert not agent_publishes(stored, artifacts)
+        assert rows[0]["exitCode"] == 1 and len(evidence()) == len(kept) + 1
         if writer != "task":
             assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
             assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
@@ -430,31 +460,27 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     assert planned() == whole
 
 
-@pytest.mark.parametrize("kept", ["unreadable", "expired"])
-def test_a_red_whose_inputs_are_not_kept_still_asks_for_its_epoch_and_revokes(
-        ci, tmp_path, monkeypatch, cache_worker, kept):
-    """A red of another tree's change with no evidence: its verdict is written all the same, its request in
-    it, and its epoch, begun with none, revokes this tree's green. One whose inputs cannot be read fails its
-    task; one its deadline ended reads none, what time it has left being its verdict's."""
+def test_a_red_whose_inputs_cannot_be_read_still_asks_for_its_epoch_and_revokes(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A red of another tree's change whose inputs cannot be read: its verdict is written all the same, its
+    request in it, the task fails for it, and its epoch, begun with no evidence, revokes this tree's green."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     flaky_row(tmp_path)
     module = tmp_path / "src/flaky.py"
     here = module.read_text()
     armada_task(ci, monkeypatch, verdict)
-    module.write_text(here.replace("raise", "import time; time.sleep(600)  #") if kept == "expired" else
-                      here + "BROKEN = 1\n")
+    module.write_text(here + "BROKEN = 1\n")
 
     def unreadable(*args) -> None:
         raise FileNotFoundError(module)
 
-    fails = pytest.raises(FileNotFoundError) if kept == "unreadable" else contextlib.nullcontext()
-    with monkeypatch.context() as red, fails:
+    with monkeypatch.context() as red, pytest.raises(FileNotFoundError):
         red.setenv("FAIL", "1")
         red.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
         red.setenv("DEW_OUTBOX_EPOCHS", "1")
-        red.setattr(ci.run_keys, "kept_evidence", unreadable)
-        ci.task("3.12", ["tests/test_a.py"], "", verdict, 8.0 if kept == "expired" else 120.0, cache="off")
+        red.setattr(ci.run_keys, "run_of", unreadable)
+        ci.task("3.12", ["tests/test_a.py"], "", verdict, 120.0, cache="off")
     [row] = json.loads(verdict.read_text())["rows"]
     assert row["exitCode"] != 0
     controller_begins(stored, [row])
@@ -498,7 +524,8 @@ def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplace
     keys, records = ci.run_keys, ci.run_keys.records
     judge, held = ci.row("3.12", file, "test_flaky"), "GenuineIntel-6-143"
     green = records.begun("3.12", judge, held, common, "token", fresh_only=True)
-    keys.kept_evidence("3.12", judge, {held: "red"}, ["limit:cpu", "limit:memory"], "token", None)
+    drew = keys.Run(judge, {"depends": ["limit:cpu", "limit:memory"]}, [], None)
+    keys.kept_evidence("3.12", drew, {held: "red"}, "token", None)
     records.revoked("3.12", judge, held, common, "token", "red")
     # Its write sent again, its answer lost: it finds its own epoch there and begins no second.
     assert records.begun("3.12", judge, held, common, "token", after="replaced", name="red") == "red"
