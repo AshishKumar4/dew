@@ -54,16 +54,18 @@ def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("paged, interleaved", [(False, False), (True, False), (False, True)],
-                         ids=["dense", "paged", "interleaved"])
-def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, paged, interleaved):
+@pytest.mark.parametrize("paged, interleaved, prefill",
+                         [(False, False, False), (True, False, False), (False, True, False),
+                          (True, False, True)],
+                         ids=["dense", "paged", "interleaved", "paged, prefilled on a mesh of their own"])
+def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, paged, interleaved, prefill):
     """One server over a mesh that spans two processes, each seating and reading its own groups of rows and
     the pool stepping it together, each step's admission, captures and restores agreed: a round of requests on
     the second process alone, then one on both with the widest on the second, serves every request what one
     process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
-    ring may, so neither's lie together in it; and an engine, which steps one process's kinds, refuses the
-    pooled server (ledger 1423)."""
+    ring may, so neither's lie together in it, and where its prompts prefill on a second mesh over the same
+    processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
     from process_support import run_pools
@@ -71,8 +73,8 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     worker = Path(__file__).with_name("serving_worker.py")
     reports, [single] = run_pools(
         ("pooled_server", tmp_path / "pool", 2,
-         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": paged or None,
-          "interleaved": interleaved or None}),
+         {"script": worker, "devices": 4 if prefill else 2, "fsdp_size": 4, "paged": paged or None,
+          "interleaved": interleaved or None, "prefill": prefill or None}),
         ("pooled_server", tmp_path / "single", 1,
          {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
         timeout=300)
@@ -80,6 +82,105 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (reports[1]["shared"] > 0) == paged
+
+
+@pytest.mark.distributed
+def test_a_pools_prefixes_go_to_its_store_and_come_back(tmp_path):
+    """A server over two processes that keeps its prompts' prefixes in a store, each process reading its own
+    groups' pages and row states off its own devices (each was sent to every host whole): a second server
+    over the pool and the store reads them back on both processes, and either draws what one process serving
+    every request draws."""
+    from pathlib import Path
+
+    from process_support import run_pools
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports, [single] = run_pools(
+        ("pooled_server", tmp_path / "pool", 2,
+         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": True, "store": True}),
+        ("pooled_server", tmp_path / "single", 1,
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": True}),
+        timeout=300)
+    for drawn in ("drawn", "again"):
+        assert {**reports[0][drawn], **reports[1][drawn]} == single["drawn"], drawn
+    assert all(report["shared_again"] > report["shared"] for report in reports)
+
+
+@pytest.mark.distributed
+def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
+    """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
+    (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
+    holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
+    one process makes the move while the other takes no part (each such array was sent to every device and
+    every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
+    every device to check that they agree); an array whose parts lie with the other process, and one its
+    server laid out for its own steps, arrive with both moving them."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    first, last = run_pool("moved", tmp_path, 2, timeout=300,
+                           script=Path(__file__).with_name("serving_worker.py"), devices=4)
+    both = dict.fromkeys(("across processes", "laid by columns"), True)
+    assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
+                                   "in host memory", "reloaded from the host", "held beside a mesh's"),
+                                  True) | both
+    assert last == both
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("elsewhere", [True, False], ids=["another device", "the same device"])
+def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(elsewhere):
+    """A weight its server laid with its depth contiguous, copied onto a prefill mesh
+    (`serving_moves.on_mesh`, as a reload copies the weights it serves): it arrives with its axes in order,
+    as the prefill, compiled over the weights before they were laid, reads it (a copy between devices keeps
+    its source's layout), a weight never laid beside it."""
+    from jax.experimental.layout import Format, Layout
+
+    from dew.inference.serving_moves import on_mesh
+
+    served, other = jax.devices()[:2]
+    lies = jax.sharding.make_single_device_sharding(served)
+    values = {"laid": np.arange(32, dtype=np.float32).reshape(8, 4), "plain": np.ones((3, 5), np.float32)}
+    held = {"laid": jax.device_put(values["laid"], Format(Layout((1, 0)), lies)),
+            "plain": jax.device_put(values["plain"], lies)}
+    assert held["laid"].format.layout.major_to_minor == (1, 0)
+    copied = on_mesh(held, MeshSpec().build([other if elsewhere else served]))
+    for name, leaf in copied.items():
+        assert leaf.format.layout.major_to_minor == (0, 1), name
+        assert leaf.devices() == {other if elsewhere else served}
+        np.testing.assert_array_equal(leaf, values[name])
+
+
+@pytest.mark.mesh(devices=4)
+def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
+    """The programs that copy a paged server's prefix pages and row states off the devices and back, restore
+    and capture its rows' states and fill in their tables, over a mesh of four groups of rows: each group's
+    places lie on its own devices, so none holds a collective."""
+    from sharded import collectives
+    from test_serving import hybrid_task
+
+    from dew.inference.serving_kernel import entry_shapes
+
+    bound = hybrid_task()
+    with boxed(decoder_axes(bound.model)):
+        bound = bound.bind(place(bound.variables, MeshSpec().build(jax.devices()[:4]),
+                                 Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(bound, slots=8, capacity=64, cache=PagedKV(
+        page_size=4, pages=64, prefix_cache=True, prefix_states=8, host_pages=64))
+    assert server.groups == 4
+    programs = server.programs
+    made, calls = programs._mover_programs(programs.over.formats), programs._mover_calls(*programs.over.state)
+    share = paged_rows(server).width
+    places = jax.ShapeDtypeStruct((server.groups, share), jnp.int32)
+    calls["read_entries"] = (programs.states, places)
+    held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+        (server.groups, *leaf.shape), leaf.dtype, sharding=programs._admitted),
+        entry_shapes(programs.states, share))
+    calls["written_entries"] = (programs.states, places, held)
+    assert made.keys() == calls.keys() >= {"restored", "captured", "read_pages", "read_entries"}
+    for name, arguments in calls.items():
+        assert not collectives(made[name].executable(*arguments)), name
 
 
 def long_rows(slots: int, **options):

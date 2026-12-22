@@ -391,6 +391,55 @@ def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targ
     np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+@pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (60, None)])
+def test_a_draft_over_a_split_vocabulary_holds_the_tokens_it_holds_off_the_mesh(top, p, rows_axis):
+    """A draft under a top-k over logits an Explicit axis splits by vocabulary, the rows' axis Explicit too or
+    Auto (row 19575: it held the whole vocabulary there): the tokens and scores it holds off the mesh, scores
+    tied across the shards and a `k` wider than one of them among them, and the target less it as it is there
+    in the rows that turned a candidate down, each shard correcting its own tokens. No collective is as wide
+    as a shard of a row's vocabulary where the draft's tokens are few."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.strategies import less
+    from dew.telemetry import hlo
+
+    width = 104
+    transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
+    scores = np.random.default_rng(0).integers(0, 9, (2, 8, width)).astype(np.float32) / 2
+    step = StepState(jnp.zeros((8, 1), jnp.int32), jnp.ones((8, 1), bool), jnp.zeros(8, jnp.int32),
+                     jnp.ones(8, bool), jax.random.split(jax.random.key(0), 8))
+    rejected = jnp.arange(8) % 3 > 0
+
+    def drafted(target, proposed):
+        kept = transforms.kept(step, proposed)
+        assert kept is not None and kept.ids.shape == (8, top)
+        return kept, less(target, kept, rejected)
+
+    alone = drafted(*map(jnp.asarray, scores))
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        split = [jax.device_put(each, NamedSharding(mesh, P("data", "tensor"))) for each in scores]
+        run = jax.jit(drafted)
+        compiled = run.lower(*split).compile()
+        found = run(*split)
+    np.testing.assert_array_equal(found[0].ids, alone[0].ids)
+    np.testing.assert_array_equal(found[0].scores, alone[0].scores)
+    assert_rows_near(np.asarray(jax.nn.softmax(jnp.asarray(np.asarray(found[1])))),
+                     np.asarray(jax.nn.softmax(alone[1])), "the target less the draft", scaled=1e-6)
+    accepted = ~np.asarray(rejected)
+    np.testing.assert_array_equal(np.asarray(found[1])[accepted], np.asarray(alone[1])[accepted])
+    if top < 10:
+        widest = [max(shape.dimensions, default=1) for module in hlo.compiled_modules(compiled)
+                  for each in hlo.instructions(module) if each.opcode.startswith(("all-gather", "all-reduce"))
+                  for shape in (each.proto.shape, *each.proto.shape.tuple_shapes)]
+        assert widest and max(widest) < width // 2, widest
+
+
 @pytest.mark.parametrize("top", [1, 3, 13])
 def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
     """A draft alike to the target leaves nothing of it once taken away, or a rounding's sliver of some token

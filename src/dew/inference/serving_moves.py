@@ -3,13 +3,19 @@ reads, a step's draws read back on the host, weights and rows moved onto another
 movers take, and the copies its prefix cache's pages and row states make off the device and back (`Places`;
 `dew.inference.serving.Server`)."""
 
+from __future__ import annotations
+
+import contextlib
+import functools
 import math
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Variables
@@ -22,6 +28,9 @@ from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import parameter_path, spec_partitions
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
@@ -52,7 +61,8 @@ def local_groups(rows: NamedSharding | None, slots: int, groups: int) -> tuple[i
 
 def held_here(leaf: jax.Array) -> np.ndarray:
     """`leaf` on the host, the parts this process's devices hold filled in where its mesh spans several
-    processes: a step's draws are read by the process whose rows drew them."""
+    processes: a step's draws, and the pages and row states it copies off the devices, are read by the
+    process whose rows they are."""
     if leaf.is_fully_addressable:
         return np.asarray(jax.device_get(leaf))
     held = np.zeros(leaf.shape, leaf.dtype)
@@ -73,22 +83,22 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> V
     its own rows rounded up to the devices that mesh splits them over, as the server holds its own: split
     as it lies where they divide its rows as it holds them, else padded or cut to that mesh's rows from one
     read of it on the host (`padded_leaf`)."""
+    def there(leaf: jax.Array) -> NamedSharding:
+        spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
+        return NamedSharding(mesh, spec, memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
+
     flat, structure = jax.tree_util.tree_flatten_with_path(variables)
-    targets = [NamedSharding(mesh, leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P(),
-                             memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
-               for _, leaf in flat]
-    shapes = [_held_on(tables, tuple(parameter_path(path)), leaf.shape, target)
-              for (path, leaf), target in zip(flat, targets, strict=True)]
+    shapes = [_held_on(tables, tuple(parameter_path(path)), leaf.shape, there(leaf)) for path, leaf in flat]
     kept = [index for index, ((_, leaf), shape) in enumerate(zip(flat, shapes, strict=True))
             if shape == leaf.shape]
     placed = [leaf for _, leaf in flat]
-    for index, leaf in zip(kept, moved([placed[index] for index in kept], [targets[index] for index in kept],
+    for index, leaf in zip(kept, moved([placed[index] for index in kept], there,
                                        phase="weights to the prefill mesh"), strict=True):
         placed[index] = leaf
     # In the tree's order, every process alike: a leaf other processes hold parts of is gathered
     # (`padded_leaf`).
     for index in sorted(set(range(len(flat))) - set(kept)):
-        placed[index] = padded_leaf(placed[index], shapes[index], targets[index])
+        placed[index] = padded_leaf(placed[index], shapes[index], there(placed[index]))
     return structure.unflatten(placed)
 
 
@@ -103,38 +113,130 @@ def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], t
     return tuple(held)
 
 
-def moved[T](tree: T, sharding: jax.sharding.Sharding | T, *, phase: str) -> T:
-    """`tree` placed by `sharding`, one for every leaf or a tree of each leaf's, a leaf placed so already as
-    it is: where JAX moves it between the device sets (`jax.device_put`, every array within this process's
-    devices); between meshes over several processes, each leaf gathered to every process's host
-    (`collective_host`, every process calling it) and each process's shards made of it. JAX moves some
-    such arrays directly (matching shard layouts over a supported transport); this gather serves every
-    placement until a two-slice witness qualifies that arm."""
+def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
+             phase: str) -> T:
+    """`tree` placed by `sharding`, one for every leaf or each leaf's, in the default layout, which a program
+    compiled for no other reads (a server lays its own weights out for its steps,
+    `dew.inference.serving_kernel.parameter_formats`); a leaf that lies so already as it is. Within one
+    process's devices JAX moves it (`jax.device_put`). Between meshes over several processes each process
+    makes its shards of those it holds, where every one holds all it needs (`_held_where_placed`), nothing
+    sent between them; else the leaf is gathered to every process's host (`collective_host`, every process
+    calling it) and its shards made of it. JAX moves some such arrays directly (matching shard layouts over a
+    supported transport); the gather serves every placement until a two-slice witness qualifies that arm."""
     leaves, structure = jax.tree.flatten(tree)
-    targets = ([sharding] * len(leaves) if isinstance(sharding, jax.sharding.Sharding)
-               else structure.flatten_up_to(sharding))
-    # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
-    # process finds the same, its leaves' global placements its peers'.
+    targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
+    # A leaf placed as its target is, in the default layout, stays as it is: none of it moves, nor is gathered
+    # to every host. Every process finds the same, its leaves' global placements its peers'.
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
+              if _reordered(leaf.format.layout) or not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
     if not moving:
         return tree
-    held, goals = [leaves[index] for index in moving], [targets[index] for index in moving]
-    if all(leaf.is_fully_addressable and target.is_fully_addressable
-           for leaf, target in zip(held, goals, strict=True)):
-        arrived = jax.device_put(held, goals)
-    else:
-        # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under.
-        source = next(leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding))
-        assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
-        with jax.set_mesh(source):
-            home = collective_host(held, phase=phase)
-        arrived = [jax.make_array_from_callback(value.shape, target, lambda index, value=value: value[index])
-                   for value, target in zip(home, goals, strict=True)]
-    placed = list(leaves)
-    for index, leaf in zip(moving, arrived, strict=True):
+    placed, direct, crossing = list(leaves), [], []
+    for index in moving:
+        leaf, target = leaves[index], targets[index]
+        # Read off the whole placements, so every process that moves the leaf takes the same way.
+        alone = _within_one_process(leaf.sharding, target)
+        if not alone and not _held_where_placed(leaf.sharding, target, leaf.shape):
+            crossing.append(index)
+        elif _reordered(leaf.format.layout):
+            # A copy between devices keeps the layout its source lies in: the default one is made first, a
+            # leaf at a time, each gone once it has arrived.
+            plain = jax.device_put(leaf, Format(None, leaf.sharding))
+            placed[index] = jax.block_until_ready(
+                jax.device_put(plain, target) if alone else _placed_here(plain, target))
+        elif alone:
+            direct.append(index)
+        else:
+            placed[index] = _placed_here(leaf, target)
+    arrived = jax.device_put([leaves[index] for index in direct], [targets[index] for index in direct])
+    for index, leaf in zip(direct, arrived, strict=True):
         placed[index] = leaf
+    if crossing:
+        # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under; a process's own
+        # arrays lie on none.
+        held = [leaves[index] for index in crossing]
+        meshes = [leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding)
+                  and isinstance(leaf.sharding.mesh, Mesh)]
+        with jax.set_mesh(meshes[0]) if meshes else contextlib.nullcontext():
+            home = collective_host(held, phase=phase)
+        for index, value in zip(crossing, home, strict=True):
+            placed[index] = jax.make_array_from_callback(value.shape, targets[index],
+                                                         lambda part, value=value: value[part])
     return jax.tree.unflatten(structure, placed)
+
+
+@functools.cache
+def _within_one_process(*placements: Sharding) -> bool:
+    """Whether one process's devices hold every one of `placements`."""
+    return len({device.process_index for placement in placements for device in placement.device_set}) == 1
+
+
+def _reordered(layout: Layout | None) -> bool:
+    """Whether an array of `layout` lies with its axes in another order than their own."""
+    return layout is not None and layout.major_to_minor != tuple(range(len(layout.major_to_minor)))
+
+
+type Region = tuple[tuple[int, int], ...]
+"""A part of an array: where it begins and ends along each axis."""
+
+
+def _regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[Device, Region]:
+    """The part of an array of `shape` each device of `sharding` holds."""
+    return {device: tuple(along.indices(size)[:2] for along, size in zip(index, shape, strict=True))
+            for device, index in sharding.devices_indices_map(shape).items()}
+
+
+def _shared(one: Region, other: Region) -> Region:
+    """What two parts of an array share, an axis along which they meet nowhere empty."""
+    return tuple((max(begins), max(*begins, min(ends)))
+                 for begins, ends in (zip(*bounds, strict=True) for bounds in zip(one, other, strict=True)))
+
+
+def _size(region: Region) -> int:
+    return math.prod(end - begin for begin, end in region)
+
+
+@functools.cache
+def _held_where_placed(lies: Sharding, target: Sharding, shape: tuple[int, ...]) -> bool:
+    """Whether each process's devices hold, of an array of `shape` placed by `lies`, all that `target` places
+    on that process's devices. The distinct parts a sharding makes of an array meet nowhere, so a part is
+    held where what it shares with them adds up to it."""
+    held: defaultdict[int, set[Region]] = defaultdict(set)
+    for device, region in _regions(lies, shape).items():
+        held[device.process_index].add(region)
+    needed = {(device.process_index, region) for device, region in _regions(target, shape).items()}
+    return all(sum(_size(_shared(part, region)) for part in held[process]) == _size(region)
+               for process, region in needed)
+
+
+def _placed_here(leaf: jax.Array, target: Sharding) -> jax.Array:
+    """`leaf` placed by `target`, each of this process's shards copied from the device that holds that part
+    of it, or joined on the host from the parts its devices hold (`_held_where_placed`)."""
+    lies, there = _regions(leaf.sharding, leaf.shape), _regions(target, leaf.shape)
+    held = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
+    parts: dict[Region, jax.Array | np.ndarray] = {**held}
+    placed = []
+    for device in target.addressable_devices_indices_map(leaf.shape):
+        region = there[device]
+        if region not in parts:
+            parts[region] = _joined(held, region, leaf.dtype)
+        placed.append(jax.device_put(parts[region], make_single_device_sharding(
+            device, memory_kind=target.memory_kind)))
+    return jax.make_array_from_single_device_arrays(leaf.shape, target, placed, dtype=leaf.dtype)
+
+
+def _joined(held: Mapping[Region, jax.Array], region: Region, dtype: np.dtype) -> np.ndarray:
+    """The part `region` of an array on the host, out of the parts of it `held`."""
+    def within(shared: Region, whole: Region) -> tuple[slice, ...]:
+        return tuple(slice(begin - first, end - first)
+                     for (begin, end), (first, _) in zip(shared, whole, strict=True))
+
+    joined = np.empty([end - begin for begin, end in region], dtype)
+    for part, shard in held.items():
+        shared = _shared(part, region)
+        if _size(shared):
+            joined[within(shared, region)] = np.asarray(shard)[within(shared, part)]
+    return joined
 
 
 def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
@@ -142,13 +244,21 @@ def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
     return [(slot, kept) for slot, kept in pairs if kept != entry]
 
 
-def padded(pairs: Sequence[tuple[int, int]], count: int, dropped: int) -> tuple[np.ndarray, np.ndarray]:
-    """`pairs`' two columns, (slot, entry) each, padded to `count` rows, so one program serves every step:
-    column `dropped`'s padding lies past every row (`DROPPED`), where the write drops it, the other's is 0."""
-    columns = np.zeros((2, count), np.int32)
-    columns[dropped] = DROPPED
-    columns[:, :len(pairs)] = np.asarray(pairs, np.int32).T
-    return columns[0], columns[1]
+def by_group(pairs: Sequence[tuple[int, int]], groups: int, slots: int, entries: int, count: int,
+             dropped: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """`pairs`' two columns, (slot, entry) each, over a server of `groups` groups of `slots` slots and
+    `entries` entries, each pair one group's: `[groups, count]` a call, counted within the group and padded,
+    so one program serves every step. Column `dropped`'s padding lies past every row (`DROPPED`), where the
+    write drops it, the other's is 0."""
+    own = [[(slot % slots, entry % entries) for slot, entry in pairs if slot // slots == group]
+           for group in range(groups)]
+    for start in range(0, max(map(len, own)), count):
+        columns = np.zeros((2, groups, count), np.int32)
+        columns[dropped] = DROPPED
+        for group, held in enumerate(own):
+            for index, pair in enumerate(held[start:start + count]):
+                columns[:, group, index] = pair
+        yield columns[0], columns[1]
 
 
 class Places:
@@ -180,30 +290,36 @@ class Places:
                 for place in dict.fromkeys(place for _, place in moves.uploads)]
         return [out, back]
 
-    def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], per: int, *,
+    def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], *,
              read: Callable[[np.ndarray], Variables], home: Callable[[Variables], Sequence[np.ndarray]],
              write: Callable[[np.ndarray, Variables], None], shapes: Variables,
              placed: Callable[[list[np.ndarray]], list[jax.Array]]) -> None:
-        """Make the copies every process said (`owed`), of a store of `per` places a group: each place `out`
-        read off the device (`read`, brought `home`) into its host slots and the prefix store, then each one
-        `back` written (`write`) from its host slot or what the store read, a fixed number a call, so one
-        program of each serves every step. `shapes` are a call's `share` places' as they are read, `placed`
-        lays this process's rows of them over the server's."""
+        """Make the copies every process said (`owed`): each place `out` of its group's part read off the
+        device (`read`, this process's groups' brought `home`) into its host slots and the prefix store, then
+        each one `back` written (`write`) from its host slot or what the store read, a row of
+        `share` places a group each call, so one program of each serves every step. `shapes` are those
+        `share` places' as they are read, `placed` lays this process's rows of them over the server's."""
         slots: dict[tuple[int, int], list[int]] = defaultdict(list)
         digests: dict[tuple[int, int], bytes] = {}
         for group, moves in self._owed.items():
             for place, slot in moves.spills:
                 slots[group, place].append(slot)
             digests.update(((group, place), digest) for place, digest in moves.stores)
-        width = self.groups * self.share
-        for start in range(0, len(out), width):
-            batch = out[start:start + width]
-            indices = np.zeros(width, np.int32)
-            indices[:len(batch)] = [group * per + place for group, place in batch]
+        def calls(moves: Sequence[tuple[int, int]]) -> Iterator[tuple[np.ndarray, list[list[int]]]]:
+            """Each call's places, `[groups, share]`, and each group's own of them."""
+            by_group = [[place for owner, place in moves if owner == group] for group in range(self.groups)]
+            for start in range(0, max(map(len, by_group)), self.share):
+                taken = [places[start:start + self.share] for places in by_group]
+                indices = np.full((self.groups, self.share), DROPPED, np.int32)
+                for group, places in enumerate(taken):
+                    indices[group, :len(places)] = places
+                yield indices, taken
+
+        for indices, taken in calls(out):
             leaves = home(read(indices))
-            for index, (group, place) in enumerate(batch):
-                if group in self.local:
-                    held = [np.asarray(leaf)[index].copy() for leaf in leaves]
+            for group in self.local:
+                for index, place in enumerate(taken[group]):
+                    held = [np.asarray(leaf)[group, index].copy() for leaf in leaves]
                     for slot in slots.get((group, place), ()):
                         self._slots[group, slot] = held
                     if self.store is not None and (group, place) in digests:
@@ -215,16 +331,12 @@ class Places:
                 leaves = source.leaves if isinstance(source, Entry) else self._slots[group, source]
                 assert leaves is not None, "a prompt is seated over what the store read whole"
                 sources[group, place] = leaves
-        by_group = [[place for owner, place in back if owner == group] for group in range(self.groups)]
-        for start in range(0, max(map(len, by_group)), self.share):
-            indices = np.full((self.groups, self.share), DROPPED, np.int32)
+        for indices, taken in calls(back):
             rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(shapes)]
-            for group, places in enumerate(by_group):
-                for index, place in enumerate(places[start:start + self.share]):
-                    indices[group, index] = group * per + place
-                    if group in self.local:
-                        for row, leaf in zip(rows, sources[group, place], strict=True):
-                            row[self.local.index(group), index] = leaf
+            for mine, group in enumerate(self.local):
+                for index, place in enumerate(taken[group]):
+                    for row, leaf in zip(rows, sources[group, place], strict=True):
+                        row[mine, index] = leaf
             write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
         self._owed = {}
 

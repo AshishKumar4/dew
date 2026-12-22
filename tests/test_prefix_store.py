@@ -2,11 +2,15 @@
 from the same weights and nothing computed from others, each request drawing what it draws over the pages the
 server itself holds."""
 
+import contextlib
 import dataclasses
 import functools
+import gc
 import os
 import shutil
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,6 +73,15 @@ def written(server: Server) -> PrefixStore:
     assert store is not None
     store.flush()
     return store
+
+
+def filled(task: TextGeneration, path: Path):
+    """`SECOND`'s generation by a server that stored the prefix it shares with `FIRST` under `path`."""
+    server = opened(task, path)
+    drawn(server, FIRST)
+    (second,) = drawn(server, SECOND)
+    written(server)
+    return second
 
 
 @attending("reference")
@@ -158,10 +171,7 @@ def test_a_harmed_entry_is_computed_again(harm, tmp_path):
     """A stored page another server evicted, a crash cut short or a disk changed a bit of is a miss: a request
     reads the pages before it, computes it and those after it again, and draws what it draws alone."""
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    drawn(earlier, SECOND)
-    written(earlier)
+    filled(task, tmp_path)
     later = opened(task, tmp_path)
     third = paged_rows(later).pages[0].names(np.asarray(SECOND, np.int32), 3)[-1]
     (path,) = tmp_path.glob(f"*/page-{third.hex()}")
@@ -203,10 +213,7 @@ def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path
     """More requests at once than the store reads ahead for one by one, all sharing one stored prefix, on a
     server just opened: its pages are read once for them all, and none computes the prefix again."""
     task = served("attention")
-    earlier = opened(task, tmp_path)
-    drawn(earlier, FIRST)
-    drawn(earlier, SECOND)
-    written(earlier)
+    filled(task, tmp_path)
     later = opened(task, tmp_path, pages=80, slots=8)
     prompts = [[*SHARED, 1 + at, 2 + at] for at in range(8)]
     for key, (own, prompt) in enumerate(zip(drawn(later, *prompts), prompts, strict=True)):
@@ -433,6 +440,104 @@ def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
         store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
         store.flush()
         assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
+
+
+@contextlib.contextmanager
+def unread(path: Path) -> Iterator[None]:
+    """Each page stored under `path` a pipe nobody writes while the block runs, so a read of it waits; then
+    gone, a miss to its readers, whether they have opened it or are still to."""
+    files = list(path.glob("*/page-*"))
+    assert files
+    for file in files:
+        file.unlink()
+        os.mkfifo(file)
+    try:
+        yield
+    finally:
+        ends = [os.open(file, os.O_RDWR | os.O_NONBLOCK) for file in files]
+        for file, end in zip(files, ends, strict=True):
+            file.unlink()
+            os.close(end)
+
+
+@pytest.mark.parametrize("larger", [None, 40], ids=["one names none", "one names more"])
+def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
+    """Two stores over one directory, one bounded at five entries' bytes and the other at more or at nothing
+    but its disk (row 19574: the other filled the directory past the first's bound): while both serve, neither
+    writes it past the five, whichever began first; once the bounded one is gone the other's own bound holds,
+    and the number a store that crashed left there bounds nobody."""
+    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+    size = 4 * 4 + 4
+
+    def held() -> int:
+        """The entries' bytes."""
+        return sum(path.stat().st_size for path in tmp_path.glob("*/page-*"))
+
+    def stored(store: PrefixStore, entries: range) -> None:
+        for entry in entries:
+            store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
+            store.flush()
+
+    bounded, free = (PrefixStore(tmp_path, most, room=8) for most in (
+        5 * size, None if larger is None else larger * size))
+    for index, store in enumerate((free, bounded)):
+        store.use(store.opening(f"{index}" * 32, shapes))
+    stored(free, range(12))
+    assert 0 < held() <= 5 * size
+    stored(bounded, range(12))
+    assert 0 < held() <= 5 * size
+
+    del bounded, store
+    gc.collect()
+    (tmp_path / f".prefix.most-{size}-{'0' * 16}").touch()
+    stored(free, range(12, 24))
+    assert held() >= 12 * size
+
+
+@attending("reference")
+def test_a_server_that_waits_for_its_store_holds_up_no_other_on_its_engine(tmp_path):
+    """Two servers on one engine, one with nothing to do but wait for a prefix its store reads, its file a
+    pipe nobody writes: the other's requests are drawn meanwhile (row 19576: the engine's one thread waited
+    for the read), one submitted to the waiting server that reads nothing is too, and once the read ends its
+    request draws what it draws where the prefix is there."""
+    from dew.inference import Engine
+
+    task = served("attention")
+    expected = filled(task, tmp_path)
+    waiting = opened(task, tmp_path)
+    other = Server.from_task(task, slots=1, capacity=64)
+    engine = Engine(waiting, other)
+    engine.start()
+    try:
+        with unread(tmp_path):
+            held = waiting.submit(SECOND, BUDGET, key=0)
+            for key in range(3):
+                other.submit([3, 1, 4], BUDGET, key=key).result(timeout=120)
+            waiting.submit([2, 7], BUDGET, key=0).result(timeout=120)
+            assert not held.done()
+    finally:
+        engine.close()
+    assert_same_draws(held.result(), expected)
+
+
+def test_a_request_withdrawn_while_its_prefix_is_read_ends_its_servers_run(tmp_path):
+    """A server run for one request, whose prefix its store reads from a pipe nobody writes: the request
+    cancelled, the run ends with the read still held."""
+    task = served("attention")
+    filled(task, tmp_path)
+    server = opened(task, tmp_path)
+    with unread(tmp_path):
+        ticket = server.submit(SECOND, BUDGET, key=0)
+        running = threading.Thread(target=server.run, daemon=True)
+        running.start()
+        until = time.monotonic() + 120
+        while not server.awaiting and time.monotonic() < until:
+            time.sleep(0.01)
+        assert server.awaiting
+        server.cancel(ticket)
+        running.join(timeout=60)
+        assert not running.is_alive() and not server.busy
+    assert ticket.cancelled()
 
 
 def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):

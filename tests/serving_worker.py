@@ -13,14 +13,27 @@ PROMPTS = ("12", "5", "1234567", "98", "321", "4444", "70", "123412341234", "123
 BUDGETS = (5, 9, 3, 2, 7, 4, 6, 12, 5, 3)
 
 
+def halves() -> tuple[list, list]:
+    """The first half of each process's devices, then the other, each process's together."""
+    import jax
+
+    held = [[device for device in jax.devices() if device.process_index == process]
+            for process in range(jax.process_count())]
+    return ([device for mine in held for device in mine[:len(mine) // 2]],
+            [device for mine in held for device in mine[len(mine) // 2:]])
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
     process alone, while the others submit nothing; then every process's share at once, the last
     process's widest and sharing a prefix with its first round's. With `paged` the model is a hybrid
     stack, whose rows keep recurrent state beside their pages, over a cache that shares prompt pages and
-    the states at them. One process serves every prompt in both rounds."""
+    the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
+    devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
+    store serves the same rounds `again`. One process serves every prompt in both rounds."""
     import jax
+    from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from test_serving import hybrid_task
 
@@ -28,6 +41,7 @@ def mode_pooled_server(args) -> dict:
     from dew.inference.loading import place
     from dew.inference.serving import Server
     from dew.inference.serving_caches import PagedKV
+    from dew.inference.serving_rows import PagedRows
     from dew.interop.decoder_parts import decoder_axes
     from dew.nn.sharding import boxed
     from dew.training import Layout, MeshSpec
@@ -42,13 +56,23 @@ def mode_pooled_server(args) -> dict:
     devices = None if not args.interleaved else [device for each in zip(*(
         [device for device in jax.devices() if device.process_index == process]
         for process in range(processes)), strict=True) for device in each]
+    options = {}
+    if args.prefill:
+        devices, spare = halves()
+        options["prefill_mesh"] = MeshSpec(fsdp=args.fsdp_size).build(spare)
     if args.fsdp_size > 1:
         with boxed(decoder_axes(bound.model)):
             bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size).build(devices),
                                      Layout(min_shard=1, tolerance=1.0)))
-    paged = {"cache": PagedKV(page_size=4, pages=128, prefix_cache=True)} if args.paged else {}
-    server = Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
-                              **paged)
+    if args.paged:
+        options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True,
+                                   prefix_store=args.out.parent / "prefixes" if args.store else None)
+
+    def opened() -> Server:
+        return Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
+                                **options)
+
+    server = opened()
     first = [8, 1, 4]
     second = [index for index in range(len(PROMPTS)) if index not in first]
     # The last process's share of the second round: its widest prompt, sharing the first round's prefix.
@@ -60,20 +84,31 @@ def mode_pooled_server(args) -> dict:
         rounds = [first, last]
     else:
         rounds = [[], rest[rank::processes - 1]]
-    drawn = []
-    for mine in rounds:
-        tickets = [(index, server.submit(PROMPTS[index], BUDGETS[index], key=index)) for index in mine]
-        server.run()
-        drawn += [(index, ticket.result().host()) for index, ticket in tickets]
+
+    def served(server: Server) -> dict:
+        drawn = []
+        for mine in rounds:
+            tickets = [(index, server.submit(PROMPTS[index], BUDGETS[index], key=index)) for index in mine]
+            server.run()
+            drawn += [(index, ticket.result().host()) for index, ticket in tickets]
+        return {str(index): {"tokens": generation.tokens[0].tolist(), "length": int(generation.lengths[0])}
+                for index, generation in drawn}
+
+    found = {"drawn": served(server), "shared": server.prefix_hits}
+    if args.store:
+        assert isinstance(server.rows, PagedRows)
+        store = server.rows.pages[0].store
+        assert store is not None
+        store.flush()
+        sync_global_devices("every process's prefixes written")
+        second = opened()
+        found |= {"again": served(second), "shared_again": second.prefix_hits}
     try:
         Engine(server)
         engine = "takes it"
     except ValueError:
         engine = "refuses it"
-    return {"engine": engine, "shared": server.prefix_hits,
-            "drawn": {str(index): {"tokens": generation.tokens[0].tolist(),
-                                   "length": int(generation.lengths[0])}
-                      for index, generation in drawn}}
+    return {"engine": engine, **found}
 
 
 def mode_lone_store(args) -> dict:
@@ -107,11 +142,69 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories)}
 
 
-MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store}
+def mode_moved(args) -> dict:
+    """Arrays over one half of each process's devices moved onto a mesh of the other half
+    (`serving_moves.moved`): by the first process alone those of which each process holds what the move
+    places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
+    axes exchanged. The first process alone lands a host array over the pool too, as a reload and a task's
+    weights do. Records of each whether its shards here lie as asked, in the default layout, and hold their
+    parts."""
+    import jax
+    import numpy as np
+    from jax.experimental.layout import Format, Layout
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.inference.engine import reloaded
+    from dew.inference.serving_moves import moved
+    from dew.inference.tasks import held
+
+    source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
+                      for devices in halves())
+    values = np.arange(48, dtype=np.float32).reshape(8, 6)
+    rows = P(("process", "device"))
+    moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
+             "parts joined": (rows, P("process"), "device"),
+             "parts cut and joined": (P("process", "device"), rows, "device"),
+             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
+             "laid by columns": (rows, rows, "device")}
+
+    def axes(array) -> tuple[int, ...] | None:
+        """The order `array`'s axes lie in, None where its device states none."""
+        layout = array.format.layout
+        return layout.major_to_minor if isinstance(layout, Layout) else None
+
+    found = {}
+    for name, (lies, asked, memory) in moves.items():
+        if jax.process_index() and name not in ("across processes", "laid by columns"):
+            continue
+        array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
+                                             lambda part: values[part])
+        if name == "laid by columns":
+            array = jax.device_put(array, Format(Layout((1, 0)), array.sharding))
+            assert axes(array) == (1, 0)
+        placement = NamedSharding(target, asked, memory_kind=memory)
+        (arrived,) = moved([array], placement, phase=name)
+        found[name] = arrived.sharding == placement and all(
+            axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
+            for shard in arrived.addressable_shards)
+    if not jax.process_index():
+        split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows),
+                                             lambda part: values[part])
+        landed = {"reloaded from the host": reloaded({"table": values * 2}, {"table": split})["table"],
+                  "held beside a mesh's": held({"split": split, "host": values * 2})["host"]}
+        for name, leaf in landed.items():
+            found[name] = leaf.sharding.device_set == split.sharding.device_set and all(
+                np.array_equal(shard.data, 2 * values[shard.index]) for shard in leaf.addressable_shards)
+    return found
+
+
+MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store, "moved": mode_moved}
 
 
 if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--paged", action="store_true")
     parser.add_argument("--interleaved", action="store_true")
+    parser.add_argument("--prefill", action="store_true")
+    parser.add_argument("--store", action="store_true")
     serve_mode(MODES, parser.parse_args())
