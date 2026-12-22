@@ -201,7 +201,7 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     # A run held wholly as rows of its host bank, no bank of its own (a teacher sharing every leaf of one of
     # its layers): it stages as its bank does, a scan a layer fewer than the run's layers.
     banks = flatten_dict(on_host["params"][run])
-    (count,) = {bank.shape[0] for bank in banks.values()}
+    (count,) = {np.shape(bank)[0] for bank in banks.values()}
     whole = {**on_host, "params": {name: tree for name, tree in on_host["params"].items() if name != run},
              LAYER_ROWS: {run: {"params": rowed([unflatten_dict({path: BankRow(bank, (at,))
                                                                  for path, bank in banks.items()})
@@ -227,14 +227,14 @@ def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
                                                                   sharding=whole)).compile()
 
 
-@pytest.mark.parametrize("trainable", [lambda path: "norm" not in path[-2],
-                                       lambda path: "layers_0" not in path], ids=["its norms", "a layer whole"])
-def test_a_hosted_looped_teacher_sharing_its_students_rows_steps_as_one_sharing_none(trainable):
+@pytest.mark.parametrize("sharing", ["a run's row", "a run's rows whole"])
+def test_a_hosted_looped_teacher_sharing_its_students_rows_steps_as_one_sharing_none(sharing):
     """A run whose CPU owns its variables over scanned stacks, its teacher a loop passing messages (each later
     pass reading the bank of block summaries the pass before left), its student sharing frozen rows with it:
-    every norm, its run's banks kept beside them, or one layer whole, its run then held wholly as rows. It
+    one layer whole, its run then held wholly as rows, or every norm, its run's banks kept beside them. It
     steps as the run sharing none, which runs too (a forward fetching its layers refused a looped pass, and
     a teacher's run held as rows reached that refusal once its rows no longer sent every run to the scan)."""
+    trainable, _ = SHARING[sharing]
     looped = MODEL.clone(loop=Loop(2, step_norm=False, messages=CrossPass(block_size=1, rank=4)))
     teaching = nn.unbox(looped.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
     shared = tuple(sorted(leaves_by_path(freeze(drawn(), trainable)[FROZEN])))
