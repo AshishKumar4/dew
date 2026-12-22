@@ -789,6 +789,13 @@ class Decide(SavedRunTask, InItsForm):
         return format_unstated(head.release_format, backbone)
 
     @classmethod
+    def source_kind(cls, run: SavedRun) -> "type[PretrainedDecision]":
+        """A decision task's bundle (`ReleasedTask.source_kind`)."""
+        from dew.decision.sources import PretrainedDecision
+
+        return PretrainedDecision
+
+    @classmethod
     def source_of(cls, run: SavedRun, *, mesh: "MeshSpec | Mesh | None", layout: "Placement | None",
                   dtype: DTypeLike | None, param_dtype: DTypeLike | None,
                   on_host: bool) -> "PretrainedDecision":
