@@ -549,12 +549,12 @@ def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: 
 
 def _scan_reads(module) -> bool:
     """Only resident banks with no stochastic layer or intercepted read can scan the same body."""
-    from ..host_memory import on_host
+    from ..host_memory import fetched_with_layers
     from .decoder_stages import scanned
 
     return (scanned() and not module.is_initializing() and not module.provides
             and not module.drops_masks and not adapter_dropout()
-            and not on_host(module.variables.get("params", {}))
+            and not fetched_with_layers(module.variables.get("params", {}), module.path)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 

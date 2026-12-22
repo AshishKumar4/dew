@@ -75,7 +75,7 @@ from dew.interop.sources import SourceReference
 from dew.interop.weights import Storage, decoding_storage
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store
-from dew.nn.host_memory import on_host
+from dew.nn.host_memory import fetched_with_layers
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
@@ -1735,8 +1735,9 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     server reloaded with a caller's layers stacks banks of its own (`Server.reload`), beside a task's that a
     caller keeps. A store
     that holds its runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split
-    for training (`projections.training_split`) and a store any of whose leaves its layout keeps in host
-    memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and
+    for training (`projections.training_split`) and a store any of whose layers its layout keeps in host
+    memory (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied (a
+    lookup table kept there, whose rows alone its layer reads, leaves the rest packed and banked), and
     so is a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`). A
     split is read at its caller's precision, each call casting what it reads to the storage it decodes
     from, as a model casts its parameters to its compute dtype (row 14411: cast before, every policy
@@ -1745,7 +1746,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     if split or training_split(variables):
         return held(variables)
     stored = decoding_storage(model, variables)
-    if on_host(stored):
+    if fetched_with_layers(stored.get('params', {})):
         return held(stored)
     scanned = scanned_store(model, stored)
     if scanned is not stored:

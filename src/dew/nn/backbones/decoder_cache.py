@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from flax import linen as nn
 
-from ..host_memory import on_host
+from ..host_memory import fetched_with_layers
 from ..kv_cache import CacheSpec, stacked_spec
 from ..rope import LongRopeScaling
 from ..sharding import pipeline_stages
@@ -42,8 +42,8 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
         layers = [spec for (first, count), shapes in zip(layout.groups, model.layer_shapes(), strict=True)
                   for spec in [model.layers[first].clone(parent=None).bind(shapes).cache_spec(rows)] * count]
     else:
-        if decoder_stages.scanned() and pipeline_stages() == 1 and "streaming" not in storage and not on_host(
-                storage.get("params", {})):
+        if (decoder_stages.scanned() and pipeline_stages() == 1 and "streaming" not in storage
+                and not fetched_with_layers(storage.get("params", {}), model.path)):
             layout = decoder_stages.resident_view(model)
         else:
             layout = StackView.plain(0, model.num_layers)

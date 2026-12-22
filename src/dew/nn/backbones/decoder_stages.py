@@ -18,7 +18,7 @@ from dew.mesh import LayoutRefused
 
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
-from ..host_memory import on_host
+from ..host_memory import fetched_with_layers
 from ..hyper_connections import Carried
 from ..precision import at_least_fp32
 from ..sharding import pipeline_stages, stage_sites
@@ -198,7 +198,8 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
     held = decoder.variables.get('cache', {})
     opening = (decode and 'cache' not in (*view.banked, *view.staged, *formed)
                and decoder.is_mutable_collection('cache') and not _fetched(decoder, None)
-               and not on_host(decoder.variables.get('params', {})) and not captures_any_method(decoder)
+               and not fetched_with_layers(decoder.variables.get('params', {}), decoder.path)
+               and not captures_any_method(decoder)
                and not view.holds(held) and not view.formed(held))
     return (*view.banked, *formed, *(('cache',) if opening else ()))
 
@@ -369,7 +370,7 @@ def resident_view(decoder: CausalTransformer, span: tuple[int, int] | None = Non
     """Read a whole scan plan or the runs belonging to this span. Only resident layers can
     share a periodic body. A layer provider ends its run to publish to the next layer."""
     periodic = (scanned() and not banked and not decoder.provides and 'streaming' not in decoder.variables
-                and not on_host(decoder.variables.get("params", {})))
+                and not fetched_with_layers(decoder.variables.get("params", {}), decoder.path))
     parts = decoder.loop_spans()
     if span is not None:
         parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts

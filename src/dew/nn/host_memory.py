@@ -1,7 +1,7 @@
 """Arrays a program keeps in host memory (`jax.memory.Space.Host`) and brings to the device as it reads them:
 a scanned stack's banks of read-only layers a layout places on the host (`dew.nn.backbones.decoder_stack`)
 and an offloaded cache's keys and values (`dew.nn.kv_cache.KVCache.offloaded`), a layer or a page at a time,
-written back where they lie.
+written back where they lie; and a lookup table a layer reads by its rows, those rows alone (`rows_at`).
 
 The one owner of that movement. Each copy keeps the bank's axis on the host and reshapes only in device
 memory: TPU host tiles cannot in general be bitcast to another rank, and at a constant index XLA:GPU folds a
@@ -21,6 +21,7 @@ import numpy as np
 from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.dtypes import float0
+from jax.experimental.compute_on import compute_on
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew.mesh import explicit_placement
@@ -35,6 +36,30 @@ inside another (`dew.nn.kernels.options._Structure`)."""
 def on_host(tree) -> bool:
     """Whether any leaf of `tree` sits in host memory."""
     return any(jax.typeof(leaf).memory_space is jax.memory.Space.Host for leaf in jax.tree.leaves(tree))
+
+
+def fetched_with_layers(params, path: Sequence[str] = ()) -> bool:
+    """Whether a stack brings any of `params`, the parameters of the module at `path`, to the device with
+    their layer: any in host memory but a table its module looks rows up in (`_looked_up`)."""
+    return any(on_host(leaf) and not _looked_up(at, leaf, path)
+               for at, leaf in jax.tree_util.tree_leaves_with_path(params))
+
+
+def _looked_up(at: tuple, leaf: jax.Array, path: Sequence[str]) -> bool:
+    """Whether `leaf`, at `at` of the parameters of the module at `path`, is a table read by its rows
+    (`dew.nn.sharding.looked_up`), which stays in host memory and sends those rows alone (`rows_at`)."""
+    from .sharding import looked_up
+
+    names = (str(getattr(entry, "key", getattr(entry, "name", entry))) for entry in at)
+    return looked_up(("params", *path, *names), leaf.ndim)
+
+
+def fetched_layer(variables, path: Sequence[str] = ()):
+    """The read-only `variables` of the layer at `path` in device memory (`fetched`), but its tables read by
+    their rows, each where it lies (`_looked_up`)."""
+    return {collection: jax.tree_util.tree_map_with_path(
+        lambda at, leaf: leaf if on_host(leaf) and _looked_up(at, leaf, path) else fetched(leaf), tree)
+        if collection == "params" else fetched(tree) for collection, tree in variables.items()}
 
 
 def fetched(tree):
@@ -87,6 +112,21 @@ def fetched_at(tree, index: Index | tuple[Index, ...], axis: int | tuple[int, ..
         return jax.lax.squeeze(fetched(jax.lax.dynamic_slice(leaf, starts, sizes)), held)
 
     return jax.tree.map(entry, tree)
+
+
+def rows_at(table: jax.Array, ids: jax.Array) -> jax.Array:
+    """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
+    table in device memory by a gather there; one in host memory by the host's own gather of those rows
+    (`compute_on`), its ids sent to the host and the rows alone brought back, the copy issued and not waited
+    for, as `fetched`'s is."""
+    def taken(table: jax.Array, ids: jax.Array) -> jax.Array:
+        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0)
+
+    if not on_host(table):
+        return taken(table, ids)
+    host = jax.memory.Space.Host
+    gathered = compute_on(taken, compute_type="device_host", out_memory_spaces=host)
+    return fetched(gathered(table, jax.device_put(ids, host)))
 
 
 def placed_like(leaf: jax.Array, value: jax.Array) -> jax.Array:

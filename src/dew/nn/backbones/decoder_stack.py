@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import fetched, fetched_at, on_host
+from ..host_memory import fetched, fetched_at, fetched_layer, fetched_with_layers, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -1240,7 +1240,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
     fetching = not periodic and (
-        streaming or banked or any(on_host(run.variables.get('params', {})) for run in runs))
+        streaming or banked or any(
+            fetched_with_layers(run.variables.get('params', {}), run.path) for run in runs))
     if not fetching or train:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
@@ -1275,7 +1276,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         _, banks, _, reader, _, _ = stored[index]
         if reader is not None:
             return reader.fetch(0, dependency)
-        return fetched(banks) if groups[index][1] == 1 else fetched_at(banks, 0)
+        return fetched_layer(banks, stored[index][0].path) if groups[index][1] == 1 else fetched_at(banks, 0)
 
     probed: list[tuple[LayerSpec, list[str]]] = []
     staged = first_of(0, x)
