@@ -321,14 +321,12 @@ class FitPlan:
     def falls(every: Cadence | str | datetime.timedelta, step: int,
               counts: Mapping[str, tuple[int, int]] | None = None, *,
               checkpoint_due: bool = False) -> bool:
-        """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the committed updates
-        `counts` holds), a counted clock (`Counted`), or `eval_every='checkpoint'` falls on `step`; a duration
-        or none never does here."""
+        """Whether a cadence of steps (`int`), an explicit step list (`AtSteps`, on the clock `counts` holds
+        the step's count of: its committed updates or its steps), a counted clock (`Counted`), or
+        `eval_every='checkpoint'` falls on `step`; a duration or none never does here."""
         if every == EVAL_AT_CHECKPOINT:
             return checkpoint_due
-        if isinstance(every, AtSteps):
-            return every.due({**(counts or {}), "steps": (step, step - 1)})
-        if isinstance(every, Counted):
+        if isinstance(every, AtSteps | Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
 
