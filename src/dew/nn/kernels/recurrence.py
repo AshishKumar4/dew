@@ -936,19 +936,74 @@ def _joined(rows: Step, parameters: Step) -> Step:
                                         if field.metadata != ROW})
 
 
+def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
+    """Whether `step` maps directly onto `rime.recurrence_step`."""
+    from dew._rime import composites
+
+    return (composites.rime_composites_supported()
+            and hooks.conv is None and hooks.output is None
+            and hooks.reads == 'after' and not hooks.own_weight and hooks.erase == 'tied'
+            and not hooks.value_decay and hooks.ranks == 1 and hooks.turns == 0
+            and hooks.substeps == 1 and hooks.coupled is None
+            and hooks.decay in ('none', 'scalar', 'vector')
+            and (hooks.delta or not hooks.gated_write)
+            and operands.state.dtype == jnp.float32
+            and operands.value is not None
+            and operands.value.dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
+
+
+def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
+    """Run one shard's decode step through `rime.recurrence_step`."""
+    from dew._rime import composites
+
+    given = read(hooks, local_operands)
+    val_leaf = local_operands.value
+    assert val_leaf is not None
+    io_dtype = val_leaf.dtype
+    work = jnp.float32
+    query, key, value, _ = _prologue(hooks, given, work)
+    log_g, beta = log_gates(hooks, given, work, local_operands.active)
+    step_dtype = work if (hooks.l2norm or hooks.scale is not None) else io_dtype
+    decay_tag = ("none" if hooks.decay == "none"
+                 else "per_head" if hooks.decay == "scalar" else "per_key_dim")
+    extra: list[jax.Array] = []
+    if log_g is not None:
+        # `rime.recurrence_step` takes base-2 log decay (`ex2.approx.f32`).
+        extra.append((log_g * jnp.float32(1.0 / math.log(2.0))).astype(jnp.float32))
+    if hooks.delta and beta is not None:
+        extra.append(beta.astype(jnp.float32))
+    if hooks.skip:
+        extra.append(given["skip"].astype(jnp.float32))
+    accurate = generation.numerics().forms == "accurate"
+    out, state_out = composites.recurrence_step(
+        query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
+        local_operands.state, *extra, decay=decay_tag, delta_rule=hooks.delta,
+        has_skip=hooks.skip, has_state_in=True, has_state_out=True, accurate=accurate)
+    if local_operands.active is not None:
+        active = jnp.asarray(local_operands.active, bool)
+        state_out = jnp.where(active.reshape(-1, *([1] * (state_out.ndim - 1))), state_out,
+                              local_operands.state)
+        out = jnp.where(active[:, None, None], out, jnp.zeros((), out.dtype))
+    return out.astype(io_dtype if dtype is None else dtype), None, state_out
+
+
 def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False):
-    """`step`'s launch on its operands, or over `tokens` `steps`': the recurrence template's decode step on
-    Mosaic GPU (`templates.recurrence.step`), interpreted off a GPU, on each shard of the rows
-    (`manual_map`): a launch left to the partitioner gathers its operands to every device; a one-tap conv's
-    token taken as a scale first."""
+    """`step`'s launch on its operands, or over `tokens` `steps`': `rime.recurrence_step` where
+    eligible for a single token, else the recurrence template on Mosaic GPU
+    (`templates.recurrence.step`), interpreted off a GPU, on each shard of the rows (`manual_map`):
+    a launch left to the partitioner gathers its operands to every device; a one-tap conv's token
+    taken as a scale first."""
     from .templates.recurrence import mainloop, step as template
 
     given = read(hooks, operands)
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype)
-    family, interpret = mainloop.issued(jnp.float32)
-    launch = functools.partial(template.steps if tokens else template.step, hooks, dtype=dtype,
-                               family=family, interpret=interpret)
+    if not tokens and _rime_step_eligible(hooks, operands):
+        launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
+    else:
+        family, interpret = mainloop.issued(jnp.float32)
+        launch = functools.partial(template.steps if tokens else template.step, hooks, dtype=dtype,
+                                   family=family, interpret=interpret)
     batch, heads, _, width = operands.state.shape
     rows, _ = grouped_heads((batch, 1, heads, width), 1)
     names = [field.name for field in dataclasses.fields(Step) if getattr(operands, field.name) is not None]
