@@ -17,6 +17,7 @@ from dew.collective import collective_host
 from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Entry, Kind, PrefixStore
 from dew.mesh import batch_axes
+from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
 
@@ -64,11 +65,14 @@ def row_groups(mesh: Mesh | None) -> int:
 
 
 def on_mesh(variables: Variables, mesh: Mesh) -> Variables:
-    """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept: a copy of a
-    server's weights on its prefill mesh. A leaf on one device is replicated."""
-    return moved(variables, lambda leaf: NamedSharding(
-        mesh, leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()),
-        phase="weights to the prefill mesh")
+    """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept, and one in host
+    memory (a lookup table its layout keeps there) in that mesh's: a copy of a server's weights on its prefill
+    mesh. A leaf on one device is replicated."""
+    def there(leaf: jax.Array) -> NamedSharding:
+        spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
+        return NamedSharding(mesh, spec, memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
+
+    return moved(variables, there, phase="weights to the prefill mesh")
 
 
 def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
