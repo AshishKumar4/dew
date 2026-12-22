@@ -134,8 +134,10 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert tpu_elig["cpu_eligible"] == [] and tpu_elig["device_only"] == [f"{mix_file}::test_skip_tpu"]
     assert tpu_elig["skipped_nodes"] == [f"{mix_file}::test_skip_tpu"]
     elig_path.unlink()
+    # A targeted run takes an installed plugin's option too, as a drawn test's replay does (row 19547).
     assert ci.running.targeted(
-        "3.12", ["--junitprefix=custom", f"{mix_file}::test_param"], tmp_path / "targeted-param.xml",
+        "3.12", ["--junitprefix=custom", "--hypothesis-seed=0", f"{mix_file}::test_param"],
+        tmp_path / "targeted-param.xml",
     ) == 0
     param_elig = json.loads(elig_path.read_text())
     assert param_elig["cpu_eligible"] == [f"{mix_file}::test_param[1]", f"{mix_file}::test_param[8]"]
