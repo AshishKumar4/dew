@@ -292,18 +292,24 @@ def unpermute(weight: Stored, heads: int) -> Stored:
 
 
 def _held(tensor: ReaderTensor, *, values: bool) -> Stored:
-    """One tensor in HF layout, its `values` or its shape and dtype alone (`Unread`), none of its bytes read:
-    float storage as stored, a block format as gguf-py dequantizes it, refused either way where it cannot."""
-    from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, dequantize
+    """One tensor in HF layout, its `values` or its shape and dtype alone (`Unread`), no byte read or decoded:
+    float storage as stored, a block format in float32, what gguf-py dequantizes each to. A storage gguf-py
+    holds no codec of, a class of `gguf.quants` by its name (an integer's, a double's), is refused either
+    way."""
+    from gguf import GGMLQuantizationType, dequantize, quants
 
     kind, shape = tensor.tensor_type, tuple(reversed(tensor.shape.tolist()))
     if kind in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
         stored = tensor.data
     elif kind == GGMLQuantizationType.BF16:
         stored = tensor.data.view(ml_dtypes.bfloat16)
+    elif not hasattr(quants, kind.name):
+        raise ValueError(f"GGUF tensor {tensor.name!r} is stored as {kind.name}, which gguf-py does not "
+                         "decode")
+    elif values:
+        stored = dequantize(tensor.data, kind)
     else:
-        # Without values, one block of zeros in the tensor's place.
-        stored = dequantize(tensor.data if values else np.zeros(GGML_QUANT_SIZES[kind][1], np.uint8), kind)
+        return Unread(shape, np.float32)
     return stored.reshape(shape) if values else Unread(shape, stored.dtype)
 
 
@@ -323,9 +329,9 @@ def read(path: str | os.PathLike[str], header: Header | None = None) -> File:
 
 
 def described(stream: IO[bytes]) -> Header:
-    """What the GGUF file a seekable `stream` holds states, as `read` reads it, no byte of a tensor's values
-    fetched: gguf-py maps a file, so its header (`_header`) is laid in a sparse one of its size, unmapped
-    before it is deleted, as Windows and NFS ask."""
+    """What the GGUF file a seekable `stream` holds states, as `read` reads it, nothing asked of the stream
+    past the header, so no more fetched than the buffer it ends in: gguf-py maps a file, so its header
+    (`_header`) is laid in a sparse one of its size, unmapped before it is deleted, as Windows and NFS ask."""
     _refuse_uninstalled()
     from gguf import GGUFReader
 

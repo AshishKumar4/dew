@@ -24,6 +24,7 @@ from dew.interop.composite import CompositeSource, HeadComponent, NativeComponen
 from dew.interop.layouts import parameter_at
 from dew.interop.pretrained import Pretrained
 from dew.interop.releases import ReleasePlan, writable
+from dew.interop.saved_sources import another_kind, saved_source
 from dew.lora import FACTORS
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.sharding import drawn_axes
@@ -46,7 +47,6 @@ if TYPE_CHECKING:
 
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.inference.tasks import SavedRun
-    from dew.interop.pretrained import RecordedBundle
 
 
 def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
@@ -153,14 +153,16 @@ class PretrainedDecision(Pretrained):
         return Decide.of(self.packed())
 
     @classmethod
-    def from_recorded(cls, run: "SavedRun", laid: "RecordedBundle | None", *, ema: bool | None,
-                      mesh: "MeshSpec | Mesh | None", layout: "Placement | None", dtype: "DTypeLike | None",
-                      param_dtype: "DTypeLike | None", on_host: bool) -> Self:
+    def from_saved(cls, run: "SavedRun", *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
+                   layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
+                   param_dtype: "DTypeLike | None" = None, on_host: bool = False) -> Self:
         """The bundle of the task a decision run's step holds (its own `from_saved`, `of`): its head, layout,
-        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). The
-        task builds its own model (`laid` None)."""
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`). A run
+        of another task is refused before its weights are read, naming the kind it is (`saved_source`)."""
         task = run.objective.saved_task
-        assert task is not None and issubclass(task, Decide), "a decision run's (`Decide.source`)"
+        if task is None or not issubclass(task, Decide):
+            found = saved_source(run, Pretrained, run.directory, "from_run").kind
+            raise another_kind(found, cls, run.directory, "from_run")
         return cls.of(run.formed(task.from_saved(
             run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host)))
 

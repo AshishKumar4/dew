@@ -80,6 +80,7 @@ from dew.interop.routes import (
 )
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, tensor_specs
 from dew.interop.saved_sources import (
+    RunModel,
     RunPipeline,
     another_kind,
     native_release,
@@ -394,16 +395,18 @@ class Pretrained(decoders.ReleaseRecord):
         layout's reason (row 4785); so too a block decoder its published config does not hold (a subclass
         of DiffusionGemma, `diffusion_gemma.published_config`, row 15974). The kind it is (`saved_source`), a
         decision run's among them, builds it; another than this one is refused before a weight is read."""
-        found = saved_source(run, cls, str(run.directory), "from_run", dtype)
-        return found.kind.from_recorded(run, found.laid, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-                                        param_dtype=param_dtype, on_host=on_host)
+        found = saved_source(run, cls, str(run.directory), "from_run", dtype=dtype)
+        if found.built is None and found.kind is cls:
+            # Its task names this kind, which has no loader of its own: its model's.
+            found = found._replace(built=RunModel.of(run, dtype))
+        return found.loaded(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
+                            on_host=on_host)
 
     @classmethod
-    def from_recorded(cls, run: SavedRun, laid: RecordedBundle | None, *, ema: bool | None,
-                      mesh: MeshSpec | Mesh | None, layout: Layout | None, dtype: DTypeLike | None,
-                      param_dtype: DTypeLike | None, on_host: bool) -> Self:
-        """`run`'s checkpoint as this kind, the one its record names (`saved_source`), over the model and the
-        layout that reading its record built (`laid`), which hold `dtype` already."""
+    def from_built(cls, built: RunModel, *, ema: bool | None, mesh: MeshSpec | Mesh | None,
+                   layout: Layout | None, param_dtype: DTypeLike | None, on_host: bool) -> Self:
+        """The checkpoint of a run whose record names this kind (`saved_source`), over its model as reading
+        the record built it, computing in the load's dtype already."""
         from dew.data.text import ByteTokenizer, tokenizer_for
         from dew.inference.tasks import (
             BlockSettings,
@@ -413,8 +416,7 @@ class Pretrained(decoders.ReleaseRecord):
             saved_settings,
         )
 
-        assert laid is not None, "a model's bundle (`recorded_bundle`)"
-        model, model_config = laid.model, laid.config
+        run, model, model_config, laid = built.run, built.model, built.config, built.bundle
         # Restored where `mesh` and `layout` place them, sharded as a run's own load is, or into host arrays.
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
         # The run's task as its loader reads it (`saved_settings`): its policy, budget, pad and
@@ -443,7 +445,8 @@ class Pretrained(decoders.ReleaseRecord):
 
             decoder = laid.decoder
             crossing = decoder.cross_attention is not None
-            stated = source_layout(decoder.with_cross_attention(None) if crossing else decoder)
+            plain = decoder.with_cross_attention(None) if crossing else decoder
+            stated = built.layout if plain is model else source_layout(plain)
             if isinstance(stated, Unwritable):
                 # No family's layout writes it (a wrapper's or a decoder's alike): the run's own model,
                 # in Dew's layout, which a run starts from and whose export states the layout's reason.
@@ -1320,26 +1323,21 @@ class _Options:
 
 
 class RecordedBundle(NamedTuple):
-    """The bundle a saved run's model loads as (`recorded_bundle`), its record's config and the model it
-    builds, and that model as the bundle holds it."""
+    """The bundle a saved run's model loads as (`recorded_bundle`), and the model as that bundle holds it."""
 
     kind: type[PretrainedDecoder | PretrainedMaskedDecoder | PretrainedBlockDecoder]
-    config: ModelConfig
-    model: nn.Module
     decoder: CausalTransformer | MultimodalTransformer | None
     block: DiffusionGemma | None
 
 
-def recorded_bundle(run: SavedRun, dtype: DTypeLike | None) -> RecordedBundle:
-    """The bundle a saved `run`'s model, computing in `dtype` where given, loads as, off the run's record
-    alone: a wrapper or a decoder as its record builds it (`from_record`, which witnesses the class; a
-    subclass of either, an adapter's or a quantization's class over one, is one too), a masked run's its own;
-    or a block decoder, a subclass of DiffusionGemma among them. Any other model is refused."""
-    from dew.inference.tasks import BlockSettings, MaskedSettings, saved_model
+def recorded_bundle(run: SavedRun, model: nn.Module) -> RecordedBundle:
+    """The bundle a saved `run` of `model` loads as, off the run's record alone: a wrapper or a decoder as its
+    record builds it (`from_record`, which witnesses the class; a subclass of either, an adapter's or a
+    quantization's class over one, is one too), a masked run's its own; or a block decoder, a subclass of
+    DiffusionGemma among them. Any other model is refused."""
+    from dew.inference.tasks import BlockSettings, MaskedSettings
 
     declared = run.objective.settings
-    config = saved_model(run.record, dtype)
-    model = config.build()
     try:
         laid = from_record(MultimodalTransformer if isinstance(model, MediaWrapper) else CausalTransformer,
                            model)
@@ -1349,14 +1347,14 @@ def recorded_bundle(run: SavedRun, dtype: DTypeLike | None) -> RecordedBundle:
         except ValueError as error:
             raise TypeError(f"{type(model).__name__} has no maintained exported bundle layout, neither a "
                             f"decoder ({unlaid}) nor a block decoder ({error}); load diffusion runs with "
-                            "TextToImage.from_run") from error
+                            "TextToImage.from_run, and a release that is its model alone with dew.pipeline"
+                            ) from error
         if declared is None or not issubclass(declared, BlockSettings):
             raise TypeError(f"a {type(model).__name__} run of {run.objective.__name__} records no block "
                             "process to export") from unlaid
-        return RecordedBundle(PretrainedBlockDecoder, config, model, None, block)
+        return RecordedBundle(PretrainedBlockDecoder, None, block)
     masked = declared is not None and issubclass(declared, MaskedSettings)
-    kind = PretrainedMaskedDecoder if masked else PretrainedDecoder
-    return RecordedBundle(kind, config, model, laid, None)
+    return RecordedBundle(PretrainedMaskedDecoder if masked else PretrainedDecoder, laid, None)
 
 
 def _text_generation(loaded: Pretrained, sampling: Sampling | None) -> TextGeneration:

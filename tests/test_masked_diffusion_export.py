@@ -173,3 +173,20 @@ def test_a_masked_run_of_a_family_stating_no_mask_loads_as_its_release_reads(nam
         PretrainedMaskedDecoder.load(tmp_path / "run")
     assert not (tmp_path / "cache" / "dew" / RELEASES).exists()
     assert isinstance(PretrainedDecoder.load(tmp_path / "run"), PretrainedDecoder)
+
+
+def test_a_model_runs_release_is_the_kind_its_run_loads_as(tmp_path):
+    """The native release of a run saved as its model alone (`dew.inference.models.SavedModel`) loads as the
+    kind its run does, though its family's layout, which it is not written in, reads this decoder as a masked
+    one: so an export asked for as either kind is refused, or not, before it is written."""
+    from dew.inference.tasks import SavedRun
+    from dew.interop import PretrainedDecoder
+    from dew.interop.saved_sources import saved_source
+    from dew.registry import ModelConfig, to_record
+
+    model = Pretrained.load(FIXTURES / "llada-tiny", dtype="float32").model
+    run = SavedRun.declared(str(tmp_path), {
+        "objective": "jepa", "model": to_record(ModelConfig.from_model(model), ModelConfig)}, 1)
+    asked = [saved_source(run, Pretrained, tmp_path, "load", released=released).kind
+             for released in (False, True)]
+    assert asked == [PretrainedDecoder, PretrainedDecoder]

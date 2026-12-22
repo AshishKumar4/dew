@@ -8,6 +8,7 @@ from pathlib import Path
 
 import ml_dtypes
 import numpy as np
+import pytest
 from local_hub import LocalHub, hub_environment
 from safetensors.numpy import save_file
 
@@ -58,7 +59,9 @@ def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
     """Packed weights, or an extension over a layer or a head the model lacks, are refused of a GGUF file on
     the Hub by its header's ranges, its tensors left there, and a load without weights reads their shapes and
     dtypes and the file's tokenizer off the same (row 19530: it fetched the file); a load it serves fetches
-    it, and reads the model and the weights the file read off this disk holds."""
+    it, and reads the model and the weights the file read off this disk holds. The file's tensors start a
+    whole read of the stream (`SourceReference.streamed`) past its first byte, so no range the header is read
+    by reaches them (row 19552: the first held every tensor)."""
     import gguf
     import jax
     from test_gguf import hf_tensors, write_gguf
@@ -66,19 +69,20 @@ def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
     from dew.interop import Pretrained
 
     file, rng = tmp_path / "model.gguf", np.random.default_rng(0)
-    write_gguf(file, "llama", gguf.GGMLQuantizationType.Q8_0, hf_tensors("llama", rng), rng)
-    with file.open("ab") as stream:
-        stream.truncate(file.stat().st_size + (8 << 20))
+    write_gguf(file, "llama", gguf.GGMLQuantizationType.Q8_0, hf_tensors("llama", rng), rng,
+               alignment=1 << 20)
+    tensors_start = gguf.GGUFReader(file).data_offset
     selected = {"gguf_file": file.name}
     with LocalHub({"local/gguf": {file.name: file}}) as hub:
         refused(hub, "local/gguf", tmp_path, {**selected, "packed_weights": True},
                 {**selected, "dex": [[64, [0]]]}, {**selected, "dex": [[0, [64]]]})
-        read = hub.sent("local/gguf", file.name)
-        assert read and all(served.asked is not None for served in read), read
-        assert sum(served.sent for served in read) < file.stat().st_size / 2
         done = subprocess.run([sys.executable, "-c", LOADED, "local/gguf", file.name, str(tmp_path / "out")],
                               capture_output=True, text=True, env=hub_environment(hub, tmp_path), check=False)
         assert done.returncode == 0, done.stderr[-3000:]
+        *headers, whole = [served.asked for served in hub.sent("local/gguf", file.name)]
+    # The load with weights fetched the file, last; every request before it read the header.
+    assert whole is None and headers
+    assert all(asked is not None and asked[1] <= tensors_start for asked in headers), (headers, tensors_start)
     held = Pretrained.load(tmp_path, gguf_file=file.name, dtype="float32")
     with np.load(tmp_path / "out.npz") as fetched:
         leaves = jax.tree.leaves(held.variables)
@@ -87,11 +91,12 @@ def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
             np.testing.assert_array_equal(fetched[name], leaf)
 
 
-def test_a_gguf_headers_shapes_are_its_tensors(tmp_path):
+def test_a_gguf_headers_shapes_are_its_tensors(tmp_path, monkeypatch):
     """Every tensor is stated by its file's header in the shape and dtype it loads in: in each storage
     llama.cpp writes, floats and blocks, and through what a load undoes of its converter's, Llama's row order,
-    Gemma's norm offset and an MoE's stacked experts. A header read off a stream leaves no file of its own
-    mapped, which Windows and NFS would not let it delete."""
+    Gemma's norm offset and an MoE's stacked experts. No codec runs for a header (row 19549), one read off a
+    stream leaves no file of its own mapped, which Windows and NFS would not let it delete, and a tensor in a
+    storage no codec decodes is refused by it."""
     import gguf
     from test_gguf import hf_tensors, stacked_experts, write_gguf
 
@@ -106,13 +111,19 @@ def test_a_gguf_headers_shapes_are_its_tensors(tmp_path):
                    if not (moe and ".mlp." in name)}
         write_gguf(path, architecture, gguf.GGMLQuantizationType[form], tensors, rng,
                    experts=stacked_experts(rng, shared=architecture == "qwen2moe") if moe else None)
-        with path.open("rb") as stream:
-            header = described(stream)
+        with path.open("rb") as stream, monkeypatch.context() as undecoded:
+            undecoded.setattr(gguf, "dequantize", None)
+            stated = described(stream).shapes()
         if sys.platform == "linux":
             assert "header.gguf" not in Path("/proc/self/maps").read_text()
         shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
-                          for tree in (header.shapes(), read(path).tensors()))
+                          for tree in (stated, read(path).tensors()))
         assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe
+    counted = tmp_path / "counted.gguf"
+    write_gguf(counted, "llama", gguf.GGMLQuantizationType.F32,
+               {"model.norm.weight": np.ones(4, np.int32)}, rng)
+    with counted.open("rb") as stream, pytest.raises(ValueError):
+        described(stream)
 
 
 LOADED = """

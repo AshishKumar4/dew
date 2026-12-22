@@ -41,9 +41,7 @@ if TYPE_CHECKING:
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.layouts import Unwritable
-    from dew.interop.pretrained import Pretrained
     from dew.interop.releases import ReleasePlan
-    from dew.interop.saved_sources import SavedSource
     from dew.interop.weights import Storage
     from dew.objectives.base import Objective, SavedTask
 
@@ -96,20 +94,6 @@ class SavedModel(SavedRunTask):
     def unstated(cls, run: SavedRun) -> Unwritable | None:
         """None: its own release states every model, its run's native release."""
         return None
-
-    @classmethod
-    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> SavedSource[Pretrained]:
-        """Its model's bundle, where one holds it (`recorded_bundle`: a decoder's); refused of any other, a
-        JEPA encoder's or a policy's, a model alone, which `dew.pipeline` loads (`from_pretrained`)."""
-        from dew.interop.pretrained import recorded_bundle
-        from dew.interop.saved_sources import SavedSource
-
-        try:
-            laid = recorded_bundle(run, dtype)
-        except TypeError as unheld:
-            raise ValueError(f"a {run.objective.__name__} run's release is its model, which dew.pipeline "
-                             "loads; a run starts from no such release") from unheld
-        return SavedSource(laid.kind, laid)
 
     @classmethod
     def from_pretrained(cls, directory: str | Path, *, mesh: MeshSpec | Mesh | None = None,

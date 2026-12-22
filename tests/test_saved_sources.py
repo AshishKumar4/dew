@@ -26,8 +26,9 @@ from dew.decision import Decide
 from dew.decision.config import DecisionRunConfig
 from dew.inference import TextToImage
 from dew.inference.tasks import SavedRun
-from dew.interop.pretrained import load_diffusion_source
-from dew.interop.saved_sources import export_run, released_run
+from dew.interop.pretrained import Pretrained, load_diffusion_source
+from dew.interop.releases import ReleasePlan
+from dew.interop.saved_sources import export_run, released_run, run_plan
 from dew.kernels import Kernels
 from dew.lora import LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -113,7 +114,6 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
     from dew.decision import Choice, Decide
     from dew.decision.formats import format_unstated
     from dew.inference.tasks import saved_model
-    from dew.interop import Pretrained
 
     root, first, source, state = native_release_run
     # The fixture's own cache, which its run and the run from it publish their release in.
@@ -260,7 +260,6 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
 
     from dew.config.lm import LMRunConfig
     from dew.inference.tasks import saved_model
-    from dew.interop import Pretrained
     from dew.interop.decoder_parts import ExportRefused
     from dew.interop.layouts import source_layout
 
@@ -273,8 +272,13 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     assert not source_layout(saved_model(SavedRun.pinned(str(source)).record, None).build())
-    loaded = Pretrained.load(str(source), max_seq_len=2 * SEQ)
-    assert loaded.model.max_seq_len == 2 * SEQ
+    builds, build = [], ModelConfig.build
+    with monkeypatch.context() as counted:
+        counted.setattr(ModelConfig, "build",
+                        lambda config, **derived: builds.append(config) or build(config, **derived))
+        loaded = Pretrained.load(str(source), max_seq_len=2 * SEQ)
+    # Built once to tell the run's kind and write its release, and once at the cache asked (row 19551).
+    assert loaded.model.max_seq_len == 2 * SEQ and len(builds) == 2
     # Asked no mesh, its weights lie on JAX's default device, as a family's load places them, not on
     # every device of a default mesh (ledger 4798).
     assert {frozenset(leaf.sharding.device_set) for leaf in jax.tree.leaves(loaded.variables)} == {
@@ -315,7 +319,6 @@ def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(
     adapter carried (row 15940: the export's check read the subclass's fields off the class its config
     builds and raised, and the native release's load took no decoder but the registered class itself)."""
     from dew.inference.tasks import saved_model
-    from dew.interop import Pretrained
     from dew.interop.decoder_parts import ExportRefused
     from dew.interop.layouts import source_layout
 
@@ -351,6 +354,39 @@ class Named(Decide):
         return dataclasses.replace(super().from_saved(run, **placing), named_encoder="named")
 
 
+class ReadByPlugin(Exception):
+    """A plugin's own bundle asked to read a run."""
+
+
+class PluginBundle(Pretrained):
+    """A plugin's kind of source, with a loader of its own."""
+
+    @classmethod
+    def from_saved(cls, run, **placing):
+        raise ReadByPlugin
+
+
+class PluginTask:
+    """A plugin's saved task: a release of its own (`plan`), and the bundle a run starts from it as."""
+
+    plan = ReleasePlan.__new__(ReleasePlan)
+
+    @classmethod
+    def from_saved(cls, run, **placing):
+        return cls()
+
+    @classmethod
+    def unstated(cls, run):
+        return None
+
+    def release_plan(self):
+        return self.plan
+
+    @classmethod
+    def source_kind(cls, run):
+        return PluginBundle
+
+
 @pytest.mark.shared_setup("native_release_run")
 def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(native_release_run, tmp_path,
                                                                                  monkeypatch):
@@ -362,12 +398,13 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     the subclass (row 16008: the release laid the backbone out without its loop and took it through the
     bundle of a family's layout, which refused the subclass, so no run continued it). The run itself reads as
     the same kind of source, built by its own task's reader, a subclass's among them, and is refused as
-    another kind before it exports."""
+    another kind before it exports. Under a plugin's task it is exported by that task's own plan and read by
+    the bundle that task names (row 19550: a renamed method left such a task a generic release)."""
     from dew.decision import DecisionObjective
     from dew.decision.sources import PretrainedDecision
     from dew.inference.models import ReleasedRun
     from dew.inference.tasks import saved_model
-    from dew.interop import Pretrained, PretrainedDecoder
+    from dew.interop import PretrainedDecoder
     from dew.interop.saved_sources import RELEASES
     from dew.nn.backbones.decoder_stack import Loop
     from dew.registry import to_record
@@ -381,6 +418,10 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     with monkeypatch.context() as patch:
         patch.setattr(DecisionObjective, "saved_task", Named)
         read_back = Pretrained.from_run(str(source))
+        patch.setattr(DecisionObjective, "saved_task", PluginTask)
+        assert run_plan(SavedRun.pinned(str(source))) is PluginTask.plan
+        with pytest.raises(ReadByPlugin):
+            Pretrained.from_run(str(source))
     assert isinstance(read_back, PretrainedDecision) and read_back.named_encoder == "named"
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     saved = SavedRun.pinned(str(source))
@@ -970,7 +1011,6 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
     without the loop; an adapter targeting the gate alone is refused, none of its targets left to train
     (#5449's confirm pass: the gate's binding refused the source, its other target trainable)."""
     from dew.config import _unlooped
-    from dew.interop import Pretrained
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -1072,7 +1112,6 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     from dew.config import REMOVED
     from dew.decision.sources import PretrainedDecision
     from dew.inference.tasks import saved_model
-    from dew.interop import Pretrained
     from dew.interop.decoder_parts import ExportRefused
     from dew.interop.layouts import Unwritable, source_layout
     from dew.nn.backbones.decoder_stack import Loop
@@ -1141,7 +1180,6 @@ def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkey
     looped model declares none of, refused it, as they refused the loaded model itself."""
     from flax.traverse_util import flatten_dict
 
-    from dew.interop import Pretrained
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
