@@ -1861,10 +1861,17 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
         server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4)
         (pool,) = paged_rows(server).pages
         opened = pool.count
-        for length, budget in ((40, 4), (SHARED_PAGES_FROM - 8, 24)):
-            for key in range(2):
-                server.submit(str(key + 1) * length, budget, key=key)
-            server.run()
+        for key in range(2):
+            server.submit(str(key + 1) * 40, 4, key=key)
+        server.run()
+        for key in range(2):
+            server.submit(str(key + 1) * (SHARED_PAGES_FROM - 8), 24, key=key)
+        # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
+        while server._ahead is None:
+            server.step()
+        _, _, compiled_ahead = server._ahead
+        compiled_ahead.result()
+        server.run()
         assert pool.count > opened
         with compiled_on_this_thread() as compiled:
             tickets = []
@@ -1905,25 +1912,28 @@ def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():
     ends = functools.partial(piece_end, 300, chunk=None, least=1, spans=[(30, 229)], kept=())
     whole, block = functools.partial(ends, 0), functools.partial(ends, 30)
     assert (cut_piece(whole, 0, whole(), 64), whole(cut=64)) == (64, 30)
-    assert (cut_piece(block, 30, block(), 64), block(cut=200)) == (200, 230)
+    assert (cut_piece(block, 30, block(cut=64), 64), block(cut=200)) == (200, 230)
     assert piece_end(300, 0, chunk=64, least=1, spans=[(30, 229)], kept=()) == 230
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_prepared_server_on_a_mesh_compiles_nothing_as_it_serves():
-    """A server whose rows split over two devices, prepared for its prompts: none of its steps compiles, the
-    program that makes an admission's keys among them, which reads the mesh it is called under."""
+@pytest.mark.parametrize("meshed", [False, True], ids=["one device", "two devices"])
+def test_a_prepared_server_compiles_nothing_wherever_its_requests_keys_lie(meshed):
+    """A server prepared for its prompts, on one device or its rows split over two, whose requests come with
+    keys on either device and with a seed, admitted together: none of its steps compiles, the program that
+    makes an admission's keys among them, and each request draws by its own."""
     from process_support import compiled_while
 
     lone = task(Sampling(temperature=0.0), capacity=64)
-    with boxed(decoder_axes(lone.model)):
-        split = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]),
-                                Layout(min_shard=1, tolerance=1.0)))
-    server = Server.from_task(split, slots=4, capacity=64)
+    served = lone
+    if meshed:
+        with boxed(decoder_axes(lone.model)):
+            served = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]),
+                                     Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(served, slots=4, capacity=64)
     server.prepare([len(prompt) for prompt in PROMPTS[:3]])
+    keys = [*(jax.device_put(jax.random.key(at), jax.devices()[at]) for at in range(2)), 2]
     with compiled_while(Server, "step") as compiled:
-        # A key may lie on any device, the server's rows on two.
-        keys = [jax.device_put(jax.random.key(0), jax.devices()[0]), 1, 2]
         tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
         server.run()
     assert not compiled, compiled

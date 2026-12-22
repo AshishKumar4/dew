@@ -917,8 +917,7 @@ class Server:
     @contextlib.contextmanager
     def _keying(self) -> Iterator[None]:
         """The context an admission's keys are made in (`row_keys`), as they are compiled ahead: the server's
-        own but for its mesh, as each process makes its rows' keys, of those that lie where requests put
-        them."""
+        own but for its mesh, as each process makes its own rows'."""
         with self._context(), jax.set_mesh(None):
             yield
 
@@ -1771,19 +1770,21 @@ class Server:
         # No bound, in a number every process says: more times over than tokens fill the server's cache.
         ample = float(self.slots * self.capacity)
 
-        def read() -> dict[str, Fit] | None:
+        def read() -> tuple[bool, dict[str, Fit]]:
+            # Asked before any program is: where no memory is stated, none is read or compiled to be judged.
+            if not stated([device_memory(device) for device in devices]):
+                return False, {}
             terms = {repr(size): self._terms(size) for size in sizes}
             resident = max((held[0] for held in terms.values() if held is not None), default=0)
             memory = [device_memory(device, resident) for device in devices]
-            if not stated(memory):
-                return None
-            return {name: Fit(times_over(devices, memory, held, ample), 0 if held is None else sum(held[1:]))
-                    for name, held in terms.items()}
+            return True, {name: Fit(times_over(devices, memory, held, ample),
+                                    0 if held is None else sum(held[1:])) for name, held in terms.items()}
 
-        said = self._agreed("the admissions' room", read, lambda held: None if held is None else {
-            name: list(fit) for name, fit in held.items()})[1]
-        if any(held is None for held in said):
+        every = self._agreed("the admissions' room", read, lambda held: [
+            held[0], {name: list(fit) for name, fit in held[1].items()}])[1]
+        if not all(bounded for bounded, _ in every):
             return None
+        said = [fits for _, fits in every]
         fits: dict[AdmittedSize, Fit] = {}
         # In one order on every process.
         for size in sorted(sizes):
@@ -2247,7 +2248,6 @@ class Server:
         count = share * len(self._local)
         held = {name: np.full((count, *field.shape), field.fill, field.dtype)
                 for name, field in self._carries(width, admitted.fields).items()}
-        keys: list[jax.Array | np.ndarray] = list(held["keys"])
         seeds = np.zeros((count,), np.int64)
         seeded = np.zeros((count,), bool)
         folds = np.zeros((count,), np.int32)
@@ -2263,7 +2263,7 @@ class Server:
             if isinstance(row.seed, int):
                 seeds[index], seeded[index] = row.seed, True
             else:
-                keys[index] = row.seed
+                held["keys"][index] = jax.device_get(row.seed)
             table = self.rows.table(row)
             held["tables"][index, :len(table)] = table
             if isinstance(self.rows, PagedRows) and not row.synced:
@@ -2294,7 +2294,8 @@ class Server:
             if final:
                 self.rows.prefilled(row)
         with self._keying():
-            named = {**held, "keys": row_keys(tuple(keys), seeds, seeded, folds, continuations, self.prng)}
+            named = {**held, "keys": row_keys(
+                held["keys"], seeds, seeded, folds, continuations, self.prng)}
         return admission_of(self._named(named), admitted.fields)
 
     @functools.cached_property
