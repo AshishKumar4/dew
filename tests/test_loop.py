@@ -940,8 +940,8 @@ def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
     stack's final norm, and over the whole stack, whose exit's norm is its step norm
     (`loop_window.window_taken`: one scan of every pass; row 16817). A count scoring its first pass's exit
     captures its fixed loop's: the skipped exit's zero is its switch's, where a zero formed by calling the
-    norm on zeros captured one more call. A capture of every method's output, whose helpers return no array, works for unrolled passes and is refused
-    under a scan, which cannot stack them."""
+    norm on zeros captured one more call. A capture of every method's output, whose helpers return no array,
+    works for unrolled passes and is refused under a scan, which cannot stack them."""
     ids = tokens(jax.random.key(1))
 
     def captured(loop: Loop, count: int | None = None, *, train: bool = True, capture=True):

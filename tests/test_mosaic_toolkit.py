@@ -227,9 +227,11 @@ def test_a_programs_register_split_holds_within_its_launch(target):
         with pytest.raises(ValueError):
             resources.role_registers((1, 1, 0.1, 0))
         ceiling, capped = resources.raise_ceiling(), set()
-        for consumers, reader in itertools.product((1, 2), range(steps.lowest, 129, steps.step)):
+        for consumers, reader in itertools.product((1, 2), range(steps.lowest, ceiling + 1, steps.step)):
             pool = resources.entry_registers(consumers + 2) * (consumers + 2)
             for lowered in (None, steps.lowest, 128):
+                if pool - reader - (lowered or 0) < (consumers + (lowered is None)) * steps.lowest:
+                    continue  # no split leaves each compute warpgroup setmaxnreg's least
                 budget = dq_reader_budget(mosaic_sm90.WGMMA, consumers, 64, 64, reader, lowered)
                 *compute, held, floor = resources.role_registers(
                     (*(1,) * consumers, budget.weight, 0), floor=budget.floor)
