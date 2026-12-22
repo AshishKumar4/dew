@@ -254,7 +254,8 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
     alone or in its protected projection, `portable_projection`), its products summed as an accelerator sums
     them (`precision.FP32_SUMS`: the read's own transposes, which form the stack's gradient in its own order,
     row 19496) or as a CPU summing wide does (the float64 sum's): the stack's gradient placed as the stack is,
-    a depth of 3 its axis does not divide, and both gradients each bit the swapped stack's read gives."""
+    a depth of 3 its axis does not divide, both gradients each bit the swapped stack's read gives, and the
+    stack's each bit the unsplit stack's read gives (each device's width its own sum over the rows)."""
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
     rng = np.random.default_rng(19496)
@@ -273,15 +274,21 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
         return jax.device_put(matrix, NamedSharding(mesh, PartitionSpec(*spec)))
 
     for summed, compute in itertools.product((precision.FP32_SUMS, None), (None, jnp.bfloat16)):
-        stated = contextlib.nullcontext() if summed is None else jax.default_matmul_precision(summed)
-        with jax.set_mesh(mesh), stated:
+        def stated(summed=summed):
+            return contextlib.nullcontext() if summed is None else jax.default_matmul_precision(summed)
+
+        with jax.set_mesh(mesh), stated():
             split = placed(stack, None, "tensor", None)
             d_rows, d_stack = second(split, compute, transposed=True)
             by_width = placed(jnp.swapaxes(stack, 1, 2), None, None, "tensor")
             swapped = second(by_width, compute, transposed=False)
+        with stated():
+            whole = second(stack, compute, transposed=True)
         assert d_stack.sharding.is_equivalent_to(split.sharding, 3), d_stack.sharding
         np.testing.assert_array_equal(d_rows, swapped[0], err_msg=f"{summed} {compute}")
         np.testing.assert_array_equal(d_stack, jnp.swapaxes(swapped[1], 1, 2), err_msg=f"{summed} {compute}")
+        # Each device's width its own sum over the rows: the stack's gradient the unsplit stack's, every bit.
+        np.testing.assert_array_equal(d_stack, whole[1], err_msg=f"{summed} {compute} unsplit")
 
 
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
