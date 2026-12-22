@@ -1777,13 +1777,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         keeping them alone, no step lowered to price them (row 19356). Empty where the place saves by no
         list; with no room, its step's names unread, an empty offer still gathered (row 15919)."""
         kept = keeping.saved(place.modules)
-        if kept is None:
-            return []
-        named, offered = ({}, {}) if candidate is None or candidate.traced is None or room <= 0 else (
-            keeping.priced_saves(candidate.traced, candidate.share, ratio))
-        made = {name: offered[name] for name in keeping.unmade(named, kept, offered)}
+        named, offered = ({}, {}) if kept is None or candidate is None or candidate.traced is None or (
+            room <= 0) else keeping.priced_saves(candidate.traced, candidate.share, ratio)
+        made = {name: offered[name] for name in keeping.unmade(named, kept or frozenset(), offered)}
         taken = keeping.chosen([(name, held, work) for name, (held, work) in {**made, **named}.items()
-                                if name not in kept], room)
+                                if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
 

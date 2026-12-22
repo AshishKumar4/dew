@@ -1133,7 +1133,7 @@ def _offered_codes(x, tiled: Callable[[], bool], *matrices):
 
     def coded(value):
         # A matrix that comes coded holds its codes already.
-        if isinstance(value, MxFp8):
+        if not isinstance(value, jax.Array):
             return value
         width = value.shape[-1]
         return offer(Residual.MX_CODES, value, width + width // MX_BLOCKS.depth, jnp.uint8)
