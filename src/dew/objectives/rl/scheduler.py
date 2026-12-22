@@ -581,7 +581,8 @@ class Asynchronous:
 
     def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
         """The packed rows are always rescored under the step's objective at its weights (`scored_rows`): a
-        lagged collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
+        lagged collection's calls drew from earlier weights, so their likelihoods are the behavior
+        policy's."""
         del actor, support
         return True
 

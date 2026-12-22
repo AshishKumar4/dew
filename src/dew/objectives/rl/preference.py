@@ -184,8 +184,8 @@ class DPOObjective(TokenScorer):
     window on an axis of the pair's (`[B, 2, W]`, `PreferencePair`), so whatever
     deals the rows deals whole pairs. The loss reads both as windows `[R, W]`
     (`windows`) and reduces each pair's halves by its number across them,
-    one path. The completion mask says which targets count. Validation scores the chosen responses' perplexity under the
-    policy.
+    one path. The completion mask says which targets count. Validation scores
+    the chosen responses' perplexity under the policy.
 
     `balance` trains the routers of a mixture as `ExpertBalance` describes
     (`dew.objectives.routing`), over the completion tokens each pair's forward
