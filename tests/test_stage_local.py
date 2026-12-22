@@ -531,9 +531,10 @@ def test_a_one_stage_scan_holds_layers_adapted_otherwise_as_runs_of_their_own():
         looped.validate(steps=1)
         received = looped._as_step(moved)
     assert "stages" not in received.variables["params"]
+    layered = on_host(received.variables["params"])
     for name, leaves in on_host(run.stored(moved).variables["params"]).items():
         np.testing.assert_array_equal(np.asarray(jax.tree.leaves(leaves)[0]),
-                                      np.asarray(jax.tree.leaves(on_host(received.variables["params"])[name])[0]))
+                                      np.asarray(jax.tree.leaves(layered[name])[0]))
 
 
 ROWS_SEEDS = 8

@@ -2041,13 +2041,14 @@ def test_a_skipped_window_step_copies_nothing_on_eight_b300s():
     ids = jax.ShapeDtypeStruct((8, 16), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec("fsdp", None)))
     count = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
     tree = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((8, 16), jnp.int32))
+    shapes = nn.unbox(tree)
 
     def loss(tree, ids, count):
         return jnp.sum(model.apply(tree, ids, train=True, loop_passes=count), dtype=jnp.float32)
 
     with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
         placed = jax.tree.map(lambda leaf, held: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=held),
-                              nn.unbox(tree), layout.shardings(mesh, tree))
+                              shapes, layout.shardings(mesh, tree))
         compiled = jax.jit(jax.value_and_grad(loss)).lower(placed, ids, count).compile()
     branches, copies = 0, []
     for module in hlo.compiled_modules(compiled):
