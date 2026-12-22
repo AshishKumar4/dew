@@ -210,9 +210,69 @@ def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, 
                        (v_ref.at[keys_view], v_smem, loads.at[1])), issued=share == 0)
 
 
+def coop_dq_spans(family: mosaic.Family, consumers: int, width: int, dtype) -> tuple[tuple[int, int], ...]:
+    """Logical `(first_col, count)` channel strips each consumer adds whole in `_coop_launch`."""
+    cols = width // consumers
+    tile_w = min(cols, dq_strip_width(family, cols, dtype))
+    return tuple((col, tile_w) for col in range(0, width, tile_w))
+
+
+def _coop_add_rotated(family: mosaic.Family, consumers: int, index, tile: jax.Array, ref, smem, *,
+                      spec, rotary_refs, row, head, first_pos, block: int, columns: int,
+                      span, col_off: int = 0, interpret: bool) -> None:
+    """Apply optional inverse-RoPE + scale to `tile` and atomically add it into `ref`, dispatching via
+    `mosaic.per_role` only when a consumer's strip overlaps `spec` and chunking wide (`dK`) tiles by
+    staging width to keep register pressure bounded on `sm80` `mma.sync`."""
+    from dew.nn.kernels.templates.attention_mosaic_scores import rotary_register_chunk
+
+    width = tile.shape[1]
+    if spec is None or rotary_refs is None:
+        family.added(tile, ref.at[row, pl.ds(first_pos, block), head, span], interpret, smem=smem)
+        return
+    rot_start, rot_end = spec.start, spec.start + 2 * spec.count
+    overlapping = [
+        role for role in range(consumers)
+        if not (rot_end <= role * columns + col_off or rot_start >= role * columns + col_off + width)
+    ]
+    if not overlapping:
+        out = tile if spec.scale == 1.0 else tile * jnp.float32(spec.scale)
+        family.added(out, ref.at[row, pl.ds(first_pos, block), head, span], interpret, smem=smem)
+        return
+
+    def _add_role(role, _index=None):
+        share_first = role * columns + col_off
+        if (not interpret and smem is not None and isinstance(family, mosaic_sm80.CpAsync)
+                and width > smem.shape[-1]):
+            chunk_w = smem.shape[-1]
+            if width % chunk_w == 0:
+                cos_ref, sin_ref = rotary_refs
+                for c_off, c_w in stores.column_spans(width, chunk_w):
+                    chunk = rotary_register_chunk(
+                        family, tile, c_off, c_w, spec, cos_ref, sin_ref, row, first_pos,
+                        share_first=share_first)
+                    dst = pl.ds(share_first + c_off, c_w)
+                    family.added(chunk, ref.at[row, pl.ds(first_pos, block), head, dst], interpret,
+                                 smem=smem)
+                return
+        rot = rotary_stored(family, tile, spec, rotary_refs, row, first_pos, share_first=share_first)
+        dst = pl.ds(share_first, width)
+        family.added(rot, ref.at[row, pl.ds(first_pos, block), head, dst], interpret, smem=smem)
+
+    if isinstance(index, int):
+        _add_role(index)
+    elif len(overlapping) == 1:
+        owner = overlapping[0]
+        pl.when(index == owner)(lambda: _add_role(owner))
+        pl.when(index != owner)(lambda: family.added(
+            tile if spec.scale == 1.0 else tile * jnp.float32(spec.scale),
+            ref.at[row, pl.ds(first_pos, block), head, span], interpret, smem=smem))
+    else:
+        mosaic.per_role(index, consumers, _add_role)
+
+
 @tuning.lowered_once(("walk",))
 def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None, *,
-                 walk: _Backward, key_rotary: tuple | None = None
+                 walk: _Backward, query_rotary: tuple | None = None, key_rotary: tuple | None = None
                  ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The fast form's shared-keys launch (`BackwardTiles.shared_keys`): one resident key block per program
     walked by its reading query tiles (`_coop_step`), with each consumer adding its column share of dQ per
@@ -225,7 +285,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     columns = width // consumers
     q_steps = queries // block_q
-    leaves, treedef = jax.tree.flatten((spans, key_rotary))
+    leaves, treedef = jax.tree.flatten((spans, query_rotary, key_rotary))
     # dK's and dV's zeros one ref of both, the program's views and the host's read of one grouping.
     shapes = [(batch, keys_padded, kv_heads, width)] * 2
     groups = stacked.groups(shapes)
@@ -235,7 +295,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
 
     def body(*refs, streams):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
-        (spans_of, k_rotary_refs), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        (spans_of, q_rotary_refs, k_rotary_refs), refs = (
+            treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):])
         dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         exchange = mosaic.Exchange(staged_meet, read_meet)
@@ -259,9 +320,11 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             dq_smem = smem.at[:, pl.ds(0, block_q)] if smem.ndim == 3 else smem.at[pl.ds(0, block_q)]
             dkv_smem = smem.at[:, pl.ds(0, block_k)] if smem.ndim == 3 else smem.at[pl.ds(0, block_k)]
 
-            def add_dq(q_first, dq, span=mine):
-                family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, span], walk.interpret,
-                             smem=dq_smem)
+            def add_dq(q_first, dq, span=mine, col_off: int = 0):
+                _coop_add_rotated(
+                    family, consumers, index, dq, dq_ref, dq_smem, spec=walk.query_rotary,
+                    rotary_refs=q_rotary_refs, row=row, head=head, first_pos=q_first, block=block_q,
+                    columns=columns, span=span, col_off=col_off, interpret=walk.interpret)
 
             release_names = refill_names(family, stages, stats_streamed, anchored=False)
             overlap_douts = out_buffers > 1
@@ -281,18 +344,10 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                                  scaled=bool(exponents), common=family.walks_streamed)
             if not walk.interpret:
                 family.store_wait(0)
-
-            def store_dk(role, _index=None):
-                rotated = rotary_stored(family, dk, walk.key_rotary, k_rotary_refs, row, k_first,
-                                        share_first=role * columns)
-                span = pl.ds(role * columns, columns)
-                family.added(rotated, dk_ref.at[row, pl.ds(k_first, block_k), key_head, span],
-                             walk.interpret, smem=dkv_smem)
-
-            if walk.key_rotary is not None and k_rotary_refs is not None and not isinstance(index, int):
-                mosaic.per_role(index, consumers, store_dk)
-            else:
-                store_dk(index)
+            _coop_add_rotated(
+                family, consumers, index, dk, dk_ref, dkv_smem, spec=walk.key_rotary,
+                rotary_refs=k_rotary_refs, row=row, head=key_head, first_pos=k_first, block=block_k,
+                columns=columns, span=mine, interpret=walk.interpret)
             family.added(dv, dv_ref.at[row, pl.ds(k_first, block_k), key_head, mine], walk.interpret,
                          smem=dkv_smem)
 

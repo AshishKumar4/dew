@@ -1068,54 +1068,51 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
             assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
                              f"bf16 partial shifted={shifted}", scaled=2e-2)
 
-    # Sparse 64-knot wide FP32 adapter intermediate at legal warpgroup walk width (256): state=None returns
-    # exact FP32 without BF16 rounding and exercises the real sparse `row_walk` forward + reverse.
+    # Sparse 64-knot wide FP32 adapter intermediate at legal warpgroup walk width (256) through unified
+    # `adapted_shift_bound` (row 19479): `shifted_partial=False` (`state=None`) returns exact FP32 without
+    # BF16 rounding and exercises sparse `TableMix.fold` forward + unified reverse.
     r64, w_sparse = 64, 256
     at64 = jnp.asarray(knot_weights(taus, r64), f32)
-    weights64, per64 = mixed_sources.row_weights(at64, (b, s), r64)
-    shares64 = jnp.asarray(rng.uniform(0.1, 0.5, size=(b * s, n)), f32)
+    q64 = jnp.asarray(rng.normal(size=(r64, w_sparse)) * 0.15, f32)
     bias64 = jnp.asarray(rng.normal(size=(r64, n, w_sparse)) * 0.15, f32)
-    low64 = jnp.asarray(rng.normal(size=(b * s, r64 * rank)) * 0.2, bf16)
-    b64 = jnp.asarray(rng.normal(size=(r64 * rank, w_sparse)) * 0.2, bf16)
-    flat_vals = tuple(jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16) for _ in range(n - 1))
-    flat_state = jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16)
-    flat_anchor = jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16)
+    a64 = jnp.asarray(rng.normal(size=(r64, w_sparse, rank)) * 0.2, bf16)
+    b64 = jnp.asarray(rng.normal(size=(r64, rank, w_sparse)) * 0.2, bf16)
+    sp_vals = tuple(jnp.asarray(rng.normal(size=(b, s, w_sparse)) * 0.25, bf16) for _ in range(n - 1))
+    sp_state = jnp.asarray(rng.normal(size=(b, s, w_sparse)) * 0.25, bf16)
+    sp_anchor = jnp.asarray(rng.normal(size=(b, s, w_sparse)) * 0.25, bf16)
     for state_is_partial in (False, True):
         out_dt = jnp.dtype(bf16 if state_is_partial else f32)
 
-        def sparse_loss(given, st, anc, w64, sh64, st_row, bi64, lo64, b_m, *, walked: bool,
-                        state_is_partial=state_is_partial, out_dt=out_dt):
+        def sparse_loss(given, st, anc, at_in, st_arr, q_in, bi_in, a_in, b_in, *, walked: bool,
+                        state_is_partial=state_is_partial):
             sources = (*given, mixed_sources.Partial(st, anc))
+            tables = attention_residuals.ReadTables(queries=q_in, bias=bi_in, adapter_a=a_in, adapter_b=b_in)
             if walked:
-                leaves_s = mixed_sources._rowed(sources)
-                fwd_walk, rev_walk = adapted_read._sparse_walk_specs(
-                    len(leaves_s), n, tuple(each.dtype for each in leaves_s), out_dt, extra_state=False)
-                out = adapted_read._sparse_anchored_shift(
-                    sources, w64, sh64, st_row, bi64, lo64, b_m, None, width=w_sparse, count=n, knots=r64,
-                    per=per64, state_is_partial=state_is_partial, out_dtype=out_dt,
-                    fwd_walk=fwd_walk, rev_walk=rev_walk, interpret=True)
+                out = adapted_read.adapted_shift_bound(
+                    sources, at_in, None, st_arr, q_in, bi_in, None, None, a_in, b_in, None,
+                    norm_eps=1e-6, scaled=True, shifted_partial=state_is_partial, use_shifted=False,
+                    active_rows=2, interpret=True)
             else:
-                acc = jax.lax.dot_general(lo64, b_m, (((1,), (0,)), ((), ())), preferred_element_type=f32)
-                vals = [mixed_sources._whole(src) for src in sources]
-                out = mixed_sources._portable_departure_from_shares(
-                    vals, st_row[0], sh64, mixed_sources._flat_mixer(w64, per64, f32), bias=bi64) + acc
+                formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
+                               for v in sources)
+                out = attention_residuals._formed_departure(
+                    formed, st_arr, at_in, tables, norm_eps=1e-6, scaled=True)
                 if state_is_partial:
-                    out = (mixed_sources._wide(st) + out).astype(out_dt)
+                    out = (st.astype(out.dtype) + out).astype(st.dtype)
             return jnp.sum(jnp.sin(out.astype(f32))), out
 
         with jax.default_matmul_precision("default"), generation.assumed("sm100", interpreted=True):
             (_, got_out), got_grads = jax.value_and_grad(
                 functools.partial(sparse_loss, walked=True), argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-                has_aux=True)(flat_vals, flat_state, flat_anchor, weights64, shares64,
-                              starts.reshape(1, n), bias64, low64, b64)
+                has_aux=True)(sp_vals, sp_state, sp_anchor, at64, starts, q64, bias64, a64, b64)
             (_, ref_out), ref_grads = jax.value_and_grad(
                 functools.partial(sparse_loss, walked=False), argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-                has_aux=True)(flat_vals, flat_state, flat_anchor, weights64, shares64,
-                              starts.reshape(1, n), bias64, low64, b64)
+                has_aux=True)(sp_vals, sp_state, sp_anchor, at64, starts, q64, bias64, a64, b64)
         assert got_out.dtype == out_dt
         if not state_is_partial:
             # Tight 1e-4 bound on FP32 state=None output proves acc stayed wide FP32 (BF16 rounds by ~5e-3).
-            assert_rows_near(np.asarray(got_out, np.float64), np.asarray(ref_out, np.float64),
+            assert_rows_near(np.asarray(got_out, np.float64).reshape(-1, w_sparse),
+                             np.asarray(ref_out, np.float64).reshape(-1, w_sparse),
                              "sparse wide fp32 output", scaled=1e-4)
         for got, want in zip(jax.tree.leaves((got_out, got_grads)), jax.tree.leaves((ref_out, ref_grads)),
                              strict=True):
@@ -1738,13 +1735,111 @@ def _check_unified_adapted_shift_sm103_compile() -> None:
     assert exe.memory_analysis().temp_size_in_bytes < 240 * 1024 * 1024, (
         exe.memory_analysis().temp_size_in_bytes)
 
+    # Row 19479: sparse 64-knot packed ResidualReads on `sm103` keeps sparse `TableMix.fold` forward and
+    # reverse tile-beta interpolation inside the shared single-source-cotangent pullback (no standalone
+    # `mixed_anchored_shift_reverse` or duplicate `mixed_anchored_adapted` source-cotangent launch).
+    r_sp = 64
+    sp_specs = (s_specs, jax.ShapeDtypeStruct((*lead_t, r_sp), jnp.float32),
+                jax.ShapeDtypeStruct((r_sp, w_t), jnp.float32),
+                jax.ShapeDtypeStruct((n_t,), jnp.float32),
+                jax.ShapeDtypeStruct((r_sp, n_t, w_t), jnp.float32),
+                jax.ShapeDtypeStruct((r_sp, w_t, 8), jnp.bfloat16),
+                jax.ShapeDtypeStruct((r_sp, 8, w_t), jnp.bfloat16))
+
+    def sparse_step(leaves, at, q, st, bi, a_m, b_m):
+        def loss(*xs):
+            lv, at_, q_, st_, bi_, a_, b_ = xs
+            vals = (*lv[:-2], mixed_sources.Partial(lv[-2], lv[-1]))
+            tbl = attention_residuals.ReadTables(q_, bi_, a_, b_)
+            out = attention_residuals._adapted_shift(
+                vals, at_, None, st_, tbl, None, norm_eps=1e-6, scaled=True,
+                shifted_partial=True, active_rows=2)
+            return jnp.sum(out.astype(jnp.float32))
+
+        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6))(
+            leaves, at, q, st, bi, a_m, b_m)
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope()):
+        sp_lowered = lowered_for(sparse_step, sp_specs, "sm103")
+        sp_names = {c.name.split("__")[0] for c in kernel_calls(sp_lowered, unrun=True)}
+        sp_exe = sp_lowered.compile()
+        assert not refusals.misses()
+        sp_bins = assembled.binaries(sp_exe)
+    assert "mixed_anchored_shift" in sp_names and "mixed_anchored_tile_betas" in sp_names, sp_names
+    assert "mixed_anchored_shift_reverse" not in sp_names, sp_names
+    assert not any(name.startswith("mixed_anchored_adapted") for name in sp_names), sp_names
+    assert sp_bins and not any(b.spills or b.frame for b in sp_bins), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in sp_bins if b.spills or b.frame]
+
+
+def _check_bf16_and_sparse_adapted_shift_parity(rng) -> None:
+    """Rows 19476, 19479: bf16 dense and sparse (`TableMix.fold`) `adapted_shift_bound` match float64 truth
+    on forward values and every gradient (reusing forward normalized-stream summation order and canonical
+    bf16 cotangent rounding)."""
+    from dew.nn import attention_residuals
+    from dew.nn.pass_rules import knot_weights
+
+    b, s, n, width, rank = 2, 8, 4, 128, 4
+    for mode, knots, active_rows, at_raw in (
+        ("bf16_dense_batch", 3, None, rng.uniform(0.0, 1.0, size=(b, 1)).astype(np.float32)),
+        ("bf16_sparse_token", 16, 2, rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32)),
+    ):
+        at_np = np.asarray(knot_weights(jnp.asarray(at_raw), knots), dtype=np.float32)
+        vals_np = tuple(rng.normal(size=(b, s, width)).astype(np.float32) * 0.25 for _ in range(n))
+        anchor_np = rng.normal(size=(b, s, width)).astype(np.float32) * 0.2
+        q_np = rng.normal(size=(knots, width)).astype(np.float32) * 0.2
+        st_np = np.array([1.0, 0.7, 0.5, 1.0], dtype=np.float32)
+        bi_np = rng.normal(size=(knots, n, width)).astype(np.float32) * 0.2
+        a_np = rng.normal(size=(knots, width, rank)).astype(np.float32) * 0.1
+        b_np = rng.normal(size=(knots, rank, width)).astype(np.float32) * 0.1
+
+        def loss(given, st, anc, at, starts, q, bi, a_m, b_m, *,
+                 interpret, active_rows=active_rows):
+            values = (*given, mixed_sources.Partial(st, anc))
+            tables = attention_residuals.ReadTables(queries=q, bias=bi, adapter_a=a_m, adapter_b=b_m)
+            if interpret:
+                out = attention_residuals._adapted_shift(
+                    values, at, None, starts, tables, None, norm_eps=1e-6, scaled=True,
+                    shifted_partial=True, active_rows=active_rows, interpret=True)
+            else:
+                formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
+                               for v in values)
+                dep = attention_residuals._formed_departure(
+                    formed, starts, at, tables, norm_eps=1e-6, scaled=True)
+                out = (st.astype(dep.dtype) + dep).astype(st.dtype)
+            return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+        args_bf16 = (
+            tuple(jnp.asarray(v, jnp.bfloat16) for v in vals_np[:-1]),
+            jnp.asarray(vals_np[-1], jnp.bfloat16), jnp.asarray(anchor_np, jnp.bfloat16),
+            jnp.asarray(at_np, jnp.float32), jnp.asarray(st_np, jnp.float32),
+            jnp.asarray(q_np, jnp.float32), jnp.asarray(bi_np, jnp.float32),
+            jnp.asarray(a_np, jnp.float32), jnp.asarray(b_np, jnp.float32),
+        )
+        with generation.assumed("sm103", interpreted=True):
+            got = jax.value_and_grad(
+                functools.partial(loss, interpret=True), argnums=tuple(range(len(args_bf16))),
+                has_aux=True)(*args_bf16)
+            ref_bf16 = jax.value_and_grad(
+                functools.partial(loss, interpret=False), argnums=tuple(range(len(args_bf16))),
+                has_aux=True)(*args_bf16)
+        got_da, ref_da = np.asarray(got[1][-2], np.float32), np.asarray(ref_bf16[1][-2], np.float32)
+        assert np.array_equal(got_da, np.asarray(jnp.asarray(got_da, jnp.bfloat16), np.float32))
+        assert np.array_equal(ref_da, np.asarray(jnp.asarray(ref_da, jnp.bfloat16), np.float32))
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref_bf16), strict=True):
+            ga, ra = np.asarray(g, np.float64), np.asarray(r, np.float64)
+            assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
+                             ra.reshape(-1, ra.shape[-1] if ra.ndim else 1),
+                             f"adapted_shift {mode} vs bf16 reference", scaled=2e-2)
+
 
 def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
-    """Row 18901: `batched_fixed_scores` (1D, batch-row, and per-token weights), `whole_adapter_inputs` with
-    `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled `_adapted_shift`
-    (`adapted_read.adapted_shift_bound`) match float64 truth at 1st and 2nd order (HVP), across anchored,
-    mixture, `Partial` shifted state, and separate `state`, and compile unspilled on `sm103` without
-    retaining full-width `normed` or emitting duplicate full-width source cotangent joins."""
+    """Rows 18901, 19476, 19479: `batched_fixed_scores` (1D, batch-row, and per-token weights),
+    `whole_adapter_inputs` with `fixed_scores` (partial and all-fixed), and unified single-pass L2-tiled
+    `_adapted_shift` (`adapted_read.adapted_shift_bound`) — dense and sparse `TableMix.fold`, fp32 and bf16 —
+    match float64 truth at 1st and 2nd order (HVP), across anchored, mixture, `Partial` shifted state, and
+    separate `state`, and compile unspilled on `sm103` without retaining full-width `normed` or emitting
+    duplicate full-width source cotangent joins."""
     from dew.nn.pass_rules import knot_weights
 
     rng = np.random.default_rng(18901)
@@ -1770,4 +1865,5 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
                                            identities_np, keys_np, valid_np)
     _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
                                         bias_np, identities_np, keys_np, a_np, b_np, valid_np)
+    _check_bf16_and_sparse_adapted_shift_parity(rng)
     _check_unified_adapted_shift_sm103_compile()

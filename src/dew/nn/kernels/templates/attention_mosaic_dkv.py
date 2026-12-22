@@ -81,10 +81,12 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _score_weights,
     _scores,
     _splits_scores,
+    apply_paired_dq_rotary,
     batch_head,
     column_launches,
     k_working_bytes,
     launch_grid,
+    rotary_register_chunk,
     rotary_stage_columns,
     rotary_stored,
     walk_streams,
@@ -697,6 +699,7 @@ class _PlacedDq:
     place: tuple
     one: Any = None
     tile: Callable | None = None
+    q_rotary_refs: tuple | None = None
 
     def staged(self, turn: int):
         return self.stages[0].at[turn]
@@ -750,24 +753,47 @@ class _PlacedDq:
         where None, under interpret mode: the reducer locates each step's head apart, `reduced`)."""
         family, stage = self.walk.program.family, self.stages[1]
         filled, emptied = self.stages[2][slots.turn], self.stages[3][slots.turn]
+        rot_direct = (not family.pairs_product and self.walk.query_rotary is not None
+                      and self.q_rotary_refs is not None)
         if self.walk.interpret:
             first = 0
             for half in halves:
                 columns = half.shape[1]
+                if rot_direct:
+                    half = rotary_stored(family, half, self.walk.query_rotary, self.q_rotary_refs,
+                                         self.place[0], q_first, share_first=first)
                 family.added(half, self._view(q_first, slots.turn, head).at[:, pl.ds(first, columns)],
                              interpret=True, smem=stage.at[slots.turn, 0])
                 first += columns
             return
         ordinal = slots.n // placed.TURNS
-        written = [piece for half in halves for _, piece in stores.column_chunks(half, stage.shape[-1])]
-        for index, piece in enumerate(written):
-            turn = self._turn(ordinal, index)
-            before = rings.Turn.of(turn.counter - self.depth, self.depth)
-            pl.when(turn.counter >= self.depth)(lambda before=before, slot=turn.slot: plgpu.barrier_wait(
-                emptied.at[slot], phase=before.rotation))
-            stage.at[slots.turn, turn.slot][...] = piece
-            plgpu.commit_smem()
-            plgpu.barrier_arrive(filled.at[turn.slot])
+        chunk_w = stage.shape[-1]
+        index, first = 0, 0
+        for half in halves:
+            for col_start, col_w in stores.column_spans(half.shape[1], chunk_w):
+                turn = self._turn(ordinal, index)
+                before = rings.Turn.of(turn.counter - self.depth, self.depth)
+                pl.when(turn.counter >= self.depth)(lambda before=before, slot=turn.slot: plgpu.barrier_wait(
+                    emptied.at[slot], phase=before.rotation))
+                if rot_direct:
+                    assert self.walk.query_rotary is not None and self.q_rotary_refs is not None
+                    piece = rotary_register_chunk(
+                        family, half, col_start, col_w, self.walk.query_rotary, self.q_rotary_refs[0],
+                        self.q_rotary_refs[1], self.place[0], q_first, share_first=first)
+                elif col_start == 0 and col_w == half.shape[1]:
+                    piece = half
+                else:
+                    piece = half[:, col_start:col_start + col_w]
+                stage.at[slots.turn, turn.slot][...] = piece
+                if (family.pairs_product and self.walk.query_rotary is not None
+                        and self.q_rotary_refs is not None):
+                    apply_paired_dq_rotary(
+                        family, stage.at[slots.turn, turn.slot], self.walk.query_rotary, self.q_rotary_refs,
+                        self.place[0], q_first)
+                plgpu.commit_smem()
+                plgpu.barrier_arrive(filled.at[turn.slot])
+                index += 1
+            first += half.shape[1]
 
     def _steps(self, lo, hi, role: int):
         return lax.div(jnp.maximum(hi - lo - role, 0) + placed.TURNS - 1, placed.TURNS)
@@ -1151,18 +1177,19 @@ def _reader_sized(walk: _Backward, width: int) -> dict:
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                 score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
-                key_rotary: tuple | None = None
+                query_rotary: tuple | None = None, key_rotary: tuple | None = None
                 ) -> tuple[jax.Array, ...]:
     """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares; `scaled`, the
     logits' queries by the power where its walk streams them (`_Backward.streams_logits`)."""
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
 
     def launched(shares, col, at: _Backward = walk,
+                 q_rotary: tuple | None = query_rotary,
                  rotary: tuple | None = key_rotary) -> tuple[jax.Array, ...]:
         stats = _statistics_layout(at.program.family, folded=at.folded)
         statistics = stats.operands(peak, total, anchor, delta, key_index)
-        return _dkv_columns(query, key, value, dout, statistics, spans, score_params, drop, scaled, rotary,
-                            walk=at, shares=shares, name=col, stats=stats)
+        return _dkv_columns(query, key, value, dout, statistics, spans, score_params, drop, scaled,
+                            q_rotary, rotary, walk=at, shares=shares, name=col, stats=stats)
 
     widths = (query.shape[-1], value.shape[-1])
     if not walk.program.tiles.outputs:
@@ -1173,7 +1200,7 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     passes = (dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=each),
                                   key_rotary=walk.key_rotary if placed.DK in kept_outputs(each) else None)
               for each in placed.launch_walks(walk.program.family, apart=True))
-    keyed, valued = (launched(whole, f"{name}_{output}", each,
+    keyed, valued = (launched(whole, f"{name}_{output}", each, q_rotary=None,
                               rotary=key_rotary if output == "keys" else None)
                      for each, output in zip(passes, ("keys", "values"), strict=True))
     return keyed[0], valued[1], *keyed[2:]
@@ -1462,8 +1489,9 @@ def _dkv_entry(family: mosaic.Family, walk: _Backward, body: Callable, scoped, a
 
 @tuning.lowered_once(("walk", "shares", "name", "stats"))
 def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | None, score_params: tuple,
-                 drop: Dropout | None, scaled: jax.Array | None, key_rotary: tuple | None, *, walk: _Backward,
-                 shares: tuple, name: str, stats: _StatisticsLayout) -> tuple[jax.Array, ...]:
+                 drop: Dropout | None, scaled: jax.Array | None, query_rotary: tuple | None,
+                 key_rotary: tuple | None, *, walk: _Backward, shares: tuple, name: str,
+                 stats: _StatisticsLayout) -> tuple[jax.Array, ...]:
     """Keys-first dK/dV launch over column `shares` of its rows' `statistics` (`stats.operands`), its keys
     resident over their query tiles (`_dkv_step`): fp32 dK/dV a key head's (`walked_group`) or a query's."""
     _, queries, heads, width = query.shape
@@ -1485,7 +1513,7 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
     same_out = value_width == width and out_dtypes[0] == out_dtypes[1]
     scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
-    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in, key_rotary))
+    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in, query_rotary, key_rotary))
     tiled = any(kind in TILED for kind in graded)
     working = k_working_bytes(queries, width, value_width, query.dtype, dout.dtype, fused=walk.fused)
     grid, grid_names = launch_grid(family, dkv_heads, *grid_shape,
@@ -1495,7 +1523,7 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
             refs, treedef, len(leaves), graded, groups, stats=stats, split=split, widths=same_out,
             fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
             unioned=_stores_whole(family) and not split and after is None)
-        spans_of, score_refs, drop_of, l_ref, k_rotary_refs = unflattened
+        spans_of, score_refs, drop_of, l_ref, q_rotary_refs, k_rotary_refs = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
                                                                         strict=True) if kind is Kind.BAND],
                            strict=True)) if band_refs else ()
@@ -1515,8 +1543,8 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
         views = {} if group_dkv else viewed(head * walked)
         streams_opened = streams if group_dkv else family.opened(streams, views)
         passes, one = (walked, streamed[1] - streamed[0]) if placing and walked > 1 else (1, None)
-        ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one, tile=tile)
-                if placing and walk.fused else None)
+        ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one, tile=tile,
+                          q_rotary_refs=q_rotary_refs) if placing and walk.fused else None)
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if by_key else lax.div(head, group)
             own = mosaic.cluster_index(family.cluster) if family.pairs_product else holder
@@ -1545,7 +1573,8 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
                         _relayed(walk, relay, index), (row, at), k_first, index, holder, part, stage, shares,
                         query_first=query_first, refs=step_refs,
                         statistics=stats.reader(family, stat_refs, row, at), tile=tile,
-                        stat_rings=stats.rings(streams_opened) if placing else {}),
+                        stat_rings=stats.rings(streams_opened) if placing else {},
+                        q_rotary_refs=q_rotary_refs),
                     (head, walked), (lo, hi), streamed, run, index, keys=len(key_refs), shares=shares)
             if ring is not None:
                 ring.consumed(*walked_steps((lo, hi), passes), role=index)
@@ -1570,10 +1599,10 @@ def _dkv_columns(query, key, value, dout, statistics: tuple, spans: _Spans | Non
         stats=stats, reduces=walk.reduces, out_dtypes=out_dtypes, key_rotary=walk.key_rotary)
     products = placed_scratch(family, block_q, query.dtype, dq_widths(family, width, block_q) if walk.fused
                               else (), tuple(share for _, share in shares))
-    entry = _dkv_entry(
-        family, walk, body, scoped, allocated, after, products, stats=stats, leaves_n=len(leaves),
-        treedef=treedef, groups=groups, graded=graded, dkv_heads=dkv_heads, grid=grid,
-        grid_names=grid_names, block_k=block_k, consumers=consumers, share_first=shares[0][0])
+    entry = _dkv_entry(family, walk, body, scoped, allocated, after, products, stats=stats,
+                       leaves_n=len(leaves), treedef=treedef, groups=groups, graded=graded,
+                       dkv_heads=dkv_heads, grid=grid, grid_names=grid_names, block_k=block_k,
+                       consumers=consumers, share_first=shares[0][0])
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
                          by_key=by_key, asymmetric=group_dkv,
                          tmem=family.product_columns(products.get("products")), out_dtypes=out_dtypes)
@@ -1731,7 +1760,8 @@ def walked_group(family: mosaic.Family, group: int, kinds: tuple, programs: int,
 
 def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: int, part: tuple, stage,
                    shares: tuple, *, refs: tuple, statistics, query_first: bool, tile: Callable | None = None,
-                   stat_rings: Mapping = MappingProxyType({})) -> Callable:
+                   stat_rings: Mapping = MappingProxyType({}),
+                   q_rotary_refs: tuple | None = None) -> Callable:
     """A dK/dV consumer's step over the keys from `k_first` (`_dkv_step`, or `_placed_step` when products
     are placed on a role, reading the statistics it streams from `stat_rings`), binding coordinates, hook
     parameters, tile gradient stores, resident K/V, and fused dQ adds; a step's query tile `tile`'s where the
@@ -1752,7 +1782,8 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
     if family.places_on_role:
         coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                       draw=None)
-        added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
+        added = (_PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile, q_rotary_refs=q_rotary_refs)
+                 if walk.fused else None)
         # Its first column share's the key's and the tiles' gradients, as `_dkv_step`'s (`_graded`).
         return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added, store_tiles,
                                  keyed=shares[0][0] == 0, tile=tile, stat_rings=stat_rings)
@@ -1764,11 +1795,27 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
         held = k_smem.at[holder]
         _dq_added(walk, dq_ref, out_stage, place, index, q_first,
                   family.product(staged.at[index].transpose((1, 0)), held,
-                                 (part.shape[1], held.shape[-1])))
+                                 (part.shape[1], held.shape[-1])),
+                  q_rotary_refs=q_rotary_refs)
 
     return functools.partial(_dkv_step, walk, (k_smem.at[holder], v_smem.at[holder]), statistics, coords_of,
                              params_of, store_tiles, shares, part, stage, _adds if walk.fused else None,
                              tile=tile)
+
+
+def dq_channel_spans(family: mosaic.Family, width: int) -> tuple[tuple[int, int], ...]:
+    """Logical `(first_col, count)` channel shares each consumer or CTA writes whole in fused dK/dV
+    (`_dkv_step` / `_PlacedDq.added`), shared by backward rotary admission and store geometry."""
+    if not family.places_on_role:
+        return ((0, width),)
+    if family.pairs_product:
+        half = placed.PAIRED_DQ_WIDTH // family.cluster
+        return tuple((cta * half, half) for cta in range(family.cluster))
+    first, spans = 0, []
+    for half_w in dq_halves(width):
+        spans.append((first, half_w))
+        first += half_w
+    return tuple(spans)
 
 
 def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], buffers: list,
