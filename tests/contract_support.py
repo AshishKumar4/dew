@@ -637,5 +637,7 @@ def contract_draw(salt: int, shapes: tuple[tuple[int, ...], ...], cotangent: tup
 
 def normal_drawn(salt: int, *shapes, dtype=jnp.float32):
     """A check-1 draw (`draw(seed)`) of standard normal arrays of `shapes` in `dtype`, a site's `salt`
-    keeping its stream apart (`normal_draw`)."""
-    return lambda seed: normal_draw([salt, seed], *shapes, dtype=dtype)
+    keeping its stream apart (`normal_draw`), every seed's of those shapes (`ShapedAlike`)."""
+    from arm_store import ShapedAlike
+
+    return ShapedAlike(lambda seed: normal_draw([salt, seed], *shapes, dtype=dtype))

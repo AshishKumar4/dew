@@ -7,6 +7,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from arm_store import ShapedAlike
 from attention_oracle import traced_attention_terms
 from kernel_matrix import AXES, head_shapes, matrix_cell, ran_alone
 from reference_error import assert_as_exact
@@ -222,9 +223,12 @@ def assert_paged_decode_on_par(model, label: str, *, seeds: int, steps: int = 8,
 
         return on_kernel
 
+    initialized = jax.jit(model(KVCache(), "bfloat16").init)
+
+    @ShapedAlike
     def draw(seed):
         tokens = jax.random.randint(jax.random.key(seed), (2, steps), 0, 64)
-        return model(KVCache(), "bfloat16").init(jax.random.key(seed + 1000), tokens), tokens
+        return initialized(jax.random.key(seed + 1000), tokens), tokens
 
     assert_as_exact(decoded(KVCache(page_size=16), "bfloat16"),
                     decoded(KVCache(), "bfloat16", ref_impl), draw, label,

@@ -24,6 +24,7 @@ import test_grouped_gemm as grouped_gemm
 import test_mosaic_rows as mosaic_rows
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
+from arm_store import ShapedAlike
 from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
 from kernel_compile import gate_generations
@@ -127,6 +128,7 @@ def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose
     target = generation.gpu_target()
     assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
 
+    @ShapedAlike
     def draw(seed_offset):
         rng = np.random.default_rng(seed + seed_offset)
         return _bf16_normal(rng, (rows, depth), rows_scale), _bf16_normal(rng, matrix, depth ** -0.5)
@@ -154,6 +156,7 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
     target = generation.gpu_target()
     assert launch.legal(ba, tile, target) and launch.balanced(ba, tile, target)
 
+    @ShapedAlike
     def draw(seed):
         rng = np.random.default_rng(29 + seed)
         return _bf16_normal(rng, (8192, 2560), 8192 ** -0.5), _bf16_normal(rng, (8192, 2048))
@@ -172,6 +175,7 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
     """`gemm_xla.direct_dtype`: the template's XLA fallback stores bf16 directly (row 12898).
     XLA's dot is Dense's, the reference's bf16 product; rows cancel below a bf16 ulp of their terms."""
+    @ShapedAlike
     def draw(seed):
         rng = np.random.default_rng(12898 + seed)
         x = rng.normal(size=(512, 1024))
