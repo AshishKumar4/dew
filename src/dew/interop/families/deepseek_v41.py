@@ -19,7 +19,6 @@ from dew.interop.config_records import NativeFields, native_fields
 from dew.interop.decoder_config import read_only
 from dew.interop.decoder_parts import (
     DEFAULT_MAX_SEQ_LEN,
-    NO_AUDIO,
     DecoderFamily,
     DecoderFields,
     KindFields,
@@ -29,6 +28,7 @@ from dew.interop.decoder_parts import (
     record_float,
     record_int,
     refuse,
+    wrapper_record,
     yarn_record,
 )
 from dew.interop.families.deepseek import (
@@ -126,13 +126,10 @@ def _deepseek_v41_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wr
     """Read a DeepSeek-V4.1 bundle: the decoder with its routers' image-span
     bias, the ViT and the aligner (v41:1215-1222)."""
     text = _v41_decoder(hf_config, used, media_bias=True)
-    return {
-        'model_type': 'deepseek_v41', 'text_model_type': 'deepseek_v41', 'text': text,
-        'tower': translate_deepseek_v41_vision_config(hf_config),
-        'projector': translate_deepseek_v41_projector_config(
-            hf_config, record_int(text, 'emb_features')),
-        'image_token_id': record_int(hf_config, 'image_token_id'),
-        'tokens_per_image': None, 'video_token_id': None, 'extra_placeholder_ids': (), **NO_AUDIO}
+    width = record_int(text, 'emb_features')
+    return wrapper_record('deepseek_v41', text, translate_deepseek_v41_vision_config(hf_config),
+                          translate_deepseek_v41_projector_config(hf_config, width),
+                          record_int(hf_config, 'image_token_id'))
 
 
 def _v41_decoder(hf_config: Mapping[str, object], used: set[str], *, media_bias: bool) -> DecoderFields:
