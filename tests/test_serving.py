@@ -1835,8 +1835,8 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
 
 def beside_a_prefill_device(lone, slots: int) -> Server:
     """A server of `lone`'s on the first device whose prompts prefill on the second."""
-    return Server.from_task(lone, slots=slots, capacity=1024,
-                            prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    mesh = MeshSpec().build(jax.devices()[1:2])
+    return Server.from_task(lone, slots=slots, capacity=1024, prefill_mesh=mesh)
 
 
 @pytest.mark.mesh(devices=2)
@@ -1848,9 +1848,7 @@ def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_st
     from dew.training.ahead import stand_in_gpus
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
-
     serving = functools.partial(beside_a_prefill_device, lone, slots=2)
-
     shortest = sum(serving()._terms(AdmittedSize(1, Piece(1, 1)))[1])
     with stand_in_gpus(jax.devices()[:1], shortest - 1, share=1.0):
         server = serving()
@@ -1968,9 +1966,7 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
     prompts = [str(1 + at) * 40 for at in range(4)]
-
     serving = functools.partial(beside_a_prefill_device, lone, slots=4)
-
     roomy = serving()
     one, four = (sum(roomy._terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
     assert one < four
