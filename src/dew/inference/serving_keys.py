@@ -1,5 +1,5 @@
 """The keys a server's rows draw by: a request's as its row holds it (`row_seed`), and an admission's, made
-in one program (`row_keys`)."""
+in one program with no read back to the host (`row_keys`)."""
 
 from __future__ import annotations
 
@@ -33,9 +33,8 @@ def key_data(impl: str) -> KeyData:
 
 def row_seed(key: int | jax.Array, impl: str) -> int | jax.Array:
     """A request's key as a row holds it: an integer seed as given, for `row_keys` to make into a key, or a
-    key's data, its copy to the host begun here, so the admission that reads it waits only for a key still
-    being computed. `row_keys` makes and reads every row's key with the server's PRNG implementation
-    (`impl`), so a key of another is refused here, before the request queues."""
+    key's data. `row_keys` makes and reads every row's key with the server's PRNG implementation (`impl`), so
+    a key of another is refused here, before the request queues."""
     if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
         return int(key)
     typed = request_key(key)
@@ -43,34 +42,32 @@ def row_seed(key: int | jax.Array, impl: str) -> int | jax.Array:
         raise ValueError(f"a served request's key is {jax.random.key_impl(typed)}, and the server batches "
                          f"keys of the implementation that was the default as it was built, {impl}; pass an "
                          "integer seed or a key of that implementation")
-    data = jax.random.key_data(typed)
-    data.copy_to_host_async()
-    return data
+    return jax.random.key_data(typed)
 
 
 @functools.partial(outer_program, static_argnums=(5,))
-def row_keys(keys: jax.Array, seeds: jax.Array, seeded: jax.Array, folds: jax.Array,
+def row_keys(keys: tuple[jax.Array, ...], seeds: jax.Array, seeded: jax.Array, folds: jax.Array,
              continuations: jax.Array, impl: str) -> jax.Array:
-    """One fixed-width admission's key data: each row's key, its data in `keys` or `key(seed)` where it came
-    as an integer seed, folded by the row's index in the batch it came in, all of the server's PRNG
-    implementation (`impl`, a static argument, as no trace context holds the default one). A key made here
-    has the bits an eager `jax.random.key(seed)` has, so a request draws as it would alone, and submitting it
-    launched nothing (each submit's own small programs left the RTX 4080 idle between serving steps). A row
-    that is a request's continuation `c` past its first (`TextGeneration.n`) folds its key by `c` again, as
-    `continuation_keys` folds a call's row's. Every argument is the host's, so one executable takes each
-    admission of as many rows, wherever its requests' keys lay."""
+    """One fixed-width admission's key data, without a device-to-host read: each row's key, its data in `keys`
+    or `key(seed)` where it came as an integer seed, folded by the row's index in the batch it came in, all of
+    the server's PRNG implementation (`impl`, a static argument, as no trace context holds the default one). A
+    key made here has the bits an eager `jax.random.key(seed)` has, so a request draws as it would alone, and
+    submitting it launched nothing (each submit's own small programs left the RTX 4080 idle between serving
+    steps). A row that is a request's continuation `c` past its first (`TextGeneration.n`) folds its key by
+    `c` again, as `continuation_keys` folds a call's row's. The server lays every key on one device first
+    (`Server._row_keys`), so one executable takes each admission of as many rows, whichever came with keys."""
     def folded(row: jax.Array, fold: jax.Array, continuation: jax.Array) -> jax.Array:
         key = jax.random.fold_in(jax.random.wrap_key_data(row, impl=impl), fold)
         again = jax.random.key_data(jax.random.fold_in(key, continuation))
         return jnp.where(continuation > 0, again, jax.random.key_data(key))
 
     made = jax.vmap(lambda seed: jax.random.key_data(jax.random.key(seed, impl=impl)))(seeds)
-    return jax.vmap(folded)(jnp.where(seeded[:, None], made, keys), folds, continuations)
+    return jax.vmap(folded)(jnp.where(seeded[:, None], made, jnp.stack(keys)), folds, continuations)
 
 
-def no_rows(count: int, impl: str) -> tuple[np.ndarray, ...]:
+def no_rows(count: int, impl: str) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """What `row_keys` takes for an admission of `count` rows of no request: what it is compiled on ahead of
     the first."""
     key, folds = key_data(impl), np.zeros((count,), np.int32)
-    return (np.zeros((count, *key.shape), key.dtype), np.zeros((count,), np.int64), np.zeros((count,), bool),
+    return ([np.zeros(key.shape, key.dtype)] * count, np.zeros((count,), np.int64), np.zeros((count,), bool),
             folds, folds)

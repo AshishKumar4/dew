@@ -2220,8 +2220,13 @@ class Server:
             return admission_of({name: jnp.zeros((rows * self.groups, *held.shape), held.dtype)
                                     for name, held in self._carries(width, grouped).items()}, grouped)
 
-        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-            leaf.shape, leaf.dtype, sharding=self._admitted), jax.eval_shape(made))
+        def shaped(leaf: jax.ShapeDtypeStruct, placed: jax.sharding.Sharding | None) -> jax.ShapeDtypeStruct:
+            return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed)
+
+        admission = jax.tree.map(lambda leaf: shaped(leaf, self._admitted), jax.eval_shape(made))
+        # Off a mesh the host's arrays lie on no device of their own; the keys do (`_row_keys`).
+        return admission if self._admitted is not None else dataclasses.replace(
+            admission, keys=shaped(admission.keys, self._keyed_on))
 
     def _admit(self, pending: list[list[tuple[int, Row]]], admitted: AdmittedSize) -> Admission | None:
         """This step's admission of the `pending` pieces (`_seated`), at the size every process agreed on
@@ -2240,6 +2245,7 @@ class Server:
         count = share * len(self._local)
         held = {name: np.full((count, *field.shape), field.fill, field.dtype)
                 for name, field in self._carries(width, admitted.fields).items()}
+        keys: list[jax.Array | np.ndarray] = list(held.pop("keys"))
         seeds = np.zeros((count,), np.int64)
         seeded = np.zeros((count,), bool)
         folds = np.zeros((count,), np.int32)
@@ -2255,7 +2261,7 @@ class Server:
             if isinstance(row.seed, int):
                 seeds[index], seeded[index] = row.seed, True
             else:
-                held["keys"][index] = jax.device_get(row.seed)
+                keys[index] = row.seed
             table = self.rows.table(row)
             held["tables"][index, :len(table)] = table
             if isinstance(self.rows, PagedRows) and not row.synced:
@@ -2285,15 +2291,24 @@ class Server:
                 held[CONTEXT_LENGTHS][index] = len(row.context)
             if final:
                 self.rows.prefilled(row)
-        drawn = self._row_keys(held.pop("keys"), seeds, seeded, folds, continuations)
+        drawn = self._row_keys(keys, seeds, seeded, folds, continuations)
         return admission_of({**self._named(held), "keys": drawn}, admitted.fields)
 
-    def _row_keys(self, *rows: np.ndarray) -> jax.Array:
-        """The keys of an admission's `rows` on this process (`row_keys`), placed as the admission is: made in
+    @functools.cached_property
+    def _keyed_on(self) -> jax.sharding.Sharding:
+        """The device of this process's an admission's keys are made on: one its state lies on."""
+        held = self._carried.active.sharding.addressable_devices
+        return jax.sharding.make_single_device_sharding(min(held, key=lambda device: device.id))
+
+    def _row_keys(self, keys: Sequence[jax.Array | np.ndarray], *rows: np.ndarray) -> jax.Array:
+        """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
-        compiled ahead (`_compiled_for`)."""
+        compiled ahead (`_compiled_for`). `keys` lie wherever their requests put them, or on the host: each
+        goes to one device first, the host waiting for none, so a key still being computed there holds no
+        call back and every mix of them is one program's."""
         with self._context(), jax.set_mesh(None):
-            return self._placed([row_keys(*rows, self.prng)])[0]
+            laid = jax.device_put(tuple(keys), self._keyed_on)
+            return self._placed([row_keys(laid, *rows, self.prng)])[0]
 
     @functools.cached_property
     def _grammar_tables(self) -> tuple[np.ndarray, np.ndarray]:
