@@ -2158,22 +2158,32 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     sizes, shared = gradient_groups(matrix, group_sizes, plain)
     # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
     by_group = shared and any(GROUPS in axes for axes in prologue_axes)
-    if work is None and (prologue is None or (not by_group and _prologue_keeps_launch(
-            lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
-            options))):
-        gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
-                           **options)
+    # A matrix stored transposed (`[groups, width, depth]`) takes its gradient as the cotangent's product with
+    # the rows, `dYᵀ X`, its operands and their tables in turn: no transpose of the stack formed (row 19471;
+    # XLA:TPU lowers none of a reference compiled as written). A hook on it reads the stored order's sums, so
+    # a hooked one is formed in the rows' order and laid as stored after.
+    turned = plain['transpose_rhs'] and epilogue is None
+    if turned:
+        options = {**options, 'gather': None if options['gather'] is None else options['gather'][::-1]}
+    if work is None and not (turned and prologue is not None) and (prologue is None or (
+            not by_group and _prologue_keeps_launch(lhs.astype(compute), d_product, sizes, prologue,
+                                                    prologue_arrays, prologue_axes, matrix.dtype, options))):
+        rows = lhs.astype(compute)
+        gradient = (_gemm_t(d_product, rows, sizes, None, (), (), **options) if turned else
+                    _gemm_t(rows, d_product, sizes, prologue, prologue_arrays, prologue_axes, **options))
     else:
         # A prologue's rows gathered as they are formed, their table spent; a plain product's its launch's.
         table = None if prologue is None else tables[0]
         if table is not None:
-            options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
+            gather = None if tables[1] is None else (None, tables[1])
+            options = {**options, 'gather': gather[::-1] if turned and gather is not None else gather}
         # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
         weighed, formed = combined.weighed_at(prologue, work)
         operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
                                group_sizes, formed)
-        gradient = _gemm_t(operand, d_product, sizes, None, (), (), **options)
-    gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
+        gradient = (_gemm_t(d_product, operand, sizes, None, (), (), **options) if turned
+                    else _gemm_t(operand, d_product, sizes, None, (), (), **options))
+    gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
     return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,

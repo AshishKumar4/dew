@@ -344,16 +344,14 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
 
     def portable(*flat):
         sizes = flat[-1]
+        # A transposed read's matrices contracted where they lie (`transposed`), no transpose formed.
         if dense:
-            terms = [xla_products.xla_dot(flat[2 * i],
-                                          flat[2 * i + 1].T if transpose_rhs else flat[2 * i + 1],
+            terms = [xla_products.xla_dot(flat[2 * i], flat[2 * i + 1], transposed=transpose_rhs,
                                           precision=precision, preferred_element_type=wide)
                      for i in range(count)]
         else:
-            terms = [xla_products.xla_ragged_dot(
-                         flat[2 * i],
-                         jnp.swapaxes(flat[2 * i + 1], 1, 2) if transpose_rhs else flat[2 * i + 1],
-                         sizes, precision=precision, preferred_element_type=wide)
+            terms = [xla_products.xla_ragged_dot(flat[2 * i], flat[2 * i + 1], sizes, precision=precision,
+                                                 preferred_element_type=wide, transposed=transpose_rhs)
                      for i in range(count)]
         return functools.reduce(jnp.add, terms).astype(out_d)
 

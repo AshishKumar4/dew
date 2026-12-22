@@ -118,7 +118,8 @@ def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tup
     # A product of the cotangent's width at a precision fp32 operands take (`_kept`), where it is fp32's.
     at_work = _kept(precision) if jnp.dtype(work).itemsize >= 4 else precision
     if group_sizes is None:
-        through = jnp.dot(dy, matrix.T, precision=at_work, preferred_element_type=wide)
+        through = xla_products.xla_dot(dy, matrix, transposed=True, precision=at_work,
+                                       preferred_element_type=wide)
     else:
         through = xla_products.xla_ragged_dot(dy, matrix, group_sizes, precision=at_work,
                                               preferred_element_type=wide, transposed=True)

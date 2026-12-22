@@ -113,10 +113,9 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
         rhs = layer_of(rhs)
         paired = None if paired is None else layer_of(paired)
-    given = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
-    # A transposed read's matrices as given, `[groups, width, depth]`, each ragged dot contracting the depth
-    # where it lies (`xla_ragged_dot`'s `transposed`), the portable projection's too.
-    matrices = given
+    # A transposed read's matrices as given, `[groups, width, depth]`, each product contracting the depth
+    # where it lies (`xla_ragged_dot`'s and `xla_dot`'s `transposed`), the portable projection's too.
+    matrices = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
     rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
             else (lhs, joined))
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
@@ -143,7 +142,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         for index, (product, each) in enumerate(zip(products, matrices, strict=True)):
             if dense:
                 # A transposed read's matrix as given (`[width, depth]`), contracted along the depth it holds.
-                matrix = given[index][0].astype(lhs.dtype)
+                matrix = each[0].astype(lhs.dtype)
                 target = (direct_dtype(product, 1, matrix, int(transpose_rhs), dtypes[index], precision, wide)
                           if direct else wide)
                 accs.append(xla_products.xla_dot(product, matrix, transposed=transpose_rhs,

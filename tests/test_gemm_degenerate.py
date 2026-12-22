@@ -476,11 +476,14 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
 
     from dew.nn.kernels.lowered import read_operations
 
-    case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", "n-major", "row-scale", "bfloat16"),
-                    strict=True))
-    with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
-        lowered = jax.jit(with_gradients(_call(case, REFERENCE))).trace(*_spec(case)).lower(
-            lowering_platforms=("tpu",))
+    def twin(matrix: str):
+        # The cell's training step on the reference route, its matrix stored `matrix` (a k-major one's
+        # gradient formed in its stored order, row 19471).
+        case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", matrix, "row-scale", "bfloat16"),
+                        strict=True))
+        with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
+            return jax.jit(with_gradients(_call(case, REFERENCE))).trace(*_spec(case)).lower(
+                lowering_platforms=("tpu",))
 
     def stack_transposed(operation) -> str | None:
         # A transpose of a stack of matrices, its operand's type where it is one.
@@ -489,8 +492,9 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
         operand = ir.RankedTensorType(operation.operands[0].type)
         return str(operand) if operand.rank == 3 else None
 
-    swapped = read_operations(lowered, stack_transposed)
-    assert not swapped, swapped
+    for matrix in ("n-major", "k-major"):
+        swapped = read_operations(twin(matrix), stack_transposed)
+        assert not swapped, (matrix, swapped)
 
     # A compute-typed call (a mixture's, `compute`), its forward mode too: its protected projection
     # (`xla_products.portable_projection`) reads the stack where it lies.
