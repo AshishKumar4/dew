@@ -486,7 +486,6 @@ def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (),
     from dew.inference.serving_kernel import AdmittedSize
 
     size = AdmittedSize(rows, server._piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
-    server._room(size)
-    placed = server._over.placed[size]
+    placed = server._terms(size)
     assert placed is not None
     return sum(placed)

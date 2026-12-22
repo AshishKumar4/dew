@@ -2260,7 +2260,7 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def works_by_slot(self, *, drafting: bool) -> bool:
         """Whether its layers' work runs over every slot they are handed (`dew.nn.protocols.WorksBySlot`)."""
-        return (drafting and (self.block_draft is not None or self.dspark is not None)
+        return ((drafting and (self.block_draft is not None or self.dspark is not None))
                 or any(mixer.works_by_slot for mixer in self.declared_mixers))
 
 
