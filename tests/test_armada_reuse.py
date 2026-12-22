@@ -339,6 +339,62 @@ def controller_begins(stored: dict[str, bytes], rows: list[dict]) -> None:
             "reds": [*before.get("reds", ()), asked["epoch"]]}).encode()
 
 
+def evidence_in(stored: dict[str, bytes]) -> dict[str, bytes]:
+    """What each red kept of its inputs, by its record's key."""
+    return {key: body for key, body in stored.items() if "-reds/" in key}
+
+
+def flaky_red(ci, monkeypatch, stored: dict[str, bytes], verdict: Path, writer: str) -> None:
+    """`flaky_row`'s row run red, its epoch begun by `writer`: the red is told before anything it ran on is
+    read, its request with it, and what it ran on is kept by its epoch, sent by its task, or, for one
+    cancelled before that, left by it for its node's agent."""
+    artifacts = verdict.parent / "artifacts"
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
+    monkeypatch.setenv("FAIL", "1")
+    verdict.unlink()
+    if writer != "task":
+        monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
+        monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
+    epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
+    write, told, kept = ci.running.write_verdict, [], evidence_in(stored)
+
+    def writing(out: Path, rows: list[dict]) -> None:
+        # What the agent reads of an attempt ended from here on.
+        if not told and any(row["exitCode"] for row in rows):
+            told.append(json.loads(json.dumps(rows)))
+            read.setattr(ci.run_keys.followed, "recorded", recorded)
+        write(out, rows)
+
+    def cancelled(*args, **named) -> None:
+        raise Cancelled
+
+    def unread(*args, **named) -> None:
+        raise AssertionError("a red's inputs are read before its verdict is written")
+
+    recorded = ci.run_keys.followed.recorded
+    with monkeypatch.context() as read, monkeypatch.context() as patched:
+        read.setattr(ci.run_keys.followed, "recorded", unread)
+        patched.setattr(ci.running, "write_verdict", writing)
+        if writer.endswith("cancelled"):
+            patched.setattr(ci.run_keys, "kept_evidence", cancelled)
+            with pytest.raises(Cancelled):
+                armada_task(ci, monkeypatch, verdict, policy="off")
+            rows = json.loads(verdict.read_text())["rows"]
+            assert evidence_in(stored) == kept and agent_publishes(stored, artifacts) == 1
+        else:
+            rows = armada_task(ci, monkeypatch, verdict, policy="off")
+            assert [row["exitCode"] for row in rows] == [1, 0, 0]
+            assert not agent_publishes(stored, artifacts)
+    assert rows[0]["exitCode"] == 1 and len(evidence_in(stored)) == len(kept) + 1
+    if writer != "task":
+        assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
+        assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
+        controller_begins(stored, rows[:1])
+        monkeypatch.delenv("DEW_OUTBOX_EPOCHS")
+        monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
+    monkeypatch.delenv("FAIL")
+
+
 @pytest.mark.parametrize("writer", ["task", "controller", "controller of a task cancelled"])
 def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
         ci, tmp_path, monkeypatch, cache_worker, writer):
@@ -363,64 +419,14 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     whole, revoked = ["tests/test_a.py tests/test_b.py tests/test_c.py"], ["tests/test_a.py",
                                                                          "tests/test_b.py tests/test_c.py"]
     assert planned() == whole and len(entries) == 1
-    artifacts = tmp_path / ".verdict/artifacts"
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
-
-    def red_run() -> None:
-        monkeypatch.setenv("FAIL", "1")
-        verdict.unlink()
-        if writer != "task":
-            monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", os.environ["DEW_XLA_CACHE_URL"])
-            monkeypatch.setenv("DEW_OUTBOX_EPOCHS", "1")
-        epochs = {key: body for key, body in stored.items() if "-epochs/" in key}
-        write, told, kept = ci.running.write_verdict, [], evidence()
-
-        def writing(out: Path, rows: list[dict]) -> None:
-            # What the agent reads of an attempt ended from here on.
-            if not told and any(row["exitCode"] for row in rows):
-                told.append(json.loads(json.dumps(rows)))
-                read.setattr(ci.run_keys.followed, "recorded", recorded)
-            write(out, rows)
-
-        def cancelled(*args, **named) -> None:
-            raise Cancelled
-
-        def unread(*args, **named) -> None:
-            raise AssertionError("a red's inputs are read before its verdict is written")
-
-        recorded = ci.run_keys.followed.recorded
-        with monkeypatch.context() as read, monkeypatch.context() as patched:
-            read.setattr(ci.run_keys.followed, "recorded", unread)
-            patched.setattr(ci.running, "write_verdict", writing)
-            if writer.endswith("cancelled"):
-                patched.setattr(ci.run_keys, "kept_evidence", cancelled)
-                with pytest.raises(Cancelled):
-                    armada_task(ci, monkeypatch, verdict, policy="off")
-                rows = json.loads(verdict.read_text())["rows"]
-                assert evidence() == kept and agent_publishes(stored, artifacts) == 1
-            else:
-                rows = armada_task(ci, monkeypatch, verdict, policy="off")
-                assert [row["exitCode"] for row in rows] == [1, 0, 0]
-                assert not agent_publishes(stored, artifacts)
-        assert rows[0]["exitCode"] == 1 and len(evidence()) == len(kept) + 1
-        if writer != "task":
-            assert {key: body for key, body in stored.items() if "-epochs/" in key} == epochs
-            assert [row["pending_revocations"] for row in told[0]] == [rows[0]["pending_revocations"]]
-            controller_begins(stored, rows[:1])
-            monkeypatch.delenv("DEW_OUTBOX_EPOCHS")
-            monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE")
-        monkeypatch.delenv("FAIL")
-
-    def evidence() -> dict[str, bytes]:
-        return {key: body for key, body in stored.items() if "-reds/" in key}
 
     # Another tree, its change in the module the red executes: red there, this tree's green stands here.
     module.write_text(here + "BROKEN = 1\n")
-    red_run()
+    flaky_red(ci, monkeypatch, stored, verdict, writer)
     module.write_text(here)
     assert planned() == whole
     # The same red with its evidence gone: it revokes.
-    held = evidence()
+    held = evidence_in(stored)
     for key in held:
         del stored[key]
     assert planned() == revoked
@@ -443,7 +449,7 @@ def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_anot
     stored[green] = kept
     assert planned() == whole
     # The flaky red, on these very inputs: it revokes.
-    red_run()
+    flaky_red(ci, monkeypatch, stored, verdict, writer)
     assert planned() == revoked
     # Another tree's green run after the red, then this tree again: it brings back none of this tree's green
     # runs from before the red.
