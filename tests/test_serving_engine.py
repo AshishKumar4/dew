@@ -542,7 +542,8 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
         lie, here)
     whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
     left, right = whole[:, :4], whole[:, 4:]
-    members = [jax.device_put(left, there), right if lie == "one on the host" else jax.device_put(right, there)]
+    members = [jax.device_put(left, there),
+               right if lie == "one on the host" else jax.device_put(right, there)]
     handed = {"kernel": Members(members), "bias": jax.device_put(whole, there)}
     served = {name: jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), here) for name in handed}
     for leaf in reloaded(handed, served).values():
