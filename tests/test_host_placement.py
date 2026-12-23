@@ -794,7 +794,7 @@ to forty, resolve on AMD's arithmetic (row 19627)."""
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
+@pytest.mark.parametrize("spec, accumulation", list(HOST_TABLE_SEEDS))
 def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
         spec, accumulation):
     """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
