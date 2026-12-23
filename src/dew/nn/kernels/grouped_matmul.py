@@ -503,14 +503,14 @@ _RIME_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 def _rime_product(case: GroupedCase) -> bool:
     """A product `_rime_launch` hands Rime's GEMMs, before Rime's own planner judges it (`_rime_plan`): on a GPU,
     every operand whole, no pair, gathered or scattered rows, side matrix, table, hook, FP8 scales or promoted
-    sum, a dense kernel gradient, and no tile a caller pinned for the template's launch (`tuning.pinned`). Its
+    sum, and no tile a caller pinned for the template's launch (`tuning.pinned`). Its
     dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the planner's to
-    judge: Rime zero-fills the rows past its groups. A grouped kernel gradient is `rime.grouped_tgmm`'s, its
-    rows' groups summed apart."""
+    judge: Rime zero-fills the rows past its groups. A kernel gradient is `rime.grouped_tgmm`'s, its rows' groups
+    summed apart (a dense one's one group, `[1, K, N]` as the template's)."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if (not case.placed or not case.whole or case.product.refusal is not None or case.paired
             or case.kind.fp8 or case.kind.promoted or targets.tpu(case.call.target)
-            or (gradient and case.kind.dense) or (gradient and (case.gathered or case.scattered))):
+            or (gradient and (case.gathered or case.scattered))):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
     if binding is not None and binding[0].pinned(binding[1]) is not None:
