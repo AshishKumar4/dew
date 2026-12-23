@@ -1483,10 +1483,9 @@ class GlobalStream(Cursored):
                 f"past {len(saved.completed)} phase(s), and this run reads one order "
                 f"({self._order}); resume it with the phases that wrote it"
             )
-        from dew.data.plan import same_order, saved_version
+        from dew.data.plan import same_order
 
-        # The saved order as its plan's version described its stages (`Plan.order_under`).
-        if not same_order(saved.order, self._base_plan.order_under(saved_version(saved.plan))):
+        if not same_order(saved.order, json.dumps(self._base_plan.spelled_order(), sort_keys=True)):
             raise _position.PlanChanged(
                 ("order",),
                 f"the saved data position is {saved.records} records into "
@@ -1682,11 +1681,10 @@ class PhasedStream(Cursored):
 
     @property
     def staged_at(self) -> tuple[int, ...]:
-        """The records each later phase that begins a stage (`PhaseStaging.begins`) begins at as a batch ramp
-        cuts the run (`ramp`), which the ramp's stages state beside its rows' (`RampedStream.stages`)."""
-        staging = self._staging
-        return () if not self._ramped or staging is None else tuple(
-            end for phase, end in enumerate(self._ends, 1) if end is not None and staging.begins(phase))
+        """The records each later phase begins its stage at as a batch ramp cuts the run (`ramp`), which the
+        ramp's stages state beside its rows' (`RampedStream.stages`)."""
+        return () if not self._ramped or self._staging is None else tuple(
+            end for end in self._ends if end is not None)
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -1738,7 +1736,7 @@ class PhasedStream(Cursored):
 
     def __next__(self) -> Batch:
         if self._staging is not None:
-            # Refused at its first batch, by the rule a position it was restored to names (`set_state`).
+            # Refused at its first batch where a phase begins inside an update.
             self._staging.aligned()
         phase = phase_at(self._ends, self._records)
         if phase != self._current:
@@ -1796,12 +1794,12 @@ class PhasedStream(Cursored):
                                                          if end is not None),
             origin=self._shift(phase),
             shifts=tuple(self._shift(index) for index in range(phase)) if self._shifts else (),
-            # A run an earlier Dew staged saved again as it was saved, so each resume stages it alike.
-            stages=None if self._staging is not None and self._staging.earlier else _position.STAGES,
         )
 
     def set_state(self, state: bytes) -> None:
         from dew.data.balance import saved_phase_dealings
+        from dew.data.plan import staged_by
+
         saved = _position.read(state)
         unread = bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
         ends, shifts = self._restored_ends(saved), saved.shifted
@@ -1815,6 +1813,7 @@ class PhasedStream(Cursored):
 
         try:
             self._compared(saved, ends, shifts, stream)
+            staged_by(saved.stages)
         except BaseException:
             for reader in staged.values():
                 reader.close()
@@ -1827,12 +1826,6 @@ class PhasedStream(Cursored):
         if self._tokens is None:  # Every phase of the step clock open, as the run opened them.
             for index in range(len(self._open)):
                 self._stream(index)
-        if self._staging is not None:
-            # Staged by the rule it was saved under: an earlier Dew's where a run of phases (phases it
-            # completed, or its plan's) names none (`_position.STAGES`), a single order's resumed into phases
-            # by this Dew's.
-            phased = bool(saved.completed) or (saved.plan is not None and "phases" in saved.plan)
-            self._staging.restored(earlier=saved.stages is None and phased)
 
     def _restored_ends(self, saved: _position.Global) -> list[int | None]:
         """The ends a restore of `saved` reads by: this run's on the step clock; on the token clock, those its
@@ -1914,10 +1907,7 @@ class PhasedStream(Cursored):
         (`_position.Global.origin`), so every boundary falls where the run's progress places it. On the step
         clock the progress is `steps`, the records this stream's own batches make of them; on the token clock
         the phases the run's commits ended, at the records `saved` states, or none where nothing of `saved` is
-        readable, its committed tokens then ending them from the start (`dew.training._fit.stage_reached`).
-        Its data started again by this Dew, it stages by this Dew's rule (`_position.STAGES`)."""
-        if self._staging is not None:
-            self._staging.restored(earlier=False)
+        readable, its committed tokens then ending them from the start (`dew.training._fit.stage_reached`)."""
         if self._tokens is None:
             records = 0
             for phase, batch in enumerate(self.batches):
@@ -2092,9 +2082,9 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened, self._shares = list(readers), list(ends[:-1]), opened, shares
-        # Each phase's statement, read once a field rule and resolved balance dealing (`_statement`).
+        # Each phase's statement, read once a published form and resolved balance dealing (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int, bool, str | None, str], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, bool, str | None, str], tuple[str, Ends]] = {}
         self._phase_dealings: dict[int, str] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
@@ -2171,7 +2161,7 @@ class StepPhases(Forwarding):
 
     def __next__(self) -> Batch:
         if self._staging is not None:
-            # Refused at its first batch, by the rule a position it was restored to names (`set_state`).
+            # Refused at its first batch where a phase begins inside an update.
             self._staging.aligned()
         phase = phase_at(self._ends, self._steps)
         batch = dict(next(self._stream(phase)))
@@ -2254,11 +2244,7 @@ class StepPhases(Forwarding):
                   if any(self._shared) else {})
         # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
-        from dew.data.plan import PLAN_VERSIONS, described_under
-
-        # Its phases named by the rule its phase's reader writes its plan by (`Plan.record`), this Dew's.
-        with described_under(PLAN_VERSIONS[-1]):
-            identities = [self._identity(index) for index in range(phase + (not unread))]
+        identities = [self._identity(index) for index in range(phase + (not unread))]
         # The count of shares it is read over (`_position.Phased.shares`), which its checkpoint states too.
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
@@ -2267,42 +2253,39 @@ class StepPhases(Forwarding):
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
             "encoded": isinstance(own, bytes),
-            # The rule it stages by (`_position.STAGES`), none where it goes on as an earlier Dew staged it.
-            **({} if self._staging is not None and self._staging.earlier else {"stages": _position.STAGES}),
+            "stages": _position.STAGES,
             **({"translates": self._translates} if unread else {})}}).encode()
 
     def restarted(self, steps: int, saved: bytes | None = None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
         that step stands in, its own stream opened at its start, and the run's steps, so each later phase
         ends at the step it was written to; on the token clock the first, which the run's commits then end
-        where they reached (`dew.training._fit.phases_ended`). Its data started again by this Dew, it
-        stages by this Dew's rule (`_position.STAGES`). Each phase the run's position `saved` completed
-        keeps the dealing its identity matched there (`matched_dealings`, row 19276)."""
+        where they reached (`dew.training._fit.phases_ended`). Each phase the
+        run's position `saved` completed keeps the dealing its identity matched there (`matched_dealings`, row
+        19276)."""
         self._steps = steps
         if saved is not None:
             from dew.data.balance import matched_dealings
 
             self._phase_dealings = matched_dealings(saved, self._phase(), self._read_alike)
-        if self._staging is not None:
-            self._staging.restored(earlier=False)
         return self.get_state()
 
     def set_state(self, state: bytes) -> None:
-        from dew.data.plan import saved_identity, saved_version
+        from dew.data.plan import read_by, saved_identity, staged_by
 
         saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
                        "saved phases' position")
         place = _position.phased(saved)
         phase, ends, steps, tokens = place.phase, list(place.ends), place.steps, list(place.tokens)
         own = place.position
-        identities = [saved_identity(held) for held in place.identities]
-        # The plan version its phase's own reader recorded, which its identities describe their steps by; this
-        # Dew's where it recorded none, as no reader of an unread phase did.
         own_plan = None if own is None else _position.saved_plan(own)
-        version = None if own_plan is None else saved_version(own_plan)
+        if own_plan is not None:  # Its version first, which its phases' identities are written under.
+            read_by(json_value(own_plan.get("version"), "the saved phase's plan version"))
+        staged_by(place.stages)
+        identities = [saved_identity(held) for held in place.identities]
         held = self._held_ends(ends, steps, tokens)
         matched = (None if phase >= len(self._make) or ends != held[:phase]
-                   else self._read_alike(identities, phase, version, place.shares))
+                   else self._read_alike(identities, phase, place.shares))
         if matched is None:
             raise _position.PlanChanged(
                 ("phases",), f"the saved run finished phases ending at steps {ends}, and this run's phases "
@@ -2357,10 +2340,6 @@ class StepPhases(Forwarding):
                 from dew.data.balance import resolved_dealing
                 dealings[phase] = resolved_dealing(rules)
         self._phase_dealings = dealings
-        if self._staging is not None:
-            # Staged by the rule it was saved under, once restored: an earlier Dew's where none
-            # (`_position.STAGES`).
-            self._staging.restored(earlier="stages" not in saved)
 
     def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
         """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
@@ -2384,22 +2363,21 @@ class StepPhases(Forwarding):
                              "position was written by dew and is damaged")
         return [*ends, *[None] * (len(self._ends) - len(ends))]
 
-    def _read_alike(self, saved: Sequence[str], phase: int, version: int | None, shares: int | None
-                    ) -> dict[int, str] | None:
+    def _read_alike(self, saved: Sequence[str], phase: int, shares: int | None) -> dict[int, str] | None:
         """Match completed-phase identities, admitting historical `WorkBalance.LEGACY_DEALING` per phase."""
         from dew.data.balance import match_completed_dealings
-        return match_completed_dealings(saved, phase, self._identity, version, shares)
+        return match_completed_dealings(saved, phase, self._identity, shares)
 
     def _identity(self, phase: int, dealing: str | None = None) -> str:
         """Phase `phase`'s plan identity (`Loader.stated`)."""
         return self._statement(phase, dealing)[0]
 
     def _statement(self, phase: int, dealing: str | None = None) -> tuple[str, Ends]:
-        """Phase `phase`'s statement (`Loader.stated`), cached by field rule and balance dealing rule."""
+        """Phase `phase`'s statement (`Loader.stated`), cached by balance dealing rule."""
         from dew.data.pipeline import WorkBalance
-        from dew.data.plan import rule_in_force, shares_unstated_in_force, tokenizers_in_force
+        from dew.data.plan import shares_unstated_in_force, tokenizers_in_force
         rule = self._phase_dealings.get(phase, WorkBalance.DEALING) if dealing is None else dealing
-        key = (phase, rule_in_force(), tokenizers_in_force(), shares_unstated_in_force(), rule)
+        key = (phase, tokenizers_in_force(), shares_unstated_in_force(), rule)
         if key not in self._stated:
             self._stated[key] = self._statements[phase](rule)
         return self._stated[key]
