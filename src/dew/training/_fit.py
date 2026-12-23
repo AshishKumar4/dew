@@ -69,7 +69,7 @@ from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
 from dew.optim import OptimConfig
 from dew.optim_schedules import reclocked
 from dew.scores import Summary
-from dew.state import Open, TrainState, last_commit, local_count, update_open
+from dew.state import Accumulation, Open, TrainState, last_commit, local_count, update_open
 from dew.telemetry.profile import Profiler, region
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
@@ -1107,17 +1107,31 @@ def restored(state: TrainState, resume: int, examples: int | None) -> TrainState
 
 def afresh(initial: TrainState, made: optax.OptState, examples: int | None) -> TrainState:
     """A state supplied to a fit, which reads its data afresh: its clock of examples at none consumed
-    where the run is on that clock (`examples`), none on another, and its schedules in the form the run's
+    where the run is on that clock (`examples`), none on another, the start of an update it stands inside
+    on that clock too (`dew.state.WindowStart`), and its schedules in the form the run's
     own optimizer makes (`made`, its init's shapes; `dew.optim_schedules.reclocked`), a DiLoCo run's in each
     group's inner state, its outer optimizer's as it is."""
     consumed = None if examples is None else jnp.zeros((), jnp.int32)
     if initial.inner is not None:
         return dataclasses.replace(initial, consumed=consumed, inner=regrouped(
-            initial.inner, lambda own: dataclasses.replace(own, opt_state=reclocked(own.opt_state, made),
-                                                           deferred=waiting(made) if own.deferred is None
-                                                           else own.deferred)))
+            initial.inner, lambda own: dataclasses.replace(
+                own, opt_state=reclocked(own.opt_state, made),
+                deferred=waiting(made) if own.deferred is None else own.deferred,
+                accumulation=_rebased(own.accumulation, examples))))
     return dataclasses.replace(initial, consumed=consumed, opt_state=reclocked(initial.opt_state, made),
-                               deferred=waiting(made) if initial.deferred is None else initial.deferred)
+                               deferred=waiting(made) if initial.deferred is None else initial.deferred,
+                               accumulation=_rebased(initial.accumulation, examples))
+
+
+def _rebased(window: Accumulation | None, examples: int | None) -> Accumulation | None:
+    """`window`'s start (`dew.state.WindowStart`) on the clock of a fit that reads its data afresh
+    (`afresh`): the update it stands inside began on the clock of the fit that made it, and on this one's
+    at none read where it counts examples, none kept where it does not."""
+    if window is None or window.started is None:
+        return window
+    began = jnp.shape(window.started.step)
+    return dataclasses.replace(window, started=dataclasses.replace(
+        window.started, consumed=None if examples is None else jnp.zeros(began, jnp.int32)))
 
 
 def validation_read(name: str, suite: EvalSuite, *, read: bool, previewed: bool) -> None:

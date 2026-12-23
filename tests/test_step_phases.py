@@ -392,6 +392,27 @@ def test_a_run_over_phases_cut_per_share_stopped_in_either_phase_lands_where_the
     assert not (tmp_path / "indivisible").exists() or not any((tmp_path / "indivisible").iterdir())
 
 
+def test_a_stage_that_drops_a_part_filled_update_reopens_the_window_a_stopped_run_rolls_back_to(tmp_path):
+    """Three steps to an update. A run bounded in examples over a streamed read, which no plan counts ahead,
+    ends on a shortened update off the steps' grid, and its state is handed to a run with checkpoints
+    over two phases on the step clock, the second from the next step of the grid: that run's first update,
+    part filled, is dropped where the second phase begins (`Trainer._staged`), and its window opens again
+    there. Stopped one step later, inside that window, the run ends and saves where the window opened with
+    the batch it consumed (`FitRun.window_opening`), and a longer run resumes there to that update's end."""
+    from dew.checkpoints import Checkpoints
+
+    streamed = member(1, endless=True).read("streamed").batch(tokens=128)
+    handed = trainer_of(Counted(), rate=0.1, accumulation=3).fit(streamed, examples=16, log_every=100)
+    ended = int(handed.step)
+    assert ended % 3, ended
+    stage = ended + 3 - ended % 3
+    data = compiled("indexed", (source(1), stage), (source(2), None))
+    stopped = trainer(tmp_path, accumulation=3).fit(data, steps=stage + 1, log_every=100, state=handed)
+    assert int(stopped.step) == Checkpoints(str(tmp_path)).latest == stage
+    resumed = trainer(tmp_path, accumulation=3).fit(data, steps=stage + 3, log_every=100)
+    assert int(resumed.step) == stage + 3
+
+
 @pytest.mark.parametrize("read_as", ["per-share", "global"])
 def test_a_phase_beginning_inside_an_update_and_a_run_staged_otherwise_are_refused(read_as):
     """Two phases of one batch, the second beginning one step in, inside an update of two steps, are refused
