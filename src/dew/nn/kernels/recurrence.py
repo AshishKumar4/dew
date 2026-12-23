@@ -915,7 +915,8 @@ def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bo
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
     (`_rime_staged`) or a program's shared memory holds its block of the state (`_held_whole`), else a
     launch a token (`_in_turn`)."""
-    if _rime_staged(hooks, given, dtype, last=last) is not None or _held_whole(hooks, given):
+    if (_rime_staged(hooks, given, dtype, last=last, outputs=outputs) is not None
+            or _held_whole(hooks, given)):
         return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
     return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
                     outputs=outputs)
@@ -1002,7 +1003,7 @@ def rime_token_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_
                                     query=jax.ShapeDtypeStruct((*token, key_width), io_dtype),
                                     key=jax.ShapeDtypeStruct((*token, key_width), io_dtype),
                                     value=jax.ShapeDtypeStruct((*token, value_width), io_dtype)),
-                        None, last=True) is not None
+                        None, last=True, outputs=True) is not None
 
 
 def rime_step_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, sm: str) -> bool:
@@ -1027,22 +1028,24 @@ type RimeForm = dict[str, bool | int | float | str]
 """A Rime decode launch's attributes and its operands' dtype tags (`_rime_staged_form`)."""
 
 
-def _rime_staged_form(hooks: Hooks, operands: Step, dtype, *, last: bool) -> RimeForm | None:
+def _rime_staged_form(hooks: Hooks, operands: Step, dtype, *, last: bool, outputs: bool) -> RimeForm | None:
     """`rime.recurrence_step_staged`'s form of `operands`' tokens, each on an axis after the rows (`steps`'),
     under `hooks`, the output in `dtype` (the tokens' where None): its attributes and its operands' dtype
     tags, which its emission and its planner's admission read alike
     (`rows_dispatch.recurrence_step_staged_planned`). None where those attributes state none of the call:
     several tokens of which it keeps the last's state alone (`last`, a verify's and a commit's), which Rime
-    writes after each token (its state written once a call, row 19341, waits on a form keeping the last
-    alone); an update Rime's step does not take (`_rime_update`), a conv's activation other than a silu, a
-    gated norm other than a head's of a silu gate, unrounded, read back in the tokens' dtype or not at all,
-    or operands and an output of other dtypes than the tokens', which Rime reads and writes in one."""
+    writes after each token, or no output (a fold's, `outputs`), which Rime normalizes and writes all the
+    same (a commit's state written once a call and no output, row 19341, waits on forms keeping the last
+    state alone and the output none); an update Rime's step does not take (`_rime_update`), a conv's
+    activation other than a silu, a gated norm other than a head's of a silu gate, unrounded, read back in
+    the tokens' dtype or not at all, or operands and an output of other dtypes than the tokens', which Rime
+    reads and writes in one."""
     from dew._rime import rows_dispatch as _rime_rows
 
     conv, norm = hooks.conv, hooks.output
     streams = ((operands.token,) if conv is not None else (operands.query, operands.key, operands.value))
-    if any(stream is None for stream in streams) or (last and streams[0].shape[1] > 1) or not _rime_update(
-            hooks) or (conv is not None and conv.activation not in (None, 'silu')):
+    if (any(stream is None for stream in streams) or (last and streams[0].shape[1] > 1) or not outputs
+            or not _rime_update(hooks) or (conv is not None and conv.activation not in (None, 'silu'))):
         return None
     io = jnp.dtype(streams[0].dtype)
     alike = (*streams, *((operands.z,) if norm is not None else ()))
@@ -1075,14 +1078,14 @@ def _rime_staged_form(hooks: Hooks, operands: Step, dtype, *, last: bool) -> Rim
             'norm_round_in': norm.read_in is not None} if norm is not None else {})}
 
 
-def _rime_staged(hooks: Hooks, operands: Step, dtype, *, last: bool) -> RimeForm | None:
+def _rime_staged(hooks: Hooks, operands: Step, dtype, *, last: bool, outputs: bool) -> RimeForm | None:
     """`_rime_staged_form` of `operands`' tokens where Rime's emitter admits it on the target GPU, else
     None: their one launch (`steps`), a decode token's with its conv or its gated norm (`step`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
     if not _rime_rows.rime_ready() or (sm := _rime_rows.target_sm()) is None:
         return None
-    form = _rime_staged_form(hooks, operands, dtype, last=last)
+    form = _rime_staged_form(hooks, operands, dtype, last=last, outputs=outputs)
     if form is None:
         return None
     batch, count = (operands.token if hooks.conv is not None else operands.value).shape[:2]
@@ -1222,7 +1225,8 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
         return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
     use_rime = not tokens and outputs and kernel != 'step' and _rime_step_eligible(hooks, operands)
     staged = (None if use_rime or kernel == 'step'
-              else _rime_staged(hooks, operands if tokens else _tokened(operands), dtype, last=last))
+              else _rime_staged(hooks, operands if tokens else _tokened(operands), dtype, last=last,
+                                outputs=outputs))
     assert kernel != 'rime' or use_rime or staged is not None, "the decode selector's Rime step takes it"
     if use_rime:
         launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
