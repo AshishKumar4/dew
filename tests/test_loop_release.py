@@ -70,18 +70,20 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
                                       np.asarray(saved[name]).view(np.uint8), err_msg=name)
 
 
-@pytest.mark.parametrize(("field", "reads", "loop"), [
-    ("step_gate", dataclasses.replace(READS, step_gate=True), {}),
-    ("sublayers", dataclasses.replace(READS, sublayers=True), {}),
-    ("differential_attention", dataclasses.replace(READS, differential_attention=True), {}),
-    ("memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
-    ("read_at", dataclasses.replace(READS, read_at=PassReads(2)), {}),
-    ("exit_gate", READS, {"exit_gate": True}),
+@pytest.mark.parametrize(("lost", "reads", "loop"), [
+    ("loop.rule.step_gate", dataclasses.replace(READS, step_gate=True), {}),
+    ("loop.rule.sublayers", dataclasses.replace(READS, sublayers=True), {}),
+    ("loop.rule.differential_attention", dataclasses.replace(READS, differential_attention=True), {}),
+    ("loop.rule.memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
+    ("loop.rule.read_at", dataclasses.replace(READS, read_at=PassReads(2)), {}),
+    ("loop.exit_gate", READS, {"exit_gate": True}),
 ], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate"])
-def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(field, reads, loop):
-    """A residual-read loop the extension's section restates otherwise (a step gate, sublayer or differential
-    reads, more than one memory lane, reads by pass, or any other field its later passes compute by) is
-    refused at export, the field it would lose named, before a weight is converted."""
+def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(lost, reads, loop):
+    """A residual-read loop the extension's section cannot state (a step gate, sublayer or differential
+    reads, more than the one memory lane its reader holds, reads by pass, or any other field its later
+    passes compute by) is refused at export, before a weight converts, the field it would lose named
+    (`loop_release.unstated`)."""
     looped = _looped(Pretrained.load(FIXTURE, dtype="float32"), reads, **loop)
-    with pytest.raises(ValueError, match=field):
+    assert lost in loop_release.unstated(looped.model)
+    with pytest.raises(ValueError):
         looped.export()

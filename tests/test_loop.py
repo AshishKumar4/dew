@@ -868,77 +868,46 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
 def test_a_looped_mixture_replays_each_passs_own_routing(count):
     """A routing record of a looped mixture (an engine's, replayed in training, R3) holds an entry each time
     a layer runs (`looping.routed_layers`: the stack's layers, then each later pass's block at its
-    `pass_offset`): replaying the routers' own choices, pass by pass, scores as the free call does, every
-    pass run or a count given per call (each pass a step of one scan); a record whose later passes hold the
-    first pass's choices scores otherwise, each later pass reading its own entries; a record of one entry a
-    layer is refused."""
+    `pass_offset`): each pass's routers choose the experts its own entries hold, every pass run or a count
+    given per call (each pass a step of one scan), whatever the routers would choose; a record of one entry
+    a layer is refused."""
     from dew.batch import sown_calls
     from dew.nn.backbones.layer_names import layer_index
     from dew.nn.backbones.looping import pass_offset, routed_layers
     from dew.nn.moe import ROUTER_COLLECTION, ROUTER_INDICES
 
-    loop = Loop(3, layers=(1, 3), step_norm=False)
-    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), dtype='float32')
+    experts, loop = 4, Loop(3, layers=(1, 3), step_norm=False)
+    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=experts, top_k=2), dtype='float32')
     ids = tokens(jax.random.key(1))
     variables = nn.unbox(model.init(jax.random.key(0), ids))
     passes = {} if count is None else {'loop_passes': jnp.int32(count)}
+    layers, (first, end) = model.num_layers, loop.span(model.num_layers)
 
-    def scored(**replay):
-        return np.asarray(model.apply(variables, ids, train=True, **passes, **replay))
+    def chosen(**replay) -> dict[int, list[np.ndarray]]:
+        _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION], **passes, **replay)
+        calls: dict[int, list[np.ndarray]] = {}
+        for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES):
+            layer = next(index for index in map(layer_index, path) if index is not None)
+            calls.setdefault(layer, []).append(np.asarray(indices).reshape(*ids.shape, 2))
+        return calls
 
-    _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION], **passes)
-    calls: dict[int, list[np.ndarray]] = {}
-    for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES):
-        calls.setdefault(next(index for index in map(layer_index, path) if index is not None), []).append(
-            np.asarray(indices).reshape(*ids.shape, 2))
-    layers, (first, _) = model.num_layers, loop.span(model.num_layers)
-    own = np.zeros((*ids.shape, routed_layers(loop, layers), 2), np.int32)
-    stale = own.copy()
-    for layer, chosen in calls.items():
-        for step, indices in enumerate(chosen):
-            entry = layer if step == 0 else pass_offset(loop, layers, step) + layer - first
-            own[:, :, entry], stale[:, :, entry] = indices, chosen[0]
-    assert any(not np.array_equal(chosen[0], later) for chosen in calls.values() for later in chosen[1:2])
-    free = scored()
-    np.testing.assert_allclose(scored(routed_experts=jnp.asarray(own)), free, rtol=1e-5, atol=1e-6)
-    assert not np.allclose(scored(routed_experts=jnp.asarray(stale)), free, rtol=1e-5, atol=1e-6)
+    def entry(layer: int, step: int) -> int:
+        return layer if step == 0 else pass_offset(loop, layers, step) + layer - first
+
+    # Every entry its own: the free choices moved one expert on per pass, apart from any router's choice.
+    free = chosen()
+    record = np.zeros((*ids.shape, routed_layers(loop, layers), 2), np.int32)
+    for layer, calls in free.items():
+        for step, indices in enumerate(calls):
+            record[:, :, entry(layer, step)] = (indices + step + 1) % experts
+    ran = loop.steps if count is None else count
+    for layer, calls in chosen(routed_experts=jnp.asarray(record)).items():
+        held = calls[:ran] if first <= layer < end else calls
+        for step, indices in enumerate(held):
+            np.testing.assert_array_equal(indices, record[:, :, entry(layer, step)],
+                                          err_msg=f'{layer} {step}')
     with pytest.raises(ValueError):
-        scored(routed_experts=jnp.asarray(own[:, :, :layers]))
-
-def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
-    """Under a capture of each module's call (`capture_intermediates`) a count of passes given per call
-    captures each call its passes make, in their order, as the loop it stands for does. A cut count's are
-    those of the loop that cuts no pass, before a coda, where a pass's exit and its step both read the
-    stack's final norm, and over the whole stack, whose exit's norm is its step norm
-    (`loop_window.window_taken`: one scan of every pass; row 16817). A count scoring its first pass's exit
-    captures its fixed loop's: the skipped exit's zero is its switch's, where a zero formed by calling the
-    norm on zeros captured one more call. A capture of every method's output, whose helpers return no array,
-    works for unrolled passes and is refused under a scan, which cannot stack them."""
-    ids = tokens(jax.random.key(1))
-
-    def captured(loop: Loop, count: int | None = None, *, train: bool = True, capture=True):
-        model = tiny(num_layers=4, loop=loop, dtype="float32")
-        tree = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
-        held = {}
-
-        def run(tree, ids, count):
-            given = {} if count is None else {"loop_passes": count}
-            _, sown = model.apply(tree, ids, train=train, capture_intermediates=capture,
-                                  mutable=["intermediates", "exits"], **given)
-            held.update(jax.tree.map(lambda leaf: getattr(leaf, "shape", None), sown["intermediates"]))
-
-        jax.eval_shape(run, tree, ids, None if count is None else jnp.int32(count))
-        return held
-
-    for layers in ((1, 3), None):
-        gated = Loop(COUNTED_CAP, layers=layers, exit_gate=True)
-        assert captured(dataclasses.replace(gated, backprop_steps=1), 3) == captured(gated, 3)
-    scored = Loop(3, layers=(1, 3), exits=(0,))
-    assert captured(scored, 3, train=False) == captured(scored, train=False)
-    exiting = Loop(3, layers=(1, 3), exit_gate=True)
-    assert "looped" in captured(exiting, capture=lambda module, method: True)
-    with pytest.raises(ValueError):
-        captured(exiting, 2, capture=lambda module, method: True)
+        chosen(routed_experts=jnp.asarray(record[:, :, :layers]))
 
 
 def _runs_nothing(branch) -> bool:

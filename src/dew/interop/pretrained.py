@@ -35,16 +35,7 @@ from dew.inference.images import TextToImage
 from dew.inference.loading import place
 from dew.inference.tasks import Processor as TaskProcessor
 from dew.inputs import InputSpec
-from dew.interop import (
-    decoder_parts,
-    gguf,
-    hf_decoders as decoders,
-    loop_release,
-    mamba2,
-    quantized_loads,
-    sources,
-    unread,
-)
+from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, quantized_loads, sources, unread
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
@@ -72,13 +63,8 @@ from dew.interop.pipeline_assembly import (
     text_components,
 )
 from dew.interop.processors import Processor, hosts
-from dew.interop.quantized_weights import (
-    QuantizedWeight,
-    decoded_weights,
-    source_aliases,
-    stored_grid,
-    weight_records,
-)
+from dew.interop.loop_release import apart, exported, held_loop, looped_translation, released_config
+from dew.interop.quantized_weights import QuantizedWeight, decoded_weights, stored_grid, weight_records
 from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
@@ -817,15 +803,9 @@ class Pretrained(decoders.ReleaseRecord):
         from dew.nn.projections import model_tree
         from dew.nn.protocols import Differential
 
-        if loop_release.held_loop(self.model):
-            # The residual-read loop checkpoint extension: the decoder the loop repeats written as its family
-            # writes it, the loop's own parameters beside its weights (`loop_release`).
-            held = self.variables if variables is None else variables
-            # Refused before a weight converts where the section restates the loop otherwise (`section`).
-            own = loop_release.written(self.model, held, loop_release.prefix(self.config))
-            unlooped = replace(self, model=loop_release.unlooped(self.model),
-                               config=loop_release.without_section(self.config))
-            return {**unlooped.export(loop_release.stripped(self.model, held)), **own}
+        if held_loop(self.model):
+            # The residual-read loop checkpoint extension's: the decoder it repeats and the loop beside it.
+            return exported(self, variables)
         family = decoders.families().get(str(self.config.get("model_type")))
         if (reason := unwritten_extension(self.model, family)) is not None:
             raise ValueError(reason)
@@ -875,12 +855,9 @@ class Pretrained(decoders.ReleaseRecord):
               ) -> dict[str, tuple[Mapping[str, object], Mapping[str, np.ndarray]]]:
         """`export`'s tensors by the folder of the release that holds them, each with its config: the
         source's own config.json as published at the root (""), and a bundle's folders each their own
-        (`DecoderFamily.wrapper_folders`), so the release loads as the source did; a residual-read loop's
-        decoder section stating its loop (`loop_release.section`)."""
+        (`DecoderFamily.wrapper_folders`), so the release loads as the source did (`released_config`)."""
         tensors = self.export(variables)
-        config = (loop_release.with_section(self.config,
-                                            loop_release.section(loop_release.decoder_of(self.model)))
-                  if loop_release.held_loop(self.model) else self.config)
+        config = released_config(self.config, self.model)
         folders = {decoder_parts.folder_config(folder): folder for folder in _folders(config)
                    if decoder_parts.folder_config(folder) in config}
         root = {key: value for key, value in config.items() if key not in folders}
@@ -2274,6 +2251,8 @@ def _translated(config: Mapping[str, object],
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
+        from dew.interop.quantized_weights import source_aliases
+
         packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
@@ -2320,23 +2299,6 @@ def _translated(config: Mapping[str, object],
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.
     axes = built.axes if model is built.model else None
     return _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)
-
-
-def _with_loop(translated: _Translated, stated: Mapping[str, object], tensors: Mapping[str, unread.Stored],
-               release: Mapping[str, object], dtype: str) -> _Translated:
-    """`translated`, the decoder a residual-read loop repeats, running the loop its release's `stated`
-    section states, the loop's own parameters read from the release's `tensors` in `dtype`
-    (`loop_release.read`), its axes the looped model's own."""
-    built = translated.built
-    decoder = loop_release.decoder_of(built.model)
-    model = loop_release.with_decoder(built.model,
-                                      decoder.clone(loop=loop_release.looped(stated, decoder.norm_eps)))
-    at = loop_release.prefix(release)
-    held = {name: tensors[name] for name in loop_release.loop_tensors(tensors, at)}
-    params = built.variables["params"]
-    own = loop_release.read(held, at, loop_release.decoder_params(built.model, params), dtype)
-    variables = {**built.variables, "params": loop_release.with_decoder_params(built.model, params, own)}
-    return translated._replace(built=built._replace(model=model, variables=variables, axes=None))
 
 
 def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping[str, object], Variables]:
@@ -2389,10 +2351,7 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
     bundle's folders' among them (`configured`'s), none of a prediction depth the load discards, and a
     wrapper's language model's alone, under its text family's names, where that is taken alone."""
     config, route, language = routed.config, routed.route, routed.language
-    if routed.loop is not None:
-        # The loop's own tensors read apart (`_with_loop`): its decoder's family reads the decoder it repeats.
-        own = loop_release.loop_tensors(tensors, loop_release.prefix(stated))
-        tensors = {name: held for name, held in tensors.items() if name not in own}
+    tensors = tensors if routed.loop is None else apart(tensors, stated)  # The loop's own read apart.
     if mamba2.is_mamba_ssm(stated):
         tensors = mamba2.tensors_from_mamba_ssm(tensors)
     tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)
@@ -2484,9 +2443,9 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
                                        weights=options.weights), read
     translated = _translated(config, route, tensors, directory, options)
     if stated_loop is not None:
-        translated = _with_loop(translated, stated_loop, {} if raw is None else raw, stated,
-                                declared_dtype(config, tensors) if options.param_dtype == AUTO
-                                else options.param_dtype)
+        # The residual-read loop its release states, over the decoder it repeats.
+        translated = looped_translation(translated, stated_loop, raw or {}, stated, declared_dtype(
+            config, tensors) if options.param_dtype == AUTO else options.param_dtype)
     model, variables, record, built, layouts, retained, export_adapter, drawn, _ = translated.built
     quantized, scale_dtype = translated[1:]
     resolved_commit = commit

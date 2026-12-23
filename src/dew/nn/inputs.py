@@ -937,7 +937,7 @@ class LayerInputs:
         def moved(record):
             own = jax.lax.dynamic_slice_in_dim(record, offset, count, axis=2)
             return jax.lax.dynamic_update_slice_in_dim(record, own, first, axis=2)
-        return self.replace(experts=jax.tree.map(moved, self.experts))
+        return dataclasses.replace(self, experts=jax.tree.map(moved, self.experts))
 
 
 def generation_signature(inputs: InputTree, controls: tuple) -> np.ndarray:
