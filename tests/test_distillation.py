@@ -1064,8 +1064,9 @@ def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temp
 def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
     """A bf16 head distilled at a float64 temperature of 1e-50 (`chunked.head_distillation`) pulls back as
     XLA's head does where the fused loss is chosen (`linear_ce='mosaic'`, an sm90's launches interpreted):
-    its KL's arithmetic float64's, which the template's f32 epilogue (`_ForwardKL`) cannot hold (row 19818:
-    the fused backward took it, its logits over 1e-50 past f32's range)."""
+    its KL's arithmetic float64's, which the template's f32 epilogue (`_ForwardKL`) does not hold, so its
+    backward stays off the template (row 19818: the fused backward took it, its products refusing the call
+    under x64)."""
     states, reference, table, theirs, targets, weights = bf16_heads()
     with jax.enable_x64(new_val=True):
         temperature = jnp.asarray(1e-50, jnp.float64)
