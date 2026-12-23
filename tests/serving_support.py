@@ -1,4 +1,5 @@
-"""Check 1 of a server's draws against a full forward of its decoder, shared by the serving tests."""
+"""What the serving tests share: the decoders they serve, a flow of requests through a server held to what
+each request draws alone, and check 1 of a server's draws against a full forward of its decoder."""
 
 import contextlib
 import dataclasses
@@ -16,16 +17,279 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 
 from dew._hashing import array_fingerprint
 from dew.batch import Variables
+from dew.inference.loading import place
 from dew.inference.serving import Server
 from dew.inference.serving_rows import PagedRows
-from dew.inference.tasks import TextGeneration
+from dew.inference.tasks import RunProcessor, TextGeneration
+from dew.interop.decoder_parts import decoder_axes
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_block import Mixture
+from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
+from dew.nn.kernels import generation as kernels
 from dew.nn.kv_cache import KVCache
+from dew.nn.sharding import boxed
 from dew.nn.visibility import with_served_blocks
-from dew.sampling import Sampling
+from dew.sampling import Sampling, Speculative
+from dew.training import Layout, MeshSpec
 
 SERVED_BUDGET = 3
 """The tokens each served request draws, where a site names no other."""
+VOCAB = 13
+EOS = 12
+PROMPTS = ["12", "5", "1234567", "98", "321"]
+BUDGETS = [5, 9, 3, 12, 7]
+
+DELTA_NET = {"linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 6,
+             "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}
+"""`hybrid_model`'s gated delta net's fields."""
+THIN_DELTA_NET = {"linear_num_key_heads": 1, "linear_num_value_heads": 1, "linear_key_head_dim": 4,
+                  "linear_value_head_dim": 4, "linear_conv_kernel_dim": 2}
+"""A delta net of one 4-by-4 value head and a two-tap convolution: a row state of 224 bytes, under half
+a page of four tokens' keys (512 bytes, beside their values' bounds), so a host tier holds more states than
+pages."""
+
+
+def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: Mapping = DELTA_NET
+                 ) -> CausalTransformer:
+    """Qwen3.5's stack at toy size: two gated-delta-net layers (`delta_net`'s fields), whose recurrent
+    memory and conv tail are each row's own state, and one full-attention layer, whose keys a paged server
+    pages."""
+    return CausalTransformer(
+        vocab_size=vocab_size, emb_features=width, num_layers=3, num_heads=2, num_kv_heads=2, head_dim=8,
+        mlp_features=2 * width, max_seq_len=128, dtype="float32",
+        layer_types=("linear_attention",) * 2 + ("full_attention",),
+        kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": delta_net}}})
+
+
+def parallel_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
+    """Falcon-H1's stack at toy size: every layer Mamba-2 beside attention on one norm, each branch scaled in
+    and out, the Mamba-2 branch's state and conv tail each row's own and the attention branch's keys a paged
+    server's pages."""
+    return CausalTransformer(
+        vocab_size=vocab_size, emb_features=width, num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8,
+        mlp_features=2 * width, max_seq_len=128, dtype="float32",
+        mixer={"class": "parallel", "fields": {"branches": [
+            {"name": "mamba", "input_multiplier": 1.3, "output_multiplier": 0.7,
+             "mixer": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 8, "state_size": 8,
+                                                     "n_groups": 1, "chunk_size": 4}}},
+            {"name": "attention", "input_multiplier": 0.8, "output_multiplier": 0.6,
+             "mixer": {"class": "attention", "fields": {}}}]}})
+
+
+def hybrid_task(stack=hybrid_model) -> TextGeneration:
+    """A hybrid `stack`'s greedy task over drawn weights."""
+    from model_support import Digits, initialized
+
+    model = stack()
+    return TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=EOS))
+
+
+def alternating() -> Sampling:
+    """A sampled policy under a repetition penalty and a grammar alternating odd and even ids, a preempted
+    row's draws read again as its history and its grammar state."""
+    from dew.sampling.guided import Grammar
+    from dew.sampling.strategies import Sample
+
+    classes = jnp.asarray(np.arange(VOCAB) % 2, jnp.int32)
+    transitions = jnp.asarray([[1, 2], [-1, 2], [1, -1]], jnp.int32)
+    return Sampling(temperature=0.8, repetition_penalty=1.25, strategy=Sample(Grammar(transitions, classes)))
+
+
+@functools.cache
+def flow_task(kind: str) -> TextGeneration:
+    """The task a flow of `kind` serves, over weights moved from where they are drawn, sampled unless its kind
+    says: its draws hang on every key, state and score they read, as those of a small model just drawn do on
+    little but the token before, and a drafter's on what it proposes. Speculative: two prediction
+    depths (`depths`, `priced` where a row drafts as deep as it pays), a stack of recurrent and attention
+    layers with one (`hybrid depths`), a block drafter's (`drafter`), and a loop's first passes (`loop`), of
+    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends)."""
+    from model_support import decoder, initialized, moved
+    from speculative_support import longrope_drafter
+
+    from dew.quantization import Quantization
+
+    plain, looped = decoder().clone(max_seq_len=128), {"loop": Loop(3, step_norm=False)}
+    models = {
+        "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
+        "depths": lambda: plain.clone(num_nextn_predict_layers=2),
+        "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
+        "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
+        "loop": lambda: plain.clone(**looped), "looped hybrid": lambda: hybrid_model().clone(**looped),
+        "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
+            experts=4, top_k=2, dispatch="global")),
+        "context": lambda: plain.clone(max_seq_len=32, context_length=256),
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2)}
+    models["priced"] = models["depths"]
+    model = models.get(kind, lambda: plain)()
+    plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "experts": {}, "loop": {"draft_passes": 2},
+            "looped hybrid": {"draft_passes": 2}, "priced": {"block": 6, "price": 0.4}}.get(kind)
+    policy = alternating() if kind == "guided" else Sampling(
+        eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0,
+        strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
+    # Over more tokens than the model has prediction depths.
+    variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)
+    task = TextGeneration(model, variables, sampling=policy)
+    return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
+
+
+def padded(prompt: Sequence[int]) -> ModelInputs:
+    """`prompt` padded before its first token to a multiple of eight, so lone calls of many lengths compile
+    a program a width."""
+    lead = -len(prompt) % 8
+    return ModelInputs(jnp.asarray([[0] * lead + list(prompt)], jnp.int32),
+                       {"attention_mask": jnp.asarray([[False] * lead + [True] * len(prompt)])})
+
+
+@functools.cache
+def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl: str | None = None,
+                target: str | None = None) -> tuple[list[int], int, bool]:
+    """What `kind`'s task draws after `prompt` alone at `key`, under row keys of `impl` and the kernels of
+    `target` where given: its tokens, how many of them it drew, and whether a stop ended them."""
+    with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target):
+        return drew(flow_task(kind)(padded(prompt), budget, key=key), budget)
+
+
+def drew(generation, budget: int) -> tuple[list[int], int, bool]:
+    """A generation of one row's drawn tokens, how many of its `budget` it drew, and whether a stop ended
+    them."""
+    held = generation.host()
+    return held.tokens[0, -budget:].tolist(), int(held.lengths[0]), bool(held.terminated[0])
+
+
+def kernels_of(target: str | None):
+    """The kernels a flow for a GPU `target` runs, interpreted: the GEMM template's over a scanned stack; as
+    they come where None."""
+    stack = contextlib.ExitStack()
+    if target is not None:
+        stack.enter_context(kernels.assumed(target, interpreted=True))
+        stack.enter_context(kernels.chosen(grouped_matmul="mosaic", layer_scan="scanned"))
+    return stack
+
+
+MESHES = {
+    "groups": lambda: MeshSpec().build(jax.devices()[:2]),
+    "experts": lambda: MeshSpec(expert=4).build(jax.devices()[:4]),
+    "tensor": lambda: MeshSpec(tensor=2).build(jax.devices()[:4]),
+    "sequence": lambda: MeshSpec(sequence=2).build(jax.devices()[:4]),
+}
+"""Each mesh a flow's weights lie on: rows split over two devices, a mixture's experts over four, heads over
+two groups of rows' two devices, or a prompt's positions."""
+
+
+def placed(task: TextGeneration, mesh) -> TextGeneration:
+    """`task` over its weights placed on `mesh`, every leaf split that its axes let."""
+    with boxed(decoder_axes(task.model)):
+        return task.bind(place(task.variables, mesh, Layout(min_shard=1, tolerance=1.0)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Flow:
+    """Requests through a server: the task (`flow_task`), rounds of requests submitted together, each a prompt
+    and its budget, and the server's settings; the mesh its weights lie on (`MESHES`), and whether its prompts
+    prefill on two devices of their own (`apart`); its rows' key implementation, the GPU whose kernels it runs
+    interpreted (`kernels_of`), and the kernels `chosen` for its steps. What its mechanisms leave to see:
+    `hits`, the prompt tokens read from pages after each round, or after them all; `idle`, the first steps,
+    which run pieces of prompts and draw nothing; whether its rows outgrow their pool (`preempts`); and,
+    where `prepared` for its prompts, no step of its own compiled."""
+
+    kind: str
+    rounds: tuple[tuple[tuple[Sequence[int], int], ...], ...]
+    options: Mapping = dataclasses.field(default_factory=dict)
+    slots: int = 4
+    admission: int = 2
+    mesh: str | None = None
+    apart: bool = False
+    hits: int | tuple[int, ...] | None = None
+    idle: int = 0
+    preempts: bool = False
+    prepared: bool = False
+    impl: str | None = None
+    target: str | None = None
+    chosen: Mapping[str, str] = dataclasses.field(default_factory=dict)
+
+    @property
+    def devices(self) -> int:
+        """The devices its server runs over."""
+        return {None: 3 if self.apart else 1, "groups": 2}.get(self.mesh, 4)
+
+    def opened(self) -> Server:
+        """Its server, drawing nothing yet."""
+        task, options = flow_task(self.kind), dict(self.options)
+        if self.mesh is not None:
+            task = placed(task, MESHES[self.mesh]())
+            if self.kind == "experts":
+                task = dataclasses.replace(task, model=task.model.clone(
+                    mixture=dataclasses.replace(task.model.mixture, dispatch="exchange")))
+        if self.apart:
+            options["prefill_mesh"] = MeshSpec(fsdp=2).build(jax.devices()[1:3])
+        with contextlib.nullcontext() if self.impl is None else jax.default_prng_impl(self.impl):
+            return Server.from_task(task, **{"slots": self.slots, "capacity": 64, "admission": self.admission,
+                                             **options})
+
+
+def assert_draws_alone(tickets: Sequence, flow: Flow, requests: Sequence[tuple], first: int = 0) -> None:
+    """Each of `submitted`'s tickets drew what `flow`'s task draws of its request alone (`drawn_alone`)."""
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
+        alone = drawn_alone(flow.kind, tuple(prompt), budget, key, flow.impl, flow.target)
+        assert drew(ticket.result(), budget) == alone, (key, prompt)
+
+
+def assert_flows(flow: Flow) -> Server:
+    """`flow`'s requests through its server: each draws what it draws alone, whatever drew beside it; the
+    flow's mechanisms show as it says; a paged row holds, whatever its blocks proposed, the pages of the
+    tokens it kept and of what the calls in flight and next write (row 19309); no piece of a prompt that
+    shares no page is wider than the server's `chunk` (row 19438); and every row's slot comes back. The
+    server, for what else a test asks of it."""
+    from process_support import compiled_on_this_thread, compiled_while
+
+    with kernels_of(flow.target), kernels.chosen(**flow.chosen):
+        server, tickets, shared = flow.opened(), [], []
+        if flow.prepared:
+            server.prepare({len(prompt) for requests in flow.rounds for prompt, _ in requests})
+        with compiled_while(Server, "step") as compiled:
+            for at, requests in enumerate(flow.rounds):
+                tickets += submitted(server, requests, first=len(tickets))
+                if flow.idle and not at:
+                    with compiled_on_this_thread() as met:
+                        for step in range(flow.idle):
+                            server.step()
+                            assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
+                            if step == 0:
+                                met.clear()
+                        server.step()
+                    assert server.steps == server.decode_steps
+                    # A server's first step compiles what every piece of its first prompt runs.
+                    assert not met, met
+                # A step that runs draws a token at least, some again after a preemption.
+                drawn = sum(budget for each in flow.rounds[:at + 1] for _, budget in each)
+                while server.busy:
+                    server.step()
+                    assert_holds_what_it_writes(server)
+                    assert server.steps <= 4 * server.decode_steps * drawn, "a request never ends"
+                shared.append(server.prefix_hits)
+        assert not flow.prepared or not compiled, compiled
+    if flow.hits is not None:
+        assert (shared[-1] if isinstance(flow.hits, int) else tuple(shared)) == flow.hits, shared
+    assert bool(server.preempted) == flow.preempts, server.preempted
+    if server.rows.chunk is not None and not shared[-1]:
+        widths = [call.size.piece.width for call in server.programs.calls.values() if call.size is not None]
+        assert max(widths) <= server.rows.chunk, widths
+    assert server.occupancy == server.queued == 0
+    assert_draws_alone(tickets, flow, [request for requests in flow.rounds for request in requests])
+    return server
+
+
+def assert_holds_what_it_writes(server: Server) -> None:
+    """Each row of a paged `server` whose prompt is prefilled holds the pages of its prompt and its kept
+    draws, and of at most what the call in flight and the next write."""
+    if not isinstance(server.rows, PagedRows):
+        return
+    for row in server._rows.values():
+        if row.prefilled == len(row.prompt):
+            kept = len(row.asked) + len(row.tokens)
+            assert len(row.pages) <= server.rows.needed(kept + 2 * server.sizes.written), (kept, row.pages)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,9 +349,11 @@ def served(server: Server, requests: Sequence[tuple], first: int = 0) -> list:
 def assert_drawn_alone(tickets: Sequence, lone: TextGeneration, requests: Sequence[tuple], first: int = 0
                        ) -> None:
     """Each of `submitted`'s tickets drew what `lone` draws of its request alone."""
+    from model_support import Digits
+
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
-        assert_same_draws(ticket.result(), lone(prompt if isinstance(prompt, str) else [prompt], budget,
-                                                key=key))
+        ids = Digits().encode(prompt) if isinstance(prompt, str) else prompt
+        assert drew(ticket.result(), budget) == drew(lone(padded(ids), budget, key=key), budget), (key, ids)
 
 
 def stacked_runs(model: nn.Module, variables: Variables, rows: int, *, held: Variables | None = None

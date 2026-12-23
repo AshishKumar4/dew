@@ -112,7 +112,7 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
              borrowed: bool = True) -> T:
     """`tree` placed by `sharding`, one for every leaf or each leaf's, in the default layout, which a program
     compiled for no other reads (a server lays its own weights out for its steps,
-    `dew.inference.serving_kernel.parameter_formats`); a leaf that lies so already, where one program reads it
+    `dew.inference.serving_kernel.depth_formats`); a leaf that lies so already, where one program reads it
     beside the others (`read_by`), as it is. Within one process's devices, or between two orders of the same
     ones, JAX moves it (`jax.device_put`). Between other meshes over several processes each process makes its
     shards of those it holds, where every one holds all it needs (`held_where_placed`), nothing sent between

@@ -141,7 +141,8 @@ def test_a_view_is_admitted_only_where_each_pair_predicts_its_students_target(pa
     read the student's verdict alone), its operands split over an Explicit sequence axis among them (rows
     19484, 19498: refused to trace), refuse a pair whose teacher position's next token is not the student's
     target, one past its own document's view though the next token there is (row 19460) and one past the
-    view's end, and read no position paired with none."""
+    view's end, and read no position paired with none; and refuse a teacher-only prefix id past the teacher's
+    table, as the teacher's host admission does (row 19675: the step read the pairing alone)."""
     if packed:
         batch = packed_views()
         places = [([1, 2, 3, 4], True), ([1, 3, 3, 4], False), ([1, 2, 5, 4], False), ([30, 2, 3, 4], False)]
@@ -149,10 +150,11 @@ def test_a_view_is_admitted_only_where_each_pair_predicts_its_students_target(pa
                  for first, admitted in places]
     else:
         batch = drawn(2, 3)
-        wrong, unread = batch[TEACHER_TEXT].copy(), batch[TEACHER_POSITIONS].copy()
-        wrong[1, 3 + 6], unread[1, 5] = wrong[1, 3 + 6] % 63 + 1, -1
+        wrong, outside = batch[TEACHER_TEXT].copy(), batch[TEACHER_TEXT].copy()
+        unread = batch[TEACHER_POSITIONS].copy()
+        wrong[1, 3 + 6], unread[1, 5], outside[0, 0] = wrong[1, 3 + 6] % 63 + 1, -1, 1 << 20
         cases = [({}, True), ({TEACHER_TEXT: wrong}, False),
-                 ({TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread}, True)]
+                 ({TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread}, True), ({TEACHER_TEXT: outside}, False)]
     objective, _ = paired_distillation(tiled=False)
     devices = explicit_mesh(*mesh)
 

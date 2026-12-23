@@ -52,7 +52,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -63,7 +63,17 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum
-from .sharding import constrained, declared, residual_axes, whole_first
+from .sharding import (
+    REPLICAS,
+    Replicas,
+    constrained,
+    declared,
+    held_as_copies,
+    over_replicas,
+    residual_axes,
+    whole_first,
+    whole_tables,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -234,22 +244,24 @@ def window_rolled(blocks: jax.Array, partial: jax.Array) -> jax.Array:
     return jnp.concatenate([first, older + held[:, :, :1], held[:, :, 1:], partial[:, :, None]], axis=2)
 
 
-class ReadTables(NamedTuple):
+class ReadTables[Table](NamedTuple):
     """A loop read's parameters (`DepthAttention.read_parameters`), each a row a pass's or a knot's, which a
-    read weighs by its rows' weights `at` `[..., rows]`, beside the loop's keys of its sources."""
+    read weighs by its rows' weights `at` `[..., rows]`, beside the loop's keys of its sources: each `Table`
+    an array, or one copy a device (`sharding.Replicas`) where the loop's passes hold them so, which a read
+    outside a map takes whole (`sharding.whole_tables`)."""
 
-    queries: jax.Array
+    queries: Table
     """Each row's content query `[rows, D]`, which scores each source's normalized rows."""
-    bias: jax.Array | None
+    bias: Table | None
     """Each row's bias `β` `[rows, n, D]` of each source's weight (`anchored_departure`); None for a mixture
     read, whose softmax mixture of its sources replaces the stream (`DepthAttention.mixture`)."""
-    adapter_a: jax.Array | None = None
+    adapter_a: Table | None = None
     """Each row's low-rank map into the read's adapter `[rows, D, r]`, where it adapts."""
-    adapter_b: jax.Array | None = None
+    adapter_b: Table | None = None
     """Each row's low-rank map out of it `[rows, r, D]`."""
-    identities: jax.Array | None = None
+    identities: Table | None = None
     """Each row's identity query `[rows, D]`, which scores each source's identity key (`keys`)."""
-    keys: jax.Array | None = None
+    keys: Table | None = None
     """Each source's identity key `[n, D]`, the loop's, which no source's value moves: where the source lies
     among the loop's blocks and passes (a trainable vector a block a pass)."""
 
@@ -353,17 +365,29 @@ class DepthAttention(nn.Module):
         two projections of `adapter_rank`."""
         return num_sources + 2 * self.rows * self.adapter_rank
 
-    def read_parameters(self, keys: jax.Array | None = None) -> ReadTables:
+    def read_parameters(self, keys: jax.Array | Replicas | None = None) -> ReadTables:
         """An anchored site's tables, beside the loop's `keys` of its sources where it reads them
         (`identity_keys`). Keep these small tables whole before contracting with row-sharded token weights.
-        Splitting the width over the same axes would exchange a vector at every token."""
-        adapters = (self.adapter_a, self.adapter_b) if self.adapter_rank else (None, None)
-        identities = jnp.stack(self.identities) if self.identity_keys else None
+        Splitting the width over the same axes would exchange a vector at every token. Where the loop's
+        passes hold its parameters as copies (`sharding.REPLICAS`), each table is held so (`Replicas`),
+        a map's read taking its device's own copy (row 19614)."""
+        def held(name: str, value: jax.Array) -> jax.Array | Replicas:
+            whole = constrained(value, jax.sharding.PartitionSpec())
+            return (Replicas(self.get_variable(REPLICAS, name), whole) if self.has_variable(REPLICAS, name)
+                    else whole)
+
+        def stacked(prefix: str, values) -> jax.Array | Replicas:
+            return over_replicas(lambda *each: jnp.stack(each),
+                                 *(held(f'{prefix}_{row}', value) for row, value in enumerate(values)))
+
+        adapters = ((held('adapter_a', self.adapter_a), held('adapter_b', self.adapter_b))
+                    if self.adapter_rank else (None, None))
+        identities = stacked('identity_query', self.identities) if self.identity_keys else None
         if (identities is None) != (keys is None):
             raise ValueError("a site with identity queries reads the loop's keys of its sources, and one "
                              "without reads none")
-        tables = ReadTables(jnp.stack(self.queries), self.bias, *adapters, identities, keys)
-        return jax.tree.map(lambda table: constrained(table, jax.sharding.PartitionSpec()), tables)
+        bias = None if self.bias is None else held('bias', self.bias)
+        return ReadTables(stacked('query', self.queries), bias, *adapters, identities, keys)
 
     def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
@@ -948,14 +972,26 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
                                             rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
-        formed = tuple(_formed(value) for value in values)
-        departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
-                                      valid=valid, fixed_scores=fixed_scores)
+        # XLA's arithmetic. Of tables held as one copy a device (a training step's on a mesh,
+        # `sharding.Replicas`) on each shard's own rows with its own copy (`mixed_sources.rows_per_shard`), so
+        # the tables' gradients stay in the copies, summed once a step where XLA summed them over the devices
+        # at every read (row 19614); else of the tables whole (`sharding.whole_tables`).
+        stated = isinstance(starts, tuple)
+
+        def departed(formed, at, fixed_scores, tables, valid, *operand):
+            return (_formed_departure(formed, starts if stated else operand[0], at, tables, norm_eps=norm_eps,
+                                      scaled=scaled, valid=valid, fixed_scores=fixed_scores),)
+
+        operands = (tuple(_formed(value) for value in values), jnp.asarray(at), fixed_scores, tables, valid,
+                    *(() if stated else (jnp.asarray(starts),)))
+        axes = residual_axes(_leaf(values[0]))
+        departure = (mixed_sources.rows_per_shard(departed, operands, axes, (True,), rowed=1)
+                     if held_as_copies(tables) else departed(*whole_tables(operands)))[0]
         if state is None:
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
-    known = _known(tables, at_least_fp32(leaf.dtype))
+    known = _known(tables, at_least_fp32(leaf.dtype), math.prod(leaf.shape[:-1]))
     return mixed_sources.whole_mixed_sources(
         values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
         bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
@@ -1005,12 +1041,9 @@ def _under_a_tile(values) -> bool:
     grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
     and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
     departure in the reduction its adapters' product is (`_formed_departure`)."""
-    from .kernels import generation, selection
-    from .kernels.templates.mosaic_sm80 import MmaIssuer
+    from .kernels.grouped_matmul import under_a_tile
 
-    named = selection.forced(generation.Choice.GROUPED_MATMUL)
-    return (generation.backend() == "gpu" and named in (None, "xla")
-            and math.prod(_leaf(values[0]).shape[:-1]) < MmaIssuer.rows)
+    return under_a_tile(math.prod(_leaf(values[0]).shape[:-1]))
 
 
 def _shift_launches(values) -> bool:
@@ -1121,6 +1154,8 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 
     if not fixed or tables.adapter_a is None or tables.adapter_b is None:
         return None
+    # Its tables whole (`sharding.whole_tables`): a precompute over every site's layer stack, no read's map.
+    tables = whole_tables(tables)
     leaf = _leaf(fixed[0])
     wide = at_least_fp32(leaf.dtype)
     at_w = jnp.asarray(weights, wide)
@@ -1176,7 +1211,8 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
     return adapted_read.adapted_shift_bound(
-        values, at, state, starts, tables.queries, tables.bias, _known(tables, wide), valid,
+        values, at, state, starts, tables.queries, tables.bias,
+        _known(tables, wide, math.prod(leaf.shape[:-1])), valid,
         tables.adapter_a, tables.adapter_b, fixed_scores, norm_eps=norm_eps, scaled=scaled,
         shifted_partial=shifted_partial, use_shifted=use_shifted, active_rows=active_rows,
         axes=residual_axes(leaf), interpret=interpret)
@@ -1188,20 +1224,23 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
     (`mixed_sources.portable_departure`, rows 17746 and 17781), rank-preserving on Explicit-sharded leading
     axes, plus the adapters' products over its normalized stream."""
     from .kernels import mixed_sources
+    from .kernels.xla_products import small_product
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
     at_over = over_streams(at, values[0].ndim)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed, normed = mixed_sources.portable_departure(
-        values, starts, at_over, tables.queries, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, stream=adapted, normalize_stream=adapted,
-        fixed_scores=fixed_scores, stream_dtype=values[0].dtype)
+        values, starts, at_over, tables.queries, bias=tables.bias,
+        known=_known(tables, wide, math.prod(values[0].shape[:-1])), valid=valid, norm_eps=norm_eps,
+        scaled=scaled, stream=adapted, normalize_stream=adapted, fixed_scores=fixed_scores,
+        stream_dtype=values[0].dtype)
     if normed is not None:
+        assert tables.adapter_b is not None  # an adapted read's (`adapted`)
         # Each product the sources' compute dtype's (`computed_einsum`: a bf16 run's Tensor Cores), summed in
         # float32.
         low = _adapted_low(normed, at, tables, values[0])
-        departed += computed_einsum('...rk,rkd->...d', low, tables.adapter_b, dtype=values[0].dtype)
+        departed += small_product('...rk,rkd->...d', low, tables.adapter_b, dtype=values[0].dtype)
     return departed
 
 
@@ -1211,17 +1250,31 @@ def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
     its time rows `at` (the low-rank maps' results interpolated: their factors interpolated instead would
     cross neighbouring rows' terms), in at least float32: the one product both finishes read
     (`_formed_departure`'s, `_adapted_shift`'s)."""
+    from .kernels.xla_products import small_product
     from .pass_rules import over_streams
 
     assert tables.adapter_a is not None  # an adapted read's (its callers')
-    low = computed_einsum('...d,rdk->...rk', normed, tables.adapter_a, dtype=source.dtype)
+    low = small_product('...d,rdk->...rk', normed, tables.adapter_a, dtype=source.dtype)
     return low * over_streams(at, source.ndim).astype(at_least_fp32(source.dtype))[..., None]
 
 
-def _known(tables: ReadTables, wide) -> jax.Array | None:
-    """Each row's identity query against each source's key, `[rows, n]` (a token's rows weighing them), where
-    the read holds identity queries; None, none."""
+@overload
+def _known(tables: ReadTables[jax.Array], wide, tokens: int) -> jax.Array | None: ...
+
+
+@overload
+def _known(tables: ReadTables[jax.Array | Replicas], wide, tokens: int) -> jax.Array | Replicas | None: ...
+
+
+def _known(tables: ReadTables, wide, tokens: int) -> jax.Array | Replicas | None:
+    """Each row's identity query against each source's key, `[rows, n]` (the rows of each of `tokens` tokens
+    weighing them), where the read holds identity queries; None, none. Of tables held as one copy a device
+    (`sharding.Replicas`), each copy's beside the whole tables' (`sharding.over_replicas`)."""
+    from .kernels.xla_products import small_product
+
     if tables.identities is None:
         return None
     assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
-    return jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    return over_replicas(lambda identities, keys: small_product(
+        '...d,nd->...n', identities.astype(wide), keys.astype(wide), tokens=tokens), tables.identities,
+        tables.keys)

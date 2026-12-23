@@ -1,8 +1,7 @@
 """The chains whose positions a main saved (`tools/positions_saved_by_main.py`, `tests/fixtures/positions`),
 their steps declaring their identity or in `saved_steps`, so an edit elsewhere in the tests leaves the
-positions resumable: phases on their own streams; a bounded mixture laid out and shuffled; phases and a mix
-whose steps depend on a condition encoder (`Conditioned`); and an elastic ramped read whose shuffle moves its
-batches (`elastic_ramped_moved`)."""
+positions resumable: phases on their own streams; a bounded mixture laid out and shuffled; and phases and a
+mix whose steps depend on a condition encoder (`Conditioned`)."""
 
 import numpy as np
 from saved_steps import Conditioned, Tokens
@@ -71,30 +70,8 @@ def conditioned_mixture():
                    loading=READ)
 
 
-def kept_whole(row) -> bool:
-    """Every row kept: a filter, which each reader of an elastic read runs over its whole order."""
-    return True
-
-
-def elastic_ramped_moved():
-    """64 rows of uneven work read elastically, its filter read per share, balanced eight a batch and ramped
-    from 4 records a step, its batches shuffled two at a time after its batch with no count held there: its
-    batches moved whole (`dew.data.balance._delivered_stream`)."""
-    from dew.data import WorkBalance
-    from dew.data.dataset import Ramp
-    from dew.data.ramp import ramped
-
-    rows = [{"id": np.int32(index), "text": np.ones(8, np.int32),
-             "text_segment_ids": np.asarray([1] * (1 + index % 8) + [0] * (7 - index % 8), np.int32)}
-            for index in range(64)]
-    chain = (Pipeline(Memory(rows)).repeat().filter(kept_whole, identity="saved-kept@1")
-             .batch(8, balance=WorkBalance(steps=1)).shuffle(9, window=2).elastic())
-    return ramped(compile(chain, loading=READ), Ramp(start=4, increment=4, samples=8))
-
-
 SAVED = {"step_phases": (step_phases, 2), "step_phases_later": (step_phases, 5),
          "bounded_mixture_strided": (lambda: bounded_mixture("strided"), 2),
          "bounded_mixture_held": (lambda: bounded_mixture("held"), 3),
-         "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3),
-         "elastic_ramped_moved": (elastic_ramped_moved, 3)}
+         "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3)}
 """Each saved position's loader and the steps read before it was saved."""

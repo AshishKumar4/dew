@@ -36,7 +36,7 @@ from rl_support import pooled_rollout, rollout_prompts
 from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
-from dew.telemetry.records import RECORD_TYPES
+from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.evaluation import Evaluation
 
@@ -106,11 +106,13 @@ class LossRecorder:
 
 
 class ScoreRecorder(LossRecorder):
-    """Keeps the validation scores and the artifacts a pass produced."""
+    """Keeps the validation scores, the artifacts a pass produced and the evaluations the run went on past
+    (`EvaluationFailed`, each its error and traceback)."""
     def __init__(self):
         super().__init__()
         self.scores: dict = {}
         self.drawn: list = []
+        self.failed: list = []
 
     def log(self, scalars, step):
         super().log(scalars, step)
@@ -118,6 +120,8 @@ class ScoreRecorder(LossRecorder):
                             if name.startswith("val/")})
 
     def artifact(self, value, step):
+        if isinstance(value, EvaluationFailed):
+            self.failed.append(f"{value.phase} at {value.step}: {value.traceback}")
         if isinstance(value, RECORD_TYPES):
             return
         images = getattr(value, "images", None)
@@ -1028,6 +1032,7 @@ def mode_validate(args) -> dict:
         "step": int(as_numpy(state.step)),
         "scores": scored.scores,
         "drawn": scored.drawn,
+        "failed": scored.failed,
     }
 
 
@@ -1394,7 +1399,7 @@ def mode_evaluation_clocks(args) -> dict:
 
 
 def mode_training_contract(args) -> dict:
-    """A rejected shard and a partial composite checkpoint in a real pool."""
+    """A rejected shard, and the checkpoint its dropped window leaves, in a real pool."""
     from test_training_transactions import SHORT_SCALE, Tiny
 
     class Rows(Tiny):
@@ -1424,14 +1429,14 @@ def mode_training_contract(args) -> dict:
     for attempt, batch in enumerate(data):
         state, loss, _, finite, accepted, _ = step(state, batch)
         flags.append([bool(as_numpy(finite)), bool(as_numpy(accepted))])
-        if attempt == 0:
-            checkpoints.save(1, state, None, {"loss": float(as_numpy(loss))})
+        if attempt == 1:
+            checkpoints.save(2, state, None, {"loss": float(as_numpy(loss))})
     checkpoints.wait()
     uninterrupted = as_numpy(state)
     resumed_trainer = build()
     restored, _, _ = resumed_trainer.place()
-    step = resumed_trainer.compile(restored, data[1])
-    for batch in data[1:]:
+    step = resumed_trainer.compile(restored, data[2])
+    for batch in data[2:]:
         restored, *_ = step(restored, batch)
     resumed = as_numpy(restored)
     same = all(np.array_equal(a, b) for a, b in zip(
@@ -1975,7 +1980,8 @@ def mode_decoding_components(args) -> dict:
         agreed = task(request, 4, key=7,
                       sampling=dataclasses.replace(task.sampling, logits=chain,
                                                    stopping=(decoding.EndOfSequence(jnp.asarray([5],
-                                                                                                jnp.int32)),))).host()
+                                                                                                jnp.int32)),
+                                                             ))).host()
         if int(agreed.lengths.sum()) < 1:
             raise AssertionError("the agreed request emitted nothing")
     searched, drafted = _ragged_decoding_checks(model, params, prompts, placed, request)
@@ -2200,14 +2206,14 @@ def mode_overfull_straddled(args) -> dict:
     field sets its choice tried keeping in the host's memory, which the pool's one reading of the state's
     overflow decides (`Overfull`, agreed in `Layout.validate`)."""
     from model_support import memory_limited_to
-    from test_host_training import STREAMING_ADAM, assumed_on_cpu, streaming_data, streaming_decoder
+    from test_host_training import assumed_on_cpu, one_planned, streaming_data
 
     from dew.training.ahead import stand_in_gpus
 
     memory = memory_limited_to(2 * 2 ** 20) if args.process_id == 0 else 80 * 2 ** 30
     refused = None
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.local_devices(), memory):
-        trainer = streaming_decoder(optimizer=STREAMING_ADAM)
+        trainer = one_planned()
         try:
             trainer.fit(streaming_data(), steps=1, log_every=100)
         except Exception as error:  # The outcome each process reports, compared across them.
@@ -2364,6 +2370,22 @@ def mode_watched_agreement(args) -> dict:
     return {"warned": warned}
 
 
+def mode_unstated_ramp(args) -> dict:
+    """A configured run saved under a batch ramp, then resumed with none, the second process's position saying
+    nothing of the ramp: what each process raises, and whether the run's record was kept."""
+    from test_data_resume_modes import SilentElsewhere, configured
+
+    where = Path(args.run_dir)
+    record, refused = where / "run" / "run.json", None
+    configured(where, (8, 24, 8), 1, "relaxed", trainer=SilentElsewhere)
+    written = record.read_bytes()
+    try:
+        configured(where, None, 2, "relaxed", trainer=SilentElsewhere)
+    except Exception as error:
+        refused = type(error).__name__
+    return {"refused": refused, "record kept": record.read_bytes() == written}
+
+
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
          "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
@@ -2387,7 +2409,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
          "local_made": mode_local_made, "local_made_lost": functools.partial(mode_local_made, lost=True),
          "legacy_clocks": mode_legacy_clocks,
-         "fp8_sites": mode_fp8_sites}
+         "fp8_sites": mode_fp8_sites, "unstated_ramp": mode_unstated_ramp}
 
 
 def parse_args(argv=None):

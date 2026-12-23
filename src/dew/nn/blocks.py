@@ -474,12 +474,13 @@ class TokenEmbedding(nn.Embed):
         return fetched(table) if on_host(table) else table
 
     def held(self) -> jax.Array | CodedRows:
-        """The table as a vocabulary head holds it (`decoder_head.head_table`): `contracted`'s, but a frozen
-        table held as its rows' codes kept so where it lies, which the head's reader decodes at the rows it
-        reads (`protocols.OutputTable`): a few labels' columns those rows alone, a host table's crossing
-        alone (`host_memory.rows_at`), a product over every row the whole table once (row 19631)."""
+        """The table as a vocabulary head holds it (`decoder_head.head_table`): `contracted`'s, but one held
+        as its rows' codes or in host memory kept so where it lies, which the head's reader reads at the rows
+        it reads (`protocols.OutputTable`): a few labels' columns those rows alone, a host table's crossing
+        alone (`host_memory.rows_at`), a product over every row the whole table once (rows 19631, 19660)."""
         table = self.embedding
-        return table if isinstance(table, CodedRows) else self.contracted()
+        held_apart = isinstance(table, CodedRows) or (isinstance(table, jax.Array) and on_host(table))
+        return table if held_apart else self.contracted()
 
     @property
     def rows_dtype(self) -> jnp.dtype:

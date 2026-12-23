@@ -39,7 +39,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple, overload
+from typing import TYPE_CHECKING, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -107,6 +107,9 @@ from dew.nn.sharding import (
     whole_along,
 )
 from dew.objectives.lm.selected import drop_pull, selected_block_step, selected_scoring, wide_zeros_like
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.hooks import Hook
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
@@ -727,12 +730,17 @@ def _accumulate_vocab_tile_bwd(
     map_labels: Callable[[jax.Array], jax.Array] | None = None,
     extra_cotangent: Callable[
         [int | jax.Array, int, jax.Array, jax.Array, jax.Array], jax.Array] | None = None,
+    beside: Callable[[int | jax.Array, int], "Hook"] | None = None,
     scatter_table: Callable[[jax.Array], jax.Array] | None = None,
     scatter_columns: Callable[[_Columns], _Columns] | None = None,
     write_table: Callable[[jax.Array, jax.Array, int | jax.Array], jax.Array] | None = None,
     write_columns: Callable[[_Columns, _Columns, int | jax.Array], _Columns] | None = None,
 ):
-    """Shared vocabulary-tile backward accumulator for `_bounded_head_bwd` and `_distill_bwd`."""
+    """Shared vocabulary-tile backward accumulator for `_bounded_head_bwd` and `_distill_bwd`: where `fused`,
+    each token tile's gradients through the template's products (`linear_ce.head_tile_gradients`), the
+    further cotangent of its logits a loss adds (`beside` of the tile's first token and its size: a
+    distillation's forward KL) formed in the same epilogue; else through `extra_cotangent`, added to the
+    cross entropy's over the logits recomputed in `work`."""
     d_states, d_table, d_cap, d_columns = gradients
     tile_vocab, features = stored.shape
     matrix = rounded_operand(stored.astype(work), operands)
@@ -755,7 +763,8 @@ def _accumulate_vocab_tile_bwd(
 
                 states_tile, matrix_tile = linear_ce.head_tile_gradients(
                     h_slice.astype(operands), product_matrix, tile_labels - first_col,
-                    token_peak, token_mass, token_rest, token_loss, token_partition)
+                    token_peak, token_mass, token_rest, token_loss, token_partition,
+                    beside=None if beside is None else beside(start, size))
                 cap_tile, terms_tile = None, _Columns(None, None)
             else:
                 states = rounded_operand(h_slice.astype(work), operands)

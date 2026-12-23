@@ -1388,6 +1388,9 @@ def example_mse(arm, truth) -> np.ndarray | None:
     first axis (`judge`'s `examples`); None for a leaf of no axis."""
     if np.ndim(truth) == 0:
         return None
+    if not np.size(truth):
+        # An empty leaf's examples hold no value, each exact (`_example_ratios` leaves them out).
+        return np.zeros(np.shape(truth)[0])
     return np.mean(np.square(np.abs(residual(arm, truth))), axis=tuple(range(1, np.ndim(truth))))
 
 
@@ -1403,6 +1406,9 @@ def example_worst(arm, truth) -> np.ndarray | None:
     original, truth = truth, np.asarray(truth, _wide(truth))
     if truth.ndim < 2:
         return None
+    if not truth.size:
+        # An empty leaf (a one-tap conv's cache, `[B, 0, C]`, or no example at all) holds no row (row 19655).
+        return np.full(truth.shape[0], np.nan)
     rows = truth.reshape(truth.shape[0], -1, truth.shape[-1])
     sizes = _scaled_rms(rows)
     sized = sizes > RESOLUTION * np.sqrt(np.mean(np.square(np.abs(rows)), axis=(1, 2)))[:, None]

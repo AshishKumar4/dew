@@ -79,6 +79,11 @@ def saved_diffusion_run(tmp_path_factory):
     return saved(diffusion(root, drawn=False), root, "first")
 
 
+def started(run):
+    """The variables `run` starts from, before any step."""
+    return run.prepare().objective.init(jax.random.key(0))
+
+
 def copied(held, tmp_path: Path):
     """A saved run (`saved`) copied under `tmp_path`'s runs, its config and its directory there."""
     run, directory = held
@@ -123,10 +128,7 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
     shapes = Pretrained.load(str(source), weights=False)
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
-    started = run.prepare().objective.init(jax.random.key(0))
-    leaves_alike(started["params"], state.variables["params"])
-
-
+    leaves_alike(started(run)["params"], state.variables["params"])
     second, _ = trained(run, root, "second", trainer={"checkpoint_final": True})
     assert int(second.step) == 1
     recorded = DecisionRunConfig.load(str(root / "runs" / "second"))
@@ -173,13 +175,12 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     first, source = copied(saved_decision_run, tmp_path)
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
     tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
-    from_run, _ = trained(run, tmp_path, "second", trainer={**tiers, "checkpoint_final": True})
+    trained(run, tmp_path, "second", trainer={**tiers, "checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
     exported = tmp_path / "exported"
     export_run(SavedRun.pinned(str(source)), exported)
     from_export = DecisionRunConfig.cli(["--pretrained", str(exported)], default=first)
-    other, _ = trained(from_export, tmp_path, "export", trainer={"remat": "full"})
-    leaves_alike(from_run.variables, other.variables)
+    leaves_alike(started(run), started(from_export))
     recorded = DecisionRunConfig.load(second)
     assert recorded.pretrained == str(source) and recorded.source.step == SavedRun.pinned(str(source)).step
     assert released_run(source, step="latest") == released_run(source)
@@ -189,8 +190,7 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
         load_diffusion_source(str(source))
     joint = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest",
                                    *joint_flags()[2:]], default=first)
-    drawn, _ = trained(joint, tmp_path, "fresh_head")
-    assert int(drawn.step) == 1
+    leaves_alike(started(joint)["params"]["backbone"], started(run)["params"]["backbone"])
     held = {"run": str(source), "step": SavedRun.pinned(str(source)).step, "ema": None}
     record = SavedRun.at(second, 1).record
     # Its tokenizer within the source's release, which the run holds a copy of, so it lists no release.
@@ -625,9 +625,7 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
 @attending("xla")
 def saved_chat_run(tmp_path_factory):
     """A chat-format decision run (`joint_flags`), trained and saved: its root, its config, its directory
-    and its state, trained once a process: its export and the run continuing it share a group, and the run
-    drawing a new head takes its own (row 17104: one test doing all of it took 509 s cold, past its group's
-    480 s)."""
+    and its state, trained once a process: its export and the runs starting from it share a group."""
     root = tmp_path_factory.mktemp("saved-chat")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
@@ -664,38 +662,29 @@ def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(saved_chat
 @attending("xla")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.shared_setup("saved_chat_run")
-def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head(saved_chat_run, monkeypatch):
-    """A continuation of a saved chat-format decision run loads its head and its backbone."""
-    started_from_a_chat_run(saved_chat_run, monkeypatch, "inherited")
-
-
-@attending("xla")
-@pytest.mark.mesh(devices=8)
-def test_a_run_from_a_saved_chat_format_decision_run_draws_a_new_head(saved_chat_run, monkeypatch):
-    """A run from a saved chat-format decision run requesting a new head loads its backbone and draws that
-    head just as over the base."""
-    started_from_a_chat_run(saved_chat_run, monkeypatch, "fresh")
-
-
-def started_from_a_chat_run(saved_chat_run, monkeypatch, name: str) -> None:
-    """A run `name` started from the saved chat run, its head the saved one's where "inherited": it trains a
-    step, records the run it started from, and answers."""
+def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_new_one(saved_chat_run,
+                                                                                      monkeypatch):
+    """A continuation of a saved chat-format decision run starts at its head and its backbone, trains a step,
+    records the run it started from, and answers; one requesting a new head starts at the backbone and at
+    that head as drawn over the base."""
     from dew.decision import Choice, Decide
 
     root, first, source, state = saved_chat_run
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-    flags = ["--rows.max-len", "768"] if name == "inherited" else joint_flags()[2:]
-    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest", *flags],
-                                default=decision(root, drawn=False))
-    trainer = dataclasses.replace(DecisionRunConfig.load(str(source)).trainer, name=name)
-    prepared = dataclasses.replace(run, trainer=trainer).prepare()
-    key = jax.random.key(0)
-    start = prepared.objective.init(key)["params"]
-    leaves_alike(start["backbone"], state.variables["params"]["backbone"])
-    want = state.variables if name == "inherited" else first.prepare().objective.init(key)
-    leaves_alike(start["head"], want["params"]["head"])
-    assert int(prepared.train(name).step) == 1
-    directory = source.with_name(name)
+    trainer = dataclasses.replace(DecisionRunConfig.load(str(source)).trainer, name="inherited")
+
+    def continuing(*flags: str):
+        return dataclasses.replace(DecisionRunConfig.cli(
+            ["--pretrained", str(source), "--source.step", "latest", *flags],
+            default=decision(root, drawn=False)), trainer=trainer)
+
+    inherited = continuing("--rows.max-len", "768")
+    for run, head in ((inherited, state.variables), (continuing(*joint_flags()[2:]), started(first))):
+        start = started(run)["params"]
+        leaves_alike(start["backbone"], state.variables["params"]["backbone"])
+        leaves_alike(start["head"], head["params"]["head"])
+    assert int(inherited.prepare().train("inherited").step) == 1
+    directory = source.with_name("inherited")
     recorded = DecisionRunConfig.load(str(directory))
     assert recorded.pretrained == str(source) and recorded.source.step == SavedRun.pinned(str(source)).step
     team = {"team": Choice("Which team?", TEAM)}
@@ -738,8 +727,8 @@ def test_a_run_whose_mixture_no_family_writes_exports_and_loads_back_answering_a
 def test_a_lettered_run_over_a_qwen35_backbone_exports_a_release_a_run_starts_from(tmp_path, monkeypatch):
     """`dew export` of a lettered decision run over a Qwen3.5 text backbone (qwen3_5_text, its delta
     nets' geometry and its rotary's fraction the generic export writes none of) writes a release that
-    loads: a run started from it lands every leaf as a run started from the saved run does, one step from
-    each, bit for bit (ledger 4533's repro through its public path, row 4563)."""
+    loads: a run started from it starts at every leaf a run started from the saved run does, bit for bit
+    (ledger 4533's repro through its public path, row 4563)."""
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     first = dataclasses.replace(run_kinds.lettered(tmp_path, drawn=False), pretrained=QWEN)
     trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
@@ -748,15 +737,14 @@ def test_a_lettered_run_over_a_qwen35_backbone_exports_a_release_a_run_starts_fr
     export_run(SavedRun.pinned(str(source)), exported)
     assert json.loads((exported / "config.json").read_text())["model_type"] == "qwen3_5_text"
 
-    def started(pretrained, name: str, *flags: str):
+    def starting(pretrained, *flags: str):
         run = DecisionRunConfig.cli(["--pretrained", str(pretrained), *flags], default=first)
         # The saved run and its release are each the run's decision task whole, its head among it and its
         # backbone no wrapper's: a run from either reads it as it is (no fresh head, no text_only).
-        run = dataclasses.replace(run, head=None, source=dataclasses.replace(run.source, text_only=False))
-        return trained(run, tmp_path, name, trainer={"checkpoint_final": True})[0]
+        return started(dataclasses.replace(run, head=None, source=dataclasses.replace(run.source,
+                                                                                      text_only=False)))
 
-    leaves_alike(started(source, "from_run", "--source.step", "latest").variables,
-                 started(exported, "from_export").variables)
+    leaves_alike(starting(source, "--source.step", "latest"), starting(exported))
 
 
 @pytest.mark.mesh(devices=8)

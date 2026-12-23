@@ -407,7 +407,7 @@ def laid_start(trainer, run, dataset, known) -> Start:
     # Each fit chooses afresh, from the layout it was given (a refit's of a run that streamed among them).
     given = trainer._given_layout
     trainer._laid_out(given)
-    first = run.primed[2] if run.primed is not None else trainer._primed_first(run, dataset, known.position)
+    first = run.primed[2] if run.primed is not None else trainer._primed_first(run, dataset)
     # Staged as the stream the start read first stages it, as the run's first compile reads it (`relaid`).
     trainer._shape = staged(trainer._shape, run.stages)
     # As the loop hands its step the batch, counted on the host and its rows marked (`FitRun.marked`), so

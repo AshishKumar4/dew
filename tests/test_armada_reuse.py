@@ -28,13 +28,41 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
+def computed(ci, place: Path, monkeypatch) -> str:
+    """What this host, left as the last of these machines of one CPU model, names as computing its rows: each
+    what its kernel offers, its first data cache's size and the XLA_FLAGS its task is given, of which the
+    machine XLA compiles for, its flag's last value, names another, and no other setting of the tests'."""
+    host, named = ci.digests.host(), []
+    for name in ("CPUINFO", "L1D"):
+        monkeypatch.setattr(host, name, place / name)
+    isa = "--xla_cpu_max_isa={}".format
+    for offered, cache, flags in (
+            ("fpu avx2 fma avx512f", "32K", ""), ("avx2 fma", "48K", ""),
+            ("avx2 fma", "32K", f"{isa('AVX')} {isa('AVX2')}"),
+            ("avx2 fma", "32K", f"{isa('AVX2')} {isa('AVX')}"),
+            ("avx2 fma", "32K", "--xla_cpu_enable_fast_math=true"), ("ibrs avx2 fma", "32K", "")):
+        host.CPUINFO.write_text(
+            f"vendor_id : AuthenticAMD\ncpu family : 25\nmodel : 17\nflags : {offered}\n")
+        host.L1D.write_text(cache)
+        monkeypatch.setenv("XLA_FLAGS", flags)
+        named.append(host.arithmetic())
+    monkeypatch.setenv("JAX_DEFAULT_MATMUL_PRECISION", "tensorfloat")
+    named.append(host.arithmetic())
+    monkeypatch.delenv("JAX_DEFAULT_MATMUL_PRECISION")
+    assert len(set(named)) == 4 and len({named[2], *named[4:]}) == 1
+    return named[-1]
+
+
 def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A row whose tests read their cgroup's limits is reused only on its actual placement: a planner,
-    which reads no destination's limit, defers it (`placement_deferred`), a stale exact-token lookup finds
-    none, and a task under another CPU quota runs it again, then reuses its new green. A runner declaring
+    """A row whose tests read their cgroup's limits is reused only on its actual placement: a planner, which
+    reads no destination's limit, defers it (`placement_deferred`), a stale exact-token lookup finds none,
+    and a task under another CPU quota runs it again, then reuses its new green. A runner declaring
     `DEW_UNIFORM_LIMITS=limit:memory` lets memory-only records hit at plan time while keeping `limit:cpu`
-    deferred and still invalidating if `memory.max` changes."""
+    deferred and still invalidating if `memory.max` changes. A row names what computed it: machines of one
+    CPU model that offer other vector instructions or another data cache are others, as is one task given
+    another instruction set to compile for, but not one given the suite's own. A reused row is none of its
+    reader's."""
     mem_file, cpu_file = "tests/test_mem_env.py", "tests/test_cpu_env.py"
     out, cgroup = cached_cgroup_checkout(
         ci, tmp_path, monkeypatch, cache_worker,
@@ -83,12 +111,13 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     # Under another CPU quota the task runs the row again, and reuses that green from then on.
     monkeypatch.delenv("DEW_UNIFORM_LIMITS")
     (cgroup / "cpu.max").write_text("139000 100000")
+    here = computed(ci, tmp_path, monkeypatch)
     ci.task("3.12", [cpu_file], "", out, 120)
     fresh, = json.loads(out.read_text())["rows"]
-    assert fresh["exitCode"] == 0 and not fresh.get("cached")
+    assert fresh["exitCode"] == 0 and not fresh.get("cached") and fresh["arithmetic"] == here
     ci.task("3.12", [cpu_file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
-    assert same["exitCode"] == 0 and same["cached"]
+    assert same["exitCode"] == 0 and same["cached"] and "arithmetic" not in same
     # Real ci.py task and ci.py pytest (running.targeted) both load shipped tools/armada/eligibility.py
     # and emit identical post-deselection cpu_eligible/device_only/skipped evidence (rows 18996, 19034).
     mix_file = "tests/test_skip_elig.py"

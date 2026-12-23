@@ -17,15 +17,15 @@ from flax.training.dynamic_scale import DynamicScale
 from jax.typing import DTypeLike
 
 from dew.batch import FROZEN, Batch, Variables, at_path, merge, placed_at, without
-from dew.held_updates import holds_back
+from dew.held_updates import held_clocks
 from dew.optim import parameter_name
 
 if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
     from dew.objectives.base import Objective
 
-__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState", "WindowStart", "refuse_unreplayed",
-           "rolled_back", "started_fields"]
+__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "Open", "TrainState", "WindowStart", "last_commit",
+           "started_fields", "update_open"]
 
 
 @struct.dataclass
@@ -33,11 +33,8 @@ class WindowStart:
     """The fields of a state its window's microbatches advance, as they stood at the window's first one
     (`Accumulation.started`, `started_fields`): its clocks, the loss scale, the tokens an optimizer holds
     back and the collections its loss writes (None where it writes none); the parameters, optimizer state
-    and EMA a commit alone changes. A save inside the window writes the state as it
-    stood there, with the parameters, optimizer state and EMA, which only a commit changes, and no window,
-    which its resume replays (`dew.training._written.window_started`): no gradient sum, a trainable-size
-    float32 tree, in any checkpoint. `step` below 0 where a window was restored part filled, as an earlier
-    save wrote it whole, whose start is not known."""
+    and EMA a commit alone changes, so with them they are the state its last update left (`last_commit`). A
+    window opens at a step's first part (`Accumulation.spanned`), so its start is that step's."""
 
     step: jax.Array
     microstep: jax.Array
@@ -55,35 +52,41 @@ def started_fields(state, mutable: Iterable[str] | None) -> WindowStart:
                        deferred=state.deferred, mutable=written or None)
 
 
-def replays_window(state) -> bool:
-    """Whether a save inside `state`'s update writes the update's start, from which its resume replays the
-    update's steps (`dew.training._written.window_started`): not DiLoCo's groups' windows, nor an optimizer
-    holding updates back, its sum in its own state. A window whose start no save writes holds none
-    (`dew.training._windows.window_shapes`)."""
-    return state.inner is None and not holds_back(state.opt_state)
-
-
-def refuse_unreplayed(state, use: str) -> None:
-    """Refuse to `use` a state a save inside an update holds (`TrainState.began`): no window, the update's
-    start beside it, whose steps only `fit`'s resume replays; stepped as it is, it would commit an update of
-    the steps after it alone."""
-    if state.began is not None:
-        raise ValueError(f"the state stands inside an update its save holds the start of, whose steps a "
-                         f"resume replays: {use} it once `fit` has resumed it from its checkpoint")
-
-
-def rolled_back(state):
-    """`state` as the update it stands inside began (`TrainState.began`), which its resume replays on from;
-    as it is where it holds no start."""
-    began = state.began
-    if began is None:
+def last_commit(state):
+    """`state` as its last update left it, its open window dropped: the parameters, optimizer state and EMA as
+    they stand, which a commit alone changes, and what its window's microbatches advanced as the first of
+    them found it (`Accumulation.started`), each DiLoCo group's its own, the run's clocks and loss scale the
+    first group's and its step and examples every group's alike. An input its optimizer holds stays in the
+    optimizer's state, which a save holds whole (`Open.held`)."""
+    window = state.window
+    if window is None:
         return state
+    began = window.started
+    assert began is not None, "a window keeps its start (`dew.training._windows.window_shapes`)"
+    state, mutable = state.with_window(None), began.mutable or {}
+
+    def kept(held, started):
+        return held if started is None else started
+
+    if state.inner is None:
+        return dataclasses.replace(
+            state, step=began.step, microstep=began.microstep, consumed=kept(state.consumed, began.consumed),
+            scale=kept(state.scale, began.scale), deferred=kept(state.deferred, began.deferred),
+            variables={**state.variables, **mutable})
+    inner = dataclasses.replace(
+        state.inner, microstep=began.microstep, scale=kept(state.inner.scale, began.scale),
+        deferred=kept(state.inner.deferred, began.deferred), variables={**state.inner.variables, **mutable})
+
+    def first(started, like):
+        """The first group's of `started`, stacked over the groups, placed as the run's `like` is."""
+        return None if like is None else jax.tree.map(
+            lambda leaf, held: jax.device_put(leaf[0], held.sharding), started, like)
+
     return dataclasses.replace(
-        state, step=began.step, microstep=began.microstep, began=None,
-        consumed=state.consumed if began.consumed is None else began.consumed,
-        scale=state.scale if began.scale is None else began.scale,
-        deferred=state.deferred if began.deferred is None else began.deferred,
-        variables={**state.variables, **(began.mutable or {})})
+        state, inner=inner, step=first(began.step, state.step),
+        microstep=first(began.microstep, state.microstep),
+        consumed=state.consumed if began.consumed is None else first(began.consumed, state.consumed),
+        scale=state.scale if began.scale is None else first(began.scale, state.scale))
 
 
 @struct.dataclass
@@ -91,11 +94,16 @@ class Accumulation:
     """Holds the microbatches pooled so far, until the optimizer commits them.
 
     It keeps only sums, with no forward residuals and no Jacobians of the
-    statistics, so it can be saved in a checkpoint. `fill` is the
+    statistics, and no checkpoint holds it (`without_window`). `fill` is the
     microbatches it holds, int32: its occupancy, which a commit, a shortened
     one closing a run's last window among them, empties to 0, apart from
     the accepted-microbatch clock (`TrainState.microstep`) that objectives
-    and draws read. `gradient` is the window's from its first microbatch
+    and draws read. `spanned` is the attempts it has spanned since it opened,
+    rejected ones among them, int32: a window spans the run's `window_size`
+    attempts, closing at its last whatever a rejection dropped of it
+    (`dew.training.transaction.Transaction.prepare_attempt`), so every update
+    ends at a step's end, each DiLoCo group's on the same attempt as the
+    others' and as the groups' meetings. `gradient` is the window's from its first microbatch
     (`fill == 0`), which replaces what the last window left there. `statistics` and
     `effects` hold their array leaves in canonical tree order, and the
     objective's traced result supplies their tree structure.
@@ -122,16 +130,16 @@ class Accumulation:
     replayed_statistics: tuple[jax.Array, ...] | None = None
     statistics_stamp: jax.Array | None = None
     fill: jax.Array | None = None
-    """None only as a window the previous checkpoint format saved part filled is restored, whose
-    occupancy its clock states (`dew.checkpoints._held_occupancy` derives it)."""
+    spanned: jax.Array | None = None
     amax: Variables | None = None
     """The largest magnitude each delayed-scaling NVFP4 projection recorded over the window's microbatches
     so far (`dew.objectives.base.Aux.amax`, `largest_recorded`), zeros while it holds none (the identity
     of a largest magnitude), which its commit rolls into the projections' histories; None in a run that
     keeps none."""
     started: WindowStart | None = None
-    """The state's fields as at the window's first microbatch (`WindowStart`), which a save inside the
-    window writes in place of the window; None in a window a checkpoint holds."""
+    """The state's fields as at the window's first attempt (`WindowStart`), the ones its last update left,
+    which a run that ends inside the window saves (`last_commit`), kept through a rejection that drops what
+    the window held."""
 
     def replays(self, other: Accumulation | None) -> bool:
         """Whether this window's replay slots hold batches of the shapes `other`'s do, so a step
@@ -188,7 +196,7 @@ def occupancy(window: Accumulation | None) -> jax.Array:
     checkpoint keeps it."""
     if window is None:
         return jnp.zeros((), jnp.int32)
-    assert window.fill is not None, "a run's window states its occupancy (`dew.checkpoints._held_occupancy`)"
+    assert window.fill is not None, "a run's window states its occupancy"
     return window.fill
 
 
@@ -202,6 +210,38 @@ def occupied(window: Accumulation | None, phase: str = "accumulation occupancy")
     from dew.collective import collective_host
 
     return int(np.max(collective_host(occupancy(window), phase=phase)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Open:
+    """What holds a state's update open (`update_open`). `attempts`: the most any group's window has spanned
+    since it opened (`Accumulation.spanned`), a rejected attempt's among them though the window holds nothing
+    of it: no checkpoint holds the window, nor the place in its update a resume would open the next one at
+    (`without_window`), and a run's end rolls it back (`last_commit`). `held`: whether the optimizer holds an
+    input it took (`dew.held_updates.input_held`), which its own state holds, so a save holds it whole. A
+    DiLoCo group's held input is its own saved state and moves no weight the run's work reads, which the
+    groups' meetings alone move: none counts."""
+
+    attempts: int = 0
+    held: bool = False
+
+    def __bool__(self) -> bool:
+        return self.attempts > 0 or self.held
+
+
+def update_open(state, phase: str = "update open") -> Open:
+    """Whether `state` stands inside an update, and what holds it open (`Open`), read on the host in one
+    round of the pool's agreement (`collective_host`, every process calling it, `phase` naming the read): the
+    boundary every step's work goes by. Saves, evaluations, cooldowns, a pause and a preemption wait while an
+    update is open, and a run that ends inside one ends at its last commit (`dew.training._fit.FitRun`)."""
+    window = state.window
+    clocks = held_clocks(state.opt_state) if state.inner is None else []
+    if window is None and not clocks:
+        return Open()
+    from dew.collective import collective_host
+
+    spanned, clocks = collective_host((None if window is None else window.spanned, clocks), phase=phase)
+    return Open(0 if spanned is None else int(np.max(spanned)), any(int(np.max(clock)) for clock in clocks))
 
 
 def local_count(value: jax.Array) -> int:
@@ -371,10 +411,6 @@ class TrainState:
     """DiLoCo's replicas' inner state (`dew.training.diloco`), where the variables, the EMA and the
     optimizer state above are the outer model's and its outer optimizer's; None in a run of one copy,
     which a checkpoint that holds none restores."""
-    began: WindowStart | None = dataclasses.field(default=None, metadata={"optional": True})
-    """Where a save inside an update holds the state (`dew.training._written.window_started`): the fields
-    the update's microbatches advanced, as its first found them (`WindowStart`), from which its resume
-    replays the update (`rolled_back`); None in any other state."""
     compute: Variables | None = struct.field(default=None,
                                              metadata={'checkpointed': False, 'variables': True})
     """The lower-precision copies of the parameters that the forward pass reads, such as bf16 copies
@@ -429,23 +465,20 @@ class TrainState:
         return dataclasses.replace(self, inner=dataclasses.replace(self.inner, accumulation=window))
 
 
-def without_empty_window(state: TrainState) -> TrainState:
-    """`state` as a checkpoint holds it: its window (`window`) left out where it holds no microbatch (its
-    `fill`), at an update's boundary, a shortened one closing a run's last window among them, under
-    DiLoCo every group's. A commit clears every field of the window but its
-    gradient sum and batch statistics, which the next window's first microbatch replaces unread
+def without_window(state: TrainState) -> TrainState:
+    """`state` as a checkpoint holds it: without its window (`window`), under DiLoCo its groups'. A
+    checkpoint lands where an update commits, which clears every field of the window but its gradient sum and
+    batch statistics, and the next window's first microbatch replaces those unread
     (`dew.training.transaction`),
     so the empty window a resume allocates (`dew.training._windows.empty_window`) is the same window, and
     the sum, a trainable-size float32 tree, is no checkpoint's (row 4309: ~36 GB of a 9B run's ~112 GB).
-    A window part filled is saved whole, but for its start (`Accumulation.started`), which the step that
-    reads it is told it does not know (`dew.training.compiler.unknown_start`)."""
-    window = state.window
-    if window is None:
-        return state
-    # The groups' windows are stacked over the groups, which a pool's processes split.
-    if occupied(window, phase="checkpoint window") == 0:
-        return state.with_window(None)
-    return state if window.started is None else state.with_window(dataclasses.replace(window, started=None))
+    Refused inside its window's update (`Open.attempts`), which no checkpoint holds (`last_commit`); an input
+    its optimizer holds is the optimizer state's, saved whole (`Open.held`)."""
+    if attempts := update_open(state, phase="checkpoint window").attempts:
+        raise ValueError(f"the state stands {attempts} attempts into an update, which a checkpoint does not "
+                         "hold: save it where the update commits, or as its last update left it "
+                         "(`dew.state.last_commit`)")
+    return state if state.window is None else state.with_window(None)
 
 
 CHECKPOINTED = tuple(field.name for field in dataclasses.fields(TrainState)

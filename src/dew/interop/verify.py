@@ -60,6 +60,7 @@ from dew.interop.unread import Stored
 from dew.nn.blocks import padded_row
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import owned_program
+from dew.nn.protocols import prediction_depths
 from dew.nn.sharding import abstract
 from dew.objectives.base import Variables
 from dew.parity import _scaled_rms
@@ -796,7 +797,8 @@ def _built(model_type: str, convention: str, family: decoder_parts.DecoderFamily
     key = json.dumps(to_record(model, type(model)), sort_keys=True)
     if key not in _PARAMETER_COUNTS:
         try:
-            template = abstract(lambda: model.init(jax.random.PRNGKey(0), jnp.zeros((1, 2), jnp.int32)))
+            template = abstract(lambda: model.init(jax.random.PRNGKey(0), jnp.zeros(
+                (1, 2 + prediction_depths(model)), jnp.int32)))
         except ValueError as error:
             raise _Mismatch(f"{convention}'s model does not build at the probe's sizes ({error})") from error
         _PARAMETER_COUNTS[key] = sum(math.prod(leaf.shape) for leaf in jax.tree.leaves(template['params']))

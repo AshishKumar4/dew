@@ -54,9 +54,10 @@ class StepSizes:
     group: int
     """The slots of each group."""
     repeatable: bool = False
-    """Whether a step reads and runs exactly what its rows take, by the requests alone (`Server.from_task`),
-    each size compiled as a step first needs it, none behind the steps: else a step waits on no compile and
-    runs a wider one already compiled, so the same requests run other widths once more has compiled."""
+    """Whether a step reads and runs what its rows take by the requests of its batch alone
+    (`Server.from_task`), an admitting one every row, each size compiled as a step first needs it, none behind
+    the steps: else a step waits on no compile and runs a wider one already compiled, so the same requests run
+    other widths once more has compiled."""
 
     @property
     def whole(self) -> Held:
@@ -119,6 +120,13 @@ class StepSizes:
         that holds them, the plan's block at most, so a server compiles a handful."""
         return min(self.block, 1 << (deepest - 1).bit_length())
 
+    def counts(self) -> list[int]:
+        """The rows of a group `Server.prepare` compiles the decoding step for: every count of them a
+        repeatable server's come to (`run`), any other's all of them alone, which hold them while a step over
+        fewer compiles behind (`Programs.call_ahead`)."""
+        return (sorted({self.run(highest) for highest in range(1, self.group + 1)}) if self.repeatable
+                else [self.group])
+
     def buckets(self) -> list[int]:
         """The slots a step may read of each row, least first: each power of two its rows' extents take
         (`reached`), then every slot."""
@@ -164,7 +172,10 @@ class StepSizes:
                 else self._least(needed, (held["decodes"] for held in said)))
 
     def admits_to(self, said: Sequence[Mapping], size: AdmittedSize) -> Held:
-        """What an admitting step of `size` reads and runs (`_least`)."""
+        """What an admitting step of `size` reads and runs (`_least`): a repeatable server's every row, so
+        its steps are few enough to compile ahead (`admitted`)."""
+        if self.repeatable:
+            return self.needed(said, size)._replace(rows=self.group)
         return self._least(self.needed(said, size), (held["admits"].get(repr(size), ()) for held in said))
 
     def decoding(self, held: Held, *, counted: bool = False) -> Placement:
@@ -208,7 +219,8 @@ class StepSizes:
         them are seated together, by what it reads and feeds a row at the slots its prompts' own reach
         (`reached`): the one plan `Server.prepare` and a pool compiled behind the steps
         (`Programs.compile_ahead`) read, each running every row, as a step over fewer compiles behind the
-        steps that come to it (`Programs.call_ahead`). Each number of them a step seats
+        steps that come to it (`Programs.call_ahead`), and a repeatable server's at every reach past the
+        prompts' own too, which rows drawing beside them take. Each number of them a step seats
         (`admission_counts`), with the group fields each carries and those all do together, at rows' own
         counts of a loop's passes where one gives one, and those that end no prompt alone where they may run
         so (`Dense.alone`)."""
@@ -222,6 +234,7 @@ class StepSizes:
         sizes: dict[AdmittedSize, set[Held]] = {}
         for row, held in rows:
             reach = self.reached(len(row.prompt) + writes) or self.capacity
+            reaches = [slots for slots in self.buckets() if slots >= reach] if self.repeatable else [reach]
             fields, counted = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = {
@@ -231,5 +244,6 @@ class StepSizes:
                     (*beside.items(), *held.items()), counts, fields, counted):
                 for lone in {False, self.iterates and unended}:
                     sizes.setdefault(AdmittedSize(count, piece, carried, own, lone), set()).update(
-                        Held(reach, fed, self.group) for fed in ([self.block] if lone else self.widths()))
+                        Held(slots, fed, self.group) for slots in reaches
+                        for fed in ([self.block] if lone else self.widths()))
         return sizes

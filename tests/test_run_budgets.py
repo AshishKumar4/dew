@@ -145,19 +145,14 @@ def clocked_chain(x) -> Pipeline:
     return Pipeline(Memory({"x": x, "id": ids})).read("streamed").batch(BATCH)
 
 
-def test_a_window_the_previous_format_saved_restores_the_occupancy_its_contents_hold():
-    """The previous checkpoint format saved a window with no occupancy of its own (`Accumulation.fill`),
-    and saved it whole wherever the clock was off a window's boundary, an emptied one too: restored, its
-    occupancy is its clock's place in its window where it holds a microbatch (three of four after three
-    steps), and none where a shortened commit emptied it, at five accepted microbatches all the same. A
-    window an earlier Dew saved summing each parameter's own gradient, where the step's sums a looped
-    block's handed copies' stacked partials (`Accumulation.sums`), is laid out anew where empty and refused
-    where part-filled (`state.kept_window`)."""
+def test_a_window_summed_otherwise_than_the_step_sums_is_laid_out_anew_empty_and_refused_part_filled():
+    """A state's window summing each parameter's own gradient, where the step's sums a looped block's handed
+    copies' stacked partials (`Accumulation.sums`): replaced where a shortened commit left it empty, and
+    refused where it holds microbatches (`state.kept_window`)."""
     import jax
     import optax
 
-    from dew.checkpoints import _held_occupancy
-    from dew.state import kept_window
+    from dew.state import kept_window, occupied
 
     x = np.random.default_rng(0).normal(size=(9 * BATCH, FEATURES)).astype(np.float32)
 
@@ -165,17 +160,12 @@ def test_a_window_the_previous_format_saved_restores_the_occupancy_its_contents_
         return Trainer(Pulled(), optax.sgd(0.1), key=0, accumulation=4).fit(
             Pipeline(Memory({"x": x})).read("streamed").batch(BATCH), log_every=1, **fit)
 
-    def unsaved(state):
-        return state.with_window(dataclasses.replace(state.window, fill=None))
-
     def stacked(window):
         return dataclasses.replace(window, gradient=jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct((2, *leaf.shape), leaf.dtype), window.gradient))
 
-    placed = jax.ShapeDtypeStruct((), np.int32)
     three, shortened = fitted(steps=3), fitted(examples=5 * BATCH)
-    assert int(_held_occupancy(unsaved(three), placed)) == 3
-    assert int(shortened.microstep) == 5 and int(_held_occupancy(unsaved(shortened), placed)) == 0
+    assert occupied(three.window) == 3 and int(shortened.microstep) == 5 and not occupied(shortened.window)
     assert not kept_window(shortened.window, stacked(shortened.window), read=True)
     with pytest.raises(ValueError):
         kept_window(three.window, stacked(three.window), read=True)
@@ -220,12 +210,11 @@ def test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as
     assert batch_signature(step_batch(trainer, first)) == signed.signed[0]
 
 
-def test_a_token_budget_reached_inside_a_split_step_keeps_the_window_its_later_parts_opened():
-    """A step read in two microbatches whose first step's first part is rejected: the second step's first
-    part commits the window its second part opened, reaching a budget of one token, and its second part
-    opens the next. The run ends with that step and keeps the window its second part opened, its row
-    pooled, so a continuation reads on exactly (training.md §4, row 6143's option 1; row 10982: a drop lost
-    those rows silently)."""
+def test_a_split_steps_rejected_part_leaves_its_window_closing_at_the_steps_end():
+    """A step read in two microbatches whose first step's first part is rejected: its window drops that part
+    and closes at the step's end with the second (`Accumulation.spanned`), a commit of one token that reaches
+    a budget of one, so the run ends at its first step, no update open. A window begun again at the second
+    part would close inside the next step and every one after it, and no step would end an update."""
     import jax
     import optax
     from affine_run import Replaying
@@ -252,8 +241,8 @@ def test_a_token_budget_reached_inside_a_split_step_keeps_the_window_its_later_p
                       advanced=TrainerAdvanced(dynamic_scale=True))
     loader = Loader(train=lambda partition: Replaying(batch_at), val=None, batch=rows, records=None)
     state = trainer.fit(loader, tokens=1, log_every=1)
-    assert int(state.step) == 2 and int(state.updates) == 1
-    assert state.window is not None and occupied(state.window) == 1 and int(state.microstep) == 3
+    assert (int(state.step), int(state.updates), int(state.microstep)) == (1, 1, 1)
+    assert state.window is not None and not occupied(state.window)
 
 
 def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):

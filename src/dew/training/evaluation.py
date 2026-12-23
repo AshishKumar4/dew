@@ -54,6 +54,7 @@ from dew.objectives.base import Effects, Loss, Metric, Objective, Ratio, Shown, 
 from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
+from dew.telemetry.records import EvaluationFailed
 from dew.training.cadence import AtSteps, Counted
 from dew.training.memory import noted_outside
 from dew.training.staging import fetched, fetched_state
@@ -735,21 +736,29 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
                  kept: bool = False, admitted: list[Batch] | None = None,
-                 microbatch: int | None = None) -> None:
+                 microbatch: int | None = None, preview: bool = False) -> None:
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass: each
     a training microbatch at a time (`microbatch`, `_Microbatches`), its admitted shapes cut alike
-    (`_microbatch_shapes`). Episodic and host-read objectives run only when their inputs are available."""
+    (`_microbatch_shapes`); with `preview`, the programs the first batch's preview runs (a text preview's
+    sampling, `Objective.preview` run over the shapes, `collecting`), as the first evaluation calls it beside
+    that batch's scores (`_previewed`). Episodic and host-read objectives run only when their inputs are
+    available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
-    if (batches is None or episodic(batches) or not (evaluating or loss)
-            or not objective._reports_by_program(loss=loss, evaluate=evaluating)):
+    scoring = (evaluating or loss) and objective._reports_by_program(loss=loss, evaluate=evaluating)
+    if batches is None or episodic(batches) or not (scoring or preview):
         return
     if isinstance(batches, Dataset):
         from dew.data.compile import held
         batches = held(batches, objective=objective.data())
     def prepare(shapes):
-        _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
-                        _folded(context.key, _SCORE))
+        if scoring:
+            _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
+                            _folded(context.key, _SCORE))
+        if preview and shapes:
+            # Outside the mesh, as `_previewed` asks it: a preview decodes, which no split of the mesh does.
+            objective.preview(variables, shapes[0], replace(context, key=_folded(context.key, _PREVIEW)),
+                              scored=() if evaluating or loss else None)
 
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
@@ -1289,7 +1298,8 @@ class Evaluator[L, E]:
         as each of an evaluation's failures is agreed before its next collective, ends the run where it
         says so (`survives`); else the run trains on once every device of the mesh still answers a
         collective (`_answering`; one that does not ends the run, its failure the cause), the failure said
-        whole (its traceback logged, shown, and counted to the tracker, `evaluation/failures`) and the step
+        whole (its traceback logged, shown, counted to the tracker, `evaluation/failures`, handed to it and to
+        the run's end, `EvaluationFailed`) and the step
         unscored: no ranking or stopping reads a score its evaluation did not make (`survived`); its
         seconds, to its failure and past the devices' answer, the run's outside its steps as a scored
         evaluation's are (`FitRun.other`, row 17013). `Evaluation.run` raises as it fails."""
@@ -1439,10 +1449,20 @@ class Evaluator[L, E]:
         agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
         process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
-        A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
+        A warm beside training runs off the loop's thread, which says nothing and runs no collective. It
+        measures nothing beside the run's steps (`compiling.picks_read`): a program holding a choice no
+        compile measured yet compiles where it first runs, its suites then held compiled at no rung (row
+        19705)."""
+        from dew.nn.kernels.templates import compiling
+
         try:
-            self.warm(plan, state, shardings, links, batches)
-            run.scored_compiled(rung, frozenset(batches))
+            with compiling.picks_read() as deferred:
+                self.warm(plan, state, shardings, links, batches)
+            if deferred:
+                _log.info("the validation warm leaves %s to compile where they first run: a choice of theirs "
+                          "no compile has measured yet", ", ".join(deferred))
+            else:
+                run.scored_compiled(rung, frozenset(batches))
         except Exception as failure:
             if not self.survives:
                 raise
@@ -1454,17 +1474,21 @@ class Evaluator[L, E]:
             _answering(self.mesh)
         except Exception as gone:
             raise failure from gone
-        run.evaluation_failures.append(step)
+        # Said once, whole: its traceback logged, shown, and handed to the tracker (`EvaluationFailed`) and to
+        # the run's end (`FitEnded.evaluations_failed`), so a run missing a score or a preview says why.
+        failed = EvaluationFailed.of(phase, step, failure)
+        run.evaluation_failures.append(failed)
         _log.error("the %s evaluation at step %d failed; the run goes on, the step unscored", phase, step,
                    exc_info=failure)
 
         def said() -> None:
             if jax.process_index() != 0:
                 return
-            self.display.note(f"The {phase} evaluation at step {step} failed ({type(failure).__name__}: "
-                              f"{failure}); the run goes on, the step unscored", style="bold red")
+            self.display.note(f"The {phase} evaluation at step {step} failed ({failed.error}); the run goes "
+                              "on, the step unscored", style="bold red")
             if self.tracker is not None:
                 self.tracker.log({"evaluation/failures": float(len(run.evaluation_failures))}, step)
+                self.tracker.artifact(failed, step)
 
         agreed(f"failed {phase} evaluation reporting", said)
 
@@ -1482,9 +1506,9 @@ class Evaluator[L, E]:
 
     def preparable(self, plan: FitPlan) -> bool:
         """A validation executable can be built over shapes when the objective never reads results
-        on the host: its scoring, a preview's beside it too, whose text the first evaluation that asks for
-        it generates (a W&B run's), compiled there. Episodes and host-staged models compile at their first
-        evaluation."""
+        on the host: its scoring, and a preview's programs beside it (`warmed_ahead`: its sampling over the
+        weights' shapes), which the first evaluation that asks for it runs. Episodes and host-staged models
+        compile at their first evaluation."""
         return not self.layout.host and all(
             not episodic(suite.data) and self.objective._reports_by_program(
                 loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
@@ -1524,7 +1548,8 @@ class Evaluator[L, E]:
                 warmed_ahead(self.objective, state.variables, suite.data,
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
                              metrics=suite.metrics, loss=loss, kept=kept,
-                             admitted=None if batches is None else batches[name], microbatch=self.microbatch)
+                             admitted=None if batches is None else batches[name], microbatch=self.microbatch,
+                             preview=plan.preview)
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores

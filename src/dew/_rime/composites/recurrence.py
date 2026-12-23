@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
-from .common import CompositeOut, _emit, _silu_f32, _take_optional
+from .common import AttrInput, CompositeOut, _emit, _silu_f32, _take_optional
 
 
 def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
@@ -32,14 +33,14 @@ def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
 
 
 def _recurrence_step_decomp(*operands: jax.Array, decay: str, delta_rule: bool, has_skip: bool,
-                            has_state_in: bool, has_state_out: bool, accurate: bool,
-                            uses_pdl: bool) -> CompositeOut:
+                            has_state_in: bool, has_state_out: bool, has_active: bool = False,
+                            accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
     del accurate, uses_pdl
     q, k, v = operands[:3]
     bsz, heads, dk = q.shape
     dv = v.shape[2]
-    (h_opt, g_opt, b_opt, s_opt), _ = _take_optional(
-        operands, 3, has_state_in, decay != "none", delta_rule, has_skip)
+    (h_opt, g_opt, b_opt, s_opt, act_opt), _ = _take_optional(
+        operands, 3, has_state_in, decay != "none", delta_rule, has_skip, has_active)
     h_in = h_opt.astype(jnp.float32) if h_opt is not None else jnp.zeros((bsz, heads, dk, dv), jnp.float32)
     g = g_opt.astype(jnp.float32) if g_opt is not None else None
     beta = b_opt.astype(jnp.float32) if b_opt is not None else None
@@ -47,18 +48,45 @@ def _recurrence_step_decomp(*operands: jax.Array, decay: str, delta_rule: bool, 
     y, h_out = _step_update_f32(h_in, q.astype(jnp.float32), k.astype(jnp.float32),
                                 v.astype(jnp.float32), g, beta, skip,
                                 decay=decay, delta_rule=delta_rule)
-    return (y.astype(q.dtype), h_out) if has_state_out else y.astype(q.dtype)
+    y_io = y.astype(q.dtype)
+    if act_opt is not None:
+        active = act_opt.astype(jnp.bool_)
+        y_io = jnp.where(active[:, None, None], y_io, jnp.zeros((), y_io.dtype))
+        h_out = jnp.where(active[:, None, None, None], h_out, h_in)
+    return (y_io, h_out) if has_state_out else y_io
 
 
 def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
                     decay: str = "per_head", delta_rule: bool = True, has_skip: bool = False,
                     has_state_in: bool = True, has_state_out: bool = True,
-                    accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
+                    has_active: bool = False, accurate: bool = False,
+                    uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.recurrence_step` single-step decode update."""
-    return _emit(
-        "rime.recurrence_step", _recurrence_step_decomp, q, k, v, *extra,
-        decay=decay, delta_rule=delta_rule, has_skip=has_skip, has_state_in=has_state_in,
-        has_state_out=has_state_out, accurate=accurate, uses_pdl=uses_pdl)
+    attrs: dict[str, bool | str] = {
+        "decay": decay,
+        "delta_rule": delta_rule,
+        "has_skip": has_skip,
+        "has_state_in": has_state_in,
+        "has_state_out": has_state_out,
+        "accurate": accurate,
+        "uses_pdl": uses_pdl,
+    }
+    if has_active:
+        attrs["has_active"] = True
+    return _emit("rime.recurrence_step", _recurrence_step_decomp, q, k, v, *extra, **attrs)
+
+
+def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
+                           **attrs: AttrInput) -> tuple[jax.Array, ...]:
+    """Emit `rime.recurrence_step_staged`, a call's `S` decode tokens stepped in one launch, the state and a
+    conv's history held on chip across them: its operands in Rime's order (a conv's token `[B, S, C]`,
+    history `[B, K - 1, C]`, taps `[C, K]` and bias, or the queries and keys `[B, S, Hk, Dk]` and values;
+    the state `[B, Hv, Dk, Dv]`, the base-2 log decay, the write gate, the skip's `D`, the tokens' activity
+    `[B, S]` int32, the gated norm's gate `[B, S, Hv, Dv]` and weight `[Dv]`, each where `attrs` state
+    one), its results the output `[B, S, Hv, Dv]`, each token's state `[S, B, Hv, Dk, Dv]` and, with a
+    conv, history `[S, B, K - 1, C]`. Its decomposition is its caller's `meaning`, the decode step's own
+    arithmetic (`dew.nn.kernels.recurrence.steps`)."""
+    return _emit("rime.recurrence_step_staged", meaning, *operands, **attrs)
 
 
 def _recurrence_step_pool_decomp(*operands: jax.Array, decay: str, delta_rule: bool,

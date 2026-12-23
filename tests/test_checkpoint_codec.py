@@ -3,6 +3,7 @@ exponent-plane Zstd-1 with adaptive raw mantissa bypass (`PlaneCodec`), ZigZag E
 frozen reference deduplication, and transparent reading of legacy Zstd/Blosc checkpoints."""
 
 import json
+import math
 import threading
 from pathlib import Path
 
@@ -109,7 +110,9 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     """bf16, fp16 and fp32 arrays split over two devices, one all zero, one bf16's values in fp32, one whose
     name holds another's (row 19133: a leaf `weights`' planes were its sibling `weights/exp`), read back bit
     for bit on the host and split the other way (row 17534); a lower plane is compressed where it is worth
-    it, and a leaf under the codec's least is stored whole."""
+    it, and a leaf under the codec's least is stored whole. A cold reader opens each plane store once,
+    validating it, which both reads read through (row 19692: a prescan, the item metadata, the exponent's
+    metadata and each read opened them)."""
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
     rows, columns, whole = (NamedSharding(mesh, spec) for spec in (P("fsdp", None), P(None, "fsdp"), P()))
     split = {"bf16": normal(256, 256, dtype=jnp.bfloat16), "fp16": normal(256, 256, dtype=jnp.float16),
@@ -123,12 +126,24 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     [manifest] = manifests(tmp_path)
     assert len(manifest) == len(split)
     assert {entry["compressed"].get("lo") for entry in manifest.values()} >= {True, False}
+    planes = {f"{entry.get('prefix', key)}/{plane}" for key, entry in manifest.items()
+              for plane in entry["planes"]}
+    opened, real_open = [], ts.open
+
+    def counted(spec, *args, **kwargs):
+        stated = spec.to_json() if isinstance(spec, ts.Spec) else spec
+        opened.append(stated.get("kvstore", {}).get("path") if isinstance(stated, dict) else None)
+        return real_open(spec, *args, **kwargs)
+
     reopened = Checkpoints(str(tmp_path))
-    same(reopened.restore(None, 1)[0], tree)
     template = {name: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
                                            sharding=columns if leaf.ndim == 2 else whole)
                 for name, leaf in tree.items()}
-    read = reopened.restore(template, 1)[0]
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ts, "open", counted)
+        host, read = reopened.restore(None, 1)[0], reopened.restore(template, 1)[0]
+    assert sorted(path for path in opened if path in planes) == sorted(planes), (sorted(planes), opened)
+    same(host, tree)
     same(read, tree)
     assert all(read[name].sharding == template[name].sharding for name in tree)
 
@@ -150,7 +165,9 @@ def test_a_replicated_arrays_planes_are_split_between_the_hosts_that_hold_it():
 def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_path, monkeypatch):
     """Under a limit of 64 KiB a transfer, a 128 KiB array read onto the pinned host and one of four shards
     on four devices (row 19134: they waited for one another) are written and read back whole, their planes'
-    descriptions exchanged between processes as JSON."""
+    descriptions exchanged between processes as JSON; the read's decodes, the bytes it stages on the host at
+    the I/O boundary, never hold more than the limit at once, the whole array's in tiles under it (row 19697:
+    a whole shard placed unreserved read back as exact)."""
     limit, codec = 64 * 1024, PlaneCodec(min_bytes=16384)
     arrays = {jax.Array: submesh.SubmeshArrays(plane_codec=codec, concurrent_bytes=limit),
               np.ndarray: submesh.PlaneNumpyArrays(concurrent_bytes=limit)}
@@ -168,9 +185,24 @@ def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_pat
         patched.setattr(submesh, "from_every_process", lambda value: [json.loads(json.dumps(value)), {}])
         checkpointer.save(str(tmp_path / "step"), args=ocp.args.PyTreeSave(tree))
     onto = {"whole": NamedSharding(alone, P(), memory_kind="pinned_host"), "split": tree["split"].sharding}
-    with ocp.Checkpointer(handler) as checkpointer:
+    staged, live, decoded = [], [0], _planes._PlaneRead.decoded
+
+    async def decoding(read, index):
+        held = read.need(math.prod(stop - start for start, stop in _planes._slice_bounds(index, read.shape))
+                         * read.dtype.itemsize)
+        live[0] += held
+        staged.append((held, live[0]))
+        try:
+            return await decoded(read, index)
+        finally:
+            live[0] -= held
+
+    with ocp.Checkpointer(handler) as checkpointer, monkeypatch.context() as patched:
+        patched.setattr(_planes._PlaneRead, "decoded", decoding)
         read = checkpointer.restore(str(tmp_path / "step"), args=ocp.args.PyTreeRestore(restore_args={
             name: ocp.ArrayRestoreArgs(sharding=sharding) for name, sharding in onto.items()}))
+    whole = 3 * tree["whole"].nbytes
+    assert whole > limit and len(staged) > 1 + 4 and max(peak for _, peak in staged) <= limit, staged
     same(read, tree)
     assert read["whole"].sharding.memory_kind == "pinned_host"
 

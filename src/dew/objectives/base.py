@@ -190,18 +190,6 @@ def joined_moments[M: (jax.Array, np.ndarray, float)](count: M, center: M, later
 
 
 @struct.dataclass
-class Summed(Pooled):
-    """A metric that is the sum of several ratios' means, each over its own mass (a router z-loss, a term
-    a router), each part pooled as its ratio is (`Pooled.joined`'s sum of their numerators and masses)."""
-
-    parts: tuple[Ratio, ...]
-
-    def mean(self) -> tuple[jax.Array, jax.Array]:
-        values, active = zip(*(part.mean() for part in self.parts), strict=True)
-        return functools.reduce(jnp.add, values), functools.reduce(jnp.logical_or, active)
-
-
-@struct.dataclass
 class Moments(Pooled):
     """A batch's first and second moments over its rows, by feature: their `count`, `center` (the mean),
     `squares` (the summed squared deviations from it) and `products` (their summed outer products, None
@@ -268,12 +256,13 @@ class Moments(Pooled):
 
 
 @struct.dataclass
-class Weighted:
-    """A loss of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
+class Weighted(Pooled):
+    """A loss or a metric of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
     `sum_i weight_i * term_i.mean()`, which has mass where any term of nonzero weight has.
 
     Each term sums across microbatches and devices as a `Ratio` does, so every term is its mean over the
-    whole update before the weights combine them (`Objective.reduce_loss`).
+    whole update before the weights combine them (`Objective.reduce_loss`), and a metric of them pools so
+    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one.
     """
 
     terms: tuple[Ratio, ...]
@@ -781,6 +770,8 @@ class Prediction:
       states none.
     - `distilled`: what a distillation's one pass over both heads read beside the losses
       (`dew.objectives.lm.chunked.HeadRead`).
+    - `correct`: the `[B, S]` whether each target is its head's top-1, from the scores behind the losses,
+      where they hold it (`predict`'s `correct` asks it): a validation's metrics off its loss's prediction.
     """
     logits: jax.Array | None
     losses: jax.Array
@@ -788,6 +779,7 @@ class Prediction:
     hidden: tuple[jax.Array, ...]
     final: jax.Array | None = None
     distilled: Distilled | None = None
+    correct: jax.Array | None = None
 
 
 TEACHER = "teacher"
@@ -1946,11 +1938,12 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def predict(self, params: Variables, batch: Batch, step: Step, *, train: bool,
                 layers: Sequence[int] = (), logits: bool = True, terms: HeadRead | None = None,
-                ce_gate: TokenGate = "none") -> tuple[Loss, Aux[Effects], Prediction]:
+                ce_gate: TokenGate = "none", correct: bool = False) -> tuple[Loss, Aux[Effects], Prediction]:
         """Return `(statistics, aux, Prediction)` for `batch`, matching `loss` (with `train` toggling
         dropout). `logits` requests whole `[B, S, vocab]` scores; `terms` delegates head scoring
         (`chunked.HeadRead`); `ce_gate` applies a detached `TokenGate` to cross entropy before combining
-        per-pass or auxiliary terms. Raises `TypeError` when the objective scores no token logits."""
+        per-pass or auxiliary terms; `correct` asks its targets' top-1 correctness (`Prediction.correct`).
+        Raises `TypeError` when the objective scores no token logits."""
         raise TypeError(f"{type(self).__name__} scores no token logits")
 
     def final_states(self, params: Variables, batch: Batch, step: Step, *, layers: Sequence[int] = ()
@@ -2486,7 +2479,6 @@ __all__ = [
     "Shown",
     "Source",
     "Step",
-    "Summed",
     "TrainingScalar",
     "TrainingScalars",
     "joined",

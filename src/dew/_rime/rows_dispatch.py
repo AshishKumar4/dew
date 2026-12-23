@@ -6,12 +6,13 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Protocol, TypedDict
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
 import rime as _rime
 from jax.typing import DTypeLike
+from typing_extensions import TypedDict
 
 from dew._rime import composites
 from dew._rime.composites.common import _IO_DTYPE_TAGS
@@ -260,6 +261,79 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
         _rime.codegen_plan_recurrence_launch, sm, batch, 1, heads, key_dim, value_dim,
         kind="step", dtype=io_dtype, decay=decay, delta_rule=delta_rule,
         has_skip=has_skip, has_state_in=True, has_state_out=True)
+
+
+class StagedStepAttrs(TypedDict, closed=True):
+    decay: str
+    delta_rule: bool
+    conv_width: int
+    conv_order: str
+    key_heads: int
+    has_bias: bool
+    has_silu: bool
+    has_skip: bool
+    has_active: bool
+    qk_l2norm: bool
+    q_scale: float
+    has_gated_rmsnorm: bool
+    gate_first: bool
+    norm_eps: float
+    norm_round_in: bool
+    stochastic_bf16_state: bool
+    accurate: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class StagedStep:
+    """`rime.recurrence_step_staged`'s form (`dew.nn.kernels.recurrence._rime_staged_form`): its operands'
+    dtype tags (`*_dtype`, a conv's and a gated norm's where it has them) and its attributes, which its
+    composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike."""
+
+    io_dtype: str
+    state_dtype: str
+    decay: str
+    delta_rule: bool
+    has_skip: bool
+    has_active: bool
+    qk_l2norm: bool
+    q_scale: float
+    stochastic_bf16_state: bool
+    accurate: bool
+    hist_dtype: str | None = None
+    taps_dtype: str | None = None
+    cbias_dtype: str | None = None
+    conv_width: int = 0
+    conv_order: str = "vqk"
+    key_heads: int = 0
+    has_bias: bool = False
+    has_silu: bool = False
+    out_weight_dtype: str | None = None
+    has_gated_rmsnorm: bool = False
+    gate_first: bool = False
+    norm_eps: float = 1e-6
+    norm_round_in: bool = False
+
+    def attrs(self) -> StagedStepAttrs:
+        """Its composite's attributes: each but its operands' dtype tags."""
+        return {"decay": self.decay, "delta_rule": self.delta_rule, "conv_width": self.conv_width,
+                "conv_order": self.conv_order, "key_heads": self.key_heads, "has_bias": self.has_bias,
+                "has_silu": self.has_silu, "has_skip": self.has_skip, "has_active": self.has_active,
+                "qk_l2norm": self.qk_l2norm, "q_scale": self.q_scale,
+                "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
+                "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
+                "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate}
+
+
+@functools.lru_cache(maxsize=512)
+def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int, key_dim: int, value_dim: int,
+                                   step: StagedStep) -> bool:
+    """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its
+    form `step`; a history's dtype its tokens' where it has no conv."""
+    return _accepts(
+        _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
+        io_dtype=step.io_dtype, state_dtype=step.state_dtype,
+        hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
+        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, **step.attrs())
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct

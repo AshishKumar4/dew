@@ -77,6 +77,54 @@ def test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run():
                       split=2).fit(dataset(), steps=1)
     expected = -np.arange(1, BATCH + 1).reshape(2, -1).mean(axis=1)
     np.testing.assert_array_equal(grouped.inner.variables["params"]["p"], expected)
-    # No save inside a group's update writes its start, which no resume replays (`replays_window`): the
-    # groups' windows hold none.
-    assert grouped.window is not None and grouped.window.started is None, grouped.window
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_group_whose_step_overflows_closes_its_window_on_the_step_the_other_group_closes_its_own():
+    """Two groups, two steps to an update, under a dynamic loss scale, the second group's rows of the first
+    step overflowing: that group drops what its window held and still closes the window at the second step,
+    a shorter update, as the first group closes its own (`Accumulation.spanned`), so the run stands at an
+    update's end there; each group's window keeps its own start (`dew.state.last_commit`). A window begun
+    again after the rejection would close a step off the other group's, every window after it too."""
+    from affine_run import Counting, Regression
+
+    class Overflowing(Counting):
+        def __next__(self):
+            batch = super().__next__()
+            if batch["index"][0]:
+                return batch
+            x = batch["x"].copy()
+            x[len(x) // 2:] *= 1e30
+            return {**batch, "x": x}
+
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=4),
+                               dynamic_scale=True)
+    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2, advanced=advanced,
+                    mesh=MeshSpec(diloco=2).build(jax.devices()[:2])).fit(dataset(Overflowing), steps=2)
+    assert state.window is not None and state.inner is not None
+    assert np.asarray(state.window.fill).tolist() == [0, 0]
+    assert np.asarray(state.inner.updates).tolist() == [1, 1]
+    assert state.window.started is not None
+
+
+@pytest.mark.mesh(devices=2)
+def test_groups_meet_at_the_shortened_commit_that_is_their_everyth_update():
+    """Two groups, two steps to an update, meeting every two updates, in a run bounded to three batches'
+    examples: its second update is a shortened commit of its third step alone, where the groups meet, each
+    starting again from the outer parameters (`DiLoCo.step` counts the run's committed updates). Met by the
+    attempts' count, they would meet a step later, inside a longer run's next window."""
+    from affine_run import Regression
+
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+
+    x = np.random.default_rng(0).normal(size=(3 * BATCH, FEATURES)).astype(np.float32)
+    data = Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(BATCH)
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), diloco=DiLoCo(every=2))
+    state = Trainer(Regression(), optax.sgd(RATE), key=0, accumulation=2, advanced=advanced,
+                    mesh=MeshSpec(diloco=2).build(jax.devices()[:2])).fit(data, examples=3 * BATCH)
+    assert state.inner is not None and int(state.updates) == 2
+    for inner, outer in zip(jax.tree.leaves(state.inner.variables["params"]),
+                            jax.tree.leaves(state.variables["params"]), strict=True):
+        for group in np.asarray(inner):
+            np.testing.assert_array_equal(group, np.asarray(outer).astype(group.dtype))

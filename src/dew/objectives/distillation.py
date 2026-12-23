@@ -633,11 +633,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def admit_device(self, batch: Batch) -> jax.Array | None:
         """The post-`DeviceStep` verdict on the batch's values (`Objective.admit_device`), whose host
         admission the step's `DeviceStep`s pass by (`compiler.admit_batch`): the student's, and where the
-        batch carries the teacher's own view (`teacher_view`) the teacher's of it and each student
-        position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
+        batch carries the teacher's own view (`teacher_view`) the teacher's of it, its ids within the
+        teacher's table (`InputSpec.within`, row 19675: a prefix only the teacher reads went unchecked), and
+        each student position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
         verdicts = [self.student.admit_device(batch)]
         if (view := teacher_view(batch)) is not None:
-            verdicts += [self.teacher.admit_device(view), ~jnp.any(_misaligned(batch, view)[1])]
+            inputs = self.teacher.inputs
+            verdicts += [self.teacher.admit_device(view), None if inputs is None else inputs.within(view),
+                         ~jnp.any(_misaligned(batch, view)[1])]
         held = [verdict for verdict in verdicts if verdict is not None]
         return functools.reduce(jnp.logical_and, held) if held else None
 
@@ -997,7 +1000,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def _student_step(self, step: Step) -> Step:
         return replace(step, ema=None if step.ema is None else self.student_variables(step.ema))
 
-    def _predictions(self, params: Variables, batch: Batch, step: Step
+    def _predictions(self, params: Variables, batch: Batch, step: Step, *, correct: bool = False
                      ) -> tuple[Loss, Aux[Effects], Prediction, Prediction, jax.Array | None]:
         """Score the student in the step's mode and the frozen teacher in evaluation mode, each with its
         whole logits where the divergence reads every column (`full`) off them, and none where it reads the
@@ -1008,7 +1011,8 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         (`Prediction.distilled`). Where the batch carries the teacher's own view (`teacher_view`), the
         teacher reads it, and what it gives is read at each student position's paired teacher position
         (`_pairs`), laid as the student's tokens lie (`gather_positions`), before either head's terms;
-        with the positions it pairs (None where the teacher reads the student's tokens)."""
+        with the positions it pairs (None where the teacher reads the student's tokens). With `correct`, the
+        student's prediction holds each target's top-1 correctness (`Prediction.correct`)."""
         # The full KL reads every column: a slice of positions at a time from the final states through
         # both heads where it reads them (`_reads_heads`), else the whole logits (an adapted model scores
         # through more than its head, row 10983). Each head is read whether or not, so what it is is known
@@ -1036,11 +1040,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             if self.ce_gate == "none":
                 statistics, aux, student = self.student.predict(
                     student_variables, batch, student_step, train=step.training, layers=student_layers,
-                    logits=whole)
+                    logits=whole, correct=correct)
             else:
                 statistics, aux, student = self.student.predict(
                     student_variables, batch, student_step, train=step.training, layers=student_layers,
-                    logits=whole, ce_gate=self.ce_gate)
+                    logits=whole, ce_gate=self.ce_gate, correct=correct)
             with _teacher_numerics(in_recipe=self._teacher_in_recipe):
                 _, _, teacher = self.teacher.predict(teacher_variables, taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
@@ -1092,11 +1096,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.ce_gate == "none":
             statistics, aux, student = self.student.predict(
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
-                logits=False, terms=terms)
+                logits=False, terms=terms, correct=correct)
         else:
             statistics, aux, student = self.student.predict(
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
-                logits=False, terms=terms, ce_gate=self.ce_gate)
+                logits=False, terms=terms, ce_gate=self.ce_gate, correct=correct)
         assert student.distilled is not None
         if pairs is None:
             teacher = Prediction(None, student.distilled.reference_losses, student.weights, states,
@@ -1121,7 +1125,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
         loss keeps them, each over its own count (`reduce_loss`; row 9071: refused)."""
-        routed, aux, student, teacher, aligned = self._predictions(variables, batch, step)
+        return self._mixed(variables, batch, step, *self._predictions(variables, batch, step))
+
+    def _mixed(self, variables: Variables, batch: Batch, step: Step, routed: Ratio | RoutedStatistics,
+               aux: Aux[Effects], student: Prediction, teacher: Prediction, aligned: jax.Array | None
+               ) -> tuple[Ratio | RoutedStatistics, Aux[Effects]]:
+        """`loss` of the two models' predictions (`_predictions`), which a validation also scores the
+        student's metrics off (`_validation_pass_scores`)."""
         statistics = prediction_of(routed)
         # The terms' dtype: the losses', at least fp32, so a float64 run keeps float64 throughout.
         dtype = at_least_fp32(jnp.result_type(student.losses, teacher.losses))
@@ -1246,6 +1256,31 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             student_lm.val_passes, student_lm.val_primary_pass, score_depth)
         return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
 
+    def _validation_pass_scores(self, params, batch: Batch, step: Step):
+        """The mixed validation loss and the student's scores (`evaluate`'s) at each of its LM's `val_passes`
+        depths, both off one prediction of the student a depth (row 19698: the loss and the metrics each ran
+        the student at every depth, in two programs), as the LM's joint scoring reports them
+        (`LMObjective._validation_scores`)."""
+        from dew.artifacts import TokenScores
+        from dew.batch import LOOP_PASSES
+        from dew.objectives.passes import PassReports, map_val_passes
+
+        student_lm = self._student_lm()
+        assert student_lm is not None
+        evaluating = replace(step, training=False)
+
+        def score_depth(depth: jax.Array):
+            dated = {**batch, LOOP_PASSES: depth}
+            predicted = self._predictions(params, dated, evaluating, correct=True)
+            statistics, _ = self._mixed(params, dated, evaluating, *predicted)
+            student = predicted[2]
+            assert student.correct is not None
+            return statistics, TokenScores(student.losses, student.weights, student.correct)
+
+        (main, scores), by_depth, depths = map_val_passes(
+            student_lm.val_passes, student_lm.val_primary_pass, score_depth)
+        return main, (scores, PassReports(tuple(by_depth[d] for d in depths), depths=depths))
+
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
@@ -1262,41 +1297,23 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
-        student_lm = self._student_lm()
-        if loss and student_lm is not None and student_lm.val_passes:
-            from dew.objectives.passes import PassReports
-
-            main, loss_passes = self.program('val_pass_losses', self._validation_pass_losses)(
-                self.evaluation_variables(variables, step), batch, step)
-            if not evaluate:
-                return main, loss_passes
-            evaluated = self.evaluate(variables, batch, step)
-            if evaluated is None:
-                return main, loss_passes
-            if isinstance(evaluated, tuple):
-                merged_items = tuple(
-                    PassReports(tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
-                                      in zip(loss_passes.passes, artifact.passes, strict=True)),
-                                depths=loss_passes.depths)
-                    if isinstance(artifact, PassReports) else artifact
-                    for artifact in evaluated
-                )
-                if any(isinstance(artifact, PassReports) for artifact in evaluated):
-                    return main, merged_items
-                return main, (*evaluated, loss_passes)
-            if isinstance(evaluated, PassReports):
-                merged = PassReports(
-                    tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
-                          in zip(loss_passes.passes, evaluated.passes, strict=True)),
-                    depths=loss_passes.depths)
-                return main, merged
-            return main, (evaluated, loss_passes)
+        if loss and self._scores_passes():
+            # The loss alone, or both off one prediction of the student a depth.
+            name, report = (("val_pass_scores", self._validation_pass_scores) if evaluate else
+                            ("val_pass_losses", self._validation_pass_losses))
+            return self.program(name, report)(self.evaluation_variables(variables, step), batch, step)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+    def _scores_passes(self) -> bool:
+        """Whether its validation scores its student's LM's `val_passes` depths
+        (`_validation_pass_scores`)."""
+        student_lm = self._student_lm()
+        return student_lm is not None and bool(student_lm.val_passes)
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:
             return self.student._reports_by_program(loss=loss, evaluate=evaluate)
-        return super()._reports_by_program(loss=loss, evaluate=evaluate)
+        return (loss and self._scores_passes()) or super()._reports_by_program(loss=loss, evaluate=evaluate)
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))

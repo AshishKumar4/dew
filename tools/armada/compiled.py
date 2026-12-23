@@ -1,19 +1,20 @@
 """The compiled programs GitHub's test shards keep from one train to the next.
 
-A runner starts empty, so a shard compiled again every program the last train's shards had (37% of their
-CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kept for its CPU class, which
-it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
-Once its commit is main, gha-compiled.yml finds the run that tested it (`tested`) and joins them to the
-class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
-that changed, or another jaxlib, flag or CPU, is another key, so no lock names the caches (a third of its
-changes left JAX as it was), and what no shard reads any more is the first to leave when a class outgrows
-its size.
+A runner starts empty, so a shard compiled again every program the last train's shards had (37% of their CPU).
+Now a shard (.github/workflows/train-gha.yml) starts from the programs kept for its CPU class, which it can
+only read (`lay`), and leaves those each of its bundles added and the names of those read as an artifact
+(`hold`, `pack`). Once its commit is main, gha-compiled.yml finds what the runs that tested it left (`left`)
+and joins them to the class's (`join`), so a commit that never lands leaves nothing in them. The keys are
+JAX's own: a program that changed, or another jaxlib, flag or CPU, is another key, so no lock names the caches
+(a third of its changes left JAX as it was), and what no shard reads any more is the first to leave when a
+class outgrows its size.
 
 JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
 program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
 decompress, and is not packed."""
 
 import argparse
+import collections
 import concurrent.futures
 import io
 import json
@@ -21,8 +22,8 @@ import os
 import re
 import subprocess
 import tarfile
-import tempfile
 import time
+import zipfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -42,9 +43,9 @@ def entries(root: Path) -> Iterator[Path]:
             yield path
 
 
-def lay(kept: Path, root: Path, held: Path) -> None:
+def lay(kept: Path, root: Path, laid: Path) -> None:
     """Write the files `kept` holds into `root`, Dew's cache directory, each program compressed as JAX reads
-    it, and list them in `held`, each marked unread: an access time no later than its write's is what Linux
+    it, and list them in `laid`, each marked unread: an access time no later than its write's is what Linux
     moves at the next read (`relatime`)."""
     import zstandard
 
@@ -57,32 +58,37 @@ def lay(kept: Path, root: Path, held: Path) -> None:
         return name.as_posix()
 
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        held.write_text(json.dumps(list(pool.map(written, entries(kept)))))
+        laid.write_text(json.dumps(list(pool.map(written, entries(kept)))))
 
 
-def pack(root: Path, held: Path, archive: Path, verdicts: Path) -> None:
-    """Write what a shard added to `root` since `lay` into `archive`, plain, and the names of what it read:
-    all it was laid where the disk keeps no access times to tell. No archive where a task of the shard's, as
-    its `verdicts` state them, was not green: what it compiled may be why, and kept would be why again."""
+def hold(root: Path, held: Path) -> None:
+    """List in `held` what `root` holds as a bundle begins (`pack`)."""
+    held.write_text(json.dumps([path.relative_to(root).as_posix() for path in entries(root)]))
+
+
+def pack(root: Path, laid: Path, held: Path, archive: Path, verdicts: Path) -> None:
+    """Write what one bundle added to `root` into `archive`, plain, and the names of what was read of the
+    files `laid` before every bundle: all of them where the disk keeps no access times to tell. `held` names
+    what `root` held as the bundle began, so what another left is never this one's, however that one ended:
+    its tests red, its own packing cut short (row 19754). A bundle with a task its `verdicts` do not state
+    green leaves no archive, as what it added may be why; one cut short as it packs leaves none either."""
     import zstandard
 
     tasks = [task for each in verdicts.glob("*.json") for task in json.loads(each.read_text()).values()]
     if not tasks or any(task.get("exit") != 0 for task in tasks):
-        print("a shard with a task that was not green leaves no programs")
+        print("a bundle with a task that was not green leaves no programs")
         return
-    before, laid, read, added = set(json.loads(held.read_text())), [], [], 0
-    with tarfile.open(archive, "w") as packed:
+    started, before = set(json.loads(held.read_text())), json.loads(laid.read_text())
+    added, partial = 0, archive.with_suffix(".partial")
+    with tarfile.open(partial, "w") as packed:
         def add(name: str, content: bytes) -> None:
             member = tarfile.TarInfo(name)
             member.size = len(content)
             packed.addfile(member, io.BytesIO(content))
 
-        for path in entries(root):
-            name = path.relative_to(root).as_posix()
-            if name in before:
-                laid.append(name)
-                if path.stat().st_atime_ns:
-                    read.append(name)
+        found = {path.relative_to(root).as_posix(): path for path in entries(root)}
+        for name, path in found.items():
+            if name in started:
                 continue
             content = path.read_bytes()
             if path.name.endswith(ENTRY):
@@ -92,11 +98,13 @@ def pack(root: Path, held: Path, archive: Path, verdicts: Path) -> None:
                     continue
             add(name, content)
             added += 1
-        if laid and not read:
-            (probe := root / laid[0]).read_bytes()
-            read = [] if probe.stat().st_atime_ns else laid
+        read = [name for name in before if name in found and found[name].stat().st_atime_ns]
+        if before and not read:
+            (probe := root / before[0]).read_bytes()
+            read = [] if probe.stat().st_atime_ns else before
         add(READ, json.dumps(read).encode())
-    print(f"{len(read)} of the {len(laid)} files laid were read, {added} added")
+    partial.replace(archive)
+    print(f"{len(read)} of the {len(before)} files laid were read, {added} added")
 
 
 def join(kept: Path, archives: Sequence[Path], limit: int) -> int:
@@ -132,33 +140,36 @@ def listed(path: str, name: str) -> list[dict[str, Any]]:
     return [each for page in asked(path, "--paginate", "--slurp") for each in page[name]]
 
 
-def tested(landed: str) -> int | None:
-    """The run whose shards tested commit `landed`, or None: main's own train workflow, started by the
-    repository's owner as the land queue starts it, run to its end, its receipt naming that whole commit. A
-    commit lands past a red that does not repeat, whose shard left nothing here (`pack`). A run's title is
-    its starter's words, and one on another branch runs that branch's workflow: neither says what was tested
-    (row 19604)."""
+def left(landed: str) -> dict[str, list[int]]:
+    """The archives of programs commit `landed`'s test shards left, by CPU class: those named by that whole
+    commit, of every run of main's own train workflow the repository's owner started for it, as the land queue
+    does. A run's title is its starter's words, and one on another branch runs that branch's workflow: neither
+    says what was tested (row 19604). Every such run counts, stopped or not: a commit run twice lands by
+    either, and a bundle left its programs only once every task of it was green (`pack`; row 19712)."""
+    found = collections.defaultdict(list)
     started = asked("actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100")
     for run in started["workflow_runs"]:
-        nonce = run["display_title"].removeprefix("train-gha shards ")
-        if not (run["head_branch"] == "main" and run["conclusion"] in ("success", "failure")
-                and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
-                and nonce.startswith(landed[:9])):
+        if (run["head_branch"] == "main" and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
+                and run["display_title"].startswith(f"train-gha shards {landed[:9]}")):
+            for each in listed(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"):
+                name = re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"])
+                if name and not each["expired"]:
+                    found[name[1]].append(each["id"])
+    return found
+
+
+def fetch(into: Path, archives: Sequence[int], landed: str) -> None:
+    """Unpack each of `archives` (`left`'s) of commit `landed` into `into`. One GitHub no longer lists,
+    expired or replaced since it did, is said and left out, its programs for the next train to compile; one
+    it lists and does not give ends the job."""
+    for archive in archives:
+        zipped = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{archive}/zip"]
+        got = subprocess.run(zipped, stdout=subprocess.PIPE, check=False)
+        if got.returncode and not any(archive in kept for kept in left(landed).values()):
+            print(f"::warning::archive {archive} went before it was fetched: its programs are compiled again")
             continue
-        with tempfile.TemporaryDirectory() as place:
-            subprocess.run(["gh", "run", "download", str(run["id"]), "-R", os.environ["GITHUB_REPOSITORY"],
-                            "-n", f"gha-receipt-{nonce}", "-D", place], stdout=subprocess.DEVNULL, check=True)
-            receipt = json.loads((Path(place) / "receipt.json").read_text())
-        if (receipt["sha"], receipt["nonce"], receipt["gate"]) == (landed, nonce, "shards"):
-            return run["id"]
-    return None
-
-
-def left(run: int) -> list[str]:
-    """The CPU classes run `run`'s shards left programs for."""
-    names = (re.fullmatch(r"compiled-(.+)-\d+", each["name"])
-             for each in listed(f"actions/runs/{run}/artifacts?per_page=100", "artifacts"))
-    return sorted({name[1] for name in names if name})
+        got.check_returncode()
+        zipfile.ZipFile(io.BytesIO(got.stdout)).extractall(into / str(archive))
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
@@ -185,25 +196,32 @@ def replace(cpu_class: str, landed: str, ref: str) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, places in (("lay", "kept root held"), ("pack", "root held archive verdicts"),
-                         ("join", "kept")):
+    for name, places in (("lay", "kept root laid"), ("hold", "root held"),
+                         ("pack", "root laid held archive verdicts"), ("join", "kept")):
         command = commands.add_parser(name)
         for place in places.split():
             command.add_argument(place, type=Path)
     commands.choices["join"].add_argument("limit", type=int)
     commands.choices["join"].add_argument("archives", type=Path, nargs="*")
     commands.add_parser("find")
+    commands.add_parser("fetch").add_argument("into", type=Path)
+    commands.choices["fetch"].add_argument("archives", type=int, nargs="*")
     for name in ("superseded", "replace"):
         commands.add_parser(name).add_argument("cpu_class")
     given = parser.parse_args(argv)
     match given.command:
         case "lay":
-            lay(given.kept, given.root, given.held)
+            lay(given.kept, given.root, given.laid)
+        case "hold":
+            hold(given.root, given.held)
         case "pack":
-            pack(given.root, given.held, given.archive, given.verdicts)
+            pack(given.root, given.laid, given.held, given.archive, given.verdicts)
         case "find":
-            run = tested(os.environ["GITHUB_SHA"])
-            print(f"run={run or ''}\nclasses={json.dumps(left(run) if run else [])}")
+            kept = sorted(left(os.environ["GITHUB_SHA"]).items())
+            print("left=" + json.dumps([{"class": cpu_class, "archives": " ".join(map(str, archives))}
+                                        for cpu_class, archives in kept]))
+        case "fetch":
+            fetch(given.into, given.archives, os.environ["GITHUB_SHA"])
         case "superseded":
             later = landings(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])["behind"]
             print(f"superseded={json.dumps(bool(later))}")

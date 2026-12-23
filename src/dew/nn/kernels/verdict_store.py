@@ -387,6 +387,8 @@ _UNREAD_VARIABLES = re.compile(
     r"|CUDA_INJECTION64_PATH$|NVTX_INJECTION64_PATH$"
     # Which devices a process sees: a compile-only target is lowered for alike on a host with none.
     r"|JAX_PLATFORMS$|JAX_PLATFORM_NAME$|CUDA_VISIBLE_DEVICES$|CUDA_DEVICE_ORDER$"
+    # Process-local stall notification socket inherited from `dew launch`, never part of compilation.
+    r"|XLA_RENDEZVOUS_STALL_FD$"
     # Where and what JAX and Mosaic GPU dump of a compile, which change none of it.
     r"|JAX_DUMP_IR_|MOSAIC_GPU_DUMP)")
 """Of `_KEYED_VARIABLES`, those that change no kernel's lowering or compile."""

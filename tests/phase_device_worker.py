@@ -321,7 +321,7 @@ def made_where_entered(loader: Loader, ends: list[int | None], made: list[int]) 
         stated = [functools.partial(phase.stated, partition) for phase in loader.phases if phase.stated]
         staging = PhaseStaging.of(loader.batches, ends, window=partition.window)
         return StepPhases([functools.partial(make, index) for index in range(len(loader.phases))], ends,
-                          batches=loader.batches, stated=stated, staging=staging, shares=partition.count)
+                          batches=loader.batches, stated=stated, staging=staging)
 
     return dataclasses.replace(loader, train=training)
 

@@ -107,40 +107,6 @@ def claimed(labels: dict) -> None:
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_run_naming_its_groups_resumes_in_them_at_the_rates_it_names_refused_a_changed_partition(tmp_path):
-    """A run that names its groups keeps its own, its fresh group claiming the block and the head; resumed
-    from a recipe naming none, it trains on in the groups its record names (row 2391). A run resumed naming
-    its groups trains in its own: a group's rate it changes is the rate it resumes at, not its record's;
-    groups whose names or patterns differ from its record's, which partition the optimizer state it resumes,
-    are refused (the train review of row 5246: a resume kept the record's 30x and reported nothing). Its run
-    scores no split, whose passes the groups don't read (the next test reads them with a held chain)."""
-    from run_kinds import trained
-
-    run = dataclasses.replace(context_run(tmp_path), validation=None)
-    claiming = dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(FRESH, BASE)))
-    named, _ = trained(claiming, tmp_path, "named", trainer=SAVING)
-    assert groups(tmp_path, "named")[1] == BASE
-    assert groups(tmp_path, "named")[0].learning_rate_multiplier == MULTIPLIER
-    claimed(labelled(groups(tmp_path, "named"), named.variables["params"]))
-    resumed, _ = trained(run, tmp_path, "named", trainer={**SAVING, "steps": 2})
-    assert int(resumed.step) == 2 and groups(tmp_path, "named")[0].learning_rate_multiplier == MULTIPLIER
-    slower = dataclasses.replace(FRESH, learning_rate_multiplier=MULTIPLIER / 4)
-    resumed, _ = trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(
-        slower, BASE))), tmp_path, "named", trainer={**SAVING, "steps": 3})
-    assert int(resumed.step) == 3
-    assert groups(tmp_path, "named")[0].learning_rate_multiplier == MULTIPLIER / 4
-    # The record's own groups named again, as a saved run's config names them, resume as they stand.
-    recorded = groups(tmp_path, "named")
-    again, _ = trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=recorded)),
-                       tmp_path, "named", trainer={**SAVING, "steps": 4})
-    assert int(again.step) == 4 and groups(tmp_path, "named") == recorded
-    renamed = ParamGroup("rest", ("*",), decay_norms_and_biases=False)
-    with pytest.raises(ValueError):
-        trained(dataclasses.replace(run, optim=dataclasses.replace(run.optim, param_groups=(FRESH, renamed))),
-                tmp_path, "named", trainer={**SAVING, "steps": 5})
-
-
-@pytest.mark.mesh(devices=8)
 def test_a_run_resumes_its_groups_where_its_record_holds_a_chain_only_its_python_holds(tmp_path):
     """A run whose validation chain only its Python holds resumes in the groups its record names, which
     it reads alone, rebuilding nothing of the chain (row 2391's review): its default fresh group, over its
@@ -168,7 +134,9 @@ def test_the_command_that_started_a_run_naming_a_fresh_group_resumes_it(tmp_path
     """A decision run naming a group that claims what it draws fresh (`ParamGroup.fresh`), launched again
     as it started, resumes its own step in the groups its record holds: its resumed objective draws nothing
     fresh, and its groups claim what its start drew as the record holds it (`OptimConfig.resuming`, row
-    15973). Groups of another partition are refused."""
+    15973). Resumed naming no groups it trains on in its record's (row 2391); naming its record's own with a
+    rate changed, at the rate it names (the train review of row 5246: a resume kept the record's 30x and
+    reported nothing). Groups of another partition are refused."""
     run = dataclasses.replace(context_run(tmp_path), validation=None)
     from dew.config import RunConfig
 
@@ -178,14 +146,19 @@ def test_the_command_that_started_a_run_naming_a_fresh_group_resumes_it(tmp_path
     with pytest.raises(ValueError):
         stale.train("named")
     recorded = groups(tmp_path, "named")
+    assert recorded[0].learning_rate_multiplier == MULTIPLIER and recorded[1] == BASE
+    claimed(labelled(recorded, original.variables["params"]))
     # A newer save between preparation and training cannot move a prepared resume.
     prepared = RunConfig.load(str(tmp_path / "runs" / "named")).prepare()
     assert int(launched(run, tmp_path, "named", (FRESH, BASE), 2).step) == 2
     assert groups(tmp_path, "named") == recorded
     assert int(prepared.train("named").step) == int(original.step) == 1
+    assert int(launched(run, tmp_path, "named", (), 3).step) == 3 and groups(tmp_path, "named") == recorded
+    slower = (dataclasses.replace(recorded[0], learning_rate_multiplier=MULTIPLIER / 4), recorded[1])
+    assert int(launched(run, tmp_path, "named", slower, 4).step) == 4 and groups(tmp_path, "named") == slower
     renamed = ParamGroup("rest", ("*",), decay_norms_and_biases=False)
     with pytest.raises(ValueError):
-        launched(run, tmp_path, "named", (FRESH, renamed), 3)
+        launched(run, tmp_path, "named", (FRESH, renamed), 5)
 
 
 @pytest.mark.mesh(devices=8)
@@ -211,15 +184,13 @@ def test_the_command_that_started_a_run_whose_named_glob_holds_its_loops_drawn_l
 @pytest.mark.mesh(devices=8)
 def test_a_relaunch_that_drops_an_explicit_group_of_its_start_is_refused(tmp_path):
     """A decision run whose explicit group, at a rate of its own, claims its fresh head by its own pattern
-    under the name its start would give a group of what it drew (`OptimConfig.fresh_groups`) resumes as
-    launched; relaunched without that group, it is refused, not trained on in a default group at the
-    fresh rate in its place."""
+    under the name its start would give a group of what it drew (`OptimConfig.fresh_groups`), relaunched
+    without that group, is refused, not trained on in a default group at the fresh rate in its place."""
     run = dataclasses.replace(context_run(tmp_path), validation=None, context=None, lora=None)
     explicit = ParamGroup("fresh", ("head/*",), learning_rate_multiplier=3.0, decay_norms_and_biases=False)
     launched(run, tmp_path, "explicit", (explicit, BASE), 1)
-    assert int(launched(run, tmp_path, "explicit", (explicit, BASE), 2).step) == 2
     with pytest.raises(ValueError):
-        launched(run, tmp_path, "explicit", (BASE,), 3)
+        launched(run, tmp_path, "explicit", (BASE,), 2)
     # A start whose groups name the backbone and then the head, no catch-all, relaunched in one group that
     # leads with the head: another partition, refused.
     split = (ParamGroup("backbone", ("backbone/*",)), ParamGroup("head", ("head/*",)))

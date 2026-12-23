@@ -33,10 +33,12 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     held-out suite, a JEPA run its probes. `val_metrics` names what every split scores, a split's suite
     (`Suite`) what it scores in their place, a suite of no metrics none, and a suite of a split the run
     does not validate is refused, as are metrics named where no split is validated; the record round
-    trips through the command line and run.json alike."""
+    trips through the command line and run.json alike. A suite's cadence reads as `trainer.eval_every`'s
+    does (`config.trainer.cadence`): its committed updates listed, any string no cadence spells refused at
+    the suite as at the trainer (row 19678: a suite's `update:2,4` ran at each pass's end)."""
     import types
 
-    from dew.config import MetricConfig, Suite
+    from dew.config import MetricConfig, Suite, TrainerConfig
     from dew.config.jepa import JepaRunConfig
     from dew.config.lm import LMRunConfig
     from dew.decision.config import DecisionRunConfig
@@ -44,6 +46,7 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     from dew.decision.scoring import Brier, LogLoss
     from dew.objectives.jepa.probes import KnnProbe, LinearProbe
     from dew.objectives.lm.objective import Perplexity
+    from dew.training.cadence import AtSteps
 
     def kinds(metrics):
         return [type(metric) for metric in metrics]
@@ -82,6 +85,11 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
             types.SimpleNamespace(val=None), None)
     with pytest.raises(ValueError):
         LMRunConfig(suites={"holdout": Suite(metrics=())}).evaluation_suites(stream, splits)
+    listed = "updates:2,4"
+    assert Suite(every=listed).every == TrainerConfig(eval_every=listed).eval_every == AtSteps((2, 4))
+    for unspelled in (lambda: Suite(every="update:2,4"), lambda: TrainerConfig(eval_every="update:2,4")):
+        with pytest.raises(ValueError):
+            unspelled()
 
 
 @pytest.mark.parametrize("kind", ["lm", "decision", "diffusion"])

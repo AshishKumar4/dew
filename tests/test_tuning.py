@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import threading
+import time
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -276,8 +277,13 @@ def test_a_step_settles_each_distinct_launch_once():
 
 @pytest.mark.parametrize("capacity", [1, 2])
 def test_only_competing_compiles_need_the_host_slot_count(capacity):
+    """A compile takes a slot of the process's (`CompileSlots`), whose count is read once a second wants
+    one: work a server runs behind its steps (`engine.compiled_behind`) where one is free beside the slot
+    held, and where none is after every compile a step waits on, in whatever order they came. One a step
+    waits on waits for no work behind it, nor does work behind it that a step comes to wait on."""
     from concurrent.futures import ThreadPoolExecutor
 
+    from dew.inference.engine import compiled_behind
     from dew.nn.kernels.templates import compiling
 
     asked = threading.Event()
@@ -286,21 +292,50 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
         return capacity
 
     gate = compiling.CompileSlots(slots)
-    for background in (False, True):
-        with gate.held(background=background):
-            assert not asked.is_set()
-    admitted = threading.Event()
-    def background_compile():
-        with gate.held(background=True):
-            admitted.set()
+    with gate.held():
+        assert not asked.is_set()
+    with compiling.behind(compiling.Behind()), gate.held():
+        assert not asked.is_set()
+    order = []
 
-    with ThreadPoolExecutor(1) as pool:
-        with gate.held(background=False):
-            other = pool.submit(background_compile)
-            assert asked.wait(10)
-            assert admitted.wait(10 if capacity == 2 else .1) == (capacity == 2)
-        other.result(timeout=10)
-    assert admitted.is_set()
+    def compiles(name: str) -> None:
+        with gate.held():
+            order.append(name)
+
+    def begun(work):
+        return compiled_behind(contextlib.nullcontext, work, name="compiles-behind")
+
+    with ThreadPoolExecutor(4) as pool:
+        with gate.held():
+            # Their threads joined, no outcome waited on, so each stays behind.
+            threads = []
+            for turn in range(1, 5):
+                threads.append(begun(functools.partial(compiles, "behind"))[0])
+                assert asked.wait(10)
+                if capacity == 2:
+                    threads[-1].join(10)
+                    continue
+                pool.submit(compiles, "a step's")
+                while gate._waiting < turn:
+                    time.sleep(1e-3)
+        for thread in threads:
+            thread.join(10)
+    assert order == (["behind"] * 4 if capacity == 2 else ["a step's"] * 4 + ["behind"] * 4)
+    running, stepped = threading.Semaphore(0), threading.Event()
+
+    def held() -> bool:
+        with gate.held():
+            running.release()
+            return stepped.wait(10)
+
+    each_behind = [begun(held)[1] for _ in range(capacity)]
+    assert all(running.acquire(timeout=10) for _ in each_behind)
+    with gate.held():
+        order.clear()
+    begun(functools.partial(compiles, "waited on"))[1].result(timeout=10)
+    assert order == ["waited on"]
+    stepped.set()
+    assert all(each.result(timeout=10) for each in each_behind)
 
 
 def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tmp_path):

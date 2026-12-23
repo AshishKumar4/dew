@@ -230,11 +230,28 @@ class ProfileTraced:
 
 
 @dataclasses.dataclass(frozen=True)
+class EvaluationFailed:
+    """An evaluation a run went on past (`TrainerAdvanced(evaluation_faults="continue")`): its phase, the step
+    it was at, and its failure and traceback as a run's end holds its own (`FitEnded`), so a run whose score
+    or preview is missing says why."""
+    phase: str
+    step: int
+    error: str
+    traceback: str
+
+    @classmethod
+    def of(cls, phase: str, step: int, failure: BaseException) -> EvaluationFailed:
+        return cls(phase, step, f'{type(failure).__name__}: {failure}', _traced(failure))
+
+
+@dataclasses.dataclass(frozen=True)
 class FitEnded:
+    """A run's end: its outcome, and each evaluation it went on past (`EvaluationFailed`)."""
     status: Literal['completed', 'preempted', 'failed', 'interrupted', 'lowered']
     seconds: float
     error: str | None = None
     traceback: str | None = None
+    evaluations_failed: tuple[EvaluationFailed, ...] = ()
 
     @property
     def exit_code(self) -> int:
@@ -251,17 +268,18 @@ class FitEnded:
 
     @classmethod
     def outcome(cls, seconds: float, error: BaseException | None, *, preempted: bool = False,
-                lowered: bool = False) -> FitEnded:
+                lowered: bool = False, evaluations_failed: tuple[EvaluationFailed, ...] = ()) -> FitEnded:
         """A run's end: its first step lowered for another device in place of
         training (`dew.training.ahead.Lowered`), a failure, else stopped at a
         preemption notice with its checkpoint written, else completed. A
         successful SystemExit carries the same outcome as a return."""
         if lowered:
-            return cls('lowered', seconds)
+            return cls('lowered', seconds, evaluations_failed=evaluations_failed)
         if error is None or (isinstance(error, SystemExit) and error.code in (0, None)):
-            return cls('preempted' if preempted else 'completed', seconds)
+            return cls('preempted' if preempted else 'completed', seconds,
+                       evaluations_failed=evaluations_failed)
         return cls('interrupted' if isinstance(error, KeyboardInterrupt) else 'failed', seconds,
-                   f'{type(error).__name__}: {error}', _traced(error))
+                   f'{type(error).__name__}: {error}', _traced(error), evaluations_failed)
 
 
 def _traced(error: BaseException) -> str:
@@ -317,7 +335,7 @@ class TrialFinished:
 
 
 type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | CheckpointSkipped | DataRestarted
-               | ReadTimed | ProfileTraced | FitEnded | TrialFinished)
+               | ReadTimed | ProfileTraced | EvaluationFailed | FitEnded | TrialFinished)
 # A PEP 695 alias holds its union in `__value__`; `get_args` of the alias
 # itself is empty, and these are the classes `isinstance` is given.
 RECORD_TYPES = typing.get_args(Record.__value__)

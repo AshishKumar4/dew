@@ -363,7 +363,7 @@ def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step(
             server.step()
             server.step()
             assert server.programs.ahead is not None
-            server.programs.ahead[2].result()
+            server.programs.ahead[1].result()
         server.run()
         for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
             assert_same_draws(ticket.result(), lone(prompt, 24, key=key))

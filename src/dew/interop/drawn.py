@@ -52,9 +52,8 @@ def initialized(model: nn.Module, key: jax.Array) -> Variables:
 
 def _drawn(model: nn.Module, key: jax.Array) -> Variables:
     """`initialized`'s draw, its boxes (`nn.with_logical_partitioning`'s axes) kept."""
-    from dew.nn.protocols import Predicting
+    from dew.nn.protocols import prediction_depths
     from dew.objectives.drawn import fresh_draw
 
-    length = 1 + (model.num_nextn_predict_layers if isinstance(model, Predicting) else 0)
     with fresh_draw():
-        return model.init(key, jnp.zeros((1, length), jnp.int32))
+        return model.init(key, jnp.zeros((1, 1 + prediction_depths(model)), jnp.int32))

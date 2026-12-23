@@ -6,9 +6,13 @@ invariants stay in the test that reads the file back.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
+from concurrent.futures import Future
+from pathlib import Path
+from typing import Any
 
 from process_support import serve_mode, worker_parser
 
@@ -29,8 +33,9 @@ def halves() -> tuple[list, list]:
 
 def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
     """Reload `server` with `model`'s weights as a trainer lays them over two meshes, neither the server's,
-    one of them the processes' devices in reverse; then with weights the first process alone holds, and return
-    whether each process refused those. One process reloads its own."""
+    one of them the processes' devices in reverse; then with weights the first process alone holds, and with
+    the trainer's, a leaf of them misshapen on the first, and return whether each process refused both. One
+    process reloads its own."""
     import jax
     import numpy as np
     from model_support import initialized
@@ -48,19 +53,23 @@ def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
         laid = [jax.tree.leaves(place(initialized(model, key=5), MeshSpec(fsdp=fsdp_size).build(order),
                                       Layout(min_shard=1, tolerance=1.0)))
                 for order in (jax.devices(), jax.devices()[::-1])]
-    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), [
-        pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]))
+    trained = [pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]
+    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), trained))
     # Every other leaf on its second device, so a packed leaf's parts lie apart.
     left, own = initialized(model, key=7), jax.devices()[:2]
     alone = [jax.make_array_from_callback(
         leaf.shape, jax.sharding.make_single_device_sharding(own[index % 2]),
         lambda part, leaf=leaf: np.asarray(leaf)[part], dtype=leaf.dtype)
         for index, leaf in enumerate(jax.tree.leaves(left))]
-    try:
-        server.reload(jax.tree.unflatten(jax.tree.structure(left), alone))
-    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
-        return True
-    return False
+    if jax.process_index() == 0:
+        trained[-1] = np.zeros((*trained[-1].shape, 2), trained[-1].dtype)
+    refused = 0
+    for leaves in (alone, trained):
+        try:
+            server.reload(jax.tree.unflatten(jax.tree.structure(left), leaves))
+        except (ValueError, RuntimeError):  # This process's own refusal, or its peer's.
+            refused += 1
+    return refused == 2
 
 
 def mode_pooled_server(args) -> dict:
@@ -77,7 +86,7 @@ def mode_pooled_server(args) -> dict:
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
-    from test_serving import hybrid_task
+    from serving_support import hybrid_task
 
     from dew.inference import Engine
     from dew.inference.loading import place
@@ -110,9 +119,11 @@ def mode_pooled_server(args) -> dict:
         options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True,
                                    prefix_store=args.out.parent / "prefixes" if args.store else None)
 
+    repeatable = bool(args.paged) and not (args.prefill or args.store)
+
     def opened() -> Server:
         return Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
-                                **options)
+                                repeatable=repeatable, **options)
 
     server = opened()
     first = [8, 1, 4]
@@ -136,18 +147,27 @@ def mode_pooled_server(args) -> dict:
         return {str(index): {"tokens": generation.tokens[0].tolist(), "length": int(generation.lengths[0])}
                 for index, generation in drawn}
 
-    found = {"drawn": served(server), "shared": server.prefix_hits}
+    with server.batch():
+        found = {"drawn": served(server), "shared": server.prefix_hits}
+    if repeatable:
+        # Each round a batch of its own.
+        found["anew"] = served(server)
     if args.interleaved:
         found["refused"] = reloaded_as_trained(server, bound.model, args.fsdp_size)
         found["reloaded"] = served(server)
     if args.store:
-        assert isinstance(server.rows, PagedRows)
-        store = server.rows.pages[0].store
-        assert store is not None
-        store.flush()
-        sync_global_devices("every process's prefixes written")
+        def flushed(server: Server) -> None:
+            assert isinstance(server.rows, PagedRows)
+            store = server.rows.pages[0].store
+            assert store is not None
+            store.flush()
+            sync_global_devices("every process's prefixes written")
+
+        flushed(server)
         second = opened()
         found |= {"again": served(second), "shared_again": second.prefix_hits}
+        flushed(second)
+        found |= drawn_beside_a_held_read(second, bound.variables, args.out.parent / "prefixes")
     try:
         Engine(server)
         engine = "takes it"
@@ -156,10 +176,127 @@ def mode_pooled_server(args) -> dict:
     return {"engine": engine, **found}
 
 
+class SlowService:
+    """The pool's coordination client, a process's word that it is ready to go on held until `free` is set, at
+    most a minute, or refused once; `waiting` while this process waits for any one's."""
+
+    def __init__(self, client) -> None:
+        self.client, self.free = client, threading.Event()
+        self.waiting, self.late, self.refuses = 0, False, False
+
+    def __getattr__(self, name: str):
+        return getattr(self.client, name)
+
+    def blocking_key_value_get(self, key: str, *rest) -> str:
+        waits = key.startswith("dew/ready/")
+        self.waiting += waits
+        try:
+            return self.client.blocking_key_value_get(key, *rest)
+        finally:
+            self.waiting -= waits
+
+    def key_value_set(self, key: str, *rest, **named) -> None:
+        if key.startswith("dew/ready/"):
+            self.late |= not self.free.wait(60)
+            if self.refuses:
+                self.refuses = False
+                raise RuntimeError("the service refuses")
+        self.client.key_value_set(key, *rest, **named)
+
+
+def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
+    """The last process's request waits for a prefix `server`'s store reads from pipes nobody writes, the
+    first's work submitted from a thread beside its server's run once the pool has nothing to run: whether a
+    request is taken while the coordination service is slow (`taken`), and drawn before that read ends
+    (`meanwhile`); and whether the service's refusal is the run's failure, and through it the next request's,
+    taken as well (`refused`), and heard by the last process, its read held still (`heard`)."""
+    import jax
+    from jax._src import distributed
+    from jax.experimental.multihost_utils import sync_global_devices
+
+    from dew._coordination import PeerFailure, agree_process_phase
+
+    rank, last = jax.process_index(), jax.process_count() - 1
+    server.reload(variables)  # Its pages forgotten, and in the store still.
+    sync_global_devices("the pages forgotten")
+    pages = sorted(prefixes.glob("*/page-*"))
+    if rank == last:
+        for page in pages:
+            page.unlink()
+            os.mkfifo(page)
+    sync_global_devices("each page a pipe")
+    if rank == last:
+        server.submit(PROMPTS[7], BUDGETS[7], key=7)
+        try:
+            server.run()
+        except PeerFailure:
+            return {"heard": True}
+        return {"heard": False}
+    state: Any = distributed.global_state
+    service, writers = SlowService(state.client), list[int]()
+    found: dict[str, bool] = {}
+    tickets: list[Future] = []
+
+    def halted() -> bool:
+        """Whether a read waits at a pipe, which waits on for the writer opened here to close it, and the pool
+        with it, within a minute."""
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            for page in pages if not writers else ():
+                with contextlib.suppress(OSError):  # It has no reader.
+                    writers.append(os.open(page, os.O_WRONLY | os.O_NONBLOCK))
+            if writers and service.waiting:
+                return True
+            time.sleep(1e-3)
+        return False
+
+    def end() -> None:
+        for page in pages:
+            # Also one whose reader comes after `halted` looked: it reads the end of the pipe, or finds none.
+            with contextlib.suppress(FileNotFoundError):
+                writers.append(os.open(page, os.O_RDWR | os.O_NONBLOCK))
+                page.unlink()
+        while writers:
+            os.close(writers.pop())
+
+    def beside() -> None:
+        try:
+            halted()
+            taken = server.submit("43214321", 4, key=0)
+            found["taken"] = not service.late
+            service.free.set()
+            taken.result(timeout=60)
+            found["meanwhile"] = halted()
+            service.refuses = True
+            tickets.append(server.submit("43214321", 4, key=1))
+        finally:
+            service.free.set()
+            if not tickets:
+                end()
+
+    submitting, failed = threading.Thread(target=beside, daemon=True), None
+    state.client = service
+    submitting.start()
+    try:
+        server.run()
+    except RuntimeError as failure:
+        failed = failure
+    finally:
+        state.client = service.client
+    submitting.join()
+    if failed is not None:
+        with contextlib.suppress(RuntimeError):
+            agree_process_phase(failed, phase="a service that refuses")
+    end()
+    return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
+
+
 def mode_lone_store(args) -> dict:
     """The first process alone serves over its own device, its prefixes kept in a store beside --out, reloads
-    other weights and serves them; the other takes part in nothing."""
+    other weights and serves them, and refuses weights the others' devices hold together, which it would wait
+    for them to gather; the others take part in nothing."""
     import jax
+    import numpy as np
     from model_support import initialized, serving_task
 
     from dew.inference.serving import Server
@@ -184,7 +321,16 @@ def mode_lone_store(args) -> dict:
             assert store is not None
             store.flush()
     directories = [each for each in path.iterdir() if each.is_dir()]
-    return {"shared": server.prefix_hits, "directories": len(directories)}
+    elsewhere = jax.sharding.NamedSharding(jax.sharding.Mesh(np.array(jax.devices()[1:]), ("rows",)),
+                                           jax.sharding.PartitionSpec())
+    try:
+        server.reload(jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, elsewhere, lambda part: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype),
+            initialized(bound.model, key=3)))
+        refused = False
+    except ValueError:
+        refused = True
+    return {"shared": server.prefix_hits, "directories": len(directories), "refused": refused}
 
 
 def compiled_crosswise(mesh) -> bool:
