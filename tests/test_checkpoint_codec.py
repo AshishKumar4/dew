@@ -3,6 +3,7 @@ exponent-plane Zstd-1 with adaptive raw mantissa bypass (`PlaneCodec`), ZigZag E
 frozen reference deduplication, and transparent reading of legacy Zstd/Blosc checkpoints."""
 
 import json
+import math
 import threading
 from pathlib import Path
 
@@ -164,7 +165,9 @@ def test_a_replicated_arrays_planes_are_split_between_the_hosts_that_hold_it():
 def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_path, monkeypatch):
     """Under a limit of 64 KiB a transfer, a 128 KiB array read onto the pinned host and one of four shards
     on four devices (row 19134: they waited for one another) are written and read back whole, their planes'
-    descriptions exchanged between processes as JSON."""
+    descriptions exchanged between processes as JSON; the read's decodes, the bytes it stages on the host at
+    the I/O boundary, never hold more than the limit at once, the whole array's in tiles under it (row 19697:
+    a whole shard placed unreserved read back as exact)."""
     limit, codec = 64 * 1024, PlaneCodec(min_bytes=16384)
     arrays = {jax.Array: submesh.SubmeshArrays(plane_codec=codec, concurrent_bytes=limit),
               np.ndarray: submesh.PlaneNumpyArrays(concurrent_bytes=limit)}
@@ -182,9 +185,24 @@ def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_pat
         patched.setattr(submesh, "from_every_process", lambda value: [json.loads(json.dumps(value)), {}])
         checkpointer.save(str(tmp_path / "step"), args=ocp.args.PyTreeSave(tree))
     onto = {"whole": NamedSharding(alone, P(), memory_kind="pinned_host"), "split": tree["split"].sharding}
-    with ocp.Checkpointer(handler) as checkpointer:
+    staged, live, decoded = [], [0], _planes._PlaneRead.decoded
+
+    async def decoding(read, index):
+        held = read.need(math.prod(stop - start for start, stop in _planes._slice_bounds(index, read.shape))
+                         * read.dtype.itemsize)
+        live[0] += held
+        staged.append((held, live[0]))
+        try:
+            return await decoded(read, index)
+        finally:
+            live[0] -= held
+
+    with ocp.Checkpointer(handler) as checkpointer, monkeypatch.context() as patched:
+        patched.setattr(_planes._PlaneRead, "decoded", decoding)
         read = checkpointer.restore(str(tmp_path / "step"), args=ocp.args.PyTreeRestore(restore_args={
             name: ocp.ArrayRestoreArgs(sharding=sharding) for name, sharding in onto.items()}))
+    whole = 3 * tree["whole"].nbytes
+    assert whole > limit and len(staged) > 1 + 4 and max(peak for _, peak in staged) <= limit, staged
     same(read, tree)
     assert read["whole"].sharding.memory_kind == "pinned_host"
 
