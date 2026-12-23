@@ -1059,6 +1059,21 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
             '"test_form[heavy-one]": {"seeds": 128, "per_task": 16}', entry)})
         with pytest.raises(ci.session.Unplannable):
             ci.plan(30.0, {})
+    # A listed parameter's mark under an id pytest would not keep: escaped, or numbered beside an arm of the
+    # same, marked or not, its own, its place's in the decorator's ids or its value's; or beside ids the
+    # source does not state. An arm's own id goes before its place's, which then names none.
+    marked = "pytest.param(1, id='one', marks=pytest.mark.check1_shards(seeds=128, per_task=16))"
+    for listed in (f"[{marked}, pytest.param(2, id='one')]", f"[{marked}, 'one']",
+                   f"[{marked}, 2], ids=[None, 'one']", f"[{marked}, 2], ids=str",
+                   f"[{marked}]".replace("one", "gr\u00f6sse")):
+        written(tmp_path, {"test_site.py": f"import pytest\n\n\n@pytest.mark.parametrize('case', {listed})\n"
+                                           "def test_form(case):\n    pass\n"})
+        with pytest.raises(ci.session.Unplannable):
+            ci.plan(30.0, {})
+    written(tmp_path, {"test_site.py": "import pytest\n\n\n@pytest.mark.parametrize('case', "
+                                       f"[{marked}, 2], ids=['two', 'two'])\n"
+                                       "def test_form(case):\n    pass\n"})
+    assert set(ci.sites("tests/test_site.py")) == {"test_form[one]"}
     written(tmp_path, {"test_site.py": "import pytest\nCHECK1_SHARDS = {}\n\n\n"
                                        "@pytest.mark.check1_shards(**{'seeds': 128, 'per_task': 16})\n"
                                        "def test_unplanned():\n    assert False\n"})

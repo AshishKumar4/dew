@@ -56,7 +56,8 @@ def walk(rows: int, length: int, channels: int, dtype, family: mosaic.Family, in
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels in `dtype`:
     a program's channels the conv's (`conv.lanes`, whole lines a warp), its tokens `walks.walk`'s, the
     backward keeping its state a turn (one field)."""
-    return walks.walk(rows, length, channels, conv.lanes(((channels, None),), dtype), 1, family, interpret)
+    lanes = conv.lanes(((channels, None),), dtype, packed=False)
+    return walks.walk(rows, length, channels, lanes, 1, family, interpret)
 
 
 def _gate(program: Program, g_ref, token):

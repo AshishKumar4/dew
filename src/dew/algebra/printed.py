@@ -682,7 +682,7 @@ def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None
     try:
         text = source(closed, "reprinted")[0]
     except Unprintable as unprintable:
-        _log.debug("not reprinted: %s", unprintable)
+        _log.debug("not reprinted: %s", str(unprintable))
         return None
     flat = loaded(text, "reprinted")
     return (lambda *values: jax.tree.unflatten(tree, list(flat(*values)))), text

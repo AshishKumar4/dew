@@ -28,6 +28,7 @@ from dew.nn.kernels import options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.sharding import prefix_whole
+from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     from dew.checkpoints._payloads import _StepFacts
@@ -320,10 +321,11 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     began = time.perf_counter()
     try:
         begun = options.compiling(made(), *args, **kwargs)
-    except (Unlowerable, jax.errors.JaxRuntimeError):
+    except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
         # A lowering refused (a placement no launch lowers for, XLA's refusal) fails no save: the resume
         # compiles the program as it would have.
-        logger.warning("%s %s did not lower ahead; a resume compiles it", what, key, exc_info=True)
+        logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key,
+                       traceback_text(refused))
         return
     with _AHEAD_LOCK:
         _AHEAD[scoped] = begun
@@ -333,7 +335,8 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         # (`compiling.Attempt`): the resume compiles it as it would.
         refused = attempt.exception() or attempt.result().error
         if refused is not None:
-            logger.warning("%s %s did not compile ahead; a resume compiles it", what, key, exc_info=refused)
+            logger.warning("%s %s did not compile ahead; a resume compiles it\n%s", what, key,
+                           traceback_text(refused))
         else:
             logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
 

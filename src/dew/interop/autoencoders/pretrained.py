@@ -70,7 +70,7 @@ def _published(modelname: str, revision: str
     try:
         release = snapshot(modelname, revision, weights=False)
     except (EntryNotFoundError, RevisionNotFoundError) as missing:
-        _log.debug("%s has no metadata at %s (%s)", modelname, revision, missing)
+        _log.debug("%s has no metadata at %s (%s)", modelname, revision, str(missing))
         return None, None, revision, None
     for subfolder in _PLACES:
         path = release / ("config.json" if subfolder is None else f"{subfolder}/config.json")

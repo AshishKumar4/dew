@@ -77,7 +77,7 @@ def device_bus_id(device: _DeviceLike) -> str | None:
     try:
         return _devices.gpu_place(device.local_hardware_id)
     except RuntimeError as err:
-        _log.debug("could not resolve PCI bus id for GPU %s (%s)", device.local_hardware_id, err)
+        _log.debug("could not resolve PCI bus id for GPU %s (%s)", device.local_hardware_id, str(err))
         return None
 
 
@@ -91,7 +91,7 @@ def load_cached_silicon_profile(
     try:
         loaded = cost.NodeSiliconProfile.from_dict(json.loads(path.read_text()))
     except (OSError, ValueError, TypeError) as err:
-        _log.debug("ignoring unreadable cached silicon profile at %s (%s)", path, err)
+        _log.debug("ignoring unreadable cached silicon profile at %s (%s)", path, str(err))
         return None
     if loaded.sku != cost.sku_for_device(device_kind, pinned_only=True):
         return None
@@ -106,7 +106,7 @@ def _save_silicon_profile(
         path.parent.mkdir(parents=True, exist_ok=True)
         write_atomically(str(path), json.dumps(profile.to_dict(), sort_keys=True).encode())
     except OSError as err:
-        _log.debug("could not persist silicon profile at %s (%s)", path, err)
+        _log.debug("could not persist silicon profile at %s (%s)", path, str(err))
 
 
 def _median_kernel_seconds(timer, fn: Callable, *args, evicted: bool, repeats: int) -> float | None:
@@ -198,7 +198,7 @@ def probe_node_silicon(
             if gemm_times_ms:
                 tensor_fps = (2.0 * (_GEMM_N ** 3)) / (statistics.median(gemm_times_ms) * 1e-3)
     except (CuptiHeld, NoKernels) as err:
-        _log.info("online silicon CUPTI probe skipped on %s (%s); falling back to NVML clock", kind, err)
+        _log.info("online silicon CUPTI probe skipped on %s (%s); falling back to NVML clock", kind, str(err))
         raw_clk = None if read_clock is None else read_clock()
         return cost.validated_silicon_profile(
             kind, sm_clock_mhz=None if raw_clk is None else float(raw_clk)
@@ -303,7 +303,7 @@ def _should_run_oracle(sku: str, nvgpu_home: Path, mode: Literal["off", "on", "a
                 # Physical target GPU is attached; live hardware timing is orders of magnitude faster.
                 return False
     except (RuntimeError, ValueError) as err:
-        _log.debug("could not inspect default device for nvgpu-lean oracle gating (%s)", err)
+        _log.debug("could not inspect default device for nvgpu-lean oracle gating (%s)", str(err))
     return True
 
 
@@ -475,7 +475,7 @@ def _run_oracle_subprocess(
         )
         stdout, stderr = proc.communicate(timeout=budget)
     except (OSError, subprocess.TimeoutExpired) as err:
-        _log.warning("nvgpu-lean finalist oracle failed for %s (%s)", sku, err)
+        _log.warning("nvgpu-lean finalist oracle failed for %s (%s)", sku, str(err))
         stdout = None
     finally:
         if proc is not None:
@@ -548,7 +548,7 @@ def oracle_time_finalists(
                     timed, specs, export_platforms=export_platforms, target=resolved_target, placed=placed,
                 )
             except (TypeError, ValueError, RuntimeError, NotImplementedError) as err:
-                _log.debug("skipping unexportable nvgpu-lean finalist %r (%s)", cfg, err)
+                _log.debug("skipping unexportable nvgpu-lean finalist %r (%s)", cfg, str(err))
                 continue
             prog_path = work_root / f"cand_{candidate_pos}.bin"
             prog_path.write_bytes(raw)

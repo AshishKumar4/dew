@@ -22,11 +22,11 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import kept_lowerings, launch_names, lowering_workers
 
 
-def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
+def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True, meshed: bool = True,
                      within=lambda sizes: contextlib.nullcontext()) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
-    projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable` and
-    `assumed`, `_told`'s), its launches traced in the context `within` makes of its traced group sizes."""
+    projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable`, `assumed`
+    and `meshed`, `_told`'s), its launches traced in the context `within` makes of its traced group sizes."""
     def loss(lhs, up, down, sizes):
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
@@ -38,20 +38,24 @@ def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
     with generation.chosen(grouped_matmul="mosaic"):
         return _told(gradient, (
             ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
-            ((8,), jnp.int32)), portable=portable, assumed=assumed)
+            ((8,), jnp.int32)), portable=portable, assumed=assumed, meshed=meshed)
 
 
-def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
+def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True,
+          meshed: bool = True) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
     on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
-    its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept
+    its own GPU traces (`generation.gpu_target`); not `meshed`, traced under no mesh, its operands placed on
+    the GPU alone, as a served step traces its layers. Certified past the verdicts any earlier run kept
     (`kernel_compile.certifying_aside_afresh`)."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
-    with (kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
+    tracing = (_placed_alone(mesh) if not assumed else kc.compiling_for("sm90", mesh) if meshed
+               else _unmeshed("sm90"))
+    with (tracing,
           generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
           else contextlib.nullcontext(),
           kc.certifying_aside_afresh(mesh.devices.flat[0]) as told):
@@ -122,6 +126,17 @@ def _assert_read_from_fresh_workers(rows: int, **modes) -> None:
     assert ledger.made | ledger.taken, told
     assert ledger.made <= ledger.read and ledger.taken <= ledger.read | ledger.kept, (told, ledger)
     assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
+
+
+@contextlib.contextmanager
+def _unmeshed(gpu: str):
+    """Within the block, a program traced for a compile-only GPU of `gpu` under no mesh, within its block of
+    shared memory (`kernel_compile.compiling_for`'s, its mesh aside)."""
+    from jax.experimental.mosaic.gpu import core as mgpu_core
+
+    shared = generation.gpu_target(gpu).shared_limit
+    with generation.assumed(gpu), mgpu_core.artificial_shared_memory_limit(shared):
+        yield
 
 
 @contextlib.contextmanager
@@ -216,6 +231,17 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     Its unassumed context stated no mode where the worker's assumption stated one, and every kernel it was
     sent was lowered again."""
     _assert_read_from_fresh_workers(1024, assumed=False)
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_kernels_are_read_by_a_parent_tracing_under_no_mesh():
+    """A grouped up and down projection's gradient certified beside a trace that holds no mesh (a served
+    step's), its launches past its first few shipped to lowering workers just started: certification holds a
+    mesh of its own on the device as no concrete one, as the call's trace held none, so each worker names the
+    kernels it lowers as its parent does, and the parent reads each under its own key, none told unshared.
+    Certified on that mesh held as JAX's concrete one, every kernel a worker lowered was named apart and its
+    parent lowered each again on its own thread."""
+    _assert_read_from_fresh_workers(2560, meshed=False)
 
 
 @contextlib.contextmanager

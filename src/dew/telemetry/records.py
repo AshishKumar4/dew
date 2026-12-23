@@ -93,7 +93,7 @@ def checkout_revision() -> str | None:
     try:
         return _checkout.revision()
     except (OSError, subprocess.CalledProcessError) as error:
-        _log.warning("Cannot read Dew's checkout revision: %s", error)
+        _log.warning("Cannot read Dew's checkout revision: %s", str(error))
         return None
 
 
@@ -241,7 +241,7 @@ class EvaluationFailed:
 
     @classmethod
     def of(cls, phase: str, step: int, failure: BaseException) -> EvaluationFailed:
-        return cls(phase, step, f'{type(failure).__name__}: {failure}', _traced(failure))
+        return cls(phase, step, f'{type(failure).__name__}: {failure}', traceback_text(failure))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,12 +279,13 @@ class FitEnded:
             return cls('preempted' if preempted else 'completed', seconds,
                        evaluations_failed=evaluations_failed)
         return cls('interrupted' if isinstance(error, KeyboardInterrupt) else 'failed', seconds,
-                   f'{type(error).__name__}: {error}', _traced(error), evaluations_failed)
+                   f'{type(error).__name__}: {error}', traceback_text(error), evaluations_failed)
 
 
-def _traced(error: BaseException) -> str:
-    """`error`'s traceback, its causes', the failures it was raised handling before it and an exception
-    group's members' (`asyncio.TaskGroup`'s), as `traceback.format_exception` writes them, each frame by its
+def traceback_text(error: BaseException) -> str:
+    """`error`'s traceback, as a run's end or a log's message tells it, holding no frame: its causes', the
+    failures it was raised handling before it and an exception group's members' (`asyncio.TaskGroup`'s), as
+    `traceback.format_exception` writes them, each frame by its
     file, line and function alone: no frame's source quoted nor its file touched, which reading every
     frame's file (`linecache`) made a wait of its own wherever a source path is slow to reach (a failed
     fit's end record on a CI task, 41 s of its 42). Python's own formatter of the exceptions' tree, taken

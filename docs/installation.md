@@ -219,6 +219,8 @@ On a GPU, `python tools/gpu_profile_check.py --out out/profile-check` takes abou
 
 Training runs and loaded tasks keep JAX's persistent compilation cache on by default, so a restart reads the programs the last run compiled. The cache is in `~/.cache/dew/xla/python3.X`, or `$XDG_CACHE_HOME/dew/xla/python3.X` when `XDG_CACHE_HOME` is set. It also holds the GPU autotuner's picks.
 
+A server, a scorer and a generation task keep their programs as traced too, so a restart traces none of them again. A program that runs code of your own, such as a model class or a sampling function you wrote, is traced by each process, which then reads its executable from the cache.
+
 | To | Set |
 |---|---|
 | Use another directory or a bucket (`gs://...`) | `JAX_COMPILATION_CACHE_DIR`, or the run's `compilation_cache_dir` |

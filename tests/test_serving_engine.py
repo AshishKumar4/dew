@@ -5,6 +5,7 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import dataclasses
+import errno
 import json
 import shutil
 import sysconfig
@@ -20,6 +21,8 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
+from jax._src import compilation_cache
+from jax._src.compilation_cache_interface import CacheInterface
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 from process_support import REPO_ROOT, fresh
 
@@ -422,11 +425,13 @@ print(json.dumps([ran, traced, len(records.passes()) - traced]))
 
 
 def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
-    """A program of an installed package's code runs as an earlier process traced it. One a process left a
-    part of, ending as it kept it (JAX's cache writes in place and never over it), is traced again and kept
-    whole; one whose package's code is another, its release and arguments the same, is that code's. One that
-    closes over an array is traced by each process: naming it would read a model's weights whole. Under a
-    JAX edited where it is installed, whose code no manifest names, none kept is read."""
+    """A program of an installed package's code runs as an earlier process traced it, beside one of another
+    answer to a fact its trace reads. JAX's cache evicts one entry at a time: whichever goes, no program left
+    of the call's is out of a restart's reach (row 19816). One a process left a part of, ending as it kept it
+    (JAX's cache writes in place and never over it), is traced again and kept whole; one whose package's code
+    is another, its release and arguments the same, is that code's. One that closes over an array is traced by
+    each process: naming it would read a model's weights whole. Under a JAX edited where it is installed,
+    whose code no manifest names, none kept is read."""
     installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
     kept, package = tmp_path / "kept", installed / "witness_forward.py"
     (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
@@ -434,19 +439,27 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     (release / "top_level.txt").write_text("witness_forward\n")
     settings = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "PYTHONUSERBASE": str(tmp_path)}
 
-    def run():
-        return fresh(KEPT, cache_dir=kept, variables=settings)
+    def run(scale="2"):
+        return fresh(KEPT, cache_dir=kept, variables={**settings, "WITNESS_SCALE": scale})
 
-    code = "def forward(x):\n    return x * 2\n\n\ndef weighed(weight, x):\n    return weight * x\n"
+    code = ("import os\n\nfrom dew._facts import traced_fact\n\n\n@traced_fact\ndef scale():\n"
+            "    return int(os.environ['WITNESS_SCALE'])\n\n\n"
+            "def forward(x):\n    return x * scale() * 1\n\n\n"
+            "def weighed(weight, x):\n    return weight * x\n")
     package.write_text(code)
-    assert run() == [[2.0, 2.0], 1, 1]
+    assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
     records = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
     assert records
     for record in records:
+        record.unlink()
+        left = [other for other in records if other.exists()]
+        assert run()[1] == (not left), (record.name, left)
+        assert record.exists()
+    for record in records:
         record.write_bytes(record.read_bytes()[:-1])
     assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
-    package.write_text(code.replace("2", "3"))
-    assert run() == [[3.0, 3.0], 1, 1]
+    package.write_text(code.replace("* 1", "* 3"))
+    assert run() == [[6.0, 6.0], 1, 1]
 
     # The same release of JAX, a file of it edited where it is installed.
     code_of_jax = Path(jax.__file__).parent
@@ -454,7 +467,7 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
         shutil.copytree(held, installed / held.name, ignore=shutil.ignore_patterns("__pycache__"))
     with (installed / "jax" / "version.py").open("a") as edited:
         edited.write("# edited\n")
-    assert run() == [[3.0, 3.0], 1, 1]
+    assert run() == [[6.0, 6.0], 1, 1]
 
 
 IN_A_BLOCK = """
@@ -552,6 +565,60 @@ def test_a_program_staged_beside_anothers_compile_is_the_one_its_call_runs():
         owner.result(60)
         pool.submit(called, keeping(lambda program, *_: heard.append(program.called)), first, then).result(60)
     assert not heard
+
+
+class _Full(CacheInterface):
+    """JAX's persistent cache on a disk that takes no more of Dew's records."""
+
+    _path = Path()
+
+    def get(self, key):
+        return None
+
+    def put(self, key, value):
+        if key.startswith("dew-"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def delete(self, key):
+        pass
+
+
+def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_one(monkeypatch):
+    """Calls compiled at once, under a cache that fails to keep the first for a restart and raises
+    (`jax_raise_persistent_cache_errors`): the failure is the block's, and every call of it runs after, none
+    waiting on an answer the block never gave (row 19815)."""
+    from dew.nn.kernels.options import answering, compiled_together
+
+    loss = answering(optax.huber_loss)
+
+    def together():
+        with compiled_together():
+            for size in (2, 3):
+                loss(jnp.ones(size))
+
+    def ran(call):
+        # A thread of its own, which a call left waiting holds and no more.
+        answer = Future()
+
+        def run():
+            try:
+                answer.set_result(call())
+            except BaseException as failure:
+                answer.set_exception(failure)
+
+        threading.Thread(target=run, daemon=True).start()
+        return answer.result(60)
+
+    monkeypatch.setattr(compilation_cache, "_cache", _Full())
+    raises = jax.config.jax_raise_persistent_cache_errors
+    jax.config.update("jax_raise_persistent_cache_errors", val=True)
+    try:
+        with pytest.raises(OSError):
+            ran(together)
+        answers = [ran(lambda size=size: loss(jnp.ones(size))).tolist() for size in (2, 3)]
+        assert answers == [[0.5] * 2, [0.5] * 3]
+    finally:
+        jax.config.update("jax_raise_persistent_cache_errors", raises)
 
 
 ENDS = """
