@@ -730,7 +730,7 @@ def _accumulate_vocab_tile_bwd(
     map_labels: Callable[[jax.Array], jax.Array] | None = None,
     extra_cotangent: Callable[
         [int | jax.Array, int, jax.Array, jax.Array, jax.Array], jax.Array] | None = None,
-    beside: Callable[[int | jax.Array, int], Hook] | None = None,
+    beside: Callable[[int | jax.Array, int], "Hook"] | None = None,
     scatter_table: Callable[[jax.Array], jax.Array] | None = None,
     scatter_columns: Callable[[_Columns], _Columns] | None = None,
     write_table: Callable[[jax.Array, jax.Array, int | jax.Array], jax.Array] | None = None,
