@@ -3,9 +3,10 @@
 A runner starts empty, so a shard compiled again every program the last train's shards had (37% of their
 CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kept for its CPU class, which
 it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
-Once its commit is main, gha-compiled.yml joins them to the class's (`join`), so a commit that never lands
-leaves nothing in them. The keys are JAX's own: a program that changed, or another jaxlib, flag or CPU, is
-another key, and what no shard reads any more is the first to leave when a class outgrows its size.
+Once its commit is main, gha-compiled.yml finds the run that tested it (`tested`) and joins them to the
+class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
+that changed, or another jaxlib, flag or CPU, is another key, and what no shard reads any more is the first
+to leave when a class outgrows its size.
 
 JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
 program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
@@ -16,10 +17,14 @@ import concurrent.futures
 import io
 import json
 import os
+import re
+import subprocess
 import tarfile
+import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 ENTRY = "-cache"
 """The suffix of each program JAX's file cache holds."""
@@ -110,6 +115,66 @@ def join(kept: Path, archives: Sequence[Path], limit: int) -> int:
     return size
 
 
+def asked(path: str, *flags: str) -> Any:
+    """What GitHub answers `path` of this job's repository with."""
+    asking = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}", *flags]
+    return json.loads(subprocess.run(asking, stdout=subprocess.PIPE, check=True).stdout)
+
+
+def listed(path: str, name: str) -> list[dict[str, Any]]:
+    """Every page of the listing `name` at `path`."""
+    return [each for page in asked(path, "--paginate", "--slurp") for each in page[name]]
+
+
+def tested(landed: str) -> int | None:
+    """The run whose shards tested commit `landed`, or None: main's own train workflow, started by the
+    repository's owner as the land queue starts it, every task green, its receipt naming that whole commit.
+    A run's title is its starter's words, and one on another branch runs that branch's workflow: neither says
+    what was tested (row 19604)."""
+    started = asked("actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100")
+    for run in started["workflow_runs"]:
+        nonce = run["display_title"].removeprefix("train-gha shards ")
+        if not (run["head_branch"] == "main" and run["conclusion"] == "success"
+                and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
+                and nonce.startswith(landed[:9])):
+            continue
+        with tempfile.TemporaryDirectory() as place:
+            subprocess.run(["gh", "run", "download", str(run["id"]), "-R", os.environ["GITHUB_REPOSITORY"],
+                            "-n", f"gha-receipt-{nonce}", "-D", place], stdout=subprocess.DEVNULL, check=True)
+            receipt = json.loads((Path(place) / "receipt.json").read_text())
+        if (receipt["sha"], receipt["nonce"], receipt["gate"]) == (landed, nonce, "shards"):
+            return run["id"]
+    return None
+
+
+def left(run: int) -> list[str]:
+    """The CPU classes run `run`'s shards left programs for."""
+    names = (re.fullmatch(r"compiled-(.+)-\d+", each["name"])
+             for each in listed(f"actions/runs/{run}/artifacts?per_page=100", "artifacts"))
+    return sorted({name[1] for name in names if name})
+
+
+def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
+    """The caches `ref` keeps for `cpu_class`, under any lock, by where commit `landed` stands to the landing
+    each is of: "ahead" of it, "behind" it, "identical". Asked where it is acted on: a job run again keeps
+    what the jobs before it answered, however many commits have landed since (row 19605)."""
+    stands: dict[str, list[int]] = {"ahead": [], "behind": [], "identical": [], "diverged": []}
+    kept = f"actions/caches?key=compiled-{cpu_class}-&ref={ref}&per_page=100"
+    for cache in listed(kept, "actions_caches"):
+        landing = cache["key"].rpartition("-")[2]
+        stands[asked(f"compare/{landing}...{landed}?per_page=1")["status"]].append(cache["id"])
+    return stands
+
+
+def replace(cpu_class: str, landed: str, ref: str) -> None:
+    """Delete `cpu_class`'s caches of the landings before `landed`, once `ref` keeps `landed`'s own."""
+    stands = landings(cpu_class, landed, ref)
+    if stands["identical"]:
+        for cache in stands["ahead"]:
+            subprocess.run(["gh", "api", "--method", "DELETE",
+                            f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/caches/{cache}"], check=True)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -119,12 +184,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             command.add_argument(place, type=Path)
     commands.choices["join"].add_argument("limit", type=int)
     commands.choices["join"].add_argument("archives", type=Path, nargs="*")
+    commands.add_parser("find")
+    for name in ("superseded", "replace"):
+        commands.add_parser(name).add_argument("cpu_class")
     given = parser.parse_args(argv)
     match given.command:
         case "lay":
             lay(given.kept, given.root, given.held)
         case "pack":
             pack(given.root, given.held, given.archive)
+        case "find":
+            run = tested(os.environ["GITHUB_SHA"])
+            print(f"run={run or ''}\nclasses={json.dumps(left(run) if run else [])}")
+        case "superseded":
+            later = landings(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])["behind"]
+            print(f"superseded={json.dumps(bool(later))}")
+        case "replace":
+            replace(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])
         case _:
             print(f"{join(given.kept, given.archives, given.limit)} bytes kept")
 

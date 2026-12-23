@@ -277,6 +277,30 @@ def _summed_over_shards(jaxpr) -> tuple[int, int]:
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+@pytest.mark.parametrize("columns", ["tensor", None], ids=["split vocabulary", "whole vocabulary"])
+@pytest.mark.parametrize("transform", [decoding.Typical(0.6), decoding.TopH(0.5)], ids=["typical", "top_h"])
+def test_an_entropy_filter_over_split_scores_keeps_what_it_keeps_off_the_mesh(transform, columns, rows_axis):
+    """`Typical` and `TopH` over logits whose rows a mesh splits, by an Explicit axis or an Auto one, their
+    vocabulary split too or whole on each shard: each row keeps the entries it keeps off the mesh, at their
+    own scores, over drawn rows and rows of ties (row 19586: JAX refused the scatter by row that put their
+    choice back)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    rng = np.random.default_rng(19586)
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, 212)), rng.integers(-2, 2, (4, 212))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    alone = np.asarray(jax.jit(lambda logits: transform(None, logits))(logits))
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        split = jax.device_put(logits, NamedSharding(mesh, P("data", columns)))
+        got = jax.jit(lambda logits: transform(None, logits))(split)
+    np.testing.assert_array_equal(np.asarray(got), alone)
+    assert 0 < np.isfinite(alone).sum() < alone.size
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
 def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(rows_axis):
     """A sampling policy's top-p with no top-k (`Sampling(top_p=)`'s chain, `TopP` alone) over logits a
     served batch's rows and an Explicit axis its vocabulary split, the rows' axis Explicit too or Auto,

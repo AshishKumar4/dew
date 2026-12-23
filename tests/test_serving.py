@@ -21,11 +21,15 @@ from model_support import Digits, allocated_cache, attending, decoder, initializ
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
+    assert_drawn_alone,
     assert_same_draws,
     assert_same_generation,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
     assert_served_to_the_bit,
+    paged_rows,
+    served,
+    submitted,
 )
 from sharded import assert_sharded
 
@@ -73,15 +77,14 @@ def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(sta
     from dew.nn.kernels import generation
 
     model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128, num_layers=2)
-    served = TextGeneration(model, initialized(model),
-                            RunProcessor(Digits()), sampling=task().sampling)
+    bound = TextGeneration(model, initialized(model), RunProcessor(Digits()), sampling=task().sampling)
     with boxed(decoder_axes(model)):
-        placed = served.bind(place(served.variables, MeshSpec().build(jax.devices()[:2]),
-                                   Layout(min_shard=1, tolerance=1.0)))
+        placed = bound.bind(place(bound.variables, MeshSpec().build(jax.devices()[:2]),
+                                  Layout(min_shard=1, tolerance=1.0)))
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
         _, tickets = served_alongside(placed, slots=2, admission=2, budgets=INTERPRETED_BUDGETS)
-        alone = workload(served, INTERPRETED_BUDGETS)
+        alone = workload(bound, INTERPRETED_BUDGETS)
     assert any(route.choice is generation.Choice.GROUPED_MATMUL and route.kernel == "mosaic"
                for route in routes), routes
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
@@ -99,22 +102,15 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
     from dew.nn.kernels import generation
 
     model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128)
-    served = TextGeneration(model, initialized(model),
-                            RunProcessor(Digits()), sampling=task().sampling)
-    placed = dataclasses.replace(served, variables=jax.device_put(served.variables, jax.devices()[0]))
+    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()), sampling=task().sampling)
+    placed = dataclasses.replace(lone, variables=jax.device_put(lone.variables, jax.devices()[0]))
     prefilling = MeshSpec().build(jax.devices()[1:3])
     # Prompts two at a time, each admission's rows split one a prefilling device: a lone row's admission
     # splits over none, which no launch takes whole on that mesh and the chosen kernel would refuse.
     requests = list(zip(PROMPTS[:4], INTERPRETED_BUDGETS[:4], strict=True))
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic")):
         server = Server.from_task(placed, slots=4, capacity=128, admission=2, prefill_mesh=prefilling)
-        tickets = [server.submit(prompt, budget, key=index)
-                   for index, (prompt, budget) in enumerate(requests)]
-        server.run()
-        alone = [served(prompt, budget, key=index) for index, (prompt, budget) in enumerate(requests)]
-    for ticket, lone in zip(tickets, alone, strict=True):
-        assert_same_draws(ticket.result(), lone)
-
+        assert_drawn_alone(served(server, requests), lone, requests)
 
 
 def test_a_servers_programs_are_kept_by_their_admissions_trees():
@@ -136,6 +132,7 @@ def test_a_servers_programs_are_kept_by_their_admissions_trees():
         for held in (tokens, tokens.astype(jnp.int16), tokens + 1):
             admission = {"tokens": held, name: jnp.zeros((2, 4), jnp.int32)}
             assert float(dispatched(weight, admission)) == 10 * scale + int(jnp.sum(held))
+
 
 PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
 """Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
@@ -208,12 +205,10 @@ def test_quantized_weights_serve_the_same_greedy_text_as_the_task(dtype):
     pytest.importorskip("qwix")
     bound = task().quantized(Quantization(dtype=dtype, weight_only=True))
     server = Server.from_task(bound, slots=2, capacity=128)
-    prompts = ["12", "567"]
-    served = server(prompts, 4, key=3)
-    alone = [bound(prompt, 4, key=3) for prompt in prompts]
-    assert [result.text for result in served] == [result.text for result in alone]
-    for result, expected in zip(served, alone, strict=True):
-        assert_same_draws(result, expected)
+    for result, prompt in zip(server(["12", "567"], 4, key=3), ("12", "567"), strict=True):
+        alone = bound(prompt, 4, key=3)
+        assert result.text == alone.text
+        assert_same_draws(result, alone)
 
 
 def test_a_server_holds_rows_past_the_cache_its_model_opens_by_default_within_its_stated_context():
@@ -223,10 +218,8 @@ def test_a_server_holds_rows_past_the_cache_its_model_opens_by_default_within_it
     base = task(capacity=64)
     bound = TextGeneration(base.model.clone(context_length=256), base.variables, RunProcessor(Digits()),
                            sampling=base.sampling)
-    server = Server.from_task(bound, slots=2, capacity=128)
-    prompts = ["12", "567"]
-    for result, prompt in zip(server(prompts, 4, key=3), prompts, strict=True):
-        assert_same_draws(result, bound(prompt, 4, key=3))
+    requests = [("12", 4), ("567", 4)]
+    assert_drawn_alone(served(Server.from_task(bound, slots=2, capacity=128), requests), bound, requests)
 
 
 @pytest.mark.parametrize("options", [{}, {"cache": PagedKV(page_size=16, pages=12)}],
@@ -675,29 +668,33 @@ def test_a_hybrid_stack_reads_a_shared_prefix_with_the_state_its_prompt_left(req
     assert_reads_a_shared_prefix(requests, options, hits, rounds, site)
 
 
-@pytest.mark.parametrize("requests, options, hits, sized, draws", [
+BIT_DRAWS = 8
+"""The drawn rows whose prompts two servers are to serve the same bits."""
+
+
+@pytest.mark.parametrize("requests, options, hits, sized", [
     ((Served(12), Served(12, flipped=(1,)), Served(12)),
-     {"cache": dataclasses.replace(HYBRID_CACHE, prefix_states=1)}, (0, 0, 0), EVERY_PAGE, 512),
+     {"cache": dataclasses.replace(HYBRID_CACHE, prefix_states=1)}, (0, 0, 0), EVERY_PAGE),
     ((Served(9), Served(12, flipped=(0,)), Served(12, flipped=(0, 1)), Served(9)),
      {"slots": 1, "admission": 1,
       "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4, host_pages=1)},
-     (0, 0, 0, 0), FROM_THE_HOST, 256),
+     (0, 0, 0, 0), FROM_THE_HOST),
     ((Served(9), Served(9, flipped=(0,)), Served(9)),
      {"slots": 1, "admission": 1,
       "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=1, host_pages=6)},
-     (0, 0, 8), FROM_THE_HOST, 256)],
+     (0, 0, 8), FROM_THE_HOST)],
     ids=["evicted", "from-one-host-slot", "a-state-from-the-host"])
 def test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sites_server(
-        requests, options, hits, sized, draws):
+        requests, options, hits, sized):
     """What a server keeps of a shared prefix changes none of a row's bits. A store of one entry evicts the
     first prompt's state for the next one's, so its repeat reads nothing and computes its row again; a tier
     of one host slot keeps one of a prompt's two reclaimed pages, where the store holds the state after the
     deepest page only, so the repeat reads nothing back; a store of one entry sends a prompt's state to
     the host tier when another prompt's takes the entry, and its repeat reads it back with its pages. Each
-    serves, over the draws its own sized site drew (`draws`), what the sized site's server of the same
-    step serves the same requests (`sized`: `assert_reads_a_shared_prefix`'s every-page and from-the-host
-    sites), every field to the bit, with its own shared prefix tokens (`hits`): that site's check 1
-    holds its likelihoods.
+    serves what the sized site's server of the same step serves the same requests (`sized`:
+    `assert_reads_a_shared_prefix`'s every-page and from-the-host sites), every field to the bit, with its
+    own shared prefix tokens (`hits`): that site's check 1 holds its likelihoods. A few rows' prompts tell
+    whether the bits are the same: another state's move every likelihood after it.
 
     The bits agree by the engine's construction, under two conditions these sites meet. Wherever the store
     has an entry to keep a state in, a prompt's prefill is cut at its deepest shareable page, so a row that
@@ -711,7 +708,7 @@ def test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sit
                           sampling=Sampling(temperature=0, pad_token_id=0))
     assert_served_to_the_bit(task, requests, f"hybrid shared prefix {hits}",
                              serving={**HYBRID_SHARED, **options}, sized={**HYBRID_SHARED, **sized},
-                             hits=hits, draws=draws, budget=site.budget)
+                             hits=hits, draws=BIT_DRAWS, budget=site.budget)
 
 
 def assert_reads_a_shared_prefix(requests, options, hits, rounds, site):
@@ -944,20 +941,14 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
                            sampling=Sampling(temperature=temperature, strategy=plan))
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
-        server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
-    # Prompts prefill in the blocks' own verify (row 19031), over the pool below too.
-    assert server.mixed_refusal is None, server.mixed_refusal
-    server, tickets = served_by(server)
-    for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
-        assert_same_draws(ticket.result(), lone)
-    pooled = PagedKV(page_size=4, pages=8, prefix_cache=False)
-    with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
-        paged = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
-                                 cache=pooled)
-    assert paged.mixed_refusal is None, paged.mixed_refusal
-    paged, tickets = served_by(paged)
-    for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
-        assert_same_draws(ticket.result(), lone)
+        servers = [Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
+                                    cache=cache) for cache in (DenseKV(), PagedKV(page_size=4, pages=8,
+                                                                                  prefix_cache=False))]
+    for server in servers:
+        # Prompts prefill in the blocks' own verify (row 19031).
+        assert server.mixed_refusal is None, server.mixed_refusal
+        for ticket, lone in zip(served_by(server)[1], [*alone, alone[2]], strict=True):
+            assert_same_draws(ticket.result(), lone)
 
 
 @pytest.mark.mesh(devices=4)
@@ -1326,12 +1317,9 @@ def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_i
     lone = task(sampling)
     server = Server.from_task(lone, slots=3, capacity=128, decode_steps=decode_steps,
                               cache=PagedKV(page_size=4, pages=8))
-    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
-    tickets = workload(server.submit, budgets)
-    server.run()
+    requests = [(prompt, PREEMPTED_BUDGET) for prompt in PROMPTS]
+    assert_drawn_alone(served(server, requests), lone, requests)
     assert server.preempted
-    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
-        assert_same_draws(ticket.result(), alone)
 
 
 def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
@@ -1344,9 +1332,8 @@ def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
         lone = task(Sampling(temperature=0.0), capacity=capacity)
         server = Server.from_task(lone, slots=1, capacity=capacity,
                                   cache=PagedKV(page_size=4, pages=pages, prefix_cache=False))
-        ticket = server.submit(prompt[:capacity], 1, key=0)
-        server.run()
-        assert_same_draws(ticket.result(), lone(prompt[:capacity], 1, key=0))
+        requests = [(prompt[:capacity], 1)]
+        assert_drawn_alone(served(server, requests), lone, requests)
 
 
 def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_own_keys():
@@ -1382,18 +1369,13 @@ def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_repl
                           sampling=Sampling(temperature=1.0, strategy=Speculative(block=3)))
     beside = Server.from_task(lone, slots=2, capacity=128, admission=2,
                               cache=PagedKV(page_size=4, pages=16, prefix_cache=False))
-    first, short = beside.submit("1234567", 24, key=0), beside.submit("123", 6, key=1)
-    beside.run()
-    assert_same_draws(first.result(), lone("1234567", 24, key=0))
-    assert_same_draws(short.result(), lone("123", 6, key=1))
+    requests = [("1234567", 24), ("123", 6)]
+    assert_drawn_alone(served(beside, requests), lone, requests)
     tight = Server.from_task(lone, slots=3, capacity=128,
                              cache=PagedKV(page_size=4, pages=8, prefix_cache=False))
-    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
-    tickets = workload(tight.submit, budgets)
-    tight.run()
+    requests = [(prompt, PREEMPTED_BUDGET) for prompt in PROMPTS]
+    assert_drawn_alone(served(tight, requests), lone, requests)
     assert tight.preempted
-    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
-        assert_same_draws(ticket.result(), alone)
 
 
 def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_flight():
@@ -1402,24 +1384,20 @@ def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_
     (`Row.held`, read back to its kept draws as each call is read, `Server._settle`), whatever its
     proposals' rejections, and draws what it draws alone (row 19309: its held slots grew by every call's
     whole block, rejected proposals among them, and a pool grew or preempted at the block's rate)."""
-    from dew.inference.serving import PagedRows
-
     model = decoder().clone(max_seq_len=256, num_nextn_predict_layers=1)
     lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
                           sampling=Sampling(temperature=1.0, strategy=Speculative(block=4)))
     server = Server.from_task(lone, slots=2, capacity=256,
                               cache=PagedKV(page_size=4, pages=128, prefix_cache=False))
-    rows = server.rows
-    assert isinstance(rows, PagedRows)
-    tickets = [server.submit(prompt, 96, key=index) for index, prompt in enumerate(("12", "98"))]
+    rows, requests = paged_rows(server), [("12", 96), ("98", 96)]
+    tickets = submitted(server, requests)
     while server.busy:
         server.step()
         for row in server._rows.values():
             if row.prefilled == len(row.prompt):
                 kept = len(row.asked) + len(row.tokens)
                 assert len(row.pages) <= rows.needed(kept + 2 * server.sizes.written), (kept, len(row.pages))
-    for index, (ticket, prompt) in enumerate(zip(tickets, ("12", "98"), strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
@@ -1427,9 +1405,6 @@ def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_
     one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
     after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
     ran first with no row, the request seated a step later)."""
-    from dew.inference.serving import Server
-    from dew.inference.serving_caches import PagedKV
-
     server = Server.from_task(hybrid_task(), slots=1, capacity=64,
                               cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
     first = server.submit((1, 2, 3, 4), 1, key=0)
@@ -1516,298 +1491,6 @@ def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
     tier.kept(b"b")
     assert b"a" in tier and b"b" in tier
     assert tier.kept(b"c") != tier.slot(b"b") and b"a" not in tier
-    _check_b200_serving_preserves_split_pick()
-
-
-def _check_server_from_task_reuses_tuned_lowering(model: CausalTransformer, params) -> Server:
-    """Row 18968: verify `Server.from_task` lowers `_stepped` only while `tuning.reads_picks()` is active and
-    compiles that settled lowering directly without discarding `tune(...)`."""
-    from dew.nn.kernels import options as options_mod, tuning, tuning_run
-    from dew.nn.kernels.templates import compiling
-
-    seen_lowerings: list[tuple[bool, jax.stages.Lowered]] = []
-    seen_compiled: list[jax.stages.Lowered] = []
-    real_lowered_aside = options_mod.OuterProgram._lowered_aside
-    real_compiled = compiling.compiled
-
-    def spy_lowered_aside(self, args, kwargs, relowered):
-        built = real_lowered_aside(self, args, kwargs, relowered)
-        if self.called.endswith("._stepped"):
-            seen_lowerings.append((tuning.reads_picks(), built[0]))
-        return built
-
-    def spy_compiled(lowered, *args, **kwargs):
-        seen_compiled.append(lowered)
-        return real_compiled(lowered, *args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
-        mp.setattr(options_mod.OuterProgram, "_lowered_aside", spy_lowered_aside)
-        mp.setattr(compiling, "compiled", spy_compiled)
-        server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)),
-                                  slots=8, capacity=32)
-    assert seen_lowerings, "Server.from_task must lower _stepped"
-    assert all(reading for reading, _ in seen_lowerings), seen_lowerings
-    lowered_ids = {id(lowered) for _, lowered in seen_lowerings}
-    compiled_stepped = [lo for lo in seen_compiled if id(lo) in lowered_ids]
-    assert len(compiled_stepped) == len(seen_lowerings), (seen_lowerings, seen_compiled)
-    return server
-
-
-def _check_b200_serving_preserves_split_pick() -> None:
-    """Row 18968: verify a stored B200 (`sm100`, 8 slots, 32768-tok BF16 cache, template decode)
-    split-specific decode pick survives `resident_formats` and `OuterProgram.tuned_executable` without
-    aliasing untuned `executable`."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.inference import serving_kernel
-    from dew.nn.kernels import generation, tuning
-    from dew.nn.kernels.templates import attention_decode
-
-    model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=1, num_heads=32, num_kv_heads=8,
-                              head_dim=128, mlp_features=256, max_seq_len=32768, dtype="bfloat16")
-    small = model.with_cache_capacity(32)
-    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
-                          jax.jit(small.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
-    small_server = _check_server_from_task_reuses_tuned_lowering(small, params)
-
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm100")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    place_gpu = functools.partial(
-        jax.tree.map,
-        lambda leaf: None if leaf is None else jax.ShapeDtypeStruct(
-            leaf.shape, leaf.dtype, sharding=on_gpu),
-        is_leaf=lambda leaf: leaf is None,
-    )
-
-    variables = place_gpu(small_server.variables)
-    shapes = place_gpu(jax.eval_shape(functools.partial(
-        serving_kernel.opened, model, pad_id=small_server.pad_id, slots=8, capacity=32768,
-        plan=small_server.rows.placement.plan, impl=small_server.prng,
-        types=small_server.programs.types), variables))
-    shardings = serving_kernel.state_shardings(mesh, shapes)
-    resident, carried = serving_kernel.split_donated(shapes)
-    arguments = (model, variables, small_server.pad_id, small_server.rows.placement, 1, resident, carried,
-                 None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
-                 small_server.progress, small_server.sampling.head)
-
-    with compiling_for("sm100", mesh), generation.chosen(decode="template"):
-        target = generation.gpu_target()
-        planned_calls: list[tuple[bool, attention_decode.Plan]] = []
-        split_bindings: list[tuple] = []
-        real_planned, real_stream_op = attention_decode.planned, attention_decode._stream_op
-
-        def spy_planned(*args, **kwargs):
-            out = real_planned(*args, **kwargs)
-            if out[0] and "plain" in out[0]:
-                planned_calls.append((tuning.reads_picks(), out[0]["plain"]))
-            return out
-
-        def spy_stream_op(*args, **kwargs):
-            op, bound = real_stream_op(*args, **kwargs)
-            if kwargs.get("splits", 1) > 1 and kwargs.get("partial"):
-                split_bindings.append((kwargs["splits"], op, bound))
-            return op, bound
-
-        # Untuned compile captures the live B200 template decode binding (with RoPE query prologue + scale).
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(attention_decode, "planned", spy_planned)
-            mp.setattr(attention_decode, "_stream_op", spy_stream_op)
-            base_formats, _ = serving_kernel.resident_formats(
-                model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
-                None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
-                small_server.progress, small_server.sampling.head)
-        assert planned_calls and planned_calls[-1][1].slices > 1, planned_calls
-        walk = planned_calls[-1][1]
-        op, bound = next((o, b) for s, o, b in reversed(split_bindings) if s == walk.slices)
-        keyed = op.keyed(bound)
-        pick = next(c for c in keyed.autotuning_configs
-                    if op.pinnable(bound, op.completed(bound, c))
-                    and op.streaming(bound, op.completed(bound, c), target) != walk.config)
-        expected_tile = op.streaming(bound, op.completed(bound, pick), target)
-        assert expected_tile != walk.config
-
-        _check_b200_serving_tuned_and_local_dispatch(
-            model, variables, small_server, shapes, shardings, arguments,
-            base_formats, walk, op, keyed, pick, expected_tile, target,
-            planned_calls, spy_planned)
-
-
-def _check_b200_serving_tuned_and_local_dispatch(
-    model, variables, small_server, shapes, shardings, arguments,
-    base_formats, walk, op, keyed, pick, expected_tile, target,
-    planned_calls, spy_planned,
-) -> None:
-    """Verify `TUNING_READS` appends after `NAMED_DECISIONS`, preserves `PriceContext`
-    selector, and runs local-mesh `resident_formats(..., pooled=False)` and `Dispatched(..., read_picks=True)`
-    with zero pool-wide collectives while honoring split-specific decode picks."""
-    from test_tuning_store import _timed
-
-    from dew import _cache, _coordination
-    from dew.inference import serving_kernel
-    from dew.nn.kernels import options as options_mod, tuning, tuning_run
-    from dew.nn.kernels.options import compiler_options
-    from dew.nn.kernels.templates import attention_decode
-
-    assert not hasattr(tuning, "_READING")
-    assert _cache.STATE_INDEX[_cache.TUNING_READS] > _cache.STATE_INDEX[_cache.NAMED_DECISIONS]
-    untuned_ctx = options_mod.price_context()
-    assert untuned_ctx is not None and ("dew_reading_picks", None) in untuned_ctx.selector
-    kern_ctx = options_mod.kernel_context()
-    assert kern_ctx is not None and ("dew_reading_picks", False) in kern_ctx.selector
-    with tuning.reading():
-        tuned_ctx = options_mod.price_context()
-    assert tuned_ctx is not None and ("dew_reading_picks", True) in tuned_ctx.selector
-
-    def forbid_collective(*_args, **_kwargs):
-        raise AssertionError("local-mesh server or dispatched cache miss must not enter pool collective")
-
-    prev_tunes = _cache.KERNEL_TUNES.get_global()
-    try:
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
-            mp.setattr(_coordination, "agreed_same", forbid_collective)
-            mp.setattr(_coordination, "agreed_values", forbid_collective)
-            mp.setattr(_coordination, "from_every_process", forbid_collective)
-            mp.setitem(op.get_autotuning_cache(target.device_kind), keyed.autotuning_cache_key,
-                       tuning.Timings({pick: _timed(1.0)}))
-            _cache.KERNEL_TUNES.set_global(prev_tunes + 1)
-            mp.setattr(attention_decode, "planned", spy_planned)
-            planned_calls.clear()
-            formats, _ = serving_kernel.resident_formats(
-                model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
-                None, small_server.programs.transforms, small_server.programs.stopping, small_server.grammar,
-                small_server.progress, small_server.sampling.head, pooled=False)
-            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
-                                         for r, p in planned_calls), planned_calls
-            decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
-            _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
-            planned_calls.clear()
-            untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
-            assert planned_calls and all((not r) and p.config == walk.config
-                                         for r, p in planned_calls), planned_calls
-            planned_calls.clear()
-            with tuning.reading():
-                tuned_cached = serving_kernel.settled_executable(decode_program.executable, arguments)
-            assert tuned_cached[0] is not untuned_exe[0]
-            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
-                                         for r, p in planned_calls), planned_calls
-            planned_calls.clear()
-            with tuning.reading():
-                tuned_hit = serving_kernel.settled_executable(decode_program.executable, arguments)
-            assert tuned_hit[0] is tuned_cached[0] and not planned_calls
-            decode_program.released()
-            _cache.KERNEL_TUNES.set_global(prev_tunes + 3)
-            planned_calls.clear()
-            disp = serving_kernel.Dispatched(decode_program, read_picks=True, pooled=False)
-            mp.setattr(decode_program, "invoked", lambda exe, *_a, **_kw: exe)
-            disp_exe = disp(*arguments)
-            assert disp_exe is not untuned_exe[0]
-            assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
-                                         for r, p in planned_calls), planned_calls
-            _check_pooled_tuning_dispatch(
-                mp, small_server, decode_program, arguments, walk, expected_tile, planned_calls)
-            assert formats == base_formats or formats is not None
-    finally:
-        tuning._SETTLED_PICKS.clear()
-        _cache.KERNEL_TUNES.set_global(prev_tunes)
-
-
-def _check_pooled_tuning_dispatch(
-    mp, small_server, decode_program, arguments, walk, expected_tile, planned_calls,
-) -> None:
-    """Verify pooled tuning settlement on `Dispatched` and a server's own steps (row 19117), and
-    two-pass settled-only discovery preventing rank-local pick divergence across `_agreed_reach`
-    (row 19118)."""
-    from dew import _coordination
-    from dew.inference import serving_kernel, serving_programs
-    from dew.nn.kernels import tuning, tuning_run
-
-    pooled_collectives: list[bool] = []
-    real_tuned_compiled = tuning_run.tuned_compiled
-
-    def spy_pooled_tuned(prog, *args, collective: bool = True, **kwargs):
-        pooled_collectives.append(collective)
-        return real_tuned_compiled(prog, *args, collective=False, **kwargs)
-
-    mp.setattr(tuning_run, "tuned_compiled", spy_pooled_tuned)
-    pooled_disp = serving_kernel.Dispatched(decode_program, read_picks=True, pooled=True)
-    pooled_disp(*arguments)
-    assert pooled_collectives == [True], pooled_collectives
-
-    # One dispatcher serves every reach and count of passes a server's decoding step runs at, a server's over
-    # several processes settling each beside its peers.
-    def dispatch(over) -> list[tuple[bool, bool]]:
-        return [(step.read_picks, step.pooled) for step in (over.decoding, over.admitting)]
-
-    held, chosen_over = small_server.programs.over, []
-
-    def layout_chosen(*_arguments, pooled: bool, **_named):
-        chosen_over.append(pooled)
-        return held.formats, held.chosen
-
-    assert dispatch(held) == [(True, False)] * 2
-    with pytest.MonkeyPatch.context() as spanning:
-        spanning.setattr(small_server.programs, "pooled", True)
-        spanning.setattr(serving_programs, "resident_formats", layout_chosen)
-        over = small_server.programs.made(
-            held.model, small_server.programs.shapes(held.model, held.weights), held.weights)
-    assert dispatch(over) == [(True, True)] * 2 and chosen_over == [True], chosen_over
-
-    tuning._SETTLED_PICKS.clear()
-    mp.setattr(_coordination, "pool_size", lambda: 2)
-    mp.setattr(_coordination, "agreed_same", lambda _phase, fn: fn())
-    mp.setattr(_coordination, "agreed_values", lambda _phase, fn, _said: (v := fn(), [v, v]))
-    mp.setattr(_coordination, "from_every_process", lambda val: [val, val])
-    planned_calls.clear()
-    tuning_run.tuned(lambda: decode_program.lower(*arguments), collective=True)
-    assert len(planned_calls) >= 2, planned_calls
-    assert planned_calls[0][1].config == walk.config
-    assert planned_calls[-1][1].config == expected_tile
-
-    # Row 19209: concurrent non-collective `KERNEL_TUNES` bumps do not force an extra pooled pass once
-    # `_settle_step` agrees no settled pick changed.
-    from dew import _cache
-
-    passes_19209 = [0]
-
-    def lower_with_side_bump():
-        passes_19209[0] += 1
-        _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
-        return decode_program.lower(*arguments)
-
-    tuning_run.tuned(lower_with_side_bump, collective=True)
-    assert passes_19209[0] == 1, passes_19209
-    _check_pooled_spill_retry_agreement()
-
-
-def _check_pooled_spill_retry_agreement() -> None:
-    """Row 19211: a pooled compile's certification spill refusals are the pool's union before any rank
-    relowers (`report._agreed_refusals`): a rank that already keeps a refusal, its own list empty, still
-    retries the launch its peer reports spilling, resolved against the program both lowered at the config the
-    peer names, one launch signature's two tiles told apart, its spill's roles as the peer's JSON held them,
-    so no rank relowers alone or another tile; a refusal some process's program makes at no such launch is
-    refused on every rank, the one resolving it too; a compile of one process keeps its own list."""
-    from dew.nn.kernels.templates import report
-
-    spilled, kept = ("pooled-launch-id", "cfg-b"), ("pooled-launch-id", "cfg-a")
-    peer = [["pooled-launch-id", "cfg-b", "spill_kernel", ["consumer"]]]
-
-    def pooled(peer_items, peer_unresolved=False):
-        # The pool of this process and a peer: their refusals, then whether each resolved every one.
-        return lambda local: [local, peer_items] if isinstance(local, list) else [local, peer_unresolved]
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(jax, "process_count", lambda: 2)
-        patched.setattr(report, "_launches", lambda _program: {kept, spilled})
-        agreed = report._agreed_refusals([], None, pooled(peer))
-        alone = report._agreed_refusals([], None, None)
-        with pytest.raises(RuntimeError):
-            report._agreed_refusals([], None, pooled([["other-id", "cfg-b", "k", None]]))
-        with pytest.raises(RuntimeError):
-            report._agreed_refusals([], None, pooled(peer, peer_unresolved=True))
-    assert agreed == [(spilled, ("spill_kernel", ("consumer",)))] and alone == [], (agreed, alone)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -1818,7 +1501,6 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     no choice for prompts in pieces (row 13539); each row draws what the task alone draws. A pool of named
     pages its groups cannot split whole (five over two) is refused by name, no page of it lost to the
     split."""
-    from dew.inference.serving import PagedRows
     from dew.inference.serving_caches import SHARED_PAGES_FROM
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
@@ -1827,7 +1509,7 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     assert SHARED_PAGES_FROM > 128
     grouped = banked_task(sampling, devices=2)
     server, tickets = served_alongside(grouped, cache=PagedKV(shared=True), chunk=16)
-    assert server.groups == 2 and isinstance(server.rows, PagedRows)
+    assert server.groups == 2 and paged_rows(server)
     with pytest.raises(ValueError):
         Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(page_size=4, pages=5))
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):

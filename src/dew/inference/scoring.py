@@ -484,7 +484,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             if not isinstance(task, ModelScoring):
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
-            variables = stored_layers(task.model, variables)
+            variables = stored_layers(task.model, variables, lazily=True)
         self._served = (task, normalized(variables, self.variables, place=True))
 
     @contextlib.contextmanager

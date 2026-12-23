@@ -60,6 +60,13 @@ class Counted:
         return min(self.rows, self.width)
 
 
+@dataclass(frozen=True)
+class Modelled(Named):
+    """A scoring task that names the model its passes read (`scoring.ModelScoring`)."""
+
+    model: object = None
+
+
 def weights(value: float):
     return {"w": jnp.full((), value, jnp.float32)}
 
@@ -474,34 +481,71 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
 
 
-def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
-    """A bf16 server handed a trainer's fp32 weights, no run of layers stacked and its projection groups held
-    packed: as it starts to write them where it serves them, no array lives that did not before the reload
-    (row 19308: every leaf was cast first, and every group packed, a second copy of the weights and more), and
-    it draws then what a server built on those weights draws."""
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("scan", ["scanned", "plain"])
+@pytest.mark.parametrize("stages, runs, beside", [
+    (None, "plain", False), ((), "scanned", False), (("stage",), "scanned", False), ((), "scanned", True),
+    (("stage",), "plain", True)], ids=["layers", "stages", "explicit stages", "stages beside",
+                                       "explicit single layers beside"])
+def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, stages, runs, beside):
+    """A bf16 server handed a trainer's fp32 weights, a layer at a time or stacked over two stages, whose axis
+    is Auto or Explicit, each stage's layers in one bank or a bank each (`runs`, the scan the trainer reads
+    them by), on other devices than the server's or the same, its projection groups held packed and its
+    layers each apart or stacked as its scan reads them: as it starts to write them where it serves them, no
+    array lives that did not before the reload (row 19308: every leaf was cast first, and every group packed,
+    a second copy of the weights and more; row 19581: and every run of layers stacked); it asks for as many
+    programs as its leaves have shapes, not one a layer; and it draws then what a server built on those
+    weights draws, as a scoring server holds them."""
     import gc
 
+    from jax.sharding import NamedSharding, PartitionSpec
     from model_support import decoder, initialized
     from serving_support import assert_same_draws
 
-    from dew.inference import Server, TextGeneration
+    from dew.inference import Server, TextGeneration, engine
+    from dew.nn.backbones.layer_names import stacked_by_stage, stacked_rows
+    from dew.nn.kernels import generation
     from dew.nn.projections import projection_groups
     from dew.sampling import Sampling
+    from dew.training import MeshSpec
 
-    model = decoder()
+    # Nine layers: two stages of four, stacked, and one before them.
+    model = decoder().clone(num_layers=9)
+
+    def rounded(params):
+        return jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), params)
 
     def served(params) -> Server:
-        rounded = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), params)
-        return Server.from_task(TextGeneration(model, rounded, sampling=Sampling(temperature=0.0)), slots=1,
-                                capacity=model.max_seq_len)
+        weights = rounded(params)
+        if beside:
+            weights = jax.device_put(weights, NamedSharding(
+                MeshSpec().build(jax.devices()[:2]), PartitionSpec()))
+        greedy = TextGeneration(model, weights, sampling=Sampling(temperature=0.0))
+        with generation.chosen(layer_scan=scan):
+            server = Server.from_task(greedy, slots=2, capacity=model.max_seq_len)
+        assert stacked_by_stage(server.variables) == (scan == "scanned")
+        return server
+
+    def trained(params):
+        """`params` as the trainer holds them."""
+        if stages is None:
+            return params
+        mesh = MeshSpec(stage=2, explicit=stages).build(jax.devices()[:2])
+        with generation.chosen(layer_scan=runs):
+            (site,) = model.stage_sites(params, 2)
+            held = site.view.stage_form("params", dict(params["params"]), stacked_rows)
+        assert len(held["stages"]) == (1 if runs == "scanned" else 4)
+        return {"params": {name: jax.device_put(tree, NamedSharding(
+            mesh, PartitionSpec("stage" if name == "stages" else None))) for name, tree in held.items()}}
 
     def live() -> int:
         """The bytes of every array that lives."""
         gc.collect()
         return sum(leaf.nbytes for leaf in jax.live_arrays())
 
-    changed = initialized(model, key=1)
-    assert projection_groups(model, changed)
+    params = initialized(model, key=1)
+    changed = trained(params)
+    assert projection_groups(model, params)
     server = served(initialized(model))
     agreed, writing = server.programs.agreed, []
 
@@ -511,25 +555,65 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first():
 
     server.programs.agreed = watched
     before = live()
+    engine._cast_into.cache_clear()
     server.reload(changed)
     assert writing[0] == before
-    built = served(changed)
+    assert engine._cast_into.cache_info().misses <= len(
+        {leaf.shape for leaf in jax.tree.leaves(server.variables)})
+    built = served(params)
     drawn, alone = (each.submit([1, 2, 3], 4, key=7) for each in (server, built))
     server.run()
     built.run()
     assert_same_draws(drawn.result(), alone.result())
 
+    scoring = ScoringServer(Modelled("scores", model=model), rounded(initialized(model)))
+    scoring.reload(Modelled("scores", model=model), changed)
+    jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
+
+
+@pytest.mark.parametrize("place", [jnp.asarray, np.asarray], ids=["device", "host"])
+@pytest.mark.parametrize("alone", [2, 0], ids=["last", "first"])
+def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, place):
+    """A served bank of three layers' lookup tables of six rows each, held padded to eight, handed as a
+    trainer holds them, two in a bank padded to seven and one, the last or the first, alone at its own six:
+    each row is served with zeros past its own, in the served dtype; and a bank that holds a value past them
+    is refused."""
+    from dew.distributed.held_rows import HeldRows
+    from dew.inference import engine
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+
+    tables = HeldRows(((("bank",), 2, 6, 8),))
+    served = {"bank": jnp.zeros((1, 3, 8, 2), jnp.bfloat16)}
+    rows = np.arange(1.0, 37.0, dtype=np.float32).reshape(3, 6, 2)
+    bank = np.pad(np.delete(rows, alone, axis=0), ((0, 0), (0, 1), (0, 0)))
+
+    def handed(bank):
+        held = [StoredRow(place(bank), (0,)), StoredRow(place(bank), (1,))]
+        held.insert(alone, place(rows[alone]))
+        checked = engine.checked({"bank": Stacked(held, (1, 3))}, served, tables)
+        return engine.zero_padded(checked, served, tables)
+
+    held = engine.reloaded(handed(bank), served)["bank"]
+    assert held.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(held, np.float32),
+                                  np.pad(rows, ((0, 0), (0, 2), (0, 0)))[None])
+    bank[1, 6] = 1.0
+    with pytest.raises(ValueError):
+        handed(bank)
+
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host"])
 def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
-    """A packed leaf handed as its members (`projections.Members`) beside a leaf of its own: on the server's
-    device, on another, over the server's devices in another order (a trainer's mesh of another shape, which
-    one program cannot read while it writes the server's), or one of them on the host. Both land where the
-    server's lie, each value rounded once, and the arrays handed in stay as they were."""
+    """A packed leaf handed as its members (`projections.Members`), a packed bank as its members' rows
+    (`layer_names.Stacked`), some of them cut from another bank (`StoredRow`), and a leaf of its own: on the
+    server's device, on another, over the server's devices in another order (a trainer's mesh of another
+    shape, which one program cannot read while it writes the server's), or one of them on the host. Each lands
+    where the server's lies, its values rounded once, and the arrays handed in stay as they were."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 
     from dew.inference.engine import reloaded
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
     from dew.nn.projections import Members
 
     first, second = jax.devices()[:2]
@@ -545,11 +629,16 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
     left, right = whole[:, :4], whole[:, 4:]
     members = [jax.device_put(left, there),
                right if lie == "one on the host" else jax.device_put(right, there)]
-    handed = {"kernel": Members(members), "bias": jax.device_put(whole, there)}
-    served = {name: jax.device_put(jnp.zeros((4, 10), jnp.bfloat16), here) for name in handed}
-    for leaf in reloaded(handed, served).values():
-        assert leaf.dtype == jnp.bfloat16 and leaf.sharding == here
-        np.testing.assert_array_equal(leaf, jnp.asarray(whole).astype(jnp.bfloat16))
+    lefts = jax.device_put(np.stack([left, 2 * left]), there)
+    bank = Members([Stacked([StoredRow(lefts, (row,)) for row in range(2)], (2, 1)),
+                    Stacked([members[1], jax.device_put(2 * right, there)], (2, 1))])
+    handed = {"kernel": Members(members), "bias": jax.device_put(whole, there), "bank": bank}
+    truth = {"kernel": whole, "bias": whole, "bank": np.stack([whole, 2 * whole])[:, None]}
+    served = {name: jax.device_put(jnp.zeros(value.shape, jnp.bfloat16), here)
+              for name, value in truth.items()}
+    for name, leaf in reloaded(handed, served).items():
+        assert leaf.dtype == jnp.bfloat16 and leaf.sharding == here, name
+        np.testing.assert_array_equal(leaf, jnp.asarray(truth[name]).astype(jnp.bfloat16))
     np.testing.assert_array_equal(np.concatenate(members, axis=-1), whole)
 
 

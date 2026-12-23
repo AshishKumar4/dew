@@ -45,7 +45,7 @@ def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_
     from dew.lora import AdapterSet
 
     model = decoder().clone(max_seq_len=32, num_nextn_predict_layers=1, embedding_features=8)
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
 
     adapters = AdapterSet.of({"first": drawn_adapter(model, params, "project_in", 1),
                               "second": drawn_adapter(model, params, "project_in", 2)})
@@ -56,13 +56,15 @@ def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_
     tickets = [server.submit(np.asarray([prompt]), 6, key=0, adapter=name)
                for prompt, name in zip(prompts, names, strict=True)]
     server.run()
-    walks = []
+    forward, walks = jax.jit(adapters.model.apply), []
     for ticket, prompt, index in zip(tickets, prompts, (0, -1, 1), strict=True):
-        walked = np.asarray([prompt], np.int32)
-        for _ in range(6):
-            scores = adapters.model.apply(adapters.variables, jnp.asarray(walked),
-                                          adapters=jnp.asarray([index], jnp.int32))[:, -1]
-            walked = np.concatenate([walked, np.asarray(scores).argmax(-1)[:, None].astype(np.int32)], axis=1)
+        # The whole walk's width at every step, the places still to come unread: one program.
+        walked = np.zeros((1, 9), np.int32)
+        walked[0, :3] = prompt
+        for place in range(2, 8):
+            scores = forward(adapters.variables, jnp.asarray(walked),
+                             adapters=jnp.asarray([index], jnp.int32))
+            walked[0, place + 1] = np.asarray(scores)[0, place].argmax()
         held = ticket.result().host()
         # The prompt and the response it drew, which an end of sequence may stop short of six.
         drawn_to = 3 + int(np.asarray(held.lengths)[0])

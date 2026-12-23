@@ -164,12 +164,14 @@ class PrefixStore:
 
     def _named(self, most: int) -> None:
         """Name `most` to every server that shares the store (`_quota`) as long as this one lives: a file that
-        holds the number in its name, locked all that while, so one a crash left is told from it."""
+        holds the number in its name, locked all that while, so one a crash left is told from it. The store
+        is held to it at once."""
         path = self.path / f".prefix.most-{most}-{secrets.token_hex(8)}"
         with self._locked():
             file = Unlocking(path, "x+")
             locked(file)
-        finalize(self, _withdrawn, file, path)
+            finalize(self, _withdrawn, file, path)
+            self._trimmed()
 
     def _quota(self) -> int | None:
         """The most bytes the store may hold, read under its lock: the least any server that shares it names
@@ -295,7 +297,8 @@ class PrefixStore:
     def _room(self, path: Path, size: int) -> Iterator[io.BufferedWriter]:
         """A file to write `size` bytes to, the store's room for them taken (`_cleared`), published as `path`
         once the block ends, or gone where it raises. It is held locked until it is published, that under the
-        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`)."""
+        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`); and
+        published, it counts as any entry against a bound named since it took its room (`_trimmed`)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         with (contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary,
               Unlocking(temporary, "r+") as file):
@@ -305,10 +308,26 @@ class PrefixStore:
             yield writer
             writer.detach()
             publishing.enter_context(self._locked())
+            publishing.callback(self._trimmed)
 
     def _locked(self) -> FileLock:
         """The lock every server that shares the store counts and evicts under."""
         return FileLock(str(self.path / ".prefix.lock"))
+
+    def _recorded(self) -> int | None:
+        """The bytes the store holds by its record, read under its lock; None where it has none, or one a
+        crash left empty."""
+        record = self.path / RECORD
+        said = record.read_text() if record.is_file() else ""
+        return int(said) if said.isdecimal() else None
+
+    def _trimmed(self) -> None:
+        """Hold the store, under its lock, to what every server that shares it allows now (`_quota`; row
+        19593: a lower bound held from the next write on, and a server that only read stayed past its own)."""
+        quota, held = self._quota(), self._recorded()
+        if quota is not None and (held is None or held > quota):
+            held, _ = self._evicted(0, 0, quota)
+            write_atomically(self.path / RECORD, str(held), durable=False)
 
     def _cleared(self, size: int, file: Unlocking) -> None:
         """Take `size` more bytes of the store for the new `file`, once the entries least recently read, of
@@ -323,14 +342,10 @@ class PrefixStore:
         one walks its files once in that many bytes written."""
         from dew.data.retention import DISK_HEADROOM
 
-        record = self.path / ".prefix.bytes"
+        record = self.path / RECORD
         with self._locked():
             spare = shutil.disk_usage(self.path).free - DISK_HEADROOM
-            try:
-                held = int(record.read_text())
-            except (FileNotFoundError, ValueError):
-                held = None
-            quota = self._quota()
+            held, quota = self._recorded(), self._quota()
             if held is None or size > spare or (quota is not None and held + size > quota):
                 held, most = self._evicted(size, spare, quota)
                 if held + size > most:
@@ -365,6 +380,8 @@ class PrefixStore:
         return held, most
 
 
+RECORD = ".prefix.bytes"
+"""The file that says how many bytes the store holds (`PrefixStore._cleared`)."""
 IDENTITY = re.compile(r"[0-9a-f]{32}")
 """A directory's name (`store_identity`)."""
 ENTRY = re.compile(r"(page|state)-[0-9a-f]+")
@@ -402,12 +419,17 @@ def _live(path: Path) -> bool:
 
 def _files(root: Path) -> Iterator[tuple[int, int, Path]]:
     """Every file of the store at `root`, its last read and its bytes first, and none of any other's under it:
-    a path given may hold more than the store. One gone meanwhile is none, and so is a write that has taken no
-    room yet, which holds none and is not locked until it does."""
+    a path given may hold more than the store. One gone meanwhile is none, a directory's among them (a reload
+    leaves it, `PrefixStore.use`), and so is a write that has taken no room yet, which holds none and is not
+    locked until it does."""
     for directory in root.iterdir():
-        if not IDENTITY.fullmatch(directory.name) or not directory.is_dir():
+        if not IDENTITY.fullmatch(directory.name):
             continue
-        for path in directory.iterdir():
+        try:
+            paths = list(directory.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for path in paths:
             if ENTRY.fullmatch(path.name) or WRITING.fullmatch(path.name):
                 with contextlib.suppress(OSError):
                     if (found := path.stat()).st_size:
