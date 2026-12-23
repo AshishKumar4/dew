@@ -2137,22 +2137,19 @@ class LMObjective(TokenScorer):
         distillation reading the sampled ids' likelihoods alone). The balance loss's and the router
         z-loss's terms normalize per router, so they come beside the token statistics (`RoutedStatistics`),
         which a distillation keeps apart from its own mass (row 9071: refused). The indexer warm-up scores
-        no tokens, so it has nothing to distill. With `correct`, each target's top-1 correctness from the
-        scores behind its loss (a validation's metrics, `DistillationObjective._validation_scores`).
+        no tokens, so it has nothing to distill. With `correct`, its targets' top-1 correctness too.
         """
         self._refuse_unpredicted()
         statistics, aux, scores, _ = self._scored_loss(params, batch, step, train=train, layers=layers,
                                                        logits=logits, terms=terms, ce_gate=ce_gate,
-                                                       predict=True if correct else None)
+                                                       predict=correct or None)
         assert scores.logits is not None or not logits
-        assert scores.correct is not None or not correct
         whole = None if scores.logits is None else constrain(scores.logits, LOGITS)
         # Its final states and their head where its scores are the model's head's alone; an adaptation scores
         # through more than that head (`ChunkAdaptation`), which a caller reading the states would leave out.
         return statistics, aux, Prediction(whole, scores.losses, scores.weights, scores.layers,
                                            final=scores.hidden if self.predicts_by_head else None,
-                                           distilled=scores.distilled,
-                                           correct=scores.correct if correct else None)
+                                           distilled=scores.distilled, correct=scores.correct)
 
     def final_states(self, params, batch, step: Step, *, layers: Sequence[int] = ()
                      ) -> tuple[jax.Array, tuple[jax.Array, ...]]:

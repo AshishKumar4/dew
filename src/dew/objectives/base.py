@@ -782,8 +782,7 @@ class Prediction:
     - `distilled`: what a distillation's one pass over both heads read beside the losses
       (`dew.objectives.lm.chunked.HeadRead`).
     - `correct`: the `[B, S]` whether each target is its head's top-1, from the scores behind the losses,
-      where the caller asked for it (`predict`'s `correct`): a validation's metrics read off the one
-      prediction its loss reads.
+      where they hold it (`predict`'s `correct` asks it): a validation's metrics off its loss's prediction.
     """
     logits: jax.Array | None
     losses: jax.Array
@@ -1953,7 +1952,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         """Return `(statistics, aux, Prediction)` for `batch`, matching `loss` (with `train` toggling
         dropout). `logits` requests whole `[B, S, vocab]` scores; `terms` delegates head scoring
         (`chunked.HeadRead`); `ce_gate` applies a detached `TokenGate` to cross entropy before combining
-        per-pass or auxiliary terms; `correct` asks each target's top-1 correctness (`Prediction.correct`).
+        per-pass or auxiliary terms; `correct` asks its targets' top-1 correctness (`Prediction.correct`).
         Raises `TypeError` when the objective scores no token logits."""
         raise TypeError(f"{type(self).__name__} scores no token logits")
 
