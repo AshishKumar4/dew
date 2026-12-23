@@ -13,6 +13,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.categorical import TokenGate, entropy, label_logit, rescaled, target_loss
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
+from dew.nn.kernels.templates import hooks
 from dew.nn.precision import at_least_fp32, capped_logits
 from dew.nn.programs import narrower
 
@@ -20,8 +21,10 @@ from dew.nn.programs import narrower
 def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, columns,
                         precision: jax.lax.PrecisionLike, excluded, work, *, predict: bool,
                         unit_temp: bool, differentiable: bool = False):
-    """One vocabulary tile's logits (at least `work`) and row terms `(target, peak, mass, rest, best)`
-    with local argmax column in `[0, tile_w)`, reusing `linear_ce.head_terms` on plain bf16 GPU heads."""
+    """One vocabulary tile's logits and row terms `(target, peak, mass, rest, best)` with local argmax column
+    in `[0, tile_w)`: on plain bf16 GPU heads `linear_ce.head_terms`' row terms beside the tile as its product
+    rounds it (bf16), which each reader widens where it reads it, no widened copy of the tile held; at
+    least `work` otherwise."""
     from .chunked import _plain_bf16_head, _row_terms, _whole_logits, _widened, _without
 
     if not differentiable and unit_temp and _plain_bf16_head(precision, cap, excluded, 1.0, columns):
@@ -30,26 +33,29 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
         stored = linear_ce.head_terms(states, matrix, labels - first, best=predict)
         if stored is not None:
             _, peak, mass, rest, col, held = stored
-            logits = held.astype(work)
-            target = label_logit(logits, labels - first)
-            return logits, target, peak, mass, rest, ((peak, col) if predict and col is not None else None)
+            target = label_logit(held, labels - first).astype(work)
+            return held, target, peak, mass, rest, ((peak, col) if predict and col is not None else None)
     raw = _whole_logits(states, matrix, precision)
     logits = _without(capped_logits(columns.logits(_widened(raw)), cap), first, excluded)
     picked, _, top, (peak, mass, rest) = _row_terms(logits, predict, labels - first, picked=True)
     return logits, picked, peak, mass, rest, top
 
 
-def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, t_safe, s_p, s_m_t,
+def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, s_p, s_m_t,
                       t_p_safe, t_m_safe, tau, kl_work, valid_col, *, unit_temp: bool):
-    """Merge one vocabulary tile into the running shift-invariant forward KL accumulators."""
+    """Merge one vocabulary tile into the running shift-invariant forward KL accumulators, the student's and
+    the teacher's tiles (`own`, `theirs`) as their products hold them, each widened to `kl_work` where it is
+    read: the teacher's non-finite logits read as 0 and its columns past the vocabulary as -inf
+    (`_teacher_safe`) in the same pass, no widened copy of either tile held."""
     zero = jnp.zeros((), kl_work)
+    t_safe = _teacher_safe(theirs, valid_col, kl_work)
     if unit_temp:
-        s_k, t_k = own.astype(kl_work), t_safe.astype(kl_work)
+        s_k, t_k = own.astype(kl_work), t_safe
         st_p_t, st_m_t = s_p.astype(kl_work), s_m_t.astype(kl_work)
         tt_p_t, tt_m_t = t_p_safe.astype(kl_work), t_m_safe.astype(kl_work)
     else:
         s_k = own.astype(kl_work) / tau[:, None]
-        t_k = t_safe.astype(kl_work) / tau[:, None]
+        t_k = t_safe / tau[:, None]
         # Each tile's maxima held, as the rows' own (`chunked._online_softmax`): the merged terms are the same
         # at any shift, so no maximum's tangent enters to cancel against its sums'.
         st_p_t = jax.lax.stop_gradient(jnp.max(s_k, axis=-1))
@@ -76,6 +82,21 @@ def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, t_safe, s_
            + jnp.where(tt_m_t > 0, rescaled(tt_p_t, kl_tile + (dt2 - ds2) * tt_m_t, ntt_pk), zero))
     s_valid = s_k if valid_col is None else jnp.where(valid_col[None, :], s_k, zero)
     return nst_pk, nst_ms, ntt_pk, ntt_ms, nkl, s_sum + jnp.sum(s_valid, axis=-1)
+
+
+def _teacher_fin(theirs, valid_col) -> jax.Array:
+    """Whether each row of the teacher's tile is finite at every column it scores (`valid_col`'s, all where
+    None), read as the tile is held."""
+    finite = jnp.isfinite(theirs)
+    return jnp.all(finite if valid_col is None else finite | ~valid_col[None, :], axis=-1)
+
+
+def _teacher_safe(theirs, valid_col, dtype) -> jax.Array:
+    """The teacher's tile widened to `dtype`, its non-finite logits read as 0 and its columns past the
+    vocabulary (`valid_col` False) as -inf, which its exponentials read as none."""
+    wide = theirs.astype(dtype)
+    clean = jnp.where(jnp.isfinite(wide), wide, jnp.zeros((), dtype))
+    return clean if valid_col is None else jnp.where(valid_col[None, :], clean, jnp.asarray(-jnp.inf, dtype))
 
 
 def _distill_gate(gate: TokenGate, s_tgt, s_pk, s_ms, extra, slot: int, k_top: int, work):
@@ -295,11 +316,7 @@ def _distill_update_tok_summary(
     theirs, t_t, t_p, t_m_t, _, _ = _distill_tile_terms(
         t_h, t_mat, tile_labels, first_col, ref_cap, t_cols_tile, products[1], tile_excluded,
         t_work, predict=False, unit_temp=unit_temp, differentiable=differentiable)
-    tile_fin = (jnp.all(jnp.isfinite(theirs), axis=-1) if valid_col is None else
-                jnp.all(jnp.where(valid_col[None, :], jnp.isfinite(theirs), jnp.ones((), bool)), axis=-1))
-    t_clean = jnp.where(jnp.isfinite(theirs), theirs, jnp.zeros((), t_work))
-    t_safe = t_clean if valid_col is None else jnp.where(valid_col[None, :], t_clean,
-                                                         jnp.asarray(-jnp.inf, t_work))
+    tile_fin = _teacher_fin(theirs, valid_col)
     s_m_t = jnp.where(jnp.isfinite(s_p), s_m_t, jnp.zeros((), work))
     s_r_t = jnp.where(jnp.isfinite(s_p), s_r_t, jnp.zeros((), work))
     t_m_t = jnp.where(jnp.isfinite(t_p), t_m_t, jnp.zeros((), t_work))
@@ -311,7 +328,7 @@ def _distill_update_tok_summary(
     ns_rs = rescaled(s_pk, s_rs, ns_pk) + rescaled(s_p, s_r_t, ns_pk)
     nt_pk = jnp.maximum(t_pk, t_p_safe)
     nt_ms = rescaled(t_pk, t_ms, nt_pk) + rescaled(t_p_safe, t_m_safe, nt_pk)
-    kl_next = _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, t_safe, s_p, s_m_t,
+    kl_next = _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, s_p, s_m_t,
                                 t_p_safe, t_m_safe, tau_used, kl_work, valid_col, unit_temp=unit_temp)
     extra_out, extra_slot = list(extra), 0
     if predict:
@@ -324,11 +341,12 @@ def _distill_update_tok_summary(
     if use_top20:
         tile_top, _ = jax.lax.top_k(own, min(k_top, tile_w))
         extra_out[extra_slot] = jax.lax.top_k(
-            jnp.concatenate([extra_out[extra_slot], tile_top], axis=-1), k_top)[0]
+            jnp.concatenate([extra_out[extra_slot], tile_top.astype(work)], axis=-1), k_top)[0]
     elif use_full_ent:
+        wide = own.astype(work)
         s_p_ref = jnp.where(jnp.isfinite(s_p), s_p, jnp.zeros((), work))
-        s_diff = jnp.where(jnp.isneginf(own), jnp.zeros((), work), own - s_p_ref[:, None])
-        ent_t = jnp.sum(jnp.exp(own - s_p_ref[:, None]) * s_diff, axis=-1)
+        s_diff = jnp.where(jnp.isneginf(wide), jnp.zeros((), work), wide - s_p_ref[:, None])
+        ent_t = jnp.sum(jnp.exp(wide - s_p_ref[:, None]) * s_diff, axis=-1)
         e_d1 = jnp.where((s_ms > 0) & jnp.isfinite(s_pk), s_pk - ns_pk, jnp.zeros((), work))
         e_d2 = jnp.where((s_m_t > 0) & jnp.isfinite(s_p), s_p - ns_pk, jnp.zeros((), work))
         extra_out[extra_slot] = (
@@ -526,14 +544,42 @@ def _distill_kl_cotangent(own, t_h, t_mat, t_cols_tile, t_prec, ref_cap, first_c
     return _without(scale_div[:, None] * (p_s - q_t), first_col, tile_excluded, value=0.0)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ForwardKL(hooks.FieldHook):
+    """A student tile's logits' forward-KL cotangent at each element, `d_div / tau * (p_s - q_t)`, formed
+    beside its cross entropy's in its product's epilogue (`linear_ce.head_tile_gradients`' `beside`):
+    `logits` the student's as its bf16 product rounds them, the teacher's tile as its own product rounded it
+    (bf16), its non-finite logits read as 0 (`x * 0 == 0`, which a template's element program reads), a row
+    whose teacher tile held one reading the uniform `inv_vocab`; each row's peaks and masses the statistics
+    the forward kept, the student's tempered ones and tau beside them where `tempered`."""
+
+    inv_vocab: float
+    tempered: bool
+
+    def __call__(self, logits, theirs, s_peaks, s_masses, t_peaks, t_masses, finites, d_div,
+                 *tempered) -> jax.Array:
+        teacher = theirs.astype(jnp.float32)
+        teacher = jnp.where(teacher * 0.0 == 0.0, teacher, 0.0)
+        if self.tempered:
+            st_peaks, st_masses, tau = tempered
+            own = jnp.exp(logits / tau[:, None] - st_peaks[:, None]) / st_masses[:, None]
+            their = jnp.exp(teacher / tau[:, None] - t_peaks[:, None]) / t_masses[:, None]
+            scale = d_div / tau
+        else:
+            own = jnp.exp(logits - s_peaks[:, None]) / s_masses[:, None]
+            their = jnp.exp(teacher - t_peaks[:, None]) / t_masses[:, None]
+            scale = d_div
+        return scale[:, None] * (own - jnp.where(finites[:, None] > 0.5, their, self.inv_vocab))
+
+
 def _distill_bwd_vocab_tile(
     local_start, gradients, local_w: int, *, layout: _DistillLayout, table, ref_table,
     columns, ref_columns, table_dtype, table_live: bool, h_flat, w_flat, t_flat, r_flat, tau_flat,
     s_peaks, s_masses, s_rests, st_peaks, st_masses, tt_peaks, tt_masses, finites,
     d_loss, d_part, d_div, has_div: bool, cap, ref_cap, excluded,
-    s_prec, t_prec, s_gather, t_gather, s_op, t_op, work, t_work, kl_work, unit_temp: bool,
+    s_prec, t_prec, s_gather, t_gather, s_op, t_op, work, t_work, kl_work, unit_temp: bool, fused: bool,
 ):
-    from .chunked import _accumulate_vocab_tile_bwd, _scatter_axes
+    from .chunked import _accumulate_vocab_tile_bwd, _scatter_axes, _tile_logits
 
     s_tile, s_cols_tile = layout.slice_student(table, columns, local_start, local_w, s_gather)
     first_col, map_labels, tile_excluded, _ = layout.tile_coords(local_start, local_w, excluded)
@@ -554,6 +600,22 @@ def _distill_bwd_vocab_tile(
             layout.global_vocab, sp, sm, sl(st_peaks), sl(st_masses), sl(tt_peaks), sl(tt_masses),
             sl(finites), sl(d_div), sl(tau_flat), t_work, kl_work, unit_temp=unit_temp,
         ).astype(work)
+
+    def kl_beside(t_start, t_size) -> hooks.Hook:
+        # The fused head's KL beside its cross entropy (`_ForwardKL`): the teacher's tile its bf16 product's,
+        # as the forward's terms read it, each row's statistics an f32 row side.
+        assert t_mat is not None
+
+        def row(series) -> hooks.Side:
+            taken = jax.lax.dynamic_slice_in_dim(series, t_start, t_size, axis=0)
+            return hooks.Side(taken.astype(jnp.float32), ("rows",))
+
+        t_h = jax.lax.dynamic_slice_in_dim(r_flat, t_start, t_size).astype(t_op)
+        theirs = _tile_logits(t_h, t_mat.astype(t_op), t_prec).astype(jnp.bfloat16)
+        tempered = () if unit_temp else (row(st_peaks), row(st_masses), row(tau_flat))
+        return hooks.Hook(_ForwardKL(1.0 / layout.global_vocab, not unit_temp), (
+            hooks.Side(theirs, ("rows", "columns")), row(s_peaks), row(s_masses), row(tt_peaks),
+            row(tt_masses), row(finites), row(d_div), *tempered))
 
     write_table: Callable | None = None
     write_columns: Callable | None = None
@@ -587,7 +649,9 @@ def _distill_bwd_vocab_tile(
         d_loss=d_loss, d_partition=d_part, columns_tile=s_cols_tile, columns_template=columns,
         softcap=cap, precision=s_prec, temperature=1.0, excluded=tile_excluded, work=work, operands=s_op,
         count=layout.total_tokens, token_tile=layout.token_tile, first_col=first_col,
-        weights=w_flat, map_labels=map_labels, extra_cotangent=kl_cot if has_div else None,
+        weights=w_flat, map_labels=map_labels, fused=fused,
+        extra_cotangent=kl_cot if has_div and not fused else None,
+        beside=kl_beside if has_div and fused else None,
         scatter_table=scatter_table, scatter_columns=scatter_columns,
         write_table=write_table, write_columns=write_columns)
 
@@ -605,7 +669,16 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
                  saved, operands, cotangents, live):
     """Vocab-tiled, token-bounded distillation backward streaming shard-aligned table collectives into the
     local shard through `chunked._accumulate_vocab_tile_bwd`."""
-    from .chunked import _live, _operand_dtype, _over_tiles, _token_sum, running_sum, running_total
+    from .chunked import (
+        _fused_gradients,
+        _live,
+        _operand_dtype,
+        _over_tiles,
+        _plain_bf16_head,
+        _token_sum,
+        running_sum,
+        running_total,
+    )
 
     del predict, gate
     (hidden, table, targets, weights, _kept, temperatures, reference, excluded, cap,
@@ -635,6 +708,12 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     h_flat = layout.flatten(hidden, (hidden.shape[-1],))
     r_flat = layout.flatten(reference, (reference.shape[-1],))
     t_flat, w_flat, tau_flat = (layout.flatten(arr) for arr in (targets, weights, temperatures))
+    # Both heads plain bf16 ones (`chunked._fused_gradients`, the teacher's of no cap or column terms): the
+    # student's gradients through the template's products, the KL's cotangent formed beside the cross
+    # entropy's in its epilogue (`_ForwardKL`), no fp32 logits or cotangent of a tile held.
+    fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0,
+                              picked=False, group=vocab_group)
+             and _plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns))
     vocabulary = functools.partial(
         _distill_bwd_vocab_tile, layout=layout, table=table, ref_table=ref_table, columns=columns,
         ref_columns=ref_columns, table_dtype=table.dtype, table_live=table_live, h_flat=h_flat,
@@ -643,7 +722,7 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
         tt_peaks=tt_peaks, tt_masses=tt_masses, finites=finites, d_loss=d_loss, d_part=d_part,
         d_div=d_div, has_div=has_div, cap=cap, ref_cap=ref_cap, excluded=excluded, s_prec=s_prec,
         t_prec=t_prec, s_gather=s_gather, t_gather=t_gather, s_op=s_op, t_op=t_op, work=work,
-        t_work=t_work, kl_work=kl_work, unit_temp=unit_temp)
+        t_work=t_work, kl_work=kl_work, unit_temp=unit_temp, fused=fused)
     if layout.stream_mode == "teacher_sharded":
         d_table_shape = (layout.stream_group_size, layout.local_vocab, table.shape[1])
         d_cols_init = jax.tree.map(
