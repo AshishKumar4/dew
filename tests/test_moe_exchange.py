@@ -532,6 +532,33 @@ def test_a_spread_exchange_on_a_mixed_mesh_pads_once_and_lies_as_its_layout_plac
     assert output.sharding.is_equivalent_to(laid.sharding, 3), (output.sharding, laid.sharding)
 
 
+@pytest.mark.mesh(devices=8)
+def test_an_odd_batch_the_rules_place_on_another_axis_than_its_padded_rows_lies_as_they_place_it():
+    """A combined exchange on six devices (`MeshSpec(expert=2, explicit=("data",))`, its Explicit data axis
+    three, its Auto expert axis two) under a layout placing the batch on the expert axis, else the data axis,
+    the length whole: a batch of three, which the expert axis does not divide, the rules place on the data
+    axis, and its rows padded to four, which the data axis does not divide, on the expert axis, the map's
+    four; its loss and gradients the global dispatch's in float64 and its output placed on the data axis as
+    the global dispatch's lies (row 19573's review: the output placed on the data axis while it held the
+    four padded rows)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+
+    rules = (("activation_batch", "expert"), ("activation_batch", "data"), ("activation_length", None),
+             *(rule for rule in DEFAULT_RULES if rule[0] not in ("activation_batch", "activation_length")))
+    mesh = MeshSpec(expert=2, explicit=("data",)).build(jax.devices()[:6])  # Its data axis three.
+    with jax.enable_x64(new_val=True):
+        pairs, (output, laid), program = _exchanged_beside_global(mesh, P(), rules, (3, 16, 8))
+        for found, want, label in pairs:
+            assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
+    maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"]
+    taken = {var.aval.shape[0] for equation in maps for var in equation.invars
+             if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert maps and taken == {4}, taken
+    assert output.sharding.is_equivalent_to(laid.sharding, 3), (output.sharding, laid.sharding)
+
+
 @pytest.mark.mesh(devices=4)
 def test_an_exchange_whose_tokens_split_over_its_axis_by_their_length_pads_no_row():
     """One long row a layout splits over the experts' axis by its length (activation_length on the expert

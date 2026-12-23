@@ -675,17 +675,34 @@ class ExchangeRows(NamedTuple):
     held: int
 
     def back(self, projected: jax.Array, *, routed: bool) -> jax.Array:
-        """The map's output `projected`, the tokens' (each route's where `routed`), at the unpadded rows the
-        rules place (`outward`): placed so first, each shard's padding cut where it lies, then the padding
-        past the rows, so no Explicit split of the padded rows reaches the rows' own; as it is where the map
-        took the rows as given."""
+        """The map's output `projected`, the tokens' (each route's where `routed`), at the unpadded rows as
+        the rules place them (`outward`): rows laid where they lie placed so, each shard's padding cut there
+        (the rules place the rows as they did the padded ones, the two extents one); a padding past the rows
+        cut where a split legal at both extents places them (`_split_at_both`), then placed so, as the rules
+        may place the rows over other axes than the padded rows'; as it is where the map took the rows as
+        given."""
         if not self.spread and self.shards * self.held == self.rows:
             return projected
-        projected = placed_back(P(*self.outward[1], None) if routed else self.outward[0], projected)
-        if self.held != self.taken:
-            cut = projected.reshape(self.shards, self.held, *projected.shape[1:])[:, :self.taken]
-            projected = cut.reshape(self.shards * self.taken, *projected.shape[1:])
-        return projected[:self.rows]
+        outward = P(*self.outward[1], None) if routed else self.outward[0]
+        if self.shards * self.taken != self.rows:
+            return placed_back(outward, placed_back(_split_at_both(outward, projected.shape[0]),
+                                                    projected)[:self.rows])
+        projected = placed_back(outward, projected)
+        cut = projected.reshape(self.shards, self.held, *projected.shape[1:])[:, :self.taken]
+        return cut.reshape(self.rows, *projected.shape[1:])
+
+
+def _split_at_both(spec: P, extent: int) -> P:
+    """`spec` splitting rows it divides with its rows' leading axes kept in turn while they divide `extent`
+    too, the rest whole there: a split legal at both extents, which `spec` refines."""
+    mesh = jax.sharding.get_abstract_mesh()
+    leading, *rest = spec_partitions(spec, 1)
+    kept: list[str] = []
+    for axis in mesh_axes(leading):
+        if extent % (math.prod(mesh.shape[each] for each in kept) * mesh.shape[axis]):
+            break
+        kept.append(axis)
+    return P(tuple(kept) if len(kept) > 1 else next(iter(kept), None), *rest)
 
 
 def exchanged_rows(operands: Rows, positions: tuple[str, ...], axes: tuple[str, ...] | None,
