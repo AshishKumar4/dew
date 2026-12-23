@@ -589,7 +589,14 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     GPU for that GPU to run (`compiling.for_devices`: every tuned choice required from the autotune cache) is
     refused as untuned (`compiling.Untuned`) by the payload XLA's NotFound carries
     (`compiling.AUTOTUNE_CACHE_REQUIRED`), whatever its message says: matched by what XLA's messages said,
-    one dropped or reworded raised the compile's failure as any other."""
+    one dropped or reworded raised the compile's failure as any other. A program a pass collects over
+    shapes (`collecting`) while compiles read the run's picks alone (`compiling.picks_read`, a validation
+    warm beside a run's steps) meets it as a program to compile where it first runs: its result's shapes
+    answered, nothing kept, the program named; outside it, the refusal raised (row 19705)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.options import collecting, owned_program
     from dew.nn.kernels.templates import compiling
 
     lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
@@ -597,6 +604,15 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
     with compiling.for_devices(), pytest.raises(compiling.Untuned):
         compiling.xla_compiled(lowered, None)
+    program, mesh = owned_program(jnp.matmul), Mesh(compile_only_gpus("sm90", 1), ("x",))
+    placed = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
+              for shape in (lhs, rhs)]
+    with kc.compiling_for("sm90", mesh), compiling.for_devices(), collecting() as collected:
+        with compiling.picks_read() as deferred:
+            product = program(*placed)
+        assert (deferred, product.shape, collected.live) == ([program.called], (1000, 1032), {}), deferred
+        with pytest.raises(compiling.Untuned):
+            program(*placed)
 
 
 def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
