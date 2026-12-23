@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -228,52 +230,67 @@ def recurrence_bwd(q: jax.Array, k: jax.Array, v: jax.Array, dout: jax.Array,
         has_state_out=has_state_out, num_heads=num_heads, accurate=accurate, uses_pdl=uses_pdl)
 
 
+def _chunks(x: jax.Array, nchunks: int, work) -> jax.Array:
+    """`x` `[BH, T, ...]` in `work`, its tokens cut into `nchunks` chunks, `[BH, NC, C, ...]`."""
+    return x.astype(work).reshape(x.shape[0], nchunks, x.shape[1] // nchunks, *x.shape[2:])
+
+
+def _chunk_decays(g: jax.Array | None, decay: str, nchunks: int, work, leading: tuple[int, ...]) -> jax.Array:
+    """Each chunk's cumulative base-2 log decays `[BH, NC, C, 1]` a head's or `[BH, NC, C, Dk]` a key
+    dimension's (`g` `[BH, T]` or `[BH, T, Dk]`), zeros without a decay, `leading` `[BH, NC, C]`."""
+    if g is None or decay == "none":
+        return jnp.zeros((*leading, 1), work)
+    chunked = _chunks(g, nchunks, work)
+    return chunked[..., None] if decay == "per_head" else chunked
+
+
+def _causal_decays(gc: jax.Array) -> jax.Array:
+    """`2^(g_i - g_j)` of each chunk's pairs `[BH, NC, C, C, 1 | Dk]` where `j <= i`, else zero."""
+    rows = jnp.arange(gc.shape[2])
+    causal = (rows[:, None] >= rows[None, :])[..., None]
+    relative = gc[:, :, :, None, :] - gc[:, :, None, :, :]
+    return jnp.where(causal, jnp.exp2(jnp.where(causal, relative, 0)), 0)
+
+
 def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
                             has_state_out: bool, requested_chunk_size: int,
                             requested_value_block: int, accurate: bool,
                             uses_pdl: bool) -> tuple[jax.Array, ...]:
+    """`rime.recurrence_chunk_bwd_dq_dh`'s reverse carry of the state's adjoint over the chunks (rime-ptx
+    `chunk_bwd.rs`, fla's `chunk_gated_delta_rule_bwd_dhu`), from the last chunk: each chunk's adjoint of
+    the state it leaves `dH_{c+1}` (`[BH, NC, Dk, Dv]`), the first's entry adjoint `dH_0`, and the adjoint
+    of each token's corrected value `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's causal decayed
+    scores, `K_dec = K 2^(g_end - g)`), each chunk's carry `dH_c = 2^g_end dH_{c+1} + Q_dec^T dO`, less
+    `W^T dV_new` under the delta rule (`V_new = U - W H_c`); in at least fp32."""
     del requested_value_block, accurate, uses_pdl
     q, k, dout = operands[:3]
+    work = jnp.promote_types(q.dtype, jnp.float32)
     bh, seq, dk = q.shape
     dv = dout.shape[2]
-    chunk = requested_chunk_size if requested_chunk_size > 0 else 64
-    nchunks = seq // chunk
+    nchunks = seq // (requested_chunk_size if requested_chunk_size > 0 else 64)
     (w_wy, g_opt, dh_opt), _ = _take_optional(operands, 3, delta_rule, decay != "none", has_state_out)
-    g = g_opt.astype(jnp.float32) if g_opt is not None else None
-    dh_final = dh_opt.astype(jnp.float32) if dh_opt is not None else jnp.zeros((bh, dk, dv), jnp.float32)
-    qc = q.astype(jnp.float32).reshape(bh, nchunks, chunk, dk)
-    kc = k.astype(jnp.float32).reshape(bh, nchunks, chunk, dk)
-    doc = dout.astype(jnp.float32).reshape(bh, nchunks, chunk, dv)
-    wc = w_wy.astype(jnp.float32).reshape(bh, nchunks, chunk, dk) if w_wy is not None else jnp.zeros_like(kc)
-    gc = g.reshape(bh, nchunks, chunk, *g.shape[2:]) if g is not None else None
+    qc, kc, doc = (_chunks(x, nchunks, work) for x in (q, k, dout))
+    wc = _chunks(w_wy, nchunks, work) if w_wy is not None else jnp.zeros_like(kc)
+    gc = _chunk_decays(g_opt, decay, nchunks, work, qc.shape[:3])
+    scores = jnp.sum(qc[:, :, :, None, :] * kc[:, :, None, :, :] * _causal_decays(gc), axis=-1)
+    g_end = gc[:, :, -1]
+    k_dec = kc * jnp.exp2(g_end[:, :, None] - gc)
+    q_dec = qc * jnp.exp2(gc)
+    dh_final = dh_opt.astype(work) if dh_opt is not None else jnp.zeros((bh, dk, dv), work)
 
     def rev_chunk(dh: jax.Array, xs: tuple[jax.Array, ...]) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-        q_c, k_c, do_c, w_c, g_c = xs
-        dv_c = do_c
-        dh_prev = dh + jnp.einsum("btk,btv->bkv", q_c, do_c)
+        s_c, q_c, k_c, do_c, w_c, end = xs
+        dv_new = jnp.einsum("bij,biv->bjv", s_c, do_c) + jnp.einsum("bjk,bkv->bjv", k_c, dh)
+        dh_prev = dh * jnp.exp2(end)[:, :, None] + jnp.einsum("bik,biv->bkv", q_c, do_c)
         if delta_rule:
-            dh_prev = dh_prev - jnp.einsum("btk,btv->bkv", w_c, jnp.einsum("btk,bkv->btv", k_c, dh))
-        if decay == "per_head" and g is not None:
-            dh_prev = dh_prev * jnp.exp2(g_c[:, -1, None, None])
-        elif decay == "per_key_dim" and g is not None:
-            dh_prev = dh_prev * jnp.exp2(g_c[:, -1, :, None])
-        return dh_prev, (dh, dv_c)
+            dh_prev = dh_prev - jnp.einsum("bjk,bjv->bkv", w_c, dv_new)
+        return dh_prev, (dh, dv_new)
 
-    dummy_g = jnp.zeros((nchunks, bh, chunk), jnp.float32)
-    dh0, (dh_chunks, dv_chunks) = lax.scan(
-        rev_chunk,
-        dh_final,
-        (
-            jnp.flip(qc.swapaxes(0, 1), axis=0),
-            jnp.flip(kc.swapaxes(0, 1), axis=0),
-            jnp.flip(doc.swapaxes(0, 1), axis=0),
-            jnp.flip(wc.swapaxes(0, 1), axis=0),
-            jnp.flip(gc.swapaxes(0, 1), axis=0) if gc is not None else dummy_g,
-        ),
-    )
-    dh_chunks = jnp.flip(dh_chunks, axis=0).swapaxes(0, 1)
-    dv_out = jnp.flip(dv_chunks, axis=0).swapaxes(0, 1).reshape(bh, seq, dv).astype(dout.dtype)
-    return dh_chunks, dh0, dv_out
+    dh0, (dh_chunks, dv_chunks) = lax.scan(rev_chunk, dh_final, tuple(
+        jnp.flip(jnp.swapaxes(x, 0, 1), axis=0) for x in (scores, q_dec, k_dec, doc, wc, g_end)))
+    dh_chunks = jnp.swapaxes(jnp.flip(dh_chunks, axis=0), 0, 1)
+    dv_new = jnp.swapaxes(jnp.flip(dv_chunks, axis=0), 0, 1).reshape(bh, seq, dv).astype(dout.dtype)
+    return dh_chunks, dh0, dv_new
 
 
 def recurrence_chunk_bwd_dq_dh(
@@ -295,27 +312,38 @@ def recurrence_chunk_bwd_dq_dh(
 def _chunk_bwd_wy_key_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
                              requested_chunk_size: int, requested_value_block: int,
                              accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
+    """`rime.recurrence_chunk_bwd_wy_key`'s gradients a chunk at a time (rime-ptx `chunk_bwd.rs`, fla's
+    `chunk_bwd_dqkwg`), of the queries, keys, corrected values `V_new`, the output's cotangent, each chunk's
+    exit state `H_{c+1}` (the first entering a zero state), its adjoint and `dV_new` (`chunk_bwd_dq_dh`'s):
+    `dQ` and `dK` through the entry state and the chunk's causal decayed scores `dS = dO V_new^T`, `dW =
+    -dV_new H_c^T` under the delta rule, and the decay's `dG`, the gradient of the cumulative base-2 log
+    decay, `ln 2 (Q dQ - K dK)` with the chunk's end's term on its last row; in at least fp32."""
     del requested_chunk_size, requested_value_block, accurate, uses_pdl
-    q, k, v, dout, h_chunks, dh_chunks, dv_in = operands[:7]
-    g = operands[7].astype(jnp.float32) if decay != "none" else None
+    q, k, v_new, dout, h_chunks, dh_chunks, dv_new = operands[:7]
+    work = jnp.promote_types(q.dtype, jnp.float32)
     bh, seq, dk = q.shape
     nchunks = h_chunks.shape[1]
-    chunk = seq // nchunks
-    h_in = jnp.concatenate([jnp.zeros((bh, 1, dk, v.shape[2]), jnp.float32), h_chunks[:, :-1]], axis=1)
-    # Leading-term chunked dQ, dK, dW (exact through h_in/dh_chunks).
-    doc = dout.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2])
-    dq = jnp.einsum("bctv,bckv->bctk", doc, h_in).reshape(bh, seq, dk).astype(q.dtype)
-    vc = v.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2])
-    dk_out = jnp.einsum(
-        "bctv,bckv->bctk", vc, dh_chunks.astype(jnp.float32),
-    ).reshape(bh, seq, dk).astype(k.dtype)
-    dw = jnp.einsum(
-        "bctv,bckv->bctk", dv_in.astype(jnp.float32).reshape(bh, nchunks, chunk, v.shape[2]), h_in,
-    ).reshape(bh, seq, dk).astype(k.dtype)
-    if g is not None:
-        dg = jnp.zeros_like(g)
-        return (dq, dk_out, dw, dg) if delta_rule else (dq, dk_out, dg)
-    return (dq, dk_out, dw) if delta_rule else (dq, dk_out)
+    qc, kc, vc, doc, dvc = (_chunks(x, nchunks, work) for x in (q, k, v_new, dout, dv_new))
+    gc = _chunk_decays(operands[7] if decay != "none" else None, decay, nchunks, work, qc.shape[:3])
+    h_in = jnp.concatenate([jnp.zeros_like(h_chunks[:, :1]), h_chunks[:, :-1]], axis=1).astype(work)
+    dh = dh_chunks.astype(work)
+    g_end = gc[:, :, -1:]
+    within = _causal_decays(gc)
+    ds = jnp.einsum("bctv,bcsv->bcts", doc, vc)
+    dk_inter = jnp.einsum("bcsv,bckv->bcsk", vc, dh) * jnp.exp2(g_end - gc)
+    dq = (jnp.einsum("bctv,bckv->bctk", doc, h_in) * jnp.exp2(gc)
+          + jnp.sum(ds[..., None] * kc[:, :, None] * within, axis=3))
+    dk_out = dk_inter + jnp.sum(ds[..., None] * qc[:, :, :, None] * within, axis=2)
+    rets = [dq.reshape(bh, seq, dk).astype(q.dtype), dk_out.reshape(bh, seq, dk).astype(k.dtype)]
+    if delta_rule:
+        rets.append(-jnp.einsum("bctv,bckv->bctk", dvc, h_in).reshape(bh, seq, dk).astype(k.dtype))
+    if decay != "none":
+        end = jnp.sum(kc * dk_inter, axis=2) + jnp.sum(h_in * dh, axis=-1) * jnp.exp2(g_end[:, :, 0])
+        last = (jnp.arange(qc.shape[2]) == qc.shape[2] - 1)[:, None]
+        terms = qc * dq - kc * dk_out + jnp.where(last, end[:, :, None, :], 0)
+        dg = math.log(2.0) * (jnp.sum(terms, axis=-1) if decay == "per_head" else terms)
+        rets.append(dg.reshape(bh, seq, *dg.shape[3:]))
+    return tuple(rets)
 
 
 def recurrence_chunk_bwd_wy_key(*operands: jax.Array, decay: str = "per_head",
