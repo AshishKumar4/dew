@@ -123,13 +123,34 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
     miss, naming them (`refused_at_closest`), where a refusal on the price alone would refuse whenever the
     price erred, and the climb compiled every rung one after another (row 19633; row 16533: a large MoE step
     far past its devices' memory compiled every rung of its ladder for hours before it refused). A device
-    holds the decoder's arguments and not one tile of its logits."""
+    holds the decoder's arguments and not one tile of its logits. A tiny decoder over two devices, which
+    compile at XLA's effort O1, its split the search's, its devices holding half the temporaries of its least
+    place (recomputing everything, a row a microbatch): the closest place is asked once at the split it was
+    priced at, and once at each other options setting (row 19658: its walk compiled its further splits)."""
     from dew.training.planning import PlanRefused
 
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "one"))
     with pytest.raises(PlanRefused) as refused:
         planned(decoder(2**28), TEXT)
     refused_at_closest(refused.value)
+
+    def tiny(limit: int, remat: str | None = None, split: int | str = "auto") -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ,
+                                  **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
+        return Trainer(LMObjective(model, seq_len=SEQ, head_tile="whole"), optax.sgd(1e-2),
+                       key=jax.random.key(0), mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=limit)),
+                       split=split)
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "least"))
+    least = tiny(ROOMY, "full", len(HEAVY_TEXT["text"]) // 2)
+    need = need_ahead(least, HEAVY_TEXT)
+    held = least.plan["probes"][0]["argument"]
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "auto"))
+    with pytest.raises(PlanRefused) as auto:
+        planned(tiny((need + held) // 2), HEAVY_TEXT)
+    assert auto.value.probes[0].rung.get("pipelined"), auto.value.probes
+    refused_at_closest(auto.value)
 
 
 def refused_at_closest(refused) -> None:
@@ -146,7 +167,8 @@ def refused_at_closest(refused) -> None:
     twins = jump.get("defaults", [])
     last = asked[-1 - len(twins):]
     assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
-    assert [probe.rung for probe in last[1:]] == twins and not twins[0].get("pipelined"), (asked, jump)
+    assert [probe.rung for probe in last[1:]] == twins, (asked, jump)
+    assert not any(twin.get("pipelined") for twin in twins[:1]), (asked, jump)
     assert {probe.split for probe in last} == {jump["split"]}, (asked, jump)
 
 
