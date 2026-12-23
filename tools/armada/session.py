@@ -125,7 +125,11 @@ class Unplannable(SystemExit):
     """The planner's refusal of its commit's own source as it reads it: a mark it cannot read, a literal table
     of sites, a shared setup read in a test. The commit's red, never its machine's: it exits as SystemExit
     does, with its text, and a plan exits ci.py's PLAN_REFUSED with it, as no other exit of a planner does (a
-    collector killed, a read that failed)."""
+    collector killed, a read that failed). `line` is where in its file, for the slop lint (SLOP037)."""
+
+    def __init__(self, text: str, line: int = 1):
+        super().__init__(text)
+        self.line = line
 
 
 SHARED_SETUP = "shared_setup"
@@ -213,7 +217,7 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
                           f"parameter of its one literal parametrize list once, as pytest.param(..., "
                           f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of letters, "
                           f"digits, _ and -, which the plan reads from the source "
-                          f"(tools/armada/ci.py `sites`)")
+                          f"(tools/armada/ci.py `sites`)", unread[0])
     return found
 
 
@@ -240,14 +244,15 @@ def declared(tree: ast.Module, found: dict[str, tuple[str, dict[str, int], int]]
         entries = None
     if not isinstance(entries, dict):
         raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: a literal dict the plan reads from the "
-                          "source, {\"test[id]\": {\"seeds\": S, \"per_task\": P}}")
+                          "source, {\"test[id]\": {\"seeds\": S, \"per_task\": P}}", literal.lineno)
     for site, counts in entries.items():
         test, _, rest = str(site).partition("[")
         if not (isinstance(site, str) and isinstance(counts, dict) and set(counts) == {"seeds", "per_task"}
                 and test.startswith("test") and rest.endswith("]") and PARAM_ID.fullmatch(rest[:-1])
                 and site not in found and all(type(count) is int and count > 0 for count in counts.values())):
             raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: {site!r} is no `test[id]` of an id "
-                              "of letters, digits, _ and - with seeds and per_task alone, each above zero")
+                              "of letters, digits, _ and - with seeds and per_task alone, each above zero",
+                              literal.lineno)
         found[site] = ("check1_shards", counts, literal.lineno)
     for node in ast.walk(tree):
         if (isinstance(node, ast.Call) and ast.unparse(node.func).endswith("mark.check1_shards")
@@ -338,7 +343,7 @@ def marked_setups(name: str, text: str) -> dict[str, tuple[str, str | None]]:
                               f"decorator alone, once, as @pytest.mark.{SHARED_SETUP}(\"name\") of a literal "
                               "name, with at most by=\"<ASCII regular expression>\", a literal spelling no "
                               "\\N and no inline flag, which the plan reads from the source "
-                              "(tools/armada/session.py `shared_setups`)")
+                              "(tools/armada/session.py `shared_setups`)", node.lineno)
     return found
 
 
