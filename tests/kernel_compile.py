@@ -477,7 +477,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     try:
         with printing:
             key = record["lowered"] = _record_key(lowered, generation, mesh)
-            if (same := (earlier or {}).get(key)) is not None:
+            # A refused program's verdict is no build's but its own: another build compiles it afresh.
+            if (same := (earlier or {}).get(key)) is not None and not refused(same):
                 record.update({k: same[k] for k in ("binaries", "route", "thunks") if k in same},
                               same=same["name"])
                 return None
@@ -1037,7 +1038,7 @@ def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | No
     A cache hit has no independent compile to judge. Missing PTX and assembly errors also require
     the second build's own trace.
     """
-    if any(field in first for field in ("error", "shared")) or "lowered" not in first:
+    if any(field in first for field in ("error", "asked", "shared")) or "lowered" not in first:
         return None
     alike = []
     for found in certified:
