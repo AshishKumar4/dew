@@ -87,7 +87,7 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     ("loop.rule.sublayers", dataclasses.replace(READS, sublayers=True), {}),
     ("loop.rule.differential_attention", dataclasses.replace(READS, differential_attention=True), {}),
     ("loop.rule.memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
-    ("loop.rule.read_at", dataclasses.replace(READS, read_at=PassReads(2)), {}),
+    ("loop.rule.read_at", dataclasses.replace(READS, read_at=PassReads(3)), {}),
     ("loop.exit_gate", READS, {"exit_gate": True}),
     ("loop.horizon", READS, {"sampler": "spread", "horizon": 5}),
 ], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate",
