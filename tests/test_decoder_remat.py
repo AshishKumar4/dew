@@ -251,13 +251,25 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
 
 
 def _policy_cases() -> list[tuple[str, str, bool]]:
-    """Every named policy but `full` on a decoder that makes the values it names: one naming a recurrence's
-    (`RECURRENT`) on the hybrid of gated delta nets and attention, every other on the dense decoder, each
-    plain and scanned."""
-    named = {name: {*policy.save, *policy.offload, *policy.recompute}
-             for name, policy in REMAT_POLICIES.items() if name != "full"}
-    return [("hybrid" if values & RECURRENT else "dense", name, scan)
-            for name, values in named.items() for scan in (False, True)]
+    """The fewest named policies but `full` that keep, offload, recompute, and leave to the block's recompute
+    beside values they keep, each value a policy names so, in a plain stack and a scanned one: a policy's step
+    is its values' together. One naming a recurrence's (`RECURRENT`) runs on the hybrid of gated delta nets
+    and attention, every other on the dense decoder, so each decoder makes the values its policies name."""
+    held = {}
+    for name, policy in REMAT_POLICIES.items():
+        kept = {*policy.save, *policy.offload}
+        shape = "hybrid" if {*kept, *policy.recompute} & RECURRENT else "dense"
+        held[shape, name] = {(shape, way, value) for way in ("save", "offload", "recompute")
+                             for value in getattr(policy, way)}, kept
+    for (shape, _), (values, kept) in held.items():
+        named = {value for (other, _), (_, some) in held.items() if other == shape for value in some}
+        values |= {(shape, "replayed", value) for value in named - kept if kept}
+    cases, left = [], set().union(*(values for values, _ in held.values()))
+    while left:
+        shape, name = max(held, key=lambda case: len(held[case][0] & left))
+        left -= held[shape, name][0]
+        cases += [(shape, name, scan) for scan in (False, True)]
+    return cases
 
 
 POLICY_SEEDS = {"dense": 8, "hybrid": 32}
