@@ -645,8 +645,7 @@ class Decide(SavedRunTask, InItsForm):
     @property
     def declared(self) -> Layout:
         """The layout as the task was given it, its sharing as stated (`sharing`): what a run trained from
-        the task lays its rows out by under a data plan before they shared a state
-        (`DecisionObjective.stated`)."""
+        the task derives its own sharing from (`DecisionObjective.layout`), and a release of it states."""
         if not per_question(self.layout) or self.sharing is None:
             return self.layout
         return replace(self.layout, shared_state=self.sharing[0])

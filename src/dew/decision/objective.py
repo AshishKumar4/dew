@@ -423,8 +423,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         return crosses_alone(held.get("params", {}).get("backbone", {}))
 
     untraced: ClassVar[Mapping[str, str]] = {
-        "tokenizer": "it reaches a trace only as the windows its rows pack (`bounds`, of the cached "
-                     "`_shared_bounds`, which the key reads)",
+        "tokenizer": "it reaches a trace only as the windows its rows pack (`bounds`, cached, which "
+                     "the key reads)",
         "image_processor": "the processor its source's images are read by, which its data and saved task "
                            "read (`data`, `pipeline`) and no program its loss, draw or optimizer traces"}
 
@@ -453,7 +453,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                 head = head or model.head
                 context_encoder = context_encoder or (
                     model.context_encoder if model.context is None else model.context.encoder)
-                # The layout as the task was given it, which a plan before rows shared a state reads.
+                # The layout as the task was given it, whose sharing a training step derives for itself.
                 layout = layout or backbone.declared
                 tokenizer = tokenizer or backbone.tokenizer
                 specials = specials or backbone.specials
@@ -505,12 +505,12 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                 )
             layout = default_layout(module.causal, head.one_question)
         _read_context(self.model, layout)
-        # The layout as stated, and as a request's questions train over one copy of its state where the
-        # backbone and head read each question as its own row (`shared_for`), in a training step's form:
-        # the two a run reads its rows by, by its data plan's version (`layout`).
-        self.stated = layout
-        self._shared = (shared_for(layout, module, head, train=True, independent_walks=refinement is not None)
-                        if per_question(layout) else layout)
+        self.layout: Layout = (
+            shared_for(layout, module, head, train=True, independent_walks=refinement is not None)
+            if per_question(layout) else layout)
+        """The layout its rows are laid out by: a request's questions over one copy of its state where the
+        backbone and head read each question as its own row (`shared_for`), in a training step's form, else
+        the layout as it was stated."""
         self.tokenizer = tokenizer
         self.specials = specials or Specials.of(tokenizer)
         self.loss_rule = LogLoss() if loss is None else loss
@@ -616,25 +616,13 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         a question row's question."""
         return self.layout.spans_in_context
 
-    @property
-    def layout(self) -> Layout:
-        """The layout its rows are laid out by: a request's questions over one copy of its state where the
-        backbone and head read each question as its own row (`shared_for`), the layout as it was stated
-        otherwise."""
-        return self._shared
-
     @functools.cached_property
-    def _shared_bounds(self) -> Bounds:
-        return self.layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
-                                  self.context_window)
-
-    @property
     def bounds(self) -> Bounds:
         """The most rows, questions and options a window packs (`Layout.bounds`), of the layout its rows
-        are laid out by (`layout`),
-        at most `segments` rows; rows that carry a context, an example's or their schema, pack as any
-        do, each reading its own (`DecisionInputs.context_segments`)."""
-        return self._shared_bounds
+        are laid out by (`layout`), at most `segments` rows; rows that carry a context, an example's or
+        their schema, pack as any do, each reading its own (`DecisionInputs.context_segments`)."""
+        return self.layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
+                                  self.context_window)
 
     def _laid_out(self, batch: Batch) -> DecisionInputs:
         """`batch`'s windows laid out as the objective's training, evaluation and validation read them
@@ -998,12 +986,12 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def _fork_depth(self) -> int:
         """The longest chain of documents its batches hold (`fork_depth`), a chain past which a document
         reads nothing more."""
-        return fork_depth(self._shared)
+        return fork_depth(self.layout)
 
     @property
     def _joint_forks(self) -> bool:
         """Whether its batches' rows read their documents together, as siblings do (`joint`)."""
-        return joint(self._shared)
+        return joint(self.layout)
 
     def data(self, tokenizer: Tokenizer | None = None) -> ObjectiveData:
         """Fit rows before mixing, augment training layouts, and pack training
@@ -1013,11 +1001,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if tokenizer not in (None, self.tokenizer):
             raise ValueError("a decision objective lays its rows out with its own tokenizer; "
                              "pass tokenizer= when building it")
-        return self._data(self.layout, self.bounds)
-
-    def _data(self, layout: Layout, bounds: Bounds) -> ObjectiveData:
-        """`data` as `layout` lays rows out within `bounds`."""
-        grouped = bool(self.consistency)
+        layout, bounds, grouped = self.layout, self.bounds, bool(self.consistency)
         configured = self.model.context_reader
         training = ConfigureLayout(layout, self.tokenizer, self.specials, self.shuffle_options,
                                    self.none_of_the_above, train=True, context_length=self.context_length,
