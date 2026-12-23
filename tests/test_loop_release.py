@@ -1,0 +1,87 @@
+"""The residual-read loop checkpoint extension (`dew.interop.loop_release`): a decoder whose loop reads its
+layers' residuals by time released as its family's checkpoint plus its loop, read back as the looped
+decoder, and pushed whole by a weight push."""
+
+import dataclasses
+from pathlib import Path
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from flax.traverse_util import flatten_dict, unflatten_dict
+
+from dew.interop import Pretrained, loop_release
+from dew.interop.sources import load_shards
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads
+
+FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "qwen3-moe-tiny"
+
+READS = ResidualReads(1, TimeReads(3, anchor_shift=True), previous_weight=0.25, adapter_rank=2,
+                      memory_lanes=1, identity_keys=True, core_read=True, scaled=False)
+"""Residual reads the extension states, each of its optional parameters held: adapters, a memory lane, keys,
+a core read and the anchor shift."""
+
+
+def _looped(source: Pretrained, reads=READS, **loop) -> Pretrained:
+    """`source` looping its layers after the first three times under `reads`, each later pass's routers
+    keeping their own change, every loop parameter drawn and moved off its draw."""
+    layers = source.model.num_layers
+    model = source.model.clone(loop=Loop(3, step_norm=False, layers=(1, layers), rule=reads,
+                                         router_deltas=True, **loop))
+    looped = source.with_model(model, key=3)
+    params = flatten_dict(dict(looped.variables["params"]))
+    rng = np.random.default_rng(7)
+    moved = {path: (jnp.asarray(rng.normal(scale=0.05, size=np.shape(leaf)), jnp.asarray(leaf).dtype)
+                    if loop_release.own(path) else leaf) for path, leaf in params.items()}
+    return dataclasses.replace(looped, variables={**looped.variables, "params": unflatten_dict(moved)})
+
+
+def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
+    """A loaded decoder looped by residual reads saves as its family's release plus its loop (its section in
+    the config, its own parameters in float32 beside the decoder's weights); the release loads back as the
+    looped decoder, which exports the saved tensors byte for byte and scores as the decoder that saved it,
+    and a weight push's publication (`NCCLPush`'s) holds every one of the loop's tensors as saved."""
+    from dew.inference.rollouts import _published
+
+    looped = _looped(Pretrained.load(FIXTURE, dtype="float32"))
+    looped.save(tmp_path / "release")
+    saved = load_shards(tmp_path / "release")
+    own = loop_release.loop_tensors(saved, "model.")
+    assert any(name.endswith(".mlp.gate.pass_delta") for name in own)
+    assert any(name.startswith("model.loop_read_") for name in own)
+    assert all(np.asarray(saved[name]).dtype == np.float32 for name in own)
+
+    loaded = Pretrained.load(tmp_path / "release", dtype="float32")
+    assert loaded.model.loop == looped.model.loop
+    exported = loaded.export()
+    assert set(exported) == set(saved)
+    for name, tensor in saved.items():
+        np.testing.assert_array_equal(np.asarray(exported[name]).view(np.uint8),
+                                      np.asarray(tensor).view(np.uint8), err_msg=name)
+
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, looped.model.vocab_size, (2, 9)), jnp.int32)
+    np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
+                                  np.asarray(looped.model.apply(looped.variables, ids)))
+
+    pushed = _published(looped, looped.variables, jnp.dtype(jnp.float32)).export()
+    for name in own:
+        np.testing.assert_array_equal(np.asarray(pushed[name]).view(np.uint8),
+                                      np.asarray(saved[name]).view(np.uint8), err_msg=name)
+
+
+@pytest.mark.parametrize(("field", "reads", "loop"), [
+    ("step_gate", dataclasses.replace(READS, step_gate=True), {}),
+    ("sublayers", dataclasses.replace(READS, sublayers=True), {}),
+    ("differential_attention", dataclasses.replace(READS, differential_attention=True), {}),
+    ("memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
+    ("read_at", dataclasses.replace(READS, read_at=PassReads(2)), {}),
+    ("exit_gate", READS, {"exit_gate": True}),
+], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate"])
+def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(field, reads, loop):
+    """A residual-read loop the extension's section restates otherwise (a step gate, sublayer or differential
+    reads, more than one memory lane, reads by pass, or any other field its later passes compute by) is
+    refused at export, the field it would lose named, before a weight is converted."""
+    looped = _looped(Pretrained.load(FIXTURE, dtype="float32"), reads, **loop)
+    with pytest.raises(ValueError, match=field):
+        looped.export()

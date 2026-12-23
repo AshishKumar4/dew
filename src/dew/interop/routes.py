@@ -183,6 +183,9 @@ class RoutedSource(NamedTuple):
     route: SourceRoute
     language: decoder_parts.WrapperFields | None
     released: Mapping[str, object] | None
+    loop: Mapping[str, object] | None = None
+    """The residual-read loop its decoder's section states (`loop_release.section`), which the config
+    routed holds none of: its family reads the decoder the loop repeats; None where it states none."""
 
 
 def routed_source(config: Mapping[str, object], *, remote: Path | None,
@@ -194,6 +197,12 @@ def routed_source(config: Mapping[str, object], *, remote: Path | None,
     """Choose a route from the published config before downloading weights. `folders` supplies
     component configs and `inventory` the names needed to resolve quantized selection patterns.
     A text-only load derives its view after applying the requested depth and attention settings."""
+    from dew.interop import loop_release
+
+    # A residual-read loop stated beside its decoder's fields is the extension's (`loop_release`): the family
+    # routes the decoder it repeats.
+    loop = loop_release.decoder_section(config).get(loop_release.SECTION)
+    config = loop_release.without_section(config)
     # Verify the publication before deriving any runtime view. Keep its identity for lineage;
     # a modified view is a checkpoint of the registered family, not another verified release.
     original = config
@@ -229,7 +238,8 @@ def routed_source(config: Mapping[str, object], *, remote: Path | None,
     if isinstance(route, TorchRoute | DiffusionGemmaRoute):
         unread_overrides(overrides, "the transformers forward" if isinstance(route, TorchRoute)
                          else "a diffusion Gemma's text tower")
-    return RoutedSource(config, route, language, released)
+    return RoutedSource(config, route, language, released,
+                        None if loop is None else _records.record(loop, loop_release.SECTION))
 
 
 def _scopes(config: dict) -> list[dict]:
