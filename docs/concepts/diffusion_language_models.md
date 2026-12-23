@@ -1,8 +1,8 @@
 # Diffusion language models
 
-A diffusion language model writes a span of text by denoising it, all its positions at once, rather than one token after another. Dew trains masked diffusion models (MDLM's objective), runs LLaDA and Dream from their released weights, and runs and fine-tunes DiffusionGemma's block diffusion. The examples run on CPU at toy sizes and show how the calls work; [Language models](language_models.md) covers the autoregressive decoders, tokenizers and token files they share.
+A diffusion language model writes a span of text by denoising it, all its positions at once, rather than one token after another. Dew trains masked diffusion models (MDLM's objective), runs LLaDA and Dream from their released weights, and runs and fine-tunes DiffusionGemma's block diffusion. The examples run on a CPU in seconds; [Language models](language_models.md) covers the autoregressive decoders, tokenizers and token files they share.
 
-The masked example below trains on the same small corpus as that page's, written in the token-store layout. The examples after it read the tiny checkpoints under `tests/fixtures/hf` in a Dew repository checkout; the models are too small to say anything about language quality.
+The masked example below trains on the same small corpus as that page's, written in the token-store layout. The examples after it read the tiny checkpoints under `tests/fixtures/hf` in a Dew repository checkout.
 
 ```python
 import jax
