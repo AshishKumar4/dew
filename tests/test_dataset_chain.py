@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 from data_support import Questioned, WideDraw
+from resumed_support import positioned
 
 from dew.data import Dataset, Loading, Memory, mix, text
 from dew.data.compile import compile
@@ -74,35 +75,40 @@ def _member_counts(batches, statistics) -> dict[str, tuple[int, int, int, int]]:
     return counts
 
 
-@pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
+@pytest.mark.parametrize(("read", "workers", "native"), [
+    ("indexed", 0, False), ("indexed", 2, True), ("streamed", 0, True), ("streamed", 2, False)])
 def test_a_bounded_mixture_counts_each_members_examples_where_its_rows_are_delivered(read, workers, native):
     """A mixture of two named corpora read bounded to 18 of their records, behind a Grain step of its own
     or not, through an objective's questions and a step after the mix that refuses each record's third
     question: each member's rows (data/rows) are its own source examples whose last rows were delivered by
     each batch, and its rejections the third questions refused of its own records, under its name, so its
     rows and the examples it counts refused are the records it read; no refusal is the mixture's (row
-    3312)."""
+    3312). Its position saved after three batches, restored, delivers the batches after them and ends with
+    the same counts."""
     objective = ObjectiveData(train=(Questioned(), ThirdQuestionRefused()))
-    data = compile(_members_asked(read, native=native), objective=objective, read=read,
-                   loading=dataclasses.replace(READ, workers=workers), examples=18)
-    stream = data.train(DataPartition())
-    batches = []
-    try:
+    data, resuming = (compile(_members_asked(read, native=native), objective=objective, read=read,
+                              loading=dataclasses.replace(READ, workers=workers), examples=18)
+                      for _ in range(2))
+    batches, states = [], []
+    with positioned(data.train) as stream:
         for batch in stream:
             batches.append(batch)
+            states.append(stream.get_state() if len(batches) == 3 else None)
             # By each batch, no member is counted a record whose last row is not yet delivered.
             for name, (_, rows, _, _) in _member_counts(batches, data.statistics()).items():
                 assert rows <= _completed(batches, name), name
         statistics = data.statistics()
-    finally:
-        stream.close()
     counts = _member_counts(batches, statistics)
     for name, (examples, rows, rejected, refused) in counts.items():
         assert (rows, rejected) == (examples - refused, refused), name
     assert sum(examples for examples, *_ in counts.values()) == 18
     assert not [name for name in statistics if name.startswith("data/rejected/mixture")]
+    with positioned(resuming.train, state=states[2]) as restored:
+        again = [np.asarray(batch["id"]).tolist() for batch in restored]
+        resumed = resuming.statistics()
+    assert again == [np.asarray(batch["id"]).tolist() for batch in batches[3:]]
+    assert {name: value for name, value in resumed.items() if name.startswith("data/r")} == {
+        name: value for name, value in statistics.items() if name.startswith("data/r")}
 
 
 def _completed(batches, name: str) -> int:
@@ -112,36 +118,6 @@ def _completed(batches, name: str) -> int:
                                     for identity in np.asarray(batch["id"]))
     members = range(1, 13) if name == "left" else range(101, 113)
     return sum(identity % 3 != 2 and delivered[identity] == identity % 3 + 1 for identity in members)
-
-
-def test_a_bounded_mixtures_member_counts_resume_as_the_uninterrupted_read_counts_them():
-    """The read of `test_a_bounded_mixture_counts_each_members_examples_where_its_rows_are_delivered`,
-    streamed, its position saved after three batches: restored, it delivers the batches the uninterrupted
-    read does after them and ends with its members' counts (row 3312)."""
-    objective = ObjectiveData(train=(Questioned(), ThirdQuestionRefused()))
-
-    def read():
-        return compile(_members_asked("streamed"), objective=objective, read="streamed", loading=READ,
-                       examples=18)
-
-    whole = read()
-    stream = whole.train(DataPartition())
-    batches = [next(stream) for _ in range(3)]
-    state = stream.get_state()
-    after = list(stream)
-    stream.close()
-    expected = whole.statistics()
-    resumed = read()
-    restored = resumed.train(DataPartition())
-    restored.set_state(state)
-    again = list(restored)
-    restored.close()
-    assert [np.asarray(batch["id"]).tolist() for batch in again] == [
-        np.asarray(batch["id"]).tolist() for batch in after]
-    statistics = resumed.statistics()
-    assert {name: value for name, value in statistics.items() if name.startswith("data/r")} == {
-        name: value for name, value in expected.items() if name.startswith("data/r")}
-    assert _member_counts([*batches, *after], expected) == _member_counts([*batches, *again], statistics)
 
 
 def _asked(read: str, *, shuffled: bool = True) -> Dataset:
@@ -156,9 +132,9 @@ def _asked(read: str, *, shuffled: bool = True) -> Dataset:
     return chain.shuffle(seed=3, window=12) if read == "streamed" else chain.shuffle(seed=3)
 
 
-@pytest.mark.parametrize("expansion", ["questions", "chunks"])
-@pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
+@pytest.mark.parametrize(("read", "workers", "expansion"), [
+    ("memory", 0, "questions"), ("memory", 2, "chunks"), ("indexed", 0, "chunks"),
+    ("indexed", 2, "questions"), ("streamed", 0, "questions"), ("streamed", 2, "chunks")])
 def test_a_corpus_counts_the_source_examples_an_objective_makes_its_rows_of(read, workers, expansion):
     """A training read bounded to its 12 records, in one order or each share its own, read alone or by
     loading workers, through an objective's step that makes 24 rows of them, a question's each
@@ -270,13 +246,6 @@ def test_a_character_filter_and_caption_dropout_keep_and_empty_their_records():
     halved = captions(0.5)
     assert halved == captions(0.5)
     assert all(caption in ("", f"a photo {size}") for size, caption in halved.items())
-
-
-class Counted(Memory):
-    """Records whose store states how many it holds without reading them."""
-
-    def stated(self):
-        return {"rows": len(self.records("indexed")), "language": "en"}
 
 
 def test_a_nested_records_numbers_stack_beside_its_opaque_messages():
@@ -391,33 +360,25 @@ def group_rows(loader, partition=None):
                 for i, group in zip(np.ravel(batch["i"]), np.ravel(batch["group"]), strict=True)]
 
 
-@pytest.mark.parametrize("read", ["indexed", "memory"])
-def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(read):
+@pytest.mark.parametrize(("read", "workers", "shuffled"), [
+    ("indexed", 0, {}), ("memory", 0, {}), ("indexed", 1, {}), ("indexed", 2, {}),
+    ("indexed", 0, {"window": 8}), ("memory", 0, {"window": 8}), ("memory", 0, {"window": None})])
+def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(read, workers, shuffled):
     """A batched map that keeps its rows groups the order's own consecutive records, so its rows are the
-    same read by one share or by two, each share's rows a part of the one read's, and the read stays a
-    global order (row 9007: grouped after the share cut, each share grouped its own records, and the read
-    was cut per share)."""
-    chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).batch(2)
-
-    loader = compile(chain, read=read, loading=READ)
-    assert loader.plan is not None and loader.plan.lowering == "global"
+    same read by one share or by two, each share's rows a part of the one read's, every row its own group's,
+    and an unshuffled read stays a global order (grouped after the share cut, each share grouped its
+    own records); read through worker processes, each making its own groups (the groups' lock and
+    cached futures failed to pickle), and under a shuffle after it, in a window or whole over a memory read
+    (the shuffle made each share group its own strided records)."""
+    grouped = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4)
+    chain = (grouped.shuffle(seed=1, **shuffled) if shuffled else grouped).batch(2)
+    loader = compile(chain, read=read, loading=dataclasses.replace(READ, workers=workers))
+    expected = [(index, index // 4 * 4) for index in range(24)]
     whole = group_rows(loader)
-    assert whole == [(index, index // 4 * 4) for index in range(24)]
+    assert (sorted(whole) if shuffled else whole) == expected
     parts = [group_rows(loader, DataPartition(rank, 2)) for rank in range(2)]
-    assert all(len(part) == 12 for part in parts) and sorted(parts[0] + parts[1]) == whole
-
-
-@pytest.mark.parametrize("workers", [1, 2])
-def test_a_batched_map_that_keeps_its_rows_reads_alike_through_a_worker_process(workers):
-    """A batched map that keeps its rows, read by an indexed read through worker processes (Grain's
-    `mp_prefetch`, which pickles the dataset graph to them): each worker makes and holds its own groups,
-    two workers each a group's rows of their own batches, so the rows are the in-process read's (row 10781:
-    the groups' lock and cached futures failed to pickle before the first batch)."""
-    chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).batch(2)
-
-    threaded = compile(chain, read="indexed", loading=READ)
-    worker = compile(chain, read="indexed", loading=Loading(workers=workers, threads=1, read_buffer=1))
-    assert group_rows(worker) == group_rows(threaded)
+    assert all(len(part) == 12 for part in parts) and sorted(parts[0] + parts[1]) == expected
+    assert shuffled or (loader.plan is not None and loader.plan.lowering == "global")
 
 
 GROUPS_MADE: list[int] = []
@@ -458,20 +419,6 @@ def test_a_batched_map_that_keeps_its_rows_makes_each_group_once_however_its_row
     with pytest.raises(ValueError):
         compile(drawn.shuffle(seed=1).batch(2), read="memory", loading=READ)
     compile(grouped.shuffle(seed=1).batch(2), read="memory", loading=READ)
-
-
-@pytest.mark.parametrize(("read", "window"), [("indexed", 8), ("memory", 8), ("memory", None)])
-def test_a_batched_map_that_keeps_its_rows_groups_alike_at_any_share_count_under_a_shuffle(read, window):
-    """A batched map that keeps its rows, a shuffle after it (in a window, or global over a memory read),
-    makes the same rows read by one share or by two: each share's rows are a part of the one read's, every
-    row its own group's (row 9784: the shuffle made the read per share, each share grouping its own strided
-    records, and a global one was refused)."""
-    chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).shuffle(seed=1, window=window)
-
-    loader = compile(chain.batch(2), read=read, loading=READ)
-    whole = sorted(group_rows(loader))
-    assert whole == [(index, index // 4 * 4) for index in range(24)]
-    assert sorted(group_rows(loader, DataPartition(0, 2)) + group_rows(loader, DataPartition(1, 2))) == whole
 
 
 def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():

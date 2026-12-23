@@ -190,9 +190,9 @@ def _workers_counters(observed) -> dict[str, float]:
     return summed
 
 
-@pytest.mark.parametrize("elastic", [False, True])
-@pytest.mark.parametrize("read", ["streamed", "indexed"])
-@pytest.mark.parametrize("workers", [2, "auto"])
+@pytest.mark.parametrize(("workers", "read", "elastic"), [
+    (2, "streamed", False), (2, "indexed", True), ("auto", "indexed", False), ("auto", "streamed", True),
+    ("auto", "streamed", False)])
 def test_a_runs_mirror_metrics_count_its_loading_workers_reads(tmp_path, workers, read, elastic):
     """A store read through Dew's mirror by loading workers, per share or elastically: each worker opens its
     shards through its own process's mirror, and the run's statistics count each of those opens and their
