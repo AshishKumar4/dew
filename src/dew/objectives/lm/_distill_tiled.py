@@ -710,14 +710,15 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     h_flat = layout.flatten(hidden, (hidden.shape[-1],))
     r_flat = layout.flatten(reference, (reference.shape[-1],))
     t_flat, w_flat, tau_flat = (layout.flatten(arr) for arr in (targets, weights, temperatures))
-    # Both heads plain bf16 ones (`chunked._fused_gradients`, the teacher's of no cap or column terms): the
-    # student's gradients through the template's products, the KL's cotangent formed beside the cross
-    # entropy's in its epilogue in f32 (`_ForwardKL`), no fp32 logits or cotangent of a tile held, where the
-    # KL's arithmetic is f32: a wider temperature's (`kl_work`) keeps its own width off the template.
+    # A plain bf16 student head (`chunked._fused_gradients`): its gradients through the template's products,
+    # no fp32 logits or cotangent of a tile held. Where the KL is pulled back, its cotangent is formed beside
+    # the cross entropy's in the same epilogue in f32 (`_ForwardKL`), which takes a plain bf16 teacher head
+    # (no cap or column terms) and a KL whose arithmetic is f32: a wider temperature's (`kl_work`) keeps its
+    # own width off the template.
     fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0,
                               picked=False, group=vocab_group)
-             and _plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns)
-             and (not has_div or jnp.dtype(kl_work) == jnp.float32))
+             and (not has_div or (_plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns)
+                                  and jnp.dtype(kl_work) == jnp.float32)))
     vocabulary = functools.partial(
         _distill_bwd_vocab_tile, layout=layout, table=table, ref_table=ref_table, columns=columns,
         ref_columns=ref_columns, table_dtype=table.dtype, table_live=table_live, h_flat=h_flat,
