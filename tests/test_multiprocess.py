@@ -49,8 +49,8 @@ from dew.checkpoints import FROZEN_STORE
 pytestmark = pytest.mark.mesh
 
 
-# The simulated mesh the rest of the suite runs on, split among the processes.
-# tests/test_parallelism.py's tolerance for the same step on another topology.
+# The simulated mesh the rest of the suite runs on, split among the processes: the tolerance for the same
+# step on another topology.
 PARITY = {"rtol": 2e-4, "atol": 2e-5}
 
 

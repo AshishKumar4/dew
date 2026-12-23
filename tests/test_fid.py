@@ -10,7 +10,6 @@ sixteenth-width extractor committed under tests/fixtures/inception. The
 weights loader reads arrays alone, by a pinned digest.
 """
 
-from pathlib import Path
 
 import jax
 import numpy as np
@@ -22,18 +21,6 @@ from dew.eval import FID
 
 FLOWERS = "datasets/nkirschi/oxford-flowers@a37b1891609c0376fa81eced756e7863e1bd873b"
 """Oxford Flowers 102 as published Parquet on the Hub, at a pinned commit."""
-
-PYTORCH_FID = Path(__file__).resolve().parent / "fixtures" / "inception" / "pytorch_fid_reference.npz"
-
-
-def pytorch_fid_reference():
-    """pytorch-fid 0.3.0's features and FID on its published weights, written by
-    tools/pytorch_fid_reference.py: set "a" at 64x64 (upsampled to 299) and
-    set "b" scored at 400x400 (downsampled), with the arrays both sides read."""
-    reference = np.load(PYTORCH_FID)
-    upscale = int(reference["upscale_b"])
-    scored_b = np.repeat(np.repeat(reference["images_b"], upscale, axis=1), upscale, axis=2)
-    return reference, reference["images_a"], scored_b
 
 
 # pytorch-fid's BasicConv2d leaves by the names jax-fid's pickle gives them.

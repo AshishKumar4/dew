@@ -176,11 +176,5 @@ def write_gguf(
     writer.close()
 
 
-# Pinned: the bounds below are this commit's files.
-REPO, REVISION = "bartowski/SmolLM2-135M-Instruct-GGUF", "09816acd5d99df7be770d85ea30822623dab342c"
-
-
 # Gemma's and the MoE architectures' files: each written as llama.cpp's converter writes its source
 # (conversion/gemma.py, conversion/qwen.py, conversion/llama.py), and loaded against that source.
-
-

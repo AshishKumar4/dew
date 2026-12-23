@@ -46,16 +46,6 @@ def rounded(value, dtype=ml_dtypes.bfloat16) -> np.ndarray:
 THREE_EACH = np.full(8, 3)
 """Three rows for each of eight experts, the projections' equal routing."""
 
-def projection_draw(input_dtype, master, rows: int = 24, depth: int = 16, width: int = 16, stream: int = 271):
-    """A projection's drawn operands: tokens `[rows, depth]` in `input_dtype`, eight experts' matrices
-    `[8, depth, width]` in `master` and an fp32 cotangent `[rows, width]`."""
-    def draw(seed):
-        rng = np.random.default_rng([stream, seed])
-        return (jnp.asarray(rng.normal(size=(rows, depth)), input_dtype),
-                jnp.asarray(rng.normal(size=(8, depth, width)), master),
-                jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
-    return draw
-
 
 def shardings(mesh, rows: bool):
     kernels = NamedSharding(mesh, P('expert', 'fsdp', None) if rows else P('expert', None, 'fsdp'))
@@ -83,26 +73,6 @@ def float64_needs_a_backend_that_has_it(request):
     params = getattr(getattr(request.node, "callspec", None), "params", {})
     if jax.default_backend() == "tpu" and any(value is jnp.float64 for value in params.values()):
         pytest.skip("a TPU has no float64 arithmetic")
-
-
-ROUND_ONCE_FORWARD_KERNEL = np.zeros((8, 16, 8), np.float32)
-ROUND_ONCE_FORWARD_KERNEL[:, 0, :] = 1
-ROUND_ONCE_FORWARD_KERNEL[:, (1, 8), :] = 2**-8
-ROUND_ONCE_INPUT_KERNEL = np.zeros((8, 8, 16), np.float32)
-ROUND_ONCE_INPUT_KERNEL[:, :, 0] = 1
-ROUND_ONCE_INPUT_KERNEL[:, :, (1, 8)] = 2**-8
-
-
-def cases():
-    rng = np.random.default_rng(271)
-    yield 'random', rng.normal(size=(24, 16)).astype(np.float32), \
-        rng.normal(size=(8, 16, 16)).astype(np.float32), rng.normal(size=(24, 16)).astype(np.float32)
-    # 1 + 2^-8 + 2^-8 rounds to 1 in bf16 if either half is rounded first
-    # and to 1 + 2^-7 when the whole width is summed before rounding.
-    yield 'forward-round-once', np.ones((24, 16), np.float32), ROUND_ONCE_FORWARD_KERNEL, \
-        np.ones((24, 8), np.float32)
-    yield 'input-gradient-round-once', np.ones((24, 8), np.float32), ROUND_ONCE_INPUT_KERNEL, \
-        np.ones((24, 16), np.float32)
 
 
 def every_tile_of_the_grouped_kernels_holds_the_float64_gate(kernel, width, features):

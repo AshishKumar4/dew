@@ -8,7 +8,6 @@ import functools
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 
@@ -633,14 +632,6 @@ RUN_BATCH = 8
 splits it evenly."""
 
 
-def image_batches(batch):
-    def stream():
-        rng = np.random.RandomState(0)
-        while True:
-            yield {"image": rng.randint(0, 256, (batch, RES, RES, 3), np.uint8)}
-    return stream
-
-
 def diffusion_run(directory, batch=RUN_BATCH, **trainer):
     """The smallest unconditional diffusion run: a tiny DiT over 8-pixel
     images, one step, nothing written but the record."""
@@ -660,27 +651,6 @@ def diffusion_run(directory, batch=RUN_BATCH, **trainer):
                               objective=ObjectiveConfig(
                                   functools.partial(DiffusionObjective, guidance=None,
                                                     steps=2)))
-
-
-class Calls(nn.Module):
-    """A model whose call is `function` of its operands, for `Quantization.apply` to wrap."""
-
-    function: Callable[..., jax.Array]
-
-    def __call__(self, *operands):
-        return self.function(*operands)
-
-
-def _traced(block: nn.Module, chosen: list, target: str) -> list:
-    """What a module records into `chosen` as it traces (its init, then its apply) for the GPU generation
-    `target`: the kernels its calls chose."""
-    from dew.nn.kernels import generation
-
-    chosen.clear()
-    x = jnp.zeros((1, 8), jnp.bfloat16)
-    with generation.assumed(target):
-        jax.eval_shape(block.apply, jax.eval_shape(block.init, jax.random.key(0), x), x)
-    return list(chosen)
 
 
 def _whole_product_kernels() -> set[str]:
@@ -1004,5 +974,3 @@ def assert_step_moves_by_the_hosts_gradient():
 
     assert_as_exact(moved, gradient(jnp.float32), draw, "an int8 training step's gradient", seeds=HOST_SEEDS,
                     truth_fn=gradient(jnp.float64))
-
-

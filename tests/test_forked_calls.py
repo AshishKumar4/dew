@@ -170,15 +170,6 @@ def test_rows_over_forks_score_and_train_as_the_rows_laid_out_whole(kind):
 # ---------------------------------------------------------------- a cached call over a tree of candidates
 
 
-def cached(decoder, params, prompt, segments=None):
-    """`decoder`'s cache after `prompt` `[B, P]`, prefilled in one cached call, packed by `segments`."""
-    _, made = decoder.apply(params, prompt.shape[0], method=CausalTransformer.init_cache, mutable=["cache"])
-    laid = {} if segments is None else {"segment_ids": segments}
-    _, state = decoder.apply({**params, "cache": made["cache"]}, prompt, decode=True, mutable=["cache"],
-                             **laid)
-    return state["cache"]
-
-
 FORKED_ROWS, FORKED_LENGTH = 8, 2048
 """The forked recurrence's cost check's call: a decision window's rows at their length."""
 
@@ -896,6 +887,3 @@ def _check_forked_scan_preserves_trailing_shard(b300_shared) -> None:
     for idx, (got, want) in enumerate(zip(sh_grads, ref_grads, strict=True)):
         assert_rows_near(np.asarray(got).reshape(1, -1), np.asarray(want).reshape(1, -1),
                          f"forked gated_delta_net explicit (data, tensor) grad[{idx}]", scaled=1e-4)
-
-
-

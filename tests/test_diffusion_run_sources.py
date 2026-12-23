@@ -275,9 +275,6 @@ def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting
     np.testing.assert_array_equal(np.asarray(schedule.weight(times)), DRAWS[f"{family}/weighting"])
 
 
-SHIFTS = dict(np.load(FIXTURES / "flow" / "resolution_shift.npz"))
-
-
 @attending("xla")
 def test_a_pretrained_run_stores_its_pipelines_weights_in_the_dtype_it_names(pipelines):
     """The run's parameter dtype (`trainer.precision.dtypes.params`) is the storage the pipeline's

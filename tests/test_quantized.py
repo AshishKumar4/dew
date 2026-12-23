@@ -20,8 +20,6 @@ import pytest
 
 from dew.interop.codecs import dequantize_fp8_blocks, quantize_fp8_blocks
 
-FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hf" / "deepseek-v3-tiny"
-
 FP8 = ml_dtypes.float8_e4m3fn
 
 
@@ -50,12 +48,6 @@ def deepgemm():
         return dict(loaded)
 
 
-def expanded(scale_inv, shape, block):
-    """A block scale grid stretched over the elements each scale covers."""
-    grid = np.repeat(np.repeat(scale_inv, block, axis=0), block, axis=1)
-    return grid[:shape[0], :shape[1]]
-
-
 # --------------------------------------------------------------------------
 # The encoder
 # --------------------------------------------------------------------------
@@ -82,27 +74,8 @@ def test_the_encoder_writes_the_upstream_casts_bytes(case, ue8m0):
 
 
 # --------------------------------------------------------------------------
-# A trained source, back out in the format it came in
-# --------------------------------------------------------------------------
-
-
-def source_tensors(loaded, variables):
-    """The dict `Pretrained.save` assembles from the source layouts: source
-    names in source orientation, which is where a packer meets an export."""
-    mode = loaded.model.layer_scalar
-    return {**loaded.retained_tensors,
-            **{layout.name: layout.export(variables, mode) for layout in loaded.weight_layouts}}
-
-
-# --------------------------------------------------------------------------
 # The real checkpoint
 # --------------------------------------------------------------------------
 
-REPO = "deepseek-ai/DeepSeek-V3"
-SHARD = "model-00001-of-000163.safetensors"
 # [576, 7168] with a [5, 56] scale: the one projection of the model whose
 # rows do not fill their last block.
-
-SOURCES = (("deepseek-ai/DeepSeek-V3", None), ("deepseek-ai/DeepSeek-V3.2-Exp", "ue8m0"))
-"""The two released formats, and the `scale_fmt` each config declares. Layer
-zero's kv_a_proj lives in the first shard of both."""

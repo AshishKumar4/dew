@@ -14,15 +14,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import linen as nn
 from model_support import TINY_DECODER
-from sharded import assert_sharded
-from token_support import repeated_token_batch, write_token_corpus
+from token_support import repeated_token_batch
 
 from dew.distributed.batches import shard_batch
 from dew.mesh import TENSOR_AXIS
-from dew.nn.sharding import Link, boxed
-from dew.objectives.base import Step
+from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.registry import models
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -44,11 +41,6 @@ TINY_SHARD = 256
 def tiny(**overrides):
     return models.build("causal_transformer", **{"vocab_size": VOCAB, **TINY_DECODER, "num_kv_heads": 2,
                                                  **overrides})
-
-
-DELTA = {"class": "gated_delta_net", "fields": {
-    "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 8,
-    "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}}
 
 
 def test_fsdp_beside_tensor_computes_each_matmul_of_the_step_once():
@@ -106,91 +98,8 @@ def test_tensor_parallelism_computes_latent_attentions_down_projections_once():
     assert flops(MeshSpec(tensor=4), jax.devices()[:4]) == one
 
 
-LENGTH = 20
-"""One row a device of 20 positions, as a long run puts one."""
-
-
-def stepped(mesh: MeshSpec, devices: int, **hybrid):
-    """One SGD step of an untied tiny decoder on `mesh` over `devices`
-    devices: its parameters' shardings, the compiled step's HLO, and the
-    loss and trained parameters, the parameters on their stored layers
-    (`Trainer.stored`: a one-stage scan's step holds its runs stacked). SGD
-    moves each parameter by its gradient alone, where adam's normalized step
-    turns a near-zero gradient's last bits into a visible move."""
-    batch = {"text": np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)}
-    model = tiny(max_seq_len=LENGTH, tie_embeddings=False, **hybrid)
-    trainer = Trainer(LMObjective(model, LENGTH), optax.sgd(1e-2), key=jax.random.key(0), mesh=mesh,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), checkpoints=None,
-                      tracker=None)
-    trainer.device_mesh = mesh.build(jax.devices()[:devices])
-    state, _, _ = trainer.place()
-    placed = shard_batch(trainer.device_mesh, batch)
-    trained, loss, *_ = trainer.compile(state, placed)(state, placed)
-    stored = trainer.stored(trained).variables["params"]
-    return (jax.tree.map(lambda leaf: leaf.sharding, stored), trainer.executable.as_text(),
-            jax.device_get((loss, stored)))
-
-
-def token_windows(directory):
-    """Eight-row batches of windows over a token file, a stream fit
-    checkpoints and resumes."""
-    from dew.data import Loading, presets
-    from dew.data.compile import compile
-    from dew.data.sources.tokens import TokenFiles
-
-    tokens = np.arange(400) * 7 % VOCAB
-    corpus = write_token_corpus(directory, tokens, tokens, vocab_size=VOCAB)
-    train = TokenFiles(corpus.train).shuffle(7).repeat().pipe(presets.token_windows, seq_len=LENGTH,
-                                                               stride=1, batch=8)
-    held = TokenFiles(corpus.val).pipe(presets.token_windows, seq_len=LENGTH, stride=1, batch=8, records=32)
-    return compile(train, validation=held, read="memory", seed=7,
-                   loading=Loading(workers=0, threads=1, read_buffer=1))
-
-
-class Named(nn.Module):
-    """A two-layer map whose trainable second layer is named as the frozen collection is."""
-
-    @nn.compact
-    def __call__(self, x):
-        from dew.batch import FROZEN
-        from dew.nn.dense import Dense
-
-        return Dense(16, name=FROZEN)(jax.nn.relu(Dense(64, name="hidden")(x)))
-
-
 def token_batches():
     return repeated_token_batch(VOCAB, BATCH, SEQ_LEN + 1)
-
-
-def one_step(spec):
-    """One step's loss and gradients under `spec`: the parameters one seed
-    initialises, placed by the default rules, and one batch of the fixture.
-
-    The step is the trainer's inner call without the optimizer: what the
-    default rules place is the only thing `spec` changes between two runs of
-    it, so a gradient that moved means the collectives GSPMD derived from the
-    tensor axis are not the ones the rules meant.
-    """
-    mesh = spec.build()
-    objective = LMObjective(tiny(), SEQ_LEN)
-    initial = nn.unbox(objective.init(jax.random.key(0)))
-    with boxed(objective.parameter_axes):
-        placed = jax.device_put(initial, Layout(min_shard=TINY_SHARD).shardings(mesh, initial))
-    assert_sharded(placed["params"], mesh)
-    batch = shard_batch(mesh, next(token_batches()))
-
-    @jax.jit
-    def step(trainable):
-        def loss_fn(inner):
-            return objective.scalar_loss({**placed, "params": inner}, batch,
-                               Step(step=jnp.zeros((), jnp.int32),
-                                    key=jax.random.key(1), ema=None))
-
-        return jax.value_and_grad(loss_fn, has_aux=True)(trainable)
-
-    with jax.set_mesh(mesh):
-        (loss, _), grads = step(placed["params"])
-    return float(loss), grads
 
 
 @pytest.mark.parametrize(("axes", "experts", "split"), [

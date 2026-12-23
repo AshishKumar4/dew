@@ -562,11 +562,6 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
                     f"packed window: {arm}", seeds=seeds, truth_fn=truth, terms=terms)
 
 
-PACKED_SEEDS = 256
-"""Check 1's declared seeds for the packed charges against each example's alone, a draw a model's
-variables, sized paired by `seeds_for` on armada."""
-
-
 def test_a_packed_decision_run_main_saved_resumes_exactly():
     """A packed decision read main saved at ecb9577e7, one budget of windows in, resumes exactly and reads
     the windows a read of the same chain reads after its first: who lays a window out is the decision's own

@@ -13,11 +13,6 @@ import pytest
 
 from dew.rl.flight import GateRace, Racing
 
-LOW, HIGH, TOP = 1.0, 15.0, 20.0
-"""A chain's heights in metres: its gates stay between LOW and HIGH, a crowded one lifted up to TOP."""
-ACROSS, HEIGHT, LIFT = 3.0, 2.5, 3.0
-"""A gate crowds a later one within ACROSS metres across and HEIGHT in height, which climbs LIFT above it."""
-
 
 def test_a_races_programs_compile_under_the_options_the_run_holds_open():
     """A race compiles its programs through Dew's compile point, so under an option the run holds open
@@ -29,5 +24,3 @@ def test_a_races_programs_compile_under_the_options_the_run_holds_open():
         race = GateRace(None, Racing(), views=("state", "passed"), count=4)
         with pytest.raises(jax.errors.JaxRuntimeError):
             race.reset(0)
-
-

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import COMPILES_ON_CPU, INTERPRETS, here, lowers, on_the_host
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers, on_the_host
 from jax.sharding import Mesh
 from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32
@@ -24,7 +24,6 @@ from dew.nn.kernels import (
     grouped_cutlass,
     grouped_launch,
     grouped_matmul,
-    targets,
     tuning,
 )
 from dew.nn.kernels.templates import refusals
@@ -1492,18 +1491,6 @@ def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
         pickle.dumps(hook)
 
 
-UNSEEN = {
-    "ampere-class": targets.GpuTarget("sm80", "Unmeasured Ampere-class GPU", shared_limit=99 * 1024,
-                                         multiprocessors=46, clock_hz=1.4e9, memory_bandwidth=0.45e12,
-                                         host_links={}),
-    "hopper-class": targets.GpuTarget("sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024,
-                                         multiprocessors=78, clock_hz=1.6e9, memory_bandwidth=2.4e12,
-                                         host_links={}),
-}
-"""GPUs no row measured, unlike the measured parts: fewer multiprocessors than an A100 with an sm86's
-smaller block; fewer multiprocessors, a smaller block and another L2 bandwidth than an H100."""
-
-
 @INTERPRETS
 def test_a_tile_of_192_columns_stages_every_column_it_writes():
     """A consumer stages its bf16 output in chunks of at most 128 columns that divide its tile: a 192-column
@@ -1548,15 +1535,6 @@ def test_a_tile_of_192_columns_stages_every_column_it_writes():
         assert allocations.parts_staged(pricing.family_of(pinned, jnp.bfloat16, target), pinned, jnp.bfloat16,
                                         plain=True) is not None, pinned
         assert launch.legal(down, pinned, target), pinned
-
-
-HERE = here()
-
-
-def ampere(generation_name: str = "sm80"):
-    """The assumed device an mma.sync test runs on: the process's own Ampere-class GPU, else
-    `generation_name`'s, which a CPU interprets."""
-    return generation.assumed(generation_name if HERE == "cpu" else None)
 
 
 @pytest.mark.mesh(devices=8)

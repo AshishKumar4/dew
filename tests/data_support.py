@@ -9,19 +9,7 @@ import itertools
 import grain.python as grain
 import numpy as np
 
-from dew.data import Memory, images
-
-
-@dataclasses.dataclass(frozen=True)
-class Logged(Memory):
-    """Records in memory that log each read a run takes of them."""
-
-    reads: list = dataclasses.field(default_factory=list, compare=False)
-
-    def records(self, read):
-        self.reads.append(read)
-        return super().records(read)
-
+from dew.data import images
 
 CAPTION_TEMPLATES = ("a photo of a {}", "a photo of a {} flower", "This is a photo of a {}")
 """More than one, so a test can see which the record's rng drew."""
@@ -48,15 +36,6 @@ class Questioned:
                      for question in range(int(element["id"]) % 3 + 1))
 
 
-class Twice:
-    """An objective's expansion of each record, or packed window, into two rows of it (`FlatMap.examples`)."""
-
-    identity = "twice@1"
-
-    def flat_map(self, element):
-        return (element, element)
-
-
 @dataclasses.dataclass(frozen=True)
 class Keeps:
     """Rejects a record whose id is a multiple of `every`, permanently: a record steps cannot make."""
@@ -69,19 +48,6 @@ class Keeps:
         from dew.data.pipeline import Rejected
 
         return Rejected("unkept") if int(row["id"]) % self.every == 0 else row
-
-
-class _Passing(grain.RandomMapTransform):
-    """A random step that keeps each record as it is."""
-
-    def random_map(self, element, rng):
-        return element
-
-
-def jittered(metadata):
-    """A random step configured for the run (`Configured(jittered, ..., random=True)`), which binds to a
-    random map (`RandomMap`) that keeps each record."""
-    return _Passing()
 
 
 @dataclasses.dataclass(frozen=True)

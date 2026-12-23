@@ -30,28 +30,10 @@ from dew.training import MeshSpec
 
 EXCHANGES = {"all_to_all": exchanged_heads_attention, "all_gather": gathered_keys_attention}
 
-VOCAB = 64
-SEQ_LEN = 16
-BATCH = 8
-SPLIT = MeshSpec(fsdp=4, sequence=2)
-
-
-# --------------------------------------------------------------------------
-# The striped order
-# --------------------------------------------------------------------------
-
 
 # --------------------------------------------------------------------------
 # The attention seam
 # --------------------------------------------------------------------------
-
-
-def heads(key, kv_heads):
-    q_key, k_key, v_key = jax.random.split(key, 3)
-    query = jax.random.normal(q_key, (BATCH, SEQ_LEN, 4, 8), jnp.float32)
-    key_ = jax.random.normal(k_key, (BATCH, SEQ_LEN, kv_heads, 8), jnp.float32)
-    value = jax.random.normal(v_key, (BATCH, SEQ_LEN, kv_heads, 8), jnp.float32)
-    return query, key_, value
 
 
 def through(exchange, query, key, value, *, implementation="reference", **call):
@@ -68,21 +50,6 @@ def through(exchange, query, key, value, *, implementation="reference", **call):
         key_value_seq_lengths=call.get("key_value_seq_lengths"),
         dropout_rate=call.get("dropout_rate", 0.0),
         dropout_seed=None if rng is None else template.dropout_seed(rng))
-
-
-# Heads split over tensor then sequence (2x2), and four sequence shards over
-# two key heads, which the exchange repeats to four and no further.
-def _variables(jaxpr) -> list:
-    """Every variable `jaxpr` and the programs it holds define."""
-    found = []
-    for equation in jaxpr.eqns:
-        found.extend(equation.outvars)
-        for value in equation.params.values():
-            for inner in (value if isinstance(value, (tuple, list)) else (value,)):
-                held = getattr(inner, "jaxpr", inner)
-                if hasattr(held, "eqns"):
-                    found.extend(_variables(held))
-    return found
 
 
 def cudnn_runs_inside_either_exchange(exchange, causal):
@@ -117,13 +84,3 @@ def cudnn_runs_inside_either_exchange(exchange, causal):
     assert_as_exact(as_given(on_the_pair), jax.jit(with_gradients(whole("cudnn"))), draw,
                     f"cudnn inside the {exchange}", seeds=FEWEST_SEEDS,
                     truth_fn=with_gradients(whole("reference")))
-
-
-# --------------------------------------------------------------------------
-# The model, through the trainer
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
-# Mamba-2: the conv and the scan split over the sequence axis
-# --------------------------------------------------------------------------

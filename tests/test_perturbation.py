@@ -21,7 +21,6 @@ import numpy as np
 import optax
 from flax import linen as nn
 from model_support import parameter_loss
-from scipy import stats
 
 from dew.batch import FROZEN
 from dew.data import Memory
@@ -31,21 +30,14 @@ from dew.nn.vision import GemmaProjector, SiglipVision
 from dew.objectives.base import Step
 from dew.objectives.lm import IndexerTraining, LMObjective
 from dew.objectives.perturbation import NodePerturbation
-from dew.objectives.supervised import Supervised
 from dew.training import Layout, Trainer, TrainerAdvanced
 
 LAYOUT = Layout(min_shard=1, tolerance=1.0)
-ESTIMATES = 256
-"""Independent steps' estimates a test of the estimator's expectation averages."""
 
 
 def squared(outputs, batch):
     """Each example's squared error against its target, averaged over any axes between."""
     return jnp.sum(jnp.square(outputs.astype(jnp.float32) - batch["y"]), -1)
-
-
-class Forward(NodePerturbation, Supervised):
-    """`Supervised` trained by node perturbation."""
 
 
 @jax.custom_vjp
@@ -64,75 +56,11 @@ def _backward(_, cotangent):
 forward_only.defvjp(_refused, _backward)
 
 
-class Linear(nn.Module):
-    """Two Dense layers with no nonlinearity between them, and a scale no Dense holds, computed in
-    `dtype`; with `refuse_backward`, a model whose derivative raises."""
-
-    refuse_backward: bool = False
-    dtype: jnp.dtype | None = None
-
-    @nn.compact
-    def __call__(self, x):
-        hidden = nn.Dense(4, dtype=self.dtype)(x)
-        out = nn.Dense(2, dtype=self.dtype)(hidden) * self.param("scale", nn.initializers.ones, ())
-        return forward_only(out) if self.refuse_backward else out
-
-
-class General(nn.Module):
-    """Two DenseGeneral layers: the first contracts the input axes `axis` names, which need be neither
-    trailing nor in order, the second the rest, and a scale no layer holds."""
-
-    axis: tuple[int, ...] | range
-
-    @nn.compact
-    def __call__(self, x):
-        first = nn.DenseGeneral(4, axis=self.axis)(x)
-        rest = tuple(range(-first.ndim + 1, 0))
-        return nn.DenseGeneral(2, axis=rest)(first) * self.param("scale", nn.initializers.ones, ())
-
-
-SITES = {
-    "dense": (Linear, (3,), ("Dense_0", "Dense_1")),
-    "bfloat16-sites": (lambda: Linear(dtype=jnp.bfloat16), (3,), ("Dense_0", "Dense_1")),
-    "trailing-general": (lambda: General(axis=(-2, -1)), (3, 5), ("DenseGeneral_0", "DenseGeneral_1")),
-    "inner-axis-general": (lambda: General(axis=(1,)), (3, 5, 2), ("DenseGeneral_0", "DenseGeneral_1")),
-    "reordered-general": (lambda: General(axis=(3, 1)), (3, 5, 2), ("DenseGeneral_0", "DenseGeneral_1")),
-    # An axis Flax takes as any sequence of ints (`_canonicalize_tuple`), a range among them.
-    "range-general": (lambda: General(axis=range(1, 3)), (3, 5, 2), ("DenseGeneral_0", "DenseGeneral_1")),
-}
-"""Each model the expectation test estimates, its per-example input shape and its dense layers."""
-
-
-def rows(sample: tuple[int, ...], seed: int = 0, count: int = 16) -> dict[str, np.ndarray]:
-    """`count` examples of `sample`'s shape and a target of two features each."""
-    generator = np.random.default_rng([0x50, seed])
-    x = generator.normal(size=(count, *sample)).astype(np.float32)
-    return {"x": x, "y": generator.normal(size=(count, 2)).astype(np.float32)}
-
-
 def gradient(objective, variables, batch, key) -> dict:
     """The derivative of the objective's reduced loss in its trained parameters, as the trainer asks for
     it of one microbatch (`parameter_loss`): the estimate, for a perturbing objective."""
     return jax.grad(parameter_loss(objective, variables, batch, Step(jnp.asarray(0), key, None)))(
         variables["params"])
-
-
-def estimated(objective, variables, batch) -> dict:
-    """`ESTIMATES` independent steps' estimates, stacked on a leading axis."""
-    keys = jax.random.split(jax.random.key(1), ESTIMATES)
-    return jax.vmap(jax.jit(lambda key: gradient(objective, variables, batch, key)))(keys)
-
-
-def rejected(drawn, exact) -> float:
-    """The least p-value of Student's one-sample t-test of the draws against `exact`, coordinate by
-    coordinate: a correct estimator's falls below one in a billion in no coordinate. A coordinate every
-    draw leaves at one value, an embedding's row no id reads, is that value exactly, or rejected outright."""
-    drawn, exact = np.asarray(drawn, np.float64), np.asarray(exact, np.float64)
-    constant = np.all(drawn == drawn[0], axis=0)
-    if not np.array_equal(drawn[0][constant], exact[constant]):
-        return 0.0
-    varying = ~constant
-    return float(stats.ttest_1samp(drawn[:, varying], exact[varying]).pvalue.min()) if varying.any() else 1.0
 
 
 class ForwardLM(NodePerturbation, LMObjective):
@@ -193,29 +121,6 @@ def test_an_indexer_warmup_trains_its_indexer_alone_without_backpropagation():
     for kept, *others in zip(*frozen, strict=True):
         for other in others:
             np.testing.assert_array_equal(np.asarray(kept), np.asarray(other))
-
-
-class Normed(nn.Module):
-    """A Dense layer, a batch norm and a classifier of three classes, its norm training under `train`."""
-
-    @nn.compact
-    def __call__(self, x, train: bool = False):
-        hidden = nn.BatchNorm(use_running_average=not train)(nn.Dense(4)(x))
-        return nn.Dense(3)(hidden)
-
-
-def labelled() -> Memory:
-    generator = np.random.default_rng(9)
-    x = generator.normal(size=(16, 3)).astype(np.float32)
-    return Memory([{"x": row, "label": np.int32(index % 3)} for index, row in enumerate(x)])
-
-
-class Mapped(nn.Module):
-    """A Dense mapped over its rows, its calls inside the map."""
-
-    @nn.compact
-    def __call__(self, x):
-        return nn.vmap(nn.Dense, variable_axes={"params": None}, split_rngs={"params": False})(2)(x)
 
 
 def test_a_node_perturbations_moved_forwards_read_their_moved_parameters_not_the_steps_copies():
