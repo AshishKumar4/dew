@@ -525,18 +525,19 @@ class PagedRows:
         those found past what a group holds, ahead of their seats: no more at once than fill a row's table in
         each group, one that several prompts share read and counted once, so the host holds that much of the
         store in memory, whatever waits. A request it does not come to waits for its turn (`seat`). Those it
-        leaves the store at work for are `unended`."""
+        leaves the store at work for are `unended`, none while another waits for its key alone."""
         store = self.pages[0].store
         if store is None:
             return
         reading: set[Entry] = set()
-        waiting, looking = list(queue), list[Row]()
+        waiting, looking, unnamed = list(queue), list[Row](), False
         for row in waiting[:rows]:
             if row.fetch is None:
                 if len(reading) >= self.width * len(self.pages):
                     break
                 if not row.named():
                     # Its key may be there by its turn (`seat`).
+                    unnamed = True
                     continue
                 if row.looking is not None and not row.looking.done():
                     looking.append(row)
@@ -555,7 +556,8 @@ class PagedRows:
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
                 row.fetch = store.fetch(digests, shared, holds, row.looking.result(), stateful=self.stateful)
             reading.update(row.fetch.entries)
-        self.unended = (*looking, *(row for row in waiting if row.fetch is not None and not row.fetch.ready))
+        self.unended = () if unnamed else (
+            *looking, *(row for row in waiting if row.fetch is not None and not row.fetch.ready))
 
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
