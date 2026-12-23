@@ -92,9 +92,13 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     of the programs both run, nor one the other ran on its own devices, and each draws what it drew. The
     first compiles none either (a CPU pool's others key an executable by their own devices, which JAX's
     cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process reads none, as
-    one that measures its launches, both trace each program they share, and draw the same."""
+    one that measures its launches, both trace each program they share, and draw the same. Where one's read
+    fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
+    other's vote (row 19840)."""
     kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
             "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            # In every run, as a program is kept by JAX's configuration too.
+            "JAX_RAISE_PERSISTENT_CACHE_ERRORS": "true",
             # As a task loaded in a pool has it (`dew._cache.agree_cache_reads`).
             "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
     first, again, measured = (
@@ -106,6 +110,10 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     assert ([report.pop("rewritten") for report in again], compiled[0]) == ([0, 0], 0)
     for run in (first, measured):
         assert again == [{name: report[name] for name in again[0]} for report in run]
+    # Within less than the four minutes a process waits for a vote its peer never casts.
+    unread = run_pool("unread_server", tmp_path / "unread", 2, timeout=150, script=WORKER, devices=2,
+                      fsdp_size=4, interleaved=True, environment=kept)
+    assert [report["raised"] for report in unread] == [["RuntimeError"] * 2, ["IsADirectoryError"] * 2]
 
 
 @pytest.mark.distributed
