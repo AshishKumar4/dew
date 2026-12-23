@@ -411,7 +411,8 @@ def marked(partition: DataPartition, prepare: Callable[[Batch], Batch] | None = 
 
 
 def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Variables],
-                      mesh: Mesh, shared: Mapping[int, NamedSharding] | None = None) -> tuple[Held, Held]:
+                      mesh: Mesh, shared: Mapping[int, NamedSharding] | None = None,
+                      owned: frozenset[int] = frozenset()) -> tuple[Held, Held]:
     """A copy of `held` on `mesh` as two trees, each None where the other holds
     an array: the arrays a state of `variables` placed by `shardings` takes
     over, each where the state keeps the variable of its path and shape
@@ -427,8 +428,10 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
     leaves `shared` maps to where the state keeps them, which it keeps as they
     are and no step donates (its frozen tree, `apart`, wherever its init moves
     them), are placed there as they are, the same arrays where they are placed
-    already (a frozen model's banks, `dew.training.execution.held_banks`), and
-    kept: no copy of them is made."""
+    already, and kept: no copy of them is made. The leaves at the positions
+    `owned` names, the caller's own arrays no one else holds (a frozen model's
+    banks the start made, `dew.training.execution.held_initializer`), are
+    taken over as they are, where they lie already."""
     where, takes = _placements(held, variables, shardings, mesh, shared)
     shared = shared or {}
     copies: dict[tuple[int, Sharding], jax.Array] = {}
@@ -438,7 +441,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
             return jax.device_put(leaf, target)
         if take:
             # Donated to the state (`taking_over`): each its own buffers, as no buffer is donated twice.
-            return transferred_copy(leaf, target)
+            return leaf if position in owned else transferred_copy(leaf, target)
         # An array the tree keeps at several places copied once: a bank whose rows a placed run left its
         # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
         copied = copies.get((id(leaf), target))
@@ -659,15 +662,17 @@ _BUILDS: collections.OrderedDict[Hashable, _facts.Held[StartBuild]] = collection
 
 
 def placed_start(start: StartBuild, initializer: Initializer, key: jax.Array, abstract: TrainState,
-                 shardings: Placement[TrainState], mesh: Mesh) -> TrainState:
+                 shardings: Placement[TrainState], mesh: Mesh, owned: frozenset[int] = frozenset()
+                 ) -> TrainState:
     """A fresh state on `mesh`, built by `initial_state` from the objective's held tree (`placed_held`).
     The frozen leaves the objective's init passes through as they are (`through`, `traced_draw`),
     which no step donates (`apart`), are the held arrays themselves, placed where the state keeps
     them, the same arrays where they are placed already: the run and the objective then hold one
     frozen tree between them. One program builds the rest, a frozen leaf the init builds among it,
     taking the other held arrays over (`start_build`), the program the start compiled beside the step
-    where it did (`StartBuild.program`)."""
-    taken, kept = placed_held(initializer, abstract.variables, shardings.variables, mesh, start.shared)
+    where it did (`StartBuild.program`); the held leaves at the positions `owned` names, the caller's own
+    (`placed_held`), taken over as they are."""
+    taken, kept = placed_held(initializer, abstract.variables, shardings.variables, mesh, start.shared, owned)
     built = taking_over(start.program(taken), taken, kept)(key)
     if start.frozen is None:
         return built

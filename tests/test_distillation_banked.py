@@ -28,7 +28,7 @@ from dew.objectives import DistillationObjective
 from dew.objectives.base import TEACHER, Step
 from dew.objectives.lm import LMObjective
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
-from dew.training.execution import HostExecution, stack_sites
+from dew.training.execution import HostExecution, host_bank, stack_sites
 
 MODEL = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
                           head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
@@ -159,18 +159,16 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),
                                  jax.tree.leaves(plain.variables["params"]), strict=True):
         assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
-    # Each bank the held rows' own: the teacher's objective holds the state's bank's row where each row was,
-    # no copy of it made (a teacher sharing none, whose held tree is its objective's own).
-    whole = placed(()).fit(BATCH, steps=1, log_every=100)
-    banks = {keys: bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
-             if any(len(group_layers(name) or ()) > 1 for name in keys)}
-    assert banks
-    for keys, bank in banks.items():
-        (run,) = [index for index, name in enumerate(keys) if len(group_layers(name) or ()) > 1]
-        for offset, layer in enumerate(group_layers(keys[run]) or ()):
-            row = at_path(teacher.held_variables()["params"],
-                          (*keys[:run], f"layers_{layer}", *keys[run + 1:]))
-            assert isinstance(row, StoredRow) and row.bank is bank and row.index == (offset,), keys
+    # Each bank its start made on the host taken over by the state, no copy of it made: every one donated
+    # (a teacher sharing none, whose runs bank whole).
+    made: list[jax.Array] = []
+    with monkeypatch.context() as patched:
+        patched.setattr("dew.training.execution.host_bank",
+                        lambda rows, target: made.append(host_bank(rows, target)) or made[-1])
+        whole = placed(()).fit(BATCH, steps=1, log_every=100)
+    banks = [bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
+             if any(len(group_layers(name) or ()) > 1 for name in keys)]
+    assert len(made) == len(banks) > 0 and all(bank.is_deleted() for bank in made), len(made)
     # Its loss over its banks bit for bit its loss over their layers, each scanned.
     objective = again.objective
     layered = {**seeded.variables, TEACHER: {**seeded.variables[TEACHER], "params": spread(

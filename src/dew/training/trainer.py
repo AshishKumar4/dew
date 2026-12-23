@@ -894,7 +894,7 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        initializer, key = held_initializer(self.objective), self.key
+        (initializer, _), key = held_initializer(self.objective), self.key
         self._handed_ahead()
         if self.host_master:
             from dew.distributed.host import transfer
@@ -954,12 +954,14 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is None or resume is None:
             from dew.training.execution import held_initializer, placed_host
 
-            initializer = held_initializer(self.objective, shardings.variables)
+            host = self.host_master
+            initializer, owned = held_initializer(self.objective, shardings.variables, shared=host)
             if self.host_master:
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
-                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh)
+                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh,
+                                     owned)
             return fresh, shardings, None
         if self.host_master:
             from dew.training.execution import banked_frozen

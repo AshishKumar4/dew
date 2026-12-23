@@ -729,15 +729,18 @@ def banked_frozen(objective, variables, stack, release=None, *, nested: bool = F
     return variables
 
 
-def held_banks(objective, held: Variables | None, placement=None) -> Variables | None:
+def held_banks(objective, held: Variables | None, placement=None, *, shared: bool = False
+               ) -> Variables | None:
     """`held`, `objective`'s held tree (`Objective.held_variables`), as a run's state holds the models it
     nests that train nothing (`banked_frozen`'s `nested`: a distillation's teacher): each of their scanned
     runs one bank, which the objective's `init` passes through as it is (`Objective.initializer_of`), so
     the state's banks are the held ones and no start copies them. Where `placement` (the state's variables')
-    is given, each bank is made on the host as the run's start places it (`host_bank`), the held tree
-    holding each row it left as its row of the bank (`held_release`): the objective holds each bank once,
-    its layers' shapes, and draws and seeds another run as before; without, each bank is its shape alone,
-    which a start's trace and a start compiled ahead read."""
+    is given, each bank is made on the host as the run's start places it (`host_bank`); where the run keeps
+    the bank apart from its step and so `shared` with the objective (a CPU-owned run's, `placed_host`), the
+    held tree holds each row it left as its row of the bank (`held_release`): the objective holds each bank
+    once, its layers' shapes, and draws and seeds another run as before; a device run's start takes each
+    bank over (`dew.training.distributed.placed_start`'s `owned`). Without `placement`, each bank is its
+    shape alone, which a start's trace and a start compiled ahead read."""
     if held is None:
         return None
 
@@ -748,15 +751,22 @@ def held_banks(objective, held: Variables | None, placement=None) -> Variables |
         assert isinstance(target, jax.sharding.Sharding), path
         return host_bank(rows, target)
 
-    return banked_frozen(objective, held, stack, None if placement is None else held_release(held),
-                         nested=True)
+    return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
 
 
-def held_initializer(objective, placement=None):
-    """`objective`'s initializer over its held tree as `held_banks` lays it out: the banks' shapes, which a
-    start draws over, or, where `placement` is given, the banks placed there, which the start's build takes
-    as they are (`dew.training.distributed.placed_start`'s `shared`)."""
-    return objective.initializer_of(held_banks(objective, objective.held_variables(), placement))
+def held_initializer(objective, placement=None, *, shared: bool = False):
+    """`objective`'s initializer over its held tree as `held_banks` lays it out (`shared` its), and the
+    positions among its leaves of the banks it made, which nothing else holds: the banks' shapes, which a
+    start draws over, or, where `placement` is given, the banks placed there, which a start takes over as
+    they are (`dew.training.distributed.placed_start`'s `owned`). A bank a held row's (`StoredRow`) is the
+    objective's, which a start copies."""
+    from dew.nn.host_memory import HeldRow
+
+    held = objective.held_variables()
+    given = {id(leaf.bank if isinstance(leaf, HeldRow) else leaf) for leaf in jax.tree.leaves(held)}
+    initializer = objective.initializer_of(held_banks(objective, held, placement, shared=shared))
+    return initializer, frozenset(position for position, leaf in enumerate(jax.tree.leaves(initializer))
+                                  if id(leaf) not in given)
 
 
 def host_bank(rows, target: jax.sharding.Sharding) -> jax.Array:
