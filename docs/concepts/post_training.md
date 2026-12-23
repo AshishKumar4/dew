@@ -348,8 +348,6 @@ A native row keeps its own `min_global_steps` and `max_global_steps`, and Dew wr
 
 Live, imported and journal-restored draws all go through the same validation (`Draw`): a nonempty context, nonnegative integer token ids (booleans excluded), aligned finite likelihoods, and a termination flag that agrees with the configured EOS. Tokens after EOS are refused. Checking the upper bound against the vocabulary is left to the caller, which knows the model.
 
-[`tools/verl_interop_reference.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/verl_interop_reference.py) records data from verl revision `12ebe0cb4d300c58449fb6c675379e8700015c51`; no current test imports and re-exports its parquet and `AgentLoopOutput` fixtures. `tests/test_chain_boundaries.py::test_prompt_encoding_passes_unread_catalog_fields_through` instead verifies synthetic ground truth, ability and retained unread catalog fields. This is not evidence for verl tensor packing or distributed execution.
-
 ### Episode journal
 
 Set `EpisodeCollector(..., journal=EpisodeJournal("run/episodes"))`, or `RolloutScheduler.episodes(..., journal=...)`, to save sampled pending actions and completed turns in a SQLite WAL, one per rank. The environment must implement `get_state() -> bytes` and `set_state(state: bytes) -> None`. Those snapshots must hold the tool state and any workspace state that later calls or the verifier need. The subprocess adapter exposes these operations as JSON requests, with base64 state strings and a `{"restored": true}` acknowledgment. Environments without snapshots still work when you do not use a journal.
@@ -485,7 +483,7 @@ Without `old_log_probs`, the corrections follow verl's bypass mode. The band and
 | `geometric_mask=(lo, hi)` | Same with the mean k1 | `seq_mean_k1` |
 | `sampling_temperature=T` | Scores sampled ids at temperature `T`, after any softcap, and over their `support_ids` when present | slime `_build_topp_keep_mask` |
 
-Whenever behavior likelihoods are present the loss reports `mismatch/kl`, `mismatch/k3_kl` and `mismatch/ess`, and each mask reports the share of trainable tokens it removed. `tests/test_packed_grpo.py::test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains` checks packed versus unmerged per-call losses and gradients for PPO and CISPO, not GSPO.
+Whenever behavior likelihoods are present the loss reports `mismatch/kl`, `mismatch/k3_kl` and `mismatch/ess`, and each mask reports the share of trainable tokens it removed. For the PPO and CISPO losses, a packed batch gives the losses and gradients its calls give one at a time.
 
 Before training a new model family or harness setting, run `tools/audit_template.py template --tokenizer <name>` to see whether its chat template keeps histories append-only, and `tools/audit_template.py sessions traces.jsonl` to measure calls per chain on recorded sessions. The audit takes the sampled turn to be what the template writes for a final assistant turn, so it checks each family's own tool-call and reasoning syntax.
 

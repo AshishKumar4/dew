@@ -1,6 +1,6 @@
 # End-to-end runs
 
-Five scripts under [`examples/`](https://github.com/AshishKumar4/dew/tree/main/examples) each run a whole job: they read data, train or load weights, and score or export the result. By default a script uses settings for real hardware. `--smoke` replaces them with the repository's tiny fixtures, a few steps and one CPU device, and needs no network and no accelerator. `tests/test_examples.py` runs every smoke command below as a subprocess and checks the files it leaves.
+Five scripts under [`examples/`](https://github.com/AshishKumar4/dew/tree/main/examples) each run a whole job: they read data, train or load weights, and score or export the result. By default a script uses settings for real hardware. `--smoke` replaces them with the repository's tiny fixtures, a few steps and one CPU device, and needs no network and no accelerator.
 
 ## Text-to-image diffusion on a TPU slice
 

@@ -223,7 +223,7 @@ A pixel mask has shape `[B, H, W, 1]`. Its masked-image conditions go to both gu
 
 `initial=` takes a latent state that is already noisy, and Dew does not add noise to it again. Prepared inputs keep their process and their concrete time grid. `task(prepared, key=..., decode=False)` skips the VAE and the image checker and returns unclipped `result.latents`, with `result.images` set to `None`. To hand off from a base model to a refiner, pass those latents to the refiner as `initial` with the matching partial grid. Normal calls return both the decoded images and the latents before decoding. Prepared inputs must belong to the task's mesh. A preparation on the source grid also records its step count, so to change the count, prepare a new initial state.
 
-Diffusers' `strength`, `denoising_end` and `denoising_start` each choose a partial grid in this way. `strength=s` over `steps` starts where Diffusers' `get_timesteps` starts. `denoising_end=f` on a base and `denoising_start=f` on its refiner split the grid where the model time falls below `round(T * (1 - f))`, with `T` the scheduler's `num_train_timesteps`. The base runs to that point and stops, and the refiner starts from it. `tests/test_native_diffusion.py` checks both against Diffusers' own pipelines:
+Diffusers' `strength`, `denoising_end` and `denoising_start` each choose a partial grid in this way. `strength=s` over `steps` starts where Diffusers' `get_timesteps` starts. `denoising_end=f` on a base and `denoising_start=f` on its refiner split the grid where the model time falls below `round(T * (1 - f))`, with `T` the scheduler's `num_train_timesteps`. The base runs to that point and stops, and the refiner starts from it. Both follow Diffusers' own pipelines:
 
 ```python
 import dataclasses
