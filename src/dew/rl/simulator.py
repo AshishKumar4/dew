@@ -13,14 +13,16 @@ driver decides when an ended episode restarts: `simulator_rollout` restarts it a
 `Driven` drives an `Env` for a world-model learner. `rollout_start` starts either kind of environment.
 
 A cooldown branch steps a rollout's environments and then leaves them as the run left them
-(`dew.training.Rollout`'s `branch`). An `Env`'s are arrays the rollout keeps; a simulator keeps its own,
-which it puts back where it has a `branch()` (`Branching`), and one with none is refused the branch.
+(`dew.training.Rollout`'s `branch`), and a run that ends inside an update puts its rollout back where its
+last commit left it (`dew.training.rollout.Rewinding`). An `Env`'s are arrays the rollout keeps; a simulator
+keeps its own, which it puts back where it can (`Rewindable`); one that cannot is refused the branch, and a
+rollout over it starts its episodes afresh with it.
 """
 
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Protocol, overload, runtime_checkable
 
 import jax
@@ -83,24 +85,35 @@ class Simulator(Stepped, Protocol):
 
 
 @runtime_checkable
-class Branching(Protocol):
-    """A simulator a cooldown branch steps and then leaves as the run left it: `branch()`, a context after
-    which its environments stand as they did as it was entered. They live outside JAX, where no rollout
-    can keep them, so a simulator keeps them itself (`branched`)."""
+class Rewindable(Protocol):
+    """A simulator that can be put back where it stands: `rewinder()`, a call putting its environments, and
+    what it keeps to step them, back as they stand now, holding them by reference, which none of its steps
+    donates or changes in place; None where it cannot (a driver over a simulator that cannot). They live
+    outside JAX, where no rollout can keep them, so a simulator keeps them itself: a cooldown branch
+    (`branched`) and a run rolling its rollout back to its last commit (`dew.training.rollout.Rewinding`)
+    rewind it alike."""
 
-    def branch(self) -> contextlib.AbstractContextManager[None]: ...
+    def rewinder(self) -> Callable[[], None] | None: ...
+
+
+def rewinder_of(simulator: Stepped) -> Callable[[], None] | None:
+    """`simulator`'s call putting it back where it stands now (`Rewindable`), None where it has none."""
+    return simulator.rewinder() if isinstance(simulator, Rewindable) else None
 
 
 @contextlib.contextmanager
 def branched(simulator: Stepped) -> Iterator[None]:
-    """`simulator` stepped in a cooldown branch and then left as the run left it, by its own `branch()`
-    (`Branching`); a simulator with none is refused the branch."""
-    if not isinstance(simulator, Branching):
+    """`simulator` stepped in a cooldown branch and then left as the run left it, by its own rewinder
+    (`Rewindable`); a simulator with none is refused the branch."""
+    rewind = rewinder_of(simulator)
+    if rewind is None:
         raise TypeError(f"a cooldown branch steps {type(simulator).__name__}'s environments and then leaves "
-                        "them as the run left them, which a simulator does by its own branch(), and it has "
-                        "none")
-    with simulator.branch():
+                        "them as the run left them, which a simulator does by its own rewinder(), and it "
+                        "has none")
+    try:
         yield
+    finally:
+        rewind()
 
 
 type Handed = jax.Array | np.ndarray | Shared
@@ -232,16 +245,17 @@ class DrivenSimulator:
         self._last = step.done
         return driven_step(step, restarted)
 
-    @contextlib.contextmanager
-    def branch(self) -> Iterator[None]:
-        """A cooldown branch's steps (`branched`), after which the simulator and the episodes it is to
-        restart stand as the run left them."""
-        last = self._last
-        try:
-            with branched(self.simulator):
-                yield
-        finally:
+    def rewinder(self) -> Callable[[], None] | None:
+        """A call putting the simulator and the episodes it is to restart back where they stand now
+        (`Rewindable`), None where the simulator it drives has none."""
+        last, inner = self._last, rewinder_of(self.simulator)
+        if inner is None:
+            return None
+
+        def rewound() -> None:
+            inner()
             self._last = last
+        return rewound
 
 
 def rollout_start(env: Env | Simulator, key: jax.Array, memory: Memory = None) -> Carry:
@@ -250,5 +264,5 @@ def rollout_start(env: Env | Simulator, key: jax.Array, memory: Memory = None) -
     return simulator_start(env, key, memory) if isinstance(env, Simulator) else start(env, key, memory)
 
 
-__all__ = ["Branching", "DrivenSimulator", "Handed", "Shared", "Simulator", "Stepped", "branched", "received",
-           "rollout_start", "simulator_rollout", "simulator_start", "taken"]
+__all__ = ["DrivenSimulator", "Handed", "Rewindable", "Shared", "Simulator", "Stepped", "branched",
+           "received", "rewinder_of", "rollout_start", "simulator_rollout", "simulator_start", "taken"]

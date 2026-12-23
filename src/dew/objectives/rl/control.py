@@ -35,7 +35,7 @@ from dew.objectives.base import Aux, Objective, Ratio, Shown, Step, own_objectiv
 from dew.rl.distributions import normal_entropy, normal_log_density, tanh_log_jacobian
 from dew.rl.env import Carry, Env, Memory, Observation, Params, Transition, Tree, env_rollout, view
 from dew.rl.evaluation import episodes
-from dew.rl.simulator import Simulator, branched, rollout_start, simulator_rollout
+from dew.rl.simulator import Simulator, branched, rewinder_of, rollout_start, simulator_rollout
 from dew.rl.surrogate import clipped_surrogate_terms
 
 if TYPE_CHECKING:
@@ -359,8 +359,8 @@ class ControlRollout:
         """A cooldown branch's calls (`Rollout`'s `branch`), after which the rollout stands as the run left
         it: its environments mid episode, the collection it serves and their order. Nothing it carries is
         donated, so what the run left is kept as it is; a begun `Simulator` keeps its own environments
-        (`dew.rl.simulator.branched`)."""
-        env, rewind = self.env, self.rewinder()
+        (`dew.rl.simulator.branched`, which refuses one that cannot be put back)."""
+        env, rewind = self.env, self._kept()
         try:
             with (branched(env) if isinstance(env, Simulator) and self._carry is not None
                   else contextlib.nullcontext()):
@@ -371,7 +371,23 @@ class ControlRollout:
     def rewinder(self) -> Callable[[], None]:
         """A call putting the rollout back where it stands now (`dew.training.rollout.Rewinding`): its
         environments mid episode, the collection it serves, their order, its mean ended return and how many it
-        served, none of which a later call donates or changes in place."""
+        served, none of which a later call donates or changes in place; a begun `Simulator`'s environments
+        with them (`dew.rl.simulator.Rewindable`), so each observation it carries meets the simulator's state
+        it came from, and over one that cannot be put back, its episodes started afresh with the carry's."""
+        kept = self._kept()
+        begun = isinstance(self.env, Simulator) and self._carry is not None
+        simulated = rewinder_of(self.env) if begun else None
+
+        def rewound() -> None:
+            kept()
+            if simulated is not None:
+                simulated()
+            elif begun:
+                self._carry, self._returns = None, None
+        return rewound
+
+    def _kept(self) -> Callable[[], None]:
+        """A call putting what the rollout carries back as it stands now (`rewinder`'s, a branch's)."""
         kept = self._carry, self._returns, self._collected, self._order, self._ended, self._served
 
         def rewound() -> None:
