@@ -99,7 +99,8 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
     """Symmetric/Hermitian Gram product `x @ x^H` (`transpose=False`, `[..., m, k] -> [..., m, m]`) or
     `x^H @ x` (`transpose=True`, `[..., k, m] -> [..., m, m]`), XLA's at `precision` (rows 11941, 11981)."""
     out = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
-    return _syrk_portable(x, None, transpose=transpose, conjugate=conjugate, precision=precision, out_dtype=out)
+    return _syrk_portable(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
+                          out_dtype=out)
 
 
 def symmetric_polynomial(a: jax.Array, coeffs, *, precision: PrecisionLike = None,
