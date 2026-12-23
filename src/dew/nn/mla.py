@@ -1086,9 +1086,11 @@ class MultiHeadLatentAttention(LinearProducts):
         slots = jnp.broadcast_to(jnp.arange(total), (batch, total))
         written = jnp.asarray(written, jnp.int32).reshape(batch, length)
         first = jnp.min(jnp.where(written >= 0, written, total), axis=-1)
+        # Its groups too, as the dense call's: a forked call's runs reach each token's block's end
+        # (`fork_runs`), so a document continuing a kept part reads its own block whole.
         own = call_visibility(metadata, turned, batch=batch, queries=length, keys=total, key_places=slots,
                               sliding_window=self.sliding_window, cached=True,
-                              anchor=(first, jnp.zeros_like(first)))
+                              anchor=(first, jnp.zeros_like(first)), groups=self._group_fields())
         if own is None:
             return None
         # The runs index the cache's slots; the queries' and keys' places count a window and a chunk.
