@@ -141,8 +141,8 @@ def test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_i
     rollout taken on to the sixth step ends, every leaf bit for bit, as the run that never stopped (row 19795:
     the carry went back a step and the simulator stayed, each observation paired with walks a step on); a
     simulator that cannot be put back starts its walks afresh with the carry's, a second reset. Two epochs of
-    them, the third step served the first collection and stepped no walk: nothing restarts, and the run ends as
-    the one that never stopped."""
+    them, the third step served the first collection and stepped no walk: nothing restarts, and the run ends
+    as the one that never stopped."""
     from dew.checkpoints import Checkpoints, Keep
     from dew.config.env import idle
     from dew.training import Trainer
