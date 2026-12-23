@@ -754,10 +754,10 @@ class FitRun:
                       start: Callable[[], _position.Place]) -> None:
         """Note the window of an update a state handed to the fit stands inside (`window_start`,
         `dew.state.update_open`) as the fit admits it: begun at that update's step, in the fit that made the
-        state, whose data this one never read, so its data where this fit's stream starts (`start`), its
-        clocks and a rewinding rollout as they stand. A fit at its cap already, which opens no stream, rolls
-        back to it all the same, its stream's start read only where a save or a branch needs it
-        (`dew._position.Unread`)."""
+        state, whose data this one never read, so its data where this fit's stream starts (`start`,
+        `handed_start`), its clocks and a rewinding rollout as they stand. A fit at its cap already, which
+        opens no stream, rolls back to it all the same, its stream's start read only where a save or a
+        branch needs it (`dew._position.Unread`)."""
         if update_open(state, phase="handed window").attempts:
             assert state.window is not None and state.window.started is not None
             began = local_count(state.window.started.step)
@@ -1908,14 +1908,44 @@ def _rollout_admitted(rollout: Rollout | None) -> Rollout | None:
     return rollout
 
 
-def stream_start(dataset: Loader, partition: DataPartition) -> _position.Read:
-    """Where the training stream of `partition` starts, read from a stream opened and closed on this thread:
-    for a fit that opened none, where a save or a branch needs it (`dew._position.Unread`)."""
-    stream = dataset.train(partition)
-    try:
-        return source_place(stream)
-    finally:
-        closed(stream)
+def source_opened(run: FitRun, dataset: Loader, partition: DataPartition,
+                  primed: tuple[DataPartition, Iterator[Batch], Batch, Position | None, bytes | None] | None,
+                  discarded: Iterator[Batch] | None
+                  ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
+    """The training stream of `partition` and its first batch, chosen in one round every process enters
+    alike (`agreed`), whichever its own share holds: the stream a start primed (`primed`, its batch and
+    the position after it), else one opened afresh, the primed one it does not take (`discarded`) closed.
+    Held by `run` (`FitRun.source`) as it is chosen, so the fit's cleanup closes it where a peer's open
+    failed: no process opens alone ahead of the pool's collectives (row 19780)."""
+    def chosen() -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
+        if primed is not None:
+            run.source = primed[1]
+            return primed[1], (primed[2], primed[3])
+        if discarded is not None:
+            closed(discarded)
+        run.source = stream = dataset.train(partition)
+        return stream, None
+
+    return agreed("training stream open", chosen)
+
+
+def handed_start(train: DevicePrefetchIterator | None, dataset: Loader, partition: DataPartition
+                 ) -> Callable[[], _position.Place]:
+    """Where the training stream of `partition` starts for a fit handed a state inside an update
+    (`FitRun.window_handed`), read on every process alike (`agreed`), so a share one process fails to open
+    fails all of them there, none alone before the collectives after it (row 19780): an opened stream's
+    (`train`'s start) at admission; for a fit that opened none, one opened and closed on this thread where a
+    save or a branch needs it (`dew._position.Unread`)."""
+    if train is not None:
+        return functools.partial(agreed, "handed stream start", train.start)
+
+    def read() -> _position.Read:
+        stream = dataset.train(partition)
+        try:
+            return source_place(stream)
+        finally:
+            closed(stream)
+    return lambda: _position.Unread(functools.cache(functools.partial(agreed, "handed stream start", read)))
 
 
 def _rewinder(rollout: Rollout | None) -> Callable[[], None] | None:

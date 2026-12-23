@@ -778,6 +778,43 @@ def mode_pool_refusals(args) -> dict:
     def reads(fail: bool = False, fields: tuple[str, ...] = ("x", "y"), ends: int | None = None) -> Loader:
         return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
 
+    def unopened(fail: bool) -> Loader:
+        def opened(partition):
+            if fail:
+                raise ValueError("this process's share cannot open")
+            return batches(fail=False, fields=("x", "y"), ends=None)
+        return Loader(opened, None, batch=BATCH, records=None)
+
+    class Named(Regression):
+        named_inputs = "x"
+
+    def inferred() -> dict:
+        # An objective declaring its input off the run's first batch (`Objective.named_inputs`) over a second
+        # share that holds none: its process borrows the first share's first batch, the first keeps the stream
+        # it primed, and both choose their streams in one round (row 19780), refused where the empty one ends.
+        trainer = Trainer(Named(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec())
+        uneven = Loader(lambda share: batches(fail=False, fields=("x", "y"), ends=0 if share.index else None),
+                        None, batch=BATCH, records=None)
+        try:
+            trainer.fit(uneven, steps=2, log_every=1)
+            return {"refused": None}
+        except (ValueError, RuntimeError) as error:
+            return {"refused": refusal(error)}
+
+    def handed(fail: bool, steps: int) -> dict:
+        # A state one step into an update of two, handed to a checkpointed run at its cap already (3), which
+        # rolls it back and saves its stream's start, opened only for that save, or one that reads on (4),
+        # opening its stream as it starts (row 19780).
+        inside = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
+                         accumulation=2).fit(stream(64, 0), steps=3, log_every=1)
+        trainer = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
+                          accumulation=2, checkpoints=Checkpoints(f"{args.run_dir}/handed-{steps}"))
+        try:
+            ended = trainer.fit(unopened(fail), steps=steps, log_every=1, state=inside, checkpoint_final=True)
+            return {"refused": None, "step": int(ended.step)}
+        except (ValueError, RuntimeError) as error:
+            return {"refused": refusal(error), "step": None}
+
     def trained(data, checkpoints=None, **flags) -> dict:
         from recording import RecordingTracker
 
@@ -803,6 +840,9 @@ def mode_pool_refusals(args) -> dict:
         "ended": trained(reads(ends=1)),
         "layout": trained(reads(fields=("x",) if other else ("x", "y"))),
         "saved": trained(stream(64, 0), Checkpoints(str(Path(args.run_dir) / "saved")), checkpoint_every=1),
+        "handed": handed(fail=other, steps=3),
+        "handed_on": handed(fail=other, steps=4),
+        "inferred": inferred(),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)

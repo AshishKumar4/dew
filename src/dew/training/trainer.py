@@ -130,14 +130,15 @@ from dew.training._fit import (
     fit_policies,
     handed,
     handed_splits,
+    handed_start,
     pooled_first,
     read_batch,
     restored,
     settled_heap,
+    source_opened,
     stage_reached,
     staged,
     stages_of,
-    stream_start,
     unrecorded_parts,
     validation_read,
     waited_read,
@@ -1461,9 +1462,8 @@ class Trainer(Generic[Loss, Effects]):
         run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.split or 1)
         run.rolls_back = self._rolls_back
         if self.checkpoints is not None and initial is not None:
-            run.window_handed(state, interval, self.rollout, run.train.start if run.train is not None else (
-                lambda: _position.Unread(functools.cache(functools.partial(
-                    stream_start, plan.dataset, self._stream_partition(plan.dataset))))))
+            run.window_handed(state, interval, self.rollout, handed_start(
+                run.train, plan.dataset, self._stream_partition(plan.dataset)))
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -1758,11 +1758,10 @@ class Trainer(Generic[Loss, Effects]):
         if continuing:
             partition = self._stream_partition(plan.dataset)
             opened, ahead = self._source_opened(plan, run, partition, position)
-            run.source = opened
-            run.unworked = isinstance(run.source, ReadsInProcess) and run.source.in_process
-            check_stream(run.source, mesh, self.microbatches, plan.dataset.batch, rows=self.rollout is None,
+            run.unworked = isinstance(opened, ReadsInProcess) and opened.in_process
+            check_stream(opened, mesh, self.microbatches, plan.dataset.batch, rows=self.rollout is None,
                          resumed=current if resumed and position is None and run.restarted is None else None)
-            self._shape = staged(self._shape, stages_of(run.source))
+            self._shape = staged(self._shape, stages_of(opened))
             run.partition = partition
             # A stream handed on (`ahead`) stands where it was restored already: restored once.
             run.train = self._prefetched(plan, run, opened, None if ahead is not None else position, ahead)
@@ -1918,17 +1917,15 @@ class Trainer(Generic[Loss, Effects]):
     @staticmethod
     def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
                        ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
-        """The training stream of `partition` and its primed first batch when resuming from start."""
+        """The training stream of `partition` and its primed first batch when resuming from start, chosen on
+        every process alike (`source_opened`)."""
         primed, run.primed = run.primed, None
         mine = primed is not None and primed[0] == partition and primed[4] == position
         if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
             from dew._coordination import from_every_process
             mine = all(from_every_process(mine))
-        if mine and primed is not None:
-            return primed[1], (primed[2], primed[3])
-        if primed is not None:
-            closed(primed[1])
-        return plan.dataset.train(partition), None
+        return source_opened(run, plan.dataset, partition, primed if mine else None,
+                             None if mine or primed is None else primed[1])
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
                     primed: tuple[Batch, Position | None] | None = None) -> DevicePrefetchIterator:

@@ -250,7 +250,8 @@ checkpoint stores it or a stream is restored to it (`stored`), not after every b
 class Unread:
     """The place of a stream a run has not opened, read where a checkpoint stores it or a branch restores it
     (`stored`) and nowhere else: a fit at its cap already rolls an update back with no read of its data, and
-    opens its stream only where a save or a branch needs where it starts."""
+    opens its stream only where a save or a branch needs where it starts, every process together, as each
+    stores it (`read` agreed: a share one process fails to open fails all of them there)."""
 
     read: Callable[[], Read]
 
