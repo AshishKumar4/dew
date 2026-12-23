@@ -691,7 +691,7 @@ class FitRun:
     """The stream the start read its first batch from to declare its input (`Trainer._primed_first`): the
     share it reads, the stream, the batch, the stream's position after it and the saved position it was
     restored to (None for its beginning), which the run's prefetcher takes over where it reads from that
-    same position (`Trainer._source_opened`) and any other start closes."""
+    same position (`source_opened`) and any other start closes."""
     resumed: Resumed | None = None
     """The checkpoint step a fresh fit resumes and its data position, read once for its start
     (`Trainer._fit`)."""
@@ -1908,21 +1908,25 @@ def _rollout_admitted(rollout: Rollout | None) -> Rollout | None:
     return rollout
 
 
-def source_opened(run: FitRun, dataset: Loader, partition: DataPartition,
-                  primed: tuple[DataPartition, Iterator[Batch], Batch, Position | None, bytes | None] | None,
-                  discarded: Iterator[Batch] | None
+def source_opened(run: FitRun, dataset: Loader, partition: DataPartition, position: bytes | None
                   ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
     """The training stream of `partition` and its first batch, chosen in one round every process enters
-    alike (`agreed`), whichever its own share holds: the stream a start primed (`primed`, its batch and
-    the position after it), else one opened afresh, the primed one it does not take (`discarded`) closed.
-    Held by `run` (`FitRun.source`) as it is chosen, so the fit's cleanup closes it where a peer's open
-    failed: no process opens alone ahead of the pool's collectives (row 19780)."""
+    alike (`agreed`), whichever its own share holds: the stream a start primed (`FitRun.primed`, its batch
+    and the position after it) where it primed this share at `position`, a resumed pool's processes taking
+    it together or none, else one opened afresh, the primed one it does not take closed. Held by `run`
+    (`FitRun.source`) as it is chosen, so the fit's cleanup closes it where a peer's open failed: no
+    process opens alone ahead of the pool's collectives (row 19780)."""
+    primed, run.primed = run.primed, None
+    mine = primed is not None and primed[0] == partition and primed[4] == position
+    if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
+        mine = all(from_every_process(mine))
+
     def chosen() -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
-        if primed is not None:
+        if mine and primed is not None:
             run.source = primed[1]
             return primed[1], (primed[2], primed[3])
-        if discarded is not None:
-            closed(discarded)
+        if primed is not None:
+            closed(primed[1])
         run.source = stream = dataset.train(partition)
         return stream, None
 

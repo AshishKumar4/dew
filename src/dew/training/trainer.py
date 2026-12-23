@@ -1757,7 +1757,7 @@ class Trainer(Generic[Loss, Effects]):
         self._refusal = None
         if continuing:
             partition = self._stream_partition(plan.dataset)
-            opened, ahead = self._source_opened(plan, run, partition, position)
+            opened, ahead = source_opened(run, plan.dataset, partition, position)
             run.unworked = isinstance(opened, ReadsInProcess) and opened.in_process
             check_stream(opened, mesh, self.microbatches, plan.dataset.batch, rows=self.rollout is None,
                          resumed=current if resumed and position is None and run.restarted is None else None)
@@ -1913,19 +1913,6 @@ class Trainer(Generic[Loss, Effects]):
             except LayoutRefused as refused:
                 refusals.append(refused)
         raise refusals[-1]
-
-    @staticmethod
-    def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
-                       ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
-        """The training stream of `partition` and its primed first batch when resuming from start, chosen on
-        every process alike (`source_opened`)."""
-        primed, run.primed = run.primed, None
-        mine = primed is not None and primed[0] == partition and primed[4] == position
-        if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
-            from dew._coordination import from_every_process
-            mine = all(from_every_process(mine))
-        return source_opened(run, plan.dataset, partition, primed if mine else None,
-                             None if mine or primed is None else primed[1])
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
                     primed: tuple[Batch, Position | None] | None = None) -> DevicePrefetchIterator:
