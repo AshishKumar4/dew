@@ -223,17 +223,18 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory
 from dew.nn.kernels.generation import chosen
 from dew.telemetry.compiles import Compiles
+from dew.telemetry.records import EvaluationFailed
 from dew.training import Inspection, LocalTracker, MeshSpec
 from dew.training.ahead import AheadOfTime
 
 arm, root = sys.argv[1], pathlib.Path(sys.argv[2])
 ahead = None if arm == "plain" else AheadOfTime.load(sys.argv[3])
-heard, drawn, timed = [], [], {}
+heard, drawn, failed, timed = [], [], [], {}
 
 
 class Heard(LocalTracker):
-    # Each log's step and the threads of the programs compiled by then; each preview's step; the start's
-    # and the evaluation warm-up's times.
+    # Each log's step and the threads of the programs compiled by then; each preview's step and failed
+    # evaluation; the start's and the evaluation warm-up's times.
     def log(self, scalars, step):
         super().log(scalars, step)
         heard.append((step, [program.thread for program in compiles.programs if program.kind == "compiled"]))
@@ -244,6 +245,8 @@ class Heard(LocalTracker):
         super().artifact(value, step)
         if isinstance(value, TextSamples):
             drawn.append(step)
+        if isinstance(value, EvaluationFailed):
+            failed.append(f"{value.phase} at {value.step}: {value.traceback}")
 
 
 def digest(tree) -> str:
@@ -269,6 +272,7 @@ assert int(state.step) == fit["steps"] and (run.plan["narrow"] or arm == "plain"
 plan = {key: run.plan[key] for key in ("remat", "split", "narrow", "head_tile")}
 (root / f"{arm}.json").write_text(json.dumps({"digest": digest(state.variables), "plan": plan,
                                               "compiled": compiled, "heard": heard, "drawn": drawn,
+                                              "failed": failed,
                                               "timed": timed}))
 """
 """A fresh process training the fine-tune eight steps of two microbatches over four batches an epoch (its
@@ -436,8 +440,8 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     ahead, resumed, plain = arms["ahead"], arms["resumed"], arms["plain"]
     assert not ahead["compiled"], ahead["compiled"]
     for run in (ahead, plain):
-        # Each evaluation drew its preview, and the warm-up began past the first step's result.
-        assert run["drawn"] == [3, 6, 8], run["drawn"]
+        # Each evaluation drew its preview, none failed, and the warm-up began past the first step's result.
+        assert run["failed"] == [] and run["drawn"] == [3, 6, 8], (run["failed"], run["drawn"])
         assert run["timed"]["warm/begin_s"] >= run["timed"]["startup/result_seconds"], run["timed"]
     assert resumed["digest"] == ahead["digest"] and resumed["plan"] == ahead["plan"], (resumed, ahead)
     main = [threads.count("MainThread") for _, threads in plain["heard"]]

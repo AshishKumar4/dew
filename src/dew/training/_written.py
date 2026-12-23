@@ -270,7 +270,8 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None,
     try:
         outcome = FitEnded.outcome(time.perf_counter() - run.started, error,
                                    preempted=run.preempted is not None,
-                                   lowered=isinstance(error, Lowered))
+                                   lowered=isinstance(error, Lowered),
+                                   evaluations_failed=tuple(run.evaluation_failures))
         trainer._report(outcome, run.current)
     except BaseException as failure:
         if error is None:

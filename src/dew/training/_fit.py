@@ -79,6 +79,7 @@ from dew.optim_schedules import reclocked
 from dew.scores import Summary
 from dew.state import TrainState, occupied
 from dew.telemetry.profile import Profiler, region
+from dew.telemetry.records import EvaluationFailed
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.cooldown import Branch, Cooldowns
@@ -627,8 +628,9 @@ class FitRun:
     (`dew.training._written.read_taken`)."""
     scored: frozenset[str] = frozenset()
     """The suites `evaluation` scored at its step, which a run whose stream ends there scores once."""
-    evaluation_failures: list[int] = dataclasses.field(default_factory=list)
-    """The steps whose midway evaluation failed and the run trained past, unscored (`Evaluator.midway`)."""
+    evaluation_failures: list[EvaluationFailed] = dataclasses.field(default_factory=list)
+    """The evaluations that failed and the run went on past, their steps unscored (`Evaluator.survived`),
+    which its end reports (`FitEnded.evaluations_failed`)."""
     warm_failed: Callable[[], None] | None = None
     """A validation warm's failure the run trains past (`Evaluator.warmed`), said where the run next waits for
     its evaluations (`wait_for_evaluation`), on every process alike, as a midway evaluation's is."""

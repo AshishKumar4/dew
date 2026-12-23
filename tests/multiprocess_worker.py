@@ -36,7 +36,7 @@ from rl_support import pooled_rollout, rollout_prompts
 from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
-from dew.telemetry.records import RECORD_TYPES
+from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.evaluation import Evaluation
 
@@ -106,11 +106,13 @@ class LossRecorder:
 
 
 class ScoreRecorder(LossRecorder):
-    """Keeps the validation scores and the artifacts a pass produced."""
+    """Keeps the validation scores, the artifacts a pass produced and the evaluations the run went on past
+    (`EvaluationFailed`, each its error and traceback)."""
     def __init__(self):
         super().__init__()
         self.scores: dict = {}
         self.drawn: list = []
+        self.failed: list = []
 
     def log(self, scalars, step):
         super().log(scalars, step)
@@ -118,6 +120,8 @@ class ScoreRecorder(LossRecorder):
                             if name.startswith("val/")})
 
     def artifact(self, value, step):
+        if isinstance(value, EvaluationFailed):
+            self.failed.append(f"{value.phase} at {value.step}: {value.traceback}")
         if isinstance(value, RECORD_TYPES):
             return
         images = getattr(value, "images", None)
@@ -977,6 +981,7 @@ def mode_validate(args) -> dict:
         "step": int(as_numpy(state.step)),
         "scores": scored.scores,
         "drawn": scored.drawn,
+        "failed": scored.failed,
     }
 
 

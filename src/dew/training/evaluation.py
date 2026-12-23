@@ -54,6 +54,7 @@ from dew.objectives.base import Effects, Loss, Metric, Objective, Ratio, Shown, 
 from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
+from dew.telemetry.records import EvaluationFailed
 from dew.training.cadence import AtSteps, Counted
 from dew.training.memory import noted_outside
 from dew.training.staging import fetched, fetched_state
@@ -1297,7 +1298,8 @@ class Evaluator[L, E]:
         as each of an evaluation's failures is agreed before its next collective, ends the run where it
         says so (`survives`); else the run trains on once every device of the mesh still answers a
         collective (`_answering`; one that does not ends the run, its failure the cause), the failure said
-        whole (its traceback logged, shown, and counted to the tracker, `evaluation/failures`) and the step
+        whole (its traceback logged, shown, counted to the tracker, `evaluation/failures`, handed to it and to
+        the run's end, `EvaluationFailed`) and the step
         unscored: no ranking or stopping reads a score its evaluation did not make (`survived`); its
         seconds, to its failure and past the devices' answer, the run's outside its steps as a scored
         evaluation's are (`FitRun.other`, row 17013). `Evaluation.run` raises as it fails."""
@@ -1462,17 +1464,21 @@ class Evaluator[L, E]:
             _answering(self.mesh)
         except Exception as gone:
             raise failure from gone
-        run.evaluation_failures.append(step)
+        # Said once, whole: its traceback logged, shown, and handed to the tracker (`EvaluationFailed`) and to
+        # the run's end (`FitEnded.evaluations_failed`), so a run missing a score or a preview says why.
+        failed = EvaluationFailed.of(phase, step, failure)
+        run.evaluation_failures.append(failed)
         _log.error("the %s evaluation at step %d failed; the run goes on, the step unscored", phase, step,
                    exc_info=failure)
 
         def said() -> None:
             if jax.process_index() != 0:
                 return
-            self.display.note(f"The {phase} evaluation at step {step} failed ({type(failure).__name__}: "
-                              f"{failure}); the run goes on, the step unscored", style="bold red")
+            self.display.note(f"The {phase} evaluation at step {step} failed ({failed.error}); the run goes "
+                              "on, the step unscored", style="bold red")
             if self.tracker is not None:
                 self.tracker.log({"evaluation/failures": float(len(run.evaluation_failures))}, step)
+                self.tracker.artifact(failed, step)
 
         agreed(f"failed {phase} evaluation reporting", said)
 
