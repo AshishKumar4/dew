@@ -8,14 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
-from serving_support import (
-    admission_bytes,
-    assert_drawn_alone,
-    assert_same_draws,
-    paged_rows,
-    served,
-    submitted,
-)
+from serving_support import admission_bytes, assert_drawn_alone, assert_same_draws, served, submitted
 from test_serving import hybrid_model
 from test_speculative import longrope_drafter
 
@@ -127,7 +120,18 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
         server = Server.from_task(lone, **options)
         tickets = submitted(server, [(prompt, 9)])
         server.step()
-        assert [row.prefilled for row in server._rows.values()] == [chunk] and server.steps == 0
+        assert server.occupancy == 1 and server.steps == 0
+
+    def steps_to_draw(server, ticket) -> int:
+        """The steps `server` takes until `ticket`'s first token is read."""
+        taken = 0
+        while not ticket.tokens:
+            server.step()
+            taken += 1
+        return taken
+
+    # As many pieces as where the device has room for every step: the first was not cut.
+    assert 1 + steps_to_draw(server, tickets[0]) == steps_to_draw(whole, *submitted(whole, [(prompt, 9)]))
     server.run()
     assert_drawn_alone(tickets, lone, [(prompt, 9)])
 
@@ -329,8 +333,7 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     prompts = np.random.default_rng(0).integers(1, 10, (2, 40)).tolist()
     for prompt in prompts:
         served(server, [(prompt, 2)])
-    pool, kept = paged_rows(server).pages[0], [(prompts[1], 16)]
-    assert pool.count in pool._cached
+    kept, hits = [(prompts[1], 16)], server.prefix_hits
     ran, depths = server.programs.run, {}
 
     def watched(call, variables, resident, carried):
@@ -349,6 +352,7 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
                       jax.tree_util.tree_leaves_with_path(cache) if leaf_name(path) == CURSOR], axis=0)
     assert (reached > 64 - server.sizes.written).all(), reached
     assert_drawn_alone(served(server, kept), lone, kept)
+    assert server.prefix_hits > hits
     timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
 
     def stated(held, variables, resident, carried):

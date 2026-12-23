@@ -11,8 +11,11 @@ evicted (`_files`).
 
 Nothing a step runs waits for a file. A page is written behind the steps, dropped where more wait to be
 written than the store has `room` for, and read ahead of its request's seat, which waits for its own reads as
-it waits for a page another request is writing. A file another server evicted, a crash tore or a disk damaged
-is a miss: its pages are computed again.
+it waits for a page another request is writing. What is there is the directory's to say, looked for as each
+request comes, so a server reads what any other wrote meanwhile (`PrefixStore.find`). A file another server
+evicted, a crash tore or a disk damaged is a miss: its pages are computed again. So are those of a file the
+disk or its permissions refuse, which stays where it is, each refusal counted and its cause logged
+(`PrefixStore.refused`).
 """
 
 from __future__ import annotations
@@ -20,15 +23,18 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import functools
 import hashlib
 import importlib.metadata
 import io
+import itertools
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import threading
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -41,7 +47,7 @@ import numpy as np
 from filelock import FileLock
 from flax import linen as nn
 
-from dew._files import Unlocking, locked, replacing, reserved, write_atomically
+from dew._files import Unlocking, locked, reserved, write_atomically
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.progress import Progress
@@ -89,6 +95,13 @@ class Fetch:
         return all(entry.reading.done() for entry in self.entries)
 
 
+class Found(NamedTuple):
+    """The entries of a prompt's pages the store holds (`PrefixStore.find`), by their pages' digests."""
+
+    pages: frozenset[bytes] = frozenset()
+    states: frozenset[bytes] = frozenset()
+
+
 class NoRoom(OSError):
     """A store with no room for an entry, whatever gives way."""
 
@@ -100,8 +113,6 @@ class Opening(NamedTuple):
     identity: str
     leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]]
     """Each kind's leaves' shapes and dtypes, in the order its files hold them."""
-    held: frozenset[str]
-    """The files there, by their paths under the store's."""
 
 
 class PrefixStore:
@@ -117,14 +128,21 @@ class PrefixStore:
         self.room = room
         self.dropped = 0
         """The entries not written, the store having no room for them as they came."""
+        self.refused = 0
+        """The files the disk or their permissions refused to a read, each entry's pages computed again."""
+        self._causes: set[int | None] = set()
+        """The errors those reads raised, by number, each logged once."""
+        self._counting = threading.Lock()
+        """Held by a reader as it counts one (`_refusal`): several read at once."""
         self._full = False
         """Whether an entry found no room on the disk, which is said once."""
         self._identity = ""
         self._leaves: Mapping[Kind, list[tuple[tuple[int, ...], np.dtype]]] = {}
         """`Opening.leaves` of the directory in use."""
         self._held: set[str] = set()
-        """The files known to be there, by their paths under the store's: those found as a directory opened
-        and those written since. One another server wrote since is found by the next to open it."""
+        """The files this server found or wrote there and has not found gone since, by their paths under the
+        store's: a hint that spares copying an entry off the devices for a file that is there (`wants`), which
+        its write settles under the store's lock (`_claimed`)."""
         self._writing: set[str] = set()
         """The files waiting to be written, and the one being written."""
         self._entries: WeakValueDictionary[str, Entry] = WeakValueDictionary()
@@ -144,11 +162,8 @@ class PrefixStore:
         if self.most is not None and largest > self.most:
             raise ValueError(f"store_bytes ({self.most}) holds none of this server's prefix entries, of up "
                              f"to {largest} bytes each")
-        directory = self.path / identity
-        directory.mkdir(parents=True, exist_ok=True)
-        with os.scandir(directory) as files:
-            return Opening(self, identity, leaves, frozenset(
-                f"{identity}/{file.name}" for file in files if ENTRY.fullmatch(file.name)))
+        (self.path / identity).mkdir(parents=True, exist_ok=True)
+        return Opening(self, identity, leaves)
 
     def use(self, opening: Opening) -> None:
         """Read and write under `opening` from now on. A directory left with no entry goes: a run's reloads
@@ -157,7 +172,6 @@ class PrefixStore:
             with contextlib.suppress(OSError):
                 (self.path / self._identity).rmdir()
         self._identity, self._leaves = opening.identity, opening.leaves
-        self._held.update(opening.held)
         if self.most is not None and not self._names_most:
             self._named(self.most)
             self._names_most = True
@@ -188,19 +202,67 @@ class PrefixStore:
         return least
 
     def _name(self, kind: Kind, digest: bytes) -> str:
-        return f"{self._identity}/{kind}-{digest.hex()}"
+        return _filed_as(self._identity, kind, digest)
 
-    def fetch(self, digests: Sequence[bytes], shared: int, holds: Callable[[bytes], bool], *,
+    def find(self, digests: Sequence[bytes], holds: Callable[[bytes], bool], *,
+             stateful: bool) -> Future[Found]:
+        """Look, on a reader's thread, for the entries of a prompt's full pages, `digests`: those the server
+        lacks (`holds`, asked here), as far as it or the store has every one, and where a prefix is read with
+        a row state (`stateful`) the deepest state among them."""
+        own, there = [holds(digest) for digest in digests], functools.partial(self._there, self._identity)
+
+        def found() -> Found:
+            pages: list[bytes] = []
+            deep = 0
+            for digest, held in zip(digests, own, strict=True):
+                if not held:
+                    if not there("page", digest):
+                        break
+                    pages.append(digest)
+                deep += 1
+            states = (digest for digest in reversed(digests[:deep] if stateful else ())
+                      if there("state", digest))
+            return Found(frozenset(pages), frozenset(itertools.islice(states, 1)))
+
+        looking = self._readers.submit(found)
+        looking.add_done_callback(lambda _: self.read_ended())
+        return looking
+
+    def _there(self, identity: str, kind: Kind, digest: bytes) -> bool:
+        """Whether the store holds the entry of `digest` under `identity`, the one a prompt was looked for
+        under; a disk or permission that refuses to say is counted and told (`_refusal`)."""
+        name = _filed_as(identity, kind, digest)
+        try:
+            os.stat(self.path / name)
+        except (FileNotFoundError, NotADirectoryError):
+            self._held.discard(name)
+            return False
+        except OSError as failure:
+            self._refusal(failure)
+            return False
+        self._held.add(name)
+        return True
+
+    def _refusal(self, failure: OSError) -> None:
+        """Count a file the disk or its permissions refused, and log the first of each cause."""
+        with self._counting:
+            self.refused += 1
+            said = failure.errno in self._causes
+            self._causes.add(failure.errno)
+        if not said:
+            _log.error("a prefix entry could not be read, and its pages are computed again, as those of any "
+                       "other refused so: %s", failure)
+
+    def fetch(self, digests: Sequence[bytes], shared: int, holds: Callable[[bytes], bool], found: Found, *,
               stateful: bool) -> Fetch:
         """Start reading what lets a prompt share its full pages, `digests`, past the first `shared` it can
-        already: each page the server lacks (`holds`), as far as it or the store has every one, and where a
-        prefix is read with a row state (`stateful`), as deep as the store has one, that state, whose pages
-        may all be the server's still. A prompt the store takes no further reads nothing."""
+        already: each page the server lacks (`holds`), as far as it has every one or the store was `found` to,
+        and where a prefix is read with a row state (`stateful`), as deep as the store has one, that state,
+        whose pages may all be the server's still. A prompt the store takes no further reads nothing."""
         deep = shared
-        while deep < len(digests) and (holds(digests[deep])
-                                       or self._name("page", digests[deep]) in self._held):
+        while deep < len(digests) and (holds(digests[deep]) or digests[deep] in found.pages):
             deep += 1
-        while stateful and deep > shared and self._name("state", digests[deep - 1]) not in self._held:
+        while stateful and deep > shared and digests[deep - 1] not in found.states:
             deep -= 1
         wanted: list[tuple[Kind, bytes]] = [("page", digest) for digest in digests[shared:deep]
                                             if not holds(digest)]
@@ -245,12 +307,15 @@ class PrefixStore:
 
     def _read(self, name: str, leaves: list[tuple[tuple[int, ...], np.dtype]]) -> list[np.ndarray] | None:
         """The file `name`'s leaves, now the most recently read; None where it is gone, cut short or
-        damaged."""
+        damaged, or refused by the disk or its permissions (`_refusal`), which says nothing of the file."""
         path = self.path / name
         try:
-            stored = np.fromfile(path, np.uint8)
-        except OSError:
+            stored = np.frombuffer(path.read_bytes(), np.uint8)
+        except FileNotFoundError:
             self._held.discard(name)
+            return None
+        except OSError as failure:
+            self._refusal(failure)
             return None
         size = _filed(leaves)
         if len(stored) != size or zlib.crc32(stored[:-CHECKED]) != int.from_bytes(
@@ -271,18 +336,18 @@ class PrefixStore:
         return found
 
     def _write(self, name: str, leaves: list[np.ndarray]) -> None:
-        """Write `leaves` as the file `name`, whole or not at all, once the store has room for it. A disk
-        that takes no more keeps no entry and stops no request."""
+        """Write `leaves` as the file `name`, whole or not at all, where no server has or writes it now, once
+        the store has room for it. A disk that takes no more keeps no entry and stops no request."""
         path = self.path / name
         parts = [np.ascontiguousarray(leaf).reshape(-1).view(np.uint8) for leaf in leaves]
         checksum = 0
         for part in parts:
             checksum = zlib.crc32(part, checksum)
         try:
-            with self._room(path, CHECKED + sum(part.size for part in parts)) as file:
-                for part in parts:
-                    file.write(part)
-                file.write(checksum.to_bytes(CHECKED, "little"))
+            with self._claimed(path, CHECKED + sum(part.size for part in parts)) as file:
+                if file is not None:
+                    for part in (*parts, checksum.to_bytes(CHECKED, "little")):
+                        file.write(part)
         except NoRoom as failure:
             if not self._full:
                 self._full = True
@@ -293,29 +358,46 @@ class PrefixStore:
             self._writing.discard(name)
 
     @contextlib.contextmanager
-    def _room(self, path: Path, size: int) -> Iterator[io.BufferedWriter]:
-        """A file to write `size` bytes to, the store's room for them taken (`_cleared`), published as `path`
-        once the block ends, or gone where it raises. It is held locked until it is published, that under the
-        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`)."""
+    def _claimed(self, path: Path, size: int) -> Iterator[io.BufferedWriter | None]:
+        """A file to write the entry `path` of `size` bytes to, the store's room for them taken (`_cleared`),
+        published as `path` once the block ends, or gone where it raises; None where the store holds the entry
+        or another server is writing it. The file's name is the entry's own, made and held locked under the
+        store's lock until it is published under it, so one server at a time writes an entry and takes its
+        bytes once, and no server's eviction finds the file free, as it finds one a crash left (`_live`)."""
+        name = str(path.relative_to(self.path))
         path.parent.mkdir(parents=True, exist_ok=True)
-        with (contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary,
-              Unlocking(temporary, "r+") as file):
-            locked(file)
+        writing = path.with_name(f".dew-{hashlib.blake2b(name.encode(), digest_size=16).hexdigest()}.tmp")
+        with self._locked():
+            file = None
+            if path.exists():
+                self._held.add(name)
+            elif not writing.exists() or not _live(writing):
+                writing.unlink(missing_ok=True)
+                file = Unlocking(writing, "x+")
+                locked(file)
+        if file is None:
+            yield None
+            return
+        written = False
+        try:
             self._cleared(size, file)
             writer = io.BufferedWriter(file)
             yield writer
             writer.detach()
-            publishing.enter_context(self._publishing(str(path.relative_to(self.path))))
-
-    @contextlib.contextmanager
-    def _publishing(self, name: str) -> Iterator[None]:
-        """The store locked as the block's end publishes the entry `name`, which then counts as any against a
-        bound named since it took its room (`_trimmed`): held before that, so where it gives way itself it is
-        one to write again (row 19621)."""
-        with self._locked():
-            yield
-            self._held.add(name)
-            self._trimmed()
+            written = True
+        finally:
+            # Published or gone under the lock it was claimed under: past it, its name may be another
+            # server's write.
+            with self._locked():
+                file.close()
+                if written:
+                    os.replace(writing, path)
+                    # It counts now as any against a bound named since it took its room: held before that,
+                    # so where it gives way itself it is one to write again (row 19621).
+                    self._held.add(name)
+                    self._trimmed()
+                else:
+                    writing.unlink(missing_ok=True)
 
     def _locked(self) -> FileLock:
         """The lock every server that shares the store counts and evicts under."""
@@ -397,6 +479,11 @@ WRITING = re.compile(r"\.dew-[0-9a-f]+\.tmp")
 """A write in progress, or one a crash left (`dew._files.replacing`)."""
 MOST = re.compile(r"\.prefix\.most-(\d+)-[0-9a-f]+")
 """A file by which a server names the most bytes it lets the store hold (`PrefixStore._named`)."""
+
+
+def _filed_as(identity: str, kind: Kind, digest: bytes) -> str:
+    """The file of `digest`'s entry in the directory of `identity`, by its path under the store's."""
+    return f"{identity}/{kind}-{digest.hex()}"
 
 
 def _nothing() -> None:

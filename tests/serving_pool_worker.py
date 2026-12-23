@@ -13,10 +13,40 @@ from rl_support import pooled_rollout
 from dew.training import TrainerAdvanced
 
 
+def refused_reloads(server) -> list[bool]:
+    """Whether this process saw `server` refuse each of three reloads: of weights the first process alone
+    holds; of another mesh's, the first process handed a leaf of misshapen; and of each process's own, the
+    first's in half the width."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.training import MeshSpec
+
+    first = jax.process_index() == 0
+    backwards = MeshSpec(fsdp=jax.device_count()).build(jax.devices()[::-1])
+    served, structure = jax.tree.flatten(server.variables)
+    lone, others = ([jax.make_array_from_callback(
+        leaf.shape, lies, lambda part, leaf=leaf: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype)
+        for leaf in served] for lies in (jax.sharding.make_single_device_sharding(jax.devices()[0]),
+                                         jax.sharding.NamedSharding(backwards, jax.sharding.PartitionSpec())))
+    if first:
+        others[-1] = np.zeros((*others[-1].shape, 2), others[-1].dtype)
+    own = [jnp.zeros(leaf.shape, jnp.float16 if first and jnp.issubdtype(leaf.dtype, jnp.floating)
+                     else leaf.dtype) for leaf in served]
+    refused = []
+    for leaves in (lone, others, own):
+        try:
+            server.reload(server._served[0], structure.unflatten(leaves))
+            refused.append(False)
+        except (ValueError, RuntimeError):  # This process's own refusal, or its peer's.
+            refused.append(True)
+    return refused
+
+
 def mode_served_refusals(args) -> dict:
-    """Refuse a single-process engine, then score together, before and after refusing to reload weights the
-    first process alone holds. Exercise both a full stop and a continuation into a smaller bucket with the
-    schema read as context."""
+    """Refuse a single-process engine, then score together, before and after refusing reloads
+    (`refused_reloads`). Exercise both a full stop and a continuation into a smaller bucket with the schema
+    read as context."""
     from dataclasses import replace
 
     import jax
@@ -62,14 +92,7 @@ def mode_served_refusals(args) -> dict:
         except ValueError as error:
             scoring = str(error)
     score(server, "refund", 1, 1)
-    alone = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    try:
-        server.reload(server._served[0], jax.tree.map(lambda leaf: jax.make_array_from_callback(
-            leaf.shape, alone, lambda part: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype),
-            server.variables))
-        refused = False
-    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
-        refused = True
+    refused = refused_reloads(server)
     score(server, "refund", 1, 1)
     task, context, counts = server_for("context", 1.0)
     score(context, "refund " * 128, 3, STEPS)

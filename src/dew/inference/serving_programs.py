@@ -71,7 +71,7 @@ from dew.inference.serving_kernel import (
     table_program,
     traced,
 )
-from dew.inference.serving_keys import key_data, no_rows, row_keys
+from dew.inference.serving_keys import compile_row_keys, key_data, row_keys
 from dew.inference.serving_moves import held_by_all, held_here, keyed_on, local_groups, row_groups
 from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_times, next_size, placed_after
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
@@ -207,10 +207,10 @@ class Programs:
         assert held is not None, "a step's local phase returns its outcome"
         return held, words
 
-    def placed(self, local: Sequence[np.ndarray | jax.Array]) -> list[jax.Array]:
+    def placed(self, local: Sequence[np.ndarray]) -> list[jax.Array]:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row
         where one process holds the mesh, and on a mesh over several, the admission's global arrays made
-        of each process's rows. A device's array goes from it to the others, never through the host."""
+        of each process's rows."""
         if not self.pooled:
             return jax.device_put(list(local), self._admitted)
         assert self._admitted is not None, "a server over several processes is on a mesh"
@@ -224,11 +224,18 @@ class Programs:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
         compiled ahead (`compile`). `keys` lie wherever their requests put them, or on the host: each
-        goes to one device first, so every mix of them is one program's, and the host waits for none, given
-        or made (`placed`), so a key still being computed holds no call back."""
+        goes to one device first, so every mix of them is one program's, and each group's from there to its
+        devices by a copy alone, never through the host, so a key still being computed holds no call back."""
         with self.context(), jax.set_mesh(None):
-            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng)
-            return self.placed([made])[0]
+            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng, len(self.local))
+        if self._admitted is None:
+            return made[0]
+        each, *shape = made[0].shape
+        whole = (each * self.groups, *shape)
+        groups = {device: (index[0].start or 0) // each
+                  for device, index in self._admitted.addressable_devices_indices_map(whole).items()}
+        return jax.make_array_from_single_device_arrays(whole, self._admitted, [
+            jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
 
     def blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
         """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
@@ -386,15 +393,16 @@ class Programs:
         return Call(self.sizes.admitting(sized, held), admission, sized)
 
     def compile(self, over: PoolPrograms, calls: Iterable[Call]) -> None:
-        """Compile `over`'s steps for `calls` before any runs, and what makes and places the keys of each
-        one's rows on this process (`row_keys`)."""
+        """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
+        this process (`compile_row_keys`)."""
         rows: set[int] = set()
         for call in calls:
             self.compiled(over, call)
             if call.admission is not None:
                 rows.add(call.admission.slots.shape[0] // self.groups * len(self.local))
         for count in sorted(rows):
-            self.row_keys(*no_rows(count, self.prng))
+            with self.context(), jax.set_mesh(None):
+                compile_row_keys(count, self.prng, len(self.local), self._keyed_on)
 
     def compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose

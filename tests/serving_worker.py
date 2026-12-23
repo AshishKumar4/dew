@@ -29,8 +29,9 @@ def halves() -> tuple[list, list]:
 
 def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
     """Reload `server` with `model`'s weights as a trainer lays them over two meshes, neither the server's,
-    one of them the processes' devices in reverse; then with weights the first process alone holds, and return
-    whether each process refused those. One process reloads its own."""
+    one of them the processes' devices in reverse; then with weights the first process alone holds, and with
+    the trainer's, a leaf of them misshapen on the first, and return whether each process refused both. One
+    process reloads its own."""
     import jax
     import numpy as np
     from model_support import initialized
@@ -48,19 +49,23 @@ def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
         laid = [jax.tree.leaves(place(initialized(model, key=5), MeshSpec(fsdp=fsdp_size).build(order),
                                       Layout(min_shard=1, tolerance=1.0)))
                 for order in (jax.devices(), jax.devices()[::-1])]
-    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), [
-        pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]))
+    trained = [pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]
+    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), trained))
     # Every other leaf on its second device, so a packed leaf's parts lie apart.
     left, own = initialized(model, key=7), jax.devices()[:2]
     alone = [jax.make_array_from_callback(
         leaf.shape, jax.sharding.make_single_device_sharding(own[index % 2]),
         lambda part, leaf=leaf: np.asarray(leaf)[part], dtype=leaf.dtype)
         for index, leaf in enumerate(jax.tree.leaves(left))]
-    try:
-        server.reload(jax.tree.unflatten(jax.tree.structure(left), alone))
-    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
-        return True
-    return False
+    if jax.process_index() == 0:
+        trained[-1] = np.zeros((*trained[-1].shape, 2), trained[-1].dtype)
+    refused = 0
+    for leaves in (alone, trained):
+        try:
+            server.reload(jax.tree.unflatten(jax.tree.structure(left), leaves))
+        except (ValueError, RuntimeError):  # This process's own refusal, or its peer's.
+            refused += 1
+    return refused == 2
 
 
 def mode_pooled_server(args) -> dict:
@@ -158,7 +163,8 @@ def mode_pooled_server(args) -> dict:
 
 def mode_lone_store(args) -> dict:
     """The first process alone serves over its own device, its prefixes kept in a store beside --out, reloads
-    other weights and serves them; the other takes part in nothing."""
+    other weights and serves them, and refuses weights the other's device holds; the other takes part in
+    nothing."""
     import jax
     from model_support import initialized, serving_task
 
@@ -184,7 +190,14 @@ def mode_lone_store(args) -> dict:
             assert store is not None
             store.flush()
     directories = [each for each in path.iterdir() if each.is_dir()]
-    return {"shared": server.prefix_hits, "directories": len(directories)}
+    elsewhere = jax.sharding.make_single_device_sharding(jax.devices()[-1])
+    try:
+        server.reload(jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, elsewhere, lambda _: None, dtype=leaf.dtype), server.variables))
+        refused = False
+    except ValueError:
+        refused = True
+    return {"shared": server.prefix_hits, "directories": len(directories), "refused": refused}
 
 
 def compiled_crosswise(mesh) -> bool:
