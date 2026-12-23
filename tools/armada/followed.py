@@ -248,6 +248,10 @@ def read(event: str, args: tuple, root: str) -> str | None:
     return f"{BOTH}{place}" if both and place is not None else place
 
 
+PLUGIN_SEARCH = os.path.join("site-packages", "jax", "_src", "numpy", "array_constructors.py")
+"""JAX's module that looks for its ROCm plugin (`naming`)."""
+STANDARD = os.path.dirname(os.__file__) + os.sep + "importlib", pathlib.__file__.removesuffix("__init__.py")
+"""What the files of the standard library that open an installed distribution's metadata start with."""
 PYTEST_CONFIG = f"{os.sep}_pytest{os.sep}config{os.sep}"
 """Where pytest reads its configuration (`configuring`)."""
 
@@ -259,13 +263,25 @@ def metadata_of(name: str) -> str | None:
     (2026-12-13: a read of `version('einops')` keyed no pin of it)."""
     # Its folder is the name, escaped (no "-" in it), then "-" and the version, if any (PEP 427, 376).
     folder, _, file = name.rpartition(os.sep)
-    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder:
+    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder or naming():
         return None
     held = os.path.basename(folder)
     for suffix in (".dist-info", ".egg-info"):
         if held.endswith(suffix):
             return DIST + normalized(held.removesuffix(suffix).partition("-")[0])
     return None
+
+
+def naming() -> bool:
+    """Whether the open the audit hook reports (`metadata_of`, four frames up) is JAX's, looking as it is
+    imported for a ROCm plugin among every installed distribution by the name in its metadata
+    (`PLUGIN_SEARCH`): every key holds the names of all its lock installs (digests.py's `shared_part`). Read
+    as inputs, they keyed each row that imports JAX by every pin of the lock, so any bump ran the suite cold
+    (row 19743)."""
+    frame = sys._getframe(4)
+    while frame is not None and frame.f_code.co_filename.startswith(STANDARD):
+        frame = frame.f_back
+    return frame is not None and frame.f_code.co_filename.endswith(PLUGIN_SEARCH)
 
 
 def configuring() -> bool:

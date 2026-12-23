@@ -117,7 +117,8 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     """A file's record names each installed distribution its run imported a module of (followed.py's `DIST`),
     keyed by its pins in the environment's locks: a bump of einops's pin reruns the file that imported einops
     and the one that read its installed version alone (importlib.metadata, which imports none of it, from a
-    wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest.
+    wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest,
+    the one that imported JAX among them, whose search for a plugin opens every installed one's metadata.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -138,18 +139,19 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
         "test_egg.py": f"import sys\nsys.path.insert(0, {str(egg.parent)!r})\n"
                        "from importlib.metadata import version\n"
                        "def test_egg():\n    assert version('vendored') == '1'\n",
+        "test_jax.py": "import jax\ndef test_jax():\n    assert jax.numpy\n",
         "test_version.py": "from importlib.metadata import version\n"
                            "def test_version():\n    assert version('einops')\n"}, {})
-    assert reused() == [True, True, True, True]
+    assert reused() == [True, True, True, True, True]
     lock.write_text(pinned.format(2, 1))
-    assert reused() == [False, True, True, False]
+    assert reused() == [False, True, True, True, False]
     lock.write_text(pinned.format(1, 2))
-    assert reused() == [True, True, False, True]
+    assert reused() == [True, True, False, True, True]
     lock.write_text(pinned.format(1, 1))
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
-    assert reused() == [True, True, True, True]
+    assert reused() == [True, True, True, True, True]
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
-    assert reused() == [False, False, False, False]
+    assert reused() == [False, False, False, False, False]
 
 
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,
