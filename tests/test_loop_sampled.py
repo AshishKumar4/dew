@@ -503,14 +503,6 @@ def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built
         assert streaming.refusal(drawing, stated=False, ahead=False) is not None
 
 
-def unnormed() -> CausalTransformer:
-    """A tiny decoder whose middle layer a loop of `CAP` passes runs, its queries and keys un-normed, whose
-    scale QK-Clip bounds."""
-    return CausalTransformer(vocab_size=256, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                             max_seq_len=128, qk_norm=False,
-                             loop=Loop(CAP, layers=(1, 2)))
-
-
 class Replayed(LMObjective):
     """The LM objective, its statistics its loss's total and mass as a pair, no `Ratio`: a window replays
     them (`pooled_by_mean`), whatever the step's pass count."""

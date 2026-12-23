@@ -10,19 +10,9 @@ def output_heads(value: np.ndarray, heads: int) -> np.ndarray:
     return value.T.reshape(heads, -1, value.shape[0])
 
 
-def output_merged(value: np.ndarray) -> np.ndarray:
-    """`output_heads`'s inverse."""
-    return value.reshape(-1, value.shape[-1]).T
-
-
 def dew_kernel(value: np.ndarray) -> np.ndarray:
     """A torch linear weight [out, in] as [in, out], or a conv's [out, in, h, w] as [h, w, in, out]."""
     return value.transpose(2, 3, 1, 0) if value.ndim == 4 else value.T
-
-
-def torch_kernel(value: np.ndarray) -> np.ndarray:
-    """`dew_kernel`'s inverse."""
-    return value.transpose(3, 2, 0, 1) if value.ndim == 4 else value.T
 
 
 def dew_leaf(path: tuple[str, ...], value: np.ndarray, heads: int) -> np.ndarray:
@@ -31,13 +21,6 @@ def dew_leaf(path: tuple[str, ...], value: np.ndarray, heads: int) -> np.ndarray
     if path[-2:] == ("to_out_0", "kernel"):
         return output_heads(value, heads)
     return dew_kernel(value) if path[-1] == "kernel" else value
-
-
-def torch_leaf(path: tuple[str, ...], value: np.ndarray) -> np.ndarray:
-    """`dew_leaf`'s inverse."""
-    if path[-2:] == ("to_out_0", "kernel"):
-        return output_merged(value)
-    return torch_kernel(value) if path[-1] == "kernel" else value
 
 
 def node(tree, path: tuple[str, ...]):

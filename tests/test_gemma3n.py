@@ -24,7 +24,6 @@ from dew.nn.mlp import GatedMLP
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "gemma3n"
 HIDDEN, COPIES = 32, 4
-ALTUP_SEEDS, PADDED_SEEDS = 128, 256
 
 
 def fixture() -> dict:
