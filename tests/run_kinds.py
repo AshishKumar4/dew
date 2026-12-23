@@ -22,7 +22,7 @@ from token_support import write_token_corpus
 from dew import registry
 from dew._cli.main import main
 from dew.config import LowerTarget, ObjectiveConfig, RunConfig, SourceOptions, TrainerConfig
-from dew.config.diffusion import DEFAULT_MODEL_CONFIG, DiffusionRunConfig
+from dew.config.diffusion import DiffusionRunConfig
 from dew.config.jepa import JepaRunConfig
 from dew.config.lm import LMRunConfig
 from dew.data import TFDS, Files, Loading, images as image_steps, presets
@@ -36,7 +36,6 @@ from dew.inputs import TextCondition
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.jepa import JepaEncoder, JepaPredictor
-from dew.nn.backbones.unet import Unet
 from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig
@@ -152,23 +151,6 @@ def diffusion(root: Path, drawn: bool) -> RunConfig:
                                                     steps=2)))
 
 
-def published(root: Path, drawn: bool) -> RunConfig:
-    """A diffusion run over the tiny SD pipeline (tiny_diffusers.tar.xz's `sd`, unpacked under `root`) naming
-    no preset, so it trains the pipeline's own process over its grid (`ImageSettings.grid_process`)."""
-    from interop_support import tiny_pipeline
-
-    pipeline = root / "tiny_diffusers" / "sd"
-    if not pipeline.exists():
-        tiny_pipeline(root / "tiny_diffusers", "sd")
-    train, held = pictures()
-    return DiffusionRunConfig(
-        pretrained=str(pipeline), preset=None,
-        model=ModelConfig(
-            functools.partial(Unet, **{**DEFAULT_MODEL_CONFIG, "dtype": "float32"})),
-        data=captioned(train, 32, drawn=drawn), validation=captioned(held, 32, drawn=False), val_metrics=(),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, steps=2)))
-
-
 def jepa(root: Path, drawn: bool) -> RunConfig:
     del root
     train, held = pictures()
@@ -272,6 +254,14 @@ def state_then_question() -> tuple[QuestionSegment, ...]:
 BESIDE = {"layout.framing": {"rows": RowBudgets(segments=built_in(None, "question_first"), max_len=256)},
           "layout.unit": {"rows": RowBudgets(segments=state_then_question(), max_len=256)},
           "context_encoder": {"context": CrossContext(layers=(0,), length=64)}}
+"""What an option's reader takes it only beside, by the run's path, set with it: a framing frames a row of
+its own segments (`_budgeted`), here the question layout's own row as segments (`built_in`), in a row long
+enough for its conversation's turns; a unit encodes a row of segments, the built-in row piece by piece,
+here one whose state's text abuts its question's (`state_then_question`), where a tokenizer that merges
+"n" and "c" (`merged`'s) reads a row encoded whole as other tokens;
+a context's encoder encodes it for context layers, which read a row's context."""
+
+
 def lettered(root: Path, drawn: bool) -> RunConfig:
     """A decision run of a fresh letter readout (`--head letters`) over a tiny causal source, its rows
     lettered option lines read at an answer cue, the layout's labels the head's."""
