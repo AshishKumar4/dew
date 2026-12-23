@@ -223,12 +223,12 @@ def test_a_dense_kernel_gradients_split_states_its_alike_runs_steps(rows, runs, 
 
 @pytest.mark.parametrize(("width", "prologued"), [(2048, False), (64, True)])
 def test_a_kernel_gradients_prologue_forms_its_rows_once(width, prologued):
-    """`gemm_route._prologue_keeps_launch`: a kernel gradient whose rows a prologue forms (a gated MLP's down
+    """`gemm_route._prologue_launch`: a kernel gradient whose rows a prologue forms (a gated MLP's down
     projection, its SwiGLU of the gate's and up's products; a mixture's, whose input gradient forms no
     operand beside its cotangents) takes the prologue on an H100's launch where its tile is the gradient's
     one column tile; a gradient of more forms the rows once in XLA and multiplies them on the plain launch
     (an H100's prologued 2048-column one ran 1752 us, the plain one 1079)."""
-    from dew.nn.kernels.gemm_route import _prologue_keeps_launch
+    from dew.nn.kernels.gemm_route import _prologue_launch
 
     def gated(gate, up):
         return jax.nn.silu(gate) * up
@@ -238,9 +238,9 @@ def test_a_kernel_gradients_prologue_forms_its_rows_once(width, prologued):
                                                                          (rows, width)))
     options = {'interpret_on_cpu': False, 'precision': None, 'gather': None}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        kept = _prologue_keeps_launch(gate, cotangent, None, gated, (up,), (('rows', 'depth'),),
-                                      jnp.bfloat16, options)
-    assert kept == prologued
+        kept = _prologue_launch(gate, cotangent, None, gated, (up,), (('rows', 'depth'),), jnp.bfloat16,
+                                options)
+    assert kept == ("mosaic" if prologued else None)
 
 
 @INTERPRETS

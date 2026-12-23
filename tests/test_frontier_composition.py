@@ -810,9 +810,12 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     m_off = CausalTransformer(**common, remat=off_policy)
     m_save = CausalTransformer(**common, remat=save_policy)
     m_f64 = CausalTransformer(**{**common, "dtype": "float64"}, remat=save_policy)
-    tok = jnp.asarray(np.random.default_rng(19027).integers(1, 32, (4, 8)), jnp.int32)
-    cot = jax.random.normal(jax.random.key(19027), (4, 8, 32), jnp.float32) * 0.1
-    variables = nn.unbox(m_off.init(jax.random.key(19028), tok, train=True))
+    initialized = jax.jit(functools.partial(m_off.init, train=True))
+
+    def drawn(seed):
+        tokens = jnp.asarray(np.random.default_rng(19027 + seed).integers(1, 32, (4, 8)), jnp.int32)
+        cotangent = jax.random.normal(jax.random.key(19027 + seed), (4, 8, 32), jnp.float32) * 0.1
+        return nn.unbox(initialized(jax.random.key(19028 + seed), tokens)), tokens, cotangent
 
     # Explicit FSDP mesh with `Loop(remat=False) + RematPolicy(offload=...) + Mixture + ROUTER_COLLECTION`.
     from reference_error import as_given, assert_as_exact, dew_path
@@ -851,24 +854,16 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
 
         return _run
 
-    initialized = jax.jit(functools.partial(m_off.init, train=True))
-
-    def _draw_fsdp(seed):
-        t_d = jnp.asarray(np.random.default_rng(19027 + seed).integers(1, 32, (4, 8)), jnp.int32)
-        c_d = jax.random.normal(jax.random.key(19027 + seed), (4, 8, 32), jnp.float32) * 0.1
-        v_d = nn.unbox(initialized(jax.random.key(19028 + seed), t_d))
-        return v_d, t_d, c_d
-
     assert_as_exact(
         as_given(_eval_fsdp(m_off)),
         dew_path(as_given(_eval_fsdp(m_save))),
-        _draw_fsdp,
+        drawn,
         "composed offloaded loop Explicit FSDP MoE",
         seeds=8,
         truth_fn=as_given(_eval_fsdp(m_f64, wide=True)),
     )
 
-    _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot)
+    _check_offloaded_manual_and_host_defaults(m_off, m_save, *drawn(0))
 
 
 def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot) -> None:

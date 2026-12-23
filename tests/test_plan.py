@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import logging
 import struct
@@ -753,6 +754,69 @@ def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_
     candidate = SimpleNamespace(traced=plain, share=1.0)
     assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
     assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
+
+
+def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_keeps_the_same():
+    """What a step keeps is the best of every choice its room holds: taken by most operations a byte first,
+    the first case's room went to one value where two saving more fit it. Two processes holding different
+    shares of a step's rows, in different rooms, keep the same names, each at its own bytes."""
+    from types import SimpleNamespace
+
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.nn.residuals import RESIDUALS, Residual
+    from dew.training import keeping
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    up, down, gate = Residual.UP_PROJ, Residual.DOWN_PROJ, Residual.GATE_PROJ
+
+    def chosen(offers, *rooms: int) -> list[str]:
+        return keeping.chosen([keeping.Offer(*offer) for offer in offers], rooms)
+
+    assert chosen([(up, 66, (6,)), (down, 50, (5,)), (gate, 50, (5,))], 10) == [down, gate]
+    # Each process's bytes count against its own room, not the most of any against the least.
+    halved = [(up, 528, (96, 48)), (down, 400, (80, 40)), (gate, 400, (80, 40))]
+    assert chosen(halved, 256, 128) == [up, down, gate]
+    # A policy names no value of a layer's own, and no room refuses a value of no bytes.
+    assert chosen([("a layer's own", 5, (1,)), (up, 5, (0,))], 10) == []
+    rng = np.random.default_rng(0)
+    for processes in (1, 2) * 20:
+        offers = [(name, int(rng.integers(1, 1 << 44)), tuple(map(int, rng.integers(1, 1 << 33, processes))))
+                  for name in RESIDUALS[:9]]
+        rooms = tuple(map(int, rng.integers(0, 1 << 35, processes)))
+        fitting = [some for count in range(10) for some in itertools.combinations(offers, count)
+                   if all(sum(held[at] for *_, held in some) <= room for at, room in enumerate(rooms))]
+        kept = tuple(offer for offer in offers if offer[0] in chosen(offers, *rooms))
+        assert kept in fitting, (offers, rooms, kept)
+        assert sum(work for _, work, _ in kept) == max(sum(work for _, work, _ in some) for some in fitting)
+
+    def loss(wide, rows, widened, narrowed, gated):
+        wide, rows = rows_of(wide), rows_of(rows)
+        return (checkpoint_name(wide @ widened, up).sum() + checkpoint_name(rows @ narrowed, down).sum()
+                + checkpoint_name(rows @ gated, gate).sum())
+
+    # `up` holds 96 bytes and saves 528 operations, the others 80 and 400 each.
+    step = jax.make_jaxpr(loss)(*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+        (4, 11), (4, 10), (11, 6), (10, 5), (10, 5)))).jaxpr
+    model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+
+    def keeps(share: float, room: int, gather) -> list[tuple[str, int]]:
+        candidate = SimpleNamespace(traced=step, share=share)
+        return FitSearch.kept(SimpleNamespace(gather=gather), place, candidate, room, 1.0)
+
+    said: list = []
+
+    def alone(value) -> list:
+        said.append(json.loads(json.dumps(value)))
+        return [value]
+
+    # Alone, neither process keeps a value the other does; together both keep the one worth the most to them.
+    processes = ((0.5, 80), (1.0, 100))
+    apart = [keeps(share, room, alone) for share, room in processes]
+    assert apart == [[(down, 40), (gate, 40)], [(up, 96)]]
+    assert [keeps(share, room, lambda _: said) for share, room in processes] == [[(up, 48)], [(up, 96)]]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
@@ -1626,7 +1690,9 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
 
     # `rime-canon` ConfigKey refuses non-portable unordered cyclic ties and rung record keys preserve
     # XLA flag token boundaries (`--a` + `--b` != `--a --b`).
-    from dew import _rime, _stated
+    import rime
+
+    from dew import _stated
 
     assert _stated.config_key("dew.test.cfg", {"a": 1, "b": 2}, "cfg") == _stated.config_key(
         "dew.test.cfg", {"b": 2, "a": 1}, "cfg"
@@ -1637,9 +1703,9 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     val_b.append(["b", val_b])
     with pytest.raises(ValueError):
         _stated.config_key("dew.test.cfg", {float("nan"): val_a, float("nan"): val_b}, "cfg")
-    assert _rime.derive_rung_record_key(
+    assert rime.derive_rung_record_key(
         str(key_full["program"]), ["H100"], ["--a", "--b"]
-    ) != _rime.derive_rung_record_key(str(key_full["program"]), ["H100"], ["--a --b"])
+    ) != rime.derive_rung_record_key(str(key_full["program"]), ["H100"], ["--a --b"])
 
 
 HELD_KEY = """
@@ -1983,3 +2049,55 @@ def test_the_executable_a_profile_replaces_goes_with_its_program(earlier):
     # Nothing live past what the trial held with the admitted step alive: the earlier trainer's, which no
     # store keeps (row 12131), may be freed with the unguided lowering the two shared.
     assert not live - trials.live and int(state.step) == 3, (live, trials.live)
+
+
+@pytest.mark.parametrize(("fits", "admitted"), [
+    (lambda loop: True, None),
+    (lambda loop: loop.checkpoints, "spanned"),
+    (lambda loop: loop.planned_remat == "whole", "whole")],
+    ids=["generous", "tighter", "tight"])
+def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_where_they_fit(fits, admitted):
+    """A run stating its layers' rung whose loop leaves its passes' recomputation to the search
+    (`Loop(remat="auto")`): the search asks its passes kept whole first, a generous step settling there at its
+    first compile; then each pass recomputed with its sub-blocks spanned, then whole, its layers' rung as
+    stated at each (`FitSearch.ladder`, `keeping.same_rungs`), a step fitting only where the passes recompute
+    settling at the first of them it fits (row 17771)."""
+    from dew.nn.backbones import decoder_recompute
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training.planning import FitSearch
+
+    minimal = REMAT_POLICIES["minimal"]
+    spanned = dataclasses.replace(minimal, spanned_local=True)
+    # Each policy asked by its name, a policy past them as itself.
+    named = {minimal: "minimal", spanned: "spanned"}
+
+    class Stated(FitSearch):
+        """A search whose compiles' verdicts are stated by the place its loop's passes stand at (`fits`)."""
+
+        witnessed: list
+
+        def fits_here(self, split: int) -> bool:
+            (decoder,) = self.rung_now().modules
+            layers = decoder_recompute.layer_policy(decoder)
+            self.witnessed.append((decoder.loop.planned_remat, named.get(layers, layers)))
+            if fits(decoder.loop):
+                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
+                return True
+            return False
+
+        def kept(self, place, candidate, room, ratio):
+            return []
+
+    trainer = lm(policy="auto", layers=2, remat=minimal, loop=Loop(steps=2, remat="auto"))
+    search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
+                    trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False, ns_group=None,
+                    base=None, resumed=None)
+    search.witnessed = []
+    planned, _ = search.admitted([1], 0)
+    (decoder,) = planned.at.modules
+    assert decoder.loop.planned_remat == admitted, search.witnessed
+    # Each place as it was first asked, a place asked again under other options once.
+    places = [place for index, place in enumerate(search.witnessed) if place not in search.witnessed[:index]]
+    assert places == [(None, "minimal"), ("spanned", "spanned"), ("whole", "minimal")][
+        :1 + (None, "spanned", "whole").index(admitted)], search.witnessed

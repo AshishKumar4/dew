@@ -32,9 +32,10 @@ def mode_pooled_server(args) -> dict:
     the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
     devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
     store serves the same rounds `again`; with `interleaved` it serves them again `reloaded`, with weights a
-    trainer lays over two meshes, neither its own, one of them the processes' devices in reverse. One process
-    serves every prompt in both rounds."""
+    trainer lays over two meshes, neither its own, one of them the processes' devices in reverse, and once it
+    `refused` weights the first process alone held. One process serves every prompt in both rounds."""
     import jax
+    import numpy as np
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from test_serving import hybrid_task
@@ -100,12 +101,24 @@ def mode_pooled_server(args) -> dict:
     if args.interleaved:
         fresh = initialized(bound.model, key=5)
         if processes > 1:
-            with boxed(decoder_axes(bound.model)):
-                laid = [jax.tree.leaves(place(fresh, MeshSpec(fsdp=args.fsdp_size).build(order), Layout(
-                    min_shard=1, tolerance=1.0))) for order in (jax.devices(), jax.devices()[::-1])]
+            with boxed(decoder_axes(bound.model)):  # `place` takes its tree over, so each its own.
+                laid = [jax.tree.leaves(place(initialized(bound.model, key=5), MeshSpec(
+                    fsdp=args.fsdp_size).build(order), Layout(min_shard=1, tolerance=1.0)))
+                    for order in (jax.devices(), jax.devices()[::-1])]
             fresh = jax.tree.unflatten(jax.tree.structure(fresh), [
                 pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))])
         server.reload(fresh)
+        # Weights the first process alone holds are refused on both, and the server serves on.
+        if processes > 1:
+            alone = jax.sharding.make_single_device_sharding(jax.devices()[0])
+            left = jax.tree.map(lambda leaf: jax.make_array_from_callback(
+                leaf.shape, alone, lambda part: np.asarray(leaf)[part], dtype=leaf.dtype),
+                initialized(bound.model, key=7))
+            try:
+                server.reload(left)
+                found["refused"] = False
+            except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
+                found["refused"] = True
         found["reloaded"] = served(server)
     if args.store:
         assert isinstance(server.rows, PagedRows)
@@ -156,10 +169,11 @@ def mode_lone_store(args) -> dict:
 
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
-    (`serving_moves.moved`): by the first process alone those of which each process holds what the move
+    (`regions.moved`): by the first process alone those of which each process holds what the move
     places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
     axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
-    other meshes than the served ones, one of them with the processes' devices exchanged. The first process
+    other meshes than the served ones, one of them with the processes' devices exchanged, and a leaf over the
+    served one's own devices in another order. The first process
     alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
     its shards here lie as asked, in the default layout, and hold their parts."""
     import jax
@@ -167,8 +181,8 @@ def mode_moved(args) -> dict:
     from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+    from dew.distributed.regions import moved
     from dew.inference.engine import reloaded
-    from dew.inference.serving_moves import moved
     from dew.inference.tasks import held
     from dew.nn.backbones.layer_names import Stacked
     from dew.nn.projections import Members
@@ -209,10 +223,12 @@ def mode_moved(args) -> dict:
 
     trainer = Mesh(source.devices[::-1], source.axis_names)
     one, other = laid(trainer, rows, values), laid(source, P(), 2 * values)
-    trained = {"leaf": one, "bank": Stacked([one, other], (2,)), "packed": Members([one, other])}
-    whole = {"leaf": values, "bank": np.stack([values, 2 * values]),
+    turned = laid(Mesh(target.devices[::-1], target.axis_names), rows, values)
+    trained = {"leaf": one, "turned leaf": turned, "bank": Stacked([one, other], (2,)),
+               "packed": Members([one, other])}
+    whole = {"leaf": values, "turned leaf": values, "bank": np.stack([values, 2 * values]),
              "packed": np.concatenate([values, 2 * values], axis=-1)}
-    serving = {"leaf": rows, "bank": P(None, *rows), "packed": rows}
+    serving = {"leaf": rows, "turned leaf": rows, "bank": P(None, *rows), "packed": rows}
     served = {name: laid(target, serving[name], np.zeros_like(value)) for name, value in whole.items()}
     for name, leaf in reloaded(trained, served).items():
         found[f"a trainer's {name}"] = leaf.sharding == served[name].sharding and all(

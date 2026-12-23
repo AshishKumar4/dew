@@ -101,7 +101,7 @@ if TYPE_CHECKING:
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
-    from dew.nn.kernels.formats import NvFp4
+    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
 
 QuantizedDtype = Literal["int8", "fp8"]
 """The gemm dtypes a run trains with: int8 on any backend, fp8 where the
@@ -618,9 +618,11 @@ def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
     their `embedding`, under `params` or a frozen base's `FROZEN`: an n-gram table's `layers_1/engram/embed`)
     held as its rows' codes (`formats.CodedRows`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
     array's cast on the host) in `QUANTIZATION` at its module's path, its parameter gone, which its lookup
-    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339): a byte a weight
-    where four were, a host table's codes and scales alone crossing. A site of no such table is refused by
-    its name; frozen, its lookup takes no gradient in it."""
+    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339), and a product
+    over every row (a tied head's) contracts as its codes, each row's scale past it
+    (`dew.nn.blocks.TokenEmbedding.contracted`, row 19592): a byte a weight where four were, a host table's
+    codes and scales alone crossing. A site of no such table is refused by its name; frozen, its lookup takes
+    no gradient in it."""
     from dew.batch import FROZEN
 
     trees = {name: flatten_dict(dict(variables[name])) for name in ("params", FROZEN) if name in variables}
@@ -782,13 +784,44 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                                                  dtype=np.uint32))
 
 
-def expert_leaf_axes(matrix: jax.Array | NvFp4, axes: Sequence[str | None]) -> list[tuple[str | None, ...]]:
+def expert_leaf_axes(
+    matrix: jax.Array | NvFp4 | MxFp8Bank, axes: Sequence[str | None],
+) -> list[tuple[str | None, ...]]:
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`NvFp4.leaf_axes`)."""
-    from dew.nn.kernels.formats import NvFp4
+    (`NvFp4.leaf_axes`, `MxFp8Bank.leaf_axes`)."""
+    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
 
-    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, NvFp4) else [tuple(axes)]
+    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, (NvFp4, MxFp8Bank)) else [tuple(axes)]
+
+
+def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
+    """`variables` with every routed expert bank kernel (`dew.nn.expert_parameters.expert_kernel`: unstacked
+    `[experts, in, out]` or stacked `[layers, experts, in, out]` with `in % 32 == 0`) packed once as an
+    `MxFp8Bank` in `QUANTIZATION`, leaving dense banked and shared MLP weights untouched."""
+    from dew.nn.expert_parameters import expert_kernel
+    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.nn.kernels.templates.product import MXFP8
+
+    params = flatten_dict(dict(variables.get("params", {})))
+    packed: dict[tuple[str, ...], MxFp8Bank] = {}
+    for path, leaf in params.items():
+        if not expert_kernel(path):
+            continue
+        raw = meta.unbox(leaf)
+        if not isinstance(raw, (jax.Array, np.ndarray)) or jnp.ndim(raw) not in (3, 4):
+            continue
+        if not jnp.issubdtype(jnp.result_type(raw), jnp.floating):
+            continue
+        experts, depth = raw.shape[-3], raw.shape[-2]
+        if experts < min_experts or depth % MXFP8.depth != 0:
+            continue
+        packed[path] = MxFp8Bank.of(raw)
+    if not packed:
+        return variables
+    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **packed}
+    rest = {path: leaf for path, leaf in params.items() if path not in packed}
+    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
 
 
 def packed_values(matrix: NvFp4) -> jax.Array:
@@ -825,10 +858,10 @@ def deferred_packed(variables: Variables) -> Variables:
     value its code times its block's scale times its matrix's, exactly (`packed_values`, on this host,
     `programs.on_host`); a lossless bfloat16 window (`bf16_windows`) its kernel bitwise the one it stored,
     once its format admits it (`Bf16Window.admitted`, as every reader of it asks)."""
-    from dew.nn.kernels.formats import Bf16Window, NvFp4
+    from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
 
     def packed(leaf) -> bool:
-        return isinstance(leaf, (NvFp4, Bf16Window))
+        return isinstance(leaf, (NvFp4, Bf16Window, MxFp8Bank))
 
     held = flatten_dict(dict(variables.get(QUANTIZATION, {})), is_leaf=lambda _, leaf: packed(leaf))
     # One decode held between this tree's leaves, released with the tree once its export is written.
@@ -1256,14 +1289,6 @@ class InputQuantization:
         object.__setattr__(self, "frozen_fp8", tuple(self.frozen_fp8))
         if self.frozen_fp8 and self.measured_on is None:
             raise ValueError("frozen FP8 sites name the GPU generation they were measured on (measured_on)")
-
-    def layer_sites(self, layer: str) -> tuple[tuple[str, InputKind], ...]:
-        """The quantized sites under the stored scope `layer` (`layers_3`),
-        relative to it, with their formats: what two otherwise like layers
-        must share to run as one scanned body or one stage position."""
-        prefix = layer + "/"
-        return tuple((path.removeprefix(prefix), kind) for path, kind in self.sites
-                     if path.startswith(prefix))
 
     def declared(self) -> Variables:
         """The `QUANTIZATION` collection `sites` declare, every scale 1 until

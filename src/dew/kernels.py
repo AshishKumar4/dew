@@ -42,7 +42,7 @@ class Kernels:
     attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
     blockwise_fp8: Literal['mosaic', 'xla'] | None = None
     decode: Literal['cudnn', 'reference', 'template', 'xla'] | None = None
-    delta_decode: Literal['fused', 'step', 'xla'] | None = None
+    delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None
     gate_up: Literal['apart', 'joined'] | None = None
@@ -52,7 +52,7 @@ class Kernels:
     gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'vector', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'rime', 'vector', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None

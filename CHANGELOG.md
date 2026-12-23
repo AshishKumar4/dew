@@ -761,10 +761,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   tensor's name only resembles one the component holds. Such a config was read as whatever its value was taken
   for, and such a tensor was loaded onto a leaf it does not name.
 - `Pretrained.load` refuses what a source cannot serve before it fetches a weight: packed weights, modeling
-  overrides or DEX on a diffusion pipeline, packed weights on a release that states no quantization, or a
-  source of another kind than the class it is called on. `max_seq_len` on a pipeline and `text_only` with the
-  transformers fallback were ignored and are refused. A `CompositeSource` names its bundle's class (`kind`),
-  which a source kind registered outside Dew must state.
+  overrides or DEX on a diffusion pipeline, DEX over a layer or a head the decoder lacks or does not extend,
+  packed weights on a GGUF file, on a release that states no quantization or, computing in another dtype than
+  bf16, on one that quantizes its inputs, or a source of another kind than the class it is called on. A GGUF
+  file on the Hub is judged by its header. A saved run is judged by its record, before it is restored or
+  exported, by `from_run` as by `load`; `Pretrained.from_run` of a decision run returns its
+  `PretrainedDecision`, where it paired the backbone with the whole task's weights. `max_seq_len` on a
+  pipeline and `text_only` with the transformers fallback were ignored and are refused. A `CompositeSource`
+  names its bundle's class (`kind`), which a source kind registered outside Dew must state, and a saved
+  task names its own (`SourcedTask.source_kind`) in place of building it (`ReleasedTask.source_of`). A
+  `Pretrained` or `Decide` subclass with a `from_saved` of its own takes `max_seq_len` there, which a load
+  that asks for a cache size passes it.
 - `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
   server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A

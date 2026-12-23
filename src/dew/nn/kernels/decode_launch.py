@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import launches
+from dew.nn.kv_formats import ScalePair
 
 from . import tuning
 from .decode_attention import WARPS, Split, _spans, page_steps, step_block, step_pages
@@ -100,10 +101,12 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
         return [*arrays[:3], table, spans, *arrays[5:]]
 
     def _fwd(self, query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
-             spans: jax.Array, sinks: jax.Array | None = None, *, interpret: bool,
-             softcap: float | None = None, config: Split,
+             spans: jax.Array, sinks: jax.Array | None = None, *, scales: ScalePair | None = None,
+             interpret: bool, softcap: float | None = None, config: Split,
              return_residuals: bool = False):
         from jax.experimental.pallas import triton as plgpu
+
+        from dew.nn.kernels.formats import decode_mx_tile
 
         rows, kv_heads, held, width = query.shape
         count, page_size = key_pages.shape[1:3]
@@ -111,9 +114,15 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
         splits, pages, sliced = config.splits, step_pages(value_pages), page_steps(value_pages)
         block = step_block(value_pages)
         pooled = pl.BlockSpec((None, count, page_size, width), lambda row, head, split: (head, 0, 0, 0))
+        scale_ops = () if scales is None else (scales.keys, scales.values)
+        scale_specs = [
+            pl.BlockSpec((None, count, page_size, s.shape[-1]), lambda row, head, split: (head, 0, 0, 0))
+            for s in scale_ops
+        ]
         queried = pl.BlockSpec((None, None, held, width), lambda row, head, split: (row, head, 0, 0))
         sunk = [] if sinks is None else [pl.BlockSpec((None, held), lambda row, head, split: (head, 0))]
-        spec = _spec(scale, power, softcap, value_pages.dtype, sinks is not None, query.dtype)
+        compute_dt = query.dtype if scales is not None else value_pages.dtype
+        spec = _spec(scale, power, softcap, compute_dt, sinks is not None, query.dtype)
         if splits == 1:
             out_shape = jax.ShapeDtypeStruct(query.shape, query.dtype)
             out_specs = queried
@@ -131,18 +140,29 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
             out_specs = [summed, *[reduced] * count_rows]
 
         def body(spans_ref, table_ref, query_ref, key_ref, value_ref, *refs):
+            k_scale_ref, v_scale_ref, tail = (
+                (refs[0], refs[1], refs[2:]) if scales is not None else (None, None, refs))
             width_r = key_ref.shape[-1]
 
             def read(step):
                 if sliced > 1:
                     # A page of more keys than a step reads, a slice of it a step.
                     page, keys = table_ref[step // sliced], pl.ds((step % sliced) * block, block)
-                    return key_ref[page, keys], value_ref[page, keys]
+                    k_tile, v_tile = key_ref[page, keys], value_ref[page, keys]
+                    if k_scale_ref is not None and v_scale_ref is not None:
+                        k_tile = decode_mx_tile(k_tile, k_scale_ref[page, keys], compute_dt)
+                        v_tile = decode_mx_tile(v_tile, v_scale_ref[page, keys], compute_dt)
+                    return k_tile, v_tile
                 read_pages = table_ref[pl.ds(step * pages, pages)]
-                return (key_ref[read_pages].reshape(block, width_r),
-                        value_ref[read_pages].reshape(block, width_r))
+                k_tile = key_ref[read_pages].reshape(block, width_r)
+                v_tile = value_ref[read_pages].reshape(block, width_r)
+                if k_scale_ref is not None and v_scale_ref is not None:
+                    s_w = k_scale_ref.shape[-1]
+                    k_tile = decode_mx_tile(k_tile, k_scale_ref[read_pages].reshape(block, s_w), compute_dt)
+                    v_tile = decode_mx_tile(v_tile, v_scale_ref[read_pages].reshape(block, s_w), compute_dt)
+                return k_tile, v_tile
 
-            _run_slice(spans_ref, query_ref, read, block, refs, spec=spec, splits=splits,
+            _run_slice(spans_ref, query_ref, read, block, tail, spec=spec, splits=splits,
                        interpret=interpret, sinks=sinks is not None)
 
         out = launches.pallas_call(
@@ -150,13 +170,13 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
             grid=(rows, kv_heads, splits),
             in_specs=[pl.BlockSpec((None, 2), lambda row, head, split: (row, 0)),
                       pl.BlockSpec((None, table.shape[1]), lambda row, head, split: (row, 0)),
-                      queried, pooled, pooled, *sunk],
+                      queried, pooled, pooled, *scale_specs, *sunk],
             out_specs=out_specs,
             out_shape=out_shape,
             compiler_params=plgpu.CompilerParams(num_warps=WARPS, num_stages=2),
             interpret=interpret,
             name="paged_decode_attention",
-        )(spans, table, query, key_pages, value_pages, *([] if sinks is None else [sinks]))
+        )(spans, table, query, key_pages, value_pages, *scale_ops, *([] if sinks is None else [sinks]))
         return (out if splits == 1 else _combined(spec, *out, axis=2).astype(query.dtype)), None
 
     def _get_heuristics_config(self, ba) -> Split:
@@ -185,8 +205,12 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
         per_step = step_pages(pages)
         steps = pl.cdiv(ba.arguments["table"].shape[1], per_step) * page_steps(pages)
         held, width = query.shape[2:]
-        step_bytes = step_block(pages) * width * jnp.dtype(pages.dtype).itemsize
-        statistics = algebra.exported_rows(algebra.headroom(pages.dtype))
+        scales = ba.arguments.get("scales")
+        scale_bytes = (0 if scales is None
+                       else scales.values.shape[-1] * jnp.dtype(scales.values.dtype).itemsize)
+        step_bytes = step_block(pages) * (width * jnp.dtype(pages.dtype).itemsize + scale_bytes)
+        headroom_dt = query.dtype if scales is not None else pages.dtype
+        statistics = algebra.exported_rows(algebra.headroom(headroom_dt))
         merged = steps * 2 * step_bytes // (held * (width + statistics) * jnp.dtype(jnp.float32).itemsize)
         limit = max(1, min(steps, processors, merged))
         resident = resources.thread_programs(target, WARPS * target.multiprocessor.warp_threads, 0)

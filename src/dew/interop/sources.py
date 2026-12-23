@@ -13,10 +13,12 @@ naming what it ships instead (`missing_weights`).
 from __future__ import annotations
 
 import functools
+import io
 import json
 import logging
 import os
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
@@ -140,6 +142,28 @@ class SourceReference:
     def file(self, root: Path, filename: str) -> Path:
         """Resolve a component file against the pinned snapshot root, not its folder name."""
         return repo_file(self.name, root, (Path(self.subfolder or "") / filename).as_posix())
+
+    def held_file(self, root: Path, filename: str) -> Path | None:
+        """A component file this host holds, or None for one a Hub commit lists that its cache lacks, which
+        `streamed` reads by ranges. A file the source has none of, or an offline host lacks, is refused as
+        `file` refuses it."""
+        from huggingface_hub import constants
+
+        selected = (Path(self.subfolder or "") / filename).as_posix()
+        remote = not (os.path.isdir(self.name) or constants.HF_HUB_OFFLINE
+                      or os.path.lexists(root / selected)) and selected in repo_files(self.name, root)
+        return None if remote else self.file(root, filename)
+
+    @contextmanager
+    def streamed(self, root: Path, filename: str) -> Iterator[IO[bytes]]:
+        """A Hub file at the snapshot's commit as a seekable stream, its bytes fetched by ranges as they are
+        read, a MiB or more at a time: a GGUF header's strings, hundreds of thousands, are read one by one."""
+        from huggingface_hub import HfFileSystem
+
+        selected = (Path(self.subfolder or "") / filename).as_posix()
+        with (HfFileSystem().open(f"{self.name}@{root.name}/{selected}", "rb", cache_type="none") as file,
+              io.BufferedReader(file, 1 << 20) as stream):
+            yield stream
 
     def optional_file(self, root: Path, filename: str) -> Path | None:
         """A file, or proven absence at the pinned source. A file the pinned snapshot already holds

@@ -8,7 +8,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
-from serving_support import admission_bytes, assert_drawn_alone, assert_same_draws, served, submitted
+from serving_support import (
+    admission_bytes,
+    assert_drawn_alone,
+    assert_same_draws,
+    paged_rows,
+    served,
+    submitted,
+)
 from test_serving import hybrid_model
 from test_speculative import longrope_drafter
 
@@ -313,12 +320,21 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     assert dear[2] < half
     assert (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.0))) == 5).all()
     lone, requests = drafting("depths"), [(SHARED, 9)]
-    server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=1, prefix_cache=True))
-    assert_drawn_alone(served(server, requests), lone, requests)
+    server = Server.from_task(lone, slots=2, capacity=64,
+                              cache=PagedKV(page_size=1, pages=60, prefix_cache=True))
+    # Two prompts of 40 tokens over 60 pages: the second's begin where the first's end, over the pool's last.
+    prompts = np.random.default_rng(0).integers(1, 10, (2, 40)).tolist()
+    for prompt in prompts:
+        served(server, [(prompt, 2)])
+    pool, kept = paged_rows(server).pages[0], [(prompts[1], 16)]
+    assert pool.count in pool._cached
     assert server.draft_price() > 0
     cache = joined(server._resident, server._carried).decoder.cache
-    assert all((leaf > 64 - server.sizes.written).all() for path, leaf in
-               jax.tree_util.tree_leaves_with_path(cache) if leaf_name(path) == CURSOR)
+    # Each row's furthest: a prediction depth's cache holds a token fewer.
+    reached = np.max([np.reshape(leaf, (-1, 2)).max(0) for path, leaf in
+                      jax.tree_util.tree_leaves_with_path(cache) if leaf_name(path) == CURSOR], axis=0)
+    assert (reached > 64 - server.sizes.written).all(), reached
+    assert_drawn_alone(served(server, kept), lone, kept)
     tickets = submitted(server, requests)
     with pytest.raises(ValueError):
         server.draft_price()

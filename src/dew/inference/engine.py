@@ -23,28 +23,25 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
-from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
+from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
-from dew.inference.serving_moves import moved, on_every_host
+from dew.distributed.regions import in_order, moved, on_every_host, read_by
 from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
 from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
-
-if TYPE_CHECKING:
-    from jaxlib._jax import Device
 
 _log = logging.getLogger(__name__)
 
@@ -126,14 +123,26 @@ def _lying(leaf, own: tuple[int, ...]) -> Iterator[tuple[jax.Array | np.ndarray,
         yield leaf, own
 
 
+def reachable(variables: Variables) -> None:
+    """Refuse `variables` where this process's devices hold no part of some array of them (a trainer's, left on
+    another process's alone), which it could take no part in moving: a server over several processes asks each
+    of them, and all of them agree, before any moves a leaf (`Server.reload`)."""
+    for leaf in jax.tree.leaves(variables):
+        for array, _ in _lying(leaf, np.shape(leaf)):
+            if isinstance(array, jax.Array) and not array.addressable_shards:
+                raise ValueError("every process of a server takes part in its reload, and this one's devices "
+                                 f"hold no part of a weight of {list(array.shape)} it is handed")
+
+
 def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
-    """`variables` (`checked`), once each host table among them handed at rows past its own (another
-    placement's padding of them) is found to hold zeros there (`held_past`), else refused: read where they
-    lie, each process its own shards, so its server calls it where its processes agree (`Server.reload`)."""
+    """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
+    padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
+    (row 19596: one handed at the served rows went unread): read where they lie, each process its own shards,
+    so its server calls it where its processes agree (`Server.reload`)."""
     for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
                                 strict=True):
         own = tables.own_shape(tuple(parameter_path(path)), old.shape)
-        if np.shape(new) in (tuple(old.shape), own):
+        if np.shape(new) == own:
             continue
         # Each bank once, however many of its rows are read.
         lying = {id(array): (array, its) for array, its in _lying(new, own)}
@@ -164,7 +173,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
     already, left where it is. A leaf not made yet (`_formed`) is made in that write where all it is made of
     lies so, else in the served dtype where that lies, on the host where some of it does; where its parts lie
-    so that no one program reads them all (`_read_by`), each comes to the served leaf's devices first
+    so that no one program reads them all (`read_by`), each comes to the served leaf's devices first
     (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
@@ -173,7 +182,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         held: list[jax.Array | np.ndarray] = []
         making, dtype = _formed(new, held), jnp.dtype(old.dtype)
         arrays = [leaf for leaf in held if isinstance(leaf, jax.Array)]
-        spread = len({_read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
+        spread = len({read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
         if len(arrays) == len(held) and spread and target is not None:
             # Every part, one on the served leaf's devices already among them: its mesh may be another's.
             row, leading = old.shape[making.leading:], {part.array: part.leading for part in making.parts}
@@ -204,6 +213,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     if _apart(new, target):
         # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies, and
         # its layout is taken on its devices.
+        assert isinstance(target, jax.sharding.Sharding), "a leaf lies apart from a placement it names"
         cast = new if new.dtype == old.dtype else new.astype(old.dtype)
         there = moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
         return there if placement is target else jax.device_put(there, placement)
@@ -215,7 +225,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
 def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
     """Whether `leaf` is committed to other devices than `target`'s, or to the same ones in another order (a
     trainer's mesh of another shape), which no one program reads and writes."""
-    return target is not None and leaf.committed and _in_order(leaf.sharding) != _in_order(target)
+    return target is not None and leaf.committed and in_order(leaf.sharding) != in_order(target)
 
 
 def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sharding.Sharding,
@@ -232,20 +242,6 @@ def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sha
             memory_kind=target.memory_kind)
     cast = leaf if leaf.dtype == dtype else leaf.astype(dtype)
     return moved(cast, target, phase="reloaded weights")
-
-
-def _read_by(sharding: jax.sharding.Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh | None]:
-    """What one program reads arrays together by: their devices, in the order it runs over them, and the mesh
-    of one with an Explicit axis, beside which JAX takes no array of another mesh."""
-    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
-    explicit = mesh is not None and AxisType.Explicit in mesh.axis_types
-    return tuple(_in_order(sharding)), mesh if explicit else None
-
-
-def _in_order(sharding: jax.sharding.Sharding) -> list[Device]:
-    """`sharding`'s devices in the order a program over them runs in."""
-    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
-    return list(mesh.devices.flat if isinstance(mesh, Mesh) else sharding.device_set)
 
 
 class _Part(NamedTuple):

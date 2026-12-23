@@ -1197,15 +1197,20 @@ Formats = Slots
 
 
 def parameter_formats(params: Variables, rows: int) -> Variables | None:
-    """Keep depth contiguous for GPU projections serving one row per device.
-    A stacked bank keeps its expert or layer stride. A named matrix kernel, or a
+    """Keep depth contiguous for GPU projections serving one row per device, or any rows where the call
+    names a kernel that reads its matrices only so (`grouped_matmul.NEEDS_LAID`, Rime's GEMMs).
+    A stacked bank keeps its expert or layer stride. A named matrix kernel reading another layout
+    (`grouped_matmul.READS_LAID` none of it), or a
     named product of several projections at once (a fused MLP, a side-by-side
     gate and up or attention map, joined gates), keeps the layout it consumes.
     Each physical format preserves sharding."""
+    from dew.nn.kernels.grouped_matmul import NEEDS_LAID, READS_LAID
+
     joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
              generation.Choice.DELTA_GATES)
-    if (rows != 1 or generation.backend() != 'gpu'
-            or generation.kernel_named(generation.Choice.GROUPED_MATMUL) not in (None, 'xla')
+    named = generation.kernel_named(generation.Choice.GROUPED_MATMUL)
+    if (generation.backend() != 'gpu'
+            or not (named in NEEDS_LAID or (rows == 1 and named in (None, *READS_LAID)))
             or any(generation.kernel_named(choice) == "fused" for choice in
                    (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))
             or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):
@@ -1558,12 +1563,13 @@ def move_program(formats: Formats) -> OuterProgram:
                          out_shardings=halves)
 
 
-def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int | None,
+def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int,
             opening: np.ndarray | None) -> tuple[Slots, Slots]:
     """The state with every row drawing on from `slots` cached tokens (whole pages of them), so a step reads
     what it does once its rows are that long (`Programs.seconds`), over whatever keys lie there. A paged row's
-    table names its group's `pages` in turn up to there and none past it, so its draws write no page a kept
-    prefix lies in. Speculative rows draft as a fresh one does (`opening`)."""
+    table names its group's `pages` (0 for a dense cache) in turn up to there and the null page past it
+    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows draft as a fresh one
+    does (`opening`)."""
     state = joined(resident, carried)
     capacity, decoder = state.tokens.shape[1] // 2, state.decoder
     columns = [leaf.shape[-1] for path, leaf in jax.tree_util.tree_leaves_with_path(decoder.cache)
@@ -1577,8 +1583,8 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
         if leaf_name(path) != TABLE:
             return leaf
         rows, width = leaf.shape[-2] // groups, leaf.shape[-1]
-        named = jnp.arange(rows * width, dtype=leaf.dtype).reshape(rows, width) % pages
-        return jnp.broadcast_to(jnp.tile(jnp.where(jnp.arange(width) < slots // page, named, pages),
+        named = 1 + jnp.arange(rows * width, dtype=leaf.dtype).reshape(rows, width) % pages
+        return jnp.broadcast_to(jnp.tile(jnp.where(jnp.arange(width) < slots // page, named, NULL_PAGE),
                                          (groups, 1)), leaf.shape)
 
     decoder = dataclasses.replace(
@@ -1592,7 +1598,7 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
         active=jnp.ones_like(state.active)))
 
 
-def filling_program(formats: Formats, slots: int, groups: int, pages: int | None,
+def filling_program(formats: Formats, slots: int, groups: int, pages: int,
                     opening: np.ndarray | None) -> OuterProgram:
     """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens
     (`_filled`), the matrices updated in place."""

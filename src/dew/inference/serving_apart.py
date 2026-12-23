@@ -21,6 +21,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import placed_bytes
+from dew.distributed.regions import moved
 from dew.inference.serving_kernel import (
     Admission,
     Dense,
@@ -30,7 +31,7 @@ from dew.inference.serving_kernel import (
     apart_program,
     narrow_shapes,
 )
-from dew.inference.serving_moves import moved, on_mesh, row_groups
+from dew.inference.serving_moves import on_mesh, row_groups
 from dew.inference.serving_rows import PagedRows, Rows
 from dew.mesh import batch_axes
 from dew.nn.kernels.options import shapes_of

@@ -13,7 +13,6 @@ Provides:
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import math
 import operator
@@ -36,15 +35,9 @@ from dew.nn.kernels.targets import GpuTarget
 type ScalarArg = (
     int | float | str | bool | SupportsIndex | tuple[SupportsIndex, ...] | tuple[AlgebraNode, ...]
 )
-type NodeArg = AlgebraNode | ScalarArg | type
+type NodeArg = AlgebraNode | ScalarArg
 type ArenaValue = AlgebraNode | int | float | str | tuple[ArenaValue, ...]
-type SortClass = type[AlgebraNode] | type
 type ConstructorRef = Callable[..., AlgebraNode] | str
-type PatternExpr = (
-    AlgebraNode | FactCall | int | float | str | bool | SupportsIndex | tuple[PatternExpr, ...]
-)
-type RuleFactClause = EqFact | FactCall | AlgebraNode
-type RuleActionClause = UnionAction | SetAction | FactCall | AlgebraNode
 type TypedNodeEntry = (
     tuple[int, int | float | str | list[int]]
     | tuple[int, int, list[int]]
@@ -130,7 +123,6 @@ def rel_id(name: str) -> int:
     return _schema().rels[name]
 
 
-_SORT_NAMES: frozenset[str] = frozenset(("Term", "Token", "Affine", "Chunk"))
 _BOUND_CTORS: dict[object, str] = {}
 """Native Rust schema op name directly bound to each Python constructor function."""
 
@@ -171,7 +163,7 @@ class AlgebraNode:
     """Hash-consed immutable DAG node for `Term`, `Token`, `Affine`, and `Chunk`.
 
     Structurally equal nodes share one Python object via `_INTERN`, so equality is `is` and
-    hashing is an O(1) cached integer read without recursive traversal. Every non-pattern node
+    hashing is an O(1) cached integer read without recursive traversal. Every node
     holds its native Rust `CtorId` directly (`ctor_id`).
     """
 
@@ -186,8 +178,6 @@ class AlgebraNode:
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
-        if cls.__name__ not in _SORT_NAMES:
-            return
         schema = _schema()
         ops: dict[str, str] = {}
         for name, member in cls.__dict__.items():
@@ -202,16 +192,13 @@ class AlgebraNode:
         cls._CONSTRUCTOR_OPS = ops
 
     def __new__(cls, op: str, args: tuple[NodeArg, ...]) -> Self:
-        if op == "$var":
-            ctor_id = -1
-        else:
-            schema = _schema()
-            ctor_id = schema.ctors[op]
-            expected_sort = schema.ctor_sorts[op]
-            if cls.__name__ != "AlgebraNode" and cls.__name__ != expected_sort:
-                raise TypeError(
-                    f"constructor {op!r} belongs to sort {expected_sort!r}, not {cls.__name__!r}"
-                )
+        schema = _schema()
+        ctor_id = schema.ctors[op]
+        expected_sort = schema.ctor_sorts[op]
+        if cls.__name__ != "AlgebraNode" and cls.__name__ != expected_sort:
+            raise TypeError(
+                f"constructor {op!r} belongs to sort {expected_sort!r}, not {cls.__name__!r}"
+            )
         cache_key = (cls, op, tuple(_arg_key(arg) for arg in args))
         with _INTERN_LOCK:
             existing = _INTERN.get(cache_key)
@@ -249,41 +236,6 @@ class AlgebraNode:
         return f"({self.op} {' '.join(parts)})"
 
 
-def _term_arg(value: Term) -> Term:
-    if not isinstance(value, Term):
-        raise TypeError(f"expected Term argument, got {type(value).__name__}")
-    return value
-
-
-def _int_arg(value: int | PatternVar) -> int | PatternVar:
-    if isinstance(value, PatternVar):
-        return value
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"expected int argument, got {type(value).__name__}")
-    return int(value)
-
-
-def _str_arg(value: str | PatternVar) -> str | PatternVar:
-    if isinstance(value, PatternVar):
-        return value
-    if not isinstance(value, str):
-        raise TypeError(f"expected str argument, got {type(value).__name__}")
-    return value
-
-
-def _axes_arg(axes: Sequence[int] | PatternVar) -> tuple[int, ...] | PatternVar:
-    if isinstance(axes, PatternVar):
-        return axes
-    if isinstance(axes, (str, bytes)) or not isinstance(axes, Sequence):
-        raise TypeError(f"expected int sequence for axes, got {type(axes).__name__}")
-    out: list[int] = []
-    for axis in axes:
-        if isinstance(axis, bool) or not isinstance(axis, int):
-            raise TypeError(f"expected int axis, got {type(axis).__name__}")
-        out.append(int(axis))
-    return tuple(out)
-
-
 class Term(AlgebraNode):
     """Native DAG representation of Dew's `Term` sort."""
 
@@ -291,128 +243,75 @@ class Term(AlgebraNode):
 
     @classmethod
     @_ctor("TermLeaf")
-    def leaf(cls, index: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index),)
+    def leaf(cls, index: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (index,)
 
     @classmethod
     @_ctor("TermLiteral")
-    def literal(cls, index: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index),)
+    def literal(cls, index: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (index,)
 
     @classmethod
     @_ctor("TermBundle")
-    def bundle(cls, roots: Iterable[Term] | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        if isinstance(roots, PatternVar):
-            return cls, (roots,)
-        return cls, (tuple(_term_arg(r) for r in roots),)
+    def bundle(cls, roots: Iterable[Term]) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (tuple(roots),)
 
     @_ctor("TermBinary")
-    def binary(
-        self, name: str | PatternVar, other: Term, params: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
+    def binary(self, name: str, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, name, other, params)
 
     @_ctor("TermCompare")
-    def compare(
-        self, name: str | PatternVar, other: Term, params: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
+    def compare(self, name: str, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, name, other, params)
 
     @_ctor("TermUnary")
-    def unary(
-        self, name: str | PatternVar, params: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
+    def unary(self, name: str, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, name, params)
 
     @_ctor("TermSelect")
     def select(self, false_val: Term, true_val: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(false_val), _term_arg(true_val))
+        return Term, (self, false_val, true_val)
 
     @_ctor("TermClamp")
     def clamp(self, operand: Term, upper: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(operand), _term_arg(upper))
+        return Term, (self, operand, upper)
 
     @_ctor("TermConvert")
-    def convert(self, params: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _int_arg(params))
+    def convert(self, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, params)
 
     @_ctor("TermShaped")
-    def shaped(
-        self, name: str | PatternVar, params: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
+    def shaped(self, name: str, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, name, params)
 
     @_ctor("TermReduce")
-    def reduce(
-        self, monoid: str | PatternVar, axes: Sequence[int] | PatternVar, params: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _str_arg(monoid), _axes_arg(axes), _int_arg(params))
+    def reduce(self, monoid: str, axes: Sequence[int], params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, monoid, tuple(axes), params)
 
     @_ctor("TermDot")
-    def dot(self, other: Term, params: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _term_arg(other), _int_arg(params))
+    def dot(self, other: Term, params: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, other, params)
 
     @classmethod
     @_ctor("TermState")
-    def state(
-        cls, index: int | PatternVar, side: int | PatternVar
-    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return cls, (_int_arg(index), _int_arg(side))
+    def state(cls, index: int, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (index, side)
 
     @_ctor("TermHeld")
-    def held(self, side: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self), _int_arg(side))
+    def held(self, side: int) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (self, side)
 
     @_ctor("TermStepped")
     def stepped(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
+        return Term, (self,)
 
     @_ctor("TermMerged")
     def merged(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
+        return Term, (self,)
 
     @_ctor("TermFinished")
     def finished(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
-        return Term, (_term_arg(self),)
-
-
-class PatternVar(Term):
-    """Typed pattern variable for runtime-declared algebraic rules (`var("x", Term)`)."""
-
-    __slots__ = ()
-
-    def __new__(cls, name: str, sort: SortClass = Term) -> Self:
-        return super().__new__(cls, "$var", (str(name), sort))
-
-    @property
-    def name(self) -> str:
-        return str(self.args[0])
-
-    @property
-    def sort_name(self) -> str:
-        sort = self.args[1]
-        if sort is Term:
-            return "Term"
-        if sort is Token:
-            return "Token"
-        if sort is Affine:
-            return "Affine"
-        if sort is Chunk:
-            return "Chunk"
-        if sort is int:
-            return "i64"
-        if sort is float:
-            return "f64"
-        if sort is str:
-            return "String"
-        if sort is tuple:
-            return "I64Vec"
-        raise TypeError(f"unsupported pattern variable sort {sort!r}")
-
-
-def var(name: str, sort: SortClass = Term) -> PatternVar:
-    """Declares a pattern variable for a runtime-registered algebraic rule."""
-    return PatternVar(name, sort)
+        return Term, (self,)
 
 
 class Token(AlgebraNode):
@@ -1295,192 +1194,3 @@ def build_region_states(
         dt_name, _ = _rime_proofs.dtype_name_and_bytes(dtypes[term])
         states_out.append(([int(d) for d in ext], dt_name))
     return states_out
-
-
-type AstDict = Mapping[str, object]
-
-
-def _node_arg_to_ast(arg: NodeArg) -> AstDict:
-    if isinstance(arg, type):
-        raise TypeError(f"unexpected sort type {arg!r} inside pattern expression")
-    return _expr_to_ast(arg)
-
-
-def _expr_to_ast(expr: PatternExpr) -> AstDict:
-    """Serializes one typed Python runtime-rule expression into Rust `rime_algebra::ast::Expr` dict."""
-    if isinstance(expr, PatternVar):
-        return {"kind": "var", "name": f"__v_{expr.name}", "sort": expr.sort_name}
-    if isinstance(expr, AlgebraNode):
-        return {"kind": "call", "op": expr.op, "args": [_node_arg_to_ast(arg) for arg in expr.args]}
-    if isinstance(expr, FactCall):
-        return {"kind": "call", "op": expr.name, "args": [_expr_to_ast(arg) for arg in expr.args]}
-    if isinstance(expr, bool):
-        return {"kind": "int", "value": 1 if expr else 0}
-    if isinstance(expr, int):
-        return {"kind": "int", "value": int(expr)}
-    if isinstance(expr, SupportsIndex):
-        return {"kind": "int", "value": operator.index(expr)}
-    if isinstance(expr, float):
-        return {"kind": "float", "value": float(expr)}
-    if isinstance(expr, str):
-        return {"kind": "str", "value": expr}
-    if isinstance(expr, tuple):
-        if not expr:
-            return {"kind": "call", "op": "vec-empty", "args": []}
-        return {"kind": "call", "op": "vec-of", "args": [_expr_to_ast(member) for member in expr]}
-    raise TypeError(f"unsupported pattern expression {expr!r}")
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class FactCall:
-    """Symbolic call to an e-graph fact/relation function in a runtime rule."""
-
-    name: str
-    args: tuple[PatternExpr, ...]
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class EqFact:
-    """Equality predicate `(= lhs rhs)` in a runtime rule."""
-
-    left: PatternExpr
-    right: PatternExpr
-
-    def to_ast_dict(self) -> AstDict:
-        return {"kind": "eq", "lhs": _expr_to_ast(self.left), "rhs": _expr_to_ast(self.right)}
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _EqBuilder:
-    _left: PatternExpr
-
-    def to(self, right: PatternExpr) -> EqFact:
-        return EqFact(self._left, right)
-
-
-def eq(left: PatternExpr) -> _EqBuilder:
-    return _EqBuilder(left)
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class UnionAction:
-    """Union action `(union lhs rhs)` in a runtime rule."""
-
-    left: PatternExpr
-    right: PatternExpr
-
-    def to_ast_dict(self) -> AstDict:
-        return {"kind": "union", "lhs": _expr_to_ast(self.left), "rhs": _expr_to_ast(self.right)}
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _UnionBuilder:
-    _left: PatternExpr
-
-    def with_(self, right: PatternExpr) -> UnionAction:
-        return UnionAction(self._left, right)
-
-
-def union(left: PatternExpr) -> _UnionBuilder:
-    return _UnionBuilder(left)
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class SetAction:
-    """Set action `(set lhs rhs)` in a runtime rule."""
-
-    left: FactCall
-    right: PatternExpr
-
-    def to_ast_dict(self) -> AstDict:
-        return {
-            "kind": "set",
-            "func": self.left.name,
-            "args": [_expr_to_ast(arg) for arg in self.left.args],
-            "rhs": _expr_to_ast(self.right),
-        }
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _SetBuilder:
-    _left: FactCall
-
-    def to(self, right: PatternExpr) -> SetAction:
-        return SetAction(self._left, right)
-
-
-def set_(left: FactCall) -> _SetBuilder:
-    return _SetBuilder(left)
-
-
-def _fact_to_ast(clause: RuleFactClause) -> AstDict:
-    return (
-        clause.to_ast_dict()
-        if isinstance(clause, EqFact)
-        else {"kind": "expr", "expr": _expr_to_ast(clause)}
-    )
-
-
-def _action_to_ast(clause: RuleActionClause) -> AstDict:
-    return (
-        clause.to_ast_dict()
-        if isinstance(clause, (UnionAction, SetAction))
-        else {"kind": "expr", "expr": _expr_to_ast(clause)}
-    )
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class RuleSpec:
-    """Thin runtime rule AST node (`rewrite`, `birewrite`, or `rule`) compiled natively in Rust."""
-
-    kind: str
-    lhs: PatternExpr | None = None
-    rhs: PatternExpr | None = None
-    facts: tuple[RuleFactClause, ...] = ()
-    actions: tuple[RuleActionClause, ...] = ()
-
-    def to_ast_dict(self) -> AstDict:
-        """Serializes this rule to the canonical Rust `rime_algebra::ast::RuleSpec` dict."""
-        if self.kind in ("rewrite", "birewrite"):
-            if self.lhs is None or self.rhs is None:
-                raise ValueError(f"{self.kind} rule requires both lhs and rhs")
-            return {
-                "kind": self.kind,
-                "lhs": _expr_to_ast(self.lhs),
-                "rhs": _expr_to_ast(self.rhs),
-                "when": [_fact_to_ast(clause) for clause in self.facts],
-            }
-        return {
-            "kind": "rule",
-            "facts": [_fact_to_ast(clause) for clause in self.facts],
-            "actions": [_action_to_ast(clause) for clause in self.actions],
-        }
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _RewriteBuilder:
-    _kind: str
-    _lhs: PatternExpr
-
-    def to(self, rhs: PatternExpr, *facts: RuleFactClause) -> RuleSpec:
-        return RuleSpec(self._kind, lhs=self._lhs, rhs=rhs, facts=facts)
-
-
-def rewrite(lhs: PatternExpr) -> _RewriteBuilder:
-    return _RewriteBuilder("rewrite", lhs)
-
-
-def birewrite(lhs: PatternExpr) -> _RewriteBuilder:
-    return _RewriteBuilder("birewrite", lhs)
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _RuleBuilder:
-    _facts: tuple[RuleFactClause, ...]
-
-    def then(self, *actions: RuleActionClause) -> RuleSpec:
-        return RuleSpec("rule", facts=self._facts, actions=actions)
-
-
-def rule(*facts: RuleFactClause) -> _RuleBuilder:
-    return _RuleBuilder(facts)

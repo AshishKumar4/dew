@@ -754,12 +754,14 @@ def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_no
     a wave: a decode call's one token runs the step alone, and a staged call's tokens (a verify's) the fused
     token, which steps them in one launch, each state read and written once a call (row 19394: a staged
     call chose as a lone token does, and ran a launch a token)."""
+    from dew._rime import composites as rime_composites
     from dew.nn.kernels import generation
     from dew.nn.linear import decode_kernel
 
     state = jax.ShapeDtypeStruct((8, 32, 128, 128), jnp.float32)
+    step_kernel = "rime" if rime_composites.rime_composites_supported() else "step"
     with generation.assumed("sm103"):
-        assert decode_kernel(state, groups=16, fuses=True) == "step"
+        assert decode_kernel(state, groups=16, fuses=True) == step_kernel
         assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
 
 

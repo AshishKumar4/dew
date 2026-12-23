@@ -10,11 +10,11 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
-from fractions import Fraction
 from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from jax._src import core as jax_core
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as plgpu_lowering
@@ -98,18 +98,13 @@ class Producers(ByLaunch):
         setmaxnreg moves invert, the producer's drop a rise, and the assembler rejects the kernel), then down
         a setmaxnreg step at a time past the stated cap, asked already, to a step above the least; None where
         one is a step above the least already, or its top is not above it."""
-        steps, rungs = facts().raises(), {}
+        rungs = {}
         for launch, top in tops.items():
-            cap, start, first = self.of(launch), steps.below(top), (stated or {}).get(launch)
-            if cap is None:
-                lower = start if first is None else first
-            else:
-                lower = start if cap == first != start else cap - steps.step
-                if lower == first != start:
-                    lower -= steps.step
-            if lower <= steps.lowest:
+            rung = _rime.schedule_producers_stepped(generation.gpu_target(), self.of(launch), top,
+                                                    (stated or {}).get(launch))
+            if rung is None:
                 return None
-            rungs[launch] = lower
+            rungs[launch] = rung
         return self.held(rungs)
 
 
@@ -381,8 +376,7 @@ def tensor_memory_allocated(columns: int) -> int:
 def halved_blocks(width: int, unit: int) -> list[int]:
     """The blocks of `width` columns a launch may walk apart, narrowest last: `width` halved while a block
     divides it and stays whole `unit`s (a forward's value columns, `Tiles.columns`)."""
-    return [width >> halved for halved in range(1, width.bit_length())
-            if width % (1 << halved) == 0 and (width >> halved) % unit == 0]
+    return _rime.schedule_halved_blocks(width, unit)
 
 
 def shared_programs(most: int, shared: int, block: int) -> int:
@@ -437,13 +431,8 @@ def band(multiprocessors: int, rows: int, columns: int, column_tiles: int, *, ro
     (`gemm.pricing.cluster_rows`, `gemm.pricing.cluster_columns`), `row_tiles` and `column_tiles` its
     walk's counts of them; `cluster`, the multiprocessors a cluster's one program spans, which divides the
     wave's `multiprocessors` into its programs."""
-    if grouped:
-        return column_tiles
-    programs = multiprocessors // cluster
-    balanced = math.sqrt(programs * rows / columns)
-    spanning = programs / max(row_tiles, 1)
-    wide = max(1, min(int(max(balanced, spanning)), column_tiles))
-    return 1 << (wide.bit_length() - 1)
+    return _rime.schedule_snake_band(multiprocessors, rows, columns, column_tiles, row_tiles, grouped=grouped,
+                                     cluster=cluster)
 
 
 def entry_registers(warpgroups: int, programs: int = 1) -> int:
@@ -457,18 +446,13 @@ def thread_share(threads: int, programs: int = 1) -> int:
     """The registers a thread of a program of `threads` threads launches with, `programs` of it held by a
     multiprocessor at once: their threads' share of its registers (`Multiprocessor.registers`, 64K) in the
     allocator's steps (8), at most the thread's (255)."""
-    held = facts()
-    share = held.registers // (programs * threads)
-    return min(held.thread_registers, share // held.register_step * held.register_step)
+    return _rime.schedule_thread_share(generation.gpu_target(), threads, programs)
 
 
 def thread_programs(target: "GpuTarget", threads: int, registers: int) -> int:
     """Block, thread and register limits for a program with a uniform allocation.
     Zero live registers leaves only the thread and block limits."""
-    held = target.multiprocessor
-    capacity = min(held.resident_blocks, held.resident_threads // threads)
-    allocated = whole(registers, held.register_step) * threads
-    return min(capacity, held.registers // allocated) if allocated else capacity
+    return _rime.schedule_thread_programs(target, threads, registers)
 
 
 def raise_ceiling() -> int:
@@ -476,8 +460,7 @@ def raise_ceiling() -> int:
     thread addresses (`Multiprocessor.register_raises`, `thread_registers`: 248 of 255), not the instruction's
     256, which ptxas plans past those it can use: the 27B gated delta net's packed output launch, one consumer
     at one program, spilled at a raise of 256 and not at the lower steps."""
-    held = facts()
-    return held.raises().below(held.thread_registers)
+    return _rime.schedule_raise_ceiling(generation.gpu_target())
 
 
 JoinedShares = tuple[tuple[float, int], ...]
@@ -492,13 +475,7 @@ def raised_registers(consumers: int, programs: int = 1, producer: int | None = N
     lowers to `producer` a thread (`producer_floor`, a model's own where it states another,
     `RegisterModel.cap`) and the `joined` roles: `role_registers` of the consumers' equal weights beside
     theirs (one consumer's 248 at one program and 232 at two; two consumers' 240 at one)."""
-    return role_registers(_raised_weights(consumers, joined), programs, floor=producer)[0]
-
-
-def _raised_weights(consumers: int, joined: JoinedShares) -> tuple[float, ...]:
-    """The weights of a program of `consumers` consumer warpgroups beside the `joined` roles and its producer
-    (`raised_registers`'s split)."""
-    return (*(1,) * consumers, *(weight for weight, count in joined for _ in range(count)), 0)
+    return _rime.schedule_raised_registers(generation.gpu_target(), consumers, programs, producer, joined)
 
 
 def joined_warpgroups(joined: JoinedShares) -> int:
@@ -508,62 +485,26 @@ def joined_warpgroups(joined: JoinedShares) -> int:
 
 def role_registers(weights: tuple[float, ...], programs: int = 1,
                    floor: int | None = None) -> tuple[int, ...]:
-    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_split`
-    on the multiprocessor the launches derive for (`facts`), the floor a producer lowers to `producer_floor`
-    where none is given; refused where no split holds."""
-    floor = producer_floor() if floor is None else floor
-    if (split := _role_split(weights, programs, floor, facts())) is None:
-        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split past setmaxnreg's range or "
-                         f"the {entry_registers(len(weights), programs)} registers a thread launches with")
-    return split
+    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
+    (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
+    0 lowers to `floor` (`producer_floor` where none is given), and the rest of the program's launch pool is
+    shared among the others by weight, in setmaxnreg's steps and at most `raise_ceiling`, a share past the
+    ceiling given back to the rest. The pool is what the program launches with (`entry_registers`), which
+    setmaxnreg moves between a program's warps and never past ("The total number of registers allocated to
+    all warps in the CTA cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640
+    threads launch at 96 a thread, so they hold 104, where the multiprocessor's share would ask 112 and wait
+    for registers no warp gives back. Each warpgroup moves one way from the entry share to its own budget
+    (`handoffs.Schedule.run`: setmaxnreg.inc to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a
+    lowered warpgroup's `floor` too, above the entry share where its warps hold more. Refused where no split
+    holds (`role_split_holds`): a share off setmaxnreg's steps or outside its range, or budgets past the
+    pool."""
+    return tuple(_rime.schedule_role_registers(generation.gpu_target(), weights, programs, floor))
 
 
 def role_split_holds(weights: tuple[float, ...], programs: int = 1, floor: int | None = None) -> bool:
     """Whether a program's warpgroups of `weights` split its registers at `programs` a multiprocessor
     (`role_registers`, which refuses a split that does not)."""
-    return _role_split(weights, programs, producer_floor() if floor is None else floor, facts()) is not None
-
-
-@functools.lru_cache(maxsize=1024)
-def _role_split(weights: tuple[float, ...], programs: int, floor: int,
-                multiprocessor: Multiprocessor) -> tuple[int, ...] | None:
-    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
-    (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
-    0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the
-    others by weight, in setmaxnreg's steps and at most `raise_ceiling`, a share past the ceiling given back
-    to the rest. The pool is what the program launches with (`entry_registers`), which setmaxnreg moves
-    between a program's warps and never past ("The total number of registers allocated to all warps in the CTA
-    cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a
-    thread, so they hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp
-    gives back. Each warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`:
-    setmaxnreg.inc to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's
-    `floor` too, above the entry share where its warps hold more; None where no split holds: a share off
-    setmaxnreg's steps or outside its range, or the budgets past the pool."""
-    # The facts `role_registers` keys this call on are the context's (`facts`), which `raise_ceiling` and
-    # `entry_registers` read.
-    steps, ceiling, entry = multiprocessor.raises(), raise_ceiling(), entry_registers(len(weights), programs)
-    step = steps.step
-    pool = (entry * len(weights) - floor * weights.count(0)) * THREADS
-    # Each weight as the ratio of small counts it states (a dQ reader's 64 of a consumer's 144), so a share
-    # its budget derives exactly is not floored a step short by a float's last place.
-    raised = {index: Fraction(weight).limit_denominator(1 << 16)
-              for index, weight in enumerate(weights) if weight}
-    held = {}
-    while raised:
-        share = pool // (sum(raised.values()) * THREADS)
-        capped = [index for index, weight in raised.items() if share * weight >= ceiling]
-        if not capped:
-            held |= {index: int(share * weight // step * step) for index, weight in raised.items()}
-            break
-        for index in capped:
-            held[index] = ceiling
-            pool -= ceiling * THREADS
-            del raised[index]
-    budgets = tuple(held.get(index, floor) for index in range(len(weights)))
-    if (sum(budgets) > entry * len(weights)
-            or any(budget % step or not steps.lowest <= budget <= steps.highest for budget in budgets)):
-        return None
-    return budgets
+    return _rime.schedule_role_split_holds(generation.gpu_target(), weights, programs, floor)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -582,8 +523,6 @@ class Scope:
     reduces: bool = False
     reducing_warpgroups: int = 0
     addresses: int = 0
-
-
 
 
 def vector_registers(layout, length: int, dtype) -> int:
@@ -728,17 +667,6 @@ class LaunchPlan:
     shared: int
 
 
-def _register_allocation(registers: int, consumers: int, producer: int, step: int,
-                         joined: JoinedShares = ()) -> int:
-    """What a program allocates of a multiprocessor's registers: its consumers' `registers` a thread, each
-    `joined` role's its weight's share of them (`role_registers`' rule), and its producer's, in `step`s."""
-    def stepped(held: float) -> int:
-        return math.ceil(held / step) * step
-
-    held = consumers * stepped(registers) + stepped(producer)
-    return (held + sum(count * stepped(weight * registers) for weight, count in joined)) * THREADS
-
-
 def resident_warpgroups() -> int:
     """The most programs of one warpgroup a multiprocessor holds at once: its resident threads' warpgroups
     within its resident blocks (`Multiprocessor.resident_threads`, `resident_blocks`: sixteen on sm80 to
@@ -763,7 +691,8 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     shares = family.joined_shares(joined)
     need = family.registers(consumers, producer=producer, joined=joined) if registers is None else registers
     floor = _producer_registers(groups, consumers + joined_warpgroups(shares), producer)
-    held = _register_allocation(need, consumers, floor, family.register_step, shares)
+    # Its consumers' registers, each joined role's weight of them and its producer's, in allocator steps.
+    held = _rime.schedule_register_allocation(need, consumers, floor, family.register_step, shares)
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
@@ -779,7 +708,8 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
         unmoved = need <= entry and all(held <= entry for held in needs)
         if moves is False or (moves is None and floor and unmoved):
             return unmoved
-        return ((not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
+        weights = (*(1,) * consumers, *(weight for weight, count in shares for _ in range(count)), 0)
+        return ((not floor or role_split_holds(weights, n, producer))
                 and need <= family.registers(consumers, n, producer, joined=joined))
 
     return next((n for n in range(most, 0, -1) if holds(n)), 0)
@@ -856,13 +786,7 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     the least: a statement short of what ptxas holds spills at its share where the least holds."""
     if registers is None:
         return None
-    steps = facts().raises()
-    producer = steps.below(entry_registers(warpgroups, programs))
-    while producer > steps.lowest:
-        if raised_registers(consumers, programs, producer) >= registers:
-            return producer
-        producer -= steps.step
-    return None
+    return _rime.schedule_stated_producer(generation.gpu_target(), registers, warpgroups, consumers, programs)
 
 
 def moves_registers(registers: int | None, warpgroups: int, consumers: int, programs: int = 1,

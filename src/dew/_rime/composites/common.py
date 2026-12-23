@@ -33,7 +33,6 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.chunked_prefix_scan",
     "rime.row_chain",
     "rime.reduction",
-    "rime.gemm_bf16_leaf",
     "rime.gemm",
     "rime.grouped_gmm",
     "rime.grouped_tgmm",
@@ -56,7 +55,7 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.depthwise_conv1d_fwd",
     "rime.depthwise_conv1d_bwd",
 })
-"""All 36 `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
+"""The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
 
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
@@ -143,19 +142,25 @@ def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
     return jnp.float32(0.5) * x * (jnp.float32(1.0) + jnp.tanh(k * (x + jnp.float32(0.044715) * x * x * x)))
 
 
+_IO_DTYPE_TAGS: dict[jnp.dtype, str] = {
+    jnp.dtype(jnp.bfloat16): "bf16",
+    jnp.dtype(jnp.float16): "f16",
+    jnp.dtype(jnp.float32): "f32",
+}
+
+_DTYPE_TAGS: dict[jnp.dtype, str] = {
+    **_IO_DTYPE_TAGS,
+    jnp.dtype(jnp.float8_e4m3fn): "f8_e4m3fn",
+    jnp.dtype(jnp.uint8): "u8",
+}
+
+
 def _dtype_tag(dtype: jnp.dtype) -> str:
     dt = jnp.dtype(dtype)
-    if dt == jnp.bfloat16:
-        return "bf16"
-    if dt == jnp.float16:
-        return "f16"
-    if dt == jnp.float32:
-        return "f32"
-    if dt == jnp.float8_e4m3fn:
-        return "f8_e4m3fn"
-    if dt == jnp.uint8:
-        return "u8"
-    raise ValueError(f"Unsupported Rime dtype tag for {dt}")
+    tag = _DTYPE_TAGS.get(dt)
+    if tag is None:
+        raise ValueError(f"Unsupported Rime dtype tag for {dt}")
+    return tag
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:

@@ -541,7 +541,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
         if kernel == 'fla':
             out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
-                                  scale=scale, wide=wide_out, firsts=firsts)
+                                  scale=scale, wide=wide_out, firsts=firsts, decay_bound=decay_bound)
         else:
             if kernel == 'mosaic_gpu':
                 launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
@@ -909,11 +909,6 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('forked', lambda case: not case.forked, PORT_FORKED.detail, row=INHERENT),
     Requirement('readout', lambda case: case.readout, READOUT_HANDOFF, row=INHERENT, kind='handoff'),
     Requirement('turns', lambda case: not case.turns, TURN_HANDOFF, row=INHERENT, kind='handoff'),
-    Requirement('tensor_memory',
-                lambda case: case.product != 'training' or case.per_key or case.family != 'tcgen05',
-                "a gated delta net's gradient on a tcgen05 device, whose dq/dk/dw/dg launch "
-                "(`fla_gdn.ChunkBwdDqkwg`) asked 960 of a B200's 512 columns of tensor memory",
-                row=INHERENT),
 )
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,
@@ -1757,7 +1752,7 @@ def kernel_routed(query, key, value, g, beta, *, write_bound: float | None = Non
 
 
 def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
-             scale: float | None = None, wide: bool = False, firsts=None):
+             scale: float | None = None, wide: bool = False, firsts=None, decay_bound: float | None = None):
     """The port's chunked rule for any call the portable math takes:
     `[B, S, Hk, Dk]` queries and keys, `[B, S, Hv, Dv]` values, the log decay
     `g` `[B, S, Hv]` per head (`fla_gdn.chunk_gated_delta_rule`) or `[B, S,
@@ -1772,7 +1767,9 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     row's first takes `state`, unless its first token begins a document of
     its own. The kernels' grids are sized by that bound, a chunk more for
     each document and the row's padding; the memories they keep are not
-    (`chunked_launch.Sequences`).
+    (`chunked_launch.Sequences`). `decay_bound`, a decay a key dimension's
+    least log decay a token its layer proves (`recurrence.Hooks.decay_bound`),
+    sets the port's prefix words and clamp, as the template's.
 
     A known defect (ledger row 1328, its reproduction): fla's arithmetic,
     which the port is, holds the recurrence less exactly than the portable
@@ -1780,7 +1777,11 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     write gates, aligned keys under a decay a key dimension, documents
     resetting on chunk edges and every token at the decay's bound. Its error
     grows with the chunk's length, its prefix difference `exp2(gc_s - gc_t)`
-    uncompensated.
+    one fp32 word's where the template's rule takes one for the call
+    (`fla_gdn.prefix_limbs`: its fast forms' numbers, `fast_rounding`, or a
+    layer's `decay_bound` holding a chunk's prefix), as fla's, a decay a key
+    dimension no bound holds clamped where it decays to zero
+    (`mainloop.clamps`); else the separated prefix's.
 
     The operands go to their common dtype, beta with them, as fla's layer
     holds them. On a mesh the rule runs per shard (`manual_map`): rows where
@@ -1808,7 +1809,8 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
         state = jnp.where(starts[:, 0, None, None, None], 0.0, state)
     operands = (query, key, value, g, beta, state, starts, *(() if firsts is None else (firsts,)))
     specs = (four, four, four, decays, three, memory, resets, resets)
-    return manual_map(functools.partial(_blocked_rule, segments=segments, scale=scale, wide=wide),
+    return manual_map(functools.partial(_blocked_rule, segments=segments, scale=scale, wide=wide,
+                                        decay_bound=decay_bound),
                       specs[:len(operands)], (four, memory))(*operands)
 
 
@@ -1948,7 +1950,7 @@ def _template_launch(query, key, value, g, beta, state, starts, firsts, skip, fo
 
 
 def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, segments: int | None,
-                  scale: float | None = None, wide: bool = False):
+                  scale: float | None = None, wide: bool = False, decay_bound: float | None = None):
     """The port's rule on one shard, shaped to its kernels' blocks: values
     wider than the port's widest split into more value heads of their key
     head, each key head's value heads as many as it serves (dqkwg's block
@@ -1975,6 +1977,14 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     blocks = (max(64, 1 << (Dk - 1).bit_length()), max(64, 1 << (value.shape[3] - 1).bit_length()))
     query, key = (zero_padded(x, 3, blocks[0]) for x in (query, key))
     per_key = g.ndim == 4
+    from .templates.recurrence import mainloop
+
+    if mainloop.clamps(per_key, decay_bound, recurrence.CHUNK_SIZE, query.dtype,
+                       rounded=fast_rounding(query.dtype)):
+        # A decay a key dimension whose prefix is one fp32 word (`fla_gdn.prefix_limbs`, the template's rule)
+        # and no bound holds, clamped where every pair across its token decays to zero, as the template clamps
+        # its own, so a steep token's prefix keeps the mild decays after it.
+        g = mainloop.clamped(g)
     g = zero_padded(g, 3, blocks[0]) if per_key else g
     value = zero_padded(value, 3, blocks[1])
     state = zero_padded(zero_padded(state, 2, blocks[0]), 3, blocks[1])
@@ -1982,7 +1992,7 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     spans = None if segments is None else cu_seqlens(starts, B * (segments + 1), firsts)
     port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
     out, final = port(query, key, value, g, beta, state, spans, scale, recurrence.CHUNK_SIZE,
-                      not cuda_at_least(8, 0), not recomputed_memory(), wide)
+                      not cuda_at_least(8, 0), not recomputed_memory(), wide, decay_bound)
     out = out[..., :width].reshape(B, S, Hv, split * width)[..., :Dv]
     final = final[:, :, :Dk, :width]
     final = jnp.moveaxis(final.reshape(B, Hv, split, Dk, width), 2, 3).reshape(B, Hv, Dk, split * width)

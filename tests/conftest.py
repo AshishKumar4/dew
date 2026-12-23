@@ -2,6 +2,7 @@ import dataclasses
 import gc
 import hashlib
 import http.server
+import importlib
 import json
 import logging
 import os
@@ -60,13 +61,18 @@ def _marks_named(config) -> bool:
     return any(arg.startswith("-m") and not arg.startswith("--") for arg in given)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """A run that names no marks selects as CI does (tools/armada/invocation.py's `SELECTION`): the
     network-marked tests, which reach the Hub and a GPU node's memory and run on the network lane (`ci.py
     gpu-lane --network`), set aside, counted as deselected. So a plain `pytest tests/test_x.py`, or an armada
     map of it, grades what CI grades, never a real checkpoint's download on a container's disk (gpt-oss-20b's
-    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses."""
+    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses. One that
+    gives Hypothesis an option has the suite's profile (`drawn_examples`) before Hypothesis's plugin, next,
+    applies the option over it."""
     global _accounting
+    if any(given for name, given in vars(config.option).items() if name.startswith("hypothesis_")):
+        importlib.import_module("drawn_examples")
     if (artifacts := os.environ.get("ARMADA_ARTIFACTS")) and not config.option.collectonly:
         from compile_accounting import CompileAccounting
 
@@ -475,16 +481,19 @@ def release() -> None:
     gc.collect()
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def interpreters_collector():
-    """The collector as the interpreter starts it, nothing frozen, for a test of when a run's collections
-    fall, which under the suite's own (`rare_collection`) would fall in none of its steps whatever Dew
-    does."""
+    """The collector as the interpreter starts it, nothing frozen, for a file's tests of when a run's
+    collections fall, which under the suite's own (`rare_collection`) would fall in none of its steps
+    whatever Dew does. The suite's holds again for the files after it: what this one compiled is released,
+    and the rest frozen."""
     suites = gc.get_threshold()
     gc.unfreeze()
     gc.set_threshold(*rare_collection.INTERPRETERS)
     yield
     gc.set_threshold(*suites)
+    release()
+    gc.freeze()
 
 
 @pytest.fixture(autouse=True, scope="module")

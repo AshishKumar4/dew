@@ -338,7 +338,7 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
             "copies through the layers, so a model has one or the other")
     _streams(model)
     _cross_attention(model)
-    _dex(model)
+    refuse_dex(model)
     _gate_and_values(model)
     if model.swiglu_limit is not None and model.swiglu_limit <= 0:
         raise ValueError(
@@ -357,19 +357,23 @@ def softmax_attention_layers(model: CausalTransformer) -> frozenset[int]:
                      if isinstance(model.mixer_of(index), HeadOutputs))
 
 
-def _dex(model: CausalTransformer):
-    """Raise `ValueError` where DEX names a layer this model lacks or one whose mixer is no softmax
-    attention, which takes no differential (`softmax_attention_layers`)."""
+def refuse_dex(model: CausalTransformer):
+    """Raise `ValueError` where DEX names a layer this model lacks, one whose mixer is no softmax
+    attention, which takes no differential (`HeadOutputs`), or a head its layer lacks."""
     if model.dex is None:
         return
     named = {layer for layer, _ in model.dex.layers}
     outside = sorted(named - set(range(model.num_layers)))
     if outside:
         raise ValueError(f"DEX layers {outside} are outside the {model.num_layers} layers")
-    other = sorted(named - softmax_attention_layers(model))
-    if other:
-        raise ValueError(f"DEX names layers {other}, whose mixers are no softmax attention; it extends a "
-                         "softmax attention layer's heads")
+    for layer, heads in model.dex.layers:
+        mixer = model.mixer_of(layer)
+        if not isinstance(mixer, HeadOutputs):
+            raise ValueError(f"DEX names layer {layer}, whose mixer is no softmax attention; it extends a "
+                             "softmax attention layer's heads")
+        count, _ = mixer.head_outputs()
+        if heads[-1] >= count:
+            raise ValueError(f"DEX names heads {heads} of layer {layer}, which has {count}")
 
 
 def _gate_and_values(model: CausalTransformer):

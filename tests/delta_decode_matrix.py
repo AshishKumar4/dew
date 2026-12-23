@@ -255,4 +255,6 @@ def per_shard(choice: str, kernel: str) -> dict:
     for generation_, name, named, state in CASES:
         if named == kernel:
             first.setdefault(name, (generation_, name, state))
+    if kernel == "rime":
+        first.setdefault("gated delta net", ("sm90", "gated delta net", "float32"))
     return {f"{name}-data": cell(*case) for name, case in first.items()}

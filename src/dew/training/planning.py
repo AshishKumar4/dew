@@ -37,7 +37,7 @@ from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_a
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
-from dew.nn.kernels.templates import compiling, refusals
+from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
@@ -619,12 +619,13 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
 
-
 def spill_record(miss: refusals.Miss) -> dict[str, JSON]:
     """A kernel a compile refused, or a launch whose program's block XLA refused (`refusals.Miss`): every
-    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
-    launch's config by its text."""
-    record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
+    field the miss holds, read from its declaration so a field it gains is saved with the plan too (a typed
+    one, its block's need, `assembled.BlockNeed`, by its fields), its launch's config by its text."""
+    record = {field.name: dataclasses.asdict(value) if isinstance(value, assembled.BlockNeed) else value
+              for field in dataclasses.fields(miss) if field.name != "config"
+              for value in (getattr(miss, field.name),)}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
 
@@ -1323,14 +1324,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: Sequence[tuple[bool, bool]]) -> list[list[Rung]]:
         """Group unasked head and XLA alternatives by increasing remat, restoring the objective
-        afterwards. A user-pinned policy allows only the head changes within that policy."""
+        afterwards. A user-pinned policy allows only the head changes within that policy, and, short of a run
+        recomputing nothing ("none"), the places its `auto` loops' passes move to on its rungs
+        (`keeping.same_rungs`, row 17771)."""
         tiers = self.tiers(start, defaults)
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
             place = Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)
-            if remat_set and place.modules != start.modules:
-                break
+            if remat_set and (self.remat == "none" or not keeping.same_rungs(place.modules, start.modules)):
+                continue
             places.append(place)
         ladder: list[list[Rung]] = []
         for place in places:
@@ -1771,18 +1774,21 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
         `candidate` marks values by and each residual its producers offered as they traced it, making none
         of it here (`keeping.priced_saves`, `keeping.unmade`), both at `ratio` of its rows at the place's,
-        that the place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps
-        (`gather`, which every process calls), sorted, each process's bytes its own. The walk lowers the place
-        keeping them alone, no step lowered to price them (row 19356). Empty where the place saves by no
-        list; with no room, its step's names unread, an empty offer still gathered (row 15919)."""
+        that the place recomputes, chosen within `room` (`keeping.chosen`), sorted, each process's bytes its
+        own. Every process calls it and chooses alike: among what all of them offer, within the room of each
+        (`gather`). The walk lowers the place keeping them alone, no step lowered to price them (row 19356).
+        Empty where the place saves by no list; with no room, its step's names unread, an empty offer still
+        gathered (row 15919)."""
         kept = keeping.saved(place.modules)
         named, offered = ({}, {}) if kept is None or candidate is None or candidate.traced is None or (
             room <= 0) else keeping.priced_saves(candidate.traced, candidate.share, ratio)
         made = {name: offered[name] for name in keeping.unmade(named, kept or frozenset(), offered)}
-        taken = keeping.chosen([(name, held, work) for name, (held, work) in {**made, **named}.items()
-                                if name not in (kept or ())], room)
-        common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
-        return sorted((name, held) for name, held in taken if name in common)
+        mine = {name: priced for name, priced in {**made, **named}.items() if name not in (kept or ())}
+        rooms, offers = zip(*self.gather([room, mine]), strict=True)
+        shared = [keeping.Offer(name, max(each[name][1] for each in offers),
+                                tuple(each[name][0] for each in offers))
+                  for name in sorted(mine) if all(name in each for each in offers)]
+        return [(name, mine[name][0]) for name in keeping.chosen(shared, rooms)]
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None], coarsest: int = 0) -> int | None:

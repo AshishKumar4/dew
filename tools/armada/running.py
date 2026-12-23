@@ -36,12 +36,15 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
     (tmp/run_tests.py) and the gangs select as CI does, and an option of their own (a `-m` after CI's)
     chooses instead. A file's group sets aside its sites as CI's does (`selected`), which run in their own
     tasks alone (2026-11-02: a targeted group ran a site's every seed itself, 2233 s against CI's 8); a node
-    id named with no split runs what it names, a site too (row 8963: it selected nothing). Its pytest is
-    stopped past `deadline` seconds as a task's is (`stopped_at_deadline`), so a run that hangs says where."""
+    id named with no split runs what it names, a site too (row 8963: it selected nothing). An option may be
+    an installed plugin's (a drawn test's `--hypothesis-seed`, row 19547), so it loads them, as a task's
+    pytest, whose arguments are fixed, does not (`invocation.pytest_environment`). Its pytest is stopped past
+    `deadline` seconds as a task's is (`stopped_at_deadline`), so a run that hangs says where."""
     site, named = ci.invocation.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
     run = ci.invocation.selected(ci.invocation.pytest_run(python, report), network=False,
                               site=site is not None or named)
     environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site, tests)), site)
+    del environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"]
     chosen, beside = cell_selected(tests, split, site)
     elig_plug = (
         ["-p", "eligibility"]

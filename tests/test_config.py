@@ -206,6 +206,25 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
         run(Loop(3, layers=(0, 1))).check_resume(saved)
 
 
+def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resumes_either_way():
+    """A run's loop leaving its passes' recomputation to its fit search (`Loop(remat="auto")`, row 17771):
+    a point's `loop.remat` of 'auto' sets it (`RunConfig.override`, a sweep's and a saved point's way in),
+    its record reads back to it (`RunConfig.read`), and, as how its passes recompute is memory alone, it
+    resumes a run whose loop kept or recomputed them, as theirs resume it."""
+    from dew.config.lm import LMRunConfig
+    from dew.nn.backbones.decoder_stack import Loop
+
+    def run(*, remat) -> LMRunConfig:
+        return LMRunConfig(pretrained="decoder", loop=Loop(2, layers=(0, 1), remat=remat))
+
+    parsed = run(remat=False).override({"loop.remat": "auto"})
+    assert parsed.loop == Loop(2, layers=(0, 1), remat="auto"), parsed.loop
+    assert LMRunConfig.read(parsed.record()).loop == parsed.loop
+    for remat in (False, True):
+        parsed.check_resume(run(remat=remat).record())
+        run(remat=remat).check_resume(parsed.record())
+
+
 def test_a_saved_runs_step_list_names_its_clock_and_an_earlier_clockless_list_loads_stating_none(tmp_path):
     """A run's step list held as its clocked record (`AtSteps`): the command line's `steps:2,4` and
     `updates:2,4` each saved with its clock and loaded as written; a list an earlier Dew saved without its

@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 import jax
 import jax.numpy as jnp
@@ -24,6 +24,7 @@ from dew.interop.composite import CompositeSource, HeadComponent, NativeComponen
 from dew.interop.layouts import parameter_at
 from dew.interop.pretrained import Pretrained
 from dew.interop.releases import ReleasePlan, writable
+from dew.interop.saved_sources import another_kind, saved_source
 from dew.lora import FACTORS
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.sharding import drawn_axes
@@ -39,6 +40,13 @@ from .layout import Layout, SegmentLayout, Specials
 from .model import DecisionModel
 from .release import released_decision
 from .task import Decide
+
+if TYPE_CHECKING:
+    from jax.sharding import Mesh
+    from jax.typing import DTypeLike
+
+    from dew.distributed.placement import Layout as Placement, MeshSpec
+    from dew.inference.tasks import SavedRun
 
 
 def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
@@ -143,6 +151,23 @@ class PretrainedDecision(Pretrained):
 
     def pipeline(self) -> Decide:
         return Decide.of(self.packed())
+
+    @classmethod
+    def from_saved(cls, run: "SavedRun", *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
+                   layout: "Placement | None" = None, dtype: "DTypeLike | None" = None,
+                   param_dtype: "DTypeLike | None" = None, on_host: bool = False,
+                   max_seq_len: int | None = None) -> Self:
+        """The bundle of the task a decision run's step holds (its own `from_saved`, `of`): its head, layout,
+        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`), its
+        backbone's cache `max_seq_len` slots where given, which only then is asked of the task. A run of
+        another task is refused before its weights are read, naming the kind it is (`saved_source`)."""
+        task = run.objective.saved_task
+        if task is None or not issubclass(task, Decide):
+            found = saved_source(run, Pretrained, run.directory, "from_run").kind
+            raise another_kind(found, cls, run.directory, "from_run")
+        sized = {} if max_seq_len is None else {"max_seq_len": max_seq_len}
+        return cls.of(run.formed(task.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                                                 param_dtype=param_dtype, on_host=on_host, **sized)))
 
     @classmethod
     def of(cls, task: Decide) -> Self:

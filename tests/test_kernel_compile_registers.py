@@ -385,7 +385,8 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     judged = [entry for _, entry in other(refused).values()]
     asked = report.shared_asked(refusal.payloads)
     assert {entry.kind for entry in judged} == {"mosaic_gpu", "triton"}
-    assert asked is not None and all(entry.refused and entry.blocked == asked for entry in judged), asked
+    need = assembled.BlockNeed("SHARED_MEMORY_BYTES", asked)
+    assert asked is not None and all(entry.refused and entry.blocked == need for entry in judged), asked
     assert not (other.unjudged or other.rejected or other.unqualified)
 
 

@@ -172,6 +172,12 @@ HOST_SCAN_SEEDS = 32
 (check 1, `assert_as_exact`)."""
 
 
+CODED_HEAD_SEEDS = 8
+"""The drawn prompts a tied head over its table's codes is judged over against its decoded table's from
+float64 (check 1): one function in two programs, whose errors pair draw by draw, at the fewest seeds
+(`FEWEST_SEEDS`)."""
+
+
 PROMPTS = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
 """Two prompts a host table's servers draw from (`drawn`)."""
 
@@ -737,23 +743,28 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
     tail = jax.tree.map(np.asarray, scaled(resident.variables, 1.0))
     (path,) = [path for path in flatten_dict(tail) if path[-4:] == table[-4:]]
     own = np.asarray(flatten_dict(tail)[path])
-    padded = np.concatenate([own, np.ones((8, *own.shape[1:]), own.dtype)])
-    # Refused as the only reload of a tree its shapes take is refused: by the values past the table's rows.
-    with pytest.raises(ValueError):
-        servers[170].reload(unflatten_dict({**flatten_dict(tail), path: padded}))
+    # Refused as the only reload of a tree its shapes take is refused: by the values past the table's rows,
+    # handed at the served rows too (row 19596: a table of the served shape went unread there).
+    for rows in (170, 176):
+        padded = np.concatenate([own, np.ones((rows - own.shape[0], *own.shape[1:]), own.dtype)])
+        with pytest.raises(ValueError):
+            servers[170].reload(unflatten_dict({**flatten_dict(tail), path: padded}))
 
 
 @pytest.mark.mesh
 def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_holds(tmp_path):
-    """A host table of 170 rows split over a device of each of two processes, cut to 168 rows split over all
-    eight (`held_rows.padded_leaf`, a reload's or a restore's): each process's shards hold the source's rows
-    at their places, those the other process held among them, gathered first (row 19475: a shard reaching
-    rows another process held read zeros there)."""
+    """A host table split over two processes' devices padded or cut to another placement's rows
+    (`held_rows.padded_leaf`, a reload's or a restore's): each process's shards hold the source's rows at
+    their places, zeros past them. One of 170 rows over a device of each process cut to 168 rows over all
+    eight reads rows the other process held, gathered first (row 19475: a shard reaching them read zeros
+    there); one each process's devices hold all its new shards read of is made of them, by the first process
+    while the last takes no part (row 19597: every table over several processes was gathered whole to every
+    host, every process taking part)."""
     from process_support import run_pool
 
-    reports = run_pool("padded_across", tmp_path / "pool", 2, devices=4, timeout=300,
+    reports = run_pool("padded", tmp_path / "pool", 2, devices=4, timeout=300,
                        script=Path(__file__).with_name("held_rows_worker.py"))
-    assert [report["held"] for report in reports] == [True, True]
+    assert reports == [{"across": True, "within": True}, {"across": True}], reports
 
 
 def trained_engram_run():
@@ -1094,3 +1105,42 @@ def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device
         lookup = functools.partial(host_rows, dtype=jnp.float32, axes=("vocab", None))
         looked = jax.jit(lookup)(hosted, placed)
     np.testing.assert_array_equal(np.asarray(looked), decoded[real])
+
+
+def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_rows():
+    """A tied decoder whose token table is held as its rows' codes (`quantization.coded_tables` over
+    `embed_tokens`), on the device and in host memory: its logits and its output table's over its final
+    states (`head_table`, which the chunked loss scores) on par from float64 (check 1) with the decoder's
+    over the decoded table, the codes contracted as held and each row's scale applied past the product
+    (`TokenEmbedding.contracted`; row 19592: the tied head sliced the codes' holder as a table)."""
+    from arm_arithmetic import widened
+    from arm_forms import dew_path
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.nn.protocols import head_table
+    from dew.quantization import coded_tables
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=16)
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    coded = coded_tables(variables, sites=("embed_tokens",))
+    held = coded["quantization"]["embed_tokens"]["embedding"]
+    decoded = {**variables, "params": unflatten_dict({**flatten_dict(variables["params"]),
+                                                      ("embed_tokens", "embedding"): held.decoded()})}
+    hosted = {**coded, "quantization": jax.tree.map(
+        lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
+        coded["quantization"])}
+
+    def scores(model, variables, tokens) -> tuple[jax.Array, jax.Array]:
+        hidden = model.apply(variables, tokens, method="hidden_states")
+        return model.apply(variables, tokens), head_table(model, variables).logits(hidden)
+
+    def draw(seed):
+        return (np.random.default_rng(seed).integers(0, VOCAB, (2, 6)).astype(np.int32),)
+
+    run = jax.jit(functools.partial(scores, model))
+    truth = jax.jit(functools.partial(scores, float64_twin(model), widened(decoded)))
+    for where, placed in (("device", coded), ("pinned_host", hosted)):
+        assert_as_exact(lambda tokens, placed=placed: run(placed, tokens),
+                        dew_path(lambda tokens: run(decoded, tokens)), draw,
+                        f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth)

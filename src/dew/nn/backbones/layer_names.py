@@ -34,6 +34,12 @@ def group_name(first: int, count: int) -> str:
     return f'{LAYERS}{first}_{first + count - 1}'
 
 
+def run_name(first: int, count: int) -> str:
+    """The module name of a stack's run of `count` layers from `first` (`run_stack`'s): a single layer's
+    `layers_3`, a scanned run's `group_name`."""
+    return f'{LAYERS}{first}' if count == 1 else group_name(first, count)
+
+
 def group_layers(name: str) -> range | None:
     """The layers a stack module name runs: `layers_3_7` as range(3, 8),
     `layers_3` as range(3, 4), anything else as None. The inverse of

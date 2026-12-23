@@ -20,14 +20,13 @@ from reference_error import (GateFailure, as_given, assert_as_exact, dew_path, d
 from rounding_bound import rounding_scale
 
 from dew import algebra
-from dew._rime.algebra import rewrite, var
 from dew.algebra import rules
-from dew.algebra.terms import Term
 from dew.nn.kernels import options
 
-x, params = var("x", Term), var("params", int)
-faulty = rules.RuleFamily("the exponential as its argument", (rewrite(x.unary("exp", params)).to(x),),
-                      (jnp.exp, lambda x: x, None))
+x, params = ({"kind": "var", "name": name, "sort": sort} for name, sort in (("x", "Term"), ("params", "i64")))
+exponent = {"kind": "call", "op": "TermUnary", "args": [x, {"kind": "str", "value": "exp"}, params]}
+rewritten = {"kind": "rewrite", "lhs": exponent, "rhs": x, "when": []}
+faulty = rules.RuleFamily("the exponential as its argument", (rewritten,), (jnp.exp, lambda x: x, None))
 rules.register(rules.Rules.declared("faulty exponential", "reorders", (faulty,), "a test's"))
 
 

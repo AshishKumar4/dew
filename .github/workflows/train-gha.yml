@@ -61,6 +61,9 @@ run-name: "train-gha ${{ inputs.mode || 'warm-cache' }} ${{ inputs.nonce || gith
 permissions:
   contents: read
 
+# Every job but the main-only cache warmer runs an unlanded commit's code: none is given a token that writes a cache.
+cache-mode: read
+
 env:
   # Always use uv-managed CPython builds so tools/armada/install.sh compiles writable stdlib
   # bytecode instead of picking root-owned system /usr/lib/python3.14 on ubuntu-latest.
@@ -78,6 +81,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+    cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -94,8 +98,10 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      # One version by name: for pyproject.toml's range the action lists every uv release first, 12 s a job.
       - uses: astral-sh/setup-uv@v6
-        with:
+        with: &uv
+          version: "0.14.0"
           enable-cache: false
       - id: pythons
         name: Choose the Pythons to warm
@@ -293,8 +299,7 @@ jobs:
             git update-ref -d refs/remotes/origin/main || true
           fi
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - id: pythons
         name: Choose the shard's Python
         env:
@@ -502,8 +507,7 @@ jobs:
             exit 1
           fi
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - name: Run package gate and build receipt
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -659,6 +663,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             tools/armada/shard_task.py
+            tools/armada/compiled.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Stage workflow shard runner
@@ -668,11 +673,10 @@ jobs:
           wtools="$RUNNER_TEMP/workflow-tools"
           rm -rf "$wtools"
           mkdir -p "$wtools"
-          cp .gha-workflow-tools/tools/armada/shard_task.py "$wtools/"
+          cp .gha-workflow-tools/tools/armada/{shard_task,compiled}.py "$wtools/"
           rm -rf .gha-workflow-tools
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
+        with: *uv
       - id: pythons
         name: Choose the shard's Pythons
         env:
@@ -713,6 +717,29 @@ jobs:
           HIT_314: ${{ steps.restore-venv-314.outputs.cache-hit }}
         shell: bash
         run: *install-locked-env
+      # The programs the last trains' shards compiled on this CPU class (tools/armada/compiled.py), read alone here:
+      # gha-compiled.yml keeps what this shard adds once its commit is main.
+      - id: runner-class
+        name: Name the runner's CPU class
+        shell: bash
+        run: |
+          class=$(cd tools/armada && python3 -c 'import host; print(host.cpu_class())') || class=gha-ubuntu-latest
+          echo "class=$class" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew-programs
+          key: compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-${{ inputs.sha }}
+          restore-keys: |
+            compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-
+      # A shard with none laid compiles its own, only slower: what a failure half wrote is removed, and it is said.
+      - name: Lay the kept programs where the shard's tests read them
+        shell: bash
+        run: |
+          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/held.json"; then
+            rm -rf ~/.cache/dew/xla
+            echo '[]' > "$RUNNER_TEMP/held.json"
+            echo "::warning::the programs kept for this CPU class could not be laid: the shard compiles its own"
+          fi
       - name: Run shard CPU tasks
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -763,6 +790,25 @@ jobs:
           path: ${{ runner.temp }}/shard-out/*
           retention-days: 3
           if-no-files-found: ignore
+      # The shard's verdicts are uploaded by now: one that cannot leave its programs costs the next train their
+      # compiling again, never this one its tests.
+      - name: Pack the programs the shard added
+        id: pack
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar"
+          ls -l "$RUNNER_TEMP/compiled.tar"
+      - uses: actions/upload-artifact@v4
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ matrix.shard_id }}
+          path: ${{ runner.temp }}/compiled.tar
+          compression-level: 1
+          retention-days: 1
 
   shards-finalize:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards' && always()

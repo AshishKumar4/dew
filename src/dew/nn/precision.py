@@ -696,9 +696,22 @@ def products_dtype(*operands) -> jnp.dtype | None:
     precision to resolve."""
     dtypes = [jnp.dtype(operand.dtype) if isinstance(operand, jax.Array)
               else jax.dtypes.canonicalize_dtype(operand.dtype) for operand in operands]
-    if any(jnp.issubdtype(dtype, jnp.floating) and jnp.finfo(dtype).bits < 16 for dtype in dtypes):
+    if any(map(_eight_bit, dtypes)):
         return None
     return dtypes[0] if len(set(dtypes)) == 1 else jnp.result_type(*dtypes)
+
+
+def _eight_bit(dtype: jnp.dtype) -> bool:
+    """Whether `dtype` is an 8-bit float, which JAX promotes with no other dtype."""
+    return jnp.issubdtype(dtype, jnp.floating) and jnp.finfo(dtype).bits < 16
+
+
+def read_codes(matrix: jax.Array) -> jax.Array:
+    """`matrix` as a product reads it: one held as 8-bit float codes (a table held as its rows' codes,
+    `dew.formats.CodedRows`, whose rows' scales the product's reader applies past it) widened exactly to
+    float32 where it is read, so the codes stay packed until a product consumes them, and any product's
+    operands, a bf16 product's among them, hold them exactly; any other matrix as it is."""
+    return matrix.astype(jnp.float32) if _eight_bit(jnp.dtype(matrix.dtype)) else matrix
 
 
 def _intercepted() -> bool:
@@ -863,13 +876,15 @@ def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) 
 
 
 def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type: DTypeLike | None = None,
-           summed_wide: bool = False) -> jax.Array:
+           summed_wide: bool = False, narrow: Callable[..., jax.Array] | None = None) -> jax.Array:
     """`product(*operands, preferred_element_type=...)`, a ragged dot (`jax.lax.ragged_dot_general` bound,
     `_ragged`; its last operand its group sizes, which count its rows and multiply nothing): where its groups
     are statically none (the sizes' last axis empty) and count its rows (`_counts_groups`) its zeros
     (`_no_groups`), as it multiplies no row; else, `summed_wide` (`accumulated`'s), its products summed as a
     wide CPU process sums them (`_summed_wide`, over the program traced here, none traced twice), or as
-    written. XLA's CUDA backend refuses a ragged dot of no
+    written: `narrow`, where given, the product as written, called as `product` is, its derivatives its own (a
+    transposed read's, `xla_products.xla_ragged_dot`), a wide CPU sum's still the float64 sum's of `product`.
+    XLA's CUDA backend refuses a ragged dot of no
     groups (row 14112: a forward's legalization left its result unmaterialized, a kernel gradient's
     contraction aborted the process; a bank of no experts on a GH200). Every ragged product Dew forms passes
     here (`accumulated`'s, `xla_products.placed_ragged_dot`'s, the fuser's dot as written)."""
@@ -881,8 +896,9 @@ def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type:
         if _counts_groups(traced, product):
             return _no_groups(traced, operands)
     if summed_wide and not _cache.INLINE_DEFAULT.value and sums_in_float64(*multiplied):
-        return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced)
-    return product(*operands, preferred_element_type=preferred_element_type)
+        return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced,
+                            narrow=narrow)
+    return (narrow or product)(*operands, preferred_element_type=preferred_element_type)
 
 
 def _counts_groups(traced: core.Jaxpr, product: Callable) -> bool:
@@ -981,14 +997,16 @@ def _traced_once(key: tuple) -> Callable:
 
 
 def _summed_wide(product: Callable, preferred_element_type, *operands, counts: int = 0,
-                 traced: core.Jaxpr | None = None) -> jax.Array:
+                 traced: core.Jaxpr | None = None, narrow: Callable | None = None) -> jax.Array:
     """`accumulated`'s product under Dew's wide CPU arithmetic: its float64 sum where it takes the
     platform's choice (`platform_dependent`), the plain product where its result is wider than float32 or
     its library states its derivative; its last `counts` operands multiply nothing (`float64_sum`).
-    `traced`, the product's program where its caller traced it (`ragged`'s), else traced here."""
+    `traced`, the product's program where its caller traced it (`ragged`'s), else traced here. `narrow`, the
+    plain product where it is not `product` as written (`ragged`'s)."""
 
-    narrow = functools.partial(product, preferred_element_type=preferred_element_type)
-    traced = jax.make_jaxpr(narrow)(*operands) if traced is None else traced
+    written = functools.partial(product, preferred_element_type=preferred_element_type)
+    narrow = functools.partial(narrow or product, preferred_element_type=preferred_element_type)
+    traced = jax.make_jaxpr(written)(*operands) if traced is None else traced
     dtype = next(aval for aval in traced.out_avals if isinstance(aval, ShapedArray)).dtype
     if jnp.promote_types(dtype, jnp.float32) != jnp.float32 or _own_backward(traced.jaxpr):
         # A wider result converts the operands to it, so the products are not float32's; a product

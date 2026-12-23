@@ -39,8 +39,7 @@ REAL_KEY = "real_mask"
 
 PAIRS_KEY = "pair_ids"
 """Batch key holding each token's pair `[B, W]`, from 1 in the window's order, 0 on padding: a window's own
-numbering as the packer writes it, which the DPO loss numbers across the windows a step reads
-(`dew.objectives.rl.preference.pair_numbers`)."""
+numbering as the packer writes it, which the DPO loss numbers across the windows a step reads."""
 
 HALVES_KEY = "halves"
 """Batch key holding each token's half `[B, W]`: 1 the chosen's, 2 the rejected's, 0 a prompt both share

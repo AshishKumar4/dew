@@ -135,10 +135,11 @@ def _case_call(launch, tiles, shape, dtype, *, reverse=False):
     entry, operands = entries[kernel]
     kwargs = {"chunk": chunk, "interpret": False}
     if kernel == "cumulated":
-        kwargs.update(scale=fla_gdn.RCP_LN2, reverse=reverse)
+        kwargs.update(scale=fla_gdn.RCP_LN2, form="reverse" if reverse else "float64")
     elif kernel in ("chunk_fwd_o", "chunk_bwd_dv_local", "chunk_bwd_dhu", "chunk_bwd_dqkwg"):
         kwargs["scale"] = width ** -0.5
-    # Each launch as the rule calls it, the decay's prefix compensated: its remainder the last operand.
+    # Each launch as the rule calls it under the run's accurate forms, the decay's prefix compensated: its
+    # remainder the last operand. The fast forms' launch reads one operand fewer and issues fewer decays.
     compensated = kernel != "cumulated"
     return (functools.partial(_pinned, launch, entry, tiles, compensated=compensated,
                               terms=kernel == "prepare_wy_repr_bwd", **kwargs),

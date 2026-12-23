@@ -955,11 +955,13 @@ def test_an_adapters_slices_no_product_reads_or_two_tensors_disagree_on_are_refu
 @attending("reference")
 @pytest.mark.mesh(devices=4)
 def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_banks_do():
-    """Experts an adapter trains whole, run by an exchange over four devices of one expert each: the logits
-    are the merged banks' on that mesh bit for bit, in a draw too, where each device multiplies the rows
-    routed to the trained experts it owns by their own matrices, and each trained expert's gradient, summed
-    over the devices and the exchange's rounds, is on par with its row of the merged bank's (check 1 against
-    float64)."""
+    """Experts an adapter trains whole, run by an exchange over four devices of one expert each: its training
+    step's logits, and a draw's, where each device multiplies the rows routed to the trained experts it owns
+    by their own matrices, are on par with the merged banks' on that mesh, and each trained expert's gradient,
+    summed over the devices and the exchange's rounds, with its row of the merged bank's (check 1 against
+    float64). The adapted and merged programs are two dot graphs, whose float64 sums a host may order apart
+    and round to float32 apart at a tie (an AMD runner's step parted from the merged one's at one token, row
+    19459): no bitwise repeat is promised between two implementations (docs/design/testing.md)."""
     from dew.nn.moe import inference_exchanges
     from dew.training import MeshSpec
 
@@ -989,31 +991,37 @@ def test_trained_experts_on_an_expert_mesh_compute_and_learn_as_their_merged_ban
         adapter.model, decoder.model, decoder.model.clone(dtype=jnp.float64)))
 
     def banked(run, variables, tokens):
-        """The gradients of the trained experts, their rows of the merged banks'."""
+        """The step's logits and the gradients of the trained experts, their rows of the merged banks'."""
         (_, logits), learned = run(variables["params"], {}, tokens)
-        return logits, {gate[0]: _leaf(learned, (*gate, "kernel"))[[1, 3]] for gate in gates}
+        return {"logits": np.asarray(logits),
+                **{gate[0]: _leaf(learned, (*gate, "kernel"))[[1, 3]] for gate in gates}}
 
     def dew(variables, whole, tokens):
         rest = {name: tree for name, tree in variables.items() if name != "params"}
         with jax.set_mesh(mesh):
             (_, logits), learned = adapted(variables["params"], rest, tokens)
-            np.testing.assert_array_equal(logits, banked(merged, whole, tokens)[0])
             with inference_exchanges():
-                np.testing.assert_array_equal(jax.jit(adapter.model.apply)(variables, tokens),
-                                              jax.jit(decoder.model.apply)(whole, tokens))
-        return {gate[0]: _leaf(learned, (*gate, lora.KEPT_EXPERTS)) for gate in gates}
+                drawn = jax.jit(adapter.model.apply)(variables, tokens)
+        return {"logits": np.asarray(logits), "drawn": np.asarray(drawn),
+                **{gate[0]: _leaf(learned, (*gate, lora.KEPT_EXPERTS)) for gate in gates}}
 
     def reference(variables, whole, tokens):
         with jax.set_mesh(mesh):
-            return banked(merged, whole, tokens)[1]
+            stepped_whole = banked(merged, whole, tokens)
+            with inference_exchanges():
+                drawn = jax.jit(decoder.model.apply)(whole, tokens)
+        return {**stepped_whole, "drawn": np.asarray(drawn)}
 
     def truth(variables, whole, tokens):
+        # A draw's logits are its forward's, the float64 step's.
         with jax.enable_x64(new_val=True):
-            return banked(wide, jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64), whole),
-                          tokens)[1]
+            found = banked(wide, jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64), whole),
+                           tokens)
+        return {**found, "drawn": found["logits"]}
 
-    assert_as_exact(as_given(dew), as_given(reference), draw, "trained experts' gradients over an exchange",
-                    seeds=16, truth_fn=as_given(truth))
+    assert_as_exact(as_given(dew), as_given(reference), draw,
+                    "trained experts' logits and gradients over an exchange", seeds=16,
+                    truth_fn=as_given(truth))
 
 
 def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):

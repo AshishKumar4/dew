@@ -13,8 +13,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_store import ShapedAlike
 from flax import linen as nn
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from model_support import TINY_DECODER
 from reference_error import as_given, assert_as_exact
 
@@ -61,6 +62,7 @@ def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, so
     table = np.asarray([[2, 0], [0, 3]], np.int32)
     lengths = np.asarray([21, 32], np.int32)
 
+    @ShapedAlike
     def draw(seed):
         keys = jax.random.split(jax.random.fold_in(jax.random.key(3 + width), seed), 5)
         q = jax.random.normal(keys[0], (2, 4, width), jnp.bfloat16)
@@ -442,6 +444,167 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
                                     "attn_logit_softcap": 20.0, "kv_cache": layout})
 
     assert_paged_decode_on_par(model, "softcapped paged decode", seeds=SOFTCAP_PAGED_SEEDS)
+
+
+@COMPILES_ON_CPU
+def test_mxfp8_kv_format_and_paged_decode_kernel_match_decoded_reference_with_zero_spills():
+    """Row 19379: typed `kv_formats.KVFormat` (`mxfp8` block-32 E8M0) round-trips code/scale shapes and
+    canonical E8M0 edge bytes (`0x00` exponent `-127` and `0xFF` OCP NaN), allows `int8` unequal value width
+    without allocating Hadamard matrices in `KVSpec.leaves`, routes both `bf16` and `fp16` (and grouped
+    `groups=2`) `mxfp8` pools to Triton `attend_paged` matching decoded float32 attention (multi-slot and
+    `page_size=1`), and compiles on `sm103` with `ptxas` zero spills and zero frame."""
+    from kernel_compile import lowered_for
+    from reference_error import assert_rows_near
+
+    from dew.nn import kv_cache, kv_formats
+    from dew.nn.kernels import decode_attention, formats
+    from dew.nn.kernels.templates import assembled, product
+
+    rng = np.random.default_rng(19379)
+    fmt = kv_formats.format_of("mxfp8")
+    assert fmt.code_dtype == jnp.dtype(jnp.float8_e4m3fn)
+    assert fmt.scale_dtype == jnp.dtype(product.MXFP8.scale) and fmt.block_size == product.MXFP8.depth
+    assert fmt.scale_shape((2, 8, 16, 128), paged=True) == (2, 8, 16, 4)
+    assert fmt.scale_shape((2, 64, 2, 128), paged=False) == (2, 2, 64, 4)
+    with pytest.raises(ValueError):
+        fmt.validate_width(48)
+    # INT8 rotates keys alone: unequal value width (128/96) and keys_as_values=True validate cleanly in
+    # shape-only `KVSpec.leaves()` without constructing a Hadamard matrix. Intercept `kv_cache.hadamard`
+    # directly (what `KVCache.key_rotation` calls) and verify that `key_rotation` itself trips the guard.
+    orig_hadamards = (kv_cache.hadamard, kv_formats.hadamard)
+
+    def _no_hadamard(_size: int) -> jax.Array:
+        raise AssertionError("KVSpec.leaves() must not allocate a Hadamard matrix")
+
+    kv_cache.hadamard = kv_formats.hadamard = _no_hadamard
+    try:
+        with pytest.raises(AssertionError):
+            KVCache(quantized="int8", page_size=16).key_rotation(128)
+        unequal_leaves = KVSpec(KVCache(quantized="int8", page_size=16), 2, 32, 2, 128, jnp.bfloat16,
+                                value_dim=96).leaves()
+        assert unequal_leaves["cached_value"].shape[-1] == 96
+        shared_int8 = KVSpec(KVCache(quantized="int8", page_size=16), 2, 32, 2, 128, jnp.bfloat16,
+                             keys_as_values=True).leaves()
+        assert "cached_key" in shared_int8 and "cached_value" in shared_int8
+    finally:
+        kv_cache.hadamard, kv_formats.hadamard = orig_hadamards
+    # Canonical E8M0 decode edge bytes: 0x00 (exponent -127) and 0xFF (OCP NaN scale).
+    edge_codes = jnp.ones((2, 64), jnp.float8_e4m3fn)
+    edge_u8 = jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)
+    edge_scales = jax.lax.bitcast_convert_type(edge_u8, jnp.float8_e8m0fnu)
+    got_edge = np.asarray(formats.decode_mx_tile(edge_codes, edge_u8, jnp.float32))
+    ref_edge = np.asarray(formats.MxFp8(edge_codes, edge_scales).decoded(jnp.float32))
+    np.testing.assert_array_equal(np.isnan(got_edge), np.isnan(ref_edge))
+    np.testing.assert_array_equal(got_edge[~np.isnan(ref_edge)], ref_edge[~np.isnan(ref_edge)])
+
+    rows, heads, kv_heads, width = 2, 4, 2, 128
+    q = jnp.asarray(rng.normal(size=(rows, heads, width)) * 0.25, jnp.bfloat16)
+    for page_size, pages_per_row, lengths_np in ((16, 4, [27, 52]), (1, 32, [19, 31])):
+        total_pages = rows * pages_per_row + 4
+        k_raw = jnp.asarray(rng.normal(size=(kv_heads, total_pages, page_size, width)) * 0.5, jnp.bfloat16)
+        v_raw = jnp.asarray(rng.normal(size=(kv_heads, total_pages, page_size, width)) * 0.5, jnp.bfloat16)
+        k_codes, k_scales = fmt.encode(k_raw)
+        v_codes, v_scales = fmt.encode(v_raw)
+        k_dec = fmt.decode(k_codes, k_scales, jnp.bfloat16)
+        v_dec = fmt.decode(v_codes, v_scales, jnp.bfloat16)
+        table = jnp.asarray(rng.permutation(total_pages)[:rows * pages_per_row].reshape(rows, pages_per_row),
+                            jnp.int32)
+        lengths = jnp.asarray(lengths_np, jnp.int32)
+        got = decode_attention.attend_paged(
+            q, k_codes, v_codes, table, lengths, scales=kv_formats.ScalePair(k_scales, v_scales),
+            interpret=True)
+        ref = decode_attention.attend_paged(q, k_dec, v_dec, table, lengths, interpret=True)
+        assert_rows_near(got.reshape(-1, width), ref.reshape(-1, width),
+                         f"mxfp8 paged decode page={page_size}", scaled=2e-2)
+
+    s_q = jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16)
+    s_kv = jax.ShapeDtypeStruct((2, 16, 16, 128), jnp.float8_e4m3fn)
+    s_sc = jax.ShapeDtypeStruct((2, 16, 16, 4), jnp.float8_e8m0fnu)
+    s_tab = jax.ShapeDtypeStruct((2, 8), jnp.int32)
+    s_len = jax.ShapeDtypeStruct((2,), jnp.int32)
+
+    def compiled_paged(q_in, kc, vc, tab, ln, ks, vs):
+        return decode_attention.attend_paged(
+            q_in, kc, vc, tab, ln, scales=kv_formats.ScalePair(ks, vs))
+
+    compiled = lowered_for(compiled_paged, (s_q, s_kv, s_kv, s_tab, s_len, s_sc, s_sc), "sm103").compile()
+    bins = [b for b in assembled.binaries(compiled) if b.kernel.startswith("paged_decode_attention")]
+    assert bins and not any(b.spills or b.frame for b in bins), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in bins]
+
+    _check_mxfp8_kvstore_end_to_end(rng, rows, heads, kv_heads, width)
+
+
+def _check_mxfp8_kvstore_end_to_end(rng, rows: int, heads: int, kv_heads: int, width: int) -> None:
+    """Verify `KVStore` with `KVCache(quantized='mxfp8')` in dense, paged (`bf16` and `fp16`), and grouped
+    (`groups=2`) layouts: write, mixed `write_tokens`, reach-bounded `read`, sparse `gather`, and
+    `KVStore.decode` routing to `'triton'`."""
+    from reference_error import assert_rows_near
+
+    from dew.nn import kv_cache, kv_formats
+    from dew.nn.kernels import generation
+    from dew.nn.paged_entries import GroupedRows
+
+    cap = 64
+    pos = jnp.broadcast_to(jnp.arange(cap, dtype=jnp.int32), (rows, cap))
+    lengths = jnp.asarray([27, 52], jnp.int32)
+    fmt = kv_formats.format_of("mxfp8")
+
+    class Probe(nn.Module):
+        layout: KVCache
+
+        @nn.compact
+        def __call__(self, key, value, positions, query, lens):
+            store = KVStore.open(self, KVSpec(self.layout, rows, cap, kv_heads, width, key.dtype))
+            if not self.has_variable("cache", "init"):
+                self.variable("cache", "init", lambda: True)
+                return None
+            store.write(key, value, positions)
+            tok_rows = GroupedRows(
+                jnp.tile(jnp.arange(rows // self.layout.groups, dtype=jnp.int32), self.layout.groups),
+                groups=self.layout.groups)
+            store.write_tokens(key[:, 0], value[:, 0], tok_rows, jnp.asarray([0, 0], jnp.int32))
+            with kv_cache.reaching(32):
+                rk, rv = store.read(cut=True)
+            gk, gv = store.gather(jnp.asarray([[0, 5, 19], [1, 17, 51]], jnp.int32))
+            if self.layout.page_size is not None:
+                with generation.assumed("sm103"):
+                    kernel = store.paged_kernel(query, softcap=None, arithmetic=False, named="auto")
+                    assert kernel == "triton", kernel
+                    out = store.decode(query, lens, kernel, None)
+            else:
+                out = None
+            return rk, rv, gk, gv, out
+
+    for layout, run_dt in (
+        (KVCache(quantized="mxfp8"), jnp.bfloat16),
+        (KVCache(quantized="mxfp8", page_size=16), jnp.bfloat16),
+        (KVCache(quantized="mxfp8", page_size=16), jnp.float16),
+        (KVCache(quantized="mxfp8", page_size=16, groups=2), jnp.bfloat16),
+    ):
+        k_in = jnp.asarray(rng.normal(size=(rows, cap, kv_heads, width)) * 0.5, run_dt)
+        v_in = jnp.asarray(rng.normal(size=(rows, cap, kv_heads, width)) * 0.5, run_dt)
+        q_in = jnp.asarray(rng.normal(size=(rows, heads, width)) * 0.25, run_dt)
+        k_ref = fmt.decode(*fmt.encode(k_in), run_dt)
+        v_ref = fmt.decode(*fmt.encode(v_in), run_dt)
+        probe = Probe(layout)
+        cache = probe.init(jax.random.key(0), k_in, v_in, pos, q_in, lengths)["cache"]
+        key_scale = cache["key_scale"]
+        assert isinstance(key_scale, jax.Array) and key_scale.dtype == jnp.dtype(jnp.float8_e8m0fnu)
+        rk, rv, gk, gv, out = probe.apply({"cache": cache}, k_in, v_in, pos, q_in, lengths,
+                                          mutable=["cache"])[0]
+        assert rk.shape == (rows, 32, kv_heads, width)
+        np.testing.assert_array_equal(np.asarray(rk), np.asarray(k_ref[:, :32]))
+        np.testing.assert_array_equal(np.asarray(rv), np.asarray(v_ref[:, :32]))
+        np.testing.assert_array_equal(np.asarray(gk[0]), np.asarray(k_ref[0, [0, 5, 19]]))
+        np.testing.assert_array_equal(np.asarray(gv[1]), np.asarray(v_ref[1, [1, 17, 51]]))
+        if out is not None:
+            from dew.nn.kernels.templates import attention as template
+
+            ref_out = template.reference(
+                q_in[:, None], k_ref, v_ref, template.spans(1, cap, rows, lengths=lengths))[:, 0]
+            assert_rows_near(out.reshape(-1, width), ref_out.reshape(-1, width),
+                             "kvstore mxfp8 paged decode", scaled=2e-2)
 
 
 

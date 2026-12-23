@@ -612,21 +612,21 @@ class Programs:
         call = self.decoding_call(held)
         filled = filling_program(
             self.over.formats, self.sizes.capacity - self.sizes.written, self.groups,
-            self.rows.pages[0].count if isinstance(self.rows, PagedRows) else None, self.sizes.opening)
+            self.rows.pages[0].count if isinstance(self.rows, PagedRows) else 0, self.sizes.opening)
 
         def timed() -> tuple[float, Slots, Slots]:
-            state, took = (resident, carried), []
+            state, rows, took = resident, carried, []
             with self.context():
                 for _ in range(6):
-                    state = jax.block_until_ready(filled(*state))
+                    state, rows = jax.block_until_ready(filled(state, rows))
                     began = time.perf_counter()
-                    _, (*state, _) = self.run(call, variables, *state)
-                    jax.block_until_ready(state)
+                    _, (state, rows, _) = self.run(call, variables, state, rows)
+                    jax.block_until_ready((state, rows))
                     took.append(time.perf_counter() - began)
-            return statistics.median(took[1:]), *state
+            return statistics.median(took[1:]), state, rows
 
-        (_, *state), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
-        return max(said), *state
+        (_, state, left), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
+        return max(said), state, left
 
     def foreseen(self) -> int:
         """The size to compile behind the steps now, by a group's pages, 0 for none: where a waiting request

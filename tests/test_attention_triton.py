@@ -808,9 +808,11 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
             lowered = jax.jit(lambda q, k, v: attention_triton.forward(
                 q, k, v, spans, None, natural=True)).trace(*[shape] * 3).lower()
         compiled = compiling.xla_compiled(lowered, None)
-        misses = [m for m in refusals.misses() if m.shared is not None]
+        misses = [m for m in refusals.misses() if m.blocked is not None]
         refused = {cfg for _, cfg, _ in refusals.refused_launches()}
-    assert misses and all(m.stepped and m.shared > limit for m in misses)
+    # Each refusal names its block's need of shared memory past the sm120 block (`assembled.BlockNeed`).
+    assert misses and all(m.stepped and m.blocked is not None and m.blocked.resource == "SHARED_MEMORY_BYTES"
+                          and m.blocked.asked > limit for m in misses), misses
     assert {m.config for m in misses} <= refused
     shared = [b.shared for b in assembled.binaries(compiled) if b.shared is not None]
     assert shared and max(shared) <= limit

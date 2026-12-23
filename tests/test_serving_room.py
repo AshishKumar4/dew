@@ -92,9 +92,9 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
     ring may, so neither's lie together in it, and so again once it reloads weights a trainer lays over other
-    meshes, whose parts lie with the other process (row 19632), and where its prompts prefill on a second mesh
-    over the same processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger
-    1423)."""
+    meshes, whose parts lie with the other process (row 19632), weights one process alone holds refused on
+    both before either moves one, and where its prompts prefill on a second mesh over the same processes; and
+    an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
     from process_support import run_pools
@@ -110,6 +110,7 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
         timeout=300)
     for drawn in ("drawn", *(["reloaded"] if interleaved else [])):
         assert {**reports[0][drawn], **reports[1][drawn]} == single[drawn], drawn
+    assert all(report.get("refused") for report in reports) == interleaved
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (reports[1]["shared"] > 0) == paged
@@ -140,7 +141,7 @@ def test_a_pools_prefixes_go_to_its_store_and_come_back(tmp_path):
 @pytest.mark.distributed
 def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
     """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
-    (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
+    (`regions.moved`, a server's weights and rows to its prefill mesh and back): where each process
     holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
     one process makes the move while the other takes no part (each such array was sent to every device and
     every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
@@ -153,8 +154,8 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
 
     first, last = run_pool("moved", tmp_path, 2, timeout=300,
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
-    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf", "a trainer's bank",
-                          "a trainer's packed"), True)
+    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf",
+                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                                    "in host memory", "reloaded from the host", "held beside a mesh's"),
                                   True) | both

@@ -21,6 +21,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
+import rime as _rime
 import tokamax
 from jax._src import core as jax_core
 from jax.extend import core as jcore
@@ -163,14 +164,14 @@ def _placed_in(placed: Placement) -> Iterator[None]:
 
 
 def _resource_exhausted(payloads: Mapping[str, bytes]) -> bool:
-    """Whether a config's compile failed for a block's shared memory past the GPU's own, as a config of a
-    launch's space may on a GPU it was not declared for (XLA's refusal, its error's `payloads`:
-    `report.shared_asked`). Its
-    registers and threads past a block's are judged before it launches (`past_block`). Any other failure,
-    device memory's included, is the kernel's or the tuner's, and propagates."""
-    from dew.nn.kernels.templates.report import shared_asked
+    """Whether a config's compile failed for a block's resource past the GPU's own (its shared memory, a
+    Blackwell's tensor memory), as a config of a launch's space may on a GPU it was not declared for (XLA's
+    refusal, its error's `payloads`: `compiling.resources_asked`). Its registers and threads past a block's
+    are judged before it launches (`past_block`). Any other failure, device memory's included, is the
+    kernel's or the tuner's, and propagates."""
+    from dew.nn.kernels.templates import compiling
 
-    return shared_asked(payloads) is not None
+    return bool(compiling.resources_asked(payloads))
 
 
 def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str]:
@@ -450,8 +451,6 @@ def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
     """Canonical persisted-launch group ID shared between `_stored_rows` and `_measured`, derived from
     the exact persisted launch identity (`_launch_json`: op identity including `pulled` mode, static
     options, traced hooks, and keyed arguments)."""
-    from dew import _rime
-
     payload = json.dumps(_launch_json(ba), sort_keys=True)
     return _rime.blake3_domain_bytes("dew.tuning.sweep_group.v1", payload.encode())
 

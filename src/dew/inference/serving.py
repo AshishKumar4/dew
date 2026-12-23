@@ -105,7 +105,7 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import pinned_get
 from dew.distributed.held_rows import HeldRows
-from dew.inference.engine import Waiting, checked, reloaded, settled, zero_padded
+from dew.inference.engine import Waiting, checked, reachable, reloaded, settled, zero_padded
 from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -785,6 +785,8 @@ class Server:
         # Both lie before either is served, on every process, so a reload that fails leaves the server on the
         # weights, the rows and the cache it had (row 19428).
         packed = pack_projections(incoming, self._weight_groups, Members)
+
+        self.programs.agreed("the reloaded weights' parts", lambda: reachable(incoming), lambda _: None)
 
         def placed() -> tuple[Variables, Variables | None]:
             # A host table handed at another placement's padding holds zeros past its rows (row 19475), each

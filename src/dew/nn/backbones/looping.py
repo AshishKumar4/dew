@@ -776,10 +776,11 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     return _placed_passes(model, query, anchor, inputs, None, (tau, segments), held, train=train)
 
 
-def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
+def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
     at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
-    sources once a layer, which their attention reads as it is (no sublayers or differential attention)."""
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention).
+    Its residual reads otherwise, classified once for the stack's setup (`pass_rules.read_modules`)."""
     reads = residual_reads(loop)
     if reads is None:
         raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
@@ -789,6 +790,7 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
     if reads.sublayers or reads.differential_attention:
         raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
                          "reads as it is: no sublayers or differential_attention")
+    return reads
 
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):
@@ -1280,7 +1282,7 @@ class _Passes:
         self.exits_apart = first_exit_apart(loop) and not self.decode
         self.exiting = loop.exiting and not self.exits_apart
         # A pass recomputed whole whatever the rung, its spans' endpoints kept (`spanned.recomputed_pass`).
-        self.run_block = (recomputed_pass(self.pass_block, model) if loop.remat and not self.decode
+        self.run_block = (recomputed_pass(self.pass_block, model) if loop.checkpoints and not self.decode
                           else self.pass_block)
         self.exit_states = (self.exiting and loop.exit_threshold is not None
                             and not model.is_mutable_collection(EXITS))
@@ -1481,7 +1483,7 @@ class _Passes:
         reads = residual_reads(loop)
         if reads is not None and module.is_initializing():
             # Every read drawn whatever count of passes a model is first drawn at (`draw_reads`).
-            draw_reads(module, x)
+            draw_reads(module, reads, x)
         before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
@@ -2159,7 +2161,7 @@ class _Passes:
 
         # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
         skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
-        run, held = (recomputed_pass(each, self.model) if self.loop.remat else each
+        run, held = (recomputed_pass(each, self.model) if self.loop.checkpoints else each
                      for each in (ran, held))
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(

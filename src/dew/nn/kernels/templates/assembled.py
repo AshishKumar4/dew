@@ -6,8 +6,9 @@ Certification and the compile gate read them (`report.certified`, tests/kernel_c
 
 import dataclasses
 import math
-from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Collection, Mapping
+from types import MappingProxyType
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import rime as _rime
@@ -72,6 +73,22 @@ def refuses(spilled: int, codes: Collection[str]) -> bool:
     return bool(spilled) or bool(SERIALIZED & set(codes))
 
 @dataclasses.dataclass(frozen=True)
+class BlockNeed:
+    """What a kernel's launch asked of a block past its GPU's, where XLA refused the launch compiled alone for
+    it (`compiling.resources_asked`): the resource as XLA names it ('SHARED_MEMORY_BYTES',
+    'TENSOR_MEMORY_COLUMNS') and its figure."""
+
+    resource: str
+    asked: int
+
+    UNITS: ClassVar[Mapping[str, str]] = MappingProxyType({
+        "SHARED_MEMORY_BYTES": "shared bytes", "TENSOR_MEMORY_COLUMNS": "tensor memory columns"})
+
+    def __str__(self) -> str:
+        return f"{self.asked} {self.UNITS.get(self.resource, self.resource)}"
+
+
+@dataclasses.dataclass(frozen=True)
 class Binary:
     """A Mosaic GPU or Pallas-Triton kernel's binary as its executable carries it (`binaries`): its name less
     the launch it carries (`LAUNCH_SUFFIX`) and that launch's digest (`named`), its registers and its stack
@@ -114,10 +131,10 @@ class Binary:
     """XLA uniquification suffix (`__1`) where a second cubin shares `(kernel, launch)`; None otherwise."""
     spilled: int | None = None
     """The bytes ptxas spilled for it (its record's `spilled_bytes`); None where its record states none."""
-    blocked: int | None = None
-    """The shared bytes its launch asked past a block, where XLA refused the launch compiled alone for them
+    blocked: BlockNeed | None = None
+    """What its launch asked of a block past its GPU's, where XLA refused the launch compiled alone for it
     (`report.certified`: a Pallas-Triton kernel's, Triton's own figure, which XLA's refusal names); None where
-    it compiled."""
+    it compiled. A verdict stored before it named the resource reads as its shared bytes (`stored`)."""
     modelled: int | None = None
     """Registers a consumer thread holds per the model of the launch that traced it
     (`report.RegisterModel.registers`), read at certification so a refusal read back from a stored verdict
@@ -155,6 +172,14 @@ class Binary:
         stated = None if (owner := self.launched) is None else traced(owner)
         model = None if stated is None else stated.kernels.get(self.kernel)
         return self if model is None else dataclasses.replace(self, modelled=model.registers)
+
+
+def stored(binary: Binary) -> Binary:
+    """`binary` as a stored verdict holds it (`verdict_store`): one stored before its refusal named the
+    resource, its `blocked` the shared bytes its launch asked, read as that need."""
+    if isinstance(binary.blocked, int):
+        return dataclasses.replace(binary, blocked=BlockNeed("SHARED_MEMORY_BYTES", binary.blocked))
+    return binary
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False,

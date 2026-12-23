@@ -48,6 +48,7 @@ from .kernels.recurrence import CHUNK_SIZE
 from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
 from .kv_cache import Opened, compute_dtype, decode_tokens
 from .linear import (
+    KEY_STEP,
     DepthwiseConv1d,
     RMSNormGated,
     decode_delta_rule,
@@ -237,7 +238,7 @@ class KimiDeltaAttention(nn.Module):
         if fed and fusing and decode_kernel(
                 jax.ShapeDtypeStruct((B if admitted is None else admitted.rows, self.num_heads,
                                       self.head_dim, self.head_dim), wide),
-                groups=self.num_heads, fuses=True, tokens=fed) == 'fused':
+                groups=self.num_heads, fuses=True, tokens=fed, hooks=KEY_STEP) == 'fused':
             token = self._fused_token(taps, projected.dtype)
 
         def split(part):

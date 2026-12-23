@@ -451,16 +451,16 @@ def dq_reader_budget(family: mosaic.Family, consumers: int, step: int, width: in
     to it, `BackwardTiles.reader`); the lowered warpgroup an even share of the rest with the compute
     warpgroups but at most the entry share, which it launches with (or `lowered` where certification raised
     it, `BackwardTiles.lowered`); the compute warpgroups what is left. Each moves one way from the entry
-    share to its own (`handoffs.Schedule.run`): the reader's weight beside a compute warpgroup's stepped
-    share, so its split (`resources.role_registers`) gives the reader its own."""
+    share to its own (`handoffs.Schedule.run`): the reader's weight beside a compute warpgroup's exact
+    share, so its split (`resources.role_registers`) gives the reader its own, and what the compute
+    warpgroups leave past `resources.raise_ceiling`."""
     granule = resources.facts().raises().step
     reader = dq_reader_registers(family, step, width) if reader is None else reader
     warpgroups = consumers + len(dq_joined(reads=True)) + 1
     pool = resources.entry_registers(warpgroups) * warpgroups
     even = (pool - reader) // (consumers + 1) // granule * granule
     floor = min(even, pool // warpgroups) if lowered is None else lowered
-    share = (pool - reader - floor) // consumers // granule * granule
-    return ReaderBudget(reader, reader / share, floor)
+    return ReaderBudget(reader, reader * consumers / (pool - reader - floor), floor)
 
 
 def dq_reader_registers(family: mosaic.Family, step: int, width: int) -> int:
@@ -501,11 +501,12 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     step, consumers = resources.facts().raises().step, tiles.consumers
     width = _width(query.shape[-1], family, query.dtype)
     start = dq_reader_registers(family, tiles.block_q, width)
-    reader = config.reader or start
-    lowered = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered).floor
+    budget = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered)
+    # What the refused launch's roles were moved to.
+    held, *_, reader, lowered = resources.role_registers((*(1,) * consumers, budget.weight, 0),
+                                                         floor=budget.floor)
     warpgroups = family.warpgroups(consumers, joined=joined)
     pool = resources.entry_registers(warpgroups) * warpgroups
-    held = (pool - reader - lowered) // consumers // step * step
     least = (start - step) // 2 + step
     max_raised = min(resources.raise_ceiling(), pool - consumers * held - least)
     for raised in range(lowered + step, max_raised + 1, step):

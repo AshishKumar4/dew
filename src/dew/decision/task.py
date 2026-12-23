@@ -789,22 +789,17 @@ class Decide(SavedRunTask, InItsForm):
         return format_unstated(head.release_format, backbone)
 
     @classmethod
-    def source_of(cls, run: SavedRun, *, mesh: "MeshSpec | Mesh | None", layout: "Placement | None",
-                  dtype: DTypeLike | None, param_dtype: DTypeLike | None,
-                  on_host: bool) -> "PretrainedDecision":
-        """`run`, a step its native release holds, as the source a decision run that names it starts from
-        (`ReleasedTask.source_of`): the bundle of its task (`PretrainedDecision.of`), its head, layout,
-        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`)."""
+    def source_kind(cls, run: SavedRun) -> "type[PretrainedDecision]":
+        """A decision run's bundle, the source a run that names its native release starts from."""
         from dew.decision.sources import PretrainedDecision
 
-        task = cls.from_saved(run, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
-                              on_host=on_host)
-        return PretrainedDecision.of(run.formed(task))
+        return PretrainedDecision
 
     @classmethod
     def from_saved(cls, run: SavedRun, *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
                    layout: "Placement | None" = None, dtype: DTypeLike | None = None,
-                   param_dtype: DTypeLike | None = None, on_host: bool = False) -> Self:
+                   param_dtype: DTypeLike | None = None, on_host: bool = False,
+                   max_seq_len: int | None = None) -> Self:
         """Load the `DecisionObjective` run `run` (its checkpoint pinned, `SavedRun.pinned`) as a task;
         `from_run` loads one from its directory.
 
@@ -812,15 +807,15 @@ class Decide(SavedRunTask, InItsForm):
         calibration `save` wrote into the run. `ema` selects the averaged weights, and None uses them
         when the run kept them. `mesh` and `layout` place the weights as the trainer does, or `on_host`
         reads them into host arrays; `dtype` overrides the compute dtype and `param_dtype` the storage
-        dtype. The image processor reloads
+        dtype, and `max_seq_len` the backbone's cache (`cache_sized`). The image processor reloads
         from its recorded source independently of the tokenizer that lays out the task's text.
         """
-        from dew.inference.tasks import saved_model
+        from dew.inference.tasks import cache_sized, saved_model
 
         directory, record, step = run.directory, run.record, run.step
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
         averaged = run.averaged(ema)
-        backbone = saved_model(record, dtype).build()
+        backbone = cache_sized(saved_model(record, dtype).build(), max_seq_len)
         task = cls._recorded(directory, record, backbone, variables, Weights(step, averaged), dtype)
         task = replace(task, variables=_served(task.model, task.variables))
         saved = _calibrated(directory, Weights(step, averaged))

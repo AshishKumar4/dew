@@ -912,14 +912,17 @@ class ReleasedTask(SavedTask, Protocol):
         None where it does."""
         ...
 
+
+@runtime_checkable
+class SourcedTask(SavedTask, Protocol):
+    """A saved task that names the bundle a run starts from its run's native release as, where that is not
+    its model's own (`dew.interop.pretrained.recorded_bundle`): a decision task's. Apart from publishing a
+    release (`ReleasedTask`), as a task may do either alone."""
+
     @classmethod
-    def source_of(cls, run: SavedRun, *, mesh: MeshSpec | Mesh | None, layout: Layout | None,
-                  dtype: DTypeLike | None, param_dtype: DTypeLike | None, on_host: bool) -> Pretrained:
-        """`run`, a step its native release holds (`dew.inference.models.ReleasedRun`), as the source a
-        run that names it starts from (`dew.interop.pretrained.Pretrained.load`): its task's bundle,
-        its weights placed on `mesh` under `layout`, or read into host arrays with `on_host`, computing in
-        `dtype` and stored in `param_dtype` where given; refused where its task has no bundle a run
-        starts from."""
+    def source_kind(cls, run: SavedRun) -> type[Pretrained]:
+        """The bundle a run that names `run`'s native release (`dew.inference.models.ReleasedRun`) starts
+        from, which reads it (`Pretrained.from_saved`); refused where its task has none."""
         ...
 
 
