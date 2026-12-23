@@ -38,6 +38,7 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -48,24 +49,31 @@ import zstandard as zstd
 from flax.linen import meta
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-import dew  # noqa: F401  (Dew's numerical policy, set before JAX's backend opens)
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._handlers import codec_for
 from dew.checkpoints._planes import split_planes
 from dew.checkpoints._state_trees import _delta_planes
 from dew.nn.backbones.causal_transformer import CausalTransformer
 
+
+class Decoder(NamedTuple):
+    num_layers: int
+    emb_features: int
+    num_heads: int
+    head_dim: int
+    mlp_features: int
+    vocab_size: int
+
+
 PRESETS = {
-    "tiny": {"num_layers": 2, "emb_features": 64, "num_heads": 2, "head_dim": 32, "mlp_features": 128,
-             "vocab_size": 256},
-    "7b": {"num_layers": 32, "emb_features": 4096, "num_heads": 32, "head_dim": 128, "mlp_features": 11008,
-           "vocab_size": 32000},
-    "35b-widths": {"num_layers": 12, "emb_features": 8192, "num_heads": 64, "head_dim": 128,
-                   "mlp_features": 22016, "vocab_size": 32000},
+    "tiny": Decoder(2, 64, 2, 32, 128, 256),
+    "7b": Decoder(32, 4096, 32, 128, 11008, 32000),
+    "35b-widths": Decoder(9, 8192, 64, 128, 22016, 32000),
 }
 """Decoders the state is built for: a 7B Llama's shapes (6.7B weights, 81 GB of float32 weights and moments)
-and a 35B decoder's widths over 12 of its layers (10B weights, 120 GB), whose arrays and shards are the
-35B's, fewer of them."""
+and a 35B decoder's widths over 9 of its layers (7.5B weights, 90 GB), whose arrays and shards are the
+35B's, fewer of them. Building one holds its gradients and one array's update beside the state, about 1.6
+times the state at its peak."""
 
 ADAMW = {"b1": 0.9, "b2": 0.95, "eps": 1e-8, "learning_rate": 3e-4, "weight_decay": 0.1}
 SMALL_CHUNK = 256 * 1024
@@ -91,11 +99,14 @@ def built(preset: str, steps: int, tokens: int, seed: int, analysed: int):
     """The state after `steps` AdamW updates (`ADAMW`, optax's arithmetic leaf by leaf, so no more than one
     array is held twice), and the analysed arrays as the update before the last left them."""
     shape = PRESETS[preset]
-    model = CausalTransformer(**shape, max_seq_len=tokens, dtype="float32")
+    model = CausalTransformer(num_layers=shape.num_layers, emb_features=shape.emb_features,
+                              num_heads=shape.num_heads, head_dim=shape.head_dim,
+                              mlp_features=shape.mlp_features, vocab_size=shape.vocab_size,
+                              max_seq_len=tokens, dtype="float32")
     key = jax.random.key(seed)
 
     def batch(step: int) -> jax.Array:
-        return jax.random.randint(jax.random.fold_in(key, step), (1, tokens + 1), 0, shape["vocab_size"])
+        return jax.random.randint(jax.random.fold_in(key, step), (1, tokens + 1), 0, shape.vocab_size)
 
     params = meta.unbox(jax.jit(model.init)(key, batch(0)[:, :-1])["params"])
 
@@ -281,8 +292,9 @@ def main(options: Measured) -> None:
     del state
     sharded(leaves, mesh)
     state, leaves = tree.unflatten(leaves), None
-    report = {"preset": options.preset, "shape": PRESETS[options.preset], "devices": mesh.devices.size,
-              "steps": options.steps, "built_seconds": time.perf_counter() - began,
+    report = {"preset": options.preset, "shape": PRESETS[options.preset]._asdict(),
+              "devices": mesh.devices.size, "steps": options.steps,
+              "built_seconds": time.perf_counter() - began,
               "weights": sum(leaf.size for leaf in jax.tree.leaves(state["variables"]))}
     print(json.dumps(report), flush=True)
     params, opt = state["variables"]["params"], state["opt_state"]
