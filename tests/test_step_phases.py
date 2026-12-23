@@ -644,9 +644,9 @@ def test_phases_an_earlier_plan_version_saved_are_refused_by_that_version():
     own[_position.PLAN]["version"] = PLAN_VERSION - 1
     phase["position"] = base64.b64encode(json.dumps(own).encode()).decode()
     phase["identities"][0] += " as that version wrote it"
-    with contextlib.closing(SAVED["step_phases_later"][0]().train(DataPartition())) as stream:
-        with pytest.raises(PlanChanged) as refused:
-            stream.set_state(json.dumps(saved).encode())
+    stream = SAVED["step_phases_later"][0]().train(DataPartition())
+    with contextlib.closing(stream), pytest.raises(PlanChanged) as refused:
+        stream.set_state(json.dumps(saved).encode())
     assert refused.value.differs == ("version",)
 
 
