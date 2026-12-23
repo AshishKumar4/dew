@@ -24,7 +24,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from learning_gate import assert_learns
 from model_support import TINY_DECODER
 from recording import RecordingTracker
-from reference_error import assert_as_exact, assert_computes_the_oracle, assert_rows_near
+from reference_error import assert_as_exact, assert_computes_the_oracle, assert_rows_near, dew_path
 from rl_support import TinyHead, assert_filled_batch_invariants
 from scenario_contract import held_out_measures
 from steady_state import steady_state
@@ -50,7 +50,14 @@ from dew.nn.protocols import OutputTable
 from dew.objectives import DistillationObjective
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective, chunked
-from dew.objectives.lm.chunked import centered_score_loss, oprd_surrogate_loss, support_log_probs
+from dew.objectives.lm.chunked import (
+    centered_score_loss,
+    logits_centered_score_loss,
+    logits_oprd_surrogate_loss,
+    logits_support_log_probs,
+    oprd_surrogate_loss,
+    support_log_probs,
+)
 from dew.objectives.rl import GRPOObjective, PPOObjective, RolloutScheduler, ValueHead, pack
 from dew.objectives.rl.ppo import RETURNS_KEY
 from dew.objectives.rl.scheduler import Synchronous, scored_rows
@@ -609,22 +616,26 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
 SPLIT_VOCAB, SPLIT_WIDTH = 512, 16
 
 
-def selected_loss(kind: str, *, tied: bool, softcap=None):
+def selected_loss(kind: str, *, tied: bool, softcap=None, whole: bool = False):
     """`loss(trained, given)` of a head read at a few columns a token: score centering's, a support's replay
-    or on-policy reverse distillation's, `trained` its states, table, scale and bias."""
+    or on-policy reverse distillation's, `trained` its states, table, scale and bias. With `whole`, the same
+    loss over the head's whole logits, which reads none of the selected columns' product or derivatives."""
     def loss(trained, given):
         states, table, scale, bias = trained
         targets, ids, heads, log_probs, ascent = given
         head = OutputTable(table, vocab_major=tied, scale=scale, bias=bias, softcap=softcap)
+        read = (head.logits(states),) if whole else (states, head)
         if kind == "centering":
-            return centered_score_loss(states, head, targets, ids, heads, log_probs, ascent,
-                                       temperature=0.7)[0]
+            scored = logits_centered_score_loss if whole else centered_score_loss
+            return scored(*read, targets, ids, heads, log_probs, ascent, temperature=0.7)[0]
         if kind == "distilling":
-            return oprd_surrogate_loss(states, head, targets, ids, heads, ascent, temperature=0.7)[0]
+            scored = logits_oprd_surrogate_loss if whole else oprd_surrogate_loss
+            return scored(*read, targets, ids, heads, ascent, temperature=0.7)[0]
         rows, positions, _ = ids.shape
         owners = jnp.broadcast_to(jnp.arange(positions, dtype=jnp.int32)[:, None], ids.shape)
-        return jnp.sum(support_log_probs(states, head, targets, ids.reshape(rows, -1),
-                                         owners.reshape(rows, -1), temperature=0.7)[0])
+        scored = logits_support_log_probs if whole else support_log_probs
+        return jnp.sum(scored(*read, targets, ids.reshape(rows, -1), owners.reshape(rows, -1),
+                              temperature=0.7)[0])
 
     return loss
 
@@ -644,39 +655,66 @@ def test_a_head_read_at_selected_columns_over_a_mesh_scores_as_on_one_device(kin
                                                                              given):
     """A head's selected columns scored off a table split over Explicit axes (row 17804): the loss, its
     gradient by the states, table, scale and bias and a forward tangent are the unsplit head's to float64's
-    rounding, wherever the ids lie, and no device gathers the table."""
-    rng = np.random.default_rng(17804)
+    rounding, wherever the ids lie, and no device gathers the table. Held in bf16, which takes them by a
+    derivative of its own, forward and reverse, they are on par with the loss over the bf16 head's whole
+    logits (check 1), at the highest matmul precision too where the ids are split otherwise (row 19707)."""
     # The data axis takes the devices no other does.
     mesh = MeshSpec(**{name: size for name, size in axes.items() if name != "data"},
                     explicit=tuple(axes)).build(jax.devices()[:4])
-    loss = selected_loss(kind, tied=tied, softcap=30.0 if kind == "centering" and tied else None)
+    softcap = 30.0 if kind == "centering" and tied else None
 
-    def run(trained, ids):
-        moved = jax.tree.map(lambda leaf: jnp.cos(leaf) / 4, trained)
-        tangent = jax.jvp(lambda trained: loss(trained, ids), (trained,), (moved,))[1]
-        return *jax.value_and_grad(loss)(trained, ids), tangent
+    def running(*, whole: bool = False):
+        loss = selected_loss(kind, tied=tied, softcap=softcap, whole=whole)
 
-    weights = rng.normal(size=(SPLIT_VOCAB, SPLIT_WIDTH)) * 0.3
-    ids = rng.integers(0, SPLIT_VOCAB, (4, 8, 4)).astype(np.int32)
-    trained = (rng.normal(size=(4, 8, SPLIT_WIDTH)) * 0.3, weights if tied else weights.T,
-               rng.uniform(0.5, 1.5, SPLIT_VOCAB), rng.normal(size=SPLIT_VOCAB) * 0.1)
-    held = (ids[..., 0], ids, rng.normal(size=ids.shape) - 2.0, rng.normal(size=(4, 8)) - 2.0,
-            rng.uniform(0.2, 1.0, (4, 8)))
+        def run(trained, moved, given):
+            tangent = jax.jvp(lambda trained: loss(trained, given), (trained,), (moved,))[1]
+            return *jax.value_and_grad(loss)(trained, given), tangent
+        return run
+
+    def drawn(seed, dtype=jnp.bfloat16, wide=jnp.float32):
+        rng = np.random.default_rng([17804, seed])
+        ids = rng.integers(0, SPLIT_VOCAB, (4, 8, 4)).astype(np.int32)
+
+        def side():
+            table = rng.normal(size=(SPLIT_VOCAB, SPLIT_WIDTH)) * 0.3
+            return tuple(jnp.asarray(leaf, dtype) for leaf in (
+                rng.normal(size=(4, 8, SPLIT_WIDTH)) * 0.3, table if tied else table.T,
+                rng.uniform(0.5, 1.5, SPLIT_VOCAB), rng.normal(size=SPLIT_VOCAB) * 0.1))
+
+        trained, moved = side(), side()
+        weighed = (rng.normal(size=ids.shape) - 2.0, rng.normal(size=(4, 8)) - 2.0,
+                   rng.uniform(0.2, 1.0, (4, 8)))
+        return trained, moved, (jnp.asarray(ids[..., 0]), jnp.asarray(ids),
+                                *(jnp.asarray(leaf, wide) for leaf in weighed))
+
     columns = P(table[0] if tied else table[1])
-    specs = (P(rows), table, columns, columns), (given,) * len(held)
+    head = (P(rows), table, columns, columns)
+
+    def laid_out(put, sides):
+        return [tuple(put(leaf, NamedSharding(mesh, P(*spec[:leaf.ndim])))
+                      for leaf, spec in zip(side, laid, strict=True))
+                for side, laid in zip(sides, (head, head, (given,) * 5), strict=True)]
+
     with jax.enable_x64(new_val=True):
-        whole = jax.jit(run)(trained, held)
-        split = [tuple(jax.device_put(leaf, NamedSharding(mesh, P(*spec[:leaf.ndim])))
-                       for leaf, spec in zip(side, laid, strict=True))
-                 for side, laid in zip((trained, held), specs, strict=True)]
+        sides = drawn(0, jnp.float64, jnp.float64)
+        whole, split = jax.jit(running())(*sides), laid_out(jax.device_put, sides)
         with jax.set_mesh(mesh):
-            compiled = jax.jit(run).lower(*split).compile()
+            compiled = jax.jit(running()).lower(*split).compile()
             got = compiled(*split)
         for mine, theirs in zip(jax.tree.leaves(got), jax.tree.leaves(whole), strict=True):
             assert_computes_the_oracle(np.asarray(mine), np.asarray(theirs), f"{kind} over {axes}",
                                        roundings=128)
     assert not [instruction for instruction in hlo_instructions(compiled).values()
                 if instruction.op == "all-gather" and {SPLIT_VOCAB, SPLIT_WIDTH} <= set(instruction.dims)]
+
+    def split_run(*sides):
+        return jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, NamedSharding(mesh, P())),
+                            running()(*laid_out(jax.sharding.reshard, sides)))
+
+    for precision in ("default", "highest") if given == P(None, "fsdp") else ("default",):
+        with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
+            assert_as_exact(split_run, dew_path(running(whole=True)), drawn,
+                            f"a bf16 head's selected columns, {kind} over {axes} at {precision}", seeds=8)
 
 
 @pytest.mark.mesh(devices=4)
