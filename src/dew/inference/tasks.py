@@ -76,7 +76,15 @@ from dew.interop.weights import Storage, decoding_storage
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store
 from dew.nn.host_memory import fetched_with_layers
-from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
+from dew.nn.inputs import (
+    Media,
+    ModelInputs,
+    default_placement,
+    local_rows,
+    mesh_of,
+    pad_token_rows,
+    request_key,
+)
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
@@ -311,18 +319,20 @@ def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
 
 def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
     """Return `inputs` left-padded to `width` slots, with the filler marked invalid, laid out again
-    (`ModelInputs.laid`): on the host, as a request's rows are prepared before they are placed, so padding
-    one runs no program on the devices (a preview's, compiled ahead with its run, `options.collecting`)."""
+    (`ModelInputs.laid`): this process's rows (`local_rows`, never a row another holds), padded on the host
+    as `generate`'s check reads them there, so padding one runs no program on the devices (a preview's,
+    compiled ahead with its run, `options.collecting`)."""
     extra = width - inputs.tokens.shape[1]
     if extra < 1:
         return inputs
+    tokens = local_rows(inputs.tokens)
     valid = token_validity(inputs.token_fields)
-    valid = np.ones(inputs.tokens.shape, bool) if valid is None else np.asarray(valid)
+    valid = np.ones(tokens.shape, bool) if valid is None else local_rows(valid)
     positions = token_positions(inputs.token_fields)
     left = ((0, 0), (extra, 0))
     fields = {VALIDITY_FIELD: np.pad(valid, left),
-              **({} if positions is None else {POSITIONS_FIELD: np.pad(np.asarray(positions), left)})}
-    return replace(inputs, tokens=np.pad(np.asarray(inputs.tokens), left), token_fields=fields).laid()
+              **({} if positions is None else {POSITIONS_FIELD: np.pad(local_rows(positions), left)})}
+    return replace(inputs, tokens=np.pad(tokens, left), token_fields=fields).laid()
 
 
 @functools.cache
