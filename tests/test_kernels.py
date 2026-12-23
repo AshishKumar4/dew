@@ -120,11 +120,6 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
                      keep=kept(tokens, tokens, causal=True, segment_ids=own["segment_ids"]))
 
 
-SHARDED_SEEDS = 8
-"""The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
-`seeds_for`: the fewest for which one device compared with itself resolves the factor."""
-
-
 @pytest.mark.parametrize("implementation", ["cudnn", "flash"])
 def a_fused_kernel_takes_forward_mode_through_the_reference(implementation, without_deterministic_ops):
     """A fused kernel defines only its reverse-mode derivative, so a JVP
@@ -276,14 +271,6 @@ def triton_at_saturated_large_logits_is_finite_where_xla_is():
             mine, theirs = np.asarray(mine, np.float32), np.asarray(theirs, np.float32)
             lost = np.isfinite(theirs) & ~np.isfinite(mine)
             assert not lost.any(), f"{name} seed {seed}: {int(lost.sum())} values not finite where xla's are"
-
-
-def float64_attention(query, key, value, causal, window=(-1, -1), sinks=None):
-    """`exact_attention` of one row's `[S, H, D]` arrays: a query keeps the keys `window` `(left,
-    right)` reaches (-1 bounding neither side) behind causality, and a head's sink logit joins each
-    row's denominator with no value."""
-    keep = kept(query.shape[0], key.shape[0], causal=causal, window=window)
-    return exact_attention(query[None], key[None], value[None], sinks, keep=keep)[0]
 
 
 PACKED_SINK_SEEDS = 128

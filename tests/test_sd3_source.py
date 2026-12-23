@@ -31,19 +31,6 @@ def source(tmp_path_factory):
     return extract_fixture(ROOT / "tests/fixtures/sd3_source.tar.xz", tmp_path_factory.mktemp("sd3-source"))
 
 
-CASES = ("plain", "qknorm", "dual", "rect_cropped", "deep")
-
-CASE_SEEDS = {"plain": 64, "qknorm": 128, "dual": 128, "rect_cropped": 64, "deep": 256}
-"""Each transformer's declared check-1 seeds, sized paired by `seeds_for` on armada (11-14)."""
-
-
-# The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5
-# tower and the transformer, in a real published directory layout.
-@pytest.fixture(scope="module")
-def pipeline_record(source):
-    return json.loads((source / "sd3_transformer.json").read_text())["pipeline"]
-
-
 @attending("xla")
 def test_a_trained_step_keeps_the_frozen_buffer_and_exports_for_the_source(source, tmp_path):
     """A real coupled-loss step over the published source, then a resume and

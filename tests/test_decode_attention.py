@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
 from arm_store import ShapedAlike
-from attention_oracle import attention_on_par, exact_attention
+from attention_oracle import attention_on_par
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact
@@ -23,10 +23,8 @@ from dew.nn.kernels.templates import refusals
 pytestmark = pytest.mark.kernel
 
 SINKS = (0.5, -1.0, 2.0, -3.0)
-SOFTCAP = 0.5
 SINK_SEEDS = 256
 CUDNN_DECODE_SEEDS = 8
-DECODE_DERIVATIVE_SEEDS = 8
 
 
 def dense_operands(dtype, windowed=False, seed: int = 0) -> tuple:
@@ -109,46 +107,6 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
     assert_as_exact(jax.jit(derivatives("auto", "default")), jax.jit(derivatives("reference", "float32")),
                     draw, f"the sinks' derivatives through the decode kernel, softcap {softcap}",
                     seeds=SINK_SEEDS)
-
-
-def a_decode_steps_value_tangent_is_finite_past_its_raw_products():
-    """GPU cell (`test_gpu_attention_kernels.py`): prescaled decode value tangent stays finite at 2^64."""
-    width, keys = 64, decode_attention.BLOCK
-    query = jnp.zeros((1, 1, 1, width), jnp.float32).at[..., 0].set(2.0 ** 64)
-    key = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, :2, :, 0].set(2.0 ** 64)
-    along = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(3.0)
-    lengths = jnp.asarray([2], jnp.int32)
-    out, tangent = jax.jvp(
-        lambda v: scaled_dot_product_attention(query, key, v, key_value_seq_lengths=lengths),
-        (jnp.zeros((1, keys, 1, width), jnp.float32),), (along,))
-    assert np.isfinite(np.asarray(out)).all()
-    np.testing.assert_array_equal(np.asarray(tangent), np.full((1, 1, 1, width), 2.0, np.float32))
-
-
-def attention_the_decode_kernel_takes_differentiates_as_the_folded_attention():
-    """GPU cell (`test_gpu_attention_kernels.py`): decode JVP and VJP match folded attention (Check 1)."""
-    with ahead_on_the_host(wherever=True):
-        lengths = jnp.asarray([1, 20, 64], jnp.int32)
-    attended, folded = decode_step(lengths)
-    draw = normal_drawn(1, (3, 4, 2, 64), (3, 64, 2, 64), (3, 64, 2, 64), (3, 4, 2, 64), (3, 64, 2, 64),
-                        (3, 64, 2, 64), (3, 4, 2, 64))
-
-    def derivatives(attend):
-        def run(query, key, value, *rest):
-            *tangents, cotangent = rest
-            arrays = (query, key, value)
-            out, tangent = jax.jvp(attend, arrays, tuple(tangents))
-            gradients = jax.grad(lambda *a: jnp.sum(attend(*a) * cotangent), argnums=(0, 1, 2))(*arrays)
-            return {"value": out, "gradients": gradients, "tangent": tangent}
-
-        return run
-
-    def exact(query, key, value):
-        return exact_attention(query, key, value,
-                               keep=np.arange(key.shape[1]) < np.asarray(lengths)[:, None, None, None])
-
-    assert_as_exact(derivatives(attended), derivatives(folded), draw, "the decode kernel's derivatives",
-                    seeds=DECODE_DERIVATIVE_SEEDS, truth_fn=derivatives(exact))
 
 
 def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(

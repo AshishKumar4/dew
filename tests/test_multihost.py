@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 import test_multiprocess as single
-from process_support import output, pool_reports, relayed, spawn, terminate, worker_env
+from process_support import output, relayed, spawn, terminate, worker_env
 
 test_a_real_token_budget_agrees_across_processes_after_logging_ticks = (
     single.test_a_real_token_budget_agrees_across_processes_after_logging_ticks)
@@ -132,43 +132,6 @@ def together(sequence: int) -> None:
     batch ad), and a pool's budget, its processes' timeout or its time to a host's death, counts from each
     rank's own start: a late rank 0, whose process holds the pool's coordinator, spent it for the others."""
     exchange(sequence, None, base=START)
-
-
-def placed(processes: int) -> list[int]:
-    """The pool's processes this rank runs: process p runs on rank p mod WORLD."""
-    return [index for index in range(processes) if index % WORLD == RANK]
-
-
-def gang_pool(mode, directory: Path, processes: int, *, timeout=600, start=spawn, **flags) -> list[dict]:
-    """`run_pool` across the gang: this rank's share of the pool's processes, joined at rank0, and every
-    process's report, swapped over the gang. A rank whose process fails says so in the swap, so every rank
-    fails rather than waiting on a report that will not come."""
-    sequence = next(POOLS)
-    directory.mkdir(parents=True, exist_ok=True)
-    coordinator = f"rank0:{COORDINATOR + sequence}"
-    together(sequence)
-    outs = {index: directory / f"process{index}.json" for index in placed(processes)}
-    running = {index: start(mode, out, processes=processes, process_id=index, coordinator=coordinator,
-                            **flags) for index, out in outs.items()}
-    mine: dict = {}
-    try:
-        reports = pool_reports(list(running.values()), list(outs.values()), timeout)
-        mine = {"reports": {str(index): report for index, report in zip(outs, reports, strict=True)}}
-    except BaseException as failure:
-        mine = {"failed": f"rank {RANK}: {failure}"}
-        raise
-    finally:
-        terminate(list(running.values()))
-        parts = exchange(sequence, mine)
-    failed = [part["failed"] for part in parts if "failed" in part]
-    if failed:
-        pytest.fail("\n".join(failed))
-    reports = {int(index): report for part in parts for index, report in part["reports"].items()}
-    return [reports[index] for index in range(processes)]
-
-
-# Every pool test of tests/test_multiprocess.py imported above runs its pools across the gang.
-single.run_pool = gang_pool
 
 
 @pytest.mark.distributed

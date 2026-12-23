@@ -8,12 +8,11 @@ decodes on par with the full pass (check 1), its cache keeping each slot's group
 the block's earlier keys past the window from any earlier call. A non-causal kind keeps its kernel, a
 server keeps a block layer's prefill apart, and a prediction depth reads the groups of the tokens it reads.
 """
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from block_support import VOCAB, block_causal, model
+from block_support import VOCAB, model
 from model_support import attending
 
 from dew.layout import coordinates
@@ -24,50 +23,7 @@ from dew.nn.mixers import AttentionMixer
 LENGTH = 8
 
 
-BLOCKS = np.asarray([[-1, 0, 0, 0, -1, 1, 1, -1], [2, 2, -1, 3, 3, 3, 3, -1]], np.int32)
-IMAGES = np.asarray([[4, 4, 4, 4, 4, -1, -1, -1], [-1, -1, -1, -1, -1, 5, 5, 5]], np.int32)
 SEGMENTS = np.asarray([[1, 1, 1, 2, 2, 2, 2, 0], [1, 1, 1, 1, 2, 2, 2, 2]], np.int32)
-GAPS = np.asarray([[1, 0, 0, 1, 1, 1, 0, 1], [1, 1, 1, 1, 1, 1, 1, 1]], bool)
-WINDOWED = np.asarray([[-1, -1, -1, 0, 0, -1, -1, -1], [0, 0, 0, -1, 1, 1, -1, -1]], np.int32)
-
-LAYOUTS = {
-    "blocks": ({"full_attention": {"mixer": AttentionMixer(bidirectional_blocks=True)}},
-               {"block_groups": BLOCKS}, block_causal(BLOCKS)),
-    "blocks-across-documents": ({"full_attention": {"mixer": AttentionMixer(bidirectional_blocks=True)}},
-                                {"block_groups": BLOCKS, "segment_ids": SEGMENTS},
-                                block_causal(BLOCKS, segments=SEGMENTS)),
-    "images-and-blocks": ({"full_attention": {"mixer": AttentionMixer(bidirectional_images=True,
-                                                                      bidirectional_blocks=True)}},
-                          {"block_groups": BLOCKS, "image_groups": IMAGES}, block_causal(BLOCKS, IMAGES)),
-    "images-and-blocks-past-a-window": (
-        {"sliding_attention": {"window": 2, "mixer": AttentionMixer(bidirectional_images=True,
-                                                                    bidirectional_blocks=True)}},
-        {"block_groups": BLOCKS, "image_groups": IMAGES}, block_causal(BLOCKS, IMAGES, window=2)),
-    "window-over-padding": ({"sliding_attention": {"window": 2,
-                                                   "mixer": AttentionMixer(bidirectional_blocks=True)}},
-                            {"block_groups": WINDOWED, "attention_mask": GAPS},
-                            block_causal(WINDOWED, valid=GAPS, window=2)),
-    "images-over-padding": ({"sliding_attention": {"window": 2,
-                                                   "mixer": AttentionMixer(bidirectional_images=True)}},
-                            {"image_groups": WINDOWED, "attention_mask": GAPS},
-                            block_causal(images=WINDOWED, valid=GAPS, window=2)),
-}
-"""Each layout's kind, call fields and the keys the rule keeps. Past a window of two, the first row's image
-of five tokens sees only its keys ahead and the one behind, and its second row's block of four sees all of
-itself. Over padding, the first row holds padding between query 3 and key 0, which a window of two real
-tokens keeps, where one of two slots would drop it; the second row's three-token run is a block read whole
-or an image its window cuts."""
-
-
-HF = Path(__file__).parent / "fixtures" / "hf"
-BLOCKED = {"attention": {"full_attention": "block_bidirectional"}}
-
-
-CALLS = ((0, 4), (4, 8), (8, 9), (9, 10), (10, 11), (11, 12))
-"""A cached rollout's calls over twelve tokens: a prefill of four, a cached call of four, then single
-steps."""
-CACHED_SEEDS = 16
-"""Check 1's declared seeds for the cached rollout, sized by `seeds_for`."""
 
 
 def rollout(decoder, calls, **groups):
@@ -88,8 +44,6 @@ def rollout(decoder, calls, **groups):
 
 WHOLE = np.asarray([[0, 0, 0, 1, 1, 1, 1, -1], [2, 2, 2, 2, 3, 3, 3, 3]], np.int32)
 """`SEGMENTS`' documents each one whole block, its padding in none."""
-PADDED = np.asarray([[1, 1, 1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 1, 1, 0]], bool)
-"""Right-padded rows, each one document."""
 
 
 def test_whole_blocks_route_as_the_non_causal_call_by_documents():

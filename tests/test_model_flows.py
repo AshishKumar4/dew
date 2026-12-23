@@ -20,21 +20,6 @@ from generation_support import node_topology
 from reference_error import assert_as_exact
 from truths_ahead import compiled_truths
 
-from dew.nn.kernels import generation
-
-
-def _routes(program, *, reference: bool = False) -> list:
-    """The routes `program` (of the flow's `programs_of`) takes traced for this process's assumed target, as
-    the reference arm's where `reference` (`model_flows.reference_kernels`)."""
-    flat, shapes = program
-    with generation.routes() as found:
-        if reference:
-            with generation.chosen(**model_flows.reference_kernels()):
-                jax.jit(flat).trace(*shapes)
-        else:
-            jax.jit(flat).trace(*shapes)
-    return found
-
 
 @pytest.fixture
 def store():

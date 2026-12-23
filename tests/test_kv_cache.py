@@ -26,36 +26,6 @@ from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, gpu_p
 from dew.nn.paged_entries import gather_pages
 
 
-class Holder(nn.Module):
-    """One attention module's cache: write keys and values, then read them back."""
-
-    layout: KVCache
-    dtype: jnp.dtype = jnp.float32
-    keys_as_values: bool = False
-
-    @nn.compact
-    def __call__(self, key, value):
-        rows, tokens, heads, width = key.shape
-        store = KVStore.open(self, KVSpec(self.layout, rows, tokens, heads, width, self.dtype,
-                                          keys_as_values=self.keys_as_values))
-        if self.has_variable("cache", "written"):
-            store.write(key, value, jnp.broadcast_to(jnp.arange(tokens), (rows, tokens)))
-        self.variable("cache", "written", lambda: True)
-        return store.read()
-
-
-def stored(layout, keys, values=None, dtype=jnp.float32):
-    """What a store written with `keys` (and `values`) reads back."""
-    values = keys if values is None else values
-    holder = Holder(layout, dtype)
-    cache = holder.init(jax.random.key(0), keys, values)["cache"]
-    return holder.apply({"cache": cache}, keys, values, mutable=["cache"])[0]
-
-
-def logits(queries, keys):
-    return jnp.einsum("bqhd,bkhd->bhqk", queries, keys)
-
-
 def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, softcap):
     """Compare values, gradients and query tangents for shared and reordered pages.
     Each width and cap owns one prepare. All four window/sink combinations use the same draw."""
@@ -605,6 +575,3 @@ def _check_mxfp8_kvstore_end_to_end(rng, rows: int, heads: int, kv_heads: int, w
                 q_in[:, None], k_ref, v_ref, template.spans(1, cap, rows, lengths=lengths))[:, 0]
             assert_rows_near(out.reshape(-1, width), ref_out.reshape(-1, width),
                              "kvstore mxfp8 paged decode", scaled=2e-2)
-
-
-
