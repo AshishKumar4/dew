@@ -530,8 +530,12 @@ def _rime_unfit(case: GroupedCase) -> str | None:
         return "a mesh axis splits the operands"
     if case.product.refusal is not None:
         return case.product.refusal
-    if case.paired or case.kind.fp8 or case.kind.promoted:
-        return "a pair of products, FP8 scales or a promoted sum"
+    if case.paired:
+        return "a pair of products in one call"
+    if case.kind.fp8:
+        return "FP8 scales"
+    if case.kind.promoted:
+        return "fp32 sums asked above the default precision (a promoted product's exact sums)"
     if gradient and case.scattered:
         return "a kernel gradient of scattered rows"
     binding = case.call.bound.get(MosaicGmm.name)
