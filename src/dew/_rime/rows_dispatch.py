@@ -6,12 +6,13 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Protocol, TypedDict
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
 import rime as _rime
 from jax.typing import DTypeLike
+from typing_extensions import TypedDict
 
 from dew._rime import composites
 from dew._rime.composites.common import _IO_DTYPE_TAGS
@@ -262,7 +263,7 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
         has_skip=has_skip, has_state_in=True, has_state_out=True)
 
 
-class StagedStepAttrs(TypedDict):
+class StagedStepAttrs(TypedDict, closed=True):
     decay: str
     delta_rule: bool
     conv_width: int
