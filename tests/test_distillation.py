@@ -25,14 +25,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from reference_error import (
-    as_given,
-    assert_as_exact,
-    assert_fp32_reduction_bound,
-    assert_rows_near,
-    equations,
-    widened,
-)
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, equations, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
@@ -1753,6 +1746,8 @@ def _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, 
     Its loss and its metrics at every depth come off one forward of the student a depth, which its program
     traces once, its perplexities the student's own validation's (`alone`) (row 19698: the loss's program
     and the metrics' each ran the student at every depth)."""
+    from reference_error import assert_rows_near
+
     from dew.batch import LOOP_PASSES
     from dew.data.chat import Role
     from dew.nn.kernels.options import collecting, shapes_of
