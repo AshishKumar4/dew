@@ -12,7 +12,6 @@ it, with the Euler trajectory and its input gradient.
 import json
 from pathlib import Path
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -33,55 +32,23 @@ def source(tmp_path_factory):
 
 @attending("xla")
 def test_a_trained_step_keeps_the_frozen_buffer_and_exports_for_the_source(source, tmp_path):
-    """A real coupled-loss step over the published source, then a resume and
-    an export.
-
-    The objective's own loss runs the whole source: the VAE encodes the
-    pixels, both CLIP towers and the T5 tower encode the prompt, and the
-    transformer takes the step. The optimizer sees only `params`, so the
-    stored position buffer is state rather than a weight: it survives the
-    step and the resume unchanged, and the export writes it back where the
-    source keeps it, so a reload recomputes the trained model exactly.
-    """
-    from diffusion_support import image_batch, source_objective, trained_step
-
-    from dew.checkpoints import Checkpoints
-    from dew.interop.pretrained import Pretrained
+    """A coupled-loss step over the published source, both CLIP towers and the T5 tower encoding the prompt
+    (`assert_trained_exports`). The optimizer sees only `params`: the stored position buffer is state, which
+    the step, the resume and the export's reload leave as it was."""
+    from diffusion_support import assert_trained_exports, image_batch, source_objective
 
     loaded, objective = source_objective(source)
     batch = image_batch(loaded, [{"text": "a red cat", "second": "a blue dog", "third": "a green bird"}])
-    initial, state = trained_step(objective, batch, Checkpoints(str(tmp_path / "run")))
-    # The step moved weights and left the buffer alone.
-    buffer = initial.variables["buffers"]["pos_embed"]
-    np.testing.assert_array_equal(buffer, loaded.variables["buffers"]["pos_embed"])
-    np.testing.assert_array_equal(state.variables["buffers"]["pos_embed"], buffer)
+    shape = np.load(source / "sd3_pipeline.npz")["pipeline.x_T"][:1].shape
+    condition = DenoisingCondition(jnp.ones((1, 4, 32), jnp.float32), jnp.ones((1, 10), jnp.float32))
 
-    export = tmp_path / "export"
-    loaded.save(export, variables=state.variables)
-    again = Pretrained.load(str(export), dtype="float32")
-    np.testing.assert_array_equal(again.variables["buffers"]["pos_embed"], buffer)
-    latent = jnp.asarray(np.load(source / "sd3_pipeline.npz")["pipeline.x_T"][:1])
-    condition = DenoisingCondition(jnp.ones((1, 4, 32), jnp.float32),
-                                   jnp.ones((1, 10), jnp.float32))
-    # The reload builds the trained model, so one compiled forward reads both trees.
-    assert again.model == loaded.model
-    forward = jax.jit(lambda tree, drawn: loaded.model.apply(tree, drawn, jnp.asarray([0.5]), condition))
-    trained_tree = {"params": state.variables["params"], "buffers": state.variables["buffers"]}
-    trained = forward(trained_tree, latent)
-    reloaded = forward({"params": again.variables["params"], "buffers": again.variables["buffers"]}, latent)
-    np.testing.assert_array_equal(reloaded, trained)
-
-    # Diffusers' own classes read the export: every component cleanly, the
-    # pipeline whole, and its transformer recomputes the trained forward.
-    from diffusion_support import assert_export_recomputes
-
-    from tools import diffusers_consumer as consumer
-
-    consumer.assert_components_load(export)
+    def forward(variables, drawn):
+        return loaded.model.apply({name: variables[name] for name in ("params", "buffers")}, drawn,
+                                  jnp.asarray([0.5]), condition)
 
     def draw(seed):
         """A latent of the pipeline's shape, its values drawn."""
-        return (np.random.default_rng([4441, seed]).standard_normal(latent.shape).astype(np.float32),)
+        return (np.random.default_rng([4441, seed]).standard_normal(shape).astype(np.float32),)
 
     def call(model, tensor, drawn):
         output = model(hidden_states=tensor(drawn).permute(0, 3, 1, 2),
@@ -89,9 +56,11 @@ def test_a_trained_step_keeps_the_frozen_buffer_and_exports_for_the_source(sourc
                        pooled_projections=tensor(condition.pooled), timestep=tensor([0.5])).sample
         return output.permute(0, 2, 3, 1).numpy()
 
-    assert_export_recomputes(lambda drawn: forward(trained_tree, drawn),
-                             lambda wide: consumer.denoiser(export, call, wide=wide), draw,
-                             "trained SD3")
+    initial, state = assert_trained_exports(loaded, objective, batch, tmp_path, forward=forward, call=call,
+                                            draw=draw, label="trained SD3")
+    for held in (initial, state):
+        np.testing.assert_array_equal(held.variables["buffers"]["pos_embed"],
+                                      loaded.variables["buffers"]["pos_embed"])
 
 
 @pytest.mark.parametrize("kernel", ["reference", None], ids=["reference", "auto"])
