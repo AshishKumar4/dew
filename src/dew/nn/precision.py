@@ -872,8 +872,9 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     gradient over one layout of a call's positions moved against another's with the host (rows 19046,
     16770, 16924: a Mamba layer over forks, 1.83 times its own rows' error on a 48 KB host). The forward and
     the input's cotangent are the product's own, their sums over the model's widths. None where the product
-    is no such kernel's: another contraction, a placed output, a parameter on the left, an input whose
-    positions are not its leading axes, a sum still to take."""
+    is no such kernel's: another contraction, a placed output or operand (an Explicit axis's, whose
+    partitioner sums the positions' shards), a parameter on the left, an input whose positions are not its
+    leading axes, a sum still to take."""
     if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
@@ -882,7 +883,7 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     keywords = product.keywords if isinstance(product, functools.partial) else {}
     numbers = keywords.get("dimension_numbers")
     if (numbers is None or set(keywords) - {"dimension_numbers", "precision"} or holds_sum(lhs)
-            or holds_sum(rhs)):
+            or holds_sum(rhs) or explicit_spec(lhs) is not None or explicit_spec(rhs) is not None):
         return None
     (contracted, against), (lhs_batch, _) = numbers
     positions = lhs.ndim - len(contracted)
