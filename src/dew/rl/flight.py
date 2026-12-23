@@ -49,9 +49,8 @@ The world frame is x forward, y left, z up (FLU), the body frame forward, left, 
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-from collections.abc import Iterator
+from collections.abc import Callable
 from typing import Any, ClassVar, NamedTuple, Protocol
 
 import jax
@@ -999,16 +998,14 @@ class Seen:
         self._states, step = self._programs().stepped(self._states, jnp.asarray(action))
         return TimeStep(self._observed(step.observation), step.reward, step.terminated, step.truncated)
 
-    @contextlib.contextmanager
-    def branch(self) -> Iterator[None]:
-        """A cooldown branch's steps (`dew.rl.simulator.branched`), after which every drone's state and the
-        key its images' noise is drawn from stand as the run left them: no step donates them, so keeping
-        them keeps them."""
+    def rewinder(self) -> Callable[[], None]:
+        """A call putting every drone's state and the key its images' noise is drawn from back where they
+        stand now (`dew.rl.simulator.Rewindable`): no step donates them, so keeping them keeps them."""
         kept = self._states, self._key
-        try:
-            yield
-        finally:
+
+        def rewound() -> None:
             self._states, self._key = kept
+        return rewound
 
 
 class GateRace(Seen):

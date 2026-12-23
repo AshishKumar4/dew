@@ -6,6 +6,7 @@ import glob
 import gzip
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -169,16 +170,17 @@ def test_an_environment_mounted_from_its_image_is_the_one_it_was_made_of(tmp_pat
 def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_none(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     """Runners take a train's bundles by the steps of .github/actions/bundle, each its own and then the
-    others', until none is left that ends in time: so one that starts early takes several and one that
-    starts late none; no two run one, though GitHub takes a second claim on it as it took the first, its
-    id often the lower; and one that could not be made is said, and left for the next. Where GitHub lists
-    nothing no bundle is lost: a second claim runs it again."""
+    others', until none is left that ends in time: a bundle left over is one no runner could have ended, and
+    a runner that starts late takes none; no two run one, though GitHub takes a second claim on it as it took
+    the first, its id often the lower; and one that could not be made is said, and left for the next. Where
+    GitHub lists nothing no bundle is lost: a second claim runs it again."""
     shard_task, clock = load("shard_task", "tools/armada"), [0.0]
     artifacts, silent = tmp_path / "artifacts", tmp_path / "silent"
     artifacts.touch()
+    seconds = dict(enumerate((400, 400, 300, 200, 200, 100)))
     given = {"mainline": "", "ends": 1000, "runners": 3, "shards": [
-        {"id": number, "seconds": seconds, "tasks": [{"idx": number, "python": "3.12"}]}
-        for number, seconds in enumerate((400, 400, 300, 200, 200, 100))]}
+        {"id": number, "seconds": took, "tasks": [{"idx": number, "python": "3.12"}]}
+        for number, took in seconds.items()]}
     # `gh api --paginate URL ...`: every artifact, or those of the name asked for.
     (tmp_path / "gh").write_text(
         f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n'
@@ -214,26 +216,118 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
         ran[int(number)].append(runner)
         return int(number)
 
+    # A run of other runners than its bundles were cut for ends before it takes one.
+    for numbers in ([], [0], [0, 1, 2, 3]):
+        monkeypatch.setenv("INPUT_RUNNERS", json.dumps(numbers))
+        with pytest.raises(SystemExit):
+            shard_task.main(["pythons"])
+    monkeypatch.setenv("INPUT_RUNNERS", "[0, 1, 2]")
     shard_task.main(["pythons"])
     assert capfd.readouterr().out == "3.12\n"
-    assert [step(0, 100), step(1, 110), step(0, 500), step(1, 510)] == [0, 1, 3, 4]
-    # Its own done, a runner takes one of a runner yet to start, whose own claim on it comes second.
-    assert (step(0, 690), step(2, 695)) == (2, None)
-    assert (step(1, 700, broken=True), step(0, 705), step(2, 710)) == (None, 5, None)
-    assert [step(runner, 720) for runner in range(3)] == [None] * 3
-    assert ran == {0: [0], 1: [1], 2: [0], 3: [0], 4: [1], 5: [0]} and step(0, 0) is None
+    # Each runner takes one as it is free and tries once more where it got none; a claim past 500 s cannot be
+    # made, and the third runner starts too late for any.
+    free, tries, broken, left = {0: 100, 1: 110, 2: 910}, dict.fromkeys(range(3), 2), 1, {}
+    while free:
+        runner = min(free, key=lambda each: free[each])
+        now, lost = free[runner], broken and free[runner] >= 500
+        broken -= bool(lost)
+        if (number := step(runner, now, broken=bool(lost))) is not None:
+            free[runner] += seconds[number]
+            assert free[runner] <= 1000
+            continue
+        tries[runner] -= 1
+        free[runner] += 5
+        if not tries[runner]:
+            left[runner] = free.pop(runner)
+    assert not broken and max(map(len, ran.values())) == 1
+    assert not any(2 in runners for runners in ran.values())
+    assert sum(map(bool, ran.values())) >= 5
+    assert all(now + seconds[number] > 1000 for number in ran if not ran[number] for now in left.values())
     silent.touch()
-    assert step(3, 0) == 3 and ran[3] == [0, 3]
+    assert len(ran[step(6, 0)]) == 2
+
+
+def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, str]) -> dict[str, dict]:
+    """A composite action's `steps` as GitHub's runner takes them, `given` its inputs: each whose `if` holds,
+    one that fails ending the action unless it may, its uploads the files each `path` then names, by artifact.
+    An upload's id is the count of those before it."""
+    done, failed, sent = {}, False, {}
+
+    def said(text: str) -> str:
+        return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda found: str(value(found[1])), text)
+
+    def value(expression: str) -> object:
+        words = re.sub(r"'[^']*'|[\w.-]+(?:\(\))?|&&", lambda found: {"&&": " and ", "always()": "True"}.get(
+            found[0], found[0] if found[0][0] == "'" else repr(known.get(found[0], ""))), expression)
+        return eval(words)
+
+    for step in steps:
+        known = {"runner.temp": str(temp), "github.token": "t",
+                 **{f"inputs.{name}": text for name, text in given.items()},
+                 **{f"steps.{name}.{part}": text for name, told in done.items()
+                    for part, text in told.items()}}
+        condition = step.get("if", "")
+        if (failed and "always()" not in condition) or (condition and not value(condition)):
+            continue
+        output = temp / "output"
+        output.write_text("")
+        if "uses" in step:
+            name = said(step["with"]["name"])
+            sent[name] = {path: Path(path).read_text() for path in glob.glob(said(step["with"]["path"]))}
+            output.write_text(f"artifact-id={len(sent)}\n")
+            code = 0
+        else:
+            code = subprocess.run(["bash", "-euc", step["run"]], cwd=temp, check=False, env={
+                **env, "GITHUB_OUTPUT": str(output), "SENT": " ".join(sent),
+                **{name: said(text) for name, text in step.get("env", {}).items()}}).returncode
+        failed |= bool(code) and not step.get("continue-on-error")
+        done[step.get("id", "")] = {"outcome": "failure" if code else "success", **{
+            f"outputs.{name}": text for name, _, text in (
+                line.partition("=") for line in output.read_text().splitlines())}}
+    return sent
+
+
+@pytest.mark.parametrize("tests", ["green", "red"])
+def test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_became_of_either(
+        tmp_path: Path, tests: str) -> None:
+    """The steps of .github/actions/bundle, taken as GitHub takes them, leave the verdicts of the bundle a
+    runner claimed first, its tests red or green, before it packs their programs, which may fail or be
+    cut short; a runner that was given none, or whose claim came second, leaves none."""
+    steps = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
+    laid(tmp_path, {
+        "workflow-tools/shard_task.py": (
+            "import os, pathlib, sys\ntemp = pathlib.Path(os.environ['RUNNER_TEMP'])\nmatch sys.argv[1]:\n"
+            "    case 'pick':\n        (temp / 'asked.json').write_text('{}')\n"
+            "        print('bundle=' + os.environ['GIVEN'])\n"
+            "    case 'claim':\n        print('first=' + os.environ['FIRST'])\n"
+            "    case 'run':\n        (out := temp / f'bundle-{sys.argv[2]}').mkdir()\n"
+            "        (out / 'task.json').write_text('verdict')\n"
+            "        sys.exit(os.environ['TESTS'] == 'red')\n"),
+        "workflow-tools/compiled.py": (
+            "import os, pathlib, sys\nif sys.argv[1] == 'pack':\n"
+            "    pathlib.Path(os.environ['RUNNER_TEMP'], 'packed-after').write_text(os.environ['SENT'])\n"
+            "    sys.exit('cut short')\n"),
+        ".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'})
+    (tmp_path / ".venv/bin/python").chmod(0o755)
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "HOME": str(tmp_path), "TESTS": tests}
+
+    def sent(bundle: str, first: str) -> dict[str, list[str]]:
+        given = {"nonce": "n", "runner": "0", "class": "A"}
+        return {name: sorted(files.values()) for name, files in acted(
+            steps, given, tmp_path, {**env, "GIVEN": bundle, "FIRST": first}).items() if name != "taken-n-4"}
+
+    assert sent("", "true") == sent("4", "false") == {}
+    assert sent("4", "true") == {"test-shard-n-4": ["verdict"]}
+    assert "test-shard-n-4" in (tmp_path / "packed-after").read_text()
 
 
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
     """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
     each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
     each bundle's own archive: not a red one's between them, though the packing before it was cut short (row
-    19754), a host's own readings nor a program a killed test left cut short; none before the bundle's
-    verdicts are out, and all of a runner's at once as it ends, so none holds a verdict (row 19763); past
-    their size they lose first what no shard has read or written for longest: a program an older train
-    compiled and this one read outlives a later one nobody read."""
+    19754), a host's own readings nor a program a killed test left cut short; past their size they lose
+    first what no shard has read or written for longest: a program an older train compiled and this one read
+    outlives a later one nobody read."""
     compiled = load("compiled", "tools/armada")
     kept, day = tmp_path / ".cache/dew-programs", 86_400 * 10**9
     program = bytes(range(256))
@@ -242,9 +336,8 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
     running = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]["shards-run"]
     keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
     holding, packing = (step["run"] for step in leaving if step.get("id") in ("hold", "pack"))
-    assert leaving[-1]["run"] == packing and leaving[-2]["with"]["name"].startswith("test-shard-")
-    uploading = running["steps"][-1]
-    assert uploading["with"]["name"].startswith("compiled-") and uploading["timeout-minutes"] <= 5
+    [uploading] = [step for step in running["steps"]
+                   if step.get("with", {}).get("name", "").startswith("compiled-")]
     [joining] = [step["run"] for step in keeping["steps"] if " join " in step.get("run", "")]
 
     def ran(script: str, home: Path, **given: str) -> None:

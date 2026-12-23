@@ -231,7 +231,7 @@ def compensated(candidate: Candidate, operands: Sequence[jax.ShapeDtypeStruct], 
     try:
         text, used = printed.source(closed, "compensated", compensated=True)
     except printed.Unprintable as unprintable:
-        _log.debug("candidate %s has no compensated form: %s", candidate.name, unprintable)
+        _log.debug("candidate %s has no compensated form: %s", candidate.name, str(unprintable))
         return None
     if not used:
         return None

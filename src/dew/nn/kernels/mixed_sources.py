@@ -749,8 +749,7 @@ def _flat_mixer(weights: jax.Array, per: int, wide) -> Callable[[jax.Array], jax
 def _knots_mixed(weights: jax.Array, table: jax.Array, per: int) -> jax.Array:
     """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, each for `per` of the read's rows: a
     product, or a decode step's few rows' own arithmetic (`xla_products.small_product`)."""
-    from dew.nn.kernels.grouped_matmul import under_a_tile
-    from dew.nn.kernels.xla_products import small_product
+    from dew.nn.kernels.xla_products import small_product, under_a_tile
 
     tokens = weights.shape[0] * per
     if not under_a_tile(tokens):

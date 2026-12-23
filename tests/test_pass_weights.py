@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from decision_support import decision_rows
+from decision_support import brief_joint_row, decision_rows, fitted
 from flax import linen as nn
 from model_support import attending, float64_twin
 from reference_error import assert_as_exact, dew_path
@@ -20,7 +20,6 @@ from dew.data import Phase as DataPhase, Steps
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, DecisionObjective, Example, Specials
-from dew.decision.layout import SegmentLayout
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
@@ -203,16 +202,14 @@ def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_wei
     """`pass_weights` over a decision model's looped backbone, a consistency term beside the label loss
     over a group of two questions, one negated, whose divergence is nonzero: the loss and every parameter's
     gradient on par from float64 with each `with_passes(k)` backbone's own decision loss at its weight
-    (check 1). The two questions' options are named, not described, so the joint row fits in 512 tokens,
-    where `test_decision_consistency.NEGATED`'s described nouls and a third question took 959 and the
-    test set its CI train's wall (row 7291). One task draws its 64 seeds: they take the time its programs
-    take to compile, which each of several tasks would again (row 19740)."""
+    (check 1), over a window no longer than its row (row 7291). One task draws its 64 seeds: they take the
+    time its programs take to compile, which each of several tasks would again (row 19740)."""
     from dew.decision import Group, JointSchemaHead
 
-    layout = SegmentLayout.joint_row(max_len=512)
     asked = {"a": Choice("Billing?", ["y", "n"]), "b": Choice("Other?", ["y", "n"])}
     negated = Example("charged twice", asked, {"a": "y", "b": "n"}, groups=(
         Group("billing", {"a": {"y": "yes", "n": "no"}, "b": {"y": "no", "n": "yes"}}),))
+    layout = fitted(brief_joint_row(), ByteTokenizer(), SPECIALS, [negated])
     model = looped().clone(max_seq_len=layout.max_len)
     weights = (0.2, 0.3, 0.5)
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)

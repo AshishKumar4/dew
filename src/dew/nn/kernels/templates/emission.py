@@ -1131,7 +1131,7 @@ class _Counting:
             # A TPU core's MXU product: `2 m n k` (output elements over contracted ones), one pass in its
             # operands' mode, not `product_mode`'s passes: Mosaic TPU (`_dot_general_lowering_rule`) lowers
             # a default precision as its own default (no contract precision), HIGH as `bf16x3`, HIGHEST as
-            # `fp32`; the passes its default and fp32 take are unmeasured, unlike XLA's (`TPU_PASSES`).
+            # `fp32`; the passes its default and fp32 take are unmeasured, unlike XLA's.
             (contracted, _), _ = params["dimension_numbers"]
             lhs = equation.invars[0].aval
             self.add(_tensor(lhs.dtype, 2 * elements_of(equation.outvars[0].aval)
@@ -2142,7 +2142,7 @@ def _kept_key(kernel, key: tuple) -> str | None:
                   generation.interpreted_target()._rime_handle.semantic_key(), interpreting,
                   tuning.encoded(stated), body)
     except TypeError as unencoded:
-        _log.debug("%s's count is kept by no start: %s", name, unencoded)
+        _log.debug("%s's count is kept by no start: %s", name, str(unencoded))
         return None
     return verdict_store.stored_key(frozenset({__name__}), *fields)
 

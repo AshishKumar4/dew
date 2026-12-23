@@ -82,6 +82,37 @@ def _shape_of(atom: JaxAtom) -> tuple[int, ...]:
     return tuple(int(dim) for dim in atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
 
 
+class EquationTerms(NamedTuple):
+    """One JAX equation's parameters as Rime's pricing and proofs read them (`equation_terms`): its reduced
+    precision's exponent and mantissa bits, its integer power, its new and output dtypes' names, its axes, and
+    a product's contracted and batch dimensions and its precision; each None (an empty axes) where it has
+    none. JAX states and checks its own parameters, so they are read as given."""
+
+    precision_bits: tuple[int, int] | None
+    power: int | None
+    new_dtype: str | None
+    out_dtype: str | None
+    axes: tuple[int, ...]
+    contracted: tuple[tuple[int, ...], tuple[int, ...]] | None
+    batched: tuple[tuple[int, ...], tuple[int, ...]] | None
+    precision: jax.lax.PrecisionLike
+
+
+def equation_terms(primitive: jcore.Primitive, params: Mapping) -> EquationTerms:
+    """`primitive`'s `params` (a `JaxprEqn`'s, as JAX types them) as `EquationTerms` read them: the one
+    reading of an equation's parameters."""
+    contracted = batched = None
+    if primitive is jax.lax.dot_general_p:
+        (lhs_c, rhs_c), (lhs_b, rhs_b) = params["dimension_numbers"]
+        contracted, batched = (tuple(lhs_c), tuple(rhs_c)), (tuple(lhs_b), tuple(rhs_b))
+    return EquationTerms(
+        (int(params["exponent_bits"]), int(params["mantissa_bits"])) if "exponent_bits" in params else None,
+        int(params["y"]) if primitive is jax.lax.integer_pow_p else None,
+        None if params.get("new_dtype") is None else _dtype_name(params["new_dtype"]),
+        None if params.get("out_dtype") is None else _dtype_name(params["out_dtype"]),
+        tuple(int(axis) for axis in params.get("axes", ())), contracted, batched, params.get("precision"))
+
+
 def _reduced(equation: jcore.JaxprEqn) -> int:
     shape = _shape_of(equation.invars[0])
     return math.prod(shape[axis] for axis in equation.params["axes"])
@@ -201,15 +232,13 @@ def transfer_equation_proof(
         and jnp.issubdtype(atom.aval.dtype, jnp.complexfloating)
         for atom in equation.invars
     )
-    reduced_count: int | None = None
-    if "axes" in equation.params and equation.invars:
-        reduced_count = _reduced(equation)
-    int_power = int(equation.params["y"]) if equation.primitive is jax.lax.integer_pow_p else None
+    terms = equation_terms(equation.primitive, equation.params)
+    reduced_count = _reduced(equation) if "axes" in equation.params and equation.invars else None
+    int_power = terms.power
     dot_contracted_len: int | None = None
-    if equation.primitive is jax.lax.dot_general_p and equation.invars:
-        (lhs_contracted, _), _ = equation.params["dimension_numbers"]
+    if terms.contracted is not None and equation.invars:
         lhs_shape = _shape_of(equation.invars[0])
-        dot_contracted_len = math.prod(lhs_shape[axis] for axis in lhs_contracted)
+        dot_contracted_len = math.prod(lhs_shape[axis] for axis in terms.contracted[0])
     return _rime.algebra_transfer_equation_proof(
         name,
         _dtype_name(out_dtype),

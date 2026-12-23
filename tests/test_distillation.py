@@ -981,6 +981,112 @@ def test_a_head_tiled_by_columns_distills_as_its_whole_logits_do(gate, tile):
     assert read and all(vocab not in shape for shape in read), read
 
 
+def test_a_teacher_row_of_a_nan_beside_a_large_logit_pulls_back_in_the_meaning_as_the_uniform_teacher():
+    """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher (the KL of a
+    non-finite row): the tiled distillation's meaning (`_distill_tiled._distill_meaning`, the statement
+    `derivatives.bind` holds every order of and `dew.algebra.fusion` replays as the launch's reverse) pulls
+    back at unit temperature as the uniform teacher's KL written out (row 19818: the row's finite logits
+    read at the uniform peak of 0 overflowed, and the reverse of the KL's discarded branch read them as
+    NaN)."""
+    rows, positions, vocab = 2, 4, 37
+    keys = jax.random.split(jax.random.key(5), 3)
+    states, table = (0.4 * jax.random.normal(key, shape) for key, shape in zip(
+        keys, ((rows, positions, 8), (vocab, 8)), strict=False))
+    reference = jnp.zeros((rows, positions, 3)).at[..., 0].set(1.0)
+    reference_table = jnp.zeros((vocab, 3)).at[0, 0].set(jnp.nan).at[1, 0].set(100.0)
+    targets = jax.random.randint(keys[2], (rows, positions), 0, vocab, jnp.int32)
+    weights = jnp.ones((rows, positions))
+    plain, predict, unit_temperature = chunked._Columns(None, None), False, True
+
+    def meaning(states):
+        from dew.objectives.lm import _distill_tiled
+
+        _, _, _, _, divergence, _ = _distill_tiled._distill_meaning(
+            (4, 12), (jax.lax.Precision.HIGHEST,) * 2, None, predict, "none", unit_temperature, ((), ()),
+            ((), ()), (), 1, 1, 1, states, table, targets, weights, weights > 0, jnp.ones(targets.shape),
+            reference, None, None, plain, reference_table, plain)
+        return jnp.sum(divergence)
+
+    def uniform(states):
+        logits = jnp.einsum("bsd,vd->bsv", states, table, precision=jax.lax.Precision.HIGHEST)
+        return jnp.sum(categorical.kl_divergence(logits, jnp.zeros_like(logits)))
+
+    trees_near(jax.grad(meaning)(states), jax.grad(uniform)(states), "a non-finite teacher row's pullback",
+               scaled=1e-5)
+
+
+def bf16_heads():
+    """A student's and a teacher's bf16 states and heads of 256 columns, the targets and weights a
+    distillation reads, a prompt's four positions weighing nothing."""
+    rows, positions, features, vocab = 2, 16, 128, 256
+    keys = jax.random.split(jax.random.key(42), 5)
+    states, reference = ((0.5 * jax.random.normal(key, (rows, positions, features))).astype(jnp.bfloat16)
+                         for key in keys[:2])
+    table, theirs = ((0.2 * jax.random.normal(key, (vocab, features))).astype(jnp.bfloat16)
+                     for key in keys[2:4])
+    targets = jax.random.randint(keys[4], (rows, positions), 0, vocab, jnp.int32)
+    weights = jnp.ones((rows, positions), jnp.float32).at[0, :4].set(0.0)
+    return states, reference, table, theirs, targets, weights
+
+
+@pytest.mark.parametrize(("temperature", "gate", "spoiled"), [
+    (1.0, "entropy_top20", float("nan")), (1.5, "none", float("inf")), (1.5, "entropy_full", None)],
+    ids=["a NaN teacher row, gated", "an inf teacher row, tempered", "tempered, its full entropy"])
+def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temperature, gate, spoiled):
+    """A bf16 head distilled from a bf16 teacher (`chunked.head_distillation`) where its fused loss is chosen
+    (`linear_ce='mosaic'`, an sm90's launches interpreted: the KL's cotangent formed beside the cross
+    entropy's, `_ForwardKL`) on par with XLA's head: its loss, KL, gate, predictions and teacher's finiteness,
+    and its gradients, at unit temperature or tempered, a teacher row non-finite or none (row 19818)."""
+    states, reference, table, theirs, targets, weights = bf16_heads()
+    if spoiled is not None:
+        reference = reference.at[1, 3, 0].set(jnp.bfloat16(spoiled))
+
+    def read(choice: str):
+        def loss(states, table):
+            heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16) for leaf in (table, theirs))
+            with generation.assumed("sm90"), generation.chosen(linear_ce=choice, grouped_matmul=choice):
+                (losses, top, _), read = chunked.head_distillation(
+                    states, next(heads), targets, weights, reference, next(heads), weights > 0, temperature,
+                    tile=(8, 128), predict=True, gate=gate)
+            weight = jnp.ones_like(losses) if read.gate is None else read.gate
+            return jnp.sum(weights * (weight * losses + 0.03 * read.divergence)), (top, read.divergence,
+                                                                                    read.finite, weight)
+
+        return jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(states, table)
+
+    ((value, (top, divergence, finite, weight)), pulled), ((held, terms), xla) = read("mosaic"), read("xla")
+    np.testing.assert_array_equal(top, terms[0])
+    np.testing.assert_array_equal(finite, terms[2])
+    trees_near((divergence, weight), (terms[1], terms[3]), "the fused head's KL and gate", scaled=5e-5)
+    trees_near(value, held, "the fused head's loss", scaled=1e-3)
+    trees_near(pulled, xla, "the fused head's gradients", scaled=5e-3)
+
+
+def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
+    """A bf16 head distilled at a float64 temperature of 1e-50 (`chunked.head_distillation`) pulls back as
+    XLA's head does where the fused loss is chosen (`linear_ce='mosaic'`, an sm90's launches interpreted):
+    its KL's arithmetic float64's, which the template's f32 epilogue (`_ForwardKL`) does not hold, so its
+    backward stays off the template (row 19818: the fused backward took it, its products refusing the call
+    under x64)."""
+    states, reference, table, theirs, targets, weights = bf16_heads()
+    with jax.enable_x64(new_val=True):
+        temperature = jnp.asarray(1e-50, jnp.float64)
+
+        def pulled(choice: str):
+            def loss(states, table):
+                heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16)
+                         for leaf in (table, theirs))
+                with generation.assumed("sm90"), generation.chosen(linear_ce=choice, grouped_matmul=choice):
+                    _, read = chunked.head_distillation(states, next(heads), targets, weights, reference,
+                                                        next(heads), weights > 0, temperature, tile=(8, 128),
+                                                        predict=False, gate="none")
+                return jnp.sum(weights.astype(jnp.float64) * temperature * read.divergence)
+
+            return jax.grad(loss, argnums=(0, 1))(states, table)
+
+        trees_near(pulled("mosaic"), pulled("xla"), "a float64 temperature's gradients", scaled=1e-5)
+
+
 def test_a_distilling_heads_cross_entropy_pulls_no_teacher_product_back():
     """The gradient of the student's cross entropy alone, read beside the teacher's head, runs no product of
     the teacher's 13 features."""
@@ -1079,13 +1185,15 @@ def test_an_additive_gated_distillation_matches_its_terms_written_out(gate, spli
             return (loss, {name: metrics[name] for name in GATED}), gradient
         return jax.jit(terms)
 
+    split_run = run(tiled)
+
     @as_given
     def over_two(params):
         with jax.set_mesh(mesh):
-            return run(tiled)(jax.device_put(params, NamedSharding(mesh, P())))
+            return split_run(jax.device_put(params, NamedSharding(mesh, P())))
 
     params = nn.unbox(whole.init(jax.random.key(0)))
-    assert_as_exact(over_two if split else run(tiled), as_given(run(whole)), drawn_parameters(params),
+    assert_as_exact(over_two if split else split_run, as_given(run(whole)), drawn_parameters(params),
                     f"gated additive {gate}", seeds=24, truth_fn=as_given(gated_truth(whole, batch, gate)))
 
 
@@ -1230,6 +1338,75 @@ def test_a_validation_scores_each_depth_it_names_and_reads_its_primary_one(scori
                          key=shapes_of(jax.random.key(4)), schedule=shapes_of(jnp.int32(0)), averaged=None,
                          metrics=(), loss=True)
         assert compiled
+
+
+@pytest.mark.parametrize("metric", [False, True], ids=["no metric", "a metric"])
+@pytest.mark.parametrize(("scored", "joint"), [
+    (None, False), (((1, 2, 4),), False), (((1, 2),), False), (((1, 2, 3, 4),), False),
+    (((1, 2, 4), (1, 2, 3, 4)), False), (None, True), (((1, 2, 4),), True),
+], ids=["its output alone", "its loss depths", "fewer depths", "a depth more", "a depth one batch adds",
+        "its output alone, joint scores its own", "its loss depths, joint scores its own"])
+def test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them(
+        scored, joint, metric):
+    """A looped student whose `evaluate` is its own (an LM's subclass: its own scores of its output, and of
+    each depth `scored` names for a batch where it names any, the depths it validates or others, one batch's
+    beside another's) keeps them where a mixed distillation's validation asks its loss, with a metric or none,
+    its joint scores the LM's or its own: the loss the distillation's at each of the student's `val_passes`
+    depths (1, 2, 4) and at its primary one over every batch, whatever depths its scores name; each depth its
+    scores name its own metric over the batches naming it, one they name alone no loss, one its loss names
+    alone no metric; only an `evaluate` the LM's reports of a prediction reproduce shares its prediction with
+    the loss (`LMObjective.prediction_scores`; rows 19757, 19760, 19767, 19813, 19814: the joint scores
+    replaced the subclass's, its depths' losses fell to the primary, a depth its scores named alone was
+    dropped, a student's joint scores of its own were the LM's, a depth one batch named shifted the next)."""
+    from dew.artifacts import TokenScores
+    from dew.objectives.passes import PassReports
+
+    def own(scores, value: float) -> TokenScores:
+        assert isinstance(scores, TokenScores)
+        return TokenScores(jnp.full_like(scores.losses, value), scores.weights, scores.correct)
+
+    first = assistant_batch()
+    batches = [{**first, TEXT_KEY: jnp.roll(first[TEXT_KEY], shift, axis=1)}
+               for shift in range(len(scored or [()]))]
+
+    class OwnScores(LMObjective):
+        def evaluate(self, params, batch, step):
+            produced = super().evaluate(params, batch, step)
+            assert isinstance(produced, tuple)
+            main = own(produced[0], 7.0)
+            if scored is None:
+                return main
+            # Its batch's depths, read on the host where they differ batch to batch.
+            named = scored[0] if len(scored) == 1 else scored[next(
+                at for at, held in enumerate(batches) if np.array_equal(batch[TEXT_KEY], held[TEXT_KEY]))]
+            return main, PassReports(tuple((None, own(produced[0], float(depth))) for depth in named), named)
+
+    class OwnJoint(OwnScores):
+        def _validation_scores(self, params, batch, step):
+            return super()._validation_scores(params, batch, step)[0], self.evaluate(params, batch, step)
+
+    student = (OwnJoint if joint else OwnScores)(
+        models()[0].clone(loop=depth_loop(4)), SEQ, loss_role=Role.ASSISTANT, ema_decay=None,
+        head_tile=(4, VOCAB), val_passes=(1, 2, 4), val_primary_pass=2)
+    objective = gated(student, "entropy_top20", (4, VOCAB), alpha=0.5)
+    assert (student.joint_scores is not None, deep_student().joint_scores is not None) == (joint, True)
+    params = nn.unbox(objective.init(jax.random.key(3)))
+    found = Evaluation.run(objective, params, replayed(lambda _: iter(batches)), key=4,
+                           metrics=(Perplexity(),) if metric else (), step=0,
+                           mesh=MeshSpec().build(jax.devices()[:1]), split="val", loss=True).scalars
+    lost = {f"val/pass_{depth}/": depth for depth in student.val_passes}
+    read = {f"val/pass_{depth}/": float(depth) for named in (scored or ()) for depth in named if metric}
+    assert {name for name in found if "pass_" in name} == {
+        *(f"{prefix}loss" for prefix in lost), *(f"{prefix}perplexity" for prefix in read)}
+    assert ("val/perplexity" in found) is metric
+    for prefix, depth in {**lost, "val/": student.val_primary_pass}.items():
+        statistics = [objective.validation_loss(params, {**batch, LOOP_PASSES: jnp.int32(depth)},
+                                                step_at(0, key=4))[0] for batch in batches]
+        summed = functools.reduce(lambda total, more: jax.tree.map(jnp.add, total, more), statistics)
+        loss = objective.reduce_loss(summed)[0]
+        trees_near(float(found[f"{prefix}loss"]), float(loss), f"{prefix}loss", scaled=1e-5)
+    for prefix, value in {**read, **({"val/": 7.0} if metric else {})}.items():
+        trees_near(float(found[f"{prefix}perplexity"]), math.exp(value), f"{prefix}perplexity", scaled=1e-5)
 
 
 @pytest.mark.parametrize(("changes", "settings"), [

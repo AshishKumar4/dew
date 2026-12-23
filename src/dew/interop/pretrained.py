@@ -39,7 +39,7 @@ from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, qu
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
-from dew.interop.drawn import extension_drawn, initialized
+from dew.interop.drawn import declared, extension_drawn
 from dew.interop.generation_config import (
     audit_masked,
     eos_ids,
@@ -63,7 +63,13 @@ from dew.interop.pipeline_assembly import (
     text_components,
 )
 from dew.interop.processors import Processor, hosts
-from dew.interop.quantized_weights import QuantizedWeight, decoded_weights, stored_grid, weight_records
+from dew.interop.quantized_weights import (
+    QuantizedWeight,
+    decoded_weights,
+    source_aliases,
+    stored_grid,
+    weight_records,
+)
 from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
@@ -675,8 +681,8 @@ class Pretrained(decoders.ReleaseRecord):
 
         variables = unpacked(self.model, self.variables)
         held = {("params", *path) for path in flatten_dict(dict(thaw(variables).get("params", {})))}
-        declared = thaw(jax.eval_shape(functools.partial(initialized, model), jax.random.key(0)))
-        named = {("params", *path) for path in flatten_dict(dict(declared.get("params", {})))}
+        initial = thaw(declared(model))
+        named = {("params", *path) for path in flatten_dict(dict(initial.get("params", {})))}
         if held - named:
             dropped = sorted("/".join(path[1:]) for path in held - named)
             raise ValueError(f"this {type(model).__name__} reads none of the source's {dropped[:6]}: a "
@@ -690,7 +696,7 @@ class Pretrained(decoders.ReleaseRecord):
         def drawn_beside(name: str) -> bool:
             return name in self.fresh or any(part.startswith(MERGE_PREFIX) for part in name.split("/"))
 
-        loaded, drawing = shapes(thaw(variables)), shapes(declared)
+        loaded, drawing = shapes(thaw(variables)), shapes(initial)
         reshaped = sorted(name for name, shape in drawing.items()
                           if name in loaded and loaded[name] != shape and drawn_beside(name))
         if reshaped:
@@ -699,7 +705,7 @@ class Pretrained(decoders.ReleaseRecord):
         # The source's config describing `model` in its place, each field it writes otherwise rewritten.
         config = rebased_config(self.config, self.model, model)
         constants = [{("constants", *path) for path in flatten_dict(dict(thaw(tree).get("constants", {})))}
-                     for tree in (declared, variables)]
+                     for tree in (initial, variables)]
         missing = (named - held) | (constants[0] - constants[1])
         if not missing:
             return replace(self, model=model, variables=variables, config=config).bound(model, variables)
@@ -1886,6 +1892,8 @@ class _Built(NamedTuple):
     # The axes `model` draws each parameter in (`decoder_parts.decoder_axes`), read off the draw its tree
     # was checked against where one was: the table its bundle is placed by.
     axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None
+    # Packed release-tensor stacking declarations from the resolved family's `restacked` (`with_banks`).
+    stacks: Mapping[str, decoder_parts.Stacked] | None = None
 
 
 def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperFields,
@@ -1910,19 +1918,24 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     layouts, retained = wrapper_layouts(tensors, record, language, media, names)
     entry = decoders.family_entry(record["text_model_type"])
     export_adapter = None
+    # Each local name's every wrapper spelling the source stores (`wrapper_route`): `unprepare` writes it back
+    # under each, a checked alias (a head stored twice) as well as the name, and a packed bank is held under
+    # the spelling it came by (`with_banks`).
+    spelled: dict[str, tuple[str, ...]] = {}
+    for name, held in names.items():
+        spelled[held] = (*spelled.get(held, ()), name)
     if entry.unprepare is not None:
         local = {reading.name for reading in language}
-        # Each local name's every wrapper spelling the source stores (`wrapper_route`), which `unprepare`
-        # writes back under each: a checked alias (a head stored twice) as well as the name.
-        spelled: dict[str, tuple[str, ...]] = {}
-        for name, held in names.items():
-            spelled[held] = (*spelled.get(held, ()), name)
         tower = record["tower"]
         layout = None if tower is None else tower_layout(
             _records.text(_records.record(tower, "tower")["class"], "tower class"))
         export_adapter = partial(unprepared_export, entry.unprepare, wrapper["text"], layouts, retained,
                                  local, spelled, None if layout is None else layout.written_back, None)
-    return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes)
+    stacks = (None if entry.restacked is None else
+              {source: stack for stack in entry.restacked.stacks(wrapper["text"])
+               for source in spelled.get(stack.name, (stack.name,))})
+    return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes,
+                  stacks=stacks)
 
 
 def _spelled_source_weights(spelling: Mapping[str, str], model: CausalTransformer,
@@ -2005,7 +2018,9 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
         elif not layouts:
             export_adapter = partial(_spelled_source_weights, {
                 entry.spelling(name): name for name in tensors if entry.spelling(name) != name})
-    return _Built(model, variables, record, built, layouts, retained, export_adapter, axes)
+    stacks = (None if entry.restacked is None else
+              {stack.name: stack for stack in entry.restacked.stacks(record)})
+    return _Built(model, variables, record, built, layouts, retained, export_adapter, axes, stacks)
 
 
 def _extended[Loaded: Pretrained](loaded: Loaded, options: _Options) -> Loaded:
@@ -2230,13 +2245,19 @@ def _translated(config: Mapping[str, object],
     input scales bound. No processor, generation config or bundle is built."""
     banks: dict[str, NvFp4] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
+    aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
     codec = source_quantization(config)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
-        tensors, banks = quantized_loads.packed_banks(tensors, codec)
+        packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
+        # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
+        # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
+        aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute),
+                                 packed=compared)
+        tensors = packing
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.
@@ -2246,7 +2267,7 @@ def _translated(config: Mapping[str, object],
         packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
     tensors, quantized, scale_dtype, checked = decoded_weights(
         tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
-        media=isinstance(route, WrapperRoute))
+        media=isinstance(route, WrapperRoute), aliases=aliases)
     if packed is not None:
         quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
     grid = stored_grid(quantized)
@@ -2268,7 +2289,7 @@ def _translated(config: Mapping[str, object],
                                     quantized=codec is not None)
     model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
                                                           grid)
-    variables = quantized_loads.with_banks(variables, built.layouts, banks)
+    variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         from dew.interop.streaming import SourceLeaf
 
@@ -2417,7 +2438,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
             read = sources.load_shards(directory)
         tensors = _routed_tensors(read, stated, chosen, configured, root, options, weights=options.weights)
     translated = _translated(config, route, tensors, directory, options)
-    model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
+    model, variables, record, built, layouts, retained, export_adapter, drawn, _ = translated.built
     quantized, scale_dtype = translated[1:]
     resolved_commit = commit
     if component is None and commit is not None:

@@ -52,6 +52,7 @@ from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered
+from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     from jaxlib._jax import Device
@@ -251,7 +252,7 @@ class PrefixStore:
             self._causes.add(failure.errno)
         if not said:
             _log.error("a prefix entry could not be read, and its pages are computed again, as those of any "
-                       "other refused so: %s", failure)
+                       "other refused so: %s", str(failure))
 
     def fetch(self, digests: Sequence[bytes], shared: int, holds: Callable[[bytes], bool], found: Found, *,
               stateful: bool) -> Fetch:
@@ -351,9 +352,9 @@ class PrefixStore:
         except NoRoom as failure:
             if not self._full:
                 self._full = True
-                _log.warning("%s: entries are kept again once it has some", failure)
+                _log.warning("%s: entries are kept again once it has some", str(failure))
         except OSError as failure:
-            _log.warning("a prefix entry was not stored: %s", failure)
+            _log.warning("a prefix entry was not stored: %s", str(failure))
         finally:
             self._writing.discard(name)
 
@@ -533,7 +534,7 @@ def _files(root: Path) -> Iterator[tuple[int, int, Path]]:
 def _reported(written: Future[None]) -> None:
     """Say what ended a write that no disk's refusal did (`PrefixStore._write`): nothing waits for one."""
     if (failure := written.exception()) is not None:
-        _log.error("a prefix entry was not stored", exc_info=failure)
+        _log.error("a prefix entry was not stored\n%s", traceback_text(failure))
 
 
 def _filed(leaves: Iterable[tuple[tuple[int, ...], np.dtype]]) -> int:

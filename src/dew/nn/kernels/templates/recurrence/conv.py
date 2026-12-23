@@ -74,8 +74,8 @@ sm80 or a Blackwell family states whole) are none of a walk's: charged them, an 
 a multiprocessor where four held their walk unspilled."""
 
 
-def backward_unrolled(lanes_: int, count: int, *, registers: int, exact: bool, normed: bool = False
-                      ) -> int | None:
+def backward_unrolled(lanes_: int, count: int, *, registers: int, exact: bool, packed: bool,
+                      normed: bool = False) -> int | None:
     """The tokens a backward walk's turn reads at once (`_backward_walk`): `UNROLLED`'s widest power of two
     whose turn's live values a thread holds within `registers`, a thread's `lanes_ // THREADS` channels a
     value, a register each: the turn's tokens' inputs and output gradients, two a token; the walk's carry, its
@@ -84,14 +84,15 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, exact: bool, n
     token's gradient's own values in flight (the pre-activation, the activation and its gate, the gradient,
     its input's gradient and a window product), and a `normed` piece's head's two sums a token
     (`_norm_sums`), or at a stage's end each tap's running sum read at once, two halves where its sums are
-    `exact` (`_summed_into`); and its scalars, its window's and later tokens' documents (`_Piece.read`) and
-    `WALK_SCALARS`. None where a turn of one token passes them: the conv's taps more than its walk carries
-    (`short_conv.CONV`'s 'taps')."""
+    `exact` (`_summed_into`); and its scalars, its window's, later tokens' and turn's document state where
+    `packed` (`_Piece.read`, `_stage_walk`'s packed runs) and `WALK_SCALARS`. None where a turn of one token
+    passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
     walk = 2 * (count - 1) + 1 + 2 * count
-    scalars = 2 * (count - 1) + WALK_SCALARS
     phases = (6 + 2 * normed) * lanes_, (1 + exact) * count * lanes_
     return next((n for n in (UNROLLED, 4, 2, 1)
-                 if resources.peak_registers((2 * n + walk) * lanes_, *phases, overhead=scalars)
+                 if resources.peak_registers(
+                     (2 * n + walk) * lanes_, *phases,
+                     overhead=WALK_SCALARS + (2 * (count - 1) + 3 * n) * packed)
                  <= registers), None)
 
 
@@ -119,7 +120,7 @@ def forward_registers(lanes_: int, count: int, tokens: int, dtype, *, normed: bo
     return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
 
 
-def lanes(parts, dtype, taps: int | None = None) -> int:
+def lanes(parts, dtype, taps: int | None = None, *, packed: bool) -> int:
     """The channels a program of a conv of `parts` (`(width, head)` each) of `dtype` takes, a vector of
     `lanes // THREADS` a thread: the narrowest whose warp's transfer fills an L1 line (`scan.LINE`: two
     16-bit channels, one fp32), the most programs a conv's channels give whose warps still read whole lines,
@@ -133,19 +134,19 @@ def lanes(parts, dtype, taps: int | None = None) -> int:
     registers (`backward_unrolled`: a wider vector's channels a register more each), so a long conv takes a
     narrower vector where its preferred one's walk passes them (20 taps of 512 channels: 292 registers at two
     16-bit channels a thread, 171 at one); forward and backward read the one layout."""
-    found = next(_layouts(parts, dtype, taps), None)
+    found = next(_layouts(parts, dtype, taps, packed=packed), None)
     if found is None:
         raise ValueError(f"no program's channels take the conv's pieces {parts} at {taps} taps")
     return found
 
 
-def takes(parts, dtype, taps: int | None = None) -> bool:
+def takes(parts, dtype, taps: int | None = None, *, packed: bool) -> bool:
     """Whether a conv of `parts` (`(width, head)` each) of `dtype` has a program layout (`lanes`), its
     backward walk's turn held in a thread's registers at `taps` where given."""
-    return next(_layouts(parts, dtype, taps), None) is not None
+    return next(_layouts(parts, dtype, taps, packed=packed), None) is not None
 
 
-def _layouts(parts, dtype, taps: int | None):
+def _layouts(parts, dtype, taps: int | None, *, packed: bool):
     """`lanes`' layouts in its order of preference, each a program's channels."""
     filling = max(1, scan.LINE // (scan.WARP * jnp.dtype(dtype).itemsize))
     normed = any(head is not None for _, head in parts)
@@ -154,7 +155,7 @@ def _layouts(parts, dtype, taps: int | None):
         if not all(width % span == 0 and _head_summed(head, vector) for width, head in parts):
             continue
         if taps is None or backward_unrolled(span, taps, registers=_thread_registers(), normed=normed,
-                                             exact=generation.exact_sums()) is not None:
+                                             exact=generation.exact_sums(), packed=packed) is not None:
             yield span
 
 
@@ -237,7 +238,7 @@ def _activated(pre, activation: bool, approx_math: bool):
 def _fast_logistic(pre):
     """`1 / (1 + e^-pre)` under `approx_math`: the exp `ex2.approx`, the reciprocal `rcp.approx.ftz`
     (`FastReciprocal`). Mosaic GPU lowers an fp32 division to `div.full.f32` whatever `approx_math`
-    (`operation_work.MOSAIC_DIVISION`: a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
+    (a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
     B300's conv forward compiled 764 instructions an eight-token turn of a normalised piece dividing, 915
     without `approx_math`, and 678 as the square of `rsqrt.approx` (its MUFU.RSQ beside a subnormal's FSETP
     and two FMULs). The sum `1 + e^-pre` is at least one, its infinity (`pre` below -88) the sigmoid's zero; a
@@ -456,7 +457,8 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     Mosaic calls to one's four). A launch a piece, a decode token's conv took three launches against the
     Triton conv's one, and slower."""
     rows, length, _ = x.shape
-    count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
+    count, tokens, lanes_ = (taps.shape[1], _tokens(length),
+                             lanes(parts, x.dtype, taps.shape[1], packed=documents is not None))
     operands = [x, taps, bias, valid, documents]
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     staged, resident = _forward_planned(x, count, tokens, lanes_, family, target, biased=bias is not None,
@@ -848,13 +850,14 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
     which XLA joined, a large share of the conv's training step at Qwen3.5-0.8B's widths."""
     rows, length, _ = x.shape
     dtype = jnp.result_type(*dys)
-    lanes_ = lanes(parts, x.dtype, taps.shape[1])
+    lanes_ = lanes(parts, x.dtype, taps.shape[1], packed=documents is not None)
     normed = any(head is not None for _, head in parts)
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     # Its taps' sums exact under the run's accurate forms alone (`_summed_into`).
     exact = generation.exact_sums()
     unrolled, staged, staging, resident = _planned(x, dtype, taps.shape[1], lanes_, family, target,
-                                                   normed=normed, biased=bias is not None, exact=exact)
+                                                   normed=normed, biased=bias is not None, exact=exact,
+                                                   packed=documents is not None)
     runs = None
     if staging is not None:
         # A stage's one slot of output gradients for whichever piece a program walks: the widest dtype's; a
@@ -868,7 +871,7 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
 
 
 def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target: targets.GpuTarget, *,
-             normed: bool, biased: bool, exact: bool) -> tuple[int, int, tuple | None, int]:
+             normed: bool, biased: bool, exact: bool, packed: bool) -> tuple[int, int, tuple | None, int]:
     """A backward program's plan, `(unrolled, staged, staging, resident)`: the most programs a multiprocessor
     of `target` runs at once (`resident`, at most its warpgroups, `resources.resident_warpgroups`: each
     thread's registers capped for that many, `mosaic.compiler_params`) whose walk's turn holds a token within
@@ -884,7 +887,8 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
         budget = targets.shared_budget(target)
         for resident in range(resources.resident_warpgroups(), 0, -1):
             registers = resources.thread_share(scan.THREADS, resident)
-            widest = backward_unrolled(lanes_, count, registers=registers, normed=normed, exact=exact)
+            widest = backward_unrolled(lanes_, count, registers=registers, normed=normed, exact=exact,
+                                       packed=packed)
             if widest is None:
                 continue
             shared = resources.program_shared(budget, resident)
@@ -1020,7 +1024,7 @@ def _backward(x, taps, bias, valid, documents, runs_, *dys, parts: tuple, activa
     (`_summed_into`), its walk emitted once. Lowered once a configuration (`tuning.lowered_once`), as a
     model's layers' identical convs share it."""
     rows, length, _ = x.shape
-    count, lanes_ = taps.shape[1], lanes(parts, x.dtype, taps.shape[1])
+    count, lanes_ = taps.shape[1], lanes(parts, x.dtype, taps.shape[1], packed=documents is not None)
     normed = any(head is not None for _, head in parts)
     programs = sum(width // lanes_ * pl.cdiv(length, tokens) for (width, _), tokens in zip(parts, spans,
                                                                                           strict=True))

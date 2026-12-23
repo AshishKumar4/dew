@@ -306,16 +306,10 @@ def walk(module: NativeModule | Module | bytes) -> Module:
     if isinstance(module, Module):
         return module
     native: Any = _native(module)
-    decoded = message_class("xla.HloInstructionProto").FromString
-    computations = []
-    for computation in native.computations():
-        protos: list[Any] = [decoded(instruction.as_serialized_proto())
-                             for instruction in computation.instructions()]
-        root = computation.root_instruction().name
-        ordered = _after_their_own(protos, lambda each: each.id,
-                                   lambda each: (*each.operand_ids, *each.control_predecessor_ids))
-        root_id = next(each.id for each in protos if each.name == root)
-        computations.append(Computation(computation.unique_id, computation.name, root_id, tuple(ordered)))
+    computations = [held._replace(instructions=tuple(_after_their_own(
+        list(held.instructions), lambda each: each.id,
+        lambda each: (*each.operand_ids, *each.control_predecessor_ids))))
+        for held in computations_held(native)]
     ids = {each.name: each.id for computation in computations for each in computation.instructions}
     entry = native.entry_computation()
     # A computation no instruction calls is dead, which XLA's schedule verifier leaves unscheduled: it holds
@@ -331,6 +325,46 @@ def walk(module: NativeModule | Module | bytes) -> Module:
     return Module(native.name, tuple(calls), entry.unique_id, entry.name, sequences,
                   message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto()),
                   message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto()), native)
+
+
+def computations_held(module: NativeModule | Module | bytes) -> tuple[Computation, ...]:
+    """`module`'s computations, each with its instructions, in the order XLA's bindings hold them: what a
+    reader that follows operands by their ids alone needs, without the sort `walk` pays for its post order
+    (most of the time a server's start spent reading its steps)."""
+    if isinstance(module, Module):
+        return module.computations
+    native: Any = _native(module)
+    decoded = message_class("xla.HloInstructionProto").FromString
+    held = []
+    for computation in native.computations():
+        protos: tuple[Any, ...] = tuple(decoded(instruction.as_serialized_proto())
+                                        for instruction in computation.instructions())
+        root = computation.root_instruction().name
+        root_id = next(each.id for each in protos if each.name == root)
+        held.append(Computation(computation.unique_id, computation.name, root_id, protos))
+    return tuple(held)
+
+
+def states(module: NativeModule | Module | bytes, name: str) -> bool:
+    """Whether an instruction of `module` holds the text `name` (a frontend attribute's), read off each one's
+    serialization and none decoded."""
+    native: Any = _native(module)
+    return any(name.encode() in instruction.as_serialized_proto()
+               for computation in native.computations() for instruction in computation.instructions())
+
+
+def parameters_written(module: NativeModule | Module | bytes) -> frozenset[int]:
+    """The entry parameters of `module` an output of its aliases or its caller donates, by their numbers."""
+    native: Any = _native(module)
+    aliased: Any = message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto())
+    donated: Any = message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto())
+    return frozenset(entry.parameter_number for entry in (*aliased.entries, *donated.entries))
+
+
+def entry_computation(module: NativeModule | Module | bytes) -> int:
+    """The id of `module`'s entry computation."""
+    native: Any = _native(module)
+    return native.entry_computation().unique_id
 
 
 def _native(module: NativeModule | Module | bytes) -> NativeModule:
@@ -417,7 +451,7 @@ def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | N
     try:
         return compiled.entry_arguments()
     except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
-        _log.debug("a program's entry parameters map to none of its arguments: %s", unmapped)
+        _log.debug("a program's entry parameters map to none of its arguments: %s", str(unmapped))
         return None
 
 

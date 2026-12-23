@@ -41,7 +41,7 @@ class ConvCase:
     """A conv as the conv selector reads it (`CONV`): whether the kernels run here (`placed`), whether no
     mesh axis splits its operand (`whole`), the operand's `shape`
     and `dtype`, the dtype it is written in (`out`), its `taps` and its pieces (`parts`, `(width, head)`
-    each)."""
+    each), whether it reads packed documents (`packed`, whose scalars the backward walk's registers hold)."""
 
     placed: bool
     whole: bool
@@ -50,6 +50,7 @@ class ConvCase:
     out: np.dtype
     taps: int
     parts: tuple[tuple[int, int | None], ...]
+    packed: bool
     rime_fits: bool = False
 
 
@@ -86,10 +87,10 @@ def _laid(case: ConvCase, taps: int | None) -> bool:
     requirement's refusal, read past a forced one's."""
     from .templates.recurrence import conv
 
-    laid = conv.takes(case.parts, case.dtype)
+    laid = conv.takes(case.parts, case.dtype, packed=case.packed)
     if taps is None or not laid:
         return laid if taps is None else True
-    return conv.takes(case.parts, case.dtype, taps)
+    return conv.takes(case.parts, case.dtype, taps, packed=case.packed)
 
 
 def _rime_conv_plan(case: ConvCase, sm: str) -> bool:

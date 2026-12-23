@@ -138,6 +138,11 @@ def measuring(target: targets.GpuTarget | None):
         _RECIPES.reset(token)
 
 
+def captures() -> bool:
+    """Whether a run here measures the launches its traces make (`measuring`), which it reads off them."""
+    return _RECIPES.get() is not None
+
+
 def replay(digest: str):
     recipes = _RECIPES.get()
     return None if recipes is None else recipes.graphs.get(digest)

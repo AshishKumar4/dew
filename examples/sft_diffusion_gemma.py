@@ -2,7 +2,7 @@
 
 The optimizer updates only the adapter, and `Layout(host=("variables",))`
 keeps the whole train state on the host between steps, with the scanned stack
-fetching one layer at a time. The 26B-A4B base has not been run through it:
+fetching one layer at a time:
 
     python examples/sft_diffusion_gemma.py \\
         --model google/diffusiongemma-26B-A4B-it \\
@@ -15,9 +15,8 @@ conversation before it is the clean prompt, and the turn alone fills the
 canvases the denoiser scores. The run writes the PEFT adapter directory
 `Adapter.save` produces, which transformers loads, then loads the base again
 through `dew.pipeline`, merges the adapter into it and writes the decoded
-canvases to `samples.txt`. Image-conditioned training on real Oxford Flowers
-is `examples/sft_diffusion_gemma_images.py`; it uses a fresh small model,
-not the released 26B model's qualification.
+canvases to `samples.txt`. `examples/sft_diffusion_gemma_images.py` trains a
+small fresh model on Oxford Flowers images.
 
     JAX_PLATFORMS=cpu python examples/sft_diffusion_gemma.py --smoke --out /tmp/dg-smoke
 """

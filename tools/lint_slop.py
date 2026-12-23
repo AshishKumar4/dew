@@ -108,6 +108,14 @@ Scope is per rule, because the rules are not all about the same thing:
 - SLOP036 (tools/lint_owned.py): no module of `src/<package>` parses JAX's
   checkpoint names by their "checkpoint_name/" prefix; JAX's own
   `checkpoint_names` reads them.
+- SLOP037 is about tests (tools/armada/session.py): every mark CI's plan reads
+  from a test file's source is written as the plan reads it. The plan refuses
+  the whole commit over one that is not, which this says of the file's own head.
+- SLOP038 (tools/lint_logged.py) is about every file: no logging call takes an
+  exception itself as an argument, or its traceback (`exc_info`, a logger's
+  `exception`), only their text (`str(error)`, `traceback_text(error)`): the
+  record holds every caller's frame as long as a handler keeps the record, and
+  a server dropped meanwhile stays whole.
 - SLOP029 is about `tests`: no test's every assertion is that a process
   failed, read from its exit status alone (a `returncode`, `subprocess.call`
   or `os.system` unequal to 0, equal to 1, an uncaught error's, or tested for
@@ -165,12 +173,14 @@ from pathlib import Path
 from tools import (
     lint_assertions as assertion_rules,
     lint_derivatives as derivative_rules,
+    lint_logged as logging_rules,
     lint_owned as owned_rules,
     lint_precisions as precision_rules,
     lint_promotions as promotion_rules,
     lint_scopes as scopes,
     lint_tolerances as tolerance_rules,
 )
+from tools.armada import session
 from tools.forked import forked_map
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2304,7 +2314,15 @@ def compile_pools(module: Module) -> Iterator[Finding]:
 
 CONTRACT_RULES = (contracts, probes, names, imports, calls, authorities, waits, detections, compile_points,
                   pallas_launches, owned_constructs, derivative_contracts, precisions)
-UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile_pools)
+
+
+def logged(module: Module) -> Iterator[Finding]:
+    """SLOP038: an exception or its traceback a log's record keeps (tools/lint_logged.py)."""
+    for line, col, message in logging_rules.logged(module.tree):
+        yield Finding(module.relative, line, col + 1, "SLOP038", message)
+
+
+UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile_pools, logged)
 
 
 def assertions(module: Module) -> Iterator[Finding]:
@@ -2315,12 +2333,21 @@ def assertions(module: Module) -> Iterator[Finding]:
         yield Finding(module.relative, line, col, code, message)
 
 
+def planned(module: Module) -> Iterator[Finding]:
+    """SLOP037: a mark of a test file that CI's plan cannot read from its source (`session.Unplannable`)."""
+    for read in (session.declared_marks, session.marked_setups):
+        try:
+            read(module.relative, module.source)
+        except session.Unplannable as refusal:
+            yield Finding(module.relative, refusal.line, 1, "SLOP037", str(refusal))
+
+
 def check(module: Module, models: ModelIndex | None = None) -> Iterator[Finding]:
     """Every rule that applies to this file, in code order. SLOP010 reads
     `models`, the package's index, or this file's own without one."""
     snapshot = _Snapshot(module)
     rules = (*CONTRACT_RULES, *UNIVERSAL_RULES) if snapshot.is_source else UNIVERSAL_RULES
-    rules = (*rules, assertions) if snapshot.relative.startswith("tests/") else (*rules, patches)
+    rules = (*rules, assertions, planned) if snapshot.relative.startswith("tests/") else (*rules, patches)
     rules = (*rules, tolerances) if snapshot.is_source else (*rules, tolerances, promotions)
     findings = [finding for rule in rules for finding in rule(snapshot)]
     if snapshot.is_source:

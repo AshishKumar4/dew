@@ -199,9 +199,14 @@ class FitPlan:
     local_every: Cadence
     metrics: Sequence[Metric]
     preview: bool
+    """Whether its evaluations draw a preview: `fit`'s ask, where rank zero's tracker receives it."""
     scored_to: str | None = None
     keep_scores: bool = False
     """Rank zero's decision to write artifacts. Only the writer needs the output path."""
+    preview_programs: bool = False
+    """Whether its evaluations' programs are compiled with the preview's (`warmed_ahead`): `fit`'s ask alone,
+    which a tracker only receives, so a run compiled ahead, which holds none, compiles the preview its
+    tracked run draws (row 19793)."""
     best: tuple[Best, ...] = ()
     stop: Plateau | None = None
     pause: tuple[int | None, int | None, int | None] = (None, None, None)
@@ -691,7 +696,7 @@ class FitRun:
     """The stream the start read its first batch from to declare its input (`Trainer._primed_first`): the
     share it reads, the stream, the batch, the stream's position after it and the saved position it was
     restored to (None for its beginning), which the run's prefetcher takes over where it reads from that
-    same position (`Trainer._source_opened`) and any other start closes."""
+    same position (`source_opened`) and any other start closes."""
     resumed: Resumed | None = None
     """The checkpoint step a fresh fit resumes and its data position, read once for its start
     (`Trainer._fit`)."""
@@ -754,10 +759,10 @@ class FitRun:
                       start: Callable[[], _position.Place]) -> None:
         """Note the window of an update a state handed to the fit stands inside (`window_start`,
         `dew.state.update_open`) as the fit admits it: begun at that update's step, in the fit that made the
-        state, whose data this one never read, so its data where this fit's stream starts (`start`), its
-        clocks and a rewinding rollout as they stand. A fit at its cap already, which opens no stream, rolls
-        back to it all the same, its stream's start read only where a save or a branch needs it
-        (`dew._position.Unread`)."""
+        state, whose data this one never read, so its data where this fit's stream starts (`start`,
+        `handed_start`), its clocks and a rewinding rollout as they stand. A fit at its cap already, which
+        opens no stream, rolls back to it all the same, its stream's start read only where a save or a
+        branch needs it (`dew._position.Unread`)."""
         if update_open(state, phase="handed window").attempts:
             assert state.window is not None and state.window.started is not None
             began = local_count(state.window.started.step)
@@ -1908,14 +1913,48 @@ def _rollout_admitted(rollout: Rollout | None) -> Rollout | None:
     return rollout
 
 
-def stream_start(dataset: Loader, partition: DataPartition) -> _position.Read:
-    """Where the training stream of `partition` starts, read from a stream opened and closed on this thread:
-    for a fit that opened none, where a save or a branch needs it (`dew._position.Unread`)."""
-    stream = dataset.train(partition)
-    try:
-        return source_place(stream)
-    finally:
-        closed(stream)
+def source_opened(run: FitRun, dataset: Loader, partition: DataPartition, position: bytes | None
+                  ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
+    """The training stream of `partition` and its first batch, chosen in one round every process enters
+    alike (`agreed`), whichever its own share holds: the stream a start primed (`FitRun.primed`, its batch
+    and the position after it) where it primed this share at `position`, a resumed pool's processes taking
+    it together or none, else one opened afresh, the primed one it does not take closed. Held by `run`
+    (`FitRun.source`) as it is chosen, so the fit's cleanup closes it where a peer's open failed: no
+    process opens alone ahead of the pool's collectives (row 19780)."""
+    primed, run.primed = run.primed, None
+    mine = primed is not None and primed[0] == partition and primed[4] == position
+    if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
+        mine = all(from_every_process(mine))
+
+    def chosen() -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
+        if mine and primed is not None:
+            run.source = primed[1]
+            return primed[1], (primed[2], primed[3])
+        if primed is not None:
+            closed(primed[1])
+        run.source = stream = dataset.train(partition)
+        return stream, None
+
+    return agreed("training stream open", chosen)
+
+
+def handed_start(train: DevicePrefetchIterator | None, dataset: Loader, partition: DataPartition
+                 ) -> Callable[[], _position.Place]:
+    """Where the training stream of `partition` starts for a fit handed a state inside an update
+    (`FitRun.window_handed`), read on every process alike (`agreed`), so a share one process fails to open
+    fails all of them there, none alone before the collectives after it (row 19780): an opened stream's
+    (`train`'s start) at admission; for a fit that opened none, one opened and closed on this thread where a
+    save or a branch needs it (`dew._position.Unread`)."""
+    if train is not None:
+        return functools.partial(agreed, "handed stream start", train.start)
+
+    def read() -> _position.Read:
+        stream = dataset.train(partition)
+        try:
+            return source_place(stream)
+        finally:
+            closed(stream)
+    return lambda: _position.Unread(functools.cache(functools.partial(agreed, "handed stream start", read)))
 
 
 def _rewinder(rollout: Rollout | None) -> Callable[[], None] | None:

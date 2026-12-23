@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -386,15 +387,21 @@ _CHANGED = threading.Condition()
 
 class Behind[T](Future[T]):
     """What work that no step waits on leaves (`behind`): once one waits on it, for its result or its
-    failure, the work's compiles are a step's own (`CompileSlots`)."""
+    failure, the work's compiles are a step's own (`CompileSlots`), as are those of the work it is part of
+    (`within`, held while it runs by that work alone: a program holds its compile for the process, and must
+    not hold with it what a server's work left)."""
 
-    awaited = False
+    def __init__(self, within: "Behind | None" = None) -> None:
+        super().__init__()
+        self.awaited, self.within = False, (lambda: None) if within is None else weakref.ref(within)
 
     def _waited_on(self) -> None:
         if not self.done():
             with _CHANGED:
                 self.awaited = True
                 _CHANGED.notify_all()
+            if (within := self.within()) is not None:
+                within._waited_on()
 
     def result(self, timeout: float | None = None) -> T:
         self._waited_on()
@@ -416,6 +423,11 @@ def behind(leaves: Behind) -> Iterator[None]:
     on (`CompileSlots`)."""
     with _records.scoped(_BEHIND, leaves):
         yield
+
+
+def reserved() -> Behind:
+    """What a program's compile begun here leaves, part of the work behind the steps it is begun in."""
+    return Behind(_BEHIND.get())
 
 
 class CompileSlots:
@@ -846,18 +858,20 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     if not modules:
         raise SettledWritten("a compile of no executable states no program to check its settled reads in")
     (module,) = modules
-    walked = hlo.walk(module)
-    instructions = {each.id: each for computation in walked.computations for each in computation.instructions}
-    within = {each.id: computation.id
-              for computation in walked.computations for each in computation.instructions}
+    if not hlo.states(module, SETTLED):
+        return
+    computations = hlo.computations_held(module)
+    ahead = [(each, places) for computation in computations for each in computation.instructions
+             if each.opcode == "custom-call" and each.custom_call_target == "mosaic_gpu_v2"
+             and (places := dict(each.frontend_attributes.map).get(SETTLED))]
+    instructions = {each.id: each for computation in computations for each in computation.instructions}
+    within = {each.id: computation.id for computation in computations for each in computation.instructions}
     callers: dict[int, list] = {}
     for each in instructions.values():
         for called in each.called_computation_ids:
             callers.setdefault(called, []).append(each)
-    written = ({entry.parameter_number for entry in walked.input_output_alias.entries}
-               | {entry.parameter_number for entry in walked.buffer_donor.entries})
-    entry = walked.entry_computation_id
-    roots = {computation.id: computation.root_id for computation in walked.computations}
+    written, entry = hlo.parameters_written(module), hlo.entry_computation(module)
+    roots = {computation.id: computation.root_id for computation in computations}
 
     def parameter(operand: int) -> int | None:
         # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
@@ -894,11 +908,8 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                 else:
                     return None
 
-    for each in instructions.values():
-        if each.opcode != "custom-call" or each.custom_call_target != "mosaic_gpu_v2":
-            continue
-        declared = dict(each.frontend_attributes.map).get(SETTLED)
-        for place in map(int, declared.split(",") if declared else ()):
+    for each, places in ahead:
+        for place in map(int, places.split(",")):
             source = parameter(each.operand_ids[place])
             if source is None or source in written:
                 how = "computes" if source is None else f"writes over (parameter {source})"

@@ -250,7 +250,7 @@ def inventory(region: terms.Region) -> tuple[list, Mapping[Hashable, int]] | Non
         opaque = [[writer.maybe(term) for term in held.inputs] for held in region.opaque]
         shaped = [[writer.term(term), list(extent)] for term, extent in region.shapes]
     except Unstated as unstated:
-        _log.info("a derivation not keyed: its region holds %s", unstated)
+        _log.info("a derivation not keyed: its region holds %s", str(unstated))
         return None
     return [writer.table, outputs, opaque, shaped,
             [(primitive.name, params) for primitive, params in region.params]], writer.at
@@ -329,7 +329,7 @@ def stored(name: str, region: terms.Region, params_from: int, literals_from: int
         record = record_of(region, params_from, literals_from, shapes_from, encoded)
         written(name, record)
     except (Unstated, OSError, _rime.StoreTornError) as unstated:
-        _log.info("a derivation not stored: %s", unstated)
+        _log.info("a derivation not stored: %s", str(unstated))
         records.record_stored("unstorable")
         return record
     records.record_stored("miss")
@@ -396,7 +396,7 @@ def keep_as_written(name: str) -> None:
     try:
         _write(os.path.join(directory(), AS_WRITTEN, name), "")
     except (OSError, Unstated) as error:
-        _log.info("the body %s left as written not kept: %s", name, error)
+        _log.info("the body %s left as written not kept: %s", name, str(error))
         records.record_stored("unstorable")
         return
     records.record_stored("miss")

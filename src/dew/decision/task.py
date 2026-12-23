@@ -93,7 +93,7 @@ from dew.layout import SegmentBound
 from dew.mesh import batch_axes
 from dew.nn.cross_attention import ContextEncoder
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
-from dew.nn.kernels.options import compiled_together, program
+from dew.nn.kernels.options import answering as program, compiled_together
 from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
 

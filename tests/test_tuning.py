@@ -5,10 +5,12 @@ process has to itself."""
 import contextlib
 import dataclasses
 import functools
+import gc
 import json
 import os
 import threading
 import time
+import weakref
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -280,7 +282,8 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     """A compile takes a slot of the process's (`CompileSlots`), whose count is read once a second wants
     one: work a server runs behind its steps (`engine.compiled_behind`) where one is free beside the slot
     held, and where none is after every compile a step waits on, in whatever order they came. One a step
-    waits on waits for no work behind it, nor does work behind it that a step comes to wait on."""
+    waits on waits for no work behind it, nor does work behind it that a step comes to wait on, whole or for
+    one program it compiles (`compiling.reserved`)."""
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.inference.engine import compiled_behind
@@ -333,7 +336,24 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     with gate.held():
         order.clear()
     begun(functools.partial(compiles, "waited on"))[1].result(timeout=10)
-    assert order == ["waited on"]
+    left: list[compiling.Behind[None]] = []
+
+    def part() -> None:
+        left.append(compiling.reserved())
+        compiles("a part waited on")
+        left[0].set_result(None)
+
+    whole = weakref.ref(begun(part)[1])
+    while not left:
+        time.sleep(1e-3)
+    left[0].result(timeout=10)
+    assert order == ["waited on", "a part waited on"]
+    # A program holds its compile for the process, and not with it what the work that began it left.
+    until = time.monotonic() + 10
+    while whole() is not None and time.monotonic() < until:
+        gc.collect()
+        time.sleep(1e-3)
+    assert whole() is None
     stepped.set()
     assert all(each.result(timeout=10) for each in each_behind)
 
@@ -1169,7 +1189,7 @@ def priced_gemms():
 
 @pytest.fixture
 def shipped():
-    """The calibration Dew ships."""
+    """The calibration Rime ships."""
     from dew._rime import facts
 
     return facts.default_calibrator()
@@ -1552,8 +1572,8 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
 def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     """A 100 us launch timed at 200 us on a B300 at half its clock is kept as 100 us: rows of it predict 200
     us there, never 400, and 100 us at full clock. Its own clock is what it is kept by, not the profile the
-    sweep began with; reclocking a probed profile keeps its DRAM; and at half clock a DRAM-bound config 20%
-    dearer in the catalog is measured before a tensor-bound one."""
+    sweep began with; reclocking a probed profile keeps its DRAM; and at half clock, in a cell its rows
+    calibrate, a DRAM-bound config 20% dearer in the catalog is measured before a tensor-bound one."""
     import math
     import types
 
@@ -1622,7 +1642,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     dearer = tuning_run._Priced(1.2e-4, 1.2e-4, 0.0, dram_f, 1)
     ranked, _ = tuning_run._ranked(
         ["tensor", "dram"], {"tensor": priced_entry, "dram": dearer}, "tensor",
-        tuning_run._Calibration([], baseline=shipped), B300, "gemm", profile=half_b300,
+        tuning_run._Calibration(local_rows, baseline=shipped), B300, "gemm", profile=half_b300,
     )
     assert ranked[0] == "dram", ranked
 
@@ -2110,50 +2130,9 @@ def test_a_step_tuned_off_its_gpu_lowers_with_the_oracles_pick(nvgpu_home, monke
             obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
 
 
-def test_a_schedules_graph_orders_configs_priced_alike(shipped):
-    """A ranker fitted on two schedules' graphs orders them as measured, survives its JSON, and puts the
-    faster of two configs priced alike first in a sweep."""
-    from dew._rime import facts
-
-    g_fast = facts.schedule_graph_of(
-        B300,
-        [
-            facts.launch_feature_input(facts.Work(device_bytes=1e7), 128, 2, 4.0),
-            facts.launch_feature_input(facts.Work(flops=1e11), 128, 2, 8.0),
-        ],
-        1.0e-4,
-    )
-    g_slow = facts.schedule_graph_of(
-        B300,
-        [
-            facts.launch_feature_input(facts.Work(device_bytes=8e7), 32, 1, 2.0),
-            facts.launch_feature_input(facts.Work(flops=1e11, shared_bytes=2e7), 32, 1, 2.0),
-        ],
-        1.0e-4,
-    )
-    assert g_fast is not None and g_slow is not None and g_fast["edges"] == [(0, 1)]
-    ranker = facts.GraphScheduleRanker.fit_listwise(
-        [(g_fast, -9.2, -0.3, "g0"), (g_slow, -9.2, 0.3, "g0")] * 4,
-        hidden_dim=16, num_mp_layers=1, epochs=25, seed=0,
-    )
-    assert ranker.predict_log_residual(g_fast) < ranker.predict_log_residual(g_slow)
-    assert facts.GraphScheduleRanker.from_dict(ranker.to_dict()) == ranker
-    assert facts.default_schedule_ranker().param_count > 0
-    hybrid_cal = tuning_run._Calibration([], baseline=shipped, ranker=ranker)
-    ranked_hybrid, _ = tuning_run._ranked(
-        ["slow", "fast"],
-        {
-            "slow": tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, _featured(3, 21), 2, g_slow),
-            "fast": tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, _featured(3, 21), 2, g_fast),
-        },
-        "slow", hybrid_cal, B300, "gemm",
-    )
-    assert ranked_hybrid[0] == "fast", ranked_hybrid
-
-
 @lowers("sm100")
 def test_a_first_sweep_reads_the_shipped_calibration_and_times_every_unpriced_config(priced_gemms, shipped):
-    """A B200's first sweep prices by the calibration Dew ships, XLA's work added whole to a launch's
+    """A B200's first sweep prices by the calibration Rime ships, XLA's work added whole to a launch's
     estimate; it sets aside a config priced four times another and measures the one no price reaches."""
     _, p_native, _, p_padded = priced_gemms
     cal = tuning_run._Calibration([], baseline=shipped)

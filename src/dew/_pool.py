@@ -64,7 +64,7 @@ def answered(argv: Sequence[str], timeout: float = 60) -> str | None:
     try:
         found = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as failure:
-        _log.debug("%s did not answer: %s", " ".join(argv), failure)
+        _log.debug("%s did not answer: %s", " ".join(argv), str(failure))
         return None
     if found.returncode != 0:
         _log.debug("%s exited %d: %s", " ".join(argv), found.returncode, found.stderr.strip()[-300:])
@@ -156,7 +156,7 @@ def cuda_driver() -> ctypes.CDLL | None:
     try:
         return ctypes.CDLL("libcuda.so.1")
     except OSError as error:  # ctypes' answer for a library the loader does not find
-        _log.debug("no CUDA driver library loads: %s", error)
+        _log.debug("no CUDA driver library loads: %s", str(error))
         return None
 
 

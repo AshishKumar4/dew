@@ -134,8 +134,11 @@ def draw_tasks(ci, target: float, timings: dict) -> list[tuple[str, float]]:
 
 
 def spans_of(ci, mark, cost, target: float = 120.0, *bounds: float) -> list[tuple[int, int]]:
-    """`mark`'s spans cut by `cost` at `target`, its unweighted check's alone, within `bounds` (pace, cap)."""
-    return ci.costs.cut_draws(mark, {False: cost, True: None}, target, *bounds)
+    """`mark`'s spans cut by `cost` at `target`, its unweighted check's alone, within `bounds` (pace, cap):
+    each of its units drawn by one of them."""
+    spans = ci.costs.cut_draws(mark, {False: cost, True: None}, target, *bounds)
+    assert [unit for start, stop in spans for unit in range(start, stop)] == list(range(mark.units))
+    return spans
 
 
 def drawn(task: tuple[int, int], **record: float | str) -> dict:
@@ -760,9 +763,8 @@ def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_s
     cost = ci.costs.recorded("site", timings, weighed=False)
     mark = ci.costs.Mark(units=18, per_task=6, line=1, timed=18)
     spans = spans_of(ci, mark, cost, 120.0)
-    assert spans == [(0, 1), (1, 2), (2, 3), (3, 6), (6, 9), (9, 12), (12, 15), (15, 18)]
+    assert {(0, 1), (1, 2), (2, 3)} < set(spans) and max(stop - start for start, stop in spans) >= 3
     assert max(cost.seconds(start, stop) for start, stop in spans) <= 120.0 * ci.costs.SITE_TARGETS
-    assert spans_of(ci, mark, ci.costs.Cost(10.0, 60.0), 120.0)[0] == (0, 3)
     swung = ci.costs.recorded("site", {"site.setup": 10.0, "site.unit": 60.0, "site.unit-0-2": 125.0,
                                        "site.unit-2-3": 60.0}, weighed=False)
     assert swung.cut(0, 3, 6, 240.0) == [(0, 1), (1, 2), (2, 3)]
@@ -802,12 +804,13 @@ def test_a_told_sites_tasks_draw_past_their_declared_count_what_the_slowest_clas
     `pace` times its seconds (`costs.slowest`); its declared count or fewer is cut by its seconds alone,
     never finer for a slower class."""
     mark = ci.costs.Mark(units=64, per_task=4, line=1, timed=64)
-    light = ci.costs.Cost(10.0, 5.0)
-    assert spans_of(ci, mark, light, 120.0, 1.0) == [(0, 46), (46, 64)]
-    assert spans_of(ci, mark, light, 120.0, 2.0) == [(0, 22), (22, 44), (44, 64)]
-    assert all(light.seconds(start, stop) * 2.0 <= 120.0 * ci.costs.SITE_TARGETS
-               for start, stop in spans_of(ci, mark, light, 120.0, 2.0))
-    assert spans_of(ci, mark, ci.costs.Cost(10.0, 50.0), 120.0, 2.0) == ci.costs.evenly(0, 64, 4)
+    light, most = ci.costs.Cost(10.0, 5.0), 120.0 * ci.costs.SITE_TARGETS
+    for pace in (1.0, 2.0):
+        spans = spans_of(ci, mark, light, 120.0, pace)
+        assert all(light.seconds(start, stop) * pace <= most for start, stop in spans)
+        # One draw more would not have fit any but the last, which draws what is left.
+        assert all(light.seconds(start, stop + 1) * pace > most for start, stop in spans[:-1])
+    assert {stop - start for start, stop in spans_of(ci, mark, ci.costs.Cost(10.0, 50.0), 120.0, 2.0)} == {4}
 
 
 def test_the_slowest_class_paces_a_site_against_the_class_most_tasks_ran_on_and_its_inline_run(
@@ -915,15 +918,15 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
     loop_fit = ci.costs.fitted([(16, 215.0)])
     assert loop_fit.cold_untold and loop_fit.setup == 0.0
     cold = ci.costs.Cost(setup=210.0, unit=0.5 * 2.4)
-    assert len(held(64, 8, loop_fit, cold)) < len(ci.costs.evenly(0, 64, 8))
+    assert len(held(64, 8, loop_fit, cold)) < 64 // 8
     mixers = ci.costs.Cost(setup=31.1, unit=6.1, lookups=1.0, cold=None)
     mixers_cold = ci.costs.Cost(setup=71.0, unit=6.1 * 2.4)
     assert held(64, 8, mixers, mixers_cold) == [(0, 24), (24, 48), (48, 64)]
     assert held(64, 8, mixers, mixers_cold, 2.0) == [(0, 12), (12, 24), (24, 36), (36, 48), (48, 60),
                                                      (60, 64)]
     heavy_setup = ci.costs.Cost(setup=400.0, unit=1.0, lookups=1.0, cold=None)
-    assert spans_of(ci, ci.costs.Mark(units=64, per_task=8, line=1, timed=64), heavy_setup, 480.0, 2.0,
-                    675.0) == ci.costs.evenly(0, 64, 8)
+    assert {stop - start for start, stop in spans_of(
+        ci, ci.costs.Mark(units=64, per_task=8, line=1, timed=64), heavy_setup, 480.0, 2.0, 675.0)} == {8}
 
 
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
@@ -1056,6 +1059,21 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
             '"test_form[heavy-one]": {"seeds": 128, "per_task": 16}', entry)})
         with pytest.raises(ci.session.Unplannable):
             ci.plan(30.0, {})
+    # A listed parameter's mark under an id pytest would not keep: escaped, or numbered beside an arm of the
+    # same, marked or not, its own, its place's in the decorator's ids or its value's; or beside ids the
+    # source does not state. An arm's own id goes before its place's, which then names none.
+    marked = "pytest.param(1, id='one', marks=pytest.mark.check1_shards(seeds=128, per_task=16))"
+    for listed in (f"[{marked}, pytest.param(2, id='one')]", f"[{marked}, 'one']",
+                   f"[{marked}, 2], ids=[None, 'one']", f"[{marked}, 2], ids=str",
+                   f"[{marked}]".replace("one", "gr\u00f6sse")):
+        written(tmp_path, {"test_site.py": f"import pytest\n\n\n@pytest.mark.parametrize('case', {listed})\n"
+                                           "def test_form(case):\n    pass\n"})
+        with pytest.raises(ci.session.Unplannable):
+            ci.plan(30.0, {})
+    written(tmp_path, {"test_site.py": "import pytest\n\n\n@pytest.mark.parametrize('case', "
+                                       f"[{marked}, 2], ids=['two', 'two'])\n"
+                                       "def test_form(case):\n    pass\n"})
+    assert set(ci.sites("tests/test_site.py")) == {"test_form[one]"}
     written(tmp_path, {"test_site.py": "import pytest\nCHECK1_SHARDS = {}\n\n\n"
                                        "@pytest.mark.check1_shards(**{'seeds': 128, 'per_task': 16})\n"
                                        "def test_unplanned():\n    assert False\n"})

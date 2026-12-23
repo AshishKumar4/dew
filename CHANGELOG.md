@@ -40,6 +40,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
   steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
   three.
+- A restarted server, scorer or generation task traces and rewrites no program it ran before, nor the draw a
+  checkpoint's load is checked against: the compilation cache keeps each as JAX exports it, beside its
+  executable, for the same Dew, packages, device and settings. Programs that hold your own code are traced by
+  each process, as before. JAX writes an export with `flatbuffers`, which Dew now requires.
 - A prompt whose admitting step is not compiled yet waits in its slot while that step compiles behind, and the
   rows beside it draw on. They waited out the compile.
 - `Server.draft_price` times the server's own steps, and asks for an idle server. It read XLA's cost analysis,

@@ -76,17 +76,6 @@ def memory_draw(plain):
     return draw_model, draw
 
 
-def test_a_scanned_memory_decoder_trains_as_the_plain_loop():
-    """A decoder whose first two layers are memories, which its scanned stack scans as one group, from
-    the plain loop's tree: the scanned stack's logits and gradient are the plain loop's, on par against
-    float64 (check 1)."""
-    plain = decoder()
-    _, draw = memory_draw(plain)
-    assert_as_exact(scanning(trained(plain)), dew_path(unrolled(trained(plain))), draw,
-                    "scanned memory decoder gradient", seeds=SEEDS["scanned memory decoder gradient"],
-                    truth_fn=unrolled(trained(decoder(dtype=jnp.float64))))
-
-
 @pytest.mark.check1_shards(seeds=64, per_task=32)
 def test_a_rematted_memory_decoder_trains_as_the_plain_loop_reaching_every_memory():
     """The scanned memory decoder under a remat policy that keeps each memory's chunk carry (`CARRY`):

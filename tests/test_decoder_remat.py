@@ -179,13 +179,14 @@ def committed(step):
     pytest.param("sparse", False, id="sparse-False"),
     pytest.param("shared", False, id="shared-False"),
     pytest.param("shared", True, id="shared-True", marks=pytest.mark.check1_shards(
-        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128))])
+        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128)),
+    pytest.param("mla", True, id="mla-True", marks=pytest.mark.check1_shards(seeds=512, per_task=128))])
 def test_recomputed_blocks_train_the_same_model(shape, scan):
     """`assert_recomputed_blocks_train_the_same_model` over the blocks that went red in CI (Nov 6 to Dec 3)
-    or a ledger row cites (the plain shared block: rows 5425, 5617) but the scanned AltUp and latent-attention
-    ones, whose sized seeds run as map tasks of their own
-    (`test_a_recomputed_scanned_altup_block_trains_the_same_model`,
-    `test_a_recomputed_scanned_latent_attention_block_trains_the_same_model`)."""
+    or a ledger row cites (the plain shared block: rows 5425, 5617), among them the one scanned
+    latent-attention block recomputed whole, its 512 sized seeds drawn in map tasks of 128 (row 12444: 109 s
+    in one task on armada), but the scanned AltUp one, whose sized seeds run as a test of their own
+    (`test_a_recomputed_scanned_altup_block_trains_the_same_model`)."""
     assert_recomputed_blocks_train_the_same_model(shape, scan=scan)
 
 
@@ -194,13 +195,6 @@ def test_a_recomputed_scanned_altup_block_trains_the_same_model():
     """`assert_recomputed_blocks_train_the_same_model` over the scanned AltUp block, its step's 128 sized
     seeds drawn in map tasks of 32 (ledger 3827: 141 s in one task)."""
     assert_recomputed_blocks_train_the_same_model("altup", scan=True)
-
-
-@pytest.mark.check1_shards(seeds=512, per_task=128)
-def test_a_recomputed_scanned_latent_attention_block_trains_the_same_model():
-    """`assert_recomputed_blocks_train_the_same_model` over the scanned latent-attention block, its step's
-    512 sized seeds drawn in map tasks of 128 (row 12444: 109 s in one task on armada, 125 s in CI)."""
-    assert_recomputed_blocks_train_the_same_model("mla", scan=True)
 
 
 def assert_recomputed_blocks_train_the_same_model(shape, *, scan):

@@ -2,14 +2,18 @@
 and its batch, a student stepped once and saved as a run, and a trainer's update held to its
 objective's gradient by check 1 (`moved_weights`, `applied`, `objective_gradient`)."""
 
+import dataclasses
 import functools
+import shutil
 from collections.abc import Mapping
+from pathlib import Path
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 from flax import linen as nn
 from model_support import moved
 from recorded_inputs import normals
@@ -305,6 +309,57 @@ def source_objective(source):
                                       unconditional_prob=0.0, ema_decay=None, steps=2)
 
 
+def precision():
+    """The default model record at float32 on the XLA kernel."""
+    from dew.config.diffusion import DiffusionRunConfig
+
+    return DiffusionRunConfig().model.with_fields(dtype="float32")
+
+
+def pipeline_run(directory: Path, size: int):
+    """A run that fine-tunes the pipeline published at `directory` on squares of `size`: its own transformer
+    under its own text conditioning, two steps, nothing dropped or averaged."""
+    from dew.config import ObjectiveConfig
+    from dew.config.diffusion import DiffusionRunConfig
+    from dew.objectives.diffusion import DiffusionObjective
+    from dew.sampling import Euler
+
+    return DiffusionRunConfig(
+        pretrained=str(directory), preset=None, model=precision(), val_metrics=(),
+        data=images_of("tfds://oxford_flowers102", size),
+        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None,
+                                                    steps=2, unconditional_prob=0.0, ema_decay=None)))
+
+
+def value(objective, params, batch) -> float:
+    """The objective's loss on `batch` at a fixed key, one compiled program as a run's step compiles it:
+    run op by op, a pipeline's loss compiled each of its thousand operations apart (row 3984). Two
+    objectives that trace one program score alike, bit for bit."""
+    from dew.objectives import Step
+
+    def scored(tree, rows):
+        loss, _ = objective.loss(tree, rows, Step(jnp.asarray(0), jax.random.PRNGKey(5), None))
+        return loss.total / loss.mass
+    return float(objective.program("source verification loss", scored)(params, batch))
+
+
+def assert_rebuilds_without_weights(run, size: int, variables, batch, scored: float, directory: Path) -> None:
+    """`run` (`pipeline_run`) rebuilds over `variables` from its pipeline's metadata alone, a copy with every
+    weight file deleted: the rebuilt objective scores `batch` at `scored`, exactly; and the pipeline bound to
+    them over that copy, which has no weight headers to export through, refuses its save, nothing written."""
+    from dew.interop.pretrained import PretrainedPipeline, load_diffusion_source
+
+    metadata, refused = directory / "metadata", directory / "refused"
+    shutil.copytree(run.pretrained, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
+    rebuilt = dataclasses.replace(run, pretrained=str(metadata)).build(variables=variables)
+    assert value(rebuilt, variables, batch) == scored
+    pipeline = load_diffusion_source(str(metadata), dtype="float32", size=(size, size), variables=variables)
+    assert isinstance(pipeline, PretrainedPipeline)
+    with pytest.raises(ValueError):
+        pipeline.save(refused)
+    assert not refused.exists()
+
+
 def trained_step(objective, batch, checkpoints=None):
     """One SGD step of a published source's `objective` over `batch` through the public trainer, at a
     fixed key: the loss falls, the transformer's output projection moves, and the loaded encoders and
@@ -466,6 +521,32 @@ def assert_export_recomputes(forward, reader, draw, label: str) -> None:
 
     assert_as_exact(as_given(lambda *inputs: np.asarray(forward(*inputs))), as_given(reader(wide=False)),
                     draw, label, seeds=EXPORT_SEEDS, truth_fn=as_given(reader(wide=True)))
+
+
+def assert_trained_exports(loaded, objective, batch, directory, *, forward, call, draw, label: str):
+    """A published source `loaded` trains a step through its `objective` over `batch` and resumes
+    (`trained_step`); its export (under `directory`) reloads to the trained model, every leaf of it and its
+    sample's geometry; and Diffusers' own classes read the export, every component cleanly, the pipeline
+    whole, and its denoiser (`call(model, tensor, *inputs)`, as `diffusers_consumer.denoiser` takes it)
+    recomputing the trained `forward(variables, *inputs)` over what the seeds `draw`. Returns the state the
+    step began at and the one it left."""
+    from dew.checkpoints import Checkpoints
+    from dew.interop.pretrained import Pretrained, PretrainedPipeline
+
+    initial, state = trained_step(objective, batch, Checkpoints(str(directory / "run")))
+    export = directory / "export"
+    loaded.save(export, variables=state.variables)
+    again = Pretrained.load(str(export), dtype="float32")
+    assert isinstance(again, PretrainedPipeline)
+    assert again.model == loaded.model and again.inputs.sample.shape == loaded.inputs.sample.shape
+    jax.tree.map(np.testing.assert_array_equal, again.variables, state.variables)
+    # Read last: it restores the transformers names Diffusers' pipeline modules read.
+    from tools import diffusers_consumer as consumer
+
+    consumer.assert_components_load(export)
+    assert_export_recomputes(jax.jit(functools.partial(forward, state.variables)),
+                             lambda wide: consumer.denoiser(export, call, wide=wide), draw, label)
+    return initial, state
 
 
 class RowsRead:

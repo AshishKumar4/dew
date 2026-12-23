@@ -31,7 +31,7 @@ from dew.inference.tasks import InItsForm, SavedRun, SavedRunTask, saved_compone
 from dew.inputs import InputSpec, encode_conditions, unit_range
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.inputs import RowPlan, generation_signature, host_rows, local_rows, mesh_of, request_key
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import answering as program
 from dew.nn.programs import on_host
 from dew.objectives.base import OMITTED, Omitted
 from dew.registry import dtype_name, resolve_dtype

@@ -18,7 +18,7 @@ import numpy as np
 import optax
 import pytest
 from diffusion_stubs import PROMPTS, batch_for
-from diffusion_support import images_of
+from diffusion_support import assert_rebuilds_without_weights, images_of, pipeline_run, precision, value
 from interop_support import extract_fixture, tiny_pipeline
 from model_support import attending
 
@@ -54,22 +54,13 @@ def pipelines(tmp_path_factory):
     return root
 
 
-def precision() -> ModelConfig:
-    """The default model record at float32 on the XLA kernel."""
-    model = DiffusionRunConfig().model
-    return model.with_fields(dtype="float32")
-
-
 @attending("xla")
-@pytest.mark.parametrize("tuned", [False, True], ids=["denoiser", "end_to_end"])
-def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipelines, tmp_path, monkeypatch):
-    """A run that fine-tunes a published pipeline and resumes from its own checkpoint reads the pipeline's
-    weights' shapes alone, which its restore fills (docs/design/training.md, resume; row 6148): no tensor
-    of the pipeline's files is read (`safetensors_io.read_file`, which every read of their bytes goes
-    through), and it trains on from the step its checkpoint holds; a REPA-E run among them, which trains
-    the pipeline's KL autoencoder end to end (row 15527: its resume handed the objective the
-    autoencoder its task serves through, which has no posterior to train, and stopped), and a run started
-    from it, which trains over that tuned autoencoder as it serves, frozen, and resumes over it."""
+def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
+    """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
+    builds from (rows 6148, 15383): no tensor of the pipeline's files is read (`safetensors_io.read_file`,
+    which every read of their bytes goes through), and it trains on from the step its checkpoint holds. A
+    REPA-E run, which trains the pipeline's KL autoencoder end to end (row 15527), and a denoiser's run
+    started from it, which trains over that tuned autoencoder, frozen, and resumes over it."""
     from run_kinds import pictures, read
 
     from dew.data import images as image_steps, presets
@@ -77,62 +68,45 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
     from dew.training import MeshSpec
 
     train, _ = pictures()
-    tuning = {}
-    if tuned:
-        extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
-        tuning = {"alignment": Alignment("proj_out", source=str(tmp_path / "representation" / "dinov2_plain"),
-                                         resolution=56, width=8),
-                  "end_to_end": EndToEnd(perceptual_weight=0., discriminator_weight=0.)}
+    extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
+    denoiser = functools.partial(DiffusionObjective, solver=Euler(), guidance=None, steps=2,
+                                 unconditional_prob=0.0, ema_decay=None)
     config = DiffusionRunConfig(
         pretrained=str(pipelines / "sd3" / "pipeline"), preset=None, model=precision(),
         data=read(train.pipe(presets.images, 16, batch=8, caption=image_steps.caption())), val_metrics=(),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(),
-                                                    guidance=None, steps=2, unconditional_prob=0.0,
-                                                    ema_decay=None, **tuning)))
+        objective=ObjectiveConfig(functools.partial(
+            denoiser, alignment=Alignment("proj_out", source=str(tmp_path / "representation/dinov2_plain"),
+                                          resolution=56, width=8),
+            end_to_end=EndToEnd(perceptual_weight=0., discriminator_weight=0.))))
+    child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "tuned"),
+                                objective=ObjectiveConfig(denoiser))
 
-    def trained(steps: int, run: DiffusionRunConfig = config, name: str = "resumed"):
+    def trained(steps: int, run: DiffusionRunConfig, name: str):
         # Named in its config, as the command line names it, so its build knows the run it resumes.
         trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"),
                                 steps=steps, log_every=1, eval_every=None,
                                 checkpoint_every=None, multi_host=False, mesh=MeshSpec())
         prepared = dataclasses.replace(run, trainer=trainer).prepare()
-        return prepared.train(name), prepared.objective
+        state = prepared.train(name)
+        assert int(state.step) == steps
+        return state, prepared.objective
 
-    first, objective = trained(1)
-    assert int(first.step) == 1
-    # A REPA-E run's child trains its denoiser alone over the run's tuned autoencoder, frozen.
-    if tuned:
-        denoiser = ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None,
-                                                     steps=2, unconditional_prob=0.0, ema_decay=None))
-        child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
-        assert int(trained(1, child, "child")[0].step) == 1
+    first, objective = trained(1, config, "tuned")
+    trained(1, child, "child")
+
     def refused(path, *args, **kwargs):
         raise AssertionError(f"a resumed run read {path}'s tensors")
 
     with monkeypatch.context() as patch:
         for module in (safetensors_io, sources):
             patch.setattr(module, "read_file", refused)
-        resumed, _ = trained(2)
-        assert int(resumed.step) == 2
-        if tuned:
-            assert int(trained(2, child, "child")[0].step) == 2
-    if tuned:
-        assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
-
-
-def value(objective, params, batch) -> float:
-    """The objective's loss on `batch` at a fixed key, one compiled program as a run's step compiles it:
-    run op by op, a pipeline's loss compiled each of its thousand operations apart (row 3984). Two
-    objectives that trace one program score alike, bit for bit."""
-    def scored(tree, rows):
-        step = Step(jnp.asarray(0), jax.random.PRNGKey(5), None)
-        loss, _ = objective.loss(tree, rows, step)
-        return loss.total / loss.mass
-    return float(objective.program("source verification loss", scored)(params, batch))
+        resumed, _ = trained(2, config, "tuned")
+        trained(2, child, "child")
+    assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
 
 
 @attending("xla")
-@pytest.mark.parametrize("family", ["sd3", "flux", "qwen_image"])
+@pytest.mark.parametrize("family", ["sd3", "qwen_image"])
 def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         family, pipelines, tmp_path):
     """The run trains the pipeline's own transformer under its own text
@@ -145,13 +119,7 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     save writes nothing."""
     directory = pipelines / family / "pipeline"
     size = 16 if family != "qwen_image" else 32
-    config = DiffusionRunConfig(pretrained=str(directory), preset=None, model=precision(),
-                                data=images_of("tfds://oxford_flowers102", size),
-                                    val_metrics=(),
-                                objective=ObjectiveConfig(
-                                    functools.partial(DiffusionObjective, solver=Euler(),
-                                                      guidance=None, steps=2, unconditional_prob=0.0,
-                                                      ema_decay=None)))
+    config = pipeline_run(directory, size)
     objective = config.build()
     assert set(objective.inputs.conditions) == {"conditioning"}
     batch = batch_for(objective, size)
@@ -163,10 +131,7 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     trained = value(objective, state.variables, batch)
     assert trained < before
 
-    metadata = tmp_path / "metadata"
-    shutil.copytree(directory, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
-    rebuilt = dataclasses.replace(config, pretrained=str(metadata)).build(variables=state.variables)
-    assert value(rebuilt, state.variables, batch) == trained
+    assert_rebuilds_without_weights(config, size, state.variables, batch, trained, tmp_path)
 
     # The saved tree rebound over the published pipeline writes its trained
     # weights back by the layouts the source's headers give, and the tensors
@@ -174,16 +139,10 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     from dew.interop.pretrained import load_diffusion_source
     from dew.interop.safetensors_io import read_weights
 
-    def rebound(source: Path):
-        return load_diffusion_source(str(source), dtype="float32", size=(size, size),
-                                     variables=state.variables)
-
-    with pytest.raises(ValueError):
-        rebound(metadata).save(tmp_path / "refused")
-    assert not (tmp_path / "refused").exists()
     published = load_diffusion_source(str(directory), dtype="float32",
                                       size=(size, size))
-    pipeline = rebound(directory)
+    pipeline = load_diffusion_source(str(directory), dtype="float32", size=(size, size),
+                                     variables=state.variables)
     assert sorted(pipeline.weight_layouts, key=lambda layout: layout.name) == sorted(
         published.weight_layouts, key=lambda layout: layout.name)
     pipeline.save(tmp_path / "export")

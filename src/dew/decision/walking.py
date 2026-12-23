@@ -30,7 +30,7 @@ from dew.decision.questions import KINDS
 from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
-from dew.nn.kernels.options import calls_staged, compiling_together, program
+from dew.nn.kernels.options import answering as program, calls_staged, compiling_together
 from dew.nn.pass_rules import residual_reads
 from dew.nn.protocols import Looped, WalksInPieces
 from dew.nn.sharding import prefix_whole

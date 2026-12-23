@@ -20,8 +20,7 @@ rows from the sharding the layout gives the layer's input, and the all-to-all op
 the compiled training step's program holds.
 
 After training, `dew.inference.serving.Server` generates greedy continuations of eight
-prompts on the same mesh, with the model's own dispatch. (`dew.sampling.generate` refuses
-the exchange dispatch until jax-ml/jax#40907 is fixed.)
+prompts on the same mesh, with the model's own dispatch.
 
 Writes OUT/moe-mesh.json with every step's traffic, and OUT/moe-mesh.svg, an animation
 with a frame every `snapshot_every` steps and a last frame that routes the generated text.

@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from decision_support import brief_joint_row
 from model_support import TINY_DECODER, attending, model_draw
 from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
@@ -73,7 +74,7 @@ class _Damped(CausalTransformer):
 
 ARMS = {
     "labels": (PACKED, CausalTransformer, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
-    "joint": (SegmentLayout.joint_row(max_len=1536), CausalTransformer,
+    "joint": (brief_joint_row(max_len=1024), CausalTransformer,
               lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "driven": (PACKED, _Damped, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
     "context": (SegmentLayout.joint_row(max_len=1536, segments=(Text("STATE:\n"), State(),
@@ -182,7 +183,7 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
     those two passes' read so (check 1 against them in float64), each draw's threshold in the widest gap
     between its rows' least sure answers, the rows of a packed window stopping apart and a pass's windows
     padded by repeats."""
-    requests = _requests()
+    requests = _requests(8)
     looped, once = _held_tasks(arm, jnp.float32)
     rows = [row for laid in looped.rows(requests) for row in laid]
     assert len(rows) == len(requests)

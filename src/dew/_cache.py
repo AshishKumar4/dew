@@ -196,13 +196,13 @@ def read_kept(path: Path) -> JSON | None:
     try:
         held = path.read_bytes()
     except OSError as unopened:
-        _log.debug("no record kept at %s to read (%s)", path, unopened)
+        _log.debug("no record kept at %s to read (%s)", path, str(unopened))
         return None
     try:
         # Decoding and parsing alike: a `UnicodeDecodeError` is a `ValueError`.
         return json.loads(held.decode())
     except ValueError as unread:
-        _log.warning("the record kept at %s is unreadable (%s): it is made again", path, unread)
+        _log.warning("the record kept at %s is unreadable (%s): it is made again", path, str(unread))
         return None
 
 
@@ -216,7 +216,7 @@ def keep(path: Path, record: JSON, what: str, *, once: bool = False) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         (written_once if once else write_atomically)(path, json.dumps(record, sort_keys=True))
     except OSError as refused:
-        _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, refused)
+        _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, str(refused))
 
 
 _LOCAL_CACHE_LIMIT: int | None = None
@@ -461,7 +461,8 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
         try:
             return read() // 100
         except Exception as refused:
-            _log.debug("a CUDA library does not load, so a compile writes none of its state: %s", refused)
+            _log.debug("a CUDA library does not load, so a compile writes none of its state: %s",
+                       str(refused))
             return None
 
     return (("cublas", loaded(cuda_versions.cublas_get_version)),
@@ -1071,24 +1072,24 @@ class Carried:
                 stack.enter_context(_named_state(name)(value))
             yield
 
-    def traced(self) -> "Carried":
+    def traced(self, *apart) -> "Carried":
         """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
         contexts but the judge's certification (`KERNEL_JUDGED`) and a library's sentinel (`UNPORTABLE`),
         its process's own: what a program's
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
-        process states alike, no cache's location or logging setting."""
-        names = _traced_names()
+        process states alike, no cache's location or logging setting; nor the contexts `apart`."""
+        names = _traced_names(*apart)
         return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes)
 
 
-def _traced_names() -> frozenset[str]:
-    """The names (`_named_states`) of the states a program's trace reads (`Carried.traced`)."""
+def _traced_names(*apart) -> frozenset[str]:
+    """The names (`_named_states`) of the states a program's trace reads (`Carried.traced`), but `apart`'s."""
     from jax._src import config
 
     return frozenset({*config.trace_context_names(),
                       *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
                         if context not in RECORDING and context is not KERNEL_JUDGED
-                        and context not in UNPORTABLE)})
+                        and context not in UNPORTABLE and context not in apart)})
 
 
 def carried() -> Carried:

@@ -409,12 +409,12 @@ def _removed(tree: Path) -> None:
     try:
         named = os.lstat(tree)
     except OSError as gone:
-        log.warning("could not read %s of a save's discarded tree: %s", tree, gone)
+        log.warning("could not read %s of a save's discarded tree: %s", tree, str(gone))
         return
     try:
         holding = _hold(tree, named, log)
     except OSError as unopened:
-        log.warning("could not read %s of a save's discarded tree: %s", tree, unopened)
+        log.warning("could not read %s of a save's discarded tree: %s", tree, str(unopened))
         return
     if holding is None:
         return
@@ -427,7 +427,7 @@ def _removed(tree: Path) -> None:
         _rmdir_held(None, os.fspath(tree), named, log)
     except OSError as left:
         # A save's own leftover, named for whoever clears it; the save's outcome is its own.
-        log.warning("could not remove a save's discarded tree %s: %s", tree, left)
+        log.warning("could not remove a save's discarded tree %s: %s", tree, str(left))
     finally:
         os.close(root)
 
@@ -447,7 +447,7 @@ def _removed_by_path(tree: Path, log: logging.Logger) -> None:
                 return
             except OSError as again:
                 failure = again
-        log.warning("could not remove %s of a save's discarded tree: %s", path, failure)
+        log.warning("could not remove %s of a save's discarded tree: %s", path, str(failure))
 
     shutil.rmtree(tree, onexc=left)
 
@@ -483,7 +483,7 @@ def _emptied(root: int, log: logging.Logger) -> None:
                     os.unlink(name, dir_fd=folder)
                     continue
             except OSError as left:
-                log.warning("could not remove %s from a save's discarded tree: %s", name, left)
+                log.warning("could not remove %s from a save's discarded tree: %s", name, str(left))
                 continue
             try:
                 holding = _hold(name, found, log, folder)
@@ -493,10 +493,10 @@ def _emptied(root: int, log: logging.Logger) -> None:
                     # `O_PATH`: an empty one removed by its name, as the entry it was read as (row 14088).
                     _rmdir_held(folder, name, found, log)
                 else:
-                    log.warning("could not remove %s from a save's discarded tree: %s", name, refused)
+                    log.warning("could not remove %s from a save's discarded tree: %s", name, str(refused))
                 continue
             except OSError as left:
-                log.warning("could not remove %s from a save's discarded tree: %s", name, left)
+                log.warning("could not remove %s from a save's discarded tree: %s", name, str(left))
                 continue
             if holding is None:
                 continue
@@ -565,7 +565,7 @@ def _listed(folder: int, log: logging.Logger) -> Iterator[str]:
     try:
         return iter(os.listdir(folder))
     except OSError as unread:
-        log.warning("could not read a folder of a save's discarded tree: %s", unread)
+        log.warning("could not read a folder of a save's discarded tree: %s", str(unread))
         return iter(())
 
 
@@ -580,7 +580,7 @@ def _rmdir_held(folder: int | None, name: str, held: os.stat_result, log: loggin
             raise FileExistsError(errno.EEXIST, "another entry took its name while it was removed", name)
         os.rmdir(name, dir_fd=folder)
     except OSError as left:
-        log.warning("could not remove %s from a save's discarded tree: %s", name, left)
+        log.warning("could not remove %s from a save's discarded tree: %s", name, str(left))
 
 
 def _opened(folder: int, log: logging.Logger) -> None:
@@ -592,7 +592,7 @@ def _opened(folder: int, log: logging.Logger) -> None:
         if held.st_uid == os.geteuid() and held.st_mode & 0o700 != 0o700:
             os.fchmod(folder, 0o700)
     except OSError as kept:
-        log.warning("could not open a folder of a save's discarded tree to its owner: %s", kept)
+        log.warning("could not open a folder of a save's discarded tree to its owner: %s", str(kept))
 
 
 def _granted(staging: Path, directory: Path, held_at: os.stat_result | None, made: int, grpid: bool | None,
@@ -705,7 +705,7 @@ def _keeps_folder_group(parent: Path) -> bool | None:
             except OSError as refused:
                 # A maker whose rights give no other group (root without CAP_CHOWN, or in a namespace
                 # mapping none): no answer read, which a commit refuses where it decides a group.
-                logging.getLogger(__name__).info("no group probe of %s: %s", parent, refused)
+                logging.getLogger(__name__).info("no group probe of %s: %s", parent, str(refused))
                 return None
         inner = probe / "inner"
         inner.mkdir()

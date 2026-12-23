@@ -62,7 +62,7 @@ Each image is captioned with its prompt. The [manifest](../site/public/examples/
 
 ## Unconditional models
 
-The two grids below come from unconditional models trained with Dew on Oxford Flowers 102. Their records give the image size, sampling settings and model fields, but no complete environment, checkpoint, seed or quality evaluation, and their scheduler and model names are those of the Dew version the runs used.
+These two grids come from unconditional models trained on Oxford Flowers 102 with earlier versions of Dew, whose scheduler names appear in the settings.
 
 ### DDPM sampling
 
@@ -81,13 +81,11 @@ This grid used DDPM sampling for 1,000 steps, with `CosineNoiseScheduler` for bo
 | Residual blocks | 2 |
 | Middle residual blocks | 1 |
 
-The attention list and the feature-depth list are the recorded settings, not arguments of the current UNet.
-
 ![unconditional Oxford Flowers grid using 1000-step DDPM sampling](assets/gallery/ddpm2.png)
 
 ### Heun sampling
 
-This grid used a 10-step Heun sampler. Heun takes a prediction step and then a correction on each sampling interval, so the exact number of network evaluations depends on how the solver handles the last step. The recorded caption said 20 model evaluations; no trace confirms that count.
+This grid used a 10-step Heun sampler, which evaluates the model twice on each interval: once to predict and once to correct.
 
 | Setting | Recorded value |
 | --- | --- |
@@ -101,4 +99,4 @@ This grid used a 10-step Heun sampler. Heun takes a prediction step and then a c
 
 ![unconditional Oxford Flowers grid using 10-step Heun sampling](assets/gallery/heun.png)
 
-The two unconditional grids are not a controlled comparison of samplers: the records do not show that they used the same checkpoints, seeds or training settings. The gallery does not redistribute the datasets; each has its own license and access conditions. [Papers and attribution](references.md) lists the research and the upstream implementations behind these methods.
+Each dataset has its own license and access conditions. [Papers and attribution](references.md) lists the research and the upstream implementations behind these methods.

@@ -329,6 +329,16 @@ def interpreted_target() -> GpuTarget:
         INTERPRETED_GENERATION)
 
 
+def target_key() -> str:
+    """What a trace here derives its launches for, as a key across processes states it: a GPU's facts, this
+    process's or an assumed one's, by their digest; any other backend by its name."""
+    import jax
+
+    if assumption() is not None or jax.default_backend() == "gpu":
+        return gpu_target()._rime_handle.semantic_key()
+    return jax.default_backend()
+
+
 def gpu_target(identifier: str | None = None) -> GpuTarget:
     """The target for a generation, reported device kind or case-insensitive lab alias.
 

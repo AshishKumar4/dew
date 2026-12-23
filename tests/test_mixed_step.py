@@ -445,7 +445,8 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
     which it keeps two: its rows run that kernel as their own decode call does, once a layer whatever they
     feed, a block's state folded from its tokens' steps as it commits, beside the pieces' prefill; and the
     step's logits, every state it leaves and the next step's logits are check 1's against the separate
-    calls, the truth those calls in float64. Its rows ran the portable recurrence a token at a time."""
+    calls, the truth those calls in float64: each kind writes its state by its own rule, its single token's
+    as well as its block's (row 19836)."""
     from arm_forms import dew_path
     from model_support import float64_twin
     from reference_error import assert_as_exact

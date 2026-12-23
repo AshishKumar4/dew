@@ -818,7 +818,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
             # code may refuse sizes it was never written for (a shape JAX's ops reject, an index past one).
             closed, region = _traced(tile.declaration, tile.names, shapes, tile.context, tile.traces)
         except (TypeError, ValueError, IndexError) as untraced:
-            _log.info("a class's canonical sizes do not trace, derived at its own: %s", untraced)
+            _log.info("a class's canonical sizes do not trace, derived at its own: %s", str(untraced))
             return None
         there = dataclasses.replace(tile, shapes=shapes, closed=closed, region=region, began=began, facts={})
         traced_there = _shape_of(there, parts)
@@ -834,7 +834,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
     try:
         return stored.record_of(made.region, *there.traced, _encoded(made))
     except stored.Unstated as unstated:
-        _log.info("a class's forms not bound past its canonical sizes: %s", unstated)
+        _log.info("a class's forms not bound past its canonical sizes: %s", str(unstated))
         return None
 
 
@@ -851,7 +851,7 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
         try:
             fresh = stored.record_of(made.region, *own.traced, _encoded(made))
         except stored.Unstated as unstated:
-            _log.info("a class's tables not held to a derivation's: %s", unstated)
+            _log.info("a class's tables not held to a derivation's: %s", str(unstated))
             return
     bound = [stored.encoded_parameter(primitive, _resized(values, back))
              for primitive, values in map(stored.parameter, record["params"])]

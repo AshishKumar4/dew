@@ -62,6 +62,12 @@ class Clocked:
 UNCLOCKED = Clocked()
 
 
+WARP_PRODUCT_ROWS = 16
+"""The rows of a warp's tensor-core product (`mma.sync`'s `m16`, at every operand dtype: PTX ISA, Warp
+Level Matrix Multiply-Accumulate), which every CUDA target from sm80 issues (`Architecture.issuers`): the
+fewest rows a product's launch walks a tile of."""
+
+
 @functools.cache
 def architecture(generation: str) -> Architecture | None:
     """Strict instruction-family lookup from Rust `rime-facts` (never guesses unknown future SMs)."""

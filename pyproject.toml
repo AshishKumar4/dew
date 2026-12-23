@@ -110,6 +110,9 @@ dependencies = [
     # the protobuf its executable serializes; grain and orbax-checkpoint already
     # depend on it.
     "protobuf>=5.26",
+    # dew.nn.kernels.restarts keeps each program a server ran as jax.export serializes it, with flatbuffers,
+    # which JAX declares for no install.
+    "flatbuffers>=25.12.19",
     # dew.nn.kernels.tuning: every Pallas launch is a tokamax Op, whose config
     # is measured per GPU model and shape. 0.0.13 and 0.0.14 pin
     # typeguard==2.13.3, which tyro excludes. Dew's build, 0.0.15.post1
@@ -199,8 +202,7 @@ test = [
     "ruff==0.14.3",
     # tools/check.sh's duplicate-code gate (tools/duplicates.py) and its red fixture run this pylint.
     "pylint==4.1.3",
-    # The legacy decoder graph test deserializes jax.export; JAX does not
-    # declare flatbuffers. This version wrote the committed export fixture.
+    # This version wrote the committed export fixture, which the legacy decoder graph test deserializes.
     "flatbuffers==25.12.19",
     "pytest-xdist",
     # tools/armada/ci.py reads a pytest stalled past its deadline from outside it, every thread's Python
@@ -526,7 +528,7 @@ version = {attr = "dew._version.__version__"}
 
 [tool.setuptools.package-data]
 # algebra/derived: the derivations a built package ships (tools/derived_catalogue.py), none in the tree.
-dew = ["py.typed", "telemetry/xla_protos.binpb", "algebra/derived/*.json", "_rime/residual_calibrator.json.gz", "_rime/schedule_ranker.json.gz", "lineage.json"]
+dew = ["py.typed", "telemetry/xla_protos.binpb", "algebra/derived/*.json", "lineage.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

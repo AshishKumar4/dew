@@ -200,16 +200,16 @@ class Wide(CharTable):
         return super().from_pretrained(checkpoint, **{"features": 128, **settings})
 
 
-def configured(tokens: int = 12, *, trained: bool = False) -> DecisionObjective:
+def configured() -> DecisionObjective:
     """A decision over the tiny Llama whose context is encoded by a configured encoder (`CharTable`, a
     character table of 16 features) in place of the backbone's own, read by fresh cross-attention before
     layer 0 at that width, its windows packing rows as a decision's do."""
 
-    table = CharTable.from_pretrained(tokens=tokens, features=16)
+    table = CharTable.from_pretrained(tokens=12, features=16)
     source = Pretrained.load(LLAMA, dtype="float32")
-    blocks = CrossAttention((0,), tokens, context_features=16)
+    blocks = CrossAttention((0,), 12, context_features=16)
     return DecisionObjective(source.with_cross_attention(blocks, key=0), tokenizer=ByteTokenizer(),
-                             specials=SPECIALS, context_encoder=table, context_trained=trained)
+                             specials=SPECIALS, context_encoder=table)
 
 
 @attending("reference")
@@ -348,25 +348,6 @@ def test_a_backbones_own_context_pass_takes_no_gradient_where_only_its_cross_att
         assert any(np.any(np.asarray(leaf) != 0) for leaf in jax.tree.leaves(gradient)) is not frozen
 
 
-@attending("reference")
-def test_a_trained_configured_context_encoder_is_parameters_a_step_moves():
-    """A configured context encoder trained (`context_trained=True`) is parameters a step moves, none of it
-    held frozen; held frozen (`FROZEN`), as by default, a step leaves it as drawn
-    (`test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly`). They trained always,
-    their Adam state beside them (theme 22's review)."""
-    from dew.batch import FROZEN
-
-    objective = configured(trained=True)
-    data = decision_rows(examples(), 8, objective=objective.data())
-    drawn = objective.model.context.encoder.params
-    # Two steps: the cross-attention's gate opens from zero on the first, so the second reaches the encoder.
-    state = Trainer(objective, optax.adam(1e-1), key=0).fit(data, steps=2, log_every=1)
-    held = state.variables["params"]["context"]
-    assert any(bool(np.any(np.asarray(after) != np.asarray(before)))
-               for after, before in zip(jax.tree.leaves(held), jax.tree.leaves(drawn), strict=True))
-    assert "context" not in state.variables.get(FROZEN, {})
-
-
 def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(tmp_path):
     """A decision run's context's text encoder (`CrossContext.text`) builds in the run's compute dtype, as a
     diffusion run's text condition is, a pretrained tower (`clip_text`) among them, and trains a step with it
@@ -409,13 +390,11 @@ def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(
 
 
 def test_a_run_from_a_saved_run_holds_its_configured_encoders_weights_frozen_or_trained(tmp_path):
-    """A run started from a saved run whose task configured a context encoder (`--pretrained <run>`,
-    `PretrainedDecision.context`) starts from that run's encoder weights, which its training moved from the
-    encoder's checkpoint, and holds them as it says: frozen (`FROZEN`) by default, trained (`params`) under
-    `--context-text-trained`, which such a start takes without `--context-text`; a run whose start carries
-    none refuses it. The started tree is read after a step at a learning rate of zero, which moves no
-    weight. A run from a release could not train its encoder, and the cell that stood for it read a tree's
-    structure alone (train 1003's review, F1)."""
+    """A configured context encoder trained (`context_text_trained`) is parameters a step moves, none of it
+    held frozen; and a run started from a saved run whose task configured one (`--pretrained <run>`,
+    `PretrainedDecision.context`) starts from that run's encoder weights, read after a step at a learning
+    rate of zero, and holds them frozen (`FROZEN`) by default, or trained (`params`) under
+    `--context-text-trained`, which a run whose start carries none refuses."""
     from run_kinds import decision, trained
     from test_text_encoders import TINY
 
@@ -433,6 +412,7 @@ def test_a_run_from_a_saved_run_holds_its_configured_encoders_weights_frozen_or_
     held = jax.tree.leaves(state.variables["params"]["context"])
     checkpoint = jax.tree.leaves(text.build(dtype="float32").encoder.params)
     assert any(np.any(np.asarray(one) != np.asarray(two)) for one, two in zip(held, checkpoint, strict=True))
+    assert "context" not in state.variables.get(FROZEN, {})
     start = dataclasses.replace(decision(tmp_path, drawn=False), pretrained=str(tmp_path / "runs" / "first"),
                                 source=SourceOptions(step="latest"), calibrate=False,
                                 optim=OptimConfig(lr=0.0))
