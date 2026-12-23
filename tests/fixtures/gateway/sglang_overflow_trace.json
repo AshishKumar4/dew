@@ -1,1 +1,0 @@
-{"prompt_token_ids":[],"completion_token_ids":[],"logprobs":null,"finish_reason":null,"weight_version":null,"timestamp":1790133169.4416225,"latency_ms":23.324636999973336,"raw_response":{"object":"error","message":"The input (8222 tokens) is longer than the model's context length (4096 tokens)."}}

@@ -784,8 +784,17 @@ def table_copies(opt_state, table) -> list:
             if tuple(parameter_path(path))[-(len(table) - 1):] == table[1:]]
 
 
+HOST_TABLE_SEEDS: dict[tuple[str, int], int] = {("adamw", 1): 32, ("muon", 1): 128, ("adamw", 2): 8}
+"""Each host-table case's declared seeds for check 1 (`layouts_agree`), by optimizer and window: the most
+`seeds_for` sized paired (`dew_fn`, the host arm) on armada's CPUs and on GitHub's AMD runners. The host run
+sums a duplicated row's gradient in another order than the device run (one scatter of the window's rows
+against the device's per-shard scatters and their all-reduce), and three updates carry that rounding into the
+hyper-connections' few-valued leaves, whose paired draws spread past what the default eight draws, extended
+to forty, resolve on AMD's arithmetic (row 19627)."""
+
+
 @pytest.mark.mesh
-@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
+@pytest.mark.parametrize("spec, accumulation", list(HOST_TABLE_SEEDS))
 def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
         spec, accumulation):
     """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
@@ -839,7 +848,7 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         return unflatten_dict({**held, table[1:]: np.asarray(held[table[1:]])[:168]}), copies
 
     layouts_agree(run, lambda seed: (np.int32(seed),), f"three {spec} updates of a host table, a window of "
-                  f"{accumulation}", "host", "device")
+                  f"{accumulation}", "host", "device", seeds=HOST_TABLE_SEEDS[spec, accumulation])
     hosted = last["host"]
     copies = [flatten_dict(hosted.variables)[table], *table_copies(hosted.opt_state, table)]
     assert len(copies) >= 3, copies
@@ -1109,16 +1118,20 @@ def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device
 def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_rows(dtype):
     """A tied decoder whose token table is held as its rows' codes (`quantization.coded_tables` over
     `embed_tokens`), on the device and in host memory, computing in float32 or bfloat16: its logits, its
-    output table's over its final states (`head_table`, which the chunked loss scores) and those logits'
-    pullback to the states on par from float64 (check 1) with the decoder's over the decoded table, the rows
-    decoded where the product reads them (`TokenEmbedding.contracted`; row 19592: the tied head sliced the
-    codes' holder as a table); a bf16 head's logits its product's rounding to bf16, as the decoded table's
-    are (`precision.bf16_product`; row 19623: its rows' scales multiplied that rounding, off bf16's grid)."""
+    output table's over its final states (`head_table`, which the chunked loss scores), those logits'
+    pullback to the states and a few labels' logits (`label_logits`, the table's columns) on par from
+    float64 (check 1) with the decoder's over the decoded table, the rows decoded where the product reads
+    them (`TokenEmbedding.contracted`; row 19592: the tied head sliced the codes' holder as a table); a bf16
+    head's logits its product's rounding to bf16, as the decoded table's are (`precision.bf16_product`; row
+    19623: its rows' scales multiplied that rounding, off bf16's grid). The labels' read decodes their rows
+    alone: no value of the table's shape is formed or brought from the host (row 19631: the head decoded the
+    whole table, every row of a host one crossing, before taking a label's columns)."""
     from arm_arithmetic import widened
     from arm_forms import dew_path
     from flax.traverse_util import flatten_dict, unflatten_dict
 
-    from dew.nn.protocols import head_table
+    from dew.nn import programs
+    from dew.nn.protocols import head_table, label_logits
     from dew.quantization import coded_tables
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
@@ -1132,11 +1145,13 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
         lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
         coded["quantization"])}
 
-    def scores(model, variables, tokens, cotangent) -> tuple[jax.Array, jax.Array, jax.Array]:
+    labels = ((3, 17), (5, 29))
+
+    def scores(model, variables, tokens, cotangent) -> tuple[jax.Array, ...]:
         hidden = model.apply(variables, tokens, method="hidden_states")
         logits, pullback = jax.vjp(head_table(model, variables).logits, hidden)
         (states,) = pullback(cotangent.astype(logits.dtype))
-        return model.apply(variables, tokens), logits, states
+        return model.apply(variables, tokens), logits, states, label_logits(model, variables, hidden, labels)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -1151,7 +1166,12 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
 
     run = jax.jit(functools.partial(scores, model))
     truth = jax.jit(functools.partial(scores, float64_twin(model), widened(decoded)))
+    hidden = jax.ShapeDtypeStruct((2, 6, 16), jnp.dtype(dtype or jnp.float32))
     for where, placed in (("device", coded), ("pinned_host", hosted)):
+        read = jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden)
+        whole = [eq.primitive.name for eq in programs.equations(read.jaxpr) for out in eq.outvars
+                 if isinstance(out.aval, ShapedArray) and out.aval.shape == held.shape]
+        assert not whole, (where, whole)
         assert_as_exact(lambda *drawn, placed=placed: run(placed, *drawn),
                         dew_path(lambda *drawn: run(decoded, *drawn)), draw,
                         f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,

@@ -42,19 +42,6 @@ judges Dew's arm against a reference of its own), on armada's CPU (mc-sizing at 
 where a second sizing of a site read more (the accumulated primal update: 256 at 0aed05577, eg-sized2)."""
 
 
-def spectral(grid: np.ndarray, x: np.ndarray, derivative: int) -> np.ndarray:
-    """Eq. 5 (derivative 0) or Eq. 8 (derivative 1) of beignet in NumPy at `grid`'s own dtype: Re of the
-    sum over the signed FFT modes k of the grid's DFT over its size, times (2 pi i k)^derivative and
-    exp(2 pi i k x), [points, channels]."""
-    size = grid.shape[0]
-    spectrum = np.fft.fft(grid, axis=0) / size
-    complex_type = np.complex64 if grid.dtype == np.float32 else np.complex128
-    modes = (np.fft.fftfreq(size, 1 / size)).astype(grid.dtype)
-    factor = (2j * np.pi * modes) ** derivative
-    phases = np.exp(2j * np.pi * modes[:, None] * x[None, :]).astype(complex_type)
-    return np.einsum("kc,kn->nc", (spectrum * factor[:, None]).astype(complex_type), phases).real
-
-
 class Line(nn.Module):
     """A linear map of `features` inputs to one output, with a bias where `bias`, its weights stored in
     `param_dtype`."""
@@ -162,5 +149,3 @@ def test_a_run_that_names_gauss_newton_and_sets_no_rate_takes_its_whole_damped_s
     x, y = draw(0)
     state = config.train(LeastSquares(features), Pipeline(Memory({"x": x, "y": y})).batch(rows), name="run")
     assert int(state.updates) == 1 and solves_equations(state.opt_state)
-
-

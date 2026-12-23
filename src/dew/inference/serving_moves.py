@@ -5,8 +5,6 @@ movers take, and the copies its prefix cache's pages and row states make off the
 
 from __future__ import annotations
 
-import contextlib
-import functools
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -14,15 +12,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Variables
-from dew.collective import collective_host
 from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
-from dew.distributed.regions import Region, held_where_placed, joined, regions
+from dew.distributed.regions import moved
 from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Entry, Kind, PrefixStore
+from dew.inference.serving_kernel import Held
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
@@ -108,86 +105,6 @@ def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], t
         devices = math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis]))
         held[axis] = -(-rows // devices) * devices
     return tuple(held)
-
-
-def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
-             phase: str) -> T:
-    """`tree` placed by `sharding`, one for every leaf or each leaf's, in the default layout, which a program
-    compiled for no other reads (a server lays its own weights out for its steps,
-    `dew.inference.serving_kernel.parameter_formats`); a leaf that lies so already as it is. Within one
-    process's devices JAX moves it (`jax.device_put`). Between meshes over several processes each process
-    makes its shards of those it holds, where every one holds all it needs (`regions.held_where_placed`),
-    nothing sent between them; else the leaf is gathered to every process's host (`collective_host`, every
-    process calling it) and its shards made of it. JAX moves some such arrays directly (matching shard layouts
-    over a supported transport); the gather serves every placement until a two-slice witness qualifies that
-    arm."""
-    leaves, structure = jax.tree.flatten(tree)
-    targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
-    # A leaf placed as its target is, in the default layout, stays as it is: none of it moves, nor is gathered
-    # to every host. Every process finds the same, its leaves' global placements its peers'.
-    moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if _reordered(leaf.format.layout) or not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
-    if not moving:
-        return tree
-    placed, direct, crossing = list(leaves), [], []
-    for index in moving:
-        leaf, target = leaves[index], targets[index]
-        # Read off the whole placements, so every process that moves the leaf takes the same way.
-        alone = _within_one_process(leaf.sharding, target)
-        if not alone and not held_where_placed(leaf.sharding, leaf.shape, target, leaf.shape):
-            crossing.append(index)
-        elif _reordered(leaf.format.layout):
-            # A copy between devices keeps the layout its source lies in: the default one is made first, a
-            # leaf at a time, each gone once it has arrived.
-            plain = jax.device_put(leaf, Format(None, leaf.sharding))
-            placed[index] = jax.block_until_ready(
-                jax.device_put(plain, target) if alone else _placed_here(plain, target))
-        elif alone:
-            direct.append(index)
-        else:
-            placed[index] = _placed_here(leaf, target)
-    arrived = jax.device_put([leaves[index] for index in direct], [targets[index] for index in direct])
-    for index, leaf in zip(direct, arrived, strict=True):
-        placed[index] = leaf
-    if crossing:
-        # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under; a process's own
-        # arrays lie on none.
-        held = [leaves[index] for index in crossing]
-        meshes = [leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding)
-                  and isinstance(leaf.sharding.mesh, Mesh)]
-        with jax.set_mesh(meshes[0]) if meshes else contextlib.nullcontext():
-            home = collective_host(held, phase=phase)
-        for index, value in zip(crossing, home, strict=True):
-            placed[index] = jax.make_array_from_callback(value.shape, targets[index],
-                                                         lambda part, value=value: value[part])
-    return jax.tree.unflatten(structure, placed)
-
-
-@functools.cache
-def _within_one_process(*placements: Sharding) -> bool:
-    """Whether one process's devices hold every one of `placements`."""
-    return len({device.process_index for placement in placements for device in placement.device_set}) == 1
-
-
-def _reordered(layout: Layout | None) -> bool:
-    """Whether an array of `layout` lies with its axes in another order than their own."""
-    return layout is not None and layout.major_to_minor != tuple(range(len(layout.major_to_minor)))
-
-
-def _placed_here(leaf: jax.Array, target: Sharding) -> jax.Array:
-    """`leaf` placed by `target`, each of this process's shards copied from the device that holds that part
-    of it, or joined on the host from the parts its devices hold (`regions.held_where_placed`)."""
-    lies, there = regions(leaf.sharding, leaf.shape), regions(target, leaf.shape)
-    held = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
-    parts: dict[Region, jax.Array | np.ndarray] = {**held}
-    placed = []
-    for device in target.addressable_devices_indices_map(leaf.shape):
-        region = there[device]
-        if region not in parts:
-            parts[region] = joined(held, region, leaf.dtype)
-        placed.append(jax.device_put(parts[region], make_single_device_sharding(
-            device, memory_kind=target.memory_kind)))
-    return jax.make_array_from_single_device_arrays(leaf.shape, target, placed, dtype=leaf.dtype)
 
 
 def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
@@ -299,7 +216,6 @@ def abstract(tree):
                                                           sharding=getattr(leaf, "sharding", None)), tree)
 
 
-def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[tuple[int, int]]:
-    """The steps every process has compiled, of what each says it has: the slots and tokens one reads and
-    feeds a row."""
-    return set.intersection(*({(slots, tokens) for slots, tokens in held} for held in compiled))
+def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[Held]:
+    """The steps every process has compiled, of what each says it has (`Held`)."""
+    return set.intersection(*({Held(*step) for step in held} for held in compiled))

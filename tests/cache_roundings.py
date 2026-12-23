@@ -14,6 +14,7 @@ other value itself."""
 
 import contextlib
 import functools
+import threading
 from collections.abc import Sequence
 
 import jax
@@ -113,16 +114,18 @@ def traced(decided: dict | None = None):
     server constructed inside, runs inside: its traces are keyed apart (`CAPTURED`). Its decoders run their
     stacks a layer at a time (`generation.chosen(layer_scan="plain")`): a scanned run's layers write under
     the run's one module path, which no report or decision would tell apart."""
-    writing: list[tuple[KVStore, jax.Array, jax.Array, list[str]]] = []
+    # Each thread's own: a server traces a step behind the ones it runs (`Programs.call_ahead`).
+    writing = threading.local()
     quantize, write, write_tokens = kv_cache.quantize, KVStore.write, KVStore.write_tokens
 
     @contextlib.contextmanager
     def placed(store: KVStore, rows: jax.Array, positions: jax.Array):
-        writing.append((store, rows, positions, [payload for payload, _ in store.payloads]))
+        outer, writing.now = getattr(writing, "now", None), (
+            store, rows, positions, [payload for payload, _ in store.payloads])
         try:
             yield
         finally:
-            writing.pop()
+            writing.now = outer
 
     def written(store: KVStore, key, value, positions) -> None:
         rows = jnp.broadcast_to(jnp.arange(positions.shape[0])[:, None], positions.shape)
@@ -136,7 +139,7 @@ def traced(decided: dict | None = None):
 
     def rounded(values, dtype):
         # The store's payloads round in its order (`KVStore.payloads`): its keys', then its values'.
-        store, rows, positions, payloads = writing[-1]
+        store, rows, positions, payloads = writing.now
         name = "/".join((*store.module.path, payloads.pop(0)))
         if decided is None:
             codes, scales = quantize(values, dtype)

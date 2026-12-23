@@ -374,9 +374,10 @@ class Profiler:
 
     def start(self) -> Self:
         global _active
+        busy_error = getattr(jax.profiler, "ProfilerBusyError", RuntimeError)
         with _lifecycle:
             if _active is not None:
-                raise RuntimeError("A Dew profile is already running in this process")
+                raise busy_error("A Dew profile is already running in this process")
             _active = self
             self._phase = "starting"
         session: jax.profiler.ProfileSession | None = None

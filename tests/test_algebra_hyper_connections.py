@@ -571,6 +571,53 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
     assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
 
 
+@pytest.mark.parametrize("residual", [False, True], ids=["summed alone", "a residual added, then summed"])
+def test_a_seams_reverse_summed_over_its_parts_hooks_each_parts_tile_alone(residual):
+    """A pre-norm seam (`norm_swiglu.stream_rms_norm`, interpreted as an H100 runs it) over a token's eight
+    copies of a stream (`[tokens, 8, hidden]`, a broadcast's), differentiated through its compile point
+    (`dew.jit`), its stream's cotangent (a residual cotangent added or not) summed over the eight, the
+    broadcast's transpose: a seam's reverse takes a hook on a row's own cotangent alone, never one taking
+    every part at once (`Realization.hooked_parts`, a collapsed norm's), so the sum runs after its launch,
+    the residual a side of its hook laid by the rows, and the step computes as written (`jax.jit`), bit for
+    bit."""
+    from test_norm_swiglu import fused_seam
+
+    import dew
+    from dew.nn.kernels import formed_rows, norm_swiglu, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    tokens, parts, hidden = 4, 8, 256
+    seam = fused_seam(1e-6, bf16, offset=True, after_cast=False)
+
+    def step(x, branch, scale, cotangent):
+        outputs, pull = jax.vjp(lambda x: seam(x, branch, scale), x)
+        (dx,) = pull(outputs)
+        if residual:
+            dx = (dx.astype(f32) + cotangent.astype(f32)).astype(bf16)
+        return jnp.sum(dx, axis=-2)
+
+    keys = jax.random.split(jax.random.key(19614), 4)
+    streams = (tokens, parts, hidden)
+    operands = (jnp.broadcast_to(jax.random.normal(keys[0], (tokens, 1, hidden)), streams).astype(bf16),
+                jax.random.normal(keys[1], streams).astype(bf16),
+                0.7 + 0.2 * jax.random.normal(keys[2], (hidden,)),
+                jax.random.normal(keys[3], streams).astype(bf16))
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    hooks = [getattr(cotangent, "source", cotangent) for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward)
+             and (cotangent := each.arguments.arguments.get("cotangent")) is not None]
+    stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
+              for kind in each.arguments.arguments.get("stored_as", ())]
+    assert not [hook for hook in hooks if hook.parted], hooks
+    assert not [kind for kind in stored if isinstance(kind, formed_rows.Tile) and kind.reduced], stored
+    if residual:
+        assert {len(hook.sides) for hook in hooks} == {1}, hooks
+    assert_equal(hooked, written)
+
+
 def _dot_gated_read(hc: int, dtype):
     """Plain `dot_general` up-projection feeding `hyper_connections._gated_read` at `dtype`."""
     from dew.nn import hyper_connections

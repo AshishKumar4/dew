@@ -270,6 +270,9 @@ class Row:
     ones its step writes (`Server._tables`)."""
     seat: int = 0
     """The row's place in its server's seating order: a full pool preempts the row seated last first."""
+    slot: int = -1
+    """The slot the row is seated in, which a server moves it down from as rows below it end
+    (`Server._compacted`)."""
     cut: int | None = None
     """The tokens its next piece holds at most where its devices have room for no more as this step is sized
     (`Server._sized`); None where the server's `chunk` alone bounds it, as at every later step until its own

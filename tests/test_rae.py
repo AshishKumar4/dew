@@ -21,25 +21,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import dtype_arms, extract_fixture, fixture_arrays
+from interop_support import dtype_arms, extract_fixture
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
-from dew.interop.autoencoders.rae import load_dinov2, load_rae
+from dew.interop.autoencoders.rae import load_dinov2
 from dew.interop.diffusion import component_tensors
 
 ROOT = Path(__file__).resolve().parents[1]
-VARIANTS = ("dinov2", "siglip2", "mae")
 
 
 @pytest.fixture(scope="module")
 def source(tmp_path_factory):
     return extract_fixture(ROOT / "tests/fixtures/rae.tar.xz", tmp_path_factory.mktemp("rae"))
-
-
-@pytest.fixture(scope="module", params=VARIANTS)
-def variant(request, source):
-    directory = source / request.param
-    return directory, load_rae(directory), fixture_arrays(directory / "reference.npz")
 
 
 PLAIN_SEEDS = 8
@@ -97,5 +90,3 @@ def test_the_plain_dinov2_matches_transformers(source, tmp_path):
     first = jnp.moveaxis(jnp.asarray(draw(0)[0]), 1, -1)
     np.testing.assert_array_equal(rebound.clone(input_size=112).apply({"params": supplied}, first),
                                   module.apply({"params": params}, first))
-
-

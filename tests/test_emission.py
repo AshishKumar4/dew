@@ -37,19 +37,6 @@ _SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
 _TILE = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
 
-def _operations(work: Work) -> float:
-    return work.operations
-
-
-def _walked(work):
-    """A walk its data decides the trips of, each step marked and doing `work` to the row."""
-    def step(index, row):
-        mosaic.step_index(index)
-        return work(row)
-
-    return lambda row, trips: lax.fori_loop(0, trips, step, row)
-
-
 def _emitted(fn, *args) -> emitted.Emitted:
     """`fn` counted as each of two warpgroups along `wg` runs it."""
     return emission.emitted(jax.make_jaxpr(fn, axis_env=[("wg", 2)])(*args), 2, "wg")
@@ -136,11 +123,6 @@ def test_a_fused_product_rounds_its_accumulator_without_changing_storage():
         work = _emitted(primitive, _ROW).roles[0].fixed
         assert work == _emitted(kernel, _ROW).roles[0].fixed
         assert (work.integer_operations > 0) == ((exponent, mantissa) != (8, 23))
-
-
-def _converted(row, index):
-    mosaic.step_index(index)
-    return row.astype(jnp.bfloat16).astype(jnp.float32)
 
 
 SCALAR_PREDICATES = [

@@ -1,16 +1,5 @@
-"""The Frechet distance, FID and the InceptionV3 weights it reads.
-
-The Frechet distance itself is checked against closed forms that need no
-weights and against pytorch-fid's on its own statistics. The end-to-end
-InceptionV3 path downloads the FID checkpoint and is network-marked: it is
-held to pytorch-fid's features and distance on the published weights
-(tests/fixtures/inception/pytorch_fid_reference.npz, written by
-tools/pytorch_fid_reference.py). The offline case reads the drawn
-sixteenth-width extractor committed under tests/fixtures/inception. The
-weights loader reads arrays alone, by a pinned digest.
-"""
-
-from pathlib import Path
+"""FID on the published InceptionV3 weights: far smaller between halves of real data than against noise. It
+downloads the weights and the images, so it is network-marked."""
 
 import jax
 import numpy as np
@@ -23,20 +12,7 @@ from dew.eval import FID
 FLOWERS = "datasets/nkirschi/oxford-flowers@a37b1891609c0376fa81eced756e7863e1bd873b"
 """Oxford Flowers 102 as published Parquet on the Hub, at a pinned commit."""
 
-PYTORCH_FID = Path(__file__).resolve().parent / "fixtures" / "inception" / "pytorch_fid_reference.npz"
 
-
-def pytorch_fid_reference():
-    """pytorch-fid 0.3.0's features and FID on its published weights, written by
-    tools/pytorch_fid_reference.py: set "a" at 64x64 (upsampled to 299) and
-    set "b" scored at 400x400 (downsampled), with the arrays both sides read."""
-    reference = np.load(PYTORCH_FID)
-    upscale = int(reference["upscale_b"])
-    scored_b = np.repeat(np.repeat(reference["images_b"], upscale, axis=1), upscale, axis=2)
-    return reference, reference["images_a"], scored_b
-
-
-# pytorch-fid's BasicConv2d leaves by the names jax-fid's pickle gives them.
 @pytest.mark.network
 def test_fid_is_far_smaller_between_halves_of_real_data_than_against_noise():
     """The calibration the metric exists for: two disjoint halves of the same

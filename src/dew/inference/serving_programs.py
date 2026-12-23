@@ -14,7 +14,9 @@ import dataclasses
 import functools
 import itertools
 import logging
+import statistics
 import threading
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 
@@ -40,6 +42,7 @@ from dew.inference.serving_kernel import (
     Call,
     Dispatched,
     Formats,
+    Held,
     Placement,
     PoolPrograms,
     Slots,
@@ -48,9 +51,11 @@ from dew.inference.serving_kernel import (
     contiguous_paths,
     decode_programs,
     entry_programs,
+    filling_program,
     grown_program,
     joined,
     lending_program,
+    move_program,
     opened,
     page_programs,
     page_shapes,
@@ -59,12 +64,11 @@ from dew.inference.serving_kernel import (
     state_programs,
     state_shapes,
     state_shardings,
-    step_cost,
     table_program,
 )
 from dew.inference.serving_keys import key_data, no_rows, row_keys
 from dew.inference.serving_moves import held_by_all, keyed_on, local_groups, row_groups
-from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, next_size, placed_after
+from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_times, next_size, placed_after
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
 from dew.inference.serving_sizes import StepSizes
 from dew.mesh import batch_axes
@@ -137,14 +141,17 @@ class Programs:
         pool grows to it (`prepare`)."""
         self.ahead: tuple[int, threading.Thread, Future[PoolPrograms]] | None = None
         """The size compiling behind the steps, its thread and what it settles (`compile_ahead`)."""
-        self.behind: tuple[tuple[AdmittedSize | None, tuple[int, int]], Future[None]] | None = None
+        self.behind: tuple[tuple[AdmittedSize | None, Held], Future[None]] | None = None
         """The step compiling behind the others, by an admitting one's size, None for a decoding one, and
-        what it reads and feeds a row; and what it settles (`call_ahead`)."""
-        self._uncompiled: set[tuple[AdmittedSize | None, tuple[int, int]]] = set()
+        what it reads and runs; and what it settles (`call_ahead`)."""
+        self._uncompiled: set[tuple[AdmittedSize | None, Held]] = set()
         """The steps that did not compile behind the others."""
         self.agreed_ready = False
         """Whether every process held a larger pool's programs ready as the last step agreed
         (`larger_ready`)."""
+        self.narrowest = sizes.group
+        """The fewest rows of a group that a decoding step every process has compiled runs, as the last step
+        agreed: rows move down for one that is there (`Server._compacted`)."""
         self.extent = 0
         """The most slots a row held once the last call ran, on any process."""
         self._stream = f"serving-pool-ahead/{next(_POOLED_SERVERS)}" if self.pooled else None
@@ -240,16 +247,21 @@ class Programs:
         with self.context():
             return self._shaped_apart(admission, size)[0]
 
-    def admitting_calls(self, sizes: Mapping[AdmittedSize, Iterable[tuple[int, int]]]) -> list[Call]:
-        """The admitting steps of `sizes`: of each the one that reads every slot of its rows and feeds the
-        plan's whole block, then those that read and feed them what `sizes` gives it."""
+    def admitting_calls(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> list[Call]:
+        """The admitting steps of `sizes`: of each the `StepSizes.whole` one, then those that read and run
+        what `sizes` gives it."""
         shapes = {size: self._admission_shapes(size) for size in sizes}
-        whole = self.sizes.capacity, self.sizes.block
+        whole = self.sizes.whole
         return [Call(self.sizes.admitting(size, held), shapes[size], size)
                 for size, fewer in sizes.items() for held in (whole, *sorted({*fewer} - {whole}))]
 
-    def decoding_call(self, held: tuple[int, int]) -> Call:
-        """The decoding step that reads and feeds each row `held` (`StepSizes.read_to`), as a call."""
+    def _call(self, size: AdmittedSize | None, held: Held) -> Call:
+        """The admitting step of `size`, or the decoding one where None, that reads and runs `held`."""
+        return (self.decoding_call(held) if size is None else
+                Call(self.sizes.admitting(size, held), self._admission_shapes(size), size))
+
+    def decoding_call(self, held: Held) -> Call:
+        """The decoding step that reads and runs `held` (`StepSizes.read_to`), as a call."""
         return Call(self.sizes.decoding(held), None)
 
     def shapes(self, model: nn.Module, weights: Variables) -> Slots:
@@ -354,21 +366,24 @@ class Programs:
             over.lent.executable(*self._lending(size, admission), *over.state, admission.slots,
                                  admission.tables)
         executable, _ = step.prepared(*self._arguments(over, call))
-        held = placement.reach or self.sizes.capacity, placement.width or self.sizes.block
+        held = Held(*(own or every for own, every in zip(
+            (placement.reach, placement.width, placement.rows), self.sizes.whole, strict=True)))
+        if held.rows < self.sizes.group:
+            self._compile_moved(over)
         if size is not None:
             over.admits.setdefault(size, set()).add(held)
         elif not placement.counted:
             over.decodes.add(held)
         return executable
 
-    def _forgone(self, size: AdmittedSize | None, held: tuple[int, int]) -> None:
+    def _forgone(self, size: AdmittedSize | None, held: Held) -> None:
         """Keep no program of the step that did not compile behind the others on some process, the decoding
-        one or the admitting one of `size` that reads and feeds a row `held`, and try it there no more."""
+        one or the admitting one of `size` that reads and runs `held`, and try it there no more."""
         self._uncompiled.add((size, held))
         compiled = self.over.decodes if size is None else self.over.admits.get(size, set())
         if held in compiled:
             compiled.discard(held)
-            call = (self.decoding_call(held) if size is None else self.admitting_calls({size: (held,)})[1])
+            call = self._call(size, held)
             step = self.over.taken(call.placement, call.admission)
             assert isinstance(step, Dispatched)
             step.dropped(*self._arguments(self.over, call))
@@ -421,6 +436,21 @@ class Programs:
         made = self._mover_programs(over.formats)
         for name, arguments in self._mover_calls(*over.state).items():
             over.movers[name] = compiled_for(made[name], *arguments)
+        self._compile_moved(over)
+
+    def _compile_moved(self, over: PoolPrograms) -> None:
+        """Compile the program that moves rows down over `over`'s pool (`Server._compacted`), at most half of
+        each group's, once: with the first of its steps that runs fewer rows than all (`compiled`), as none
+        moves before, or before the first move of a repeatable server's (`moved`)."""
+        if "moved" not in over.movers:
+            places = jax.ShapeDtypeStruct((self.groups, max(1, self.sizes.group // 2)), jnp.int32)
+            over.movers["moved"] = compiled_for(move_program(over.formats), *over.state, places, places)
+
+    def moved(self, resident: Slots, carried: Slots, sources: np.ndarray, targets: np.ndarray
+              ) -> tuple[Slots, Slots]:
+        """The state with each group's rows at `sources` moved to `targets` (`Server._compacted`)."""
+        self._compile_moved(self.over)
+        return self.over.movers["moved"](resident, carried, sources, targets)
 
     def _compiled_over(self, part: int, calls: Iterable[Call],
                        smaller: Mapping[int, PoolPrograms]) -> PoolPrograms:
@@ -446,13 +476,14 @@ class Programs:
                             self.slots, self.sizes.capacity, self.rows.placement.plan, self.prng, self.types,
                             self.groups, joined(*held.state))
 
-    def prepare(self, sizes: Mapping[AdmittedSize, Iterable[tuple[int, int]]]) -> None:
+    def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
         """Compile the decoding step at every reach and width a row takes and the admitting steps of `sizes`
-        (`admitting_calls`), over every size the pool grows to, with the moves between them."""
+        (`admitting_calls`), each over every row, over every size the pool grows to, with the moves between
+        them."""
         admitting = self.admitting_calls(sizes)
         with self.context():
-            calls = [*(self.decoding_call((slots, fed)) for slots in self.sizes.buckets()
-                       for fed in self.sizes.widths()), *admitting]
+            calls = [*(self.decoding_call(Held(slots, fed, self.sizes.group))
+                       for slots in self.sizes.buckets() for fed in self.sizes.widths()), *admitting]
             self.compile(self.over, calls)
             if not isinstance(self.rows, PagedRows):
                 return
@@ -524,22 +555,35 @@ class Programs:
             over.placed[size] = tuple(terms)
         return over.placed[size]
 
-    def fitting(self, candidates: Sequence[AdmittedSize]
-                 ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]]]:
+    def fitting(self, candidates: Sequence[AdmittedSize], beside: Sequence[Mapping] = ()
+                ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]], AdmittedSize | None]:
         """The most rows of `candidates`, one step's admission at each count it could take, the most first,
         that the devices have room for now, compiling those worth it (`next_size`), None where they have
         none for one row; and what is known of the sizes like them (`_fits`), nothing where some process's
-        devices state no memory, which takes every row."""
-        alike, whole = {size[2:] for size in candidates}, (self.sizes.capacity, self.sizes.block)
+        devices state no memory, which takes every row.
+
+        Beside rows that draw, by what every process said of its steps (`beside`), it compiles none: the most
+        rows a compiled one takes, None where there is none, and last the one worth compiling, for
+        `call_ahead` to compile behind the steps, None where none is. One that did not compile there, or whose
+        rows run at their own counts of a loop's passes, compiles here."""
+        alike, whole = {size[2:] for size in candidates}, self.sizes.whole
         while True:
             over = self.over
+            # The thread that compiles behind the steps adds to `admits` as they are read.
             known = self._fits({size for size in (*over.placed, *(
-                size for size, held in over.admits.items() if whole in held)) if size[2:] in alike})
+                size for size, held in list(over.admits.items()) if whole in held)) if size[2:] in alike})
+            size = candidates[0] if known is None else next_size(candidates, known)
             if known is None:
-                return candidates[0], {}
-            size = next_size(candidates, known)
-            if size is None or size in known:
-                return size, known
+                compiled = [each for each in candidates if whole in held_by_all(
+                    held["admits"].get(repr(each), ()) for held in beside)] if beside else [size]
+            else:
+                compiled = [each for each in candidates if each in known and least_times(known[each]) >= 1]
+            if size is None or size in (known or compiled):
+                return size, known or {}, None
+            if beside and not size.counted and (size, whole) not in self._uncompiled:
+                return next(iter(compiled), None), known or {}, size
+            if known is None:
+                return size, {}, None
             self.terms(size)
 
     def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
@@ -565,25 +609,37 @@ class Programs:
             return None
         return agreed_fits(sizes, [fits for _, fits in every])
 
-    def draft_price(self) -> float:
-        """What each token of a speculative block past its first adds to a step, as a share of a step of one
-        token a row (`Server.draft_price`)."""
-        costs = []
-        with self.context():
-            for tokens in (1, self.sizes.block):
-                step = self.over.decoding
-                assert isinstance(step, Dispatched)
-                call = self.decoding_call((self.sizes.capacity, tokens))
-                costs.append(step_cost(step.program.lower(*self._arguments(self.over, call))))
-        one, whole = costs
-        return max(0.0, whole - one) / ((self.sizes.block - 1) * one)
+    def seconds(self, held: Held, variables: Variables, resident: Slots, carried: Slots
+                ) -> tuple[float, Slots, Slots]:
+        """The seconds the decoding step that reads and runs `held` takes with every row drawing over a full
+        cache (`filling_program`), whose state no request's row lies in: the median of a few runs past its
+        first, which may compile it, of the slowest process, which each step waits for; and the state it
+        leaves, its rows still drawing."""
+        call = self.decoding_call(held)
+        filled = filling_program(
+            self.over.formats, self.sizes.capacity - self.sizes.written, self.groups,
+            self.rows.pages[0].count if isinstance(self.rows, PagedRows) else 0, self.sizes.opening)
+
+        def timed() -> tuple[float, Slots, Slots]:
+            state, rows, took = resident, carried, []
+            with self.context():
+                for _ in range(6):
+                    state, rows = jax.block_until_ready(filled(state, rows))
+                    began = time.perf_counter()
+                    _, (state, rows, _) = self.run(call, variables, state, rows)
+                    jax.block_until_ready((state, rows))
+                    took.append(time.perf_counter() - began)
+            return statistics.median(took[1:]), state, rows
+
+        (_, state, left), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
+        return max(said), state, left
 
     def foreseen(self) -> int:
         """The size to compile behind the steps now, by a group's pages, 0 for none: where a waiting request
         lacks pages the size that holds it, and else the next one once a group's rows hold half its part, a
         size's own lead over the next, as each doubles the one before it."""
         rows = self.rows
-        if (not isinstance(rows, PagedRows) or self.ahead is not None or self.ready
+        if (not isinstance(rows, PagedRows) or self.ahead is not None or self.ready or self.sizes.repeatable
                 or rows.pages[0].count >= rows.most):
             return 0
         if rows.short:
@@ -596,7 +652,7 @@ class Programs:
         reached, every = self.sizes.reached, self.sizes.capacity
         slots = reached(self.extent) or every
         further = every if slots == every else reached(slots + 1) or every
-        return [*self.calls.values(), *(self.decoding_call((reach, self.sizes.block))
+        return [*self.calls.values(), *(self.decoding_call(self.sizes.whole._replace(slots=reach))
                                          for reach in dict.fromkeys((every, slots, further)))]
 
     def compile_ahead(self, part: int, sizes: Sequence[AdmittedSize] = ()) -> None:
@@ -619,24 +675,30 @@ class Programs:
             "pool it has", part, exc_info=ended.exception()))
         self.ahead = part, thread, compiled
 
-    def call_ahead(self, said: Sequence[Mapping], admitted: AdmittedSize | None) -> None:
-        """Compile behind the steps, on a thread of its own (`compiled_behind`), the decoding step the rows
-        need where some process lacks it (`StepSizes.needed`), or once a row holds past half of that one's
-        slots, the one of the next reach; else the admitting step just run (`admitted`, None for none), where
-        it read or fed the rows more than they take. Every process starts it at one step, its agreements a
+    def call_ahead(self, said: Sequence[Mapping], admitted: AdmittedSize | None,
+                   waiting: AdmittedSize | None = None) -> None:
+        """Compile behind the steps, on a thread of its own (`compiled_behind`), the admitting step of the
+        prompts `waiting` for it in their slots (`fitting`, None for none); else the decoding step the
+        rows need where some process lacks it (`StepSizes.needed`), or once a row holds past half of that
+        one's slots, the one of the next reach; else the admitting step just run (`admitted`, None for none),
+        where it read or ran more than its rows take. Every process starts it at one step, its agreements a
         stream of their own; one that did not compile is not tried again, its rows read by the steps that hold
         more."""
-        if any(held["calls_behind"] for held in said) or any(held["counted"] for held in said):
+        if self.sizes.repeatable or any(held["calls_behind"] or held["counted"] for held in said):
             return
         if self.behind is not None:
             (chosen, compiled), self.behind = self.behind, None
             if compiled.exception() is not None:
                 self._forgone(*chosen)
-        slots, tokens = needed = self.sizes.needed(said)
+        # The rows as they are once moved down, which waits for the step that runs so few.
+        said = [{**held, "rows": held["packed"]} for held in said]
+        needed, slots = self.sizes.needed(said), self.sizes.needed(said).slots
         further = self.sizes.reached(slots + 1) if 2 * max(held["reach"] for held in said) > slots else slots
-        ready = held_by_all(held["decodes"] for held in said) | {(self.sizes.capacity, self.sizes.block)}
-        wanted: list[tuple[AdmittedSize | None, tuple[int, int]]] = [
-            (None, held) for held in (needed, (further or self.sizes.capacity, tokens)) if held not in ready]
+        ready = held_by_all(held["decodes"] for held in said) | {self.sizes.whole}
+        wanted: list[tuple[AdmittedSize | None, Held]] = [] if waiting is None else [
+            (waiting, self.sizes.whole)]
+        wanted += [(None, held) for held in (needed, needed._replace(slots=further or self.sizes.capacity))
+                   if held not in ready]
         if admitted is not None and self.sizes.admits_to(said, admitted) != self.sizes.needed(said, admitted):
             wanted.append((admitted, self.sizes.needed(said, admitted)))
         chosen = next((step for step in wanted if step not in self._uncompiled), None)
@@ -645,15 +707,22 @@ class Programs:
         over, (size, held) = self.over, chosen
 
         def compiling() -> None:
-            self.compile(over, [self.decoding_call(held)] if size is None else
-                               self.admitting_calls({size: (held,)})[1:])
+            self.compile(over, [self._call(size, held)])
 
         _, compiled = compiled_behind(self.context, compiling, name="serving-call-ahead",
                                       stream=None if self._stream is None else f"{self._stream}/call")
         compiled.add_done_callback(lambda ended: ended.exception() is None or _log.warning(
-            "a server's step %s did not compile behind its steps, which read and feed more", chosen,
+            "a server's step %s did not compile behind its steps, which read and run more", chosen,
             exc_info=ended.exception()))
         self.behind = chosen, compiled
+
+    def awaited(self, sizes: Collection[AdmittedSize]) -> None:
+        """Wait for the admitting step of one of `sizes` where it compiles behind the others now, every
+        process alike, before a step that nothing draws beside compiles it a second time."""
+        if self.behind is not None and self.behind[0][0] in sizes:
+            (chosen, compiled), self.behind = self.behind, None
+            if compiled.exception() is not None:
+                self._forgone(*chosen)
 
     def drained(self) -> None:
         """Wait for what compiles behind the steps (`call_ahead`, `compile_ahead`) and take it, every
@@ -712,8 +781,8 @@ class Programs:
     def grows(self) -> bool:
         """Whether the pool may grow with no step waiting on a compile: a larger one's programs ready here, or
         over several processes, which take each step's choices together, on every one as the last step
-        agreed."""
-        return self.agreed_ready if self.pooled else self.larger_ready()
+        agreed; always where the server's steps are repeatable, which wait."""
+        return self.sizes.repeatable or (self.agreed_ready if self.pooled else self.larger_ready())
 
     def larger_ready(self) -> bool:
         """Whether this process holds a larger pool's programs compiled: none where the compile behind its

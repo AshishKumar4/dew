@@ -23,7 +23,9 @@ A side of a collapsed norm's reverse (a hyper-connection's, its cotangent `[...,
 row-local region its hook alone reads (`parted.forming`: the write's mix transposed, each stream's residual
 cotangent the comb's sum of the next streams' cotangents) is formed in the hook instead (`parted.prologue`,
 the hook's sides the region's, each by the axes it follows), its value never written: the hook then runs once
-a tile of the rows over every part (`_parted_hook`).
+a tile of the rows over every part (`_parted_hook`), as does one summing its cotangent over the parts or
+along a row. Only a reverse whose span states it takes such a hook is offered one (`KernelGlue.hooked_parts`,
+`_Reached.parts`); every other takes a part's tile alone.
 
 A pullback span stating its call with its first operand formed in its pass (`Realization.formed`,
 `KernelGlue.formed`: a collapsed norm's reverse reading the streams a recomputed write mixes again) takes
@@ -142,11 +144,12 @@ class _Reached(NamedTuple):
     region, `parted.Forming`, which `inputs` then omit, None for none), what keys that call beside the
     region's structure (`identity`), whether it takes a hook (`hooked`), the value it may form in its pass
     (`formed`, its first operand, None for none) and whether its hook takes a scalar as a side of no
-    dimension (`scalars`: its operand among `KernelGlue.hooked_scalars`); `viewed` where the call returns its
-    rank-2 result through its rows' view (`views.row_view`: a projection's rows flattened in a manual mesh's
-    map and laid back in it), its consumers that view's; `stores_first` where the call returns its result
-    before that view too (or before a sum of `_passed`'s), which the hook then stores as the result itself,
-    that return read from its store."""
+    dimension (`scalars`: its operand among `KernelGlue.hooked_scalars`), whether it takes every part of a
+    collapsed cotangent's tile at once (`parts`: `KernelGlue.hooked_parts`); `viewed` where the call returns
+    its rank-2 result through its rows' view (`views.row_view`: a projection's rows flattened in a manual
+    mesh's map and laid back in it), its consumers that view's; `stores_first` where the call returns its
+    result before that view too (or before a sum of `_passed`'s), which the hook then stores as the result
+    itself, that return read from its store."""
 
     firsts: tuple[jcore.Var, ...]
     rest: tuple[jcore.Var, ...]
@@ -159,6 +162,7 @@ class _Reached(NamedTuple):
     viewed: bool = False
     stores_first: bool = False
     matrix: bool = False
+    parts: bool = False
 
     @property
     def first(self) -> jcore.Var:
@@ -272,7 +276,8 @@ def _operand_reached(kind: KernelGlue, live, operand: int | tuple[int, ...],
     return _Reached(tuple(firsts), tuple(var for var, _ in rest), (*variables, *unread), call,
                     ("spanned", kind.hooked, kind.formed, given, operand, override), kind.hooked is not None,
                     variables[given.index(formed)] if formed in given else None,
-                    isinstance(operand, int) and operand in kind.hooked_scalars, matrix=operand != 0)
+                    isinstance(operand, int) and operand in kind.hooked_scalars, matrix=operand != 0,
+                    parts=kind.hooked_parts and operand == 0)
 
 
 def _formed_place(kind: KernelGlue) -> int | None:
@@ -386,7 +391,7 @@ def _held_results(equation, body, inputs, bindings: tuple[_Binding, ...]) -> _Re
                 first.stores_first)
     return _Reached(tuple(equation.outvars[out] for out in outs), rest, inputs, call, identity,
                     first.inner.hooked, None if formed is None else inputs[formed], first.inner.scalars,
-                    first.viewed, first.stores_first, first.inner.matrix)
+                    first.viewed, first.stores_first, first.inner.matrix, first.inner.parts)
 
 
 def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
@@ -753,11 +758,15 @@ def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
                forming: bool) -> Iterator[Written]:
     """`_hooked`'s regions of the pullback at `place` with its hook on `pullback`'s result: its consumers as
     many as a region takes, then fewer (a launch storing one result takes a moment's update alone where the
-    step also returns the weight it updates)."""
+    step also returns the weight it updates). A hook forming its sides or summing along a row takes every part
+    at once (`_parted_hook`), which only a pullback taking such a hook is offered (`_Reached.parts`)."""
+    if forming and not pullback.parts:
+        return
     jaxpr = index.jaxpr
     if pullback.hooked:
         chain, shape, view = _discover_chain(index, place, pullback.first, set(pullback.rest), held,
-                                             viewed=pullback.viewed, scalars=pullback.scalars)
+                                             viewed=pullback.viewed, scalars=pullback.scalars,
+                                             allow_sums=pullback.parts)
     else:
         chain = []
         shape = shape_of(pullback.first)
@@ -1145,7 +1154,9 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
     (`fn(cotangent_parts, *reads)`), it forms each formed side's parts (`parted.Forming.program`) and binds
     the chain a part at a time over the cotangent's part and each side's (a value's or a row's columns' the
     same at every part), each output's parts its result; a sum along a row (`_summed`) its summands a part
-    each, which the launch sums as it stores them (`formed_rows.Row`, `formed_rows.RowSums`)."""
+    each, which the launch sums as it stores them (`formed_rows.Row`, `formed_rows.RowSums`); its function
+    states that form (`formed_rows.AtOnce`)."""
+    from dew.nn.kernels import formed_rows
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     shape = shape_of(first)
@@ -1174,7 +1185,7 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
     for each in formed.formed:
         laid += each.laid(leaves[:len(each.sides)])
         leaves = leaves[len(each.sides):]
-    return Hook(fn, tuple(laid))
+    return Hook(formed_rows.AtOnce(fn), tuple(laid))
 
 
 def _held_map_specs(params: Mapping, outs: tuple[int, ...], chain: Sequence[jcore.JaxprEqn],

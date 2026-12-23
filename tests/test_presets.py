@@ -23,12 +23,6 @@ def trained(objective, train, held, **scoring) -> RecordingTracker:
     return tracker
 
 
-def finite(tracker: RecordingTracker, name: str) -> list[float]:
-    values = [scalars[name] for _, scalars in tracker.scalars if name in scalars]
-    assert values and all(np.isfinite(values)), (name, tracker.scalars)
-    return values
-
-
 def first_batch(dataset):
     stream = compile(dataset, loading=Loading(workers=0, threads=1, read_buffer=2)).train(DataPartition())
     try:
@@ -73,5 +67,3 @@ def test_a_run_logs_its_corpus_counts_under_its_name_and_in_one_unit(tmp_path, r
     counts = [value for name, value in data.items() if name.startswith(("data/rows/", "data/rejected/"))]
     assert all(isinstance(count, int) for count in counts)
     assert data["data/rows/tiny-shakespeare"] >= 3 * 8
-
-

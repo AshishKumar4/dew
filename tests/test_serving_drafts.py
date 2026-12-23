@@ -8,7 +8,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
-from serving_support import admission_bytes, assert_drawn_alone, assert_same_draws, served, submitted
+from serving_support import (
+    admission_bytes,
+    assert_drawn_alone,
+    assert_same_draws,
+    paged_rows,
+    served,
+    submitted,
+)
 from test_serving import hybrid_model
 from test_speculative import longrope_drafter
 
@@ -135,7 +142,7 @@ def test_pieces_alone_are_one_program_whatever_the_blocks_they_run_beside_none_o
     admits = server.programs.over.admits
     alone = {held for size, compiled in admits.items() if size.alone for held in compiled}
     beside = {held for size, compiled in admits.items() if not size.alone for held in compiled}
-    assert alone == {(64, 6)} and len(beside) > 1
+    assert alone == {server.sizes.whole} and len(beside) > 1
 
 
 def test_a_server_prepares_the_piece_after_shared_pages_its_drafters_depths_reach_back_in():
@@ -254,12 +261,15 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     requests = [([*SHARED, 4, 5, 6], 20), ([*SHARED, 9], 24), ([5, 6], 16)]
     server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
     tickets = submitted(server, requests)
-    for _ in range(8):
+    # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
+    while not tickets[0].tokens:
         server.step()
+        if server.programs.behind is not None:
+            server.programs.behind[1].result()
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
     # Over shared pages the second prompt waits for the first one's, and the third takes its slot.
-    assert before[0] and sum(map(bool, before)) == 2
+    assert sum(map(bool, before)) == 2
     server.run()
     for ticket, held, (prompt, budget) in zip(tickets, before, requests, strict=True):
         drawn = np.asarray(ticket.result().tokens)[0, len(prompt):].tolist()
@@ -294,8 +304,12 @@ def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decod
 
 def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs():
     """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
-    none feeds its first token alone, and a free draft is always worth its block; and a server prices a
-    further token between nothing and a whole step of one."""
+    none feeds its first token alone, and a free draft is always worth its block; and a server that times
+    its steps prices a further token at its share of a step's time, its rows drawing over a full cache as they
+    are timed and writing none of the pages a prompt left, refuses to while a request runs or once released,
+    and draws as before."""
+    from dew.inference.serving_kernel import joined
+    from dew.nn.kv_cache import CURSOR, leaf_name
     from dew.sampling.strategies import draft_depth
 
     plan = Speculative(block=5, price=0.3)
@@ -305,5 +319,35 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     dear = np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.9)))
     assert dear[2] < half
     assert (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.0))) == 5).all()
-    server = Server.from_task(drafting("depths"), slots=2, capacity=64)
-    assert 0 < server.draft_price() < 1
+    lone, requests = drafting("depths"), [(SHARED, 9)]
+    server = Server.from_task(lone, slots=2, capacity=64,
+                              cache=PagedKV(page_size=1, pages=60, prefix_cache=True))
+    # Two prompts of 40 tokens over 60 pages: the second's begin where the first's end, over the pool's last.
+    prompts = np.random.default_rng(0).integers(1, 10, (2, 40)).tolist()
+    for prompt in prompts:
+        served(server, [(prompt, 2)])
+    pool, kept = paged_rows(server).pages[0], [(prompts[1], 16)]
+    assert pool.count in pool._cached
+    server.draft_price()
+    cache = joined(server._resident, server._carried).decoder.cache
+    # Each row's furthest: a prediction depth's cache holds a token fewer.
+    reached = np.max([np.reshape(leaf, (-1, 2)).max(0) for path, leaf in
+                      jax.tree_util.tree_leaves_with_path(cache) if leaf_name(path) == CURSOR], axis=0)
+    assert (reached > 64 - server.sizes.written).all(), reached
+    assert_drawn_alone(served(server, kept), lone, kept)
+    timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
+
+    def stated(held, variables, resident, carried):
+        return took[held.tokens], resident, carried
+
+    server.programs.seconds = stated
+    assert server.draft_price() == 0.25  # Two tokens past the first add half a step.
+    server.programs.seconds = timed
+    tickets = submitted(server, requests)
+    with pytest.raises(ValueError):
+        server.draft_price()
+    server.run()
+    assert_drawn_alone(tickets, lone, requests)
+    server.release()
+    with pytest.raises(ValueError):
+        server.draft_price()

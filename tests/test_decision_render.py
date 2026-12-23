@@ -8,49 +8,7 @@ answer at its last token, and its state cut only where its segments say."""
 import json
 from pathlib import Path
 
-import pytest
-
 from dew.data.text import HFTokenizer, least_tokens
-from dew.decision import Choice
-from dew.decision.layout import Specials
-from dew.decision.slot_source import SlotSource
-
-QWEN = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
-"""Qwen3.5's ChatML template, with its thinking switch, over a tiny vocabulary of bytes and Qwen's
-special tokens: no merges, so its ids are the text's bytes and the template's own tokens."""
-LAYA = Path(__file__).parent / "fixtures" / "laya" / "tiny" / "tokenizer"
-"""Laya's tiny BPE tokenizer, which merges."""
-ELEPHANT, ELEPHANT_REVISION = "baselabs/elephant-1", "b3f8a93462fb1051a9de031e94a7ff380e254072"
-"""The slot release whose tokenizer spells every one of its labels as one token."""
-
-
-release = SlotSource.layout
-
-
-SPECIALS = Specials(begin=None, separator=0, marker=1, marker_text="\x01", pad=0)
-STATE = "I was charged twice this month, please refund one of them."
-TEAM = Choice("Which team should handle this?", {"billing": "Charges, refunds, invoices",
-                                                  "technical": "App or site faults",
-                                                  "fraud": "Suspected unauthorised use"})
-@pytest.fixture(scope="module")
-def qwen() -> HFTokenizer:
-    return HFTokenizer(str(QWEN), local_files_only=True)
-
-
-# Texts a vocabulary splits at seams of every kind: whitespace runs before a word that their last space
-# joins (`a   b` cut to `a   `), a letter run and a symbol run no split breaks, characters of several bytes,
-# combining marks NFC composes with the letter before them, Hangul jamo it composes into syllables, and an
-# added token.
-_WORDS = ["billing", "refunds", "a   b", "invoices", "accounts", "careful", "readers", "note", "each",
-          "unusual", "pattern", "in", "passwords", "shipping", "returns"]
-_FIXTURES = Path(__file__).parent / "fixtures"
-_QWEN35 = _FIXTURES / "tokenizers" / "qwen3.5-0.8b"
-"""The pinned Qwen3.5-0.8B's tokenizer files, at revision 2fc06364715b of its release (fetched, each pinned by
-its sha256)."""
-_GEMMA4 = _FIXTURES / "tokenizers" / "gemma-4-e2b"
-"""The pinned Gemma 4 E2B's tokenizer.json, at revision 433813a66963 of its release (fetched, pinned by its
-sha256): characters under one-for-one replacement, falling back to bytes."""
-
 
 _BLOCK = "\u2580"
 """A character the merging vocabulary below spells by its bytes alone, E2 96 80."""

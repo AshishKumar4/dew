@@ -76,10 +76,6 @@ FED = {"dkv_family": "wgmma.fed", "dkv_consumers": 2}
 BACKWARD_FORMS = ("default", "fused", "fused-pairs", "fused-keys-first", "fused-shared-keys", "accurate")
 WGMMA_FORMS = ("fused", "fused-pairs", "fused-keys-first", "fused-shared-keys")
 HOOKED_FORMS = ("default", "accurate")
-WALKED_CASES = (
-    "full", "causal", "causal-window", "documents", "cross-causal-lengths-starts", "block-causal",
-    "valid", "widest-window", "runs", "runs-documents-valid",
-)
 FORM_WIDTHS = {"fused-keys-first": 64, "fused-shared-keys": 128}
 HEAD_WIDTHS = ((64, 128), (128, 64), (80, 48), (32, 32), (192, 160))
 DROP_RATE = 0.25

@@ -246,12 +246,9 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
             return held[0] + out, tuple(map(jnp.maximum, held[1], observed))
 
         # Only a variant some of this call's rows route to runs (a request's adapter alone, not every adapter
-        # the set loads), by the call's own rows; where its products take their rows' current scales over the
-        # axes splitting them (`projections.stated_row_axes`), by every member's, so each member reaches the
-        # same products' collectives.
+        # the set loads), by the call's own rows: a variant's product takes no collective, its scales its
+        # rows' and its bank's, so no device need take the branch another does.
         routed = (sizes.reshape(-1, kept.variants) > 0).any(0)
-        if axes := projections.stated_row_axes():
-            routed = jax.lax.pmax(routed.astype(jnp.int32), axes) > 0
         held = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), jax.eval_shape(lambda: run(0)))
         for variant in range(kept.variants):
             held = jax.lax.cond(routed[variant], functools.partial(added, variant), lambda held: held, held)

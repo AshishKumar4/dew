@@ -4,7 +4,6 @@
 import json
 import math
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import jax
@@ -29,34 +28,12 @@ from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def _doubled(x):
     """A Pallas kernel that interprets wherever Dew's kernels do (`triton_runs`)."""
     from kernel_compile import triton_kernel
 
     return triton_kernel(lambda row: row * 2, x, "doubled", interpret=not triton_runs())(x)
-
-
-FAMILIES = {
-    ('rms_norm', 'pallas'): ("step", {"rms_norm_forward", "rms_norm_backward"}),
-    ('swiglu', 'pallas'): ("step", {"swiglu_forward", "swiglu_backward"}),
-    ('gated_delta_rule', 'fla'): ("step", {"recurrence_cumulated", "fla_kkt_solve", "fla_recompute_w_u",
-                                           "fla_chunk_fwd_h", "fla_chunk_fwd_o", "fla_chunk_bwd_dv_local",
-                                           "fla_chunk_bwd_dhu", "fla_chunk_bwd_dqkwg",
-                                           "fla_prepare_wy_repr_bwd"}),
-    ('ssd', 'pallas'): ("mamba2", {f"mamba_{name}" for name in (
-        "chunk_cumsum_fwd", "chunk_state_fwd", "state_passing_fwd", "bmm_chunk_fwd", "chunk_scan_fwd",
-        "chunk_scan_bwd_dstates", "state_passing_bwd", "chunk_scan_chunk_state_bwd_dx", "chunk_state_bwd_db",
-        "chunk_scan_bwd_dc", "chunk_scan_bwd_dcb", "bmm_chunk_bwd", "chunk_scan_bwd_ddacs_stable",
-        "chunk_cumsum_bwd")}),
-}
-
-
-GPUS = ['sm80', 'sm89', 'sm90', 'sm120']
-"""The CUDA generations Dew's sessions take and its measured cells name: the A100's, the L4's, the H100's
-and the G4's."""
 
 
 GMM = 2 * 256 * 128 * 128
@@ -149,6 +126,40 @@ def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(
     assert normed and all(entry["kind"] == "triton" and entry["flops"] == 0 for entry in normed), normed
     counted = instrumentation.hlo_flops(lowered.as_text(dialect="hlo"))
     assert counted is not None and counted.unsized == 0 == record["unsized"], (counted, record["unsized"])
+
+
+def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
+    """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
+    product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
+    neither of (it counts a custom call as -1); and looped, in either branch of a conditional, the launch
+    counts once, as that analysis counts what lies beside it."""
+    from dew.nn.dense import Dense
+
+    layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+
+    def looped(params, x):
+        def either(x, _):
+            return jax.lax.cond(x[0, 0] > 0, lambda x: layer.apply(params, x),
+                                lambda x: layer.apply(params, 2 * x), x), None
+
+        return jax.lax.scan(either, x, length=4)[0]
+
+    def seconds(function, rows: int) -> float:
+        x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
+        params = jax.eval_shape(layer.init, jax.random.key(0), x)
+        with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+            lowered = jax.jit(function).trace(params, x).lower(lowering_platforms=("cuda",))
+            taken = instrumentation.roofline(lowered, gpu_target())
+        assert taken is not None and custom_calls(lowered)
+        return taken
+
+    target = gpu_target("sm90")
+    many, few = 1 << 16, 64
+    product = 2 * many * 1024 * 1024 / target.bf16_peak
+    for function in (layer.apply, looped):
+        assert product <= seconds(function, many) < 2 * product
+    assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
 
 
 def _stated_doubled():
@@ -807,13 +818,6 @@ def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():
         assert generation.placed_devices() == devices[2:4]
     with jax.default_device(devices[1]):
         assert generation.placed_devices() == [devices[1]]
-
-
-def _named(choice: str) -> str | None:
-    """The kernel a `kernel_choices` block in effect names for `choice`, None where none does."""
-    from dew import _cache
-
-    return dict(_cache.KERNEL_CHOICES.value).get(choice)
 
 
 def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():

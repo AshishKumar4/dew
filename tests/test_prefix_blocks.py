@@ -18,8 +18,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from block_support import VOCAB, block_causal, model, wrapped
-from model_support import TINY_DECODER, attending, model_draw
+from block_support import VOCAB, model, wrapped
+from model_support import attending, model_draw
 from reference_error import as_given, assert_as_exact
 from serving_support import Served, admission_bytes, assert_same_draws, assert_served_as_exact
 
@@ -28,7 +28,7 @@ from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
 from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
-from dew.layout import coordinates, prefix_blocks
+from dew.layout import prefix_blocks
 from dew.nn.inputs import ModelInputs
 from dew.nn.mixers import AttentionMixer
 from dew.nn.visibility import served_blocks
@@ -53,46 +53,12 @@ SEEDS = {
 (`assert_served_as_exact`) and the others' the reference compared with itself: sized by `seeds_for` on
 armada's CPUs (2026-11-12, eg-sized2 at 0aed05577f7), where each run sized it again (5 to 44 s a site)."""
 
-SEGMENTS = np.asarray([[1, 1, 1, 1, 1, 2, 2, 2, 0], [1, 1, 1, 1, 1, 1, 2, 2, 2]], np.int32)
-POSITIONS = np.asarray([[0, 1, 2, 3, 4, 0, 1, 2, 0], [0, 1, 2, 3, 4, 5, 0, 1, 2]], np.int32)
-BLOCKS = np.asarray([[1, 1, 1, -1, -1, 2, 2, 2, -1], [1, 1, 1, -1, -1, -1, 2, 2, 2]], np.int32)
-"""Each packed row's blocks under `PREFIX`: each document's first tokens, numbered by the document."""
-
 
 def blocky(images: bool = False):
     """A decoder whose one kind reads its blocks whole, so a prefix run trains and serves on it, and with
     `images` its images too."""
     return model(full_attention={"mixer": AttentionMixer(bidirectional_blocks=True,
                                                          bidirectional_images=images)})
-
-
-def packed_batch(tokens):
-    """The packed rows `tokens` as the data pipeline lays them out: their coordinates, and their blocks."""
-    laid = coordinates(segments=SEGMENTS, positions=POSITIONS, max_segments=ROW, right_padded=True, xp=np)
-    return {TEXT_KEY: tokens, "text_coordinates": laid, "text_block_groups": BLOCKS}
-
-
-def counted_targets() -> np.ndarray:
-    """Which targets count, written apart from Dew: a target of its source's document, unless both
-    lie in one block, which the source reads whole."""
-    same_document = (SEGMENTS[:, :-1] == SEGMENTS[:, 1:]) & (SEGMENTS[:, 1:] != 0)
-    same_block = (BLOCKS[:, :-1] == BLOCKS[:, 1:]) & (BLOCKS[:, :-1] >= 0)
-    return same_document & ~same_block
-
-
-def trained(objective, params, tokens):
-    """The objective's per-token losses and the targets it scores, over the packed rows."""
-    scores = objective.token_scores(params, batch_text(packed_batch(tokens)))
-    return scores.losses, scores.weights
-
-
-def masked(decoder, params, tokens):
-    """The shifted losses under `block_causal`'s mask over the packed rows, and the targets that count."""
-    keep = block_causal(BLOCKS, segments=SEGMENTS)[:, :-1, :-1]
-    logits = decoder.apply(params, tokens[:, :-1], segment_ids=SEGMENTS[:, :-1], positions=POSITIONS[:, :-1],
-                           attention_pairwise_mask=jnp.asarray(keep))
-    losses = optax.softmax_cross_entropy_with_integer_labels(logits, tokens[:, 1:])
-    return losses, jnp.asarray(counted_targets(), losses.dtype)
 
 
 def test_a_prefix_runs_task_serves_the_blocks_the_run_trained_on():
@@ -435,15 +401,6 @@ def test_a_prefix_page_is_shared_only_between_prompts_whose_groups_agree(request
     label = f"shared pages {hits}"
     assert_served_as_exact(served_blocky(prefix), requests, label, serving=SHARED, hits=hits,
                            seeds=(SEEDS[label],) * 2)
-
-
-def chunked(size: int, *, unchunked: bool = False):
-    """A decoder whose block-reading kind cuts its attention into chunks of `size` places, with a second
-    block-reading kind that has no chunk beside it when `unchunked`."""
-    kinds = {"chunked": {"mixer": AttentionMixer(bidirectional_blocks=True), "chunk": size}}
-    if unchunked:
-        kinds["whole"] = {"mixer": AttentionMixer(bidirectional_blocks=True)}
-    return model(TINY_DECODER["num_layers"], **kinds)
 
 
 UNPACKED_BLOCKS = np.broadcast_to(np.where(np.arange(ROW) < PREFIX, 1, -1).astype(np.int32), (BATCH, ROW))

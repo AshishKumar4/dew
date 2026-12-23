@@ -72,16 +72,32 @@ def test_a_capture_another_owner_stopped_leaves_that_owners_next_trace_running(t
     runs on and keeps what it traced (row 3455: Dew stopped the process's trace, whichever it was)."""
     profiler = dew.Profiler(tmp_path / "dew")
     profiler.start()
+    busy_error = getattr(jax.profiler, "ProfilerBusyError", RuntimeError)
+    with pytest.raises(busy_error):
+        dew.Profiler(tmp_path / "second").start()
     jax.profiler.stop_trace()
     native = jax.profiler.start_trace(tmp_path / "native")
     try:
         with pytest.raises(BaseExceptionGroup):
             profiler.stop()
         assert native.is_running
+        with pytest.raises(busy_error):
+            dew.Profiler(tmp_path / "contended").start()
+        assert active_profile() is None
         with jax.profiler.TraceAnnotation("native_survived"):
             work().block_until_ready()
     finally:
         native.stop()
+    if hasattr(jax.profiler, "ProfilerBusyError"):
+        import importlib
+
+        raw = vars(importlib.import_module("jaxlib._profiler"))["ProfilerSession"]()
+        try:
+            with pytest.raises(jax.profiler.ProfilerBusyError):
+                dew.Profiler(tmp_path / "native_lock").start()
+            assert active_profile() is None
+        finally:
+            raw.stop()
     assert "native_survived" in event_names(tmp_path / "native")
     (manifest,) = (tmp_path / "dew").rglob("manifest.json")
     assert json.loads(manifest.read_text())["capture_status"] == "failed"

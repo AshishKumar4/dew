@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import functools
+import itertools
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,14 +15,14 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from arm_store import ShapedAlike
 from attention_oracle import traced_attention_terms
-from decision_support import decision_rows, decision_windows
+from decision_support import TICKETS, decision_rows, decision_windows
 from float64_terms import float64_terms
 from optim_support import in_float64
 from reference_error import as_given, assert_as_exact, dew_path
 from torch_layout import node
 
 from dew.batch import VALID_ROWS
-from dew.data.dataset import DataPartition
+from dew.data.dataset import Checkpointable, DataPartition, StepPhases
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, DecisionObjective, Example, LogLoss, Noul, Score, Specials
 from dew.decision.head import DecisionHead, JointSchemaHead, LabelReadout
@@ -562,30 +563,62 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
                     f"packed window: {arm}", seeds=seeds, truth_fn=truth, terms=terms)
 
 
-PACKED_SEEDS = 256
-"""Check 1's declared seeds for the packed charges against each example's alone, a draw a model's
-variables, sized paired by `seeds_for` on armada."""
+def packed_read():
+    """A decision run's rows packed into budgets of two windows."""
+    objective = objective_for("joint")
+    return decision_rows(EXAMPLES * 4, None, objective=objective.data(), tokens=2 * objective.layout.max_len)
 
 
-def test_a_packed_decision_run_main_saved_resumes_exactly():
-    """A packed decision read main saved at ecb9577e7, one budget of windows in, resumes exactly and reads
-    the windows a read of the same chain reads after its first: who lays a window out is the decision's own
-    window step's (`dew.data.pipeline.LaysOutWindows`), which changes no recorded plan. A stored field on
-    the pack set off its default changed every packed decision run's plan, an exact resume refused and a
-    relaxed one starting its data again (train 921's review, F2)."""
+def kept(row) -> bool:
+    """Whether the read keeps a ticket: every one but those of one text."""
+    return row["text"] != "error 500"
+
+
+def phased_read():
+    """A decision run's rows in two phases, the first to its second step, each batched by its tokens after a
+    step that drops some, so read per share from its own stream (`StepPhases`)."""
+    from dew.data import Memory, Phase, Steps, phases
+    from dew.data.compile import compile
+    from dew.data.dataset import Loading
+    from dew.decision import decisions
+
+    objective = objective_for("joint")
+
+    def asked(examples):
+        tickets = Memory([{"text": example.state, "label": example.answers["team"]} for example in examples])
+        return (tickets.filter(kept, reason="drawn out", identity="saved-kept@1")
+                .pipe(decisions, question="team", options=("billing", "technical", "sales")).repeat()
+                .batch(tokens=2 * objective.layout.max_len))
+
+    return compile(phases(Phase(asked(TICKETS * 4), Steps(2)), Phase(asked(TICKETS[::-1] * 4))),
+                   read="indexed", objective=objective.data(), loading=Loading(workers=0))
+
+
+@pytest.mark.parametrize(("read", "steps"), [(packed_read, 1), (phased_read, 3)],
+                         ids=["one stream", "phases"])
+def test_a_packed_decision_run_main_saved_resumes_exactly(read, steps):
+    """A packed decision read main saved, one budget of windows in, or past the first of two phases on their
+    own streams, resumes exactly and reads the windows a read of the same chain reads after it: who lays a
+    window out is the decision's own window step's (`dew.data.pipeline.LaysOutWindows`), which changes no
+    recorded plan, and a finished phase stands in the position by its plan's digests alone, which state a
+    field its layout's class lost since (`dew._records.REMOVED_STATED`). A stored field on the pack set off
+    its default changed every packed decision run's plan, an exact resume refused and a relaxed one starting
+    its data again."""
     import dataclasses
     from pathlib import Path
 
-    objective = objective_for("joint")
-    data = decision_rows(EXAMPLES * 4, None, objective=objective.data(), tokens=2 * objective.layout.max_len)
-    saved = (Path(__file__).with_name("fixtures") / "positions" / "main-ecb9577e7"
-             / "decision_packed.position").read_bytes()
+    data = read()
+    name, main = {packed_read: ("decision_packed", "main-3113005df"),
+                  phased_read: ("decision_phases", "main-9c7708790")}[read]
+    saved = (Path(__file__).with_name("fixtures") / "positions" / main / f"{name}.position").read_bytes()
     with contextlib.closing(data.train(DataPartition())) as reader:
-        next(reader)
-        expected = next(reader)
+        expected = list(itertools.islice(reader, steps + 2))[steps:]
     with contextlib.closing(dataclasses.replace(data, resume="exact").train(DataPartition())) as resumed:
+        assert isinstance(resumed, Checkpointable)
+        assert isinstance(resumed, StepPhases) == (read is phased_read)
         resumed.set_state(saved)
-        got = next(resumed)
-    assert set(got) == set(expected)
-    for name in expected:
-        np.testing.assert_array_equal(np.asarray(got[name]), np.asarray(expected[name]))
+        got = list(itertools.islice(resumed, 2))
+    for ours, theirs in zip(got, expected, strict=True):
+        assert set(ours) == set(theirs)
+        for field in theirs:
+            np.testing.assert_array_equal(np.asarray(ours[field]), np.asarray(theirs[field]))

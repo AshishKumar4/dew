@@ -12,7 +12,7 @@ import functools
 import json
 from collections.abc import Callable, Iterator, Mapping
 
-from dew._records import JSON, json_value
+from dew._records import JSON, described_as_hashed, json_value
 from dew.data.analysis import _drops, _member_keys, _members, _name, same_stage
 from dew.data.lowering import _member_key
 from dew.data.mixing import Proportions, target_draws
@@ -49,7 +49,7 @@ def _corpus_key(chain: Pipeline) -> _Corpus:
                 unnamed.append(id(source))
             return stated
         weights = {"weights": list(source.weights)} if isinstance(source, Mixture) else {}
-        members = [[read_of(child), [structured(stage) for stage in child.stages]]
+        members = [[read_of(child), described_as_hashed([structured(stage) for stage in child.stages])]
                    for child in source.pipelines]
         return json_value({type(source).__name__: members, **weights}, "a corpus's key")
 

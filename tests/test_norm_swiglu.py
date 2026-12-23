@@ -546,11 +546,12 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
     leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
     side's rows bucketed as the cotangent's. Row 15739: a collapsed read's hook whose sides follow named axes
-    (`formed_rows.KINDS`), as a hyper-connection write's transpose reads them, every stream's tile at once:
-    the next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the
-    launch and added to each stream's own, the mix never written, each side read across the parts (a pair's
-    weights, a stream's parts, a row's columns, a value a row); one mixing named sides and dimensions
-    refused."""
+    (`formed_rows.KINDS`), as a hyper-connection write's transpose reads them, every stream's tile at once
+    (`formed_rows.AtOnce`): the next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k]
+    d next[j]`) formed in the launch and added to each stream's own, the mix never written, each side read
+    across the parts (a pair's weights, a stream's parts, a row's columns, a value a row); one with a side
+    following dimensions refused."""
+    from dew.nn.kernels import formed_rows
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -614,8 +615,9 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     cases = ((Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
                                Side(rows, (0, 1)))),
               consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])),
-             (Hook(mixed, (Side(comb, ("rows", "parts", "parts")), Side(after, ("rows", "parts", "columns")),
-                           Side(branch, ("rows", "columns")), Side(rows, ("rows",)))),
+             (Hook(formed_rows.AtOnce(mixed), (
+                 Side(comb, ("rows", "parts", "parts")), Side(after, ("rows", "parts", "columns")),
+                 Side(branch, ("rows", "columns")), Side(rows, ("rows",)))),
               tuple(jnp.stack(each, axis=-2) for each in mixed(
                   tuple(dstreams[..., k, :] for k in parts),
                   tuple(tuple(comb[..., j, k, None] for k in parts) for j in parts),
@@ -638,16 +640,18 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
         arrays, fill = tuning_run.materialized(launch.op, launch.arguments)
         args, kwargs = fill(arrays)
         jax.block_until_ready(launch.op(*args, **kwargs))
-    for refused in ((Side(rows[0], (1,)),), (Side(comb, ("rows", "parts", "parts")), Side(rows, (0, 1)))):
+    for refused in (Hook(consumers, (Side(rows[0], (1,)),)), Hook(formed_rows.AtOnce(mixed), (
+            Side(comb, ("rows", "parts", "parts")), Side(rows, (0, 1))))):
         with pytest.raises(KernelRefused):
-            reverse(hook=Hook(consumers, refused), stored_as=("float32",))
+            reverse(hook=refused, stored_as=("float32",))
 
 
 def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_each_streams_row():
     """A hyper-connection write's transpose fused in a collapsed read's reverse (`_collapsed_backward_call`'s
-    hook of named sides, its outputs `formed_rows.Row` and `RowSums`): the branch's cotangent, each stream's
-    times its weight summed over the streams in fp32 and rounded once to bf16, bitwise; each weight's, its
-    stream's against the branch summed along the row in fp32, within that sum's reassociation bound."""
+    hook of named sides taking every stream's tile at once, `formed_rows.AtOnce`, its outputs
+    `formed_rows.Row` and `RowSums`): the branch's cotangent, each stream's times its weight summed over the
+    streams in fp32 and rounded once to bf16, bitwise; each weight's, its stream's against the branch summed
+    along the row in fp32, within that sum's reassociation bound."""
     from dew.nn.kernels import formed_rows
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -667,8 +671,8 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
         return (tuple((post[k] * dstreams[k].astype(f32)).astype(bf16) for k in parts),
                 tuple(dstreams[k].astype(f32) * branch for k in parts))
 
-    *_, (dbranch, dpost) = reverse(hook=Hook(written, (Side(post, ("rows", "parts")),
-                                                      Side(branch, ("rows", "columns")))),
+    *_, (dbranch, dpost) = reverse(hook=Hook(formed_rows.AtOnce(written), (Side(post, ("rows", "parts")),
+                                                                         Side(branch, ("rows", "columns")))),
                                    stored_as=(formed_rows.Row("bfloat16"), formed_rows.RowSums("float32")))
     terms, sums = written(tuple(dstreams[..., k, :] for k in parts), tuple(post[..., k, None] for k in parts),
                           branch.astype(f32))

@@ -383,7 +383,9 @@ def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
 
 class CompileSlots:
     """Share the process's compile capacity. Foreground callers get the next free slot before queued
-    background callers; an already running compile is never preempted."""
+    background callers; an already running compile is never preempted. No holder waits for another process: a
+    program over several takes no slot (`xla_compiled`), so there a compile behind the steps gives way to
+    none, and compiles on several threads run at once."""
 
     def __init__(self, capacity: Callable[[], int]):
         self._free, self._waiting = 1, 0
@@ -422,9 +424,12 @@ _COMPILE_SLOTS = CompileSlots(compile_threads)
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
                  background: bool = False) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`CompileSlots`, `background` where no step waits on it): Dew's one call of XLA's
-    compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
-    device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
+    compile slots (`CompileSlots`, `background` where no step waits on it), but for a program over several
+    processes, whose compile waits for each of them to enter it (JAX asks whether every one's persistent
+    cache holds it): of two threads' programs, one held the only slot of one process and the other that of
+    its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no device run
+    has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run, is refused
+    before XLA compiles (`CompiledOnDevice`). Within
     `compiled_once`, a program it compiled there already is its executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
@@ -435,8 +440,10 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
 
     def compile() -> jax.stages.Compiled:
+        waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
+        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held(background=background)
         try:
-            with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
+            with slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, error.payloads):

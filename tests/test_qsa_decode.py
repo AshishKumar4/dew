@@ -13,7 +13,7 @@ from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_rows_near
 from serving_support import (
     Served,
     assert_same_draws,
@@ -402,6 +402,69 @@ def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
     assert admitted == {SHARED_PAGES_FROM}, admitted
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
         assert_same_draws(ticket.result(), lone(prompt[None], budget, key=key))
+
+
+@attending("reference")
+def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
+    """`Loop.share_selection`: a looped QSA block's indexers run once a layer, as in one pass, over the same
+    weights; the loop computes what it computes without it where every query sees no more keys than its
+    budget, and something else past it; its cached calls choose as its full forward does, a token at a time;
+    and its server, its prompts in pieces beside rows that decode blocks its loop's first pass drafts, over
+    pages its prompts share, draws what it draws alone. A loop over no layer that chooses its keys is
+    refused."""
+    from serving_support import assert_drawn_alone, served
+
+    from dew.inference.serving import Server
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.sampling import Speculative
+
+    own = Loop(3, step_norm=False)
+    shared = dataclasses.replace(own, share_selection=True)
+
+    def looped(loop: Loop, budget: int = QSA_FIELDS["indexer_budget"]):
+        return decoder(mixer=mixers.build("qsa_attention", **{**QSA_FIELDS, "indexer_budget": budget}),
+                       loop=loop, max_seq_len=64)
+
+    model = looped(shared)
+    params = initialized(looped(own))
+    assert jax.tree.map(jnp.shape, initialized(model)) == jax.tree.map(jnp.shape, params)
+    tokens = jax.random.randint(jax.random.key(1), (2, 24), 1, model.vocab_size)
+
+    def scored(loop: Loop, budget: int) -> np.ndarray:
+        return np.asarray(jax.jit(looped(loop, budget).apply)(params, tokens))
+
+    def indexed(loop: Loop) -> int:
+        """The times a full pass runs an indexer."""
+        ran = []
+
+        def counting(call, args, kwargs, context):
+            if isinstance(context.module, QSAIndexer) and context.method_name == "__call__":
+                ran.append(context.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(counting):
+            jax.eval_shape(looped(loop).apply, params, tokens)
+        return len(ran)
+
+    assert indexed(shared) == indexed(dataclasses.replace(own, steps=1)) < indexed(own)
+    assert_rows_near(scored(shared, 24), scored(own, 24), "a loop within its budget", scaled=1e-5)
+    assert not np.array_equal(scored(shared, 4), scored(own, 4))
+
+    lone = TextGeneration(model, params, sampling=Sampling(temperature=0, pad_token_id=0))
+    prompt = [1 + place % 7 for place in range(12)]
+    alone = lone([prompt], 9, key=0).host().tokens
+    likeliest = jax.jit(model.apply)(params, jnp.asarray(alone)).argmax(-1)
+    np.testing.assert_array_equal(alone[:, 12:], likeliest[:, 11:-1])
+    requests = [(prompt, 9), ([3, 5], 12), ([*prompt[:9], 6], 7), (prompt, 5)]
+    drafting = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, strategy=Speculative(block=4, draft_passes=1)))
+    server = Server.from_task(drafting, slots=2, capacity=64, admission=1, chunk=5,
+                              cache=PagedKV(page_size=4, pages=40, prefix_cache=True))
+    assert_drawn_alone(served(server, requests), lone, requests)
+    assert server.prefix_hits
+
+    with pytest.raises(ValueError):
+        decoder(loop=shared).init(jax.random.key(0), tokens)
 
 
 @attending("reference")

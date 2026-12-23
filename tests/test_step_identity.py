@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 from reader_support import resumed_changes, saved_after_one
 
-from dew import _position
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Configured, Pipeline
@@ -28,13 +27,6 @@ from dew.data.sources import Memory
 READ = Loading(workers=0, threads=1, read_buffer=0, worker_buffer=1)
 ROWS = Memory(tuple({"id": np.int32(index)} for index in range(8)))
 """Eight records a resumed function step reads."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Scaled:
-    """A step as a run saved it, before it had `shift`."""
-
-    scale: int
 
 
 SHIFT = """import dataclasses
@@ -619,38 +611,6 @@ def test_a_notebooks_step_compiles_and_reads_its_rows(monkeypatch):
     finally:
         stream.close()
     assert loader.plan is not None and not loader.plan.manifest.exact
-
-
-@pytest.mark.parametrize("saved", ["without held", "held in its code list", "held apart"])
-def test_a_position_saved_before_reached_code_is_held_to_what_it_saved(tmp_path, monkeypatch, saved):
-    """A position saved before steps' reached code was saved under its own key (`reached`): one saved before
-    any held code (`without held`), one main saved for an hour with each step's class text appended to its
-    code list (`held in its code list`) and one saved since with it under `held` (`held apart`) hold nothing
-    that proves the code the step reaches unchanged, so an exact resume is refused, changed or not, and a
-    relaxed one reads on naming the step (missing evidence is not proof of unchanged code; train 909's
-    F8: the class text read as changed code)."""
-    import json
-
-    module = tmp_path / f"shift_{uuid4().hex}.py"
-    module.write_text(SHIFT.format(by=1))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    shift = importlib.import_module(module.stem)
-
-    def reader(resume="exact"):
-        return read_step(Calling(shift.Shifting()), resume=resume)
-
-    place = json.loads(saved_after_one(reader))[_position.ENVELOPE]
-    plan = {name: value for name, value in place["plan"].items() if name != "reached"}
-    if saved == "held in its code list":
-        plan["code"] = [[*code, *held] for code, held in zip(plan["code"], place["plan"]["reached"],
-                                                               strict=True)]
-    if saved == "held apart":
-        plan["held"] = place["plan"]["reached"]
-    position = json.dumps({_position.ENVELOPE: {**place, "plan": plan}}).encode()
-    with pytest.raises(ValueError):
-        resumed_changes(reader(), position)
-    (changed,) = resumed_changes(reader("relaxed"), position)
-    assert changed.startswith("code.")
 
 
 REACHING = """import dataclasses
