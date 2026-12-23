@@ -31,23 +31,25 @@ def ci(tmp_path, monkeypatch):
 
 def computed(ci, place: Path, monkeypatch) -> str:
     """What this host, left as the last of these machines of one CPU model, names as computing its rows: each
-    what its kernel offers, its first data cache's size and the XLA_FLAGS its task is given, the last's the
-    suite's own, as if given none."""
+    what its kernel offers, its first data cache's size and the XLA_FLAGS its task is given, one flag's last
+    value the one XLA takes, and the last's the suite's own in another order, as if given none."""
     host, named = ci.digests.host(), []
     for name in ("CPUINFO", "L1D"):
         monkeypatch.setattr(host, name, place / name)
     suites = lane_environment.configured({"JAX_PLATFORMS": "cpu"})["XLA_FLAGS"]
+    isa = "--xla_cpu_max_isa={}".format
     for offered, cache, flags in (
             ("fpu avx2 fma avx512f", "32K", ""), ("avx2 fma", "48K", ""),
-            ("avx2 fma", "32K", "--xla_cpu_max_isa=AVX512"), ("ibrs avx2 fma", "32K", ""),
-            ("avx2 fma", "32K", suites)):
+            ("avx2 fma", "32K", f"{isa('AVX')} {isa('AVX2')}"),
+            ("avx2 fma", "32K", f"{isa('AVX2')} {isa('AVX')}"), ("ibrs avx2 fma", "32K", ""),
+            ("avx2 fma", "32K", " ".join(reversed(suites.split())))):
         host.CPUINFO.write_text(
             f"vendor_id : AuthenticAMD\ncpu family : 25\nmodel : 17\nflags : {offered}\n")
         host.L1D.write_text(cache)
         monkeypatch.setenv("XLA_FLAGS", flags)
         named.append(host.arithmetic())
-    assert len(set(named)) == 4 and named[3] == named[4]
-    return named[4]
+    assert len(set(named)) == 5 and named[4] == named[5]
+    return named[5]
 
 
 def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time(

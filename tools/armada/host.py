@@ -1,6 +1,7 @@
 """The host a process runs on, as the CI's records, the tests' shared compilation cache and its XLA
 bundles key it: a tool, not Dew's library, which keys nothing by its host."""
 
+import collections
 import functools
 import hashlib
 import importlib
@@ -112,8 +113,13 @@ def arithmetic(cpuinfo: str | None = None) -> str:
     320 products in three orders between them)."""
     fields, lane = described(cpuinfo), lane_environment().configured(os.environ)
     offered = [name for name in fields.get("flags", "").split() if _FLOATS.search(name)]
+    # As XLA reads them: two flags in any order, one flag's values in theirs, of which it takes the last or
+    # all in turn.
+    flags, xla_flags = collections.defaultdict(list), lane_environment().xla_flags
+    for name, span in xla_flags.spans(lane["XLA_FLAGS"]):
+        flags[name].append(xla_flags.value(name, span))
     told = [*sorted({*offered, *fields.get("Features", "").split()}),
-            L1D.read_text() if L1D.is_file() else "", *sorted(lane["XLA_FLAGS"].split()),
+            L1D.read_text() if L1D.is_file() else "", sorted(flags.items()),
             lane.get("JAX_DEFAULT_MATMUL_PRECISION"), lane.get("DEW_WIDE_CPU_ARITHMETIC")]
     return f"{cpu_class(cpuinfo)}-{hashlib.sha256(repr(told).encode()).hexdigest()[:8]}"
 

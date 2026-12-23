@@ -65,18 +65,15 @@ jobs:
             compiled-${{ matrix.class }}-
       - name: Fetch what its shards left
         shell: bash
-        run: |
-          mkdir "$RUNNER_TEMP/left"
-          for id in $ARCHIVES; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$id.zip"
-            unzip -q "$RUNNER_TEMP/$id.zip" -d "$RUNNER_TEMP/left/$id"
-          done
+        run: python3 tools/armada/compiled.py fetch "$RUNNER_TEMP/left" $ARCHIVES
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVES: ${{ matrix.archives }}
       - name: Join them to the class's programs
         shell: bash
-        run: python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
+        run: |
+          shopt -s nullglob
+          python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
         env:
           # A class's programs plain, about a tenth of it as GitHub compresses them: six full classes are 4.4 GB of
           # the repository's 10.7, beside the 5.3 of environments and fixtures every shard starts from. A class's

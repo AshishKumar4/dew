@@ -23,6 +23,7 @@ import re
 import subprocess
 import tarfile
 import time
+import zipfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -144,9 +145,24 @@ def left(landed: str) -> dict[str, list[int]]:
         if (run["head_branch"] == "main" and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
                 and run["display_title"].startswith(f"train-gha shards {landed[:9]}")):
             for each in listed(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"):
-                if name := re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"]):
+                name = re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"])
+                if name and not each["expired"]:
                     found[name[1]].append(each["id"])
     return found
+
+
+def fetch(into: Path, archives: Sequence[int], landed: str) -> None:
+    """Unpack each of `archives` (`left`'s) of commit `landed` into `into`. One GitHub no longer lists,
+    expired or replaced since it did, is said and left out, its programs for the next train to compile; one
+    it lists and does not give ends the job."""
+    for archive in archives:
+        zipped = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{archive}/zip"]
+        got = subprocess.run(zipped, stdout=subprocess.PIPE, check=False)
+        if got.returncode and not any(archive in kept for kept in left(landed).values()):
+            print(f"::warning::archive {archive} went before it was fetched: its programs are compiled again")
+            continue
+        got.check_returncode()
+        zipfile.ZipFile(io.BytesIO(got.stdout)).extractall(into / str(archive))
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
@@ -181,6 +197,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     commands.choices["join"].add_argument("limit", type=int)
     commands.choices["join"].add_argument("archives", type=Path, nargs="*")
     commands.add_parser("find")
+    commands.add_parser("fetch").add_argument("into", type=Path)
+    commands.choices["fetch"].add_argument("archives", type=int, nargs="*")
     for name in ("superseded", "replace"):
         commands.add_parser(name).add_argument("cpu_class")
     given = parser.parse_args(argv)
@@ -193,6 +211,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             kept = sorted(left(os.environ["GITHUB_SHA"]).items())
             print("left=" + json.dumps([{"class": cpu_class, "archives": " ".join(map(str, archives))}
                                         for cpu_class, archives in kept]))
+        case "fetch":
+            fetch(given.into, given.archives, os.environ["GITHUB_SHA"])
         case "superseded":
             later = landings(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])["behind"]
             print(f"superseded={json.dumps(bool(later))}")

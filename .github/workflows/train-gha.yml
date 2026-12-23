@@ -142,6 +142,11 @@ jobs:
               echo "::warning::the environment of Python $python could not be mounted: the job installs its own"
               continue
             fi
+            # Before anything is mounted where the job works: a mount there can be neither removed nor installed over.
+            if [ "$(cat "$at/image/.venv-$python/.dew-venv-root")" != "$(printf '%s\n%s' "$PWD" "$HOME")" ]; then
+              echo "::warning::the environment of Python $python was made in another directory: the job installs its own"
+              continue
+            fi
             mkdir -p "$pythons"
             for each in "$at/image/cpython-$python"*; do
               if [ -L "$each" ]; then
