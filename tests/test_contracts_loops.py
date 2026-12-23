@@ -365,6 +365,11 @@ def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
         np.testing.assert_array_equal(np.asarray(got), np.full((2,), expected))
 
 
+SAVED_PULLBACK_SEEDS = 512
+"""The saved later-pass pullbacks site's seeds at two passes, a window a draw, sized by `seeds_for` paired
+(armada, 12-21)."""
+
+
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
     sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`), stacking no bank of the pass's finished
@@ -378,10 +383,9 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                  remat=REMAT_POLICIES["save_dot_with_context_except_mlp"])
     kept = saved.clone(remat=None)
     draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
-    assert_as_exact(_each(_step(saved, scan="scanned", forward=True)),
-                    dew_path(_each(_step(kept, scan="plain"))), _windows(draw, lambda place: 2),
-                    "saved later-pass pullbacks at two passes", seeds=16, terms=False, truth_fn=_each(truth),
-                    examples=True)
+    assert_as_exact(_step(saved, scan="scanned", forward=True), dew_path(_step(kept, scan="plain")),
+                    lambda seed: (*draw(seed), jnp.int32(2)), "saved later-pass pullbacks at two passes",
+                    seeds=SAVED_PULLBACK_SEEDS, terms=False, truth_fn=truth)
     with jax.enable_x64(new_val=True):
         draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
         theirs = [jax.jit(truth)(*given) for given in draws]
