@@ -1039,6 +1039,7 @@ def _named_states() -> Iterator[tuple[str, _TraceState]]:
                 if isinstance(state, config.State) and name not in UNCACHED)
 
 
+@functools.cache
 def _named_state(name: str) -> _TraceState:
     """The state `_named_states` names `name`."""
     from jax._src import config
@@ -1069,7 +1070,9 @@ class Carried:
 
         with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
             for name, value in self.states:
-                stack.enter_context(_named_state(name)(value))
+                # A state that stands so here is entered already: a server enters some 165 twice a step.
+                if (held := (state := _named_state(name)).value) is not value and held != value:
+                    stack.enter_context(state(value))
             yield
 
     def traced(self, *apart) -> "Carried":

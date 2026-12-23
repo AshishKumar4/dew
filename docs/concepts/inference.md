@@ -298,6 +298,8 @@ A server compiles a step the first time it needs one: for each number and width 
 server.prepare([128, 512, 2048])
 ```
 
+Compiling shares the host with the steps, so a server draws more slowly until it has what it needs. To measure one, run your requests once and time them the second time.
+
 Without it, a pool that names no `pages` compiles its next size, for the steps it has run and the prompts that wait, on a background thread once its rows hold half of the current one, and the steps go on in the pool they have. If a row needs more pages before that size is ready, the row seated last gives up its pages and prefills again later, with the same draws.
 
 ### Keeping prefixes on disk

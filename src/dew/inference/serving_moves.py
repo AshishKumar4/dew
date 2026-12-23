@@ -6,15 +6,16 @@ movers take, and the copies its prefix cache's pages and row states make off the
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
-from dew.batch import Variables
+from dew.batch import Settled, Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
 from dew.distributed.regions import moved
 from dew.inference.pages import Transfers
@@ -129,24 +130,51 @@ def by_group(pairs: Sequence[tuple[int, int]], groups: int, slots: int, entries:
         yield columns[0], columns[1]
 
 
+CALL_BYTES = 4 << 20
+"""What a host link moves in about the time a copy's program takes to call (0.2 ms at 25 GB/s): the places one
+call pads itself to hold no more (`call_shapes`), so its padding costs no more than the call."""
+
+
+def call_shapes(place: Variables, most: int) -> Variables:
+    """The shapes one call of a copy's program moves, of `place`, one place's (`[1, ...]` each leaf): as many
+    places as `CALL_BYTES` holds, at least one, and no more than the `most` a step may owe. A page of a few
+    layers' keys goes several a call, a recurrent row's state alone: a call of as many places as a row's
+    table names moved a state for every page of the longest context a server takes."""
+    size = sum(math.prod(leaf.shape) * leaf.dtype.itemsize for leaf in jax.tree.leaves(place))
+    share = max(1, min(most, CALL_BYTES // size))
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((share, *leaf.shape[1:]), leaf.dtype), place)
+
+
+class _Leaving(NamedTuple):
+    """One call's places on their way off the device: its leaves as they come home, and for each place this
+    process keeps, its group and index in them, the host slots it goes to and what the prefix store names it,
+    None where the store wants none of it."""
+
+    leaves: list[jax.Array]
+    kept: list[tuple[int, int, list[int], bytes | None]]
+
+
 class Places:
     """The host's side of the copies one device store of a server's makes, a paged pool's pages or its row
     states' entries (`kind`), as each step's seating owes them (`dew.inference.pages.Transfers`): the leaves
     each host slot holds, and what the prefix store `store` writes and has read. A process keeps its own
-    groups' alone, `local` of the server's `groups`; a call moves at most `share` places a group, the pages
-    one row's table names."""
+    groups' alone, `local` of the server's `groups`; a call moves `shapes` a group (`call_shapes`). A place
+    copied out is read by the device before the step that gives it to another writes it, and comes home
+    behind that step (`land`): a step that copies places back alone waits, for the slots it reads."""
 
-    def __init__(self, kind: Kind, groups: int, local: Sequence[int], share: int,
+    def __init__(self, kind: Kind, groups: int, local: Sequence[int], shapes: Variables,
                  store: PrefixStore | None) -> None:
         self.kind: Kind = kind
         self.groups = groups
         self.local = local
-        self.share = share
+        self.shapes = shapes
         self.store = store
         self._slots: dict[tuple[int, int], list[np.ndarray]] = {}
         """Each host slot's leaves, by its group and its index in the group's tier."""
         self._owed: dict[int, Transfers] = {}
         """This process's copies of the step being prepared, by group."""
+        self._leaving: deque[_Leaving] = deque()
+        """The copies out no host slot holds yet, the oldest first."""
 
     def owed(self, transfers: Mapping[int, Transfers]) -> list[list[list[int]]]:
         """Take each local group's `transfers`, and say them as every process's calls take them: the
@@ -159,40 +187,41 @@ class Places:
         return [out, back]
 
     def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], *,
-             read: Callable[[np.ndarray], Variables], home: Callable[[Variables], Sequence[np.ndarray]],
-             write: Callable[[np.ndarray, Variables], None], shapes: Variables,
+             read: Callable[[np.ndarray], Variables], home: Callable[[list[jax.Array]], list[jax.Array]],
+             write: Callable[[np.ndarray, Variables], None],
              placed: Callable[[list[np.ndarray]], list[jax.Array]]) -> None:
         """Make the copies every process said (`owed`): each place `out` of its group's part read off the
-        device (`read`, this process's groups' brought `home`) into its host slots and the prefix store, then
-        each one `back` written (`write`) from its host slot or what the store read, a row of
-        `share` places a group each call, so one program of each serves every step. `shapes` are those
-        `share` places' as they are read, `placed` lays this process's rows of them over the server's."""
+        device (`read`) and sent `home`, for its host slots and the prefix store (`land`), then each one
+        `back` written (`write`) from its host slot or what the store read, a call's places at a time
+        (`shapes`), so one program of each serves every step. `placed` lays this process's rows of them over
+        the server's."""
         slots: dict[tuple[int, int], list[int]] = defaultdict(list)
         digests: dict[tuple[int, int], bytes] = {}
         for group, moves in self._owed.items():
             for place, slot in moves.spills:
                 slots[group, place].append(slot)
             digests.update(((group, place), digest) for place, digest in moves.stores)
+        share = jax.tree.leaves(self.shapes)[0].shape[0]
+
         def calls(moves: Sequence[tuple[int, int]]) -> Iterator[tuple[np.ndarray, list[list[int]]]]:
             """Each call's places, `[groups, share]`, and each group's own of them."""
             by_group = [[place for owner, place in moves if owner == group] for group in range(self.groups)]
-            for start in range(0, max(map(len, by_group)), self.share):
-                taken = [places[start:start + self.share] for places in by_group]
-                indices = np.full((self.groups, self.share), DROPPED, np.int32)
+            for start in range(0, max(map(len, by_group)), share):
+                taken = [places[start:start + share] for places in by_group]
+                indices = np.full((self.groups, share), DROPPED, np.int32)
                 for group, places in enumerate(taken):
                     indices[group, :len(places)] = places
                 yield indices, taken
 
         for indices, taken in calls(out):
-            leaves = home(read(indices))
-            for group in self.local:
-                for index, place in enumerate(taken[group]):
-                    held = [np.asarray(leaf)[group, index].copy() for leaf in leaves]
-                    for slot in slots.get((group, place), ()):
-                        self._slots[group, slot] = held
-                    if self.store is not None and (group, place) in digests:
-                        self.store.put(self.kind, digests[group, place], held)
-        # Read after every place is out: a slot a copy back reads is none a copy out takes (`HostTier.read`).
+            self._leaving.append(_Leaving(home(jax.tree.leaves(read(indices))), [
+                (group, index, slots.get((group, place), []), digests.get((group, place)))
+                for group in self.local for index, place in enumerate(taken[group])]))
+        # The tier names a place's slot as its copy out is booked, so a copy back may read one an earlier
+        # step's copy fills, or this step's: all land first. No copy out of this step's takes a slot a copy
+        # back already reads (`HostTier.read`).
+        if back:
+            self.land()
         sources: dict[tuple[int, int], list[np.ndarray]] = {}
         for group, moves in self._owed.items():
             for source, place in moves.uploads:
@@ -200,13 +229,28 @@ class Places:
                 assert leaves is not None, "a prompt is seated over what the store read whole"
                 sources[group, place] = leaves
         for indices, taken in calls(back):
-            rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(shapes)]
+            rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype)
+                    for leaf in jax.tree.leaves(self.shapes)]
             for mine, group in enumerate(self.local):
                 for index, place in enumerate(taken[group]):
                     for row, leaf in zip(rows, sources[group, place], strict=True):
                         row[mine, index] = leaf
-            write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
+            write(indices, jax.tree.unflatten(jax.tree.structure(self.shapes), placed(rows)))
         self._owed = {}
+
+    def land(self, *, wait: bool = True) -> None:
+        """Put the places copied out that have come home in their host slots, and hand the prefix store its
+        own; every one, waiting for those still on their way, unless `wait` is False."""
+        while self._leaving and (wait or all(isinstance(leaf, Settled) and leaf.is_ready()
+                                             for leaf in self._leaving[0].leaves)):
+            leaves, kept = self._leaving.popleft()
+            arrays = [held_here(leaf) for leaf in leaves]
+            for group, index, slots, digest in kept:
+                held = [leaf[group, index].copy() for leaf in arrays]
+                for slot in slots:
+                    self._slots[group, slot] = held
+                if self.store is not None and digest is not None:
+                    self.store.put(self.kind, digest, held)
 
 
 def abstract(tree):

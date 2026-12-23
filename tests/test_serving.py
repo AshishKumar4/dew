@@ -86,6 +86,9 @@ def held(pages: int, **tier) -> PagedKV:
 
 
 NINE, TWELVE = (1, 2, 3, 4, 1, 2, 3, 4, 1), (1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4)
+THIRTEEN = tuple(tuple(1 + (at * step + start) % 11 for at in range(13))
+                 for start, step in ((0, 1), (3, 2), (7, 5)))
+"""Three prompts of three pages and a token, no two of which begin alike."""
 ONE_SLOT = {"slots": 1, "admission": 1}
 FLOWS = {
     # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
@@ -102,6 +105,13 @@ FLOWS = {
                              prepared=True),
     "loop prefix": Flow("loop", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
     "drafter prefix": Flow("drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
+    # A drafter's window ring beside paged layers: each row's own, admitted a few rows at a time, read by a
+    # prefix's rows from the state its prompt left, and sent to the host and back.
+    "ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, admission=1, hits=24,
+                         prepared=True),
+    "ring drafter, spilled": Flow("ring drafter", states(TWELVE, (1,), ()), {"cache": held(
+        8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
+    "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
     # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
     "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28),
     "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=12),
@@ -142,6 +152,12 @@ FLOWS = {
         6, prefix_states=4, host_pages=8)}, hits=(0, 0, 8), **ONE_SLOT),
     "state from the host": Flow("hybrid", states(NINE, (0,), ()), {"cache": held(
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
+    # A prompt seated beside one that has just taken its prefix's pages and state, read back from the host in
+    # the step that sent them there: to an empty place there, then to one another prefix left.
+    "taken as another is seated": Flow(
+        "hybrid", (((THIRTEEN[0], 2),), ((THIRTEEN[1], 2),), ((THIRTEEN[2], 2), (THIRTEEN[0], 2)),
+                   ((THIRTEEN[1], 2), (THIRTEEN[2], 2)), ((THIRTEEN[0], 2), (THIRTEEN[1], 2))),
+        {"cache": held(8, prefix_states=2, host_pages=6)}, slots=2, hits=(0, 0, 12, 36, 48)),
     "states past the host's pages": Flow("thin hybrid", states(NINE, (0,), (0, 1), (0, 2), (0, 1), (0,)),
                                          {"cache": held(8, prefix_states=1, host_pages=2)}, **ONE_SLOT),
     # What the weights and the cache are held as.

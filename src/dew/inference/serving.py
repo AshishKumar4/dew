@@ -104,9 +104,10 @@ from dew._coordination import first_ready
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
-from dew.collective import pinned_get
+from dew.collective import pinned
 from dew.distributed.held_rows import HeldRows
 from dew.inference.engine import Waiting, admitted, checked, reloaded, settled, zero_padded
+from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -119,9 +120,9 @@ from dew.inference.serving_caches import (
 from dew.inference.serving_kernel import (
     Admission,
     AdmittedSize,
-    Draws,
     Held,
     Piece,
+    Told,
     entry_shapes,
     joined,
     mixed_refusal,
@@ -135,6 +136,7 @@ from dew.inference.serving_moves import (
     Places,
     abstract,
     by_group,
+    call_shapes,
     held_by_all,
     held_here,
     row_groups,
@@ -267,7 +269,7 @@ class Server:
         """The requests a last step with nothing to run left its prefix store at work for (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
-        self._pending: tuple[checkify.Error, Draws | None, list[tuple[int, Row, int]]] | None = None
+        self._pending: tuple[checkify.Error, Told, list[tuple[int, Row, int]]] | None = None
         """The call in flight: its device checks, its draws, and each row it ran by its place in them, with
         the seat it ran in, as a row may move or be seated again before they are read (`_settle`)."""
         self.rows = rows
@@ -582,9 +584,12 @@ class Server:
         """The host's side of the copies the pool's pages and the row states' entries make off the device and
         back (`_copied`); empty for whole rows."""
         if isinstance(rows, PagedRows):
-            kinds: tuple[Kind, ...] = "page", "state"
-            self._places = {kind: Places(kind, self.groups, self._local, rows.width, rows.pages[0].store)
-                            for kind in kinds}
+            page = page_shapes(self._resident, self._carried, 1)
+            moving: dict[Kind, Variables] = {"page": call_shapes(page, rows.width)}
+            if self._state_shapes is not None:
+                moving["state"] = call_shapes(entry_shapes(self._state_shapes, 1), rows.states)
+            self._places = {kind: Places(kind, self.groups, self._local, shapes, rows.pages[0].store)
+                            for kind, shapes in moving.items()}
 
     def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, fitted: bool = False,
                 alone: bool = False) -> dict[Piece, bool]:
@@ -1195,8 +1200,10 @@ class Server:
             count = call.placement.rows or self.sizes.group
             ran = [(slot // self.sizes.group * count + slot % self.sizes.group, row, row.seat)
                    for slot, row in self._rows.items()]
-            error, (self._resident, self._carried, draws) = self.programs.run(
+            error, (self._resident, self._carried, told) = self.programs.run(
                 call, self.variables, self._resident, self._carried)
+            # On its way home as it is made, so the step that reads it waits for no copy.
+            told.words.copy_to_host_async()
             self._capture(captures)
             self._captures = []
         self.programs.extent = max(held["reach"] for held in said)
@@ -1204,11 +1211,11 @@ class Server:
             self.programs.compile_ahead(ahead, self._sizes_said(said))
         self.programs.call_ahead(said, call.size, waiting_step)
         self.steps += 0 if call.placement.alone else self.decode_steps
-        self._settle()
+        self._settle(landing=False)
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
         # been read: the slot is free for the next seating.
         self._retiring.clear()
-        self._pending = error, draws, ran
+        self._pending = error, told, ran
 
     def _finished_said(self) -> JSON:
         """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
@@ -1250,10 +1257,11 @@ class Server:
         if not isinstance(self.rows, PagedRows):
             return {}
         parts = {group: self.rows.pages[group] for group in self._local}
-        pages = self._places["page"].owed({group: part.drained() for group, part in parts.items()})
-        states = self._places["state"].owed({group: part.states.drained() for group, part in parts.items()
-                                             if part.states is not None})
-        return {"page": pages, "state": states}
+        owed: dict[Kind, Mapping[int, Transfers]] = {
+            "page": {group: part.drained() for group, part in parts.items()},
+            "state": {group: part.states.drained() for group, part in parts.items()
+                      if part.states is not None}}
+        return {kind: places.owed(owed[kind]) for kind, places in self._places.items()}
 
     def _copied(self, kind: Kind, booked: Sequence[Mapping[str, list[list[list[int]]]]]) -> None:
         """Make the copies every process `booked` (`_owed`): the pool's pages' before the step's program
@@ -1262,8 +1270,6 @@ class Server:
                      for side in (0, 1))
         if not out and not back:
             return
-        rows = self.rows
-        assert isinstance(rows, PagedRows)
         reading, writing = (("read_pages", "written_pages") if kind == "page"
                             else ("read_entries", "written_entries"))
 
@@ -1278,17 +1284,7 @@ class Server:
             else:
                 self._states = self.programs.movers[writing](self._states, places, held)
 
-        def home(leaves: Variables) -> Sequence[np.ndarray]:
-            held = jax.tree.leaves(leaves)
-            return [held_here(leaf) for leaf in held] if self.pooled else pinned_get(held)
-
-        if kind == "page":
-            shapes = page_shapes(self._resident, self._carried, rows.width)
-        else:
-            assert self._state_shapes is not None, "a state moves where rows keep one"
-            shapes = entry_shapes(self._state_shapes, rows.width)
-        self._places[kind].move(out, back, read=read, home=home, write=write, shapes=shapes,
-                                placed=self.programs.placed)
+        self._places[kind].move(out, back, read=read, home=pinned, write=write, placed=self.programs.placed)
 
     def run(self) -> None:
         """Step until every queued and running request has resolved. A step that fails stops the server:
@@ -1821,7 +1817,15 @@ class Server:
             state = int(transitions[state, classes[token]])
         return state
 
-    def _settle(self) -> None:
+    def _settle(self, *, landing: bool = True) -> None:
+        """Read the last call's draws (`_drawn`), and put what earlier steps copied off the device where it is
+        kept: all of it, or without `landing` what has come home, a step waiting for no copy
+        (`serving_moves.Places.land`)."""
+        self._drawn()
+        for places in self._places.values():
+            places.land(wait=landing)
+
+    def _drawn(self) -> None:
         """Read the previous call's draws into their rows, iteration by
         iteration and each iteration's tokens in order (one a token a step, a
         speculative block's kept slots); resolve the rows that ended at the
@@ -1832,37 +1836,42 @@ class Server:
         over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
-        *read, ran = self._pending
-        error, draws = jax.tree.map(held_here, tuple(read))
+        error, told, ran = self._pending
+        failed, draws = told.read(held_here(told.words))
         self._pending = None
-        try:
-            error.throw()
-        except BaseException as failure:
-            self.fail(failure)
-            raise
+        if failed:
+            try:
+                jax.tree.map(held_here, error).throw()
+            except BaseException as failure:
+                self.fail(failure)
+                raise
         now = time.perf_counter()
         drew: dict[int, Row] = {}
-        for step in range(0 if draws is None else draws.drawn.shape[0]):
+        if draws is None:
+            return
+        # Python's own numbers, made of every row's at once: a step of many rows waits on this loop.
+        drawn, tokens, behavior, raw, stopped = (leaf.tolist() for leaf in (
+            draws.drawn, draws.token, draws.behavior, draws.raw, draws.stopped))
+        for step in range(len(drawn)):
             for place, row, seat in ran:
                 slot = row.slot
                 # A row that left its seat since, or was seated again, draws these tokens again itself.
                 if row.seat != seat or self._rows.get(slot) is not row:
                     continue
-                kept = np.flatnonzero(draws.drawn[step, place])
-                if not len(kept):
+                kept = [at for at, took in enumerate(drawn[step][place]) if took]
+                if not kept:
                     continue
                 if row.ticket.first is None:
                     row.ticket.first = now
-                row.tokens.extend(int(token) for token in draws.token[step, place, kept])
+                for held, given in ((row.tokens, tokens), (row.behavior, behavior), (row.raw, raw)):
+                    held.extend([given[step][place][at] for at in kept])
                 row.unfed = row.tokens[-1] if draws.pending is not None and draws.pending[step, place] else -1
                 row.acceptance = None if draws.acceptance is None else draws.acceptance[step, place]
-                row.behavior.extend(float(value) for value in draws.behavior[step, place, kept])
-                row.raw.extend(float(value) for value in draws.raw[step, place, kept])
-                if draws.head_ids is not None:
+                if draws.head_ids is not None and draws.head_log_probs is not None:
                     row.head_ids.extend(draws.head_ids[step, place, kept])
                     row.head_log_probs.extend(draws.head_log_probs[step, place, kept])
                 drew[slot] = row
-                if draws.stopped[step, place] or len(row.tokens) >= row.budget:
+                if stopped[step][place] or len(row.tokens) >= row.budget:
                     del self._rows[slot]
                     self._kept_history(slot, row)
                     self.rows.release(row)

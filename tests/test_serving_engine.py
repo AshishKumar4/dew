@@ -4,10 +4,13 @@ carry across steps, a step settles its pass or fails it whole, a turn's bound co
 a request's callback may reload from its own step, and a request that waits once closing is seen is
 answered."""
 
+import contextlib
 import dataclasses
 import errno
+import functools
 import json
 import shutil
+import sys
 import sysconfig
 import threading
 from collections.abc import Callable
@@ -619,6 +622,36 @@ def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_
         assert answers == [[0.5] * 2, [0.5] * 3]
     finally:
         jax.config.update("jax_raise_persistent_cache_errors", raises)
+
+
+def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_behind_it():
+    """While programs compile behind a server's steps (`compiled_behind`), two at once here, a thread that
+    waits for Python's lock is given it within a tenth of a millisecond, a trace being Python that never
+    waits; once the last ends, failed or not, at the interpreter's own interval again (row 19819)."""
+    from dew.inference.engine import compiled_behind
+
+    own, ends, held = sys.getswitchinterval(), (threading.Event(), threading.Event()), []
+
+    def compiling(end, failure=None):
+        held.append(sys.getswitchinterval())
+        assert end.wait(60)
+        if failure is not None:
+            raise failure
+
+    sys.setswitchinterval(0.003)
+    try:
+        works = [compiled_behind(contextlib.nullcontext, functools.partial(compiling, *asked), name="behind")
+                 for asked in ((ends[0],), (ends[1], ValueError("no such program")))]
+        for end, (thread, outcome) in zip(ends, works, strict=True):
+            assert sys.getswitchinterval() <= 1e-4
+            end.set()
+            thread.join(60)
+            assert outcome.done()
+        assert max(held) <= 1e-4 and sys.getswitchinterval() == 0.003
+        with pytest.raises(ValueError):
+            works[1][1].result()
+    finally:
+        sys.setswitchinterval(own)
 
 
 ENDS = """

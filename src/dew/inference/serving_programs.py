@@ -50,6 +50,7 @@ from dew.inference.serving_kernel import (
     compiled_for,
     decode_programs,
     entry_programs,
+    entry_shapes,
     filling_program,
     grown_program,
     halt_program,
@@ -66,7 +67,14 @@ from dew.inference.serving_kernel import (
     table_program,
 )
 from dew.inference.serving_keys import compile_row_keys, key_data, row_keys
-from dew.inference.serving_moves import held_by_all, held_here, keyed_on, local_groups, row_groups
+from dew.inference.serving_moves import (
+    call_shapes,
+    held_by_all,
+    held_here,
+    keyed_on,
+    local_groups,
+    row_groups,
+)
 from dew.inference.serving_room import (
     Fit,
     Terms,
@@ -451,13 +459,18 @@ class Programs:
             captured = places(self.groups, self.sizes.share)
             calls["captured"] = (states, resident, carried, captured, captured)
         assert isinstance(self.rows, PagedRows)
-        if self.rows.pages[0].offloads:
-            share = self.rows.width
-            held = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-                (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted),
-                page_shapes(resident, carried, share))
-            calls["read_pages"] = (resident, carried, places(self.groups, share))
-            calls["written_pages"] = (resident, carried, places(self.groups, share), held)
+
+        def copied(name: str, store: tuple, place: Variables, most: int) -> None:
+            moved = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+                (self.groups, *leaf.shape), leaf.dtype, sharding=self._admitted), call_shapes(place, most))
+            at = places(*jax.tree.leaves(moved)[0].shape[:2])
+            calls[f"read_{name}"], calls[f"written_{name}"] = (*store, at), (*store, at, moved)
+
+        part = self.rows.pages[0]
+        if part.offloads:
+            copied("pages", (resident, carried), page_shapes(resident, carried, 1), self.rows.width)
+        if states is not None and part.states is not None and part.states.offloads:
+            copied("entries", (states,), entry_shapes(states, 1), self.rows.states)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)
         return calls

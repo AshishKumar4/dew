@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
+import math
 from collections.abc import Callable, Hashable, Mapping
 from typing import ClassVar, NamedTuple
 
@@ -62,10 +63,10 @@ from dew.nn.kv_cache import (
     as_words,
     continued_rows,
     from_words,
-    is_paged,
     leaf_name,
     pages_read,
     pages_written,
+    pooled_in,
     reaching,
     row_axis,
     staged,
@@ -219,6 +220,63 @@ class Draws:
     acceptance: jax.Array | None = None
     """What each row's next block drafts by, `[slots, 3]` (`DecoderState.acceptance`); None where a plan
     prices no draft."""
+
+
+class Drawn(NamedTuple):
+    """A call's `Draws` as the host holds them, each field `[steps, slots, ...]`."""
+
+    token: np.ndarray
+    drawn: np.ndarray
+    stopped: np.ndarray
+    ended: np.ndarray
+    behavior: np.ndarray
+    raw: np.ndarray
+    head_ids: np.ndarray | None = None
+    head_log_probs: np.ndarray | None = None
+    pending: np.ndarray | None = None
+    acceptance: np.ndarray | None = None
+
+
+@struct.dataclass
+class Told:
+    """What the host reads of a call, in one array it copies once: `words` `[slots, count]`, each row's draws
+    (`Draws`, each iteration's), and whether a check of the call's failed, whose error it then reads. A copy a
+    field was eight transfers and eight waits a step, each a turn of Python's lock."""
+
+    words: jax.Array
+    fields: tuple[tuple[str, tuple[int, ...], str], ...] = struct.field(pytree_node=False)
+    """Each field of the draws the words hold, in order, by its name, its shape a row and its dtype; none
+    where the call drew nothing."""
+
+    @staticmethod
+    def of(draws: Draws | None, error: checkify.Error) -> Told:
+        """`draws`, each field `[steps, slots, ...]`, and whether `error` holds a failure."""
+        held = {} if draws is None else {field.name: value for field in dataclasses.fields(draws)
+                                         if (value := getattr(draws, field.name)) is not None}
+        rows = {name: jnp.moveaxis(value, 1, 0) for name, value in held.items()}
+        failed = jnp.any(jnp.stack([jnp.any(leaf) for leaf in jax.tree.leaves(error) if leaf.dtype == bool]
+                                   or [jnp.zeros((), bool)]))
+        count = next((len(value) for value in rows.values()), 1)
+        words = [_words(value).reshape(count, -1) for value in rows.values()]
+        return Told(jnp.concatenate([jnp.broadcast_to(_words(failed), (count, 1)), *words], axis=1), tuple(
+            (name, value.shape[1:], value.dtype.name) for name, value in rows.items()))
+
+    def read(self, words: np.ndarray) -> tuple[bool, Drawn | None]:
+        """Whether a check failed, and the draws, of `words` as the host holds them."""
+        held, start = {}, 1
+        for name, shape, dtype in self.fields:
+            stop = start + math.prod(shape) * max(1, np.dtype(dtype).itemsize // 4)
+            part = np.ascontiguousarray(words[:, start:stop])
+            part = part.astype(bool) if dtype == "bool" else part.view(dtype)
+            held[name] = np.moveaxis(part.reshape(len(words), *shape), 0, 1)
+            start = stop
+        return bool(words[:, 0].any()), Drawn(**held) if held else None
+
+
+def _words(value: jax.Array) -> jax.Array:
+    """`value` as 32-bit words, its bits kept, a truth a word."""
+    return value.astype(jnp.uint32) if value.dtype == bool else jax.lax.bitcast_convert_type(
+        value, jnp.uint32)
 
 
 def _base_rows(model: nn.Module, rows: int) -> jax.Array | None:
@@ -481,8 +539,10 @@ def _rows_first(decoder: DecoderState, *, paged: bool = False, back: bool = Fals
     leaf's rows first, a run's bank's past its layers (`row_axis`) moved before them, and of a `paged` pool's
     leaf its pages (`_pages_axis`), so the admission's one row sharding places it as every admission leaf;
     `back`, each leaf again as its model holds it."""
+    pooled = pooled_in(decoder)
+
     def moved(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
-        axis = _pages_axis(path) if paged and leaf_name(path) in POOLED else row_axis(path)
+        axis = _pages_axis(path) if paged and pooled(path) else row_axis(path)
         return leaf if not axis else jnp.moveaxis(leaf, 0, axis) if back else jnp.moveaxis(leaf, axis, 0)
 
     return jax.tree_util.tree_map_with_path(moved, decoder)
@@ -567,10 +627,11 @@ class Paged:
             fresh = _rows_first(left, paged=True, back=True)
         rows, pages, size = admission.cursors.shape[0], model.kv_cache.pages, model.kv_cache.page_size
         assert pages is not None and size is not None, "a paged row's model holds a pool"
+        pooled = pooled_in(state.decoder)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
                    updated: jax.Array) -> jax.Array:
-            if leaf_name(path) in POOLED:
+            if pooled(path):
                 if admission.prefilled is None:
                     return updated
                 axis = _pages_axis(path)
@@ -662,14 +723,15 @@ def lent_rows(groups: int, columns: int | None, narrow: tuple | None, resident: 
     a mesh of their own, go on from (`_prefilled_apart`), rows first: each leaf of a row's own, a dense
     cache's cut to its `narrow` shape (`narrow_shapes`), and of a paged pool the pages the first `columns` of
     its row of `tables` name."""
-    paged = columns is not None
+    paged, decoder = columns is not None, joined(resident, carried).decoder
+    pooled = pooled_in(decoder)
 
     def lent(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
-        if paged and leaf_name(path) in POOLED:
+        if paged and pooled(path):
             return _pages_lent(leaf, tables[:, :columns], groups, _pages_axis(path))
         return _taken(leaf, rows, groups, row_axis(path))
 
-    held = jax.tree_util.tree_map_with_path(lent, joined(resident, carried).decoder)
+    held = jax.tree_util.tree_map_with_path(lent, decoder)
     if narrow is not None:
         cut = dict(narrow)
         held = dataclasses.replace(held, cache=jax.tree_util.tree_map_with_path(
@@ -716,17 +778,19 @@ def _pages_prefilled_apart(model: nn.Module, params: Variables, pad_id: int, pla
     first = 1 + within[:, None] * columns
     tables = jnp.where(jnp.arange(width) < columns, first + jnp.arange(width), NULL_PAGE).astype(jnp.int32)
 
-    def pooled(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
-        if leaf_name(path) not in POOLED:
+    going_on = None if lent is None else _rows_first(lent, paged=True, back=True)
+    pooled = pooled_in(going_on)
+
+    def pool(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
+        if not pooled(path):
             return leaf
         axis = _pages_axis(path)
         pages = grouped(leaf, axis, groups)
         null = jnp.zeros_like(jax.lax.slice_in_dim(pages, 0, 1, axis=axis + 1))
-        pool = jnp.concatenate([null, pages], axis=axis + 1)
-        return pool.reshape(*leaf.shape[:axis], part * groups, *leaf.shape[axis + 1:])
+        return jnp.concatenate([null, pages], axis=axis + 1).reshape(
+            *leaf.shape[:axis], part * groups, *leaf.shape[axis + 1:])
 
-    held = None if lent is None else jax.tree_util.tree_map_with_path(
-        pooled, _rows_first(lent, paged=True, back=True))
+    held = None if going_on is None else jax.tree_util.tree_map_with_path(pool, going_on)
     with reaching(columns * size):
         left, real = _pieces_prefilled(own, params, pad_id, placement,
                                        dataclasses.replace(admission, slots=within), progress, held, tables)
@@ -735,10 +799,10 @@ def _pages_prefilled_apart(model: nn.Module, params: Variables, pad_id: int, pla
     behind = chained_depths(model, placement.plan)
     chosen = _columns_written(admission, min(columns, -(-(admission.prompts.tokens.shape[1] + behind) // size)
                                              + 1), size, behind)
-    places = jnp.where(chosen < columns, first + chosen, NULL_PAGE)
+    places, written = jnp.where(chosen < columns, first + chosen, NULL_PAGE), pooled_in(left)
 
     def going(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
-        return _pages_lent(leaf, places, groups, _pages_axis(path)) if leaf_name(path) in POOLED else leaf
+        return _pages_lent(leaf, places, groups, _pages_axis(path)) if written(path) else leaf
 
     return _rows_first(jax.tree_util.tree_map_with_path(going, left), paged=True), real
 
@@ -1023,8 +1087,9 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
         ops, DecoderState(opened, ran.prompted, hidden=states[:, -1]), states,
         None if embeddings is None else ran.layout.apart(embeddings)[1],
         real_slots(admission.prompts.token_fields, (pieces, width)), continued=continued)
+    pooled = pooled_in(held)
     drafted = jax.tree_util.tree_map_with_path(
-        lambda path, rows, prompted: prompted if paged and leaf_name(path) in POOLED else _placed(
+        lambda path, rows, prompted: prompted if paged and pooled(path) else _placed(
             rows, prompted, admission.slots, placement.groups, row_axis(path)), held, seated.cache)
     return unflatten_dict({**resident, **flatten_dict(drafted)}), seated
 
@@ -1106,9 +1171,11 @@ def joined(resident: Slots, carried: Slots) -> Slots:
 
 def _row_leaves(state: Slots, run: Callable[..., jax.Array], *others: Slots) -> Slots:
     """`state` with `run(axis, leaf, *others')` of each leaf that lies by rows, `axis` the one its rows are on
-    (`row_axis`), and a pool's leaves, every row's (`POOLED`), the last given tree's."""
+    (`row_axis`), and a pool's leaves, every row's (`pooled_in`), the last given tree's."""
+    pooled = pooled_in(state)
+
     def taken(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, *rest: jax.Array) -> jax.Array:
-        return (leaf, *rest)[-1] if leaf_name(path) in POOLED else run(row_axis(path), leaf, *rest)
+        return (leaf, *rest)[-1] if pooled(path) else run(row_axis(path), leaf, *rest)
 
     return jax.tree_util.tree_map_with_path(taken, state, *others)
 
@@ -1133,15 +1200,15 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
              stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0,
-             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws | None]]:
+             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Told]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
     own without a compile of its own.
 
     The first iteration takes the admission, the draws come back stacked
     `[steps, slots, emitted]` (a token, or a speculative block's slots, an
-    iteration), and the host throws the error when it reads them, one call
-    later. The state comes back split as it went in.
+    iteration) in one array (`Told`), and the host throws the error when it
+    reads them, one call later. The state comes back split as it went in.
 
     Each iteration checks its own draws; the iterations' errors come out of
     the loop as values and meet in one after it, the first iteration's ahead
@@ -1175,7 +1242,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
                     state, counts), admission, progress), None)
 
             error, state = checkify.checkify(admitted, errors=checkify.user_checks)(joined(resident, carried))
-            return error, (*split_donated(state), None)
+            return error, (*split_donated(state), Told.of(None, error))
         whole = joined(resident, carried)
         if admission is not None and placement.rows is not None:
             # An unused row of the admission names a slot past the rows its group runs, as past them all.
@@ -1196,7 +1263,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
 
             error, _ = checkify.checkify(raised, errors=checkify.user_checks)(error, later)
         state = _put_back(whole, state, placement.rows, placement.groups)
-        return error, (*split_donated(state), draws)
+        return error, (*split_donated(state), Told.of(draws, error))
 
 
 Formats = Slots
@@ -1254,11 +1321,11 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
     vocabulary (`activation_vocab`), as a row's cross-attention keys and
     values keep theirs. `state` is abstract: only its shapes are read.
     """
-    paged = is_paged(state.decoder.cache)
+    pooled = pooled_in(state.decoder.cache)
 
     def kept(path: tuple[jax.tree_util.KeyEntry, ...], sharding: Sharding) -> Sharding:
-        pooled = offloaded and leaf_name(path) in POOLED
-        return sharding.with_memory_kind("pinned_host") if pooled else sharding
+        home = offloaded and leaf_name(path) in POOLED
+        return sharding.with_memory_kind("pinned_host") if home else sharding
 
     if mesh is None:
         device = default_placement()
@@ -1284,7 +1351,7 @@ def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False)
             return placed(leaf, *layers, "activation_batch", None, "activation_kv")
         if leaf_name(path) not in POOLED:
             return placed(leaf, *layers, "activation_batch")
-        if paged:
+        if pooled(path):
             return placed(leaf, *layers, "activation_kv", "pages")
         if leaf_name(path) in SLOT_LEAVES:
             # A dense row's slot leaf, `[rows, entries, *shape]` (`SlotLeaf`): its entries hold no heads.
@@ -1368,7 +1435,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     return formats, _reusable(program, compiled, settled, formats, bindings)
 
 
-type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Draws]]]
+type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
@@ -1427,25 +1494,28 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
         return compiled, True
 
 
-def row_state(path) -> bool:
-    """Whether the decoder cache leaf at `path` is a row's own state, which its prompt leaves in the row's
-    slot (a recurrent mixer's memory and conv tail, latent attention's index keys): any leaf but the paged
-    pool's, its table, a row's cursors and a cross-attention layer's context."""
-    return leaf_name(path) not in POOLED | {TABLE} | ROW_CURSORS | CROSS_CACHE
+def row_states(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
+    """Whether the leaf of a decoder `cache` at a path is a row's own state, which its prompt leaves in the
+    row's slot (a recurrent mixer's memory and conv tail, latent attention's index keys, a block drafter's
+    window ring): any leaf but the paged pool's, its table, a row's cursors and a cross-attention layer's
+    context."""
+    pooled = pooled_in(cache)
+    return lambda path: not pooled(path) and leaf_name(path) not in {TABLE} | ROW_CURSORS | CROSS_CACHE
 
 
 def prefix_rows(decoder: DecoderState) -> Variables:
     """What a prefix's pages leave out of the rows that read it, by the decoder state's field, None in the
-    place of every other leaf: each row state leaf of the cache (`row_state`), and where the rows draft
+    place of every other leaf: each row state leaf of the cache (`row_states`), and where the rows draft
     speculative blocks, the drafter's last states (`DecoderState.hidden`, `drafts`) and every cursor, a
     prediction depth's holding fewer tokens than its row (`dew.sampling.text.Continued`)."""
     drafting = decoder.pending is not None
-
-    def kept(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array | None:
-        return leaf if row_state(path) or (drafting and leaf_name(path) in ROW_CURSORS) else None
-
     fields = {"cache": decoder.cache, **({"hidden": decoder.hidden, "drafts": decoder.drafts}
                                          if drafting else {})}
+    own = row_states(fields)
+
+    def kept(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array | None:
+        return leaf if own(path) or (drafting and leaf_name(path) in ROW_CURSORS) else None
+
     return jax.tree_util.tree_map_with_path(kept, fields)
 
 
@@ -1607,16 +1677,19 @@ def _one_groups(read: Callable, *held: Slots | Variables, count: int) -> Variabl
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype), shapes)
 
 
-def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
-    """The pages axis of a paged pool's leaf at `path` (`_pages_axis`), None off the pool."""
-    return _pages_axis(path) if leaf_name(path) in POOLED else None
+def _pooled_axis(cache: Variables) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], int | None]:
+    """The pages axis of the leaf of `cache` at a path that lies in its paged pool (`_pages_axis`), None off
+    the pool."""
+    pooled = pooled_in(cache)
+    return lambda path: _pages_axis(path) if pooled(path) else None
 
 
 def _read_pages(resident: Slots, carried: Slots, pages: jax.Array) -> Variables:
     """The pool's `pages`, `[groups, count]` of each group's part, each leaf's `[groups, count, ...]`, a
     page's every other axis after it, its heads and under a bank its run's layers (`_pages_axis`); None off
     the pool (`_gathered`)."""
-    return _gathered(joined(resident, carried).decoder.cache, pages, _pooled_axis)
+    cache = joined(resident, carried).decoder.cache
+    return _gathered(cache, pages, _pooled_axis(cache))
 
 
 def page_shapes(resident: Slots, carried: Slots, count: int) -> Variables:
@@ -1628,7 +1701,7 @@ def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Vari
     """The state with the pool's `pages`, `[groups, count]`, each group's own, set to `held`'s as
     `_read_pages` reads them (`_scattered`); a page past the pool is dropped."""
     state = joined(resident, carried)
-    cache = _scattered(state.decoder.cache, pages, held, _pooled_axis)
+    cache = _scattered(state.decoder.cache, pages, held, _pooled_axis(state.decoder.cache))
     return split_donated(dataclasses.replace(state, decoder=dataclasses.replace(state.decoder, cache=cache)))
 
 
@@ -1679,13 +1752,14 @@ def table_program(formats: Formats, rows: NamedSharding | None, groups: int) -> 
 def _regrown(model: nn.Module, params: Variables, pad_id: int, slots: int, capacity: int,
              plan: Speculative | None, impl: str, types: StateTypes, groups: int, held: Slots) -> Slots:
     """`held`, a server's state over a pool of fewer pages, over the pool `model`'s layout states: each
-    group's part of every pooled leaf (`POOLED`) its own pages first, as the tables name them (a table names
-    a page within its group's part), the rest of its part as a fresh pool holds it (`opened`); every other
-    leaf as it is."""
+    group's part of every pooled leaf (`pooled_in`) its own pages first, as the tables name them (a table
+    names a page within its group's part), the rest of its part as a fresh pool holds it (`opened`); every
+    other leaf as it is."""
     fresh = opened(model, params, pad_id, slots, capacity, plan, impl, types)
+    pooled = pooled_in(held.decoder.cache)
 
     def kept(path: tuple[jax.tree_util.KeyEntry, ...], new: jax.Array, old: jax.Array) -> jax.Array:
-        if leaf_name(path) not in POOLED:
+        if not pooled(path):
             return old
         axis = _pages_axis(path)
         part = (*(slice(None),) * (axis + 1), slice(0, old.shape[axis] // groups))

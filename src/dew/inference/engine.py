@@ -19,6 +19,7 @@ import functools
 import hashlib
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
@@ -389,13 +390,41 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) 
                                 zip(jax.tree.leaves(incoming), leaves, strict=True)])
 
 
+TURN = 1e-4
+"""Seconds a thread that serves waits for Python's lock while programs compile behind it (`_yielding`), in
+place of the interpreter's own 5 ms (`sys.getswitchinterval`)."""
+
+_compiling_behind: list[float] = []
+"""The interpreter's own switch interval, once for each compile behind a server's steps now running."""
+_turns = threading.Lock()
+
+
+@contextlib.contextmanager
+def _yielding() -> Iterator[None]:
+    """Within it a thread that waits for Python's lock is given it within `TURN`. A trace is Python that never
+    waits, and a step gives the lock up at each call of the device's and each read of it: at the
+    interpreter's own interval the step waited up to 5 ms at every one of them while a program traced behind
+    it, the device idle."""
+    with _turns:
+        _compiling_behind.append(_compiling_behind[0] if _compiling_behind else sys.getswitchinterval())
+        sys.setswitchinterval(min(TURN, _compiling_behind[0]))
+    try:
+        yield
+    finally:
+        with _turns:
+            own = _compiling_behind.pop()
+            if not _compiling_behind:
+                sys.setswitchinterval(own)
+
+
 def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager], compiling: Callable[[], T],
                        *, name: str, stream: str | None = None) -> tuple[threading.Thread, Future[T]]:
     """Run `compiling`, a server's compile of programs its steps do not wait for, on a thread `name`d so, in
     the caller's context, its trace-affecting states and logical axes among it
     (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
     (`context`), so a program it compiles behind is the one a step traces; its compiles take their slots
-    after any a step waits on, until one waits on their outcome (`compiling.Behind`). As on the foreground
+    after any a step waits on, until one waits on their outcome (`compiling.Behind`), and its Python yields
+    to the thread that serves (`_yielding`). As on the foreground
     path the work owns its compilation batch, so it can measure it and try smaller shapes before returning.
     Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
     agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
@@ -412,7 +441,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with (enter(), context(), behind(settled_by),
+            with (_yielding(), enter(), context(), behind(settled_by),
                   contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
                 outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:

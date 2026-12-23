@@ -7,6 +7,16 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A server draws on while it compiles behind its steps: the thread that serves is given Python's lock within a
+  tenth of a millisecond, where each of a step's reads of the device could wait the interpreter's 5 ms for it.
+  A step's draws come home in one copy, where they took eight.
+- `PagedKV(host_pages=...)` copies a spilled page, or a recurrent row's state, by itself or with as many more
+  as cost no more than the call that copies them, and no step waits for it. Each copy moved as many places as
+  the server's whole capacity has pages.
+- A paged server serves a block drafter some of whose layers read a window of their own (Inkling 2's), several
+  requests at a time and with a prefix cache: each row's window is kept as its state is.
+- A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
+  rows, where it read it again for each token drafted.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
   back (`optax.MultiSteps`), a save, an evaluation, a cooldown, a pause or a preemption that falls inside an
   update happens at the step that commits it, and a run with checkpoints whose steps or data end inside an

@@ -22,10 +22,10 @@ from dew.batch import VALIDITY_FIELD, Settled
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
 from dew.inference.prefix_store import Entry, Fetch, Found
-from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_state
+from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_states
 from dew.inference.serving_keys import KeyData
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
-from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
+from dew.nn.kv_cache import is_paged, pooled_in, row_axis
 from dew.sampling.strategies import written_slots
 from dew.telemetry.records import traceback_text
 
@@ -77,7 +77,7 @@ class Ticket(Timed):
     `first` and `finished` are None until they happen. `first` less
     `submitted` is the time to first token.
 
-    `tokens` are the ids the request has drawn so far, replaced whole each
+    `tokens` are the ids the request has drawn so far, further ones each
     time the server reads a step's draws back, so a caller streams the
     request from them; the last value is the generation's own, and it is
     set before the result.
@@ -90,8 +90,15 @@ class Ticket(Timed):
     def __init__(self) -> None:
         super().__init__()
         self.first: float | None = None
-        self.tokens: tuple[int, ...] = ()
+        self._drawn: tuple[list[int], int] = [], 0
+        """The row's own draws and how many of them it has shown, so a step copies none that no caller reads:
+        copied each step, a long answer's were copied as many times as it has tokens."""
         self._token_callbacks: list[Callable[[Ticket], None]] = []
+
+    @property
+    def tokens(self) -> tuple[int, ...]:
+        drawn, count = self._drawn
+        return tuple(drawn[:count])
 
     def add_tokens_callback(self, callback: Callable[[Ticket], None]) -> None:
         """Call `callback(ticket)` on the serving thread after each read that
@@ -101,8 +108,8 @@ class Ticket(Timed):
         caller gave them."""
         self._token_callbacks.append(callback)
 
-    def _drew(self, tokens: Sequence[int]) -> None:
-        self.tokens = tuple(tokens)
+    def _drew(self, tokens: list[int]) -> None:
+        self._drawn = tokens, len(tokens)
         for callback in self._token_callbacks:
             try:
                 callback(self)
@@ -459,7 +466,7 @@ class PagedRows:
     def check(self, decoder: DecoderState) -> None:
         """The pool holds paged attention's keys and values, and every other
         cached leaf is a row's own state (a recurrent mixer's memory, latent
-        attention's index keys), kept in the row's slot (`row_state`). A shared
+        attention's index keys), kept in the row's slot (`row_states`). A shared
         prefix's pages hold its keys alone, so where rows hold state and share
         prefixes, each group keeps the states prompts left at their page
         boundaries (`dew.inference.pages.States`), and a row reuses a prefix as
@@ -469,11 +476,12 @@ class PagedRows:
         if not is_paged(decoder.cache):
             raise ValueError("the model did not take the paged layout: none of its layers keeps a page table")
         leaves = jax.tree_util.tree_leaves_with_path(decoder.cache)
-        if any(part.prefix_cache for part in self.pages) and any(row_state(path) for path, _ in leaves):
+        pooled, own = pooled_in(decoder.cache), row_states(decoder.cache)
+        if any(part.prefix_cache for part in self.pages) and any(own(path) for path, _ in leaves):
             # A state gives way to a host slot as a reclaimed page does, as many as the bytes of the pages'
             # host slots hold: a row's state is a whole recurrent memory, a page a few tokens' keys.
             page = sum(_nbytes(leaf) // leaf.shape[row_axis(path) + 1] for path, leaf in leaves
-                       if leaf_name(path) in POOLED)
+                       if pooled(path))
             state = sum(_nbytes(leaf) // leaf.shape[row_axis(path)]
                         for path, leaf in jax.tree_util.tree_leaves_with_path(prefix_rows(decoder)))
             for part in self.pages:

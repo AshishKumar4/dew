@@ -455,7 +455,7 @@ def continued_rows(held: Mapping[str, object], fresh: Mapping[str, object], curs
     model allocates them, where it starts. `rows` reads a leaf's rows of `held` where the caller seats them
     elsewhere (a server's slots); the rows in place where None. A row whose own pieces `ran` some of those
     tokens (`[rows]`) goes on from its own cursors: a drafter's, which holds fewer than its row (`reseed`)."""
-    continues = cursors > 0
+    continues, pooled = cursors > 0, pooled_in(held)
 
     def view(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, new: jax.Array) -> jax.Array:
         name = leaf_name(path)
@@ -466,7 +466,7 @@ def continued_rows(held: Mapping[str, object], fresh: Mapping[str, object], curs
             counts = jnp.broadcast_to(cursors, new.shape)
             return counts if ran is None or rows is None else jnp.where(ran > 0, rows(path, leaf), counts)
         # Whole rows a caller seats elsewhere are theirs to read, as any leaf of a row's own.
-        if name in POOLED and (tables is not None or rows is None):
+        if pooled(path) if tables is not None else name in POOLED and rows is None:
             return leaf
         axis = row_axis(path)
         kept = leaf if rows is None else rows(path, leaf)
@@ -818,6 +818,14 @@ def _paged_stores(cache) -> frozenset[tuple]:
     pages rather than by row (`_regrouped_pages`)."""
     return frozenset(path[:-1] for path, _ in jax.tree_util.tree_leaves_with_path(cache)
                      if leaf_name(path) == TABLE)
+
+
+def pooled_in(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
+    """Whether the leaf of `cache` at a path lies in a pool of pages every row shares (`POOLED`): one of a
+    paged store's (`_paged_stores`). A store that keeps each row's own slots beside paged ones (a block
+    drafter's window ring, `dew.nn.block_draft.ContextStore`) names its leaves alike, each row's its own."""
+    paged = _paged_stores(cache)
+    return lambda path: leaf_name(path) in POOLED and path[:-1] in paged
 
 
 def cache_from_layer(cache: Mapping, written: Mapping, layer: jax.Array | int) -> dict:

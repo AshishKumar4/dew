@@ -167,6 +167,44 @@ def long_rows(slots: int, crossover: int):
     return lone, server, [(str(key + 1) * (crossover - 8), 24) for key in range(slots)]
 
 
+def test_a_call_that_copies_places_to_the_host_pads_itself_by_no_more_than_the_call_costs():
+    """A copy's call moves what `CALL_BYTES` holds of a page's or a row state's leaves, one place at least and
+    no more than a step may owe, whatever context the server takes: a recurrent state of 64 MiB goes alone,
+    where a call of a place for each of a row's 2048 pages moved 128 GiB (row 19819)."""
+    from dew.inference.serving_moves import CALL_BYTES, call_shapes
+
+    def place(size):
+        return {"kept": jax.ShapeDtypeStruct((1, size // 4), jnp.float32),
+                "flags": jax.ShapeDtypeStruct((1, 2), jnp.bool_)}
+
+    for size, most, share in ((64 << 20, 2048, 1), (CALL_BYTES // 4, 2048, 3), (256, 8, 8)):
+        shapes = call_shapes(place(size), most)
+        assert (shapes["kept"].shape, shapes["flags"].shape) == ((share, size // 4), (share, 2))
+
+
+def test_a_place_spilled_and_read_back_in_one_step_comes_back_as_it_was():
+    """A step whose seating takes a cached prefix's page for one prompt and reads it back for the next copies
+    the page out and back at once: the copy back holds what that copy out read, whether its host slot was
+    empty or held another prefix's page before (row 19819)."""
+    from dew.inference.pages import Transfers
+    from dew.inference.serving_moves import Places
+
+    pool = np.arange(8.0, dtype=np.float32)[:, None]
+    places = Places("page", 1, [0], {"keys": jax.ShapeDtypeStruct((2, 1), jnp.float32)}, None)
+
+    def written(at, held):
+        for place, keys in zip(at[0], np.asarray(held["keys"])[0], strict=True):
+            if place < len(pool):
+                pool[place] = keys
+
+    for spilled, back in ((3, 5), (4, 6)):
+        kept = pool[spilled].copy()
+        places.move(*places.owed({0: Transfers(spills=[(spilled, 0)], uploads=[(0, back)])}),
+                    read=lambda at: {"keys": jnp.asarray(pool[np.minimum(at, len(pool) - 1)])},
+                    home=list, write=written, placed=list)
+        np.testing.assert_array_equal(pool[back], kept)
+
+
 @pytest.mark.parametrize("rounds, sizes, prepared, repeatable", [
     ([(300, 300), (800, 800)], (16, 32), True, False), ([(300, 800)], (32,), True, False),
     ([(300, 300), (800, 800)], (16, 32), False, False),
