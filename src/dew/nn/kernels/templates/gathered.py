@@ -994,7 +994,7 @@ def _transposed_pieces(smem, dest, row_start, first, stored) -> None:
 def row_pieces(smem, dest, first, stored, placed, *, swizzle: int) -> None:
     """A staged tile's rows `first` to `first + stored` written to `dest` by the warpgroup's threads once met
     (the tile staged by all): thread `t` loops over 16-byte pieces `t`, `t + 128`, ... (unrolled, the turns'
-    addresses spill), each read at `swizzling.staged_address` and written to the `dest` row and predicate
+    addresses spill), each read at `rime.schedule_staged_address` and written to the `dest` row and predicate
     `placed(r)` gives (None for every stored row); the threads meet again before the buffer is written."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     element = mgpu_ir.MemRefType(smem.type).element_type
