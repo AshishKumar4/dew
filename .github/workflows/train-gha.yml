@@ -783,6 +783,25 @@ jobs:
             base_env=os.environ,
           )
           PY
+      # Before its verdicts, which may end the run (row 19713), in the seconds this takes: a shard that cannot
+      # leave its programs costs the next train their compiling again, never this one its tests.
+      - name: Pack the programs the shard added
+        id: pack
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/shard-out"
+      - uses: actions/upload-artifact@v4
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.shard_id }}
+          path: ${{ runner.temp }}/compiled.tar
+          if-no-files-found: ignore
+          compression-level: 1
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -790,25 +809,6 @@ jobs:
           path: ${{ runner.temp }}/shard-out/*
           retention-days: 3
           if-no-files-found: ignore
-      # The shard's verdicts are uploaded by now: one that cannot leave its programs costs the next train their
-      # compiling again, never this one its tests.
-      - name: Pack the programs the shard added
-        id: pack
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/shard-out"
-      - uses: actions/upload-artifact@v4
-        if: steps.pack.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.shard_id }}
-          path: ${{ runner.temp }}/compiled.tar
-          if-no-files-found: ignore
-          compression-level: 1
-          retention-days: 1
 
   shards-finalize:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards' && always()

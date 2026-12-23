@@ -174,17 +174,17 @@ else:
 
 def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_landings(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """A landed commit's programs are taken from the run whose shards left them under its whole name, stopped
-    or not, as a train takes a stopped run's finished shards: never from one that only bears its title,
-    another branch's workflow, another account's, one whose shards left none, another commit's of the same
-    first nine digits (row 19604). Once kept they replace their class's caches of earlier landings and never
+    """A landed commit's programs are all those its shards left under its whole name, in every run of it,
+    stopped or not, as a train takes a stopped run's finished shards (row 19712): never one's that only bears
+    its title, another branch's workflow, another account's, another commit's of the same first nine digits
+    (row 19604). Once kept they replace their class's caches of earlier landings and never
     a later landing's, after which an older one's job adds nothing (row 19605)."""
     compiled, world, deleted = load("compiled", "tools/armada"), tmp_path / "world.json", tmp_path / "deleted"
     landed, first, second, later = "abcdef012" + "3" * 31, "1" * 40, "2" * 40, "4" * 40
     title = f"train-gha shards {landed[:9]}-shards-"
     ours = {"head_branch": "main", "conclusion": "cancelled", "actor": {"login": "o"}}
     runs = [{**ours, "head_branch": "ci/x"}, {**ours, "actor": {"login": "p"}}, ours, ours, ours]
-    left = {0: landed, 1: landed, 3: landed[:9] + "9" * 31, 4: landed}
+    left = {0: landed, 1: landed, 2: landed, 3: landed[:9] + "9" * 31, 4: landed}
     shards = ("compiled-A-1-{}-0", "compiled-A-1-{}-7", "compiled-B-{}-3")
     kept = {1: f"compiled-A-1-{second}", 2: f"compiled-A-1-{first}", 3: f"compiled-A-17-{first}",
             4: f"compiled-B-{later}", 5: f"compiled-B-{first}"}
@@ -196,7 +196,8 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
                 *({**run, "id": number, "display_title": f"{title}{number}"}
                   for number, run in enumerate(runs))]},
             **{f"actions/runs/{run}/artifacts": {"artifacts": [{"name": "test-shard-x-0"}, *(
-                {"name": name.format(left[run])} for name in shards if run in left)]} for run in range(5)},
+                {"name": name.format(left[run]), "id": 10 * run + at} for at, name in enumerate(shards)
+                if run in left and run + at != 2)]} for run in range(5)},
             "actions/caches": [{"id": number, "key": key} for number, key in caches.items()],
             **{f"compare/{each}...{landed}": {"status": stands} for each, stands in (
                 (first, "ahead"), (second, "ahead"), (landed, "identical"), (later, "behind"))}}))
@@ -211,7 +212,8 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
                         ("GITHUB_REPOSITORY_OWNER", "o"), ("GITHUB_SHA", landed), ("GITHUB_REF", "main")):
         monkeypatch.setenv(name, value)
     told(kept)
-    assert said("find") == ["run=4", 'classes=["A-1", "B"]']
+    assert said("find") == [
+        'left=[{"class": "A-1", "archives": "21 40 41"}, {"class": "B", "archives": "22 42"}]']
     assert [said("superseded", each) for each in ("A-1", "B", "C")] == [
         ["superseded=false"], ["superseded=true"], ["superseded=false"]]
     said("replace", "A-1")
@@ -220,6 +222,6 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
     said("replace", "A-1")
     said("replace", "B")
     assert deleted.read_text().split() == ["1", "2", "5"]
-    del left[4]
+    del left[2], left[4]
     told(kept)
-    assert said("find") == ["run=", "classes=[]"]
+    assert said("find") == ["left=[]"]
