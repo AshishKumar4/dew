@@ -829,7 +829,8 @@ def test_an_example_of_no_sized_row_leaves_its_leafs_other_examples_to_their_pai
         seeds = int(recording["lopsided.seeds"])
         drawn, reference, truth = indexed_recording(
             dict(recording), "lopsided", seeds, inputs_of=draw,
-            truth_fn=lambda inputs: lopsided_truth(**inputs))
+            truth_fn=lambda inputs: {"rows": jnp.asarray(inputs["x"], jnp.float64),
+                                     "cache": jnp.zeros((len(inputs["x"]), 0, 4), jnp.float64)})
         dew = as_given(lambda index, inputs: lopsided_arm(0)(**inputs))
     assert_as_exact(dew, reference, drawn, "lopsided", seeds=seeds, truth_fn=truth, examples=True)
 
