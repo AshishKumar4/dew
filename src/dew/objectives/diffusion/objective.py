@@ -61,7 +61,7 @@ from dew.nn.protocols import (
     CountedVideo,
     RequiresText,
 )
-from dew.nn.sharding import LogicalAxes, drawn_axes
+from dew.nn.sharding import LogicalAxes, drawn_axes, explicit_spec
 from dew.objectives.base import (
     OMITTED,
     TEACHER,
@@ -1040,8 +1040,9 @@ class DiffusionObjective(Objective[Ratio]):
 
     def _sample_impl(self, params, batch, key, *, count: int):
         # The batch's first `count` rows, cut where the program traces them: a call over shapes (`collecting`,
-        # a preview compiled ahead) compiles the program a call over arrays runs.
-        batch = jax.tree.map(lambda value: value[:count], batch)
+        # a preview compiled ahead) compiles the program a call over arrays runs. Rows an Explicit axis splits
+        # are held whole first: its slice keeps their split, which `count` need not divide (row 19794).
+        batch = jax.tree.map(lambda value: _whole_rows(value)[:count], batch)
         given, unconditional = self._conditions(params, batch, key)
         process, times = sampling_grid(self.process, self.steps, self.grid)
         noise_key, sample_key = jax.random.split(key)
@@ -1109,6 +1110,16 @@ class DiffusionObjective(Objective[Ratio]):
         """Its sampler's programs (`Objective.preview_programs`): its own preview's, which draws nothing while
         they compile (`collected`), whatever a subclass's `preview` reads."""
         DiffusionObjective.preview(self, params, batch, step)
+
+
+def _whole_rows(value: jax.Array) -> jax.Array:
+    """`value`, its rows whole where an Explicit axis splits them (`explicit_spec`), every other dimension
+    placed as it was."""
+    placed = explicit_spec(value)
+    if placed is None or placed.spec[0] is None:
+        return value
+    whole = jax.sharding.PartitionSpec(None, *placed.spec[1:])
+    return jax.sharding.reshard(value, jax.sharding.NamedSharding(placed.mesh, whole))
 
 
 class FlowDistillationObjective(DiffusionObjective):
