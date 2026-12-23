@@ -161,7 +161,14 @@ Use a fresh output directory: exports commit immutable shards and a manifest, an
 
 ## Mixtures, objectives and order
 
-`mix(datasets, weights=..., by="records" | "tokens", seed=...)` mixes accepted records before sharding and ends at its first exhausted member, as Grain's mix does; a member that repeats never ends. With `by="tokens"`, token stores' shares count valid targets, not padding. By records, the mix reads its members in Grain's proportional schedule, which repeats every window of its proportions in the members' order; `seed=` permutes each window's choices by an order the seed draws, so every window still holds each member at its exact share and a phase or resume reads on where the mix left it. Each member's own shuffle draws from its seed and the member's name in the mix, so members of one length shuffled by one seed read in orders of their own, and a member keeps its order whichever others the mix holds. A mix by tokens reads the member furthest below its share next, which no seed orders, so it refuses one. `phases(Phase(first, until=Steps(n)), ..., Phase(last))` reads datasets one after another, each until the training step it names and the last until the run ends; each phase is a whole chain of the same batch. `phases(Phase(first, until=Tokens(t)), ..., Phase(last))` reads them on the run's committed-token clock instead: each phase ends at the step whose commit brings the run's committed tokens, the count `fit(tokens=)` reads, to the phase's end, counted from the run's start. Each phase lays its rows out as it reads, so a context-extension run packs its later phase into longer rows than its first, which a language model trains at that length up to its `max_seq_len`.
+`mix(datasets, weights=..., by="records" | "tokens", seed=...)` reads several datasets in the shares `weights` give. It ends when the first of them runs out, as Grain's mix does, so give each one `repeat()` for a mix that never ends.
+
+- `by="records"` counts records. The datasets take turns in a fixed pattern, and `seed=` shuffles the turns within each repeat of it, so the shares stay exact.
+- `by="tokens"` counts the tokens a model trains on, without padding, and always reads the dataset furthest below its share. It takes no `seed`.
+
+Each dataset's own shuffle depends on its seed and its name in the mix, so two datasets shuffled with one seed still read in different orders, and adding a dataset does not reorder the others.
+
+`phases(Phase(first, until=Steps(n)), ..., Phase(last))` reads datasets one after another. Each runs until the training step it names, and the last until the run ends. With `until=Tokens(t)`, a phase ends once the run has trained on that many tokens, by the count `fit(tokens=)` uses. Each phase has its own batch size and packs its own rows, so a later phase can use longer rows to extend a language model's context, up to its `max_seq_len`.
 
 ### A pinned text, code and chat mixture
 
