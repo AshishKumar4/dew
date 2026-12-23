@@ -510,6 +510,28 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     _check_seam_numerical_parity(rng, x, g, w)
 
 
+def test_rimes_gemms_keep_their_composites_under_checkify():
+    """Every server step runs under `checkify`, which replaces a composite by its decomposition where that
+    holds a scan, cond, call or derivative rule: Rime's GEMMs, whose meanings hold none, keep their
+    composites there, so a routed product never runs as its portable math."""
+    from jax.experimental import checkify
+
+    rows = jnp.zeros((12, 16), jnp.bfloat16)
+    matrices = jnp.zeros((2, 8, 16), jnp.bfloat16)
+    offsets = jnp.asarray([0, 5, 12], jnp.int32)
+
+    def products(rows, matrices, offsets):
+        dense = composites.gemm(rows, matrices[0], output_dtype=jnp.float32)
+        grouped = composites.grouped_gmm(rows, matrices, offsets, output_dtype=jnp.float32)
+        gradient = composites.grouped_tgmm(rows, grouped[:, :8].astype(jnp.bfloat16), offsets)
+        decode = composites.splitk_gemv(rows[:2], matrices[0])
+        return dense, grouped, gradient, decode
+
+    lowered = jax.jit(checkify.checkify(products)).lower(rows, matrices, offsets)
+    emitted = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
+    assert emitted == ["gemm", "grouped_gmm", "grouped_tgmm", "splitk_gemv"], emitted
+
+
 def test_a_grouped_gemm_reads_its_matrices_where_they_lie_either_way():
     """`rime.grouped_gmm`'s meaning multiplies each group's rows by its matrix lying `[K, N]`
     (`b_layout='kn'`) or `[N, K]` alike, as `gemm.gemm` hands a forward's matrices (`[G, K, N]`)."""
