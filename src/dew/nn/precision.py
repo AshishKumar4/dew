@@ -980,21 +980,20 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
         *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid)))
     # The mesh axes an Explicit placement splits the positions over, in the mesh's order.
     split = explicit_placement(jax.typeof(lhs))
-    across = ()
+    mesh, across = None, ()
     if split is not None:
         entries = spec_partitions(split.spec, lhs.ndim)
         over = {name for position in positions for name in mesh_axes(entries[position])}
-        across = tuple(axis for axis in split.mesh.axis_names if axis in over)
+        mesh, across = split.mesh, tuple(axis for axis in split.mesh.axis_names if axis in over)
 
     def kernel_cotangent(lhs: jax.Array, rhs: jax.Array, cotangent: jax.Array) -> jax.Array:
         def local(cotangent, lhs, out_sharding):
             return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=keywords.get(
                 "precision"), preferred_element_type=preferred_element_type, out_sharding=out_sharding)
 
-        if not across:
+        if mesh is None or not across:
             part = local(cotangent, lhs, landed)
         else:
-            mesh = split.mesh
             specs = tuple(kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)
                           for x in (cotangent, lhs))
             with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
