@@ -427,6 +427,10 @@ class EpisodeCollector:
     the policy whole, as a cache of whole rows would: a server's dense rows keep no history to read back.
     A served turn draws what the policy's draws: every row's tokens and likelihoods, the key folded by its
     global row."""
+    repeatable: bool = True
+    """Whether a served cohort's steps are sized by its turns alone (`Server.from_task`), so its likelihoods,
+    which training weighs the episodes by, do not hang on what the server compiled before; False waits on no
+    compile."""
     served: _CohortServer = field(default_factory=lambda: _CohortServer(), init=False, repr=False,
                                   compare=False)
     """The server `cache`'s cohorts share (`_ServedTurns.over`)."""
@@ -935,7 +939,8 @@ class _ServedTurns:
             server = held
         else:
             server = agreed("episode cohort server", lambda: Server.from_task(
-                task, slots=slots, capacity=capacity, cache=collector.cache))
+                task, slots=slots, capacity=capacity, cache=collector.cache,
+                repeatable=collector.repeatable))
         # A pool's rows fold by their global row, this process's from its rank's first on.
         first = jax.process_index() * rows if server.pooled else 0
         return cls(server, sampling, first, collector.served, made_for)
