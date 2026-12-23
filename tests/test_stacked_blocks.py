@@ -18,9 +18,9 @@ from test_level_stacking import (
 from dew.objectives.lm.adaptation import ChunkAdaptation
 
 
-@pytest.mark.parametrize(("stack_scan", "store"), [("plain", None), ("scanned", banked)],
-                         ids=["layers", "banked"], indirect=["stack_scan"])
-def test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them(stack_scan, store):
+@pytest.mark.parametrize(("stack_scan", "store", "floor"), [("plain", None, None), ("scanned", banked, 0.1)],
+                         ids=["layers", "banked, weighed by probability"], indirect=["stack_scan"])
+def test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them(stack_scan, store, floor):
     """A decoder's blocks step in context over rows whose attention reads blocks whole, each target's loss on
     par with the literal chunk loop's (`chunk_loop`, check 1), whose chunk holds a block's every token from
     the chunk its first token is in: a block's chunk reads it whole before the cache holds it, at that
@@ -29,8 +29,8 @@ def test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them(stack_scan, sto
 
     def literal(reference, *, truth):
         return jax.jit(lambda variables, tokens, blocks: chunk_loop(reference, variables, tokens, adaptation,
-                                                                    truth=truth, blocks=blocks))
+                                                                    truth=truth, blocks=blocks, floor=floor))
 
-    assert_as_exact(jax.jit(stacked(adaptation, BLOCKED, store)), literal(BLOCKED, truth=False), blocked_draw,
-                    "stacked blocks over a row's blocks", seeds=STACKING_SEEDS["blocks"],
+    assert_as_exact(jax.jit(stacked(adaptation, BLOCKED, store, floor)), literal(BLOCKED, truth=False),
+                    blocked_draw, "stacked blocks over a row's blocks", seeds=STACKING_SEEDS["blocks"],
                     truth_fn=literal(BLOCKED_TRUTH, truth=True))

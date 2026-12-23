@@ -307,9 +307,9 @@ def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", ch
 
 
 def _missing_adaptation_weighted(saved: JSON, now: JSON, path: str) -> list[str]:
-    """Refuse markerless checkpoints combining `ChunkAdaptation` and `ProbabilityWeights` whose saved
-    `artifact` carried no `InContext` provenance to distinguish legacy unweighted from weighted inner steps
-    (row 18771)."""
+    """What a record of a level adapting under `token_weights` (`ChunkAdaptation`) leaves unsaid of a run that
+    does: whether its inner steps weighed their targets, saved before records stated it. Refused, never
+    guessed: the two train other weights."""
     from dew.objectives.lm.objective import ADAPTATION_WEIGHTED
 
     if not (isinstance(saved, dict) and isinstance(now, dict)):
