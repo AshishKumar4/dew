@@ -825,7 +825,8 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     rows = tuple(Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
-    epilogue = (Hook(_logits_cotangent, (*rows, columns)) if beside is None
+    # No further cotangent where `beside` is none or no hook (`NO_HOOK`): the cross entropy's program alone.
+    epilogue = (Hook(_logits_cotangent, (*rows, columns)) if beside is None or beside.fn is None
                 else Hook(_WithBeside(beside.fn), (*rows, columns, *beside.sides)))
     # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), its target the
     # interpreted GPU's, as its launches.
