@@ -196,13 +196,15 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
             np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
 
 
-def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte():
+@pytest.mark.parametrize('spelling', ['model.llm.', 'llm.'], ids=['prefixed', 'unprefixed'])
+def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spelling):
     """Inkling 2's NVFP4 expert banks loaded packed (`packed_weights=True`, `codecs._inkling2_as_nvfp4`),
     no float32 decode of their bytes: the fused `w13_weight` bound to its two kernels along strided output
     columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
     holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
     release exported byte for byte; its logits the dense load's against float64 truth; scales of other
-    blocks than its codes refused."""
+    blocks than its codes refused. A release spelling its decoder `llm.*` (the wrapper reads both) loads and
+    exports packed alike under its own names."""
     import ml_dtypes
     from flax.traverse_util import flatten_dict
 
@@ -212,6 +214,16 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte():
     from dew.quantization import QUANTIZATION, packed_values
 
     directory = FIXTURES / 'inkling2-tiny-nvfp4'
+    if spelling != 'model.llm.':
+        from safetensors.numpy import save_file
+
+        respelled = tmp_path / 'inkling2-tiny-nvfp4'
+        respelled.mkdir()
+        (respelled / 'config.json').write_text((directory / 'config.json').read_text())
+        save_file({spelling + name.removeprefix('model.llm.') if name.startswith('model.llm.') else name:
+                   np.asarray(tensor) for name, tensor in load_shards(directory).items()},
+                  str(respelled / 'model.safetensors'))
+        directory = respelled
     abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
     dense = Pretrained.load(directory, dtype='bfloat16', packed_weights=False)
     packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)

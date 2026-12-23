@@ -2167,8 +2167,8 @@ def _inkling2_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts |
     factor = np.broadcast_to((np.asarray(amax, np.float32) / np.asarray(denom, np.float32)).reshape(-1),
                              (experts,)).copy()
     nibbles = np.stack([codes & 15, codes >> 4], axis=-1).reshape(experts, outputs, inputs)
-    return ((np.ascontiguousarray(np.swapaxes(nibbles, -1, -2)),
-             np.ascontiguousarray(np.swapaxes(np.asarray(scales, ml_dtypes.float8_e4m3fn), -1, -2)),
+    # Transposed views: the packing gathers the nibbles and lays the scales back out itself (`NvFp4.of`).
+    return ((np.swapaxes(nibbles, -1, -2), np.swapaxes(np.asarray(scales, ml_dtypes.float8_e4m3fn), -1, -2),
              factor), (experts, outputs, inputs))
 
 

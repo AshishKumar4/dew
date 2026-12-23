@@ -1912,20 +1912,22 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
     layouts, retained = wrapper_layouts(tensors, record, language, media, names)
     entry = decoders.family_entry(record["text_model_type"])
     export_adapter = None
+    # Each local name's every wrapper spelling the source stores (`wrapper_route`): `unprepare` writes it back
+    # under each, a checked alias (a head stored twice) as well as the name, and a packed bank is held under
+    # the spelling it came by (`with_banks`).
+    spelled: dict[str, tuple[str, ...]] = {}
+    for name, held in names.items():
+        spelled[held] = (*spelled.get(held, ()), name)
     if entry.unprepare is not None:
         local = {reading.name for reading in language}
-        # Each local name's every wrapper spelling the source stores (`wrapper_route`), which `unprepare`
-        # writes back under each: a checked alias (a head stored twice) as well as the name.
-        spelled: dict[str, tuple[str, ...]] = {}
-        for name, held in names.items():
-            spelled[held] = (*spelled.get(held, ()), name)
         tower = record["tower"]
         layout = None if tower is None else tower_layout(
             _records.text(_records.record(tower, "tower")["class"], "tower class"))
         export_adapter = partial(unprepared_export, entry.unprepare, wrapper["text"], layouts, retained,
                                  local, spelled, None if layout is None else layout.written_back, None)
     stacks = (None if entry.restacked is None else
-              {stack.name: stack for stack in entry.restacked.stacks(wrapper["text"])})
+              {source: stack for stack in entry.restacked.stacks(wrapper["text"])
+               for source in spelled.get(stack.name, (stack.name,))})
     return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes,
                   stacks=stacks)
 
