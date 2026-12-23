@@ -18,7 +18,7 @@ from decision_support import decision_rows
 from float64_terms import float64_forward
 from interop_support import assert_reloads, assert_same_stored_tensors, token_draw
 from map_judge import marked_seeds
-from model_support import as_stepped, attending, compiled_init
+from model_support import as_stepped, attending
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -282,7 +282,7 @@ def test_a_cached_step_runs_its_later_passes_as_one_body(mode):
 
     def program(loops):
         model = with_cache(loaded.model.with_passes(loops), mode)
-        cache = compiled_init(model, jax.random.key(0), ids, decode=True)['cache']
+        cache = model.init(jax.random.key(0), ids, decode=True)['cache']
         graph = jax.make_jaxpr(lambda variables, cache: model.apply(
             {**variables, 'cache': cache}, ids, decode=True, mutable=['cache']))(loaded.variables, cache)
         scans = [equation for equation in graph.jaxpr.eqns if equation.primitive.name == 'scan']

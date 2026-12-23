@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from attention_oracle import qkv
-from model_support import compiled_init
 from reference_error import assert_as_exact, with_gradients
 from test_mixers import VOCAB, tiny
 
@@ -148,7 +147,7 @@ def test_infllm_v2s_cut_counts_the_keys_its_ids_and_validity_both_hold():
         return tiny(mixer=mixers.build("block_sparse_attention", selection="infllm", block=16, top_k=3,
                                        dense_below=dense_below), dtype="float32")
 
-    params = compiled_init(decoder(slots), jax.random.key(1), tokens)
+    params = decoder(slots).init(jax.random.key(1), tokens)
 
     def logits(dense_below):
         compiled = jax.jit(lambda params: decoder(dense_below).apply(params, tokens, coordinates=rows))

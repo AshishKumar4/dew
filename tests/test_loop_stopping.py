@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from jax.sharding import AxisType
-from model_support import compiled_init
 from test_loop import VOCAB, tiny
 
 from dew.layout import coordinates
@@ -129,7 +128,7 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     real[0, 1:4] = real[1, [4, 6, 7]] = True
     packed = coordinates(segments=segments, valid=jnp.asarray(real), max_segments=3)
     ids = jnp.asarray(np.random.default_rng(0x17626).integers(0, VOCAB, real.shape), jnp.int32)
-    drawn = compiled_init(looped, jax.random.key(0), ids, coordinates=packed)
+    drawn = looped.init(jax.random.key(0), ids, coordinates=packed)
     # A gate whose every document's chance of exiting rounds to none: each loops on through the last pass.
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.zeros((looped.emb_features, 1)), "bias": jnp.full((1,), -20.0)}}}
@@ -183,7 +182,7 @@ def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device(mode):
                                                            2 * DOCUMENT - 2, 2 * DOCUMENT - 4])[:, None]
             if block_routed else np.ones((ROWS, 2 * DOCUMENT), bool))
     laid = coordinates(valid=jnp.asarray(real), right_padded=True) if block_routed else None
-    drawn = nn.unbox(compiled_init(looped, jax.random.key(0), ids, coordinates=laid))
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=laid))
     gate = np.random.default_rng(0x17633).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
@@ -303,7 +302,7 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
         real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - padded, ids.shape)
         padding = {"valid": real, "right_padded": True} if padded else {}
         packed = coordinates(segments=segments, max_segments=2, **padding)
-    drawn = nn.unbox(compiled_init(looped, jax.random.key(0), ids, coordinates=packed))
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=packed))
     gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}

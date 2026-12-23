@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
-from model_support import TINY_DECODER, compiled_init, float64_twin
+from model_support import TINY_DECODER, float64_twin
 from reference_error import assert_as_exact, assert_rows_near, dew_path
 
 from dew.data.forked_rows import ForkedRows
@@ -365,7 +365,7 @@ def test_the_per_layer_embedding_reads_each_documents_chain_over_forks(layout):
     module = _PerLayerOverHidden(PLELayer(rows=23, head_dim=4, hc_mult=2, emb_features=8, norm_eps=1e-6,
                                           kernel_size=3, dilation=2, use_bias=True))
     hidden = jnp.ones((1, 4, 16), jnp.float32)
-    variables = compiled_init(module, jax.random.key(0), hidden, MixerCall())
+    variables = module.init(jax.random.key(0), hidden, MixerCall())
     assert_forks_as_own_rows(module, variables, 16, layout, "the per-layer embedding",
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
@@ -452,7 +452,7 @@ def test_forked_rows_over_an_explicit_sequence_split_match_separate_rows(mixer):
     assert shared.tokens.shape == (2, WIDTH) and shared.coordinates.forks is not None
     model = hybrid_model(mixer)
     assert model.fork_refusal(train=True) is None
-    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.asarray(whole.tokens),
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.asarray(whole.tokens),
                                     coordinates=whole.coordinates))
     mask = np.asarray(shared.index >= 0)
     row_weights = np.where(

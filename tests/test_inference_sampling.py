@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 from arm_arithmetic import summed_as_run
-from model_support import compiled_init, decoder, float64_twin
+from model_support import decoder, float64_twin
 from reference_error import as_given, assert_as_exact, widened
 from transformers.generation.logits_process import (
     EpsilonLogitsWarper,
@@ -36,7 +36,7 @@ from dew.telemetry.compiles import Compiles
 @pytest.fixture
 def task():
     model = decoder()
-    variables = compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
     return TextGeneration(model, variables)
 
 
@@ -44,7 +44,7 @@ def task():
 def roomy():
     """The same decoder with a context wide enough to hold a shape bucket."""
     model = decoder().clone(max_seq_len=1024)
-    variables = compiled_init(model, jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
     return TextGeneration(model, variables, sampling=Sampling(temperature=0))
 
 

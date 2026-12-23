@@ -12,7 +12,7 @@ import optax
 import pytest
 from affine_run import dataset
 from block_support import model as kinded, wrapped
-from model_support import attending, compiled_init
+from model_support import attending
 from reference_error import assert_as_exact, dew_path
 from test_chunk_adaptation import LENGTH, LEVEL, VOCAB, _replayed, decoder, drawn_variables
 
@@ -55,7 +55,7 @@ def adapted(dtype):
     interceptor (`dew.lora`), its factors drawn with every other leaf."""
     base = plain(jnp.float32)
     model = LoRA(rank=2, modules=("q_proj",)).apply(
-        base, compiled_init(base, jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32)), key=0).model
+        base, base.init(jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32)), key=0).model
     return model.clone(dtype=dtype)
 
 

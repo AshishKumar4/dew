@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, compiled_init, flat_tree, unrolled
+from model_support import attending, flat_tree, unrolled
 from reference_error import assert_as_exact
 from run_kinds import stated
 from test_cross_attention import MODEL, SEQ, VOCAB, B, _without_blocks, logits, model_draw
@@ -256,7 +256,7 @@ def test_an_attention_of_its_own_reads_a_context_through_its_own_projections(kin
                               mixer=LATENT_KINDS[kind], cross_attention=SharedCrossAttention((0, 1), 6))
     ids = jnp.ones((B, SEQ), jnp.int32)
     conditioning = {CONTEXT: jnp.ones((B, 6, CONTEXT_WIDTH)), CONTEXT_LENGTHS: jnp.full((B,), 6, jnp.int32)}
-    variables = nn.unbox(compiled_init(model, jax.random.key(0), ids, conditioning=conditioning))
+    variables = nn.unbox(model.init(jax.random.key(0), ids, conditioning=conditioning))
     gradients = jax.grad(lambda params: jnp.sum(model.apply(
         {**variables, "params": params}, ids, conditioning=conditioning)))(variables["params"])
     gates = [np.asarray(leaf) for path, leaf in flat_tree(gradients).items() if "alpha_" in path]

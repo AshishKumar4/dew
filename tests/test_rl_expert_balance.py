@@ -18,7 +18,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from model_support import compiled_init, initialized
+from model_support import initialized
 from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
 
 from dew import registry
@@ -80,7 +80,7 @@ def favoured():
     Every token then chooses the same experts, so a padding test's counts depend on which
     slots are real and on nothing else.
     """
-    initial = nn.unbox(compiled_init(routed(WIDTH), jax.random.key(0), jnp.zeros((1, WIDTH - 1), jnp.int32)))
+    initial = nn.unbox(routed(WIDTH).init(jax.random.key(0), jnp.zeros((1, WIDTH - 1), jnp.int32)))
     return uniform_gates(favour_expert_zero(initial, 1.0))
 
 

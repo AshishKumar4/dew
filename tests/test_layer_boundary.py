@@ -6,7 +6,6 @@ below rather than hold it."""
 import jax
 import jax.numpy as jnp
 import pytest
-from model_support import compiled_init
 
 
 @pytest.mark.mesh(devices=2)
@@ -134,7 +133,7 @@ def test_a_training_stack_ties_a_run_of_one_layer_only_after_another(layer_types
     # The layout places each weight by its shape (no axes declared): over fsdp, every weight split; over data,
     # whole on each device.
     with jax.set_mesh(mesh), generation.chosen(layer_scan=scan), placing(Layout(min_shard=1)):
-        assert tied(model, ids, compiled_init(model, jax.random.key(0), ids)) == ties
+        assert tied(model, ids, model.init(jax.random.key(0), ids)) == ties
 
 
 def test_a_lone_layers_projections_keep_their_own_ties_and_each_later_layer_trades_them_for_a_boundary():

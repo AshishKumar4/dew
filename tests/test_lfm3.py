@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, compiled_init
+from model_support import attending
 from run_kinds import stated
 from safetensors.numpy import load_file
 
@@ -71,7 +71,7 @@ def test_plain_and_looped_lfm3_train_through_a_decision_run(tmp_path, release_ca
 
     # The tiny release at the vocabulary of a tokenizer a decision layout reads its specials from.
     model = Pretrained.load(TINY, dtype='float32').model.clone(vocab_size=289)
-    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     PretrainedDecoder.from_model(model, variables).save(tmp_path / 'release')
     for name in ('tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'):
         shutil.copy(QWEN / name, tmp_path / 'release' / name)

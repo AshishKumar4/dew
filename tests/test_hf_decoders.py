@@ -119,7 +119,6 @@ from interop_support import (
 from model_support import (
     attending,
     compiled_apply,
-    compiled_init,
     flat_tree,
     llada_draw,
     llada_fields,
@@ -470,7 +469,7 @@ def biased_qwen3(rng):
     built = {**config, 'dtype': 'float32'}
     model = models.build('causal_transformer', **built)
     leaves, structure = jax.tree_util.tree_flatten_with_path(
-        nn.unbox(compiled_init(model, rng, jnp.zeros((1, 4), jnp.int32))))
+        nn.unbox(model.init(rng, jnp.zeros((1, 4), jnp.int32))))
     return model, jax.tree_util.tree_unflatten(structure, [
         jax.random.normal(jax.random.fold_in(rng, index), leaf.shape, leaf.dtype) * 0.2
         if path[-1].key == 'bias' else leaf
@@ -822,7 +821,7 @@ def test_a_decoder_of_the_default_feed_forward_width_exports(tmp_path):
     model = models.build("causal_transformer", vocab_size=64, emb_features=32, num_layers=2, num_heads=4,
                          max_seq_len=16, dtype="float32")
     assert model.mlp_features is None
-    variables = nn.unbox(compiled_init(model, jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
     PretrainedDecoder.from_model(model, variables).save(tmp_path)
     back = Pretrained.load(tmp_path, dtype="float32")
     ids = jnp.arange(8, dtype=jnp.int32)[None]

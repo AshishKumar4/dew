@@ -10,7 +10,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from flax.traverse_util import flatten_dict
-from model_support import TINY_DECODER, compiled_init, stacked
+from model_support import TINY_DECODER, stacked
 from process_support import fresh, keeping_picks
 from reference_error import as_given
 from test_stage_local import LORA_OPTIMIZER, assert_trains_as_unstaged, lora
@@ -67,7 +67,7 @@ def adapters(model=None, generation=None):
     """One adapter over a bf16 base and one over the same base in FP8, its record measured on
     `generation` (this process's own by default)."""
     model = decoder() if model is None else model
-    variables = compiled_init(model, jax.random.key(0), ids())
+    variables = model.init(jax.random.key(0), ids())
     spec = LoRA(rank=4, modules=("q_proj", "v_proj"))
     return (spec.apply(model, variables, key=1),
             spec.apply(model, variables, key=1, fp8_base=record(variables, generation)))

@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import attending, compiled_init
+from model_support import attending
 from test_decision_objective import SPECIALS, TOKENIZER
 
 from dew.decision import Choice
@@ -70,8 +70,8 @@ def test_a_parallel_labelled_rows_lines_read_none_of_each_other():
     assert rows[0].slots[-1] == 0
     decision = model(LabelReadout(32, ids()))
     inputs = [DecisionInputs.collate([row], SPECIALS.pad) for row in rows]
-    drawn = compiled_init(decision.backbone, jax.random.key(0), inputs[0].tokens)
-    variables = {"params": {"backbone": drawn["params"], "head": {}}}
+    variables = {"params": {"backbone": decision.backbone.init(jax.random.key(0), inputs[0].tokens)["params"],
+                            "head": {}}}
     first, second = (np.asarray(decision.states(variables, one)) for one in inputs)
     start, end = laid.options[0]
     np.testing.assert_array_equal(first[0, start:end], second[0, start:end])

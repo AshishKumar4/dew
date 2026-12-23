@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from kernel_matrix import product_params
-from model_support import compiled_init
 from sequence_split_support import SPLIT_BATCH, SPLIT_ROWS, assert_as_on_one_device, assert_split_as_whole
 
 from dew.nn.inputs import MixerCall
@@ -48,7 +47,7 @@ def test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones(name, 
     an interior shard of padding, which the memory crosses unchanged (`assert_split_as_whole`)."""
     module = MIXERS[name]
     hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
-    variables = jax.tree.map(lambda leaf: np.asarray(leaf), compiled_init(module, jax.random.key(7), hidden))
+    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
     assert_split_as_whole(module, variables, row, SEEDS[row], f"{name} split over the sequence, {row}",
                           width=WIDTH)
 
@@ -81,8 +80,8 @@ def on_one_device(module, call: MixerCall, shape: tuple[int, int], seeds: int, s
     wide on a sequence axis of `shards` beside a tensor axis of `tensor` as on one device
     (`assert_as_on_one_device`)."""
     depth = None if call.depth is None else jnp.ones((1, shape[1]), jnp.int32)
-    variables = jax.tree.map(np.asarray, compiled_init(
-        module, jax.random.key(7), jnp.zeros((1, shape[1], WIDTH)), MixerCall(depth=depth)))
+    variables = jax.tree.map(np.asarray, module.init(jax.random.key(7), jnp.zeros((1, shape[1], WIDTH)),
+                                                     MixerCall(depth=depth)))
     assert_as_on_one_device(module, variables, call, (*shape, WIDTH), seeds, site, shards=shards,
                             tensor=tensor)
 
@@ -185,7 +184,7 @@ def split_work(module, call: MixerCall, rules: tuple, *, tensor: int) -> float:
     sequence axis of 2 beside a tensor axis of `tensor`, on the host's devices, which take the portable
     math, whose every dot XLA's count holds."""
     hidden = jnp.asarray(np.random.default_rng(0).standard_normal((2, 32, WIDTH)), jnp.float32)
-    variables = compiled_init(module, jax.random.key(7), hidden, call)
+    variables = module.init(jax.random.key(7), hidden, call)
 
     def step(params, hidden):
         out, pull = jax.vjp(lambda params, hidden: module.apply(params, hidden, call), params, hidden)
@@ -217,7 +216,7 @@ def test_a_mamba_layer_split_over_the_sequence_and_its_heads_runs_its_rows_as_wh
     cut, one carrying a document's conv and state across it past padding."""
     module = HEADED_MIXERS[name]
     hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
-    variables = jax.tree.map(lambda leaf: np.asarray(leaf), compiled_init(module, jax.random.key(7), hidden))
+    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
     assert_split_as_whole(module, variables, row, SEEDS[row],
                           f"{name} split over the sequence and its heads, {row}", width=WIDTH, shards=2,
                           tensor=2)

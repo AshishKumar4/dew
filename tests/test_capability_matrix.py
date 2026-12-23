@@ -56,7 +56,7 @@ from capability_modules import (
 )
 from decision_support import INTENT, TICKETS as EXAMPLES, decision_rows
 from flax.nnx import bridge
-from model_support import attending, compiled_init
+from model_support import attending
 from recording import RecordingTracker, finite
 from scenario_contract import assert_steps_finite
 from steady_state import steady_state
@@ -216,8 +216,7 @@ def adapted(load: Callable[[], Loaded], *modules: str) -> Callable[[], Loaded]:
     """`load`'s model under a rank-2 LoRA on `modules`, its base frozen."""
     def adapt() -> Loaded:
         held = load()
-        variables = held.variables or compiled_init(
-            held.model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+        variables = held.variables or held.model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
         adapter = LoRA(rank=2, modules=modules).apply(held.model, variables, key=1)
         return Loaded(adapter, adapter.model, adapter.variables)
     return adapt
@@ -772,7 +771,7 @@ def generation(family: Family, directory: Path) -> None:
     under the top-k policy that drew it, from the family's float64 twin (check 1,
     test_text_rollout_contract.py's `assert_generation_scores_as_full_forwards`)."""
     held = loaded(family)
-    variables = held.variables or compiled_init(held.model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    variables = held.variables or held.model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
     task = TextGeneration(held.model, variables, sampling=Sampling(temperature=0.0))
     prompt = token_batch(SEQ // 2, seed=8)[:2]
     tokens = np.asarray(task(prompt.tolist(), SEQ // 2, key=0).tokens)
@@ -1061,7 +1060,7 @@ def refuse_ppo(family: Family) -> None:
 
 def refuse_generation(family: Family) -> None:
     held = loaded(family)
-    variables = held.variables or compiled_init(held.model, jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    variables = held.variables or held.model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
     TextGeneration(held.model, variables)(token_batch(SEQ // 2)[:1].tolist(), 2, key=0)
 
 

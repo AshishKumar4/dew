@@ -22,7 +22,6 @@ from contract_support import ADDS, CANCELLING_LEVELS, FORKED, GIVEN, HELD, norma
 from delta_rule_support import document_spans, joined_documents, stacked_documents
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec as P
-from model_support import compiled_init
 from reference_error import (
     FEWEST_SEEDS,
     assert_as_exact,
@@ -832,7 +831,7 @@ def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once
     traced its walk again, 0.65 s a layer (a 4B decoder's plan spent 70 s of its trace there, row 5556)."""
     model = tiny_models.build_model("causal_transformer+qwen35", dtype="float32")
     tokens = jnp.arange(2 * 16, dtype=jnp.int32).reshape(2, 16) % 16
-    params = nn.unbox(compiled_init(model, jax.random.key(0), tokens))["params"]
+    params = nn.unbox(model.init(jax.random.key(0), tokens))["params"]
 
     def loss(params):
         return jnp.sum(model.apply({"params": params}, tokens).astype(jnp.float32))

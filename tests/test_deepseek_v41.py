@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from deepseek_v41_support import TINY
-from model_support import attending, compiled_init, decode_through, float64_twin
+from model_support import attending, decode_through, float64_twin
 from quantized_basis import dequantized_in_own_basis
 from reference_error import as_given, assert_as_exact, dew_path, distance, widened
 
@@ -325,7 +325,7 @@ def test_a_quantized_window_cache_decodes_what_dequantizing_in_the_own_basis_com
     module = DeepseekV4Attention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,
                                  o_lora_rank=8, rope_dim=8, sliding_window=3, max_seq_len=16,
                                  kv_cache=KVCache(quantized=quantized))
-    variables = {"params": compiled_init(module, jax.random.key(3), jnp.zeros((2, 1, 32)),
+    variables = {"params": module.init(jax.random.key(3), jnp.zeros((2, 1, 32)),
                                        MixerCall(decode=True))["params"]}
     wide, held = float64_twin(module), widened(variables)
 
@@ -351,7 +351,7 @@ def cached_draft(module, variables, context, block):
     then the block drafted after it with none."""
     writing = MixerCall(decode=True, kv_store={DRAFT_CONTEXT: context})
     # The call that allocates the cache writes nothing (`cache_positions`), as a decoder's first does.
-    state = {**compiled_init(module, jax.random.key(0), block, writing), "params": variables["params"]}
+    state = {**module.init(jax.random.key(0), block, writing), "params": variables["params"]}
     _, written = module.apply(state, block[:, :0], writing, mutable=["cache"])
     return module.apply({**state, "cache": written["cache"]}, block, MixerCall(decode=True))
 
@@ -399,7 +399,7 @@ def test_a_quantized_drafting_cache_drafts_what_dequantizing_in_the_own_basis_co
     module = DRAFTING.clone(kv_cache=KVCache(quantized=quantized))
     context = jax.random.normal(jax.random.key(7), (2, 6, 32))
     block = jax.random.normal(jax.random.key(8), (2, 3, 32))
-    variables = {"params": compiled_init(module, jax.random.key(3), block,
+    variables = {"params": module.init(jax.random.key(3), block,
                                        MixerCall(decode=True, kv_store={DRAFT_CONTEXT: context}))["params"]}
     decoded = jax.jit(lambda variables, context, block: cached_draft(module, variables, context, block))
     own = jax.jit(lambda variables, context, block: uncached_own_basis_draft(

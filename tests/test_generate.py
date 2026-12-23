@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import TINY_DECODER, compiled_init
+from model_support import TINY_DECODER
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.sampling import Sampling, generate
@@ -48,7 +48,7 @@ def test_every_native_sampler_takes_the_key_it_draws_from(rng):
 
     decoder = tiny()
     prompt = jax.random.randint(rng, (2, 4), 0, VOCAB)
-    decoder_params = compiled_init(decoder, rng, prompt)
+    decoder_params = decoder.init(rng, prompt)
     counting = Counting()
     masked = transformer(causal=False)
     image = TextToImage(Scaled(), Process(FlowMatchingScheduler(), DirectPredictionTransform()),
@@ -93,7 +93,7 @@ def test_drawn_tokens_continue_the_prompts_positions_as_its_response_does(rng):
                                  jnp.int32),
         "attention_mask": jnp.asarray([[1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [0, 1, 1, 1, 1], [1, 1, 1, 1, 1]],
                                       bool)}
-    params = compiled_init(model, rng, jnp.zeros((4, 5), jnp.int32))
+    params = model.init(rng, jnp.zeros((4, 5), jnp.int32))
     wide = tiny(dtype=jnp.float64)
 
     def compiled(model):

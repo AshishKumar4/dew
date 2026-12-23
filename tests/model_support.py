@@ -167,12 +167,6 @@ def compiled_apply(model: nn.Module, variables, *inputs, **options):
     return jax.jit(functools.partial(model.apply, **options))(variables, *inputs)
 
 
-def compiled_init(module: nn.Module, key, *inputs, **options):
-    """`module.init(key, *inputs, **options)` as one program: a call outside a trace runs the module's forward
-    pass a primitive at a time, compiling each, to draw parameters no value of it reaches."""
-    return jax.jit(lambda key: module.init(key, *inputs, **options))(key)
-
-
 def allocated_cache(model, variables, rows: int):
     """`model`'s zeroed decode cache for `rows` sequences under `variables` (`CausalTransformer.init_cache`,
     whose dummy token writes nothing)."""

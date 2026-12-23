@@ -9,7 +9,6 @@ import jax
 import numpy as np
 import optax
 import pytest
-from model_support import compiled_init
 from test_compile_ahead import gpus, need_ahead
 
 from dew._records import record
@@ -327,7 +326,7 @@ def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gathe
     # The looped decoder as a plain one (`looped_decoder`'s holds a list, which an adapter's planning hashes).
     model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_heads=2, mlp_features=512, num_layers=4,
                               max_seq_len=SEQ, loop=Loop(2, layers=(1, 3)))
-    variables = compiled_init(model, jax.random.key(0), jnp.zeros((1, 8), jnp.int32))
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))
     adapter = LoRA(rank=2, modules=("q_proj", "up_proj")).apply(model, variables, key=1)
     objective = LMObjective(adapter.model, seq_len=SEQ, pass_weights="mean", variables=adapter.variables)
     adapted = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),

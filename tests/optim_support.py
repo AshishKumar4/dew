@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from model_support import compiled_init
 
 from dew.batch import unboxed
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -52,7 +51,7 @@ def decoder_draw():
     model = CausalTransformer(
         vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
         mlp_features=64, max_seq_len=8, tie_embeddings=False)
-    return compiled_init(model, jax.random.key(0), jnp.ones((1, 8), jnp.int32))
+    return model.init(jax.random.key(0), jnp.ones((1, 8), jnp.int32))
 
 
 def decoder_params():

@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import compiled_init
 from process_support import REPO_ROOT, relayed, worker_env
 from tool_support import load
 
@@ -94,7 +93,7 @@ def accumulated_layouts():
         assert any("tensor" in str(leaf.sharding.spec) for leaf in tp_leaves), (explicit, tp_leaves)
     tp_mesh = MeshSpec(fsdp=2, tensor=2).build(jax.devices()[:4])
     tp_layout = Layout(min_shard=1, data_axes=("fsdp",))
-    tp_vars = jax.device_put(compiled_init(model, jax.random.key(0), lm_rows["text"][:, :-1]),
+    tp_vars = jax.device_put(model.init(jax.random.key(0), lm_rows["text"][:, :-1]),
                              tp_layout.shardings(tp_mesh, jax.eval_shape(
                                  model.init, jax.random.key(0), lm_rows["text"][:, :-1])))
     with jax.set_mesh(tp_mesh), bound_rules(tp_layout.axis_rules), placing(tp_layout):

@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 from contract_support import assert_contract, normal_draw
 from flax import linen as nn
-from model_support import compiled_init
 from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path, widened
 
 from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture, RematPolicy
@@ -173,7 +172,7 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     (context,) = normal_draw(16806, (2, 3, 8))
     conditioning = ({"conditioning": {CONTEXT: context, CONTEXT_LENGTHS: jnp.asarray([3, 2], jnp.int32)}}
                     if crossed else {})
-    variables = nn.unbox(compiled_init(model, jax.random.key(0), ids, **conditioning))
+    variables = nn.unbox(model.init(jax.random.key(0), ids, **conditioning))
     held = variables["params"]["embed_tokens"]
 
     def output(table, *given, train: bool):

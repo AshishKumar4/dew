@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from model_support import compiled_init
 
 from dew.data.dataset import Loader
 from dew.diffusion.discrete import MDLM, DiscreteProcess, LogLinear
@@ -39,7 +38,7 @@ def test_a_masked_walk_whose_model_scores_nothing_refuses_rather_than_reveal_a_t
     """A model whose scores are NaN holds no distribution to reveal a token from, so masked generation
     raises instead of committing an arbitrary one; the same model with finite scores generates."""
     model = transformer(causal=False)
-    variables = compiled_init(model, rng, jnp.zeros((1, 4), jnp.int32))
+    variables = model.init(rng, jnp.zeros((1, 4), jnp.int32))
     process = DiscreteProcess(LogLinear(), mask_id=MASK)
     process.generate(model, variables, [[1, 2]], 3, key=0, steps=4)
     poisoned = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan), variables)
@@ -52,7 +51,7 @@ def test_masked_generation_reads_its_ids_as_every_parser_of_ids_does(rng):
     from a tokenizer's arrays generates as one built from Python ints; a flag or a fraction where
     an id goes is refused."""
     model = transformer(causal=False)
-    variables = compiled_init(model, rng, jnp.zeros((1, 4), jnp.int32))
+    variables = model.init(rng, jnp.zeros((1, 4), jnp.int32))
     process = DiscreteProcess(LogLinear(), mask_id=MASK)
     python = process.generate(model, variables, [[1, 2]], 3, key=0, pad_token_id=0, eos_token_ids=(3,))
     arrays = process.generate(model, variables, [[1, 2]], 3, key=0, pad_token_id=np.int64(0),
@@ -79,7 +78,7 @@ def test_a_prompt_laid_out_by_its_coordinates_generates_as_its_fields_do(rng):
     positions = jnp.array([[0, 2, 3], [0, 1, 2]])
     fields = ModelInputs(tokens, {"attention_mask": valid, "positions": positions})
     laid = ModelInputs(tokens, {COORDINATES_FIELD: coordinates((2, 3), valid=valid, positions=positions)})
-    variables = compiled_init(model, rng, tokens)
+    variables = model.init(rng, tokens)
     process = DiscreteProcess(LogLinear(), mask_id=MASK)
     expected = process.generate(model, variables, fields, 3, key=0, steps=4)
     generated = process.generate(model, variables, laid, 3, key=0, steps=4)
@@ -106,7 +105,7 @@ def test_a_bidirectional_media_wrapper_fills_a_response_after_an_image():
     tokens = jnp.array([[2, 1, 3, 4]])
     inputs = ModelInputs(tokens, {"image_indices": jnp.where(tokens == 1, 0, -1)},
                          {"pixel_values": jnp.linspace(-0.5, 0.5, 3 * 8 * 8).reshape(1, 1, 3, 8, 8)})
-    task = MaskedGeneration(model, compiled_init(model, jax.random.key(0), tokens, **inputs.kwargs()),
+    task = MaskedGeneration(model, model.init(jax.random.key(0), tokens, **inputs.kwargs()),
                             DiscreteProcess(LogLinear(), mask_id=31), steps=4)
     generated = task(inputs, 5, key=0).host()
     np.testing.assert_array_equal(generated.tokens[:, :4], tokens)
