@@ -1447,7 +1447,10 @@ def test_a_recomputed_passs_reverse_computes_and_keeps_only_what_its_rung_says()
       plain, it computes the products a step under no rung does, a pass's layers fewer than under the list
       alone, whose checkpoint recomputes each layer again inside the reverse.
     - Its blocks offloading a residual to the host (`RematPolicy.offload`), each pass's checkpoint offloads
-      its spans' endpoints too, each `[sub-blocks, rows, length, width]`."""
+      its spans' endpoints too, each `[sub-blocks, rows, length, width]`.
+    - A fixed loop of three passes over a block of a scanned stack, recomputed: the cut before its last pass
+      (`backprop_steps`) holds the embeddings from the gradient, which reaches them uncut, and the block's
+      layers train either way (row 19750: no other test steps the fixed checkpointed cut)."""
     @functools.cache
     def stepped(rung=None, **loop) -> list:
         params, loss = _spanned_step(rung, **loop)
@@ -1475,6 +1478,15 @@ def test_a_recomputed_passs_reverse_computes_and_keeps_only_what_its_rung_says()
     hosted = [leaf.shape for leaf in jax.tree.leaves(kept)
               if jax.typeof(leaf).memory_space != jax.memory.Space.Device]
     assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
+    with generation.chosen(layer_scan="scanned"):
+        for cut in (None, 1):
+            model = tiny(num_layers=4, dtype="float32",
+                         loop=Loop(3, layers=(1, 3), backprop_steps=cut, remat=True))
+            # Eight rows of sixteen tokens under a drawn cotangent, as the plain passes' check drew them.
+            variables, ids, cotangent = with_logit_cotangent(drawn(model, 16, 8), VOCAB, 0x19750)(0)
+            gradients = _logits_and_gradients(model)(variables, ids, cotangent)["gradients"]["params"]
+            assert bool(jnp.any(gradients["embed_tokens"]["embedding"])) == (cut is None), cut
+            assert bool(jnp.any(gradients["layers_1"]["mlp"]["down_proj"]["kernel"])), cut
 
 
 def test_a_recomputed_passs_kernels_price_as_the_step_does():
