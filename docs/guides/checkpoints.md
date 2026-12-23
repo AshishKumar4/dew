@@ -371,18 +371,26 @@ while True:
 
 A committed step can still be removed by the run's retention (`keep`) before the worker reads it. A worker that must read every step gives the run a retention that keeps them, such as `Keep(every=...)` at the evaluation cadence.
 
-## Reading a checkpoint with Orbax alone
+## Reading a checkpoint yourself
 
-`Checkpoints.restore` is the way to resume a run, and `dew export <run> <dest>` writes a step's weights for other libraries. Orbax can also open a step directory itself, which helps when you want to inspect the saved state.
+To look inside a checkpoint, call `restore` without a template. It returns every array on the host, whatever machine wrote it:
 
-By default Dew stores each large floating-point array as several smaller ones, which compress better (`PlaneCodec`). Orbax then needs Dew's handler to put them back together. To write arrays that plain `ocp.PyTreeCheckpointHandler()` reads without Dew, train with `--trainer.checkpoint-codec blosc`.
+```python
+from dew import Checkpoints
+
+state, position = Checkpoints(run_directory).restore()
+print(state["variables"]["params"].keys())
+```
+
+To use the weights in another library, `dew export <run> <dest>` writes them in their published layout.
+
+A step directory is an Orbax checkpoint, so Orbax can read it without Dew if the run saved plain arrays. By default Dew stores each large floating-point array as several smaller ones, which compress better (`PlaneCodec`). Train with `--trainer.checkpoint-codec blosc` to store them whole:
 
 ```python
 import orbax.checkpoint as ocp
-from dew.checkpoints._handlers import _handler  # ocp.PyTreeCheckpointHandler for a run saved with blosc
 
 items = ("model", "resume")
-manager = ocp.CheckpointManager(directory, item_handlers={name: _handler() for name in items})
+manager = ocp.CheckpointManager(directory, item_handlers={name: ocp.PyTreeCheckpointHandler() for name in items})
 step = manager.latest_step()
 read = manager.restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore() for name in items}))
 tree = {name: value for item in items for name, value in dict(read[item]).items()}
@@ -401,7 +409,7 @@ A step kept only for its model or its profiles lists its items in `projected.jso
 
 `tree` holds the saved fields of the train state by name (`dew.state.CHECKPOINTED`), and `position` when the data iterator reported one. Its `key` is raw key data. `custom["keys"]` names the key's implementation, so `jax.random.wrap_key_data(tree["key"], impl=impl)` gives back the run's key. The optimizer state at `custom["profiles"]["at"]` has no averages in it, since they are in the `profiles` item.
 
-Four encodings need decoding if you read the arrays without Dew:
+Without Dew, you decode these yourself:
 
 - **Large arrays.** A `bfloat16`, `float16` or `float32` array of 64 KiB or more has its bits rotated left by one and is stored as Zarr planes: `exp` and `mant` for 16-bit types, and `exp`, `hi` and `lo` for `float32`. Planes that compress use Zstd, and the rest are stored raw. A `_planes` JSON manifest beside `_sharding` lists them.
 - **The EMA.** `custom["deltas"]["ema"]` lists the EMA arrays stored as a difference from their weights. When `custom["delta_encoding"]` is `"zigzag"`, the default, each float is mapped to an unsigned integer that keeps its order, and the ZigZag-encoded difference of the two integers is stored. When it is `"xor"` or missing, in older checkpoints, the average's bits are the weight's bits XOR the stored bytes, with plane `k` shifted left by `8 * k`. A DiLoCo run lists its groups' EMAs under `custom["deltas"]["inner/ema"]`, and the oldest checkpoints use `custom["ema_deltas"]`.
