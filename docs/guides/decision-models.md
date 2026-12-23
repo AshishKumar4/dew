@@ -46,7 +46,16 @@ decide.systemone({
 #   "urgent": {"type": "noul", "noul": 0.91}}, "usage": {"input_tokens": ..., "output_tokens": 0}}
 ```
 
-Under `strict=True` the response has exactly Jev's fields, with numbers rounded to four places, as every response's numbers are. A task whose labels are read at an answer cue over a looped backbone with an exit threshold (`with_passes(..., exit_threshold=t)`) adds each answer's `exit_pass`, the 1-based pass whose state that cue took, with or without `details`; `strict` drops it, and so does a slot head, whose answers read their options' lines too. `details=True` adds what Laya's server adds: a noul's confidence, whether a gated answer abstained, and how much of the state the rows kept. A request may also carry `context`, any JSON a task with context layers reads beside the state (a context past its `context_length` keeps its first tokens, the response stating its whole and kept tokens as `usage.context_tokens` and `usage.context_kept`; refused instead under `whole=True`, which names the context length, and dropped under `strict`), and `images`, PIL images or encoded images, bare or as `data:` URLs, which a task whose backbone reads images lays out with the state, as a joint-head release does (`decide(state, questions, images=[...])` takes them too); `strict=True` answers exactly as Jev's endpoint does, dropping such extension fields.
+Every number in a response is rounded to four places. Three options change what a response holds:
+
+- `strict=True` answers exactly as Jev's endpoint does, with only its fields.
+- `details=True` adds what Laya's server adds: the confidence of a noul, whether a gated answer abstained, and how much of the state fit in the rows.
+- A looped backbone with an exit threshold (`with_passes(..., exit_threshold=t)`), whose labels are read at an answer cue, adds each answer's `exit_pass`.
+
+A request can carry two more fields, which `strict=True` drops:
+
+- `context` is any JSON that a task with context layers reads beside the state. One longer than the task's `context_length` keeps its first tokens, and the response reports both counts as `usage.context_tokens` and `usage.context_kept`. With `whole=True` it is refused instead.
+- `images` is a list of PIL images or encoded images, bare or as `data:` URLs, for a backbone that reads images. `decide(state, questions, images=[...])` takes them too.
 
 A looped backbone, which runs its layers several times, can stop early on easy rows. `decide.scoring(confidence_exit=ConfidenceExit(threshold=0.9, after=1))` reads each row's answers after the first pass. A row whose answers all have a top probability of at least 0.9 stops there, and the others run every pass. The answers match those of a request run at one pass, or at all of them. A row within a few parts in 10,000 of the threshold runs every pass, because rounding could put it on either side.
 
@@ -123,7 +132,15 @@ decide = objective.pipeline(state).calibrated(held(asked(val).batch(32), objecti
 
 Examples need not come from a table: `objective.dataset` takes any labelled examples, `Example`s or mappings with a `state`, `questions` (as `Question`s or in Jev's wire form) and `answers`, an answer naming its option by key or index.
 
-Any model that gives its final states is a backbone (`dew.nn.protocols.HiddenStates`): a `CausalTransformer`, causal or bidirectional as ModernBERT is, the text path of a multimodal model such as Qwen 3.5, or DiffusionGemma, whose encoder reads each clean row once whole. A bidirectional backbone reads Laya's layout. A causal one reads `SegmentLayout.state_first_row`, which puts the state first and each marker after its option, so every marker has read the state, the question and its option. Either layout writes its row in another order where `order=` says: `question_first`, `state_first`, or `re_read`, the state, the question and the state again, so a causal backbone reads the state after the question too; each order keeps the built-in row's begin token, separators, header, declared budgets and a conversation's kept end. A decision run names it by `--order`. Over a backbone that reads a row's blocks whole (a `block_bidirectional` `--source.attention`), `--split whole` keeps the row one block read both ways, and `--split part` splits a question-first row at its state. The backbone and the head are applied as separate modules over one variables tree, so a LoRA backbone trains its factors and the head while the base weights stay fixed.
+Any model that returns its final states can be the backbone (`dew.nn.protocols.HiddenStates`): a `CausalTransformer`, causal or bidirectional as ModernBERT is, the text part of a multimodal model such as Qwen 3.5, or DiffusionGemma. The backbone and the head train over one set of variables, so with LoRA the adapter and the head train while the base weights stay fixed.
+
+A causal model cannot look ahead, so the order of a row matters:
+
+- A bidirectional backbone uses Laya's layout.
+- A causal one uses `SegmentLayout.state_first_row`: the state, then the question, with each marker after its option. Every marker has then read all of them.
+- `order=` picks another order, and a run sets it with `--order`: `question_first`, `state_first`, or `re_read`, which repeats the state after the question.
+
+A backbone loaded with `--source.attention block_bidirectional` reads each block of a row both ways. `--split whole` makes the row one block, and `--split part` splits a question-first row at its state.
 
 You choose the head as well. Laya's `DecisionHead` scores one question in each row. `JointSchemaHead`, with its layout `SegmentLayout.joint_row`, reads every question of a request in one row and decides them together, so one answer can inform another. To train one over a fresh backbone, use `DecisionRunConfig(pretrained=backbone, head=JointShape())`, where `backbone` names a Hugging Face model. A Laya checkpoint trains with its own head instead.
 
@@ -131,7 +148,7 @@ The joint head uses the backbone's vocabulary rows, which `CausalTransformer`, `
 
 `Decide.from_pretrained` also loads a released joint-head checkpoint: a Qwen 3.5 backbone with `joint_head_config.json` and `joint_head.safetensors` beside it. It answers as the release's own model does, with images too. Such a release reports the top probability of an answer as its confidence, while `systemone` reports Jev's; `replace(decide, confidence=TopProbability())` switches to the top probability.
 
-A release fine-tunes with its own head and layout. Training pads every row to the layout's `max_len`, which is 16384 tokens for a release, so set one that fits your data:
+A release fine-tunes with its own head and layout. Training packs rows into windows of the layout's `max_len`, which is 16384 tokens for a release, so set one that fits your data:
 
 A head can also read the language model's own answer. With `labels=Labels()`, a question layout writes each option on a lettered line, such as `A. billing`, and ends with `Answer:`. `LabelReadout` then scores each option by the backbone's logit for its letter, so before any training the decision is the one the language model would make. `untied=True` gives each letter a trainable row of its own, copied from the backbone's. `SlotReadout` is the head of a published slot release.
 
@@ -144,9 +161,13 @@ objective = DecisionObjective(Decide.from_pretrained(release, param_dtype="float
 
 A task loads its weights in the dtype its release stores them, a bfloat16 release's in bfloat16, as it serves them; a run trains the weights it is given as they are, so a run from a release loads them as float32 masters (`param_dtype="float32"`).
 
-Training and validation pack rows first-fit into windows of the layout's `max_len` tokens, each row a segment the backbone and the head read apart from the others, so a step pays for its rows' tokens rather than `max_len` per row and every batch has one shape: a run compiles one step. A window holds as many rows, questions and options as the layout's token costs let `max_len` tokens hold (`Layout.bounds`), and at most the objective's `segments` rows, 16 by default, which the backbone's attention kernel works on a window whether or not they come; the packer closes a window at whichever comes first. A mix of rows shorter than `max_len / 16` tokens fills its windows better with a larger `segments`. The loss is the mean over the batch's scored questions: every scored question in a batch weighs the same, however many tokens its row spends. A row decides the same in a window as it does alone.
+Training and validation pack several rows into each window of the layout's `max_len` tokens, and the model reads each row apart from the others. A step then pays for the rows' real tokens instead of padding, and every batch has one shape, so a run compiles one step. A row gets the same answers in a window as it does alone.
 
-The loss is a proper scoring rule: its expected value is smallest when the forecast is the true distribution, so it rewards honest probabilities. The rules are `LogLoss`, `Brier`, `Spherical` and `RankedProbability` (for score questions, whose levels are ordered), and they can be added and scaled. `label_smoothing` spreads part of the target over every option. During training a choice's options are reshuffled every time a row is read, so the model cannot learn their positions, and `none_of_the_above=p` adds a "none of the above" option to a share of rows, half of which lose their right answer to it; `none_of_the_above_options=n` draws it only on choices of at least `n` options, three by default, so a yes-or-no choice, which it would change the meaning of, keeps its two. A row the added option would leave past its window, or its options alike under a declared budget, is read as it was admitted instead, and counted under that reason in the run's data counters (`data/declined/<label>/<reason>`) and its summary (`none_of_the_above_declined`). The same rules, with `Accuracy`, `ECE` and `AURC`, score the validation pass.
+A window holds at most `segments` rows, 16 by default. If your rows are shorter than `max_len / 16` tokens, a larger `segments` fills the windows better, at some extra cost in the attention kernel. The loss is the mean over a batch's scored questions, so each question counts the same however long its row is.
+
+The loss rewards honest probabilities: its expected value is lowest when the forecast is the true distribution. Choose from `LogLoss`, `Brier`, `Spherical` and `RankedProbability`, which is for score questions, whose levels have an order. You can add and scale them, and `label_smoothing` spreads part of the target over every option. The same rules score validation, with `Accuracy`, `ECE` and `AURC`.
+
+Training shuffles a choice's options each time it reads a row, so the model cannot learn their positions. `none_of_the_above=p` adds a "none of the above" option to a share `p` of the rows, and half of those lose their right answer to it. It applies to choices with at least `none_of_the_above_options` options, three by default, so a yes-or-no question keeps its two. A row that the extra option would make too long is left as it was and counted in the run's data counters (`data/declined/<label>/<reason>`).
 
 Other backbones are one line each:
 
