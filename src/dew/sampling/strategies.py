@@ -36,7 +36,7 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
-from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState
+from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
 from dew.sampling.guided import Grammar
 from dew.sampling.trees import DraftTree, TreeBlock, TreeDraft, TreeShape
 
@@ -1068,7 +1068,8 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         scores = transform(states[depth], wide) if kept is None else kept.scores
         drafting = live[-1] & wellformed(scores)
         place = select(keys[:, depth], scores, drafting)
-        token = place if kept is None else kept.ids[jnp.arange(rows), place].astype(place.dtype)
+        token = place if kept is None else jnp.take_along_axis(
+            kept.ids, place[:, None], axis=1)[:, 0].astype(place.dtype)
         drafts.append(scores if kept is None else kept)
         likelihoods.append(categorical.token_log_probs(scores, place))
         candidates.append(token)
@@ -1216,15 +1217,26 @@ def less(target: jax.Array, draft: Kept, rows: jax.Array) -> jax.Array:
     """The scores of the positive part of `target`'s distribution `[rows, vocab]` less `draft`'s, which a
     rejected candidate is replaced by (arXiv 2211.17192, algorithm 1), on the `rows` that rejected one, up to
     a constant a row: `target`'s own at every token but the draft's few. A row that part leaves nothing of,
-    the two alike to a rounding, keeps the target's."""
-    peak, total, shifted = categorical.partition(target)
-    at = jnp.arange(target.shape[0])[:, None], draft.ids
-    held = shifted[at] / total[:, None]
-    left = jnp.maximum(held - categorical.probabilities(draft.scores), 0.0)
-    # Left at a token of the draft's, or at one the target gives a chance beside them.
-    remains = jnp.any(left > 0, axis=-1) | (jnp.sum(shifted > 0, axis=-1) > jnp.sum(shifted[at] > 0, axis=-1))
-    scale = (peak + jnp.log(total))[:, None]
-    return target.at[at].set(jnp.where((rows & remains)[:, None], jnp.log(left) + scale, target[at]))
+    the two alike to a rounding, keeps the target's. Where a mesh splits the vocabulary each shard corrects
+    the draft's tokens it holds, where they lie."""
+    def corrected(target: jax.Array, vocab, ids: jax.Array, scores: jax.Array, rows: jax.Array) -> jax.Array:
+        def summed(counts: jax.Array) -> jax.Array:
+            return counts if vocab is None else lax.psum(counts, vocab)
+
+        peak, total, shifted = categorical.partition(target, vocab)
+        each, slots = jnp.arange(target.shape[0])[:, None], in_shard(ids, vocab, target.shape[-1])
+        own = slots != DROPPED
+        at = each, jnp.where(own, slots, 0)
+        held = summed(jnp.where(own, shifted[at], 0))
+        left = jnp.maximum(held / total[:, None] - categorical.probabilities(scores), 0.0)
+        # Left at a token of the draft's, or at one the target gives a chance beside them.
+        given = summed(jnp.sum(shifted > 0, axis=-1))
+        remains = jnp.any(left > 0, axis=-1) | (given > jnp.sum(held > 0, axis=-1))
+        scale = (peak + jnp.log(total))[:, None]
+        put = jnp.where(rows & remains[:, None], jnp.log(left) + scale, target[at])
+        return target.at[each, slots].set(put, mode="drop")
+
+    return where_they_lie(target, corrected, draft.ids, draft.scores, rows[:, None])
 
 
 class _Scored(NamedTuple):

@@ -14,14 +14,15 @@ from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
 from dew.mesh import mesh_axes, spec_axes
-from dew.nn.dense import Dense, DenseGeneral
+from dew.nn.dense import Dense, DenseGeneral, lookup_table
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
+from dew.nn.kernels.formats import CodedRows
 
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
-from .host_memory import rows_at
+from .host_memory import decoded_whole, fetched, host_added, on_host, rows_at
 from .norms import GroupNorm, RMSNorm
 from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
@@ -124,10 +125,11 @@ def _from_the_first(ids: jax.Array, rows: int) -> jax.Array:
     return jnp.where(ids < 0, ids + rows, ids)
 
 
-def _held_rows(shard: jax.Array, ids: jax.Array, vocabulary: tuple[str, ...], dtype: DTypeLike) -> jax.Array:
+def _held_rows(shard: jax.Array | CodedRows, ids: jax.Array, vocabulary: tuple[str, ...],
+               dtype: DTypeLike) -> jax.Array:
     """In `dtype`, the rows at `ids` that this device's `shard` `[..., D]` of a table split over the
-    `vocabulary` axes holds (`rows_at`, wherever it lies), zeros at another shard's: what the shards sum to
-    the lookup's rows."""
+    `vocabulary` axes holds (`rows_at`, wherever it lies, a coded table's decoded), zeros at another shard's:
+    what the shards sum to the lookup's rows."""
     size = math.prod(shard.shape[:-1])
     at = ids - jax.lax.axis_index(vocabulary) * size
     taken = rows_at(shard, jnp.clip(at, 0, size - 1))
@@ -135,25 +137,103 @@ def _held_rows(shard: jax.Array, ids: jax.Array, vocabulary: tuple[str, ...], dt
     return jnp.where(held, taken, jnp.zeros((), taken.dtype)).astype(dtype)
 
 
-def host_rows(table: jax.Array, ids: jax.Array, dtype: DTypeLike, axes: LogicalAxes) -> jax.Array:
+def host_rows(table: jax.Array | CodedRows, ids: jax.Array, dtype: DTypeLike, axes: LogicalAxes) -> jax.Array:
     """`table[ids]` in `dtype` of a `table` `[..., D]` its layout keeps in host memory
     (`Layout.host_parameters`), laid on the logical `axes`, its rows those its leading axes count in order:
     the rows asked for alone cross to the device (`rows_at`), on a mesh each device its own rows' from its own
-    host shard, a table split over the vocabulary's axes summed over them (`_held_rows`)."""
+    host shard, a table split over the vocabulary's axes summed over them (`_held_rows`); its reverse adds
+    each token's cotangent into the device's own shard on the host (`_split_scattered`, row 19525). A table
+    held as its rows' codes (`formats.CodedRows`, a frozen base's) crosses as its codes and scales, its scales
+    split as its rows are."""
     if not automatic_axes():
         return rows_at(table, ids).astype(dtype)
-    *leading, width = spec_partitions(placed_on_mesh(table, axes), table.ndim)
+    codes = table.codes if isinstance(table, CodedRows) else table
+    *leading, width = spec_partitions(placed_on_mesh(codes, axes), codes.ndim)
     vocabulary = tuple(axis for part in leading for axis in mesh_axes(part))
     placed = _rows_placed(ids, (*vocabulary, *mesh_axes(width)))
+    split = jax.sharding.PartitionSpec(*leading, width)
+    held = _HeldSplit(vocabulary, jnp.dtype(dtype), split, placed,
+                      jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width))
+    ids = _from_the_first(ids, math.prod(codes.shape[:-1]))
+    if isinstance(table, CodedRows):
+        # A coded table's codes split as a table's rows are, its scales as its rows alone; a frozen base's,
+        # which takes no gradient.
+        scales = jax.sharding.PartitionSpec(*leading, None)
+        coded = jax.tree.unflatten(jax.tree.structure(table), [split, scales])
+        return manual_map(held.local, in_specs=(coded, placed), out_specs=held.rows)(table, ids)
+    gathered = functools.partial(_split_gathered, held)
+    meaning = functools.partial(_split_fetched, held)
+    return bind(Statement("test_a_split_host_tables_rows_hold_every_order", meaning=meaning),
+                Realization(gathered, forward=functools.partial(_split_gathered_forward, held),
+                            pulled=functools.partial(_split_scattered, held)))(table, ids)
 
-    def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
-        if not vocabulary:
-            return rows_at(shard, ids).astype(dtype)
-        return jax.lax.psum(_held_rows(shard, ids, vocabulary, dtype), vocabulary)
 
-    rows = jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width)
-    return manual_map(local, in_specs=(jax.sharding.PartitionSpec(*leading, width), placed), out_specs=rows)(
-        table, _from_the_first(ids, math.prod(table.shape[:-1])))
+class _HeldSplit(NamedTuple):
+    """How a host table's rows are read over a mesh (`host_rows`): the `vocabulary` axes its rows split over,
+    the rows' `dtype`, and the placements of the table (`split`), of its ids (`placed`) and of the rows read
+    (`rows`)."""
+
+    vocabulary: tuple[str, ...]
+    dtype: np.dtype
+    split: jax.sharding.PartitionSpec
+    placed: jax.sharding.PartitionSpec
+    rows: jax.sharding.PartitionSpec
+
+    def local(self, shard: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
+        """This device's rows of the lookup: its own shard's, summed over the vocabulary's axes."""
+        if not self.vocabulary:
+            return rows_at(shard, ids).astype(self.dtype)
+        return jax.lax.psum(_held_rows(shard, ids, self.vocabulary, self.dtype), self.vocabulary)
+
+
+def _split_gathered(held: _HeldSplit, table: jax.Array, ids: jax.Array) -> jax.Array:
+    """`host_rows`' read of a host `table` split as `held` places it, each device its own rows'."""
+    return manual_map(held.local, in_specs=(held.split, held.placed), out_specs=held.rows)(table, ids)
+
+
+def _split_fetched(held: _HeldSplit, table: jax.Array, ids: jax.Array) -> jax.Array:
+    """`_split_gathered`'s rows read from the table brought to the device whole, an id no row holds a zero
+    row: the meaning of its forward mode and its orders past the first, each typed where its operand lies
+    (JAX's reverse of the copy brings a cotangent back to host memory, where its reverse of the map would
+    not), which no step's own reverse reads."""
+    return jnp.take(fetched(table), ids, axis=0, mode="fill", fill_value=0).astype(held.dtype)
+
+
+def _split_gathered_forward(held: _HeldSplit, table: jax.Array, ids: jax.Array
+                            ) -> tuple[jax.Array, jax.Array]:
+    return _split_gathered(held, table, ids), ids
+
+
+def _split_scattered(held: _HeldSplit, ids: jax.Array, operands: tuple, cotangent: jax.Array,
+                     live: tuple[int, ...]) -> tuple:
+    """The cotangents of a split host table and its `ids` at `live` (`_split_gathered`'s): each device's ids
+    and its rows' cotangents gathered over the axes the ids split, so every device holding a shard, or a copy
+    of one, adds every token's cotangent into it, added into the rows of its own shard on the host
+    (`host_added`), the map's output placed as the table is; the ids' float0's zero.
+    JAX's transpose of the map would type the table's cotangent in device memory (row 19525)."""
+    table, _ = operands
+    untouched = jax.custom_derivatives.zero_from_primal(ids)
+    if 0 not in live:
+        return tuple(untouched for _ in live)
+    mesh = jax.sharding.get_abstract_mesh()
+    parts = spec_partitions(held.split, table.ndim)
+    shard = tuple(size // math.prod(mesh.shape[axis] for axis in mesh_axes(part))
+                  for size, part in zip(table.shape, parts, strict=True))
+    apart = spec_partitions(held.placed, ids.ndim)
+
+    def local(ids: jax.Array, cotangent: jax.Array) -> jax.Array:
+        for axis, part in enumerate(apart):
+            if names := mesh_axes(part):
+                ids = jax.lax.all_gather(ids, names, axis=axis, tiled=True)
+                cotangent = jax.lax.all_gather(cotangent, names, axis=axis, tiled=True)
+        size = math.prod(shard[:-1])
+        at = ids - jax.lax.axis_index(held.vocabulary) * size if held.vocabulary else ids
+        within = ((at >= 0) & (at < size))[..., None]
+        rows = jnp.where(within, cotangent, jnp.zeros((), cotangent.dtype))
+        return host_added(shard, table.dtype, jnp.clip(at, 0, size - 1), rows)
+
+    gradient = manual_map(local, in_specs=(held.placed, held.rows), out_specs=held.split)(ids, cotangent)
+    return tuple(gradient if index == 0 else untouched for index in live)
 
 
 def _rows_placed(x: jax.Array, apart: Collection[str]) -> jax.sharding.PartitionSpec:
@@ -371,9 +451,49 @@ class TokenEmbedding(nn.Embed):
     counts from the table's end, as torch counts it; one outside the table is refused. None trains
     every row it reads."""
 
+    def setup(self):
+        # A frozen table its run holds as its rows' codes (`dew.quantization.coded_tables`), or one its
+        # placement holds padded, is read as it is held (`dense.lookup_table`), else the one `nn.Embed` draws.
+        self.embedding = lookup_table(self, 'embedding', self.embedding_init,
+                                      (self.num_embeddings, self.features), self.param_dtype)
+
+    def contracted(self) -> jax.Array:
+        """The table as a product over all its rows reads it (a tied head's, a soft lookup's), on the device:
+        its parameter itself; or, a frozen table held as its rows' codes (`CodedRows`, row 19592: a tied head
+        sliced the codes' holder as a table), its rows decoded where the product reads them
+        (`host_memory.decoded_whole`), so the product's operands, and the roundings of the logits and their
+        cotangents, are the decoded table's (row 19623: its rows' scales applied past a bf16 product's
+        rounding rounded them otherwise). One in host memory is brought to the device whole, as such a
+        product reads every row."""
+        table = self.embedding
+        if isinstance(table, CodedRows):
+            return decoded_whole(table)
+        # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
+        if not isinstance(table, jax.Array):
+            return jnp.asarray(table)
+        return fetched(table) if on_host(table) else table
+
+    def held(self) -> jax.Array | CodedRows:
+        """The table as a vocabulary head holds it (`decoder_head.head_table`): `contracted`'s, but a frozen
+        table held as its rows' codes kept so where it lies, which the head's reader decodes at the rows it
+        reads (`protocols.OutputTable`): a few labels' columns those rows alone, a host table's crossing
+        alone (`host_memory.rows_at`), a product over every row the whole table once (row 19631)."""
+        table = self.embedding
+        return table if isinstance(table, CodedRows) else self.contracted()
+
+    @property
+    def rows_dtype(self) -> jnp.dtype:
+        """The dtype its lookup reads its rows in where the module states none: float32 for a table held as
+        its rows' codes (`rows_at` decodes them so), the table's own otherwise."""
+        table = self.embedding
+        return jnp.dtype(jnp.float32 if isinstance(table, CodedRows) else table.dtype)
+
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):
             raise ValueError("Input type must be an integer or unsigned integer.")
+        if isinstance(self.embedding, CodedRows):
+            # Frozen: its rows decoded, no gradient to keep from a padding row.
+            return rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
         if self.num_embeddings == 1:
             values = jnp.broadcast_to(self.embedding, (*inputs.shape, self.features))
             rows, = self.promote_dtype(values, dtype=self.dtype, inexact=False)

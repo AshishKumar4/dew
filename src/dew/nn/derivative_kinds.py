@@ -131,6 +131,9 @@ class KernelGlue:
     hooked_scalars: tuple[int, ...] = dataclasses.field(default=(), compare=False)
     """The operands of `hooked_operands` whose hook takes a scalar as a side of no dimension
     (`Realization.hooked_scalars`); any other's takes a broadcast of one at its cotangent's shape."""
+    hooked_parts: bool = dataclasses.field(default=False, compare=False)
+    """Whether its hook on its first operand's collapsed cotangent may take every part of a tile of its rows
+    at once (`Realization.hooked_parts`, `formed_rows.AtOnce`); any other hook takes a part's tile alone."""
 
     def given(self, types: Sequence) -> tuple[int, ...] | None:
         """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:

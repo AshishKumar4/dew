@@ -51,6 +51,7 @@ from jax.typing import DTypeLike
 from dew.batch import thaw
 from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
+from dew.nn.kernels.formats import CodedRows
 from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
 
 if TYPE_CHECKING:
@@ -216,10 +217,13 @@ class OutputTable:
     logits come from `logits_from_hidden` or `logits` instead. A head scoring
     the first `scored` of the matrix's rows alone (`CausalTransformer.output_vocab`)
     keeps the matrix whole, the stored parameter itself, and contracts those rows
-    alone (`scored_matrix`); its `scale` and `bias` are theirs.
+    alone (`scored_matrix`); its `scale` and `bias` are theirs. A tied table held as its rows' codes
+    (`formats.CodedRows`, a frozen table's) stays so, where it lies: a read of some columns decodes those
+    rows alone (`columns`), a product over every row decodes the table once (`decoded`), its operands then
+    the decoded rows' rounding (row 19631).
     """
 
-    matrix: jax.Array
+    matrix: jax.Array | CodedRows
     vocab_major: bool = struct.field(pytree_node=False)
     bias: jax.Array | None = None
     softcap: float | None = struct.field(pytree_node=False, default=None)
@@ -243,6 +247,26 @@ class OutputTable:
         """The table over `matrix` in place of its own: no copy of its own matrix is `matrix`'s (`copy`),
         nor is `matrix` its parameter as stored (`stored`), so no product reads its old matrix's copy."""
         return dataclasses.replace(self, matrix=matrix, copy=None, stored=False)
+
+    def decoded(self) -> Self:
+        """The table as its products over every row read it: a matrix held as its rows' codes decoded once
+        (`decoded_matrix`), so a pass's reads of it share one decode; itself otherwise."""
+        if not isinstance(self.matrix, CodedRows):
+            return self
+        return dataclasses.replace(self, matrix=self.decoded_matrix())
+
+    def decoded_matrix(self) -> jax.Array:
+        """Its matrix, every stored row: one held as its rows' codes decoded whole in float32 on the device
+        (`host_memory.decoded_whole`), the matrix itself otherwise."""
+        from dew.nn.host_memory import decoded_whole
+
+        return decoded_whole(self.matrix) if isinstance(self.matrix, CodedRows) else self.matrix
+
+    @property
+    def dtype(self) -> jnp.dtype:
+        """The dtype its products read its matrix in: the matrix's own, float32 for one held as its rows'
+        codes (`CodedRows.decoded`)."""
+        return jnp.dtype(jnp.float32 if isinstance(self.matrix, CodedRows) else self.matrix.dtype)
 
     def states(self, hidden: jax.Array) -> jax.Array:
         """`hidden` as the product reads it: through the `projection` where the head has one, then the
@@ -281,8 +305,9 @@ class OutputTable:
             if index.size and (index.min() < 0 or index.max() >= vocab):
                 raise IndexError(f"columns {index.tolist()} reach past a vocabulary of {vocab}")
         states = self.states(hidden)
-        matrix = jnp.take(self.scored_matrix() if exact else self.product_matrix(states), index,
-                          axis=0 if self.vocab_major else 1)
+        matrix = (self._coded_rows(index) if isinstance(self.matrix, CodedRows)
+                  else jnp.take(self.scored_matrix() if exact else self.product_matrix(states), index,
+                                axis=0 if self.vocab_major else 1))
         subscripts = '...d,vd->...v' if self.vocab_major else '...d,dv->...v'
         if exact:
             wide = jnp.promote_types(states.dtype, jnp.float32)
@@ -294,6 +319,18 @@ class OutputTable:
         scale = None if self.scale is None else jnp.take(self.scale, index)
         bias = None if self.bias is None else jnp.take(self.bias, index)
         return capped_logits(scaled_logits(logits, scale, bias), self.softcap, temperature)
+
+    def _coded_rows(self, index: jax.Array | np.ndarray) -> jax.Array:
+        """Its scored rows at `index` of a matrix held as its rows' codes (a tied table's, vocabulary-major),
+        those rows' codes and scales alone read, from host memory where they lie there, and decoded
+        (`host_memory.rows_at`): what both of `columns`' products read, the decoded rows, which hold no copy
+        and no stored narrowing (`product_matrix`). An index past the scored rows reads NaN, as `jnp.take`'s
+        of the scored matrix does."""
+        from dew.nn.host_memory import rows_at
+
+        vocab, held = self.vocab, self.matrix.shape[0]
+        places = jnp.where(index < 0, index + vocab, index)
+        return rows_at(self.matrix, jnp.where((places >= 0) & (places < vocab), places, held))
 
     def rows(self) -> jax.Array:
         """Each vocabulary token's `[vocab, features]` row: the matrix's, times
@@ -308,7 +345,7 @@ class OutputTable:
         """The matrix over the tokens it scores (`vocab`), in its stored layout: the stored matrix itself
         where it scores every row, its first rows (columns, `vocab_major` False) otherwise, which every
         product takes, so no unscored row enters a product or its pullback."""
-        return self._scored(self.matrix)
+        return self._scored(self.decoded_matrix())
 
     def product_matrix(self, states: jax.Array) -> jax.Array:
         """`scored_matrix` as a product over `states` reads it: through the step's compute copy (`copy`,
@@ -317,17 +354,18 @@ class OutputTable:
         stored with no copy (`stored`), its cast under `NARROW_READ`; the stored matrix otherwise, an exact
         product's widening of it among them."""
         compute, copy = states.dtype if self.compute is None else self.compute, self.copy
+        matrix = self.decoded_matrix()
         if not rounds_to_bf16(compute, self.precision):
-            return self.scored_matrix()
+            return self._scored(matrix)
         if copy is not None and copy.dtype == jnp.bfloat16:
             from dew.nn.copies import compute_read
 
-            return self._scored(compute_read(self.matrix, copy))
+            return self._scored(compute_read(matrix, copy))
         if not self.stored:
-            return self.scored_matrix()
+            return self._scored(matrix)
         # The product's own rounding of the stored matrix, read where a plan finds a copy's place.
         with jax.named_scope(NARROW_READ):
-            return self._scored(self.matrix.astype(jnp.bfloat16))
+            return self._scored(matrix.astype(jnp.bfloat16))
 
     def _scored(self, matrix: jax.Array) -> jax.Array:
         if self.scored is None:
@@ -983,7 +1021,7 @@ class Looping(Protocol):
     fresh loop's default."""
 
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
-                    backprop_steps: int | None = None, remat: bool | None = None,
+                    backprop_steps: int | None = None, remat: bool | Literal["auto"] | None = None,
                     implicit: bool | None = None, exit_gate: bool | None = None,
                     exit_threshold: float | None = None, exits: bool | tuple[int, ...] | None = None,
                     theta_passes: int | None = None, messages: CrossPass | None = None) -> Self | None: ...

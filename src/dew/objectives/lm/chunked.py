@@ -1593,6 +1593,8 @@ def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     review: the narrow read gathered, its ranks' cotangents rounded before they met), gathered in the dtype
     its product takes its operands in (`_operand_dtype`), an untied fp32 table's under the bf16 algorithm
     bf16 (row 17558: it read no narrow copy, and was gathered in fp32, twice the bytes its product reads)."""
+    # A table held as its rows' codes decoded once for both reads (`OutputTable.decoded`).
+    head = head.decoded()
     read, stored = head.product_matrix(states), head.scored_matrix()
     gathered = jnp.dtype(_operand_dtype(_head_product(head, states), read.dtype))
     narrow = gathered if narrower(gathered, stored.dtype) else None

@@ -7,10 +7,23 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Over a paged cache a server's steps run as many rows as are busy, the least power of two that holds them,
+  where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
+  ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter
+  reach does.
+- A prompt whose admitting step is not compiled yet waits in its slot while that step compiles behind, and the
+  rows beside it draw on. They waited out the compile.
+- `Server.draft_price` times the server's own steps, and asks for an idle server. It read XLA's cost analysis,
+  which counts none of the work inside a GPU kernel's call; `telemetry.instrumentation.roofline`, which the
+  training planner prices its plans by, now adds what each kernel states of its FLOPs and bytes.
+- `Loop.share_selection`, off by default, has a looped block's QSA layers choose the keys their queries read
+  on the first pass alone; each later pass reads that choice over keys and values of its own and runs no
+  indexer. It approximates the loop that chooses on every pass, and computes the same where no query sees more
+  keys than its layer's budget.
 - Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
-  each candidate where it held the whole vocabulary's; a rejected candidate is replaced by a draw that
-  changes the target's own scores at those tokens alone. The law of the tokens is as it was; a seed's own
-  tokens may differ from an earlier version's.
+  each candidate where it held the whole vocabulary's, on a mesh that splits the vocabulary too; a rejected
+  candidate is replaced by a draw that changes the target's own scores at those tokens alone. The law of the
+  tokens is as it was; a seed's own tokens may differ from an earlier version's.
 - MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
   does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
   vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
@@ -68,6 +81,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Server.prepare` takes prompts as well as their lengths, compiles what a step admitting prompts of image
   groups, of block groups or of both runs, and compiles a `prefill_mesh`'s prefills without running any. A pool
   that grows behind the steps compiles the steps its waiting prompts need too.
+- A server over several processes that prefills on a mesh of its own copies each process's shards of its
+  weights and rows between that process's devices, at its start, at each reload and at each admission; and a
+  process reads the prefix pages and row states it keeps on its host off its own devices. Each sent every
+  array whole to every device and every host. On any mesh, a group's rows take and leave their kept states
+  without an exchange between the groups' devices.
+- `top_p`, `typical_p` and `top_h` sample over a mesh whose Explicit axes split the rows, and the last two
+  over a vocabulary split so, which JAX refused.
+- `Server.reload` and `ScoringServer.reload` write a stacked run's bank from its rows, cast as they are
+  written, where they formed a copy of the weights cast, and another stacked, first.
+- A server that reloads its weights with a `prefill_mesh` hands them to that mesh in the default layout, where
+  a GPU server that lays them out for its own steps handed them over as they lay, which the prefill refused.
 - `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
   speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
   decoding mesh and hands back the pages it wrote.
@@ -90,7 +114,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   it, or as the device reclaims it, with the row state and the drafter's keys it is read with, and a later
   request reads it back before it is seated, on this server or the next over the same model and weights.
   Files are named by what computed them, so other weights, settings or code read none of them; a missing or
-  damaged one is computed again.
+  damaged one is computed again. Servers that share a directory hold it to the smallest `store_bytes` any of
+  them names while they run, and one that waits for a read holds up no other server of its `Engine`. A kind
+  of your own that an `Engine` serves states `Kind.awaiting`, False where it never waits.
 - A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
   over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
   scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys
@@ -739,8 +765,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   exported, by `from_run` as by `load`; `Pretrained.from_run` of a decision run returns its
   `PretrainedDecision`, where it paired the backbone with the whole task's weights. `max_seq_len` on a
   pipeline and `text_only` with the transformers fallback were ignored and are refused. A `CompositeSource`
-  names its bundle's class (`kind`), which a source kind registered outside Dew must state, and a
-  `ReleasedTask` names its bundle's class (`source_kind`) in place of building it (`source_of`).
+  names its bundle's class (`kind`), which a source kind registered outside Dew must state, and a saved
+  task names its own (`SourcedTask.source_kind`) in place of building it (`ReleasedTask.source_of`). A
+  `Pretrained` or `Decide` subclass with a `from_saved` of its own takes `max_seq_len` there, which a load
+  that asks for a cache size passes it.
 - `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
   server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A

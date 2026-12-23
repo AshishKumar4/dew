@@ -493,8 +493,8 @@ Operand = jax.Array | Tile | Transposed | Exact
 
 def apart(rows, rows_lo, columns, columns_lo):
     """A compensated prefix's difference between positions, `rows - columns` `[R, C]` from each side's `(hi,
-    lo)` halves (`recurrence.cumulated(compensated=True)`): the his' difference and the los', so the exponent
-    is as precise as its own range."""
+    lo)` halves (`recurrence.cumulated`, its 'compensated' form): the his' difference and the los', so the
+    exponent is as precise as its own range."""
     return (rows[:, None] - columns[None, :]) + (rows_lo[:, None] - columns_lo[None, :])
 
 

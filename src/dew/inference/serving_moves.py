@@ -3,9 +3,11 @@ reads, a step's draws read back on the host, weights and rows moved onto another
 movers take, and the copies its prefix cache's pages and row states make off the device and back (`Places`;
 `dew.inference.serving.Server`)."""
 
+from __future__ import annotations
+
 import math
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -13,17 +15,20 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Variables
-from dew.collective import collective_host
+from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
+from dew.distributed.regions import moved
 from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Entry, Kind, PrefixStore
-from dew.mesh import batch_axes
+from dew.inference.serving_kernel import Held
+from dew.mesh import batch_axes, mesh_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
 from dew.nn.scatter import DROPPED
+from dew.nn.sharding import parameter_path, spec_partitions
 
 
 def keyed_on(admitted: NamedSharding | None) -> Sharding:
-    """The device of this process's a server makes its admissions' keys on (`Server._row_keys`), its state
+    """The device of this process's a server makes its admissions' keys on (`Programs.row_keys`), its state
     lying there too (`dew.inference.serving_kernel.state_shardings`): the first of the mesh's its rows are
     `admitted` over, or the default one off a mesh."""
     lies = default_placement() if admitted is None else admitted
@@ -50,7 +55,8 @@ def local_groups(rows: NamedSharding | None, slots: int, groups: int) -> tuple[i
 
 def held_here(leaf: jax.Array) -> np.ndarray:
     """`leaf` on the host, the parts this process's devices hold filled in where its mesh spans several
-    processes: a step's draws are read by the process whose rows drew them."""
+    processes: a step's draws, and the pages and row states it copies off the devices, are read by the
+    process whose rows they are."""
     if leaf.is_fully_addressable:
         return np.asarray(jax.device_get(leaf))
     held = np.zeros(leaf.shape, leaf.dtype)
@@ -64,49 +70,41 @@ def row_groups(mesh: Mesh | None) -> int:
     return 1 if mesh is None else math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
 
 
-def on_mesh(variables: Variables, mesh: Mesh) -> Variables:
+def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> Variables:
     """`variables` placed on `mesh` as they lie on their own, each leaf's partition spec kept, and one in host
     memory (a lookup table its layout keeps there) in that mesh's: a copy of a server's weights on its prefill
-    mesh. A leaf on one device is replicated."""
+    mesh. A leaf on one device is replicated. A host table the server holds (`tables`, row 19475) is held at
+    its own rows rounded up to the devices that mesh splits them over, as the server holds its own: split
+    as it lies where they divide its rows as it holds them, else padded or cut to that mesh's rows from one
+    read of it on the host (`padded_leaf`)."""
     def there(leaf: jax.Array) -> NamedSharding:
         spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
         return NamedSharding(mesh, spec, memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
 
-    return moved(variables, there, phase="weights to the prefill mesh")
-
-
-def moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
-             phase: str) -> T:
-    """`tree` placed by `sharding`, one for every leaf or each leaf's, a leaf placed so already as it is:
-    where JAX moves it between the device sets (`jax.device_put`, every array within this process's
-    devices); between meshes over several processes, each leaf gathered to every process's host
-    (`collective_host`, every process calling it) and each process's shards made of it. JAX moves some
-    such arrays directly (matching shard layouts over a supported transport); this gather serves every
-    placement until a two-slice witness qualifies that arm."""
-    leaves, structure = jax.tree.flatten(tree)
-    targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
-    # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
-    # process finds the same, its leaves' global placements its peers'.
-    moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
-    if not moving:
-        return tree
-    held, goals = [leaves[index] for index in moving], [targets[index] for index in moving]
-    if all(leaf.is_fully_addressable and target.is_fully_addressable
-           for leaf, target in zip(held, goals, strict=True)):
-        arrived = jax.device_put(held, goals)
-    else:
-        # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under.
-        source = next(leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding))
-        assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
-        with jax.set_mesh(source):
-            home = collective_host(held, phase=phase)
-        arrived = [jax.make_array_from_callback(value.shape, target, lambda index, value=value: value[index])
-                   for value, target in zip(home, goals, strict=True)]
-    placed = list(leaves)
-    for index, leaf in zip(moving, arrived, strict=True):
+    flat, structure = jax.tree_util.tree_flatten_with_path(variables)
+    shapes = [_held_on(tables, tuple(parameter_path(path)), leaf.shape, there(leaf)) for path, leaf in flat]
+    kept = [index for index, ((_, leaf), shape) in enumerate(zip(flat, shapes, strict=True))
+            if shape == leaf.shape]
+    placed = [leaf for _, leaf in flat]
+    for index, leaf in zip(kept, moved([placed[index] for index in kept], there,
+                                       phase="weights to the prefill mesh"), strict=True):
         placed[index] = leaf
-    return jax.tree.unflatten(structure, placed)
+    # In the tree's order, every process alike: a leaf other processes hold parts of is gathered
+    # (`padded_leaf`).
+    for index in sorted(set(range(len(flat))) - set(kept)):
+        placed[index] = padded_leaf(placed[index], shapes[index], there(placed[index]))
+    return structure.unflatten(placed)
+
+
+def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], target: NamedSharding
+             ) -> tuple[int, ...]:
+    """`shape`, of the leaf at `names`, each table axis `tables` names holding its own rows rounded up to the
+    devices `target` splits it over."""
+    held, parts = list(shape), spec_partitions(target.spec, len(shape))
+    for axis, rows, _ in tables.axes(names, len(shape)):
+        devices = math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis]))
+        held[axis] = -(-rows // devices) * devices
+    return tuple(held)
 
 
 def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
@@ -114,13 +112,21 @@ def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:
     return [(slot, kept) for slot, kept in pairs if kept != entry]
 
 
-def padded(pairs: Sequence[tuple[int, int]], count: int, dropped: int) -> tuple[np.ndarray, np.ndarray]:
-    """`pairs`' two columns, (slot, entry) each, padded to `count` rows, so one program serves every step:
-    column `dropped`'s padding lies past every row (`DROPPED`), where the write drops it, the other's is 0."""
-    columns = np.zeros((2, count), np.int32)
-    columns[dropped] = DROPPED
-    columns[:, :len(pairs)] = np.asarray(pairs, np.int32).T
-    return columns[0], columns[1]
+def by_group(pairs: Sequence[tuple[int, int]], groups: int, slots: int, entries: int, count: int,
+             dropped: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """`pairs`' two columns, (slot, entry) each, over a server of `groups` groups of `slots` slots and
+    `entries` entries, each pair one group's: `[groups, count]` a call, counted within the group and padded,
+    so one program serves every step. Column `dropped`'s padding lies past every row (`DROPPED`), where the
+    write drops it, the other's is 0."""
+    own = [[(slot % slots, entry % entries) for slot, entry in pairs if slot // slots == group]
+           for group in range(groups)]
+    for start in range(0, max(map(len, own)), count):
+        columns = np.zeros((2, groups, count), np.int32)
+        columns[dropped] = DROPPED
+        for group, held in enumerate(own):
+            for index, pair in enumerate(held[start:start + count]):
+                columns[:, group, index] = pair
+        yield columns[0], columns[1]
 
 
 class Places:
@@ -152,30 +158,36 @@ class Places:
                 for place in dict.fromkeys(place for _, place in moves.uploads)]
         return [out, back]
 
-    def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], per: int, *,
+    def move(self, out: Sequence[tuple[int, int]], back: Sequence[tuple[int, int]], *,
              read: Callable[[np.ndarray], Variables], home: Callable[[Variables], Sequence[np.ndarray]],
              write: Callable[[np.ndarray, Variables], None], shapes: Variables,
              placed: Callable[[list[np.ndarray]], list[jax.Array]]) -> None:
-        """Make the copies every process said (`owed`), of a store of `per` places a group: each place `out`
-        read off the device (`read`, brought `home`) into its host slots and the prefix store, then each one
-        `back` written (`write`) from its host slot or what the store read, a fixed number a call, so one
-        program of each serves every step. `shapes` are a call's `share` places' as they are read, `placed`
-        lays this process's rows of them over the server's."""
+        """Make the copies every process said (`owed`): each place `out` of its group's part read off the
+        device (`read`, this process's groups' brought `home`) into its host slots and the prefix store, then
+        each one `back` written (`write`) from its host slot or what the store read, a row of
+        `share` places a group each call, so one program of each serves every step. `shapes` are those
+        `share` places' as they are read, `placed` lays this process's rows of them over the server's."""
         slots: dict[tuple[int, int], list[int]] = defaultdict(list)
         digests: dict[tuple[int, int], bytes] = {}
         for group, moves in self._owed.items():
             for place, slot in moves.spills:
                 slots[group, place].append(slot)
             digests.update(((group, place), digest) for place, digest in moves.stores)
-        width = self.groups * self.share
-        for start in range(0, len(out), width):
-            batch = out[start:start + width]
-            indices = np.zeros(width, np.int32)
-            indices[:len(batch)] = [group * per + place for group, place in batch]
+        def calls(moves: Sequence[tuple[int, int]]) -> Iterator[tuple[np.ndarray, list[list[int]]]]:
+            """Each call's places, `[groups, share]`, and each group's own of them."""
+            by_group = [[place for owner, place in moves if owner == group] for group in range(self.groups)]
+            for start in range(0, max(map(len, by_group)), self.share):
+                taken = [places[start:start + self.share] for places in by_group]
+                indices = np.full((self.groups, self.share), DROPPED, np.int32)
+                for group, places in enumerate(taken):
+                    indices[group, :len(places)] = places
+                yield indices, taken
+
+        for indices, taken in calls(out):
             leaves = home(read(indices))
-            for index, (group, place) in enumerate(batch):
-                if group in self.local:
-                    held = [np.asarray(leaf)[index].copy() for leaf in leaves]
+            for group in self.local:
+                for index, place in enumerate(taken[group]):
+                    held = [np.asarray(leaf)[group, index].copy() for leaf in leaves]
                     for slot in slots.get((group, place), ()):
                         self._slots[group, slot] = held
                     if self.store is not None and (group, place) in digests:
@@ -187,16 +199,12 @@ class Places:
                 leaves = source.leaves if isinstance(source, Entry) else self._slots[group, source]
                 assert leaves is not None, "a prompt is seated over what the store read whole"
                 sources[group, place] = leaves
-        by_group = [[place for owner, place in back if owner == group] for group in range(self.groups)]
-        for start in range(0, max(map(len, by_group)), self.share):
-            indices = np.full((self.groups, self.share), DROPPED, np.int32)
+        for indices, taken in calls(back):
             rows = [np.zeros((len(self.local), *leaf.shape), leaf.dtype) for leaf in jax.tree.leaves(shapes)]
-            for group, places in enumerate(by_group):
-                for index, place in enumerate(places[start:start + self.share]):
-                    indices[group, index] = group * per + place
-                    if group in self.local:
-                        for row, leaf in zip(rows, sources[group, place], strict=True):
-                            row[self.local.index(group), index] = leaf
+            for mine, group in enumerate(self.local):
+                for index, place in enumerate(taken[group]):
+                    for row, leaf in zip(rows, sources[group, place], strict=True):
+                        row[mine, index] = leaf
             write(indices, jax.tree.unflatten(jax.tree.structure(shapes), placed(rows)))
         self._owed = {}
 
@@ -208,7 +216,6 @@ def abstract(tree):
                                                           sharding=getattr(leaf, "sharding", None)), tree)
 
 
-def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[tuple[int, int]]:
-    """The steps every process has compiled, of what each says it has: the slots and tokens one reads and
-    feeds a row."""
-    return set.intersection(*({(slots, tokens) for slots, tokens in held} for held in compiled))
+def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[Held]:
+    """The steps every process has compiled, of what each says it has (`Held`)."""
+    return set.intersection(*({Held(*step) for step in held} for held in compiled))

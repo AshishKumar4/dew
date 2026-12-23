@@ -42,11 +42,45 @@ def standing(policy: RematPolicy | None) -> RematPolicy | None:
     return found[0] if len(found) == 1 else None
 
 
+def passes_more[D: CausalTransformer](decoder: D) -> D | None:
+    """The place past the decoder's own its `auto` loop's passes move to (`Loop.planned_remat`, their one
+    owner), None where its loop is no `auto` one or recomputes each pass whole already: from passes kept
+    whole, each pass recomputed with its sub-blocks spanned (`layer_policy`'s `spanned_local`, each replayed
+    once outside its layers' checkpoint, where a pass recomputed whole replays its layers twice: once to
+    recover their inputs, again in their backwards) where its layers' rung spans them (`spans`), else each
+    pass recomputed whole; from spanned sub-blocks, each pass recomputed whole (row 17771). Its layers' rung
+    (`remat`) stays theirs throughout."""
+    loop = decoder.loop
+    if loop is None or loop.remat != "auto" or loop.planned_remat == "whole":
+        return None
+    planned = "spanned" if loop.planned_remat is None and spans(decoder.remat) else "whole"
+    return decoder.clone(loop=dataclasses.replace(loop, planned_remat=planned))
+
+
+def spans(policy: RematPolicy | None) -> bool:
+    """Whether a loop's passes recomputed under `policy` span their sub-blocks apart (`passes_more`): a save
+    list not spanned already (`RematPolicy.listed`), whose checkpoint each pass would replay a second time."""
+    return isinstance(policy, RematPolicy) and policy.listed
+
+
+def layer_policy(decoder: CausalTransformer) -> RematPolicy | None:
+    """The policy its layers recompute by: its rung (`remat`), its sub-blocks spanned
+    (`RematPolicy.spanned_local`) where its `auto` loop's passes are (`Loop.planned_remat`'s 'spanned'),
+    derived from that one owner of the passes' place, never stored beside it."""
+    policy, loop = decoder.remat, decoder.loop
+    if loop is not None and loop.remat == "auto" and loop.planned_remat == "spanned" and spans(policy):
+        assert isinstance(policy, RematPolicy)
+        return dataclasses.replace(policy, spanned_local=True)
+    return policy
+
+
 def more[D: CausalTransformer](decoder: D) -> D | None:
-    """One rung up `DECODER_REMAT`, past any rung that keeps nothing more of the names
-    these layers mark than the rung above it (`MixerBase.marks`), whose step would
-    compile the same; None at the top, off the ladder, or where the top keeps what
-    this rung keeps, so no rung above holds less."""
+    """One place up its ladder: its `auto` loop's passes first (`passes_more`), then one rung up
+    `DECODER_REMAT`, past any rung that keeps nothing more of the names these layers mark than the rung above
+    it (`MixerBase.marks`), whose step would compile the same; None at the top, off the ladder, or where the
+    top keeps what this rung keeps, so no rung above holds less."""
+    if (moved := passes_more(decoder)) is not None:
+        return moved
     # A rung an earlier ladder climbed to (`restored`) or a jump's kept save list stands where its rung
     # stands (`standing`), each rung above compared with what it keeps itself.
     own = decoder.remat
@@ -84,6 +118,21 @@ def offloaded[D: CausalTransformer](decoder: D) -> D | None:
     if decoder.remat != DECODER_REMAT[-1]:
         return None
     return decoder.clone(remat=REMAT_POLICIES['minimal_offloaded'])
+
+
+def record(decoder: CausalTransformer) -> JSON:
+    """The decoder's place as a checkpoint records it: its rung's record (`remat_record`), beside its `auto`
+    loop's resolved passes where a search resolved them (`Loop.planned_remat`), as `{"rung": ..., "passes":
+    ...}`; its rung's alone otherwise, as every record before them."""
+    rung, loop = remat_record(decoder.remat), decoder.loop
+    if loop is None or loop.remat != "auto" or loop.planned_remat is None:
+        return rung
+    return {"rung": rung, "passes": loop.planned_remat}
+
+
+def rung_of(record: JSON) -> JSON:
+    """A record's rung (`record`'s), its loop's passes set aside."""
+    return record["rung"] if isinstance(record, dict) and set(record) == {"rung", "passes"} else record
 
 
 def statement(decoder: CausalTransformer) -> RecomputeStatement:
@@ -129,7 +178,18 @@ def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     did, and placed where the rung that took its place stands, on either side: a record naming it, or the
     decoder at it as a shape's earlier record left it. A save list a fit's walk kept more names beside is
     restored as itself, at its base's place (`standing`), every field it records its own (`remat_record`):
-    one off the ladder (`RematPolicy.spanned_local`) leaves the decoder as it is."""
+    one off the ladder (`RematPolicy.spanned_local`) leaves the decoder as it is. A record of an `auto` loop's
+    passes (`record`) restores its rung so, then moves the passes to the recorded place where it lies past
+    the decoder's own (`passes_more`), as the climb moved them before the rungs above."""
+    if isinstance(record, dict) and set(record) == {"rung", "passes"}:
+        order = (None, "spanned", "whole")
+        moved = restored(decoder, record["rung"])
+        while (moved.loop is not None and moved.loop.remat == "auto"
+               and order.index(moved.loop.planned_remat) < order.index(record["passes"])
+               and (step := passes_more(moved)) is not None):
+            moved = step
+        return moved
+
     def rank(policy: RematPolicy | None) -> int | None:
         stands = standing(policy)
         return None if policy is not None and stands is None else DECODER_REMAT.index(stands)

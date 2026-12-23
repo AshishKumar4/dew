@@ -571,6 +571,53 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
     assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
 
 
+@pytest.mark.parametrize("residual", [False, True], ids=["summed alone", "a residual added, then summed"])
+def test_a_seams_reverse_summed_over_its_parts_hooks_each_parts_tile_alone(residual):
+    """A pre-norm seam (`norm_swiglu.stream_rms_norm`, interpreted as an H100 runs it) over a token's eight
+    copies of a stream (`[tokens, 8, hidden]`, a broadcast's), differentiated through its compile point
+    (`dew.jit`), its stream's cotangent (a residual cotangent added or not) summed over the eight, the
+    broadcast's transpose: a seam's reverse takes a hook on a row's own cotangent alone, never one taking
+    every part at once (`Realization.hooked_parts`, a collapsed norm's), so the sum runs after its launch,
+    the residual a side of its hook laid by the rows, and the step computes as written (`jax.jit`), bit for
+    bit."""
+    from test_norm_swiglu import fused_seam
+
+    import dew
+    from dew.nn.kernels import formed_rows, norm_swiglu, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    tokens, parts, hidden = 4, 8, 256
+    seam = fused_seam(1e-6, bf16, offset=True, after_cast=False)
+
+    def step(x, branch, scale, cotangent):
+        outputs, pull = jax.vjp(lambda x: seam(x, branch, scale), x)
+        (dx,) = pull(outputs)
+        if residual:
+            dx = (dx.astype(f32) + cotangent.astype(f32)).astype(bf16)
+        return jnp.sum(dx, axis=-2)
+
+    keys = jax.random.split(jax.random.key(19614), 4)
+    streams = (tokens, parts, hidden)
+    operands = (jnp.broadcast_to(jax.random.normal(keys[0], (tokens, 1, hidden)), streams).astype(bf16),
+                jax.random.normal(keys[1], streams).astype(bf16),
+                0.7 + 0.2 * jax.random.normal(keys[2], (hidden,)),
+                jax.random.normal(keys[3], streams).astype(bf16))
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    hooks = [getattr(cotangent, "source", cotangent) for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward)
+             and (cotangent := each.arguments.arguments.get("cotangent")) is not None]
+    stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
+              for kind in each.arguments.arguments.get("stored_as", ())]
+    assert not [hook for hook in hooks if hook.parted], hooks
+    assert not [kind for kind in stored if isinstance(kind, formed_rows.Tile) and kind.reduced], stored
+    if residual:
+        assert {len(hook.sides) for hook in hooks} == {1}, hooks
+    assert_equal(hooked, written)
+
+
 def _dot_gated_read(hc: int, dtype):
     """Plain `dot_general` up-projection feeding `hyper_connections._gated_read` at `dtype`."""
     from dew.nn import hyper_connections
@@ -1174,3 +1221,143 @@ def test_a_gated_sites_backward_reaches_read_reverse_without_saving_an_f32_slope
                         seeds=8, truth_fn=truth)
 
     _check_gated_read_sm103(make_step, mode, hc, width, rank, bf16)
+
+
+def test_a_four_layer_weighted_mhc_decoder_lowers_cleanly_under_dew_jit():
+    """Row 19538: a 4-layer bf16 weighted mHC decoder training step rewritten under `dew.jit` for compile-only
+    `sm103` keeps every spliced region topologically ordered past its inputs' producers (zero unbound vars in
+    the traced jaxpr and clean `lower()`), where stale `region.at` buckets placed a `statistics` region
+    ahead of its `comb` producer and crashed `discharge_state`."""
+    import collections
+
+    from flax import linen as nn
+    from jax._src import core as jax_core
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+    from model_support import decoder
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls, kernel_launches
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.precision import FP32_SUMS
+    from dew.training import MeshSpec
+
+    def _unbound(closed) -> list[str]:
+        found: list[str] = []
+
+        def walk(jaxpr, path: str) -> None:
+            scope = set(jaxpr.invars) | set(jaxpr.constvars)
+            for place, eqn in enumerate(jaxpr.eqns):
+                found.extend(f"{path} #{place} {eqn.primitive.name} reads unbound {var.aval}"
+                             for var in eqn.invars if isinstance(var, jax_core.Var) and var not in scope)
+                for sub_index, sub in enumerate(jax_core.jaxprs_in_params(eqn.params)):
+                    walk(sub, f"{path}/{eqn.primitive.name}[{sub_index}]")
+                scope.update(eqn.outvars)
+            found.extend(f"{path} outvar unbound {var.aval}"
+                         for var in jaxpr.outvars if isinstance(var, jax_core.Var) and var not in scope)
+
+        walk(closed.jaxpr, "top")
+        return found
+
+    spec = HyperConnections(hc_mult=4, head="weighted")
+    model = decoder().clone(num_layers=4, emb_features=256, num_heads=4, head_dim=64, mlp_features=512,
+                            max_seq_len=64, dtype="bfloat16", hyper_connections=spec)
+    params = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((2, 64), jnp.int32)))
+
+    def loss(params_, tokens):
+        out = model.apply(params_, tokens)
+        assert isinstance(out, jax.Array)
+        return jnp.sum(out.astype(jnp.float32))
+
+    def step(weights, tokens):
+        return jax.value_and_grad(loss)(weights, tokens)
+
+    mesh = MeshSpec().build(compile_only_gpus("sm103", 1))
+    placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
+                                                            sharding=NamedSharding(mesh, P())),
+                          (params, jax.ShapeDtypeStruct((2, 64), jnp.int32)))
+    for fp32_sums, matmul_ctx in ((False, contextlib.nullcontext()),
+                                  (True, jax.default_matmul_precision(FP32_SUMS))):
+        with compiling_for("sm103", mesh), nn.logical_axis_rules(DEFAULT_RULES), matmul_ctx:
+            traced = dew.jit(step).trace(*placed)
+            assert not _unbound(traced.jaxpr), _unbound(traced.jaxpr)[:5]
+            lowered = traced.lower()
+            calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+            assert calls, "expected native kernel calls in 4-layer weighted mHC lowering"
+            if fp32_sums:
+                launches = kernel_launches(lowered)
+                by_name: collections.Counter[str] = collections.Counter()
+                for call, times in launches:
+                    by_name[call.name.split("__")[0]] += int(times)
+                # 4 layers x 2 sites + 1 weighted hc_head = 9 map sites: all 8 post-mix sites fuse
+                # `mix_streams + rms_statistics + flat @ fn.T` into `formed_statistics`, and all 9 fuse
+                # backward `dstreams + d_fn` into `stream_map_reverse` with zero spills.
+                tabled_stats = sum(
+                    int(times) for call, times in launches
+                    if call.name.split("__")[0] == "formed_statistics"
+                    and any(dtype == "f32" and shape[-1] > 1 for shape, dtype in call.signature[1]))
+                assert by_name["formed_statistics"] == 8 and tabled_stats == 8, (
+                    by_name, tabled_stats,
+                    [(c.name.split("__")[0], int(t), c.signature[1]) for c, t in launches
+                     if c.name.split("__")[0] in ("formed_statistics", "formed_statistics_mixes")])
+                assert by_name["stream_map_reverse"] == 9, (
+                    by_name, [(c.name.split("__")[0], int(t), c.signature[0], c.signature[1])
+                              for c, t in launches
+                              if c.name.split("__")[0] in ("stream_map_reverse", "stream_map_gradient",
+                                                           "formed_statistics", "dew_gmm", "dew_tgmm")])
+                # A map product multiplies the streams' flattened row (`hc_mult * emb_features` wide). Only
+                # layer 0's broadcast `enter_streams` map stays a product of the program's own (one call,
+                # whatever branches its launch lowers): every other site's runs inside `formed_statistics`
+                # and `stream_map_reverse`.
+                wide = spec.hc_mult * 256
+
+                def multiplies_row(eqn, wide: int = wide) -> bool:
+                    return ((eqn.primitive is jax.lax.dot_general_p
+                             and any(wide in getattr(var.aval, "shape", ()) for var in eqn.invars))
+                            or any(multiplies_row(inner, wide)
+                                   for body in jax_core.jaxprs_in_params(eqn.params) for inner in body.eqns))
+
+                sites = [place for place, eqn in enumerate(traced.jaxpr.jaxpr.eqns) if multiplies_row(eqn)]
+                assert len(sites) <= 1, [traced.jaxpr.jaxpr.eqns[place].primitive.name for place in sites]
+                compiled = lowered.compile()
+                bins = assembled.binaries(compiled, named=("stream_map_reverse", "formed_statistics"))
+                assert {"stream_map_reverse", "formed_statistics"} <= {b.kernel.split("__")[0] for b in bins}
+                assert all(b.spills == 0 and b.frame == 0 for b in bins), bins
+    _check_leaf_maps_war_alias_scheduling()
+
+
+def _check_leaf_maps_war_alias_scheduling() -> None:
+    """Verify WAR anti-dependency preservation on a real `leaves.leaf_maps` aliased region: an intervening
+    reader of `a` delayed by a rewritten producer still runs before the aliased write, stripping `aliased`
+    flips the schedule, and a WAR+RAW cycle drops the aliased region cleanly."""
+    from dew.algebra import fusion, leaves, program
+    from dew.nn.kernels import generation
+
+    def two_leaves(a, b, c):
+        c1 = jnp.flip(c)
+        r = jax.lax.dot(a, c1)
+        return (a * 2.0) + 1.0, (b * 2.0) + 1.0, r
+
+    shape_a = jax.ShapeDtypeStruct((256,), jnp.float32)
+    shape_b = jax.ShapeDtypeStruct((128,), jnp.float32)
+    jpr = jax.make_jaxpr(two_leaves)(shape_a, shape_b, shape_a).jaxpr
+    idx = fusion.Index(jpr)
+    with generation.assumed("sm103"):
+        leaf_regions = leaves.leaf_maps(idx, set())
+    assert len(leaf_regions) == 1, leaf_regions
+    leaf_reg, var_a = leaf_regions[0], jpr.invars[0]
+    assert var_a in leaf_reg.aliased, leaf_reg.aliased
+    delay_c = fusion.Written((0,), (jpr.invars[2],), (jpr.eqns[0].outvars[0],), leaf_reg.at + 1,
+                             lambda v: (jnp.flip(v),), ("delay_c",))
+    accepted, order = program.plan_splice(jpr, [delay_c, leaf_reg], index=idx)
+    assert len(accepted) == 2 and order.index((False, 1)) < order.index((True, 1)), order
+    _, bad_order = program.plan_splice(jpr, [delay_c, leaf_reg._replace(aliased=())], index=idx)
+    assert bad_order.index((True, 1)) < bad_order.index((False, 1)), bad_order
+    reg_read = fusion.Written((1,), (var_a, leaf_reg.outputs[0]), (jpr.eqns[1].outvars[0],), 1,
+                              lambda u, v: (jax.lax.dot(u, v),), ("read",))
+    acc_cyc, ord_cyc = program.plan_splice(jpr, [reg_read, leaf_reg], index=idx)
+    assert acc_cyc == [reg_read] and len(ord_cyc) == len(jpr.eqns), (acc_cyc, ord_cyc)
+

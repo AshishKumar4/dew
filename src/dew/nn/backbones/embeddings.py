@@ -119,8 +119,8 @@ def scaled_embeddings(decoder: CausalTransformer, x) -> jax.Array:
     if decoder.embedding_norm and decoder.embedding_norm_reads == 'lookup':
         x = decoder.embedding_layernorm(x)
     if decoder.embedding_scale:
-        x = (x * jnp.asarray(math.sqrt(decoder.emb_features),
-                             decoder.embed_tokens.embedding.dtype)).astype(x.dtype)
+        factor = jnp.asarray(math.sqrt(decoder.emb_features), decoder.embed_tokens.rows_dtype)
+        x = (x * factor).astype(x.dtype)
     x = scaled(x, decoder.embedding_multiplier)
     return x if decoder.embedding_features is None else decoder.project_in(x)
 

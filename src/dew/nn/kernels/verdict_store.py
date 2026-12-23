@@ -8,6 +8,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import contextvars
+import dataclasses
 import hashlib
 import json
 import logging
@@ -15,7 +16,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Hashable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import jax
 
@@ -143,7 +144,7 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
                 raise tuning.Unreadable("a certification must identify the binaries it judged")
             if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
                 raise tuning.Unreadable(f"the kernels do not support the {kind} verdict")
-            return kernels
+            return {name: (module, assembled.stored(binary)) for name, (module, binary) in kernels.items()}
         return None
 
     return _rebuilt(decide, "certification verdict", target)
@@ -162,7 +163,18 @@ def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
 
 type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
 
-_CHOICE_BATCH: contextvars.ContextVar[_ChoiceBatch | None] = _cache.untraced(
+
+@dataclasses.dataclass
+class _DeferredBatch:
+    """Synchronized `storing_choices` batch guarded by `_QUEUEING`: `state` distinguishes `"open"`,
+    `"committed"` (atomically transferred to `_QUEUED` on success), and `"aborted"` (exceptional exit,
+    so late workers drop rather than publishing)."""
+
+    pending: _ChoiceBatch = dataclasses.field(default_factory=dict)
+    state: Literal["open", "committed", "aborted"] = "open"
+
+
+_CHOICE_BATCH: contextvars.ContextVar[_DeferredBatch | None] = _cache.untraced(
     contextvars.ContextVar("stored_choice_batch", default=None))
 
 
@@ -172,11 +184,24 @@ def storing_choices() -> Iterator[None]:
     if _CHOICE_BATCH.get() is not None:
         yield
         return
-    pending: _ChoiceBatch = {}
-    with _records.scoped(_CHOICE_BATCH, pending):
-        yield
-    for (target, directory), written in pending.items():
-        _queued_choices(target, directory, written)
+    batch = _DeferredBatch()
+    succeeded = False
+    try:
+        with _records.scoped(_CHOICE_BATCH, batch):
+            yield
+        succeeded = True
+    finally:
+        writes: list[concurrent.futures.Future] = []
+        with _QUEUEING:
+            if succeeded:
+                batch.state = "committed"
+                for (target, directory), written in batch.pending.items():
+                    writes.append(_enqueue_locked(target, directory, dict(written)))
+            else:
+                batch.state = "aborted"
+            batch.pending.clear()
+        for write in writes:
+            write.add_done_callback(_unstored)
 
 
 _QUEUED: _ChoiceBatch = {}
@@ -204,6 +229,15 @@ if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone, not on Win
     os.register_at_fork(after_in_child=_forked)
 
 
+def _enqueue_locked(target: str, directory: str,
+                    written: dict[str, _records.JSON]) -> concurrent.futures.Future:
+    """Publish `written` into `_QUEUED` and submit its disk write; caller holds `_QUEUEING`."""
+    _QUEUED.setdefault((target, directory), {}).update(written)
+    if not _WRITER:
+        _WRITER.append(concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-choices"))
+    return _WRITER[0].submit(_stored_queued, target, directory, written)
+
+
 def _queued_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
     """`written`'s choices stored for `target` in `directory` (`_store_choices`) by the process's writer, off
     the deriving thread, which each record's durable write would hold (`dew._files.written_once`; a cold
@@ -211,10 +245,7 @@ def _queued_choices(target: str, directory: str, written: dict[str, _records.JSO
     as stored meanwhile. The interpreter's exit waits for its writes; a process killed before one lands
     derives that choice again at its next start."""
     with _QUEUEING:
-        _QUEUED.setdefault((target, directory), {}).update(written)
-        if not _WRITER:
-            _WRITER.append(concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-choices"))
-        write = _WRITER[0].submit(_stored_queued, target, directory, written)
+        write = _enqueue_locked(target, directory, written)
     write.add_done_callback(_unstored)
 
 
@@ -271,10 +302,11 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
     def unsealed() -> Rebuilt | None:
         directory = _records_dir(target)
         batch = _CHOICE_BATCH.get()
-        queued = None if batch is None else batch.get((target, directory))
-        found = None if queued is None else queued.get(key)
-        if found is None:
-            with _QUEUEING:
+        with _QUEUEING:
+            queued = (None if batch is None or batch.state != "open"
+                      else batch.pending.get((target, directory)))
+            found = None if queued is None else queued.get(key)
+            if found is None:
                 found = _QUEUED.get((target, directory), {}).get(key)
         if found is None and (found := _stored_record(directory, PRICED, key)) is None:
             return None
@@ -293,9 +325,13 @@ def store_choice(target: str, key: str, choice: Hashable) -> None:
     envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
     directory = _records_dir(target)
     if (batch := _CHOICE_BATCH.get()) is not None:
-        batch.setdefault((target, directory), {})[key] = envelope
-    else:
-        _queued_choices(target, directory, {key: envelope})
+        with _QUEUEING:
+            if batch.state == "open":
+                batch.pending.setdefault((target, directory), {})[key] = envelope
+                return
+            if batch.state == "aborted":
+                return
+    _queued_choices(target, directory, {key: envelope})
 
 
 CERTIFICATION = ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled")

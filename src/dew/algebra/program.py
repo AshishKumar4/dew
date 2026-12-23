@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import heapq
 import itertools
 import math
 import threading
@@ -1239,13 +1240,15 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     if kernels:
         from dew.algebra import gated_read, shards
 
+        read = gated_read.rewritten(read, _base=base)
         outer_settled = frozenset(read.invars[i] for i in _settled if i < len(read.invars))
         settled = shards.settled_vars(read, outer_settled)
-        read = gated_read.rewritten(read, _base=base)
         # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
         # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
-        read = fusion.opened_launches(read, _base=base, settled=settled)
-        settled = shards.settled_vars(read, settled)
+        opened_read = fusion.opened_launches(read, _base=base, settled=settled)
+        if opened_read is not read:
+            read = opened_read
+            settled = shards.settled_vars(read, settled)
     made = _within(read, accurate, saturation, kernels, _scope=_scope, _settled=settled)
     if _saturating(accurate):
         spans: list[_Span] = []
@@ -1254,7 +1257,11 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         windowed = _windowed(opened, accurate, saturation, spliced,
                              _deriving_key=None if _scope is None else _scope.deriving)
         made = made if windowed is opened else _reclosed(windowed, spans, spliced)
-    made = fusion.fused_program(made, _base=base, settled=settled) if kernels else made
+    if kernels:
+        from dew.algebra import shards
+
+        fused_settled = shards.settled_vars(made, settled) if (made is not read and settled) else settled
+        made = fusion.fused_program(made, _base=base, settled=fused_settled)
     return closed if made is read else made
 
 
@@ -1648,6 +1655,124 @@ def _as_written_name(closed: jcore.Jaxpr, scope: _Scope, cleaned: bool,
         return None
     key = scope.store_key + bytes([cleaned]) + digest.encode()
     return hashlib.blake2b(key, digest_size=20).hexdigest()
+
+
+def _splice_graph(jaxpr: jcore.Jaxpr, regions: Sequence[fusion.Written],
+                  index: fusion.Index | None = None):
+    """Build node priorities, adjacency sets, and indegrees for surviving original equations and spliced
+    `regions` by projecting `index`'s producer/reader maps (`fusion.Index`), enforcing SSA producer-consumer
+    edges, effect ordering, and WAR anti-dependencies for in-place aliased region inputs (`Written.aliased`,
+    row 19538)."""
+    if index is None:
+        index = fusion.Index(jaxpr)
+    removed = {place for region in regions for place in region.places}
+    kept_places = [place for place in range(len(jaxpr.eqns)) if place not in removed]
+    kept_count = len(kept_places)
+    total = kept_count + len(regions)
+    surviving_node = {place: node for node, place in enumerate(kept_places)}
+    priorities: list[tuple[int, int, int]] = [(place, 1, place) for place in kept_places]
+    effectful: list[tuple[int, int]] = [
+        (place, node) for node, place in enumerate(kept_places) if jaxpr.eqns[place].effects
+    ]
+    owner: dict[jcore.Var, int] = {
+        var: node for var, prod in index.producer.items()
+        if (node := surviving_node.get(prod)) is not None
+    }
+    region_readers: dict[jcore.Var, list[int]] = collections.defaultdict(list)
+    for region_index, region in enumerate(regions):
+        node = kept_count + region_index
+        priorities.append((region.at, 0, region_index))
+        for var in region.outputs:
+            owner[var] = node
+        for var in region.inputs:
+            region_readers[var].append(node)
+        if any(jaxpr.eqns[place].effects for place in region.places):
+            effectful.append((min(region.places), node))
+    edges: list[set[int]] = [set() for _ in range(total)]
+    indegree = [0] * total
+
+    def link(source: int, target: int) -> bool:
+        if source == target:
+            return False
+        if target not in edges[source]:
+            edges[source].add(target)
+            indegree[target] += 1
+        return True
+
+    for var, source in owner.items():
+        for reader_place in index.readers.get(var, ()):
+            if (target := surviving_node.get(reader_place)) is not None and not link(source, target):
+                return None
+        for target in region_readers.get(var, ()):
+            if not link(source, target):
+                return None
+    for region_index, region in enumerate(regions):
+        writer = kept_count + region_index
+        for var in region.aliased:
+            for reader_place in index.readers.get(var, ()):
+                if (reader := surviving_node.get(reader_place)) is not None and not link(reader, writer):
+                    return None
+            for reader in region_readers.get(var, ()):
+                if reader != writer and not link(reader, writer):
+                    return None
+    if len(effectful) > 1:
+        effectful.sort()
+        for (_, prev_node), (_, next_node) in itertools.pairwise(effectful):
+            if not link(prev_node, next_node):
+                return None
+    return kept_places, priorities, edges, indegree
+
+
+def splice_order(jaxpr: jcore.Jaxpr, regions: Sequence[fusion.Written],
+                 index: fusion.Index | None = None
+                 ) -> tuple[list[tuple[bool, int]] | None, set[int]]:
+    """Topologically order surviving original equations of `jaxpr` and spliced `regions` by data, effect,
+    and in-place alias anti-dependencies, preserving each item's preferred slot (`region.at` before
+    `jaxpr.eqns[place]`) whenever dependencies permit. Returns `(order, empty)` when acyclic (each entry
+    `(is_region, index)`), or `(None, stuck_region_indices)` when a cycle prevents scheduling."""
+    built = _splice_graph(jaxpr, regions, index=index)
+    if built is None:
+        return None, set(range(len(regions)))
+    kept_places, priorities, edges, indegree = built
+    kept_count, total = len(kept_places), len(priorities)
+    ready = [(priorities[node], node) for node in range(total) if indegree[node] == 0]
+    heapq.heapify(ready)
+    order: list[tuple[bool, int]] = []
+    while ready:
+        _, node = heapq.heappop(ready)
+        is_region = node >= kept_count
+        order.append((is_region, node - kept_count if is_region else kept_places[node]))
+        for next_node in edges[node]:
+            indegree[next_node] -= 1
+            if indegree[next_node] == 0:
+                heapq.heappush(ready, (priorities[next_node], next_node))
+    if len(order) == total:
+        return order, set()
+    stuck = {node - kept_count for node in range(kept_count, total) if indegree[node] > 0}
+    return None, stuck or set(range(len(regions)))
+
+
+def plan_splice(jaxpr: jcore.Jaxpr, regions: Sequence[fusion.Written],
+                index: fusion.Index | None = None
+                ) -> tuple[list[fusion.Written], list[tuple[bool, int]]]:
+    """Select an acyclic subset of `regions` in priority order and return `(accepted, order)` in one pass so
+    `_spliced` reuses `order` directly whenever all accepted regions trace cleanly."""
+    if not regions:
+        return [], [(False, place) for place in range(len(jaxpr.eqns))]
+    if index is None:
+        index = fusion.Index(jaxpr)
+    order, stuck = splice_order(jaxpr, regions, index=index)
+    if order is not None:
+        return list(regions), order
+    accepted = [region for region_index, region in enumerate(regions) if region_index not in stuck]
+    best_order, _ = splice_order(jaxpr, accepted, index=index)
+    assert best_order is not None
+    for region_index in sorted(stuck):
+        candidate = [*accepted, regions[region_index]]
+        cand_order, _ = splice_order(jaxpr, candidate, index=index)
+        if cand_order is not None:
+            accepted, best_order = candidate, cand_order
+    return accepted, best_order
 
 
 def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:

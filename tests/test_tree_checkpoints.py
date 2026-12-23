@@ -151,7 +151,7 @@ def test_a_leaf_marks_the_same_from_the_host_as_on_the_devices(dtype):
     values = np.abs(np.random.default_rng(0).normal(size=(3, 5, 7))) * 40
     leaf = (values > 30) if dtype is np.bool_ else values.astype(dtype)
     with jax.enable_x64(dtype is np.float64):
-        device = np.asarray(jax.device_get(_marks([jnp.asarray(leaf)])))[0]
+        device = np.asarray(jax.device_get(_marks([jnp.asarray(leaf)], (leaf.shape,))))[0]
     for chunk in (1 << 24, 16, 7):
         np.testing.assert_array_equal(_host_marks(leaf, chunk), device)
 

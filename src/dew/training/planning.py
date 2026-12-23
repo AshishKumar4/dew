@@ -37,7 +37,7 @@ from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_a
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
-from dew.nn.kernels.templates import compiling, refusals
+from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
@@ -619,12 +619,13 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
 
-
 def spill_record(miss: refusals.Miss) -> dict[str, JSON]:
     """A kernel a compile refused, or a launch whose program's block XLA refused (`refusals.Miss`): every
-    field the miss holds, read from its declaration so a field it gains is saved with the plan too, its
-    launch's config by its text."""
-    record = {field.name: getattr(miss, field.name) for field in dataclasses.fields(miss)}
+    field the miss holds, read from its declaration so a field it gains is saved with the plan too (a typed
+    one, its block's need, `assembled.BlockNeed`, by its fields), its launch's config by its text."""
+    record = {field.name: dataclasses.asdict(value) if isinstance(value, assembled.BlockNeed) else value
+              for field in dataclasses.fields(miss) if field.name != "config"
+              for value in (getattr(miss, field.name),)}
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
 
@@ -1323,14 +1324,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: Sequence[tuple[bool, bool]]) -> list[list[Rung]]:
         """Group unasked head and XLA alternatives by increasing remat, restoring the objective
-        afterwards. A user-pinned policy allows only the head changes within that policy."""
+        afterwards. A user-pinned policy allows only the head changes within that policy, and, short of a run
+        recomputing nothing ("none"), the places its `auto` loops' passes move to on its rungs
+        (`keeping.same_rungs`, row 17771)."""
         tiers = self.tiers(start, defaults)
         self.at(start)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
             place = Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)
-            if remat_set and place.modules != start.modules:
-                break
+            if remat_set and (self.remat == "none" or not keeping.same_rungs(place.modules, start.modules)):
+                continue
             places.append(place)
         ladder: list[list[Rung]] = []
         for place in places:

@@ -42,8 +42,18 @@ from dew.mesh import (
     logical_spec,
     mesh_axes,
     spec_axes,
+    vocabulary_held,
 )
-from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
+from dew.nn.host_memory import looked_up
+from dew.nn.sharding import (
+    boxed,
+    boxed_axes,
+    current_boxes,
+    declared_axes,
+    parameter_path,
+    ruled_boxes,
+    spec_partitions,
+)
 from dew.state import VARIABLE_FIELDS
 
 if TYPE_CHECKING:
@@ -478,11 +488,13 @@ class Layout:
     process's surplus CPUs, and the processes the mesh leaves out, stay out of
     the companion (`companion_mesh`).
 
-    `host_parameters` lists the variables an inference placement keeps in
-    pinned host memory, as globs over their logical paths (`params/layers_*`).
-    A selected leaf keeps the spec the rules give it, and only its memory kind
-    changes. Only `offloaded` reads the patterns, because only the layer stack
-    fetches each layer's parameters as it reaches that layer. When
+    `host_parameters` lists the variables a placement keeps in pinned host
+    memory, as globs over their logical paths (`params/layers_*`): an
+    inference placement's (`offloaded`), whose layer stack fetches each layer's
+    parameters as it reaches that layer, and a fit's (`hosted`), whose frozen
+    base's lookup tables (`frozen/.../engram/...`) its layers read by their rows
+    where they lie. A selected leaf keeps the spec the rules give it, and only
+    its memory kind changes. When
     `host_parameters` is set, `check` refuses a placement that keeps every
     parameter on the device, so the patterns are never silently ignored.
 
@@ -555,10 +567,28 @@ class Layout:
         step (a fresh or restored state's rate, `dew.optim_schedules.with_rates`), computed on where it
         lies, and which XLA computes on in device memory alone (row 15761: E1200
         CompileTimeHostOffloadOutputLocationMismatch before a GH200's first step). Their bytes are none worth
-        keeping off the device; the moments, one value a parameter's element, are."""
-        return dataclasses.replace(placement, **{field: jax.tree.map(
+        keeping off the device; the moments, one value a parameter's element, are. And each variable
+        `host_parameters` names in pinned host memory (`_on_host`): a lookup table, which its layers read by
+        their rows where it lies (`dew.nn.host_memory.rows_at`, row 19339); a trained one with every copy
+        of it the step keeps beside it, its moments and its window's sum (`dew.training.host_tables`, row
+        19525), so its step's update reads none of it on the device."""
+        hosted = dataclasses.replace(placement, **{field: jax.tree.map(
             lambda sharding, leaf: sharding.with_memory_kind("pinned_host") if getattr(leaf, "shape", ())
             else sharding, getattr(placement, field), getattr(state, field)) for field in self.host})
+        if not self.host_parameters:
+            return hosted
+        trained = {"params": state.variables.get("params", {})}
+        tables = [tuple(parameter_path(at))[1:] for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]
+                  if looked_up(at) and host_selected(self.host_parameters, _variable_path(at))]
+
+        def mirrored(at, sharding):
+            names = tuple(parameter_path(at))
+            held = any(names[-len(table):] == table for table in tables)
+            return sharding.with_memory_kind("pinned_host") if held else sharding
+
+        return self._on_host(dataclasses.replace(hosted, **{
+            field: jax.tree_util.tree_map_with_path(mirrored, getattr(hosted, field))
+            for field in ("opt_state", "accumulation") if tables and getattr(hosted, field) is not None}))
 
     def shardings[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return a NamedSharding for each leaf of `tree`, from the axes its module declared.
@@ -673,21 +703,43 @@ class Layout:
         checked on its own.
         """
         placed = self.shardings(mesh, tree)
-        if not self.host_parameters:
-            return placed
-        paths = [_variable_path(path)
-                 for path, _ in jax.tree_util.tree_flatten_with_path(placed)[0]]
+        return self._on_host(placed) if self.host_parameters else placed
+
+    def held_shape(self, mesh: Mesh | AbstractMesh, path, shape: tuple[int, ...]) -> tuple[int, ...]:
+        """The shape a placement holds the leaf at `path` (a variables tree's, or a train state's) of `shape`
+        in, under the axes its module declared in context (`_declared`): a variable `host_parameters` names
+        held in host memory, each of its vocabulary axes (a declared `vocab`, rows read by their ids alone)
+        rounded up to a multiple of the devices its rule splits it over where they do not divide it, so its
+        host shards stay split rather than copied whole to every host, the rows past it addressed by no id
+        (row 19475); every other leaf as it is."""
+        within = _within_variables(path)
+        if (not self.host_parameters or within is None
+                or not host_selected(self.host_parameters, _variable_path(within))):
+            return shape
+        return vocabulary_held(shape, self._axes(path, len(shape)) or (), rules=self.axis_rules, mesh=mesh)
+
+    def _on_host[TreeT](self, placed: TreeT) -> TreeT:
+        """`placed`, the shardings of a variables tree or a train state's, each variable `host_parameters`
+        names (`_within_variables`) in pinned host memory, every pattern naming one."""
+        def named(path) -> str | None:
+            within = _within_variables(path)
+            return None if within is None else _variable_path(within)
+
+        paths = [path for at, _ in jax.tree_util.tree_flatten_with_path(placed)[0]
+                 if (path := named(at)) is not None]
         unmatched = [pattern for pattern in self.host_parameters
                      if not any(host_selected((pattern,), path) for path in paths)]
         if unmatched:
             raise ValueError(
                 f"host_parameters {unmatched} names none of this tree's "
                 f"{len(paths)} variables; the paths start {sorted(paths)[:3]}")
-        return jax.tree_util.tree_map_with_path(
-            lambda path, sharding: (
-                sharding.with_memory_kind("pinned_host")
-                if host_selected(self.host_parameters, _variable_path(path)) else sharding),
-            placed)
+
+        def memory_of(at, sharding):
+            path = named(at)
+            selected = path is not None and host_selected(self.host_parameters, path)
+            return sharding.with_memory_kind("pinned_host") if selected else sharding
+
+        return jax.tree_util.tree_map_with_path(memory_of, placed)
 
     def check(self, params: Variables, shardings: Placement[Variables], mesh: Mesh) -> None:
         """Refuse a placement that replicates too much of the model or ignores `host_parameters`.
@@ -719,11 +771,11 @@ class Layout:
                 for sharding in jax.tree.leaves(shardings)):
             raise ValueError(
                 f"host_parameters {list(self.host_parameters)} keeps those weights "
-                f"in pinned host memory, which only a stack that fetches a layer's "
-                f"parameters as it reaches it reads; this placement keeps every "
-                f"parameter on the device. Place the weights for generation with a "
-                f"dew.inference.banks.LayerBanks source's place, or use host=('variables',) for a "
-                f"CPU-owned training transaction and drop the inference-only patterns")
+                f"in pinned host memory, which a stack that fetches a layer's "
+                f"parameters as it reaches it reads, and a layer its lookup table's rows; "
+                f"this placement keeps every parameter on the device. Place the weights for "
+                f"generation with a dew.inference.banks.LayerBanks source's place, or a fit's "
+                f"through its Layout (Layout.hosted)")
         if all(mesh.shape[axis] == 1 for axis in parameter_axes(mesh.axis_names)):
             return
 

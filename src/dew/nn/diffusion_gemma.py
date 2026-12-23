@@ -275,7 +275,7 @@ class DiffusionGemma(DecoderWrapper):
         if self_conditioning_logits is None:
             signal = jnp.zeros_like(scaled)
         else:
-            signal = soft_embeddings(self_conditioning_logits, self.decoder.embed_tokens.embedding,
+            signal = soft_embeddings(self_conditioning_logits, self.decoder.embed_tokens.contracted(),
                                      self.decoder.embedding_factor).astype(scaled.dtype)
             if self_conditioning_mask is not None:
                 signal = jnp.where(jnp.asarray(self_conditioning_mask)[:, None, None], signal, 0)

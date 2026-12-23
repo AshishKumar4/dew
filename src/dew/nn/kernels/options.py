@@ -487,7 +487,11 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         attempt.set_running_or_notify_cancel()
         try:
             with enter():
-                attempt.set_result(context.run(compiling.attempted, lowered, None, background=True))
+                def _run():
+                    with _facts.detached():
+                        return compiling.attempted(lowered, None, background=True)
+
+                attempt.set_result(context.run(_run))
         except BaseException as error:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
@@ -787,12 +791,15 @@ class _Kept:
     checked: tuple[Facts, Facts] = dataclasses.field(init=False, repr=False)
 
     def __post_init__(self):
+        self.reads = _facts.copied(self.reads)
         self.checked = _apart(self.reads)
 
 
 def _apart(reads: Facts) -> tuple[Facts, Facts]:
-    refused = _facts.of(refusals.refusals_of, reads) | _facts.of(refusals.refusal_snapshot, reads)
-    return refused, {key: fact for key, fact in reads.items() if key not in refused}
+    captured = _facts.copied(reads)
+    refused = {**_facts.of(refusals.refusals_of, captured), **_facts.of(refusals.refusal_snapshot, captured)}
+    return (types.MappingProxyType(refused),
+            types.MappingProxyType({key: fact for key, fact in captured.items() if key not in refused}))
 
 
 def _holds(reads: Facts, snapshot: tuple) -> bool:
@@ -1169,10 +1176,14 @@ class OuterProgram:
         _, refused, reads = joined
         if refused != refusals._snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
+        captured = _facts.copied(reads)
         for kept in (answer, *self._kept.get(shapes, ())):
-            if kept is None or kept.reads.keys() != reads.keys():
+            if kept is None:
                 continue
-            if all(kept.reads[key][1] == value for key, (_, value) in reads.items()):
+            kept_reads = _facts.copied(kept.reads)
+            if kept_reads.keys() != captured.keys():
+                continue
+            if all(kept_reads[key][1] == value for key, (_, value) in captured.items()):
                 return kept.executable
         return self._compiled_digested(args, kwargs, joined)[0]
 
@@ -1680,8 +1691,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`):
     its holding asks each fact again where it is taken. With `launch`, the key of a launch's trace
-    (`launch_context`), where a module's parameters are stored (`sharding.STORING`), which an outer trace
-    reads and no launch's trace does, leaves it too."""
+    (`launch_context`), outer trace state registered in `_cache.OUTSIDE_LAUNCH` (parameter storage and
+    serving cache staging/reach), which no launch's trace reads, leaves it too."""
     import decimal
     import os
 
@@ -1696,7 +1707,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | ((sharding.STORING | _cache.OUTSIDE_LAUNCH) if launch else set()))
+             | (_cache.OUTSIDE_LAUNCH if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
@@ -1716,9 +1727,9 @@ def launch_context() -> TraceContext:
     """This thread's context (`trace_context`) as a launch's held trace reads it (`tuning.lowered_once`): the
     program making it (`OuterProgram.trace`) traces it inside a program (`_PASSING`, which `_traced` sets)
     wherever it is asked, within a launch's held body, where it settles nothing (`refusals.settled_trace`), so
-    whether a program encloses the asking reaches nothing it makes; nor does where a module's parameters
-    are stored (`sharding.STORING`: a decoder's scanned run), which an outer trace reads and no launch's
-    trace does, so a launch traced in a scanned run's layer and outside it takes one trace."""
+    whether a program encloses the asking reaches nothing it makes; nor does outer state registered in
+    `_cache.OUTSIDE_LAUNCH` (a decoder's scanned run and serving cache staging/reach), which no launch's
+    trace reads, so a launch traced across those outer contexts takes one trace."""
     with _records.scoped(_PASSING, value=True):
         return trace_context(launch=True)
 
@@ -1748,9 +1759,9 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
     under no judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their
-    binaries, never the module a kernel lowers to; under no route choices, pins or stored picks read
-    (`generation.chosen`, `tuning.pinned`, `tuning.reading`; a tuned pick's count no price states,
-    `_cache.KERNEL_TUNES`) and lowered as written
+    binaries, never the module a kernel lowers to; under no route choices, pins, stored picks read, or outer
+    algebra-pass settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, `_cache.ALGEBRA`; a tuned
+    pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
     (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
     kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
@@ -1769,7 +1780,7 @@ def kernel_context() -> PriceContext | None:
 
     # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _cache.TUNING_READS(0),
+          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),

@@ -328,18 +328,22 @@ def token_log_probs(logits: jax.Array, tokens: jax.Array) -> jax.Array:
     return -cross_entropy(logits, tokens)
 
 
-def partition(logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+def partition(logits: jax.Array, over=None) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Each row's maximum over the last axis, the sum of its exponentials scaled to it, and those
     exponentials: the terms every whole-row label loss takes its log partition from (`target_loss`;
-    `cross_entropy`, `dew.objectives.lm.chunked`'s whole head).
+    `cross_entropy`, `dew.objectives.lm.chunked`'s whole head). Within a map whose axes `over` split the last
+    axis, `logits` are the entries a shard holds, and the maximum and the sum the whole row's.
 
     The maximum is finite, as `jax.nn.logsumexp` takes one: an infinite maximum shifts by 0, so a row
     holding +inf scores +inf, and an all -inf row's partition is -inf, never inf - inf.
     """
     largest = jnp.max(logits, axis=-1)
+    if over is not None:
+        largest = jax.lax.pmax(largest, over)
     peak = jnp.where(jnp.isfinite(largest), largest, 0)
     shifted = jnp.exp(logits - peak[..., None])
-    return peak, jnp.sum(shifted, axis=-1), shifted
+    total = jnp.sum(shifted, axis=-1)
+    return peak, total if over is None else jax.lax.psum(total, over), shifted
 
 
 def label_logit(logits: jax.Array, labels: jax.Array) -> jax.Array:

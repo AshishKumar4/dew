@@ -65,6 +65,7 @@ from dew.newton_schulz import (
     orthogonalized,
     polar_express,
 )
+from dew.nn.host_memory import clipped, held_norm, shifted
 from dew.nn.inspection import QK
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import boxed, declared_axes, layer_norms, layers_of, parameter_path
@@ -107,8 +108,7 @@ def _matrix_sides(axes: LogicalAxes) -> tuple[tuple[int, ...], tuple[int, ...]] 
     unnamed, as the spatial dimensions of a patch embedding are. It also
     continues that side when it and its predecessor are both head
     dimensions. What is left has to be two sides, one contracted and one
-    output, as MaxText's per-name table produces for its own trees
-    (maxtext utils/muon_utils.py:100-175).
+    output, as MaxText's per-name table produces for its own trees (maxtext utils/muon_utils.py:100-175).
     """
     sides: list[list[int]] = []
     for dimension, name in enumerate(axes):
@@ -826,7 +826,7 @@ def stepped(params, updates, before, after, order: Sequence[tuple]):
     (`optax.MultiSteps`, `optax.apply_if_finite`, whose state comes back as it was), or a call whose update
     a wrapper zeroes while its transforms run (`optax.apply_every`, row 7262) leaves the weights as the
     update moved them."""
-    moved = optax.apply_updates(params, updates)
+    moved = shifted(params, updates)
     if not order:
         return moved
     applied = update_applied(before, after)
@@ -1265,8 +1265,7 @@ class ParamGroup:
     cycles Adam's beta1; None keeps the optimizer's own. `weight_decay`
     replaces the config's weight decay; None keeps it. For 'adam' that decay
     is torch's coupled L2 (`_coupled_decay`), and for 'adamw' the decoupled
-    one. `bounds` clamps each parameter into `[lower, upper]` after every
-    update (`_keep_within`).
+    one. `bounds` clamps each parameter into `[lower, upper]` after every update (`_keep_within`).
     """
 
     name: str
@@ -1479,8 +1478,7 @@ class Power(Peaked):
 
     After the warmup, the rate is min(peak_value, a * (step * c) ** b). With a
     `tail`, a linear decay follows the power law, as in the last 29% of
-    Rigel's run. lm-engine's examples set `a` to 4 * batch size and `c` to
-    the tokens per step.
+    Rigel's run. lm-engine's examples set `a` to 4 * batch size and `c` to the tokens per step.
     """
 
     warmup_steps: int | str
@@ -2061,12 +2059,15 @@ def _widened_clip(max_norm: float) -> optax.GradientTransformation:
     """`optax.clip_by_global_norm` over each gradient leaf widened to its parameter's dtype (`_widened`): the
     norm and the clipped leaves the gradient cast to its parameters' dtypes gave it, bit for bit, each
     widening in the read that takes it, the norm's sum and the clip's select apart; over the leaves as given
-    where no parameters are."""
+    where no parameters are; by the whole gradient's norm where a step reading part of it holds that
+    (`dew.nn.host_memory.held`, a host table's update)."""
     clip = optax.clip_by_global_norm(max_norm)
 
     def update_fn(updates, state, params=None):
         widened = updates if params is None else jax.tree.map(_widened, updates, params)
-        return clip.update(widened, state, params)
+        if (norm := held_norm()) is None:
+            return clip.update(widened, state, params)
+        return clipped(widened, norm, max_norm), state
 
     return optax.GradientTransformation(clip.init, update_fn)
 

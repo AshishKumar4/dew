@@ -30,7 +30,7 @@ from typing_extensions import TypeIs
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
-from dew.batch import Variables, merge, part, sows_appended
+from dew.batch import FROZEN, Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inspection import INDEXER_COLLECTION, QK
@@ -42,7 +42,7 @@ from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, Sp
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..expert_parameters import BANKED_EXPERTS, at_iteration, experts_apart, holds_experts
-from ..host_memory import Index, fetched, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
+from ..host_memory import Index, fetched_at, fetched_layer, fetched_row, fetched_with_layers, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
@@ -122,9 +122,15 @@ def _apart(held: dict) -> tuple[dict, dict]:
     for path, leaf in flatten_dict(held).items():
         (host if on_host(leaf) else device)[path] = leaf
     hosted, in_place = unflatten_dict(host), unflatten_dict(device)
+    from dew.nn.dense import QUANTIZATION
+
     params = in_place.get('params')
-    if params is not None and holds_experts(params):
-        in_place = {**in_place, **experts_apart({'params': params})}
+    quant = in_place.get(QUANTIZATION)
+    if (params is not None or quant is not None) and holds_experts(params or {}, quant):
+        source = {'params': params or {}}
+        if quant is not None:
+            source[QUANTIZATION] = quant
+        in_place = {**in_place, **experts_apart(source)}
     return hosted, in_place
 
 
@@ -166,11 +172,12 @@ The collection holds each run's rows by the collection they join."""
 
 
 def weights_on_host(variables: Mapping) -> bool:
-    """Whether a module's layers' weights lie in host memory: in a host bank (`params`, but a table a layer
-    looks rows up in, which stays there: `fetched_with_layers`) or as rows read where they lie (`LAYER_ROWS`,
-    a run held wholly as rows keeping no bank). A stack fetches such weights a layer at a time, and no
-    resident scan's body reads them."""
-    return fetched_with_layers(variables.get('params', {})) or on_host(variables.get(LAYER_ROWS, {}))
+    """Whether a module's layers' weights lie in host memory: in a host bank (`params`, or a frozen base's,
+    `FROZEN`; but a table a layer looks rows up in, which stays there: `fetched_with_layers`) or as rows
+    read where they lie (`LAYER_ROWS`, a run held wholly as rows keeping no bank). A stack fetches such
+    weights a layer at a time, and no resident scan's body reads them."""
+    return (any(fetched_with_layers(variables.get(collection, {})) for collection in ('params', FROZEN))
+            or on_host(variables.get(LAYER_ROWS, {})))
 
 
 def rowed(trees: Sequence) -> dict:
@@ -329,7 +336,13 @@ class Loop:
     every pass. The prelude and coda keep their own policy, and decoding
     never checkpoints. A layer's own remat policy still applies inside the
     pass: with both enabled, the pass recomputes twice, once to recover the
-    layers' inputs and again inside the layers' backward passes.
+    layers' inputs and again inside the layers' backward passes. `remat="auto"`
+    leaves it to the run's fit search (`FitPolicy(remat="auto")`), which keeps
+    each pass whole first, then recomputes each pass with its sub-blocks spanned
+    (`RematPolicy.spanned_local`: each replayed once, outside its layers'
+    checkpoint) where its layers recompute their own, then recomputes each pass
+    whole, before its rungs climb (`decoder_recompute.more`, `planned_remat`;
+    row 17771); unsearched, an `auto` loop keeps its passes whole.
 
     With `reinject`, every pass reads the block's input added to the last
     pass's state under the step norm, the first pass's state that input
@@ -421,7 +434,12 @@ class Loop:
     backprop_steps: int | None = None
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
-    remat: bool = dataclasses.field(default=False, metadata={RUNS: True})
+    remat: bool | Literal["auto"] = dataclasses.field(default=False, metadata={RUNS: True})
+    planned_remat: Literal["spanned", "whole"] | None = dataclasses.field(
+        default=None, repr=False, kw_only=True, metadata={RUNS: True})
+    """An `auto` `remat`'s resolution, its run's fit search's (`decoder_recompute.more`): each pass
+    recomputed with its sub-blocks spanned ('spanned') or whole ('whole'), kept whole where None (no search
+    moved it). Unset beside any other `remat`."""
     reinject: bool = False
     shared_cache: bool = False
     implicit: bool = False
@@ -496,6 +514,15 @@ class Loop:
     less than its count of passes where it is made (`horizon` where set), held when a run sets another count
     (`dataclasses.replace`, `with_passes`), as its parameters are; None where its routers keep none or its
     residual reads' rows weigh them."""
+    share_selection: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether the block's sparse attention layers choose the keys their queries read once a call, on the
+    first pass (`MixerBase.shares_pass_selection`, QSA's indexer), each later pass reading the first's
+    choice at its layer (`MixerContext.pass_selection`) over keys and values of its own, which its cache
+    keeps as without it; its indexer is not run and writes none of its cache's entries. An approximation of
+    the loop that chooses each pass: a later pass's queries read what the first pass's state asked for, so it
+    computes what the loop without it computes only where every query sees no more than its budget. Its
+    layers run apart, as every layer does that leaves what another reads (`LayerSpec.provider`), so a loop
+    answering refined queries takes none, and a stop's passes run over every row."""
 
     @property
     def router_rows(self) -> int:
@@ -515,13 +542,19 @@ class Loop:
         return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
                               dtype=jnp.float32)
 
-    PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
-                                         "exits", "gathered", "sampler", "horizon")
+    PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "planned_remat", "implicit",
+                                         "exit_threshold", "exits", "gathered", "sampler", "horizon")
     """The fields a run sets as it runs the loop's passes over the same parameters, a phase of its data its
     own (`dew.nn.protocols.Looping.with_passes`, `dew.training.phase_passes`): how many passes run, train,
     recompute, are taken implicitly, exit and read their parameters gathered, none of which makes the
     parameters mean another thing, so a resume compares none of them
     (`dew.training.startup.computation_differs`)."""
+
+    @property
+    def checkpoints(self) -> bool:
+        """Whether a training step recomputes each pass whole (`spanned.recomputed_pass`): its `remat` says
+        so, or an `auto` one's resolution (`planned_remat`) does."""
+        return self.remat is True or (self.remat == "auto" and self.planned_remat is not None)
 
     @property
     def counted_per_call(self) -> bool:
@@ -623,6 +656,17 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _refuse_unknown_remat(self) -> None:
+        """Refuse a pass recomputation other than a bool or 'auto', and a resolution (`planned_remat`) other
+        than an `auto` one's 'spanned' or 'whole'."""
+        if self.remat not in (False, True, "auto"):
+            raise ValueError(f"a loop's remat is a bool or 'auto', got {self.remat!r}")
+        if self.planned_remat not in (None, "spanned", "whole"):
+            raise ValueError(f"a loop's planned_remat is 'spanned', 'whole' or None, got "
+                             f"{self.planned_remat!r}")
+        if self.planned_remat is not None and self.remat != "auto":
+            raise ValueError(f"planned_remat resolves an 'auto' remat, got it beside remat={self.remat!r}")
+
     def _hold_router_passes(self) -> None:
         """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
         later sets, refusing fewer than one."""
@@ -635,6 +679,7 @@ class Loop:
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
+        self._refuse_unknown_remat()
         if self.sampler not in SAMPLERS:
             raise ValueError(f"a sampler is one of {SAMPLERS}, got {self.sampler!r}")
         if self.horizon is not None and (not self.walk.spaced or self.horizon < 2):
@@ -985,9 +1030,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # a whole-bank device accumulator. Remat retains the original
             # host operand and refetches only this layer in backward
             # (MaxText layers/decoders.py:544-565).
-            # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`).
+            # Its policy no rung's: the whole layer recomputed in the backward (`fixed_remat`). A table the
+            # layer reads by its rows stays in host memory, its rows alone crossing (`fetched_layer`, row
+            # 19419).
             stepped = nn.remat(fixed_remat(nn.map_variables(
-                step, mapped_collections=True, trans_in_fn=fetched, init=False, mutable=True)))
+                step, mapped_collections=True, trans_in_fn=fetched_layer, init=False, mutable=True)))
         following = runs[position + 1] if position + 1 < len(runs) else None
         held, tied = tied, None
         if ties and position + 1 in tying and following is not None and weights_apart(following):
@@ -1086,9 +1133,11 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which
     # each iteration fetches its layer's alone (`fetched`): handed whole, every iteration would copy every
     # layer's to the device.
+    from dew.nn.dense import QUANTIZATION
+
     experts = (decode and not train and not quantized and not fetching
                and not run.is_mutable_collection('params')
-               and holds_experts(run.variables.get('params', {})))
+               and holds_experts(run.variables.get('params', {}), run.variables.get(QUANTIZATION)))
     whole = tuple(name for name, held in ((LAYER_ROWS, rows), (BANKED_EXPERTS, experts)) if held)
     # A decode carries the run's cache whole, each layer reading and writing its keys and values where the
     # bank holds them, a step's tokens at their slots alone (a paged pool's at their layer, page and offset;
@@ -1154,8 +1203,10 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                        split_rngs={True: True}, length=repeats, metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=not decode and run.is_initializing())
     if experts:
-        # The expert kernels moved out of the scanned params into the collection it broadcasts.
-        scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
+        # The expert kernels moved out of scanned params / QUANTIZATION into the broadcast collection.
+        moved_cols = (('params', QUANTIZATION, BANKED_EXPERTS)
+                      if QUANTIZATION in run.variables else ('params', BANKED_EXPERTS))
+        scanning = nn.map_variables(scanning, moved_cols, init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
@@ -1523,17 +1574,13 @@ class PipelineStage(nn.Module):
     @nn.compact
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
                  decode: bool = False, kv_store=None, prior_bank=None,
-                 layer_slice: tuple[int, int] | None = None):
+                 running: tuple[tuple[int, int], ...] | None = None):
+        """`running`, the run of its groups it runs alone, a spanned replay's chunk (`spanned._chunk_slices`,
+        whole groups in order); all of them where None."""
         # A period's scan hands it the publications its layers read (`_run_store`): its layers repeat, so
         # none of them provides one, and they leave none; a pipeline's stage is handed none.
-        groups = self.groups
-        if layer_slice is not None:
-            start, stop = layer_slice
-            if len(self.groups) != len(self.specs) or any(count != 1 for _, count in self.groups):
-                raise ValueError("layer_slice requires singleton stage groups")
-            groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
-        return run_stack(self.layers, self._block, self.specs, groups, x,
+        return run_stack(self.layers, self._block, self.specs, self.groups if running is None else running, x,
                          train=self.train if train is None else train, decode=decode, kv_store=kv_store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
                          prior_bank=prior_bank, publishes=False)

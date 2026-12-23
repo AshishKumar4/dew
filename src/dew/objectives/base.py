@@ -89,7 +89,6 @@ if TYPE_CHECKING:
     from dew.interop.layouts import Unwritable
     from dew.interop.pretrained import Pretrained
     from dew.interop.releases import ReleasePlan
-    from dew.interop.saved_sources import SavedSource
     from dew.nn.autoencoders import AutoEncoder
     from dew.nn.backbones.decoder_stack import DecoderBank
     from dew.nn.categorical import TokenGate
@@ -913,11 +912,17 @@ class ReleasedTask(SavedTask, Protocol):
         None where it does."""
         ...
 
+
+@runtime_checkable
+class SourcedTask(SavedTask, Protocol):
+    """A saved task that names the bundle a run starts from its run's native release as, where that is not
+    its model's own (`dew.interop.pretrained.recorded_bundle`): a decision task's. Apart from publishing a
+    release (`ReleasedTask`), as a task may do either alone."""
+
     @classmethod
-    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> SavedSource[Pretrained]:
+    def source_kind(cls, run: SavedRun) -> type[Pretrained]:
         """The bundle a run that names `run`'s native release (`dew.inference.models.ReleasedRun`) starts
-        from, its model computing in `dtype` where given, which reads it (`Pretrained.from_saved`); refused
-        where its task has none."""
+        from, which reads it (`Pretrained.from_saved`); refused where its task has none."""
         ...
 
 

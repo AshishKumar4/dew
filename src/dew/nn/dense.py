@@ -32,20 +32,22 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.core import meta
 from flax.linen.dtypes import promote_dtype
 from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
 from dew._cache import INTERCEPTED
+from dew.mesh import vocabulary_held
 
 from .copies import read_narrow
 from .derivative_kinds import KernelGlue
 from .derivatives import Realization, Statement, bind, with_tangents_formed
 from .kernels import projections
-from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
+from .kernels.formats import PACKED_FORMATS, WORD_PACKED_FORMATS, Bf16Window, MxFp8Bank, NvFp4, TernaryWeights
 from .numerics import LowPrecision, refuse_recipe
 from .precision import accumulated, biased, exact_products, float32_dot_general
-from .sharding import contracted_alike, declared
+from .sharding import abstract, contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -67,6 +69,26 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     if module.has_variable(QUANTIZATION, name):
         return module.get_variable(QUANTIZATION, name)
     return make()
+
+
+def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype):
+    """`module`'s lookup table `name` of `shape`, read as `packed_matrix` reads a matrix: a parameter its
+    placement holds padded past its own rows (`dew.distributed.held_rows`, row 19475), its rows past them
+    addressed by no id, read as it is held, which Flax's check of a parameter's shape against its draw would
+    refuse; else the parameter `init` draws. The rows it holds are its own rounded up to the devices the
+    rules in context split its vocabulary over on the mesh in context (`dew.mesh.vocabulary_held`), the
+    shape its placement holds it in."""
+    def drawn():
+        if module.has_variable("params", name):
+            held = meta.unbox(module.get_variable("params", name))
+            if np.shape(held) != tuple(shape):
+                box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+                names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
+                if np.shape(held) == vocabulary_held(tuple(shape), names):
+                    return held
+        return module.param(name, init, shape, dtype)
+
+    return packed_matrix(module, name, drawn)
 
 
 def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
@@ -561,7 +583,9 @@ class Dense(_LinearEnvelope, nn.Dense):
             # `dot_general`'s: a float32 result, the run's recipe's, its bias stored fp32), once the format
             # admits its window (`Bf16Window.admitted`, as every reader of it asks).
             kernel = kernel.admitted().decoded()
-        if isinstance(kernel, PACKED_FORMATS):
+        if isinstance(kernel, MxFp8Bank):
+            kernel = kernel.admitted().decoded(self.dtype or jnp.bfloat16)
+        if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._packed(inputs, kernel, bias)
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
@@ -605,8 +629,10 @@ class Dense(_LinearEnvelope, nn.Dense):
             # Frozen, its scale too: the product differentiates in its scale (`ternary_weight_product`).
             frozen = dataclasses.replace(matrix, scale=jax.lax.stop_gradient(matrix.scale))
             summed = ternary_weight_product(rows, frozen, out_dtype=jnp.float32)
-        else:
+        elif isinstance(matrix, NvFp4):
             summed = nvfp4_product(rows, matrix, out_dtype=jnp.float32)
+        else:
+            raise TypeError(f"{self.name} received unsupported packed format {type(matrix).__name__}")
         if bias is not None and isinstance(matrix, Bf16Window):
             # A window's product as the layer's own (`_windowed`, whose bias is stored narrow): added to the
             # product rounded to the layer's dtype, as `_biased` adds it.
@@ -663,12 +689,15 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         if isinstance(matrix, Bf16Window) and _windowed(layer, depth, bias) and not takes_width(width):
             # A window's columns a launch tile takes no whole of run another route than its whole call's.
             return None
-        if not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
+        if isinstance(matrix, MxFp8Bank):
+            kernel = matrix.admitted().decoded(layer.dtype or jnp.bfloat16)
+        elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
             # The packed product of the columns' codes and scales (`columns`), each column's its own.
             kept = None if bias is None else columns(bias)
             return layer._packed(inputs, matrix.columns(spans), kept, width)
-        # A window the layer multiplies as its kernel (`_windowed`), decoded, as its whole call decodes it.
-        kernel = matrix.admitted().decoded()
+        else:
+            # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
+            kernel = matrix.admitted().decoded()
     elif INTERCEPTED.value or providing():
         # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
         stored = nn.meta.unbox(layer.get_variable("params", "kernel"))

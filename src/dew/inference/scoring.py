@@ -34,6 +34,7 @@ from typing import Protocol, runtime_checkable
 import jax
 
 from dew import _cache
+from dew._coordination import agreed
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, compiled_behind, normalized, settled
 from dew.inference.tasks import held
@@ -238,6 +239,11 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     def busy(self) -> bool:
         """Whether a request waits for a pass, or for the rest of its rows."""
         return bool(self._waiting.queue)
+
+    @property
+    def awaiting(self) -> bool:
+        """A pass waits for nothing but its requests."""
+        return False
 
     def submit(self, request: Request) -> Timed[Answer]:
         """Queue one request and return its future answer. The task lays it out here, so a request it
@@ -479,8 +485,13 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             if not isinstance(task, ModelScoring):
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
-            variables = stored_layers(task.model, variables)
-        self._served = (task, normalized(variables, self.variables, place=True))
+            variables = stored_layers(task.model, variables, lazily=True)
+
+        def placed() -> Variables:
+            return normalized(variables, self.variables, place=True)
+
+        # Over several processes each reloads together, or none does.
+        self._served = (task, agreed("reloaded weights", placed) if self.pooled else placed())
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:

@@ -278,15 +278,15 @@ def test_a_parquet_store_reads_each_footer_once_however_many_reads_count_its_row
 
 
 @pytest.mark.parametrize("read", ["streamed", "indexed"])
-def test_a_parquet_records_lists_of_numbers_are_handed_on_as_arrays_of_them(read):
-    """A Parquet record's list of numbers (a document's token ids) is handed on as one NumPy array of them in
-    its column's dtype (row 16800: each row was Arrow's Python list, a token at a time, which a loading
-    worker sent a number at a time and the pack turned back into an array), read by the stream and by
-    index alike; a list that holds a null, an absent list, a list of strings and a single value stay as
-    Arrow spells them in Python."""
+def test_a_parquet_records_values_are_arrows_python_values_which_a_step_extends(read):
+    """A Parquet record's values are Arrow's Python values of them (`pa.Table.to_pylist`'s), of the same
+    types, a list of numbers (a document's token ids) among them read off its buffer (row 16800) and a list
+    still, read by the stream and by index alike: a step adding an end to it (`row["tokens"] + [0]`)
+    extends it, where an array of them added the end to every number (row 19534); a list that holds a
+    null, an absent list, a list of strings and a single value as well."""
     from dew.data.compile import iterate
 
-    root = Store(f"memory://parquet-files-arrays-{read}")
+    root = Store(f"memory://parquet-files-values-{read}")
     table = pa.table({"tokens": pa.array([[3, 1, 4], [], [1, 5, 9, 2]], pa.list_(pa.int32())),
                       "scores": pa.array([[0.5], [1.5, 2.5], [3.5]], pa.list_(pa.float32())),
                       "gaps": pa.array([[1, None], [2], None], pa.list_(pa.int64())),
@@ -295,14 +295,32 @@ def test_a_parquet_records_lists_of_numbers_are_handed_on_as_arrays_of_them(read
     sink = pa.BufferOutputStream()
     pq.write_table(table, sink, row_group_size=2)
     root.child("part-00.parquet").write(sink.getvalue().to_pybytes())
-    rows = sorted(iterate(Pipeline(Files(root.url, format="parquet")), read=read), key=lambda row: row["id"])
-    arrays = [("tokens", 0), ("tokens", 1), ("tokens", 2), ("scores", 0), ("scores", 1), ("scores", 2),
-              ("gaps", 1)]
-    for at, (row, expected) in enumerate(zip(rows, table.to_pylist(), strict=True)):
-        for name, value in expected.items():
-            if (name, at) in arrays:
-                assert isinstance(row[name], np.ndarray), (name, at, row[name])
-                assert row[name].dtype == table.schema.field(name).type.value_type.to_pandas_dtype()
-                assert row[name].tolist() == value
-            else:
-                assert type(row[name]) is type(value) and row[name] == value, (name, at, row[name])
+
+    def ended(row):
+        return {**row, "ended": row["tokens"] + [0]}
+
+    rows = sorted(iterate(Pipeline(Files(root.url, format="parquet")).map(ended, identity="ended@1"),
+                          read=read), key=lambda row: row["id"])
+    expected = [{**row, "ended": [*row["tokens"], 0]} for row in table.to_pylist()]
+
+    def typed(value):
+        return [typed(each) for each in value] if isinstance(value, list) else (type(value), value)
+
+    assert [{name: typed(value) for name, value in row.items()} for row in rows] == [
+        {name: typed(value) for name, value in row.items()} for row in expected]
+
+
+def test_a_read_of_a_tables_row_copies_none_of_its_columns_whole():
+    """A row of a table its read gave chunk by chunk (an Arrow file's record batches, `_TableRows`) is read
+    off its chunk, its value Arrow's: no column of the table is copied whole to read it (row 19532: every
+    column's chunks were combined as the table opened, a copy of the whole piece to read one row)."""
+    from dew.data.sources.files import _TableRows
+
+    chunks = [pa.table({"tokens": pa.array([list(range(chunk, chunk + 512))] * 64, pa.list_(pa.int64())),
+                        "text": pa.array([f"document {chunk}-{row} " * 16 for row in range(64)])})
+              for chunk in range(8)]
+    table = pa.concat_tables(chunks)
+    before = pa.total_allocated_bytes()
+    rows = _TableRows(table)
+    assert rows[5 * 64 + 3] == table.slice(5 * 64 + 3, 1).to_pylist()[0]
+    assert pa.total_allocated_bytes() - before < table.nbytes // 8

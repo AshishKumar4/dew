@@ -270,6 +270,9 @@ class Row:
     ones its step writes (`Server._tables`)."""
     seat: int = 0
     """The row's place in its server's seating order: a full pool preempts the row seated last first."""
+    slot: int = -1
+    """The slot the row is seated in, which a server moves it down from as rows below it end
+    (`Server._compacted`)."""
     cut: int | None = None
     """The tokens its next piece holds at most where its devices have room for no more as this step is sized
     (`Server._sized`); None where the server's `chunk` alone bounds it, as at every later step until its own
@@ -278,24 +281,14 @@ class Row:
     """What the waiting row reads from the server's prefix store of its prompt (`PagedRows.fetch_ahead`);
     None before that is looked up, and once it is seated."""
 
-    @property
-    def computing(self) -> bool:
-        """Whether its pages are named under a key some program is still computing."""
-        return self.unkeyed and isinstance(self.seed, Settled) and not self.seed.is_ready()
-
-    def named(self) -> None:
-        """Have the row's prefix pages named, as it is seated or its prefix is looked for in a store. Where
-        its request's key names them too, `salt` takes the key's bits, or, while a program is still computing
-        them, bits no other row has: it shares no prefix then, and the host waits for no key (row 19533: a
-        submit read one, and waited out its program)."""
-        if self.unkeyed:
-            if self.computing:
-                # No store holds pages of that name either.
-                bits, self.fetch = secrets.token_bytes(16), Fetch()
-            else:
-                bits = np.asarray(self.seed).tobytes()
-            self.salt = hashlib.blake2b(self.salt + bits, digest_size=16).digest()
+    def named(self) -> bool:
+        """Whether the row's prefix pages have their names. Where its request's key names them too, `salt`
+        takes the key's bits once they are there; while a program is still computing them the pages have none,
+        and the host waits for no key (row 19533: a submit read one, and waited out its program)."""
+        if self.unkeyed and not (isinstance(self.seed, Settled) and not self.seed.is_ready()):
+            self.salt = hashlib.blake2b(self.salt + np.asarray(self.seed).tobytes(), digest_size=16).digest()
             self.unkeyed = False
+        return not self.unkeyed
 
     def streamed(self) -> None:
         """Its tokens so far to its ticket's readers (`Ticket.tokens`): a request's first continuation's,
@@ -489,6 +482,15 @@ class PagedRows:
         """The pages that hold a row's first `slots` slots."""
         return -(-slots // self.pages[0].size)
 
+    def wanted(self, short: int, held: int | None = None) -> int:
+        """The pages a group's part of a growing pool holds to take on `short` more than `held`, its own where
+        None: doubled until it does, so a pool grows a handful of times over a server's life, at most its most
+        (`most`)."""
+        held = wanted = self.pages[0].count if held is None else held
+        while wanted < held + short and wanted < self.most:
+            wanted *= 2
+        return min(wanted, self.most)
+
     def grow(self, row: Row) -> bool:
         """Give `row` the pages its next call's writes reach (`Row.due`), whether its group's part had them;
         it holds as many as it did where not."""
@@ -507,10 +509,9 @@ class PagedRows:
             if row.fetch is None:
                 if len(reading) >= self.width * len(self.pages):
                     return
-                if row.computing:
+                if not row.named():
                     # Its key may be there by its turn (`seat`).
                     continue
-                row.named()
                 part = self.pages[0]
                 digests = part.names(row.prompt, part.whole(len(row.prompt) - 1), row.salt)
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
@@ -538,30 +539,33 @@ class PagedRows:
         for row in list(queue):
             if all(taken[group] >= len(slots) for group, slots in enumerate(free)):
                 break
-            if self.pages[0].prefix_cache:
-                row.named()
-            if any(part.waits(row.prompt, row.salt) for part in self.pages):
+            named = not self.pages[0].prefix_cache or row.named()
+            # One seated before its key is there takes bits no other row has, and shares no prefix.
+            salt = row.salt if named else secrets.token_bytes(16)
+            if any(part.waits(row.prompt, salt) for part in self.pages):
                 # Another row writes this prompt's next page in a later step: it reads it once written.
                 continue
-            looked = self.pages[0].store is None or (row.fetch is not None and row.fetch.ready)
+            looked = (not named or self.pages[0].store is None
+                      or (row.fetch is not None and row.fetch.ready))
             if not looked and not row.ticket.cancelled():
                 reading += 1
                 if len(seated) + reading >= sum(map(len, free)):
                     break
                 continue
             open_groups = sorted((group for group, slots in enumerate(free) if taken[group] < len(slots)),
-                                 key=lambda group: (len(self.pages[group].shared(row.prompt, row.salt)),
+                                 key=lambda group: (len(self.pages[group].shared(row.prompt, salt)),
                                                     self.pages[group].available), reverse=True)
             # Its prompt and what the call that admits it writes past it, to its footprint (`Row.most`); its
             # later draws' pages as it reaches them (`grow`).
             total = min(row.most, len(row.prompt) + self.ahead)
             for group in open_groups:
                 part = self.pages[group]
-                held = len(part.shared(row.prompt, row.salt)) * part.size
+                held = len(part.shared(row.prompt, salt)) * part.size
                 whole = (not self.apart and taken[group] < room[group]
                          and (self.chunk is None or len(row.prompt) - held <= self.chunk))
-                reserved = part.reserve(row.prompt, total, row.salt, whole=whole)
+                reserved = part.reserve(row.prompt, total, salt, whole=whole)
                 if reserved is not None:
+                    row.salt, row.unkeyed = salt, False
                     row.pages, row.prefilled, entry, row.writing = reserved
                     row.held = row.due = row.prefilled
                     row.restore = None if entry is None else group * self.states + entry

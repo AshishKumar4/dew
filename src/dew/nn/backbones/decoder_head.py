@@ -140,7 +140,9 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
     # (`dew.nn.precision.head_product`, the chunked loss's arithmetic).
     width = decoder.logits_width
     if decoder.tie_embeddings:
-        table = decoder.embed_tokens.embedding
+        # The table as the product reads it: a table held as its rows' codes decoded there
+        # (`TokenEmbedding.contracted`).
+        table = decoder.embed_tokens.contracted()
         # The product's operands the model's compute dtype's, whatever the states arrive in (a loop's wide
         # final states), as the untied head's and the output table's (`head_table`) take them.
         compute = x.dtype if decoder.dtype is None else decoder.dtype
@@ -270,7 +272,7 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
     `logits_from_hidden`'s scale, bias, softcap, precision and compute dtype, a checkpoint's quantizer of its
     input, and `project_out` before it past an embedding's own width (`Projection`)."""
     width = decoder.logits_width
-    matrix = decoder.embed_tokens.embedding if decoder.tie_embeddings else decoder.applied_kernel("lm_head")
+    matrix = decoder.embed_tokens.held() if decoder.tie_embeddings else decoder.applied_kernel("lm_head")
     stored = matrix.shape[0 if decoder.tie_embeddings else 1]
     projection = None if decoder.embedding_features is None else Projection(
         decoder.applied_kernel("project_out"), decoder.precision, compute=decoder.dtype,

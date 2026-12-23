@@ -457,7 +457,7 @@ class NativeRolloutServer:
     def _served(self, server: Server, version: int) -> None:
         """Serve `server`, its weights at `version`, refused where its draws would end on a criterion no
         draw's policy names or would draw a model that reads the run's progress at the run's end."""
-        ending, sampling = server.stopping.ending, server.sampling
+        ending, sampling = server.programs.stopping.ending, server.sampling
         eos = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)]
         strings = [criterion for criterion in ending if isinstance(criterion, StopStrings)]
         ids = {token for criterion in eos for token in np.asarray(criterion.eos).reshape(-1).tolist()}
@@ -636,8 +636,12 @@ class NativeRolloutServer:
             if any(each["busy"] for each in words):
                 # Its outcome agreed before any process reads the next round: a step that fails on one
                 # process fails on every one (`agreed`'s PeerFailure), each failing its own server.
+                def stepped() -> None:
+                    server.step()
+                    server.wait_for_reads()
+
                 try:
-                    agreed("rollout step", server.step)
+                    agreed("rollout step", stepped)
                 except BaseException as failure:
                     self._failure = failure
                     server.fail(failure)

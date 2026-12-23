@@ -539,7 +539,8 @@ def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_name
     with (jax.set_mesh(jax.sharding.Mesh(jax.devices()[:1], ("launch",))),
           launch_names.launching(launch, bound, 1)):
         run = launch_names.named("priced_kernel")
-    assert priced == [run] and launch_names.kernel_identity(run) is not None
+    assert priced != [run] and launch_names.kernel_identity(run) is not None
+    assert launch_names.kernel_identity(priced[0]) is not None
 
 
 def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
@@ -597,14 +598,22 @@ def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_a
                         if eqn.primitive in programs.NATIVE_KERNELS]
             return prov, final
 
-    prov_p, final_p = renamed_hooked()
+    with jax.default_matmul_precision("default"):
+        prov_p, final_p = renamed_hooked()
+    with jax.default_matmul_precision("default"), _cache.ALGEBRA(_cache.Passes(checked=True)):
+        prov_checked, final_checked = renamed_hooked()
+    assert (prov_checked, final_checked) == (prov_p, final_p)
+    with jax.default_matmul_precision("highest"):
+        prov_hi, final_hi = renamed_hooked()
     tok = opaque.set(object())
     try:
         prov_u, final_u = renamed_hooked()
     finally:
         opaque.reset(tok)
-    assert prov_u != prov_p and final_u != final_p
+    assert len({prov_p, prov_hi, prov_u}) == 3 and len({final_p, final_hi, final_u}) == 3
     assert launch_names.kernel_identity(final_p) is not None
+    assert launch_names.kernel_identity(final_hi) is not None
+    assert launch_names.kernel_identity(final_p) != launch_names.kernel_identity(final_hi)
     assert launch_names.kernel_identity(final_u) is None
     with refusals._GUARD:
         assert not kernel_names.launched(final_u)

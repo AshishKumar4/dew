@@ -19,7 +19,9 @@ from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew.batch import Variables
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import placed_bytes
+from dew.distributed.regions import moved
 from dew.inference.serving_kernel import (
     Admission,
     Dense,
@@ -29,9 +31,10 @@ from dew.inference.serving_kernel import (
     apart_program,
     narrow_shapes,
 )
-from dew.inference.serving_moves import moved, on_mesh, row_groups
+from dew.inference.serving_moves import on_mesh, row_groups
 from dew.inference.serving_rows import PagedRows, Rows
 from dew.mesh import batch_axes
+from dew.nn.kernels.options import shapes_of
 from dew.nn.progress import Progress
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling.strategies import DecoderState
@@ -40,7 +43,8 @@ from dew.sampling.strategies import DecoderState
 class PrefillMesh:
     """The mesh a server prefills on, its program there and its copy of the weights."""
 
-    def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables) -> None:
+    def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables,
+                 tables: HeldRows = NO_TABLES) -> None:
         spans = {device.process_index for device in mesh.devices.flat}
         if spans != ({jax.process_index()} if decoding is None else
                      {device.process_index for device in decoding.devices.flat}):
@@ -48,7 +52,9 @@ class PrefillMesh:
             # processes take together only where the server's mesh spans them all.
             raise ValueError("a server prefills on a mesh over the processes its own mesh spans; place its "
                              "weights over the same processes as prefill_mesh")
-        self.mesh = mesh
+        self.mesh, self.tables = mesh, tables
+        """`tables`: the host tables the server holds, padded or not (`HeldRows`, row 19475), which the
+        mesh holds at its own multiple of their rows (`on_mesh`)."""
         self.program = Dispatched(apart_program(), varying=Dispatched.APART)
         self.variables = self.copied(variables)
         self._narrow: dict[tuple[int, int], tuple] = {}
@@ -60,8 +66,9 @@ class PrefillMesh:
         return NamedSharding(self.mesh, P())
 
     def copied(self, variables: Variables) -> Variables:
-        """A copy of a server's `variables` on the mesh."""
-        return on_mesh(variables, self.mesh)
+        """A copy of a server's `variables` on the mesh, each host table at the mesh's multiple of its rows
+        (`on_mesh`)."""
+        return on_mesh(variables, self.mesh, self.tables)
 
     def lending(self, model: nn.Module, weights: Variables, rows: Rows, slots: int, count: int
                 ) -> tuple[int, int | None, tuple | None]:
@@ -95,7 +102,9 @@ class PrefillMesh:
         placement = dataclasses.replace(
             placement, groups=row_groups(self.mesh) if split else 1, continuing=piece.continues, mixed=False,
             width=None, reach=None, alone=False)
-        return (model, self.variables, pad_id, placement, piece.slots,
+        # A compile behind the steps holds no weight a release would free (row 19583).
+        weights = shapes_of(self.variables) if shapes else self.variables
+        return (model, weights, pad_id, placement, piece.slots,
                 place(admission, phase="an admission to the prefill mesh"), progress,
                 None if lent is None else place(lent, phase="rows to the prefill mesh"))
 

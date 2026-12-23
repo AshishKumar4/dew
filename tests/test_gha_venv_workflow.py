@@ -1,13 +1,17 @@
 """GitHub Actions prebuilt Python venv cache tests (`.github/workflows/train-gha.yml`): cold miss,
 exact same-root editable refresh, relocated-workspace rebuild, and mixed hit/miss shard behavior."""
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
+import zstandard
+from tool_support import load
 
 ROOT = Path(__file__).parents[1]
 
@@ -104,3 +108,121 @@ def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
         "followed",
         "fixtures:fetch --absent",
     ]
+
+
+def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
+    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those each
+    shard added and its algebra's derivations, not a host's own readings nor a program a killed test left cut
+    short; past their size they lose first what no shard has read or written for longest: a program an older
+    train compiled and this one read outlives a later one nobody read."""
+    compiled = load("compiled", "tools/armada")
+    kept, day = tmp_path / "kept", 86_400 * 10**9
+
+    def written(root: Path, **files: bytes) -> None:
+        for name, content in files.items():
+            path = root / "python3.12" / name.replace("__", "/").replace("_", "-")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def held() -> set[str]:
+        minor = kept / "python3.12"
+        return {path.relative_to(minor).as_posix() for path in minor.rglob("*") if path.is_file()}
+
+    program = bytes(range(256))
+    as_jax_writes = zstandard.compress(program)
+    written(kept, read_cache=program, unread_cache=program)
+    for age, name in enumerate(("read", "unread"), 1):
+        os.utime(kept / f"python3.12/{name}-cache", ns=(age * day, age * day))
+    archives = []
+    for number, added in enumerate(({"first_cache": as_jax_writes, "dew_links__host": b"host"},
+                                    {"second_cache": as_jax_writes, "dew_derived__form": b"form",
+                                     "killed_cache": as_jax_writes[:-8]})):
+        shard, work = tmp_path / f"shard-{number}", tmp_path / f"work-{number}"
+        work.mkdir()
+        compiled.lay(kept, shard, work / "held.json")
+        written(shard, **added)
+        read = shard / "python3.12/read-cache"
+        assert zstandard.decompress(read.read_bytes()) == program
+        os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
+        for code in (1, 0):  # A red task's shard leaves nothing.
+            laid(work, {"verdicts/shard.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
+            compiled.pack(shard, work / "held.json", work / "compiled.tar", work / "verdicts")
+            assert (work / "compiled.tar").exists() is (code == 0)
+        archives.append(work / "compiled.tar")
+    whole = 4 * len(program) + len(b"form")
+    assert compiled.join(kept, archives, whole) == whole
+    assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
+    assert (kept / "python3.12/first-cache").read_bytes() == program
+    assert compiled.join(kept, [], whole - 1) == whole - len(program)
+    assert held() == {"read-cache", "first-cache", "second-cache", "dew-derived/form"}
+
+
+GH = """#!{python}
+import json, pathlib, sys
+world, words = json.loads(pathlib.Path({world!r}).read_text()), sys.argv[1:]
+if words[:2] == ["run", "download"]:
+    nonce = words[6].removeprefix("gha-receipt-")
+    receipt = {{"sha": world["receipts"][words[2]], "nonce": nonce, "gate": "shards"}}
+    pathlib.Path(words[8], "receipt.json").write_text(json.dumps(receipt))
+elif "DELETE" in words:
+    with open({deleted!r}, "a") as log:
+        print(words[-1].rpartition("/")[2], file=log)
+else:
+    path, _, query = words[1].removeprefix("repos/o/dew/").partition("?")
+    answer = world[path]
+    if key := dict(each.split("=") for each in query.split("&")).get("key"):
+        answer = {{"actions_caches": [each for each in answer if each["key"].startswith(key)]}}
+    print(json.dumps([answer] if "--slurp" in words else answer))
+"""
+
+
+def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_landings(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A landed commit's programs are taken from the run whose receipt names it whole, never from one that
+    only bears its title: another branch's workflow, another account's, a stopped one, another commit's of
+    the same first nine digits (row 19604). Once kept they replace their class's caches of earlier landings
+    and never a later landing's, after which an older one's job adds nothing (row 19605)."""
+    compiled, world, deleted = load("compiled", "tools/armada"), tmp_path / "world.json", tmp_path / "deleted"
+    landed, first, second, later = "abcdef012" + "3" * 31, "1" * 40, "2" * 40, "4" * 40
+    title = f"train-gha shards {landed[:9]}-shards-"
+    ours = {"head_branch": "main", "conclusion": "success", "actor": {"login": "o"}}
+    runs = [{**ours, "head_branch": "ci/x"}, {**ours, "actor": {"login": "p"}},
+            {**ours, "conclusion": "cancelled"}, ours, {**ours, "conclusion": "failure"}]
+    kept = {1: f"compiled-A-1-{second}", 2: f"compiled-A-1-{first}", 3: f"compiled-A-17-{first}",
+            4: f"compiled-B-{later}", 5: f"compiled-B-{first}"}
+
+    def told(caches: dict[int, str]) -> None:
+        world.write_text(json.dumps({
+            "actions/workflows/train-gha.yml/runs": {"workflow_runs": [
+                {**ours, "id": 9, "display_title": "x"},
+                *({**run, "id": number, "display_title": f"{title}{number}"}
+                  for number, run in enumerate(runs))]},
+            "receipts": {**dict.fromkeys("012", landed), "3": landed[:9] + "9" * 31, "4": landed},
+            "actions/runs/4/artifacts": {"artifacts": [{"name": name} for name in (
+                "compiled-A-1-0", "compiled-A-1-7", "compiled-B-3", "gha-receipt-x")]},
+            "actions/caches": [{"id": number, "key": key} for number, key in caches.items()],
+            **{f"compare/{each}...{landed}": {"status": stands} for each, stands in (
+                (first, "ahead"), (second, "ahead"), (landed, "identical"), (later, "behind"))}}))
+
+    def said(*words: str) -> list[str]:
+        compiled.main(words)
+        return capsys.readouterr().out.split("\n")[:-1]
+
+    (tmp_path / "gh").write_text(GH.format(python=sys.executable, world=str(world), deleted=str(deleted)))
+    (tmp_path / "gh").chmod(0o755)
+    for name, value in (("PATH", f"{tmp_path}:{os.environ['PATH']}"), ("GITHUB_REPOSITORY", "o/dew"),
+                        ("GITHUB_REPOSITORY_OWNER", "o"), ("GITHUB_SHA", landed), ("GITHUB_REF", "main")):
+        monkeypatch.setenv(name, value)
+    told(kept)
+    assert said("find") == ["run=4", 'classes=["A-1", "B"]']
+    assert [said("superseded", each) for each in ("A-1", "B", "C")] == [
+        ["superseded=false"], ["superseded=true"], ["superseded=false"]]
+    said("replace", "A-1")
+    assert not deleted.exists()
+    told({**kept, 6: f"compiled-A-1-{landed}", 7: f"compiled-B-{landed}"})
+    said("replace", "A-1")
+    said("replace", "B")
+    assert deleted.read_text().split() == ["1", "2", "5"]
+    runs[4] = {**ours, "conclusion": "cancelled"}
+    told(kept)
+    assert said("find") == ["run=", "classes=[]"]

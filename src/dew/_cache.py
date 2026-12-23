@@ -1034,7 +1034,7 @@ def _named_states() -> Iterator[tuple[str, _TraceState]]:
 
     yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
                 if context not in RECORDING)
-    yield from ((name, state) for name, state in config.config._value_holders.items()
+    yield from ((name, state) for name, state in list(config.config._value_holders.items())
                 if isinstance(state, config.State) and name not in UNCACHED)
 
 
@@ -1104,7 +1104,7 @@ def carried() -> Carried:
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
 OUTSIDE_LAUNCH: set[contextvars.ContextVar] = set()
 """Outer trace state that neither a kernel's portable price (`OUTSIDE_PRICING`) nor its in-process held
-trace (`options.launch_context`) reads (such as `sharding.STORING` and serving `kv_cache` reach/staging)."""
+trace (`options.launch_context`) reads (such as parameter storage and serving `kv_cache` reach/staging)."""
 
 
 def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Variable:

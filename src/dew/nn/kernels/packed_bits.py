@@ -14,12 +14,14 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 
 from dew.nn.kernels import generation, launches
-from dew.nn.kernels.templates import outputs
+from dew.nn.kernels.templates import outputs, resources
 
 QUERIES = 64
 """The queries a program packs."""
 WORDS = 8
 """The words a program packs for each of its queries, 32 keys each."""
+PACK_WARPS = 4
+"""Warps per CTA for `packed_bits` and `packed_slot_bits`."""
 
 
 def _doc_word_block_spans(
@@ -59,6 +61,42 @@ def _doc_word_block_spans(
     return first_blk, last_blk, overlap.astype(jnp.int8)
 
 
+def _resident_splits(rows: int, num_q_tiles: int, num_w_blocks: int, *,
+                     interpret: bool = False) -> tuple[int, bool]:
+    """Derive word-block grid parallelism `(splits, direct_blocks)` from usable CTA residency on the active
+    GPU target (`row 19554`): when the full `(rows, num_w_blocks, num_q_tiles)` grid fits within two resident
+    waves of `PACK_WARPS`-warp CTAs, launch one CTA per word block with no separate zero-fill kernel; at
+    longer horizons, launch enough splits to saturate full CTA residency over document-local spans."""
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    processors = target.multiprocessors or 1
+    resident = max(1, resources.thread_programs(target, PACK_WARPS * target.multiprocessor.warp_threads, 0))
+    target_ctas = processors * resident
+    if rows * num_w_blocks * num_q_tiles <= 2 * target_ctas:
+        return num_w_blocks, True
+    splits = min(num_w_blocks, max(1, pl.cdiv(target_ctas, max(1, rows * num_q_tiles))))
+    return splits, splits == num_w_blocks
+
+
+def _packed_bits_operands(selection, entry_i32, own, documents, words: int, rows: int, queries: int,
+                          num_q_tiles: int, num_w_blocks: int, *, interpret: bool = False
+                          ) -> tuple[tuple, dict[int, int], tuple[int, int, int], int, bool]:
+    """Assemble `(operands, aliases, grid, splits, direct_blocks)` for `packed_bits`."""
+    own_op = () if own is None else (own.astype(jnp.int32),)
+    if documents is None:
+        return (selection, entry_i32, *own_op), {}, (rows, num_w_blocks, num_q_tiles), num_w_blocks, True
+    q_ids, k_ids = (ids.astype(jnp.int32) for ids in documents)
+    first_blk, last_blk, overlap_i8 = _doc_word_block_spans(q_ids, k_ids, num_q_tiles, num_w_blocks)
+    splits, direct_blocks = _resident_splits(rows, num_q_tiles, num_w_blocks, interpret=interpret)
+    if direct_blocks:
+        operands = (selection, entry_i32, *own_op, q_ids, k_ids, overlap_i8)
+        aliases: dict[int, int] = {}
+    else:
+        out_init = launches.filled((rows, words, queries), jnp.int32, selection, rows=0)
+        operands = (selection, entry_i32, *own_op, q_ids, k_ids, first_blk, last_blk, overlap_i8, out_init)
+        aliases = {len(operands) - 1: 0}
+    return operands, aliases, (rows, splits, num_q_tiles), splits, direct_blocks
+
+
 def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = False):
     """The words `[B, W, Q]` (int32, bit `b` of word `w` key `32 w + b`) of a selection `chosen` `[B, Q, T]`:
     key `k`'s bit its entry's choice (`entry` `[B, 32 W]`, outside `[0, T)` none), or within its query's own
@@ -70,27 +108,17 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
     entry_i32 = entry.astype(jnp.int32)
     if words == 0 or queries == 0 or rows == 0:
         return jnp.zeros((rows, words, queries), jnp.int32)
-    num_w_blocks = pl.cdiv(words, WORDS)
-    num_q_tiles = pl.cdiv(queries, QUERIES)
-    own_op = () if own is None else (own.astype(jnp.int32),)
-    if documents is not None:
-        q_ids, k_ids = (ids.astype(jnp.int32) for ids in documents)
-        first_blk, last_blk, overlap_i8 = _doc_word_block_spans(q_ids, k_ids, num_q_tiles, num_w_blocks)
-        processors = generation.gpu_target().multiprocessors or 1
-        splits = min(num_w_blocks, max(1, processors // max(1, rows * num_q_tiles)))
-        out_init = launches.filled((rows, words, queries), jnp.int32, selection, rows=0)
-        operands = (selection, entry_i32, *own_op, q_ids, k_ids, first_blk, last_blk, overlap_i8, out_init)
-        aliases = {len(operands) - 1: 0}
-        grid = (rows, splits, num_q_tiles)
-    else:
-        splits = num_w_blocks
-        operands = (selection, entry_i32, *own_op)
-        aliases = {}
-        grid = (rows, num_w_blocks, num_q_tiles)
+    num_w_blocks, num_q_tiles = pl.cdiv(words, WORDS), pl.cdiv(queries, QUERIES)
+    operands, aliases, grid, splits, direct_blocks = _packed_bits_operands(
+        selection, entry_i32, own, documents, words, rows, queries, num_q_tiles, num_w_blocks,
+        interpret=interpret)
 
     def kernel(chosen_ref, entry_ref, *refs):
         own_ref, *rest = (None, *refs) if own is None else refs
-        if documents is not None:
+        if documents is not None and direct_blocks:
+            qid_ref, kid_ref, ov_ref, out_ref = rest
+            first_blk_ref = last_blk_ref = None
+        elif documents is not None:
             qid_ref, kid_ref, first_blk_ref, last_blk_ref, ov_ref, _aliased_ref, out_ref = rest
         else:
             qid_ref = kid_ref = first_blk_ref = last_blk_ref = ov_ref = None
@@ -102,6 +130,12 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
             triton.load(own_ref.at[row, query, end], mask=held, other=0)[:, None] for end in (0, 1))
         own_id = (triton.load(qid_ref.at[row, query], mask=held, other=0)[:, None]
                   if qid_ref is not None else None)
+
+        def store_block(block, packed):
+            word = block * WORDS + jnp.arange(WORDS)
+            within = word < words
+            triton.store(out_ref.at[row, word[:, None], query[None, :]], packed.T,
+                         mask=within[:, None] & held[None, :])
 
         def pack_block(block):
             word = block * WORDS + jnp.arange(WORDS)
@@ -127,10 +161,16 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
                 return packed | jnp.where(seen, jnp.left_shift(jnp.int32(1), bit), 0)
 
             packed = jax.lax.fori_loop(0, 32, bit_body, jnp.zeros((QUERIES, WORDS), jnp.int32))
-            triton.store(out_ref.at[row, word[:, None], query[None, :]], packed.T,
-                         mask=within[:, None] & held[None, :])
+            store_block(block, packed)
 
-        if documents is not None:
+        if documents is not None and direct_blocks:
+            assert ov_ref is not None
+            jax.lax.cond(
+                ov_ref[row, tile, prog_b] != 0,
+                lambda: pack_block(prog_b),
+                lambda: store_block(prog_b, jnp.zeros((QUERIES, WORDS), jnp.int32)),
+            )
+        elif documents is not None:
             assert first_blk_ref is not None and last_blk_ref is not None and ov_ref is not None
             lo_blk = first_blk_ref[row, tile] + prog_b
             hi_blk = last_blk_ref[row, tile]
@@ -149,7 +189,7 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
         kernel, name="packed_bits", grid=grid,
         out_shape=outputs.output(jnp.int32, outputs.axis(selection, 0), words, outputs.axis(selection, 1)),
         input_output_aliases=aliases, interpret=interpret,
-        compiler_params=triton.CompilerParams(num_warps=4, num_stages=1),
+        compiler_params=triton.CompilerParams(num_warps=PACK_WARPS, num_stages=1),
         cost_estimate=pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=moved))(*operands)
 
 

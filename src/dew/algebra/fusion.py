@@ -101,18 +101,20 @@ class Region(NamedTuple):
 
 
 def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
-                  settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
+                  settled: frozenset[jcore.Var] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
     from dew.algebra import hooked, leaves, recognize, region_names, statistics, xla_dots
     from dew.nn.kernels import launches
 
-    settled = shards.settled_vars(jaxpr, settled)
+    settled = shards.settled_vars(jaxpr) if settled is None else settled
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
-        maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
-        return _spliced(jaxpr, maps, _base=choice_context(_base), settled=settled) if maps else jaxpr
+        index = Index(jaxpr) if mapped else None
+        maps = leaves.leaf_maps(index, set()) if index is not None else []
+        return _spliced(jaxpr, maps, _base=choice_context(_base), settled=settled,
+                        index=index) if maps else jaxpr
     base = choice_context(_base)
     index = Index(jaxpr)
     eligible_products, front = eligible(index, _base=base)
@@ -137,7 +139,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     held.update(place for region in maps for place in region.places)
     kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
     return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base,
-                    settled=settled)
+                    settled=settled, index=index)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -162,7 +164,7 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
-                    settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
+                    settled: frozenset[jcore.Var] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each bound launch and each Algebra span a product region the pass takes reaches across
     opened in place (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`),
     which would leave its span declaring its statement no more; `jaxpr` itself where it holds neither a
@@ -171,7 +173,8 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 
     if not recognize.binds_any(jaxpr, (*PRODUCTS, derivative_kinds.marked_call_p)):
         return jaxpr
-    return _opened_where_fused(jaxpr, choice_context(_base), shards.settled_vars(jaxpr, settled))
+    known = shards.settled_vars(jaxpr) if settled is None else settled
+    return _opened_where_fused(jaxpr, choice_context(_base), known)
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
@@ -198,7 +201,8 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
     trial, owned = _canonical(*_opened(jaxpr, meanings), launches)
     if not any(product_form(equation) for equation in trial.eqns):
         return jaxpr
-    settled = shards.settled_vars(trial, settled)
+    if settled:
+        settled = shards.settled_vars(trial, settled)
     index = Index(trial)
     products, _ = eligible(index, _base=base)
     opened = set().union(*owned.values())
@@ -704,19 +708,14 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
-    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
-    Layer planning uses the same claims for its report rather than recognizing those calls twice."""
-    front = _front(index, choice_context(_base))
-    return tuple(_outside(index, {place for region in front for place in region.places})), front
-
-
-def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
-    """The attention and recurrence regions `recognize` writes as Dew's calls in `index`'s body, weighed
-    before its product regions (`fused_program`)."""
+    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others: the
+    regions `recognize` writes as Dew's calls, weighed before the products. Layer planning uses the same
+    claims for its report rather than recognizing those calls twice."""
     from dew.algebra import recognize
 
-    families = (*recognize.ATTENTION, *recognize.RECURRENCES)
-    return recognize.recognized(index.jaxpr, index, families, _base=base)
+    front = recognize.recognized(index.jaxpr, index, (*recognize.ATTENTION, *recognize.RECURRENCES),
+                                 _base=choice_context(_base))
+    return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
 def _outside(index: Index, held: set[int]) -> Iterator[Region]:
@@ -1062,7 +1061,8 @@ class Written(NamedTuple):
     """A region's equations (their places) replaced by one nested program of `call` over its `inputs`, making
     its `outputs`, written at place `at` (`_spliced`); `key` its identity, which its written program is held
     by (`_traced`): every value `call`'s trace reads of the region, its structure and the values of the
-    constants it closes over, and which call it is; `settled` the places among `inputs` stated settled."""
+    constants it closes over, and which call it is; `settled` the places among `inputs` stated settled;
+    `aliased` input variables overwritten in place whose other readers must precede this region."""
 
     places: tuple[int, ...]
     inputs: tuple[jcore.Var, ...]
@@ -1071,6 +1071,7 @@ class Written(NamedTuple):
     call: Callable
     key: Hashable
     settled: tuple[int, ...] = ()
+    aliased: tuple[jcore.Var, ...] = ()
 
 
 def _with_settled(region: Written, settled: frozenset[jcore.Var]) -> Written:
@@ -2472,27 +2473,24 @@ def _unwritten(region: Written, trace: _Trace) -> None:
 def _spliced(jaxpr: jcore.Jaxpr, regions: Sequence[Written], *,
              kept: Mapping[int, jcore.JaxprEqn] | None = None,
              _base: tuple[Hashable, Hashable] | None = None,
-             settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
-    """`jaxpr` with each of `regions`' equations replaced by one nested program of its call over its inputs
-    (`_traced`), its outputs the very values the region made, written at its place; each equation it keeps
-    at a place of `kept` kept as that one (`region_names.declined`'s, named anew)."""
-    placed = [_with_settled(region, settled) for region in regions]
+             settled: frozenset[jcore.Var] = frozenset(),
+             index: Index | None = None) -> jcore.Jaxpr:
+    """`jaxpr` with each of `regions`' equations replaced by its nested program (`_traced`), topologically
+    ordered once (`program.plan_splice`) preserving data, effect, and in-place alias anti-dependencies."""
+    from dew.algebra.program import plan_splice, splice_order
+
+    placed, order = plan_splice(jaxpr, [_with_settled(region, settled) for region in regions], index=index)
     traces = [(region, trace) for region in placed if (trace := _traced(region, _base=_base)) is not None]
     kept = kept or {}
-    if not traces and not kept:
-        # No region written: the program itself, whose identity JAX shares its lowering by.
-        return jaxpr
-    removed = {place for region, _ in traces for place in region.places}
-    written: dict[int, list[jcore.JaxprEqn]] = {}
-    for region, (equation, invars, *_) in traces:
-        renamed = dict(zip(invars, region.inputs, strict=True))
-        written.setdefault(region.at, []).append(equation.replace(
-            invars=[renamed.get(var, var) if isinstance(var, jcore.Var) else var for var in equation.invars],
-            outvars=list(region.outputs)))
-    equations = []
-    for place, equation in enumerate(jaxpr.eqns):
-        equations.extend(written.get(place, []))
-        if place not in removed:
-            equations.append(kept.get(place, equation))
-    equations.extend(written.get(len(jaxpr.eqns), []))
-    return with_equations(jaxpr, equations)
+    if not traces:
+        return with_equations(jaxpr, [kept.get(i, eq) for i, eq in enumerate(jaxpr.eqns)]) if kept else jaxpr
+    if len(traces) != len(placed):
+        order, _ = splice_order(jaxpr, [region for region, _ in traces], index=index)
+        assert order is not None
+    spliced_eqns = [
+        eq.replace(invars=[rm.get(v, v) if isinstance(v, jcore.Var) else v for v in eq.invars],
+                   outvars=list(region.outputs))
+        for region, (eq, invars, *_) in traces for rm in (dict(zip(invars, region.inputs, strict=True)),)
+    ]
+    return with_equations(jaxpr, [spliced_eqns[slot] if is_r else kept.get(slot, jaxpr.eqns[slot])
+                                  for is_r, slot in order])

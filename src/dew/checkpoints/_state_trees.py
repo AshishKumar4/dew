@@ -23,6 +23,7 @@ import orbax.checkpoint as ocp
 from dew import _records
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
+from dew.distributed.held_rows import HeldRows
 from dew.nn.kernels import options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
@@ -267,6 +268,24 @@ def _from_delta_planes(planes, live, encoding: str = "xor"):
     else:
         raise ValueError(f"unknown checkpoint delta encoding: {encoding!r}")
     return bits.view(live.dtype)
+
+
+def _refuse_reshaped(template, stored, where: str) -> None:
+    """Refuse the leaves of `template` that `stored` (Orbax's metadata) holds in another shape, by their
+    names, each host table the read in context names (`HeldRows.read`: its own rows, a step's record of them
+    among them) compared at its own rows, which a read pads or cuts the zero rows past (Orbax's
+    `global_shape`); a key is stored as its key data."""
+    rows = HeldRows.read()
+    held = ocp.tree.to_flat_dict(stored)
+    wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"
+             for name, want in ocp.tree.to_flat_dict(template).items()
+             if name in held and not jnp.issubdtype(want.dtype, jax.dtypes.prng_key)
+             and rows.own_shape(tuple(map(str, name)), held[name].shape)
+             != rows.own_shape(tuple(map(str, name)), want.shape)]
+    if wrong:
+        raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
+                         f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "
+                         f"the shapes it was written with.")
 
 
 @functools.partial(program, static_argnums=(2, 3))

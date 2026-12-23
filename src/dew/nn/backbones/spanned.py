@@ -20,8 +20,8 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator, Mapping
-from typing import Protocol, runtime_checkable
+from collections.abc import Callable, Iterator
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -60,6 +60,7 @@ from ..protocols import fixed_remat
 from ..scoped import applied_in_scope
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
+from .layer_names import run_name
 from .loop_stopping import eval_avals
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
@@ -202,7 +203,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             row = jax.checkpoint(fixed_remat(row), policy=policy, prevent_cse=False)
 
         operands = (weights, others, rngs, rows, stream, initial, fixed, (read_weights, _cache.ambient()))
-        slices = None if pulled else _chunk_slices(run, weights, others, chunk)
+        slices = None if pulled else _chunk_slices(run, chunk)
         if slices is None:
             # The sub-block's program, staged in the forward's context, and the values it closes over that a
             # derivative moves (an interceptor's trainable coefficient), operands of the span's rule: one
@@ -516,21 +517,32 @@ class _ChunkedStage(Protocol):
     groups: tuple[tuple[int, int], ...]
 
 
-def _chunk_slices(run: nn.Module, weights: Mapping, others: Mapping,
-                  chunk: int | None) -> tuple[tuple[int, int], ...] | None:
-    """Physical replay slices `((start, stop), ...)` for a singleton-grouped `PipelineStage` when `chunk`
-    splits its period into two or more chunks with disjoint `layers_j` variables; None otherwise."""
+class _Chunk(NamedTuple):
+    """A replay chunk of a periodic sub-block (`_chunk_slices`): its layers `[start, stop)`, the stage's
+    groups it runs (`PipelineStage(running=)`) and their modules' names, which key its variables."""
+    start: int
+    stop: int
+    groups: tuple[tuple[int, int], ...]
+    names: tuple[str, ...]
+
+
+def _chunk_slices(run: nn.Module, chunk: int | None) -> tuple[_Chunk, ...] | None:
+    """The replay chunks of a periodic run's sub-block (a `PipelineStage`) under `chunk` layers a chunk
+    (`RematPolicy.spanned_chunk`): its groups in order, each chunk as many whole groups as hold at most
+    `chunk` layers, a scanned run longer than that a chunk alone, since its layers' variables are one stack
+    (`layer_names.run_name`); None where one chunk holds them all, or the run repeats one layer, each
+    sub-block a layer."""
     if chunk is None or not isinstance(run, _ChunkedStage):
         return None
-    specs, groups = run.specs, run.groups
-    if chunk >= len(specs):
+    parts: list[list[tuple[int, int]]] = [[]]
+    for first, count in run.groups:
+        if parts[-1] and sum(each for _, each in parts[-1]) + count > chunk:
+            parts.append([])
+        parts[-1].append((first, count))
+    if len(parts) < 2:
         return None
-    if len(groups) != len(specs) or any(count != 1 for _, count in groups):
-        return None
-    names = {f"layers_{index}" for index in range(len(specs))}
-    if not set(weights).issubset(names) or any(not set(tree).issubset(names) for tree in others.values()):
-        return None
-    return tuple((start, min(start + chunk, len(specs))) for start in range(0, len(specs), chunk))
+    return tuple(_Chunk(part[0][0], part[-1][0] + part[-1][1], tuple(part),
+                        tuple(run_name(first, count) for first, count in part)) for part in parts)
 
 
 def _slice_vars(tree: dict, keys: tuple[str, ...]) -> dict:
@@ -552,20 +564,20 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
     return merged
 
 
-def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, ...], first: int,
+def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], first: int,
                   period: int, reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
                   given_of, operands: tuple) -> tuple[tuple, list, Callable, Callable]:
     """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
     `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
     weights, others, rngs, rows, stream, initial, fixed, weighing = operands
-    chunk_keys = tuple(tuple(f"layers_{index}" for index in range(start, stop)) for start, stop in slices)
-    w_chunks = tuple(_slice_vars(weights, keys) for keys in chunk_keys)
-    o_chunks = tuple(_slice_collections(others, keys) for keys in chunk_keys)
+    w_chunks = tuple(_slice_vars(weights, part.names) for part in slices)
+    o_chunks = tuple(_slice_collections(others, part.names) for part in slices)
     r_chunks = ((None,) * len(slices) if rows is None
-                else tuple(jax.tree.map(lambda leaf, s=s, e=e: leaf[:, s:e], rows) for s, e in slices))
+                else tuple(jax.tree.map(lambda leaf, s=part.start, e=part.stop: leaf[:, s:e], rows)
+                           for part in slices))
     opened_arg_sample = None if reading is None else stream
 
-    def make_chunk(start: int, stop: int):
+    def make_chunk(start: int, running: tuple[tuple[int, int], ...]):
         def chunk_fn(index, others_c, rng_i, metadata, weights_c, row_c, x_in, opened, finished, fixed_in,
                      weighing_in, read):
             row_weights, held = weighing_in
@@ -578,17 +590,17 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
             with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
                 return apply({"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False,
                              kv_store=None if store is None else dict(store), per_layer_input=None,
-                             attention_metadata=metadata_c, prior_bank=reads, layer_slice=(start, stop))
+                             attention_metadata=metadata_c, prior_bank=reads, running=running)
 
         return _in_forward(chunk_fn)
 
     programs, hoisted_chunks, sown_templates = [], [], []
-    for (start, stop), w_c, o_c, r_c in zip(slices, w_chunks, o_chunks, r_chunks, strict=True):
+    for part, w_c, o_c, r_c in zip(slices, w_chunks, o_chunks, r_chunks, strict=True):
         sample = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),
                                 o_c, rngs, w_c, r_c)
         prog, hoist = jax.closure_convert(
-            make_chunk(start, stop), jax.ShapeDtypeStruct((), jnp.int32), sample[0], sample[1], arrays,
-            sample[2], sample[3], stream, opened_arg_sample, initial, fixed, weighing,
+            make_chunk(part.start, part.groups), jax.ShapeDtypeStruct((), jnp.int32), sample[0], sample[1],
+            arrays, sample[2], sample[3], stream, opened_arg_sample, initial, fixed, weighing,
             [arrays[place] for place in moving])
         wrapped = _row_of(prog)
         programs.append(wrapped)

@@ -405,6 +405,16 @@ def snapshot[T](tree: T) -> Callable[[], T]:
     return lambda: structure.unflatten([placed(*copy, impl) for copy, impl in zip(held, keys, strict=True)])
 
 
+def put(value: np.ndarray | np.generic, target: Sharding) -> jax.Array:
+    """A host array its caller keeps, placed by `target`: by JAX within this process's devices; over several
+    processes, each of which holds it, as the shards each cuts for its own devices, where JAX would send
+    every process's copy whole to every device to check that they agree."""
+    if target.is_fully_addressable:
+        return jax.device_put(value, target)
+    source = np.asarray(value)
+    return jax.make_array_from_callback(source.shape, target, lambda index: source[index])
+
+
 def place_leaf(value, target: Sharding | Format) -> jax.Array:
     """Move one array into `target`, releasing the source once it lands.
 

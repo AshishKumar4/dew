@@ -448,6 +448,22 @@ def axis_rules() -> LogicalAxisRules:
     return DEFAULT_RULES if held is None else held
 
 
+def vocabulary_held(shape: tuple[int, ...], axes: LogicalAxes, *, rules: LogicalAxisRules | None = None,
+                    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None) -> tuple[int, ...]:
+    """`shape`, of an array whose dimensions `axes` names, each vocabulary dimension (`vocab`: rows read by
+    their ids alone) rounded up to a multiple of the devices `rules` split it over on `mesh` (each the
+    context's by default): the shape a placement holds a host table in where those devices do not divide
+    its rows, padded so that its shards stay split rather than whole on every host, the rows past its own
+    addressed by no id (`dew.distributed.placement.Layout.held_shape`, row 19475)."""
+    rules = axis_rules() if rules is None else rules
+    mesh = jax.sharding.get_abstract_mesh() if mesh is None else mesh
+    rule = next((rule for name, rule in rules if name == "vocab"), None)
+    devices = math.prod(mesh.shape.get(axis, 1) for axis in mesh_axes(rule)) if rule is not None else 1
+    named = (*axes, *(None,) * (len(shape) - len(axes)))
+    return tuple(-(-size // devices) * devices if name == "vocab" else size
+                 for size, name in zip(shape, named, strict=True))
+
+
 def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
                  rules: LogicalAxisRules | None = None,
                  mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None

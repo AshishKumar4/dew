@@ -170,6 +170,8 @@ A scanned decoder declares one bank per run of like layers, and an unscanned dec
 
 A lookup table inside a layer can stay on the host by itself: `Layout(host_parameters=("params/layers_1/engram/embed/embedding",))` keeps one n-gram table there, and the layer brings only the rows a call's tokens name to the device. The rest of the decoder is packed and scanned as it is with every weight on the device. On a mesh that splits the table, each device reads the rows its own shard holds.
 
+A fit trains such a table where it lies. The table's moments and its accumulation window stay in pinned host memory beside it. Its gradient is formed on the host: the cotangent rows and their ids cross to the host and are added into the table there. The optimizer then updates it on the host apart from the device's leaves. Dew's clip (`OptimConfig.clip`) scales both by the whole gradient's norm, so only the two squared-norm scalars cross between host and device. An update that reads several parameters into one result, such as `optax.clip_by_global_norm` chained by hand, is refused with `LayoutRefused` naming those parameters.
+
 On a TPU, pinned banks keep their layer axis major-most in physical memory. A fetch keeps that axis until the copy reaches device memory and squeezes it out there, which avoids incompatible host tile bitcasts and still transfers one layer at a time. Bank sources must honor any JAX `Format` given in their placement; both built-in sources do.
 
 `dew.inference.banks.LayerBanks` has two adapters for real use:

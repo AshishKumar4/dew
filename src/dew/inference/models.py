@@ -41,9 +41,7 @@ if TYPE_CHECKING:
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.layouts import Unwritable
-    from dew.interop.pretrained import Pretrained
     from dew.interop.releases import ReleasePlan
-    from dew.interop.saved_sources import SavedSource
     from dew.interop.weights import Storage
     from dew.objectives.base import Objective, SavedTask
 
@@ -98,20 +96,6 @@ class SavedModel(SavedRunTask):
         return None
 
     @classmethod
-    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> SavedSource[Pretrained]:
-        """Its model's bundle, where one holds it (`recorded_bundle`: a decoder's); refused of any other, a
-        JEPA encoder's or a policy's, a model alone, which `dew.pipeline` loads (`from_pretrained`)."""
-        from dew.interop.pretrained import recorded_bundle
-        from dew.interop.saved_sources import SavedSource
-
-        try:
-            laid = recorded_bundle(run, dtype)
-        except TypeError as unheld:
-            raise ValueError(f"a {run.objective.__name__} run's release is its model, which dew.pipeline "
-                             "loads; a run starts from no such release") from unheld
-        return SavedSource(laid.kind, laid)
-
-    @classmethod
     def from_pretrained(cls, directory: str | Path, *, mesh: MeshSpec | Mesh | None = None,
                         layout: Layout | None = None, dtype: DTypeLike | None = None,
                         param_dtype: DTypeLike | None = None) -> Self:
@@ -124,7 +108,9 @@ class SavedModel(SavedRunTask):
     def release_plan(self) -> ReleasePlan:
         """Its run's native release (`dew.interop.releases.native_plan`): its variables and, in the release
         record, the inference declaration a run of its objective records of it (its model, its settings and
-        the numerics it traced under), which `from_pretrained` rebuilds it from."""
+        the numerics it traced under), which `from_pretrained` rebuilds it from. A host table its placement
+        holds padded is written at its own rows (`held_tables`, row 19475)."""
+        from dew.interop.drawn import held_tables
         from dew.interop.releases import native_plan
         from dew.registry import ModelConfig, import_path, record_fields, to_record
 
@@ -133,7 +119,7 @@ class SavedModel(SavedRunTask):
                   **record_fields(self.settings, type(self.settings)),
                   **({} if self.numerics is None else {"precision": to_record(self.numerics, Numerics)}),
                   **({"kernels": dict(self.kernels)} if self.kernels else {})}
-        return native_plan(self.variables, record, 0)
+        return native_plan(held_tables(self.model, self.variables).trimmed(self.variables), record, 0)
 
     def save_pretrained(self, directory: str | Path, *, max_shard_size: int | str = MAX_SHARD_SIZE) -> None:
         """Write this model as its run's native release (`release_plan`)."""

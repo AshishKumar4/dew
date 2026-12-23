@@ -102,6 +102,7 @@ from ..pass_rules import (
 from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
+from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, with_rngs
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
 from .layer_names import group_layers
@@ -1000,7 +1001,7 @@ class PassCarry(NamedTuple):
     """A loop's walk between two of its passes, which a caller running them one call each hands from one
     piece to the next (`LoopPiece`): the block's state `x`; its bank (a residual-read loop's offsets, a
     message loop's summaries, a driven loop's carry; None where it keeps none); the block's input
-    `injected`; the publications the layers before the block left, every pass's (`store`), and those the
+    `injected`; the publications every later pass enters with (`_Passes.prelude`, `store`), and those the
     last pass left, the coda's (`left`), None where its layers publish none; a residual-read loop's first
     pass's offsets (`first`, None for any other loop)."""
 
@@ -1065,7 +1066,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
                       refining=None, repeated=(first, end), block=piece.block)
         x, bank = run.opened(model, x)
         assert run.injected is not None, "a first pass reads the block's input"
-        return PassCarry(x, bank, run.injected, store, run.left, run.first_offsets)
+        return PassCarry(x, bank, run.injected, run.prelude, run.left, run.first_offsets)
     assert held is not None, "a later pass and the coda run from a carry"
     if piece.kind == "later":
         run = _Passes(model, train=False, decode=False, inputs=inputs, prelude=held.store, driven=driven,
@@ -1204,7 +1205,9 @@ class _Passes:
     decode: bool
     inputs: dict
     prelude: dict | None = None
-    """The prelude's publications every pass enters with (`_passed`), None where no layer publishes."""
+    """The prelude's publications every pass enters with (`_passed`), a later one with the first's
+    selections beside them where the passes share them (`hand_selections`); None where no layer
+    publishes."""
     injected: jax.Array | None = None
     exited: list = dataclasses.field(default_factory=list)
     left: dict | None = None
@@ -1279,7 +1282,7 @@ class _Passes:
         self.exits_apart = first_exit_apart(loop) and not self.decode
         self.exiting = loop.exiting and not self.exits_apart
         # A pass recomputed whole whatever the rung, its spans' endpoints kept (`spanned.recomputed_pass`).
-        self.run_block = (recomputed_pass(self.pass_block, model) if loop.remat and not self.decode
+        self.run_block = (recomputed_pass(self.pass_block, model) if loop.checkpoints and not self.decode
                           else self.pass_block)
         self.exit_states = (self.exiting and loop.exit_threshold is not None
                             and not model.is_mutable_collection(EXITS))
@@ -1292,8 +1295,9 @@ class _Passes:
         self.halt = gate_stop(loop) if self.stops else None
         # Scoring that stops runs a pass over its documents still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
-        # (`DecisionModel.exit_logits`), sown once over every row after the passes.
-        self.compacts = self.stops and not self.decode
+        # (`DecisionModel.exit_logits`), sown once over every row after the passes. Under selections shared
+        # by the passes it runs every document's rows, a selection naming its keys by their places in them.
+        self.compacts = self.stops and not self.decode and not loop.share_selection
         if loop.exit_gate and loop.exit_by == "row":
             # A row's gate pools each of its documents' tokens: whole-document scoring's (`Loop.exit_by`).
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None
@@ -1471,6 +1475,7 @@ class _Passes:
             given = self.given(self.inputs, self.prelude)
             carry = self.driven.first(module, x, given)
             self.left = given.get("kv_store")
+            self.hand_selections()
             return self.driven.state(carry), carry
         first_pass = self.run_block if self.shared is None else nn.map_variables(
             self.run_block, mapped_collections=WRITTEN, trans_in_fn=self.shared.first,
@@ -1482,6 +1487,7 @@ class _Passes:
         before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
+        self.hand_selections()
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
         # 17710), each later pass alike. Only when a deterministic block with no model/adapter dropout flag
         # (`not dropped`) has a stochastic exit coda do we pre-split per-pass RNG keys (`self.pass_rngs`),
@@ -1505,6 +1511,15 @@ class _Passes:
             x = damped(self.injected, x, loop.steps)
         self.first_offsets = bank if reads is not None else None
         return x, bank
+
+    def hand_selections(self) -> None:
+        """Have every later pass enter with the selections the first left (`left`) beside the prelude's
+        publications, where the passes share them (`Loop.share_selection`): each layer then reads its own
+        (`MixerContext.pass_selection`) and chooses none."""
+        if not self.loop.share_selection or self.left is None:
+            return
+        chosen = [name for name in map(pass_selection, range(*self.span)) if name in self.left]
+        self.prelude = {**(self.prelude or {}), **{name: self.left[name] for name in chosen}}
 
     def later_at(self, module, x, bank, step):
         """Later pass `step` (a traced int32, 1 the second) from the state `x` and bank the pass before left,
@@ -2146,7 +2161,7 @@ class _Passes:
 
         # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
         skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
-        run, held = (recomputed_pass(each, self.model) if self.loop.remat else each
+        run, held = (recomputed_pass(each, self.model) if self.loop.checkpoints else each
                      for each in (ran, held))
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(

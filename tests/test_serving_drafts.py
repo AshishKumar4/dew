@@ -8,7 +8,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import decoder, initialized
-from serving_support import admission_bytes, assert_same_draws
+from serving_support import (
+    admission_bytes,
+    assert_drawn_alone,
+    assert_same_draws,
+    paged_rows,
+    served,
+    submitted,
+)
 from test_serving import hybrid_model
 from test_speculative import longrope_drafter
 
@@ -51,14 +58,6 @@ def drafting(kind: str, temperature: float = 1.0, stop: int | None = None, **pla
         strategy=Speculative(**{"block": 3, **plan})))
 
 
-def served(server: Server, requests: list[tuple[list[int], int]], first: int = 0) -> list:
-    """`requests`' tickets, a prompt and its budget each, their keys from `first` on, once all have drawn."""
-    tickets = [server.submit(prompt, budget, key=first + index)
-               for index, (prompt, budget) in enumerate(requests)]
-    server.run()
-    return tickets
-
-
 @pytest.mark.parametrize("kind, options, hits", [
     ("depths", {"chunk": 3}, 0),
     ("depths", {"cache": PAGES}, 28),
@@ -80,8 +79,7 @@ def test_speculative_rows_prefill_in_pieces_and_after_prefixes_as_a_lone_call(ki
     after = [([*SHARED, 4, 5, 7, 8], 7), ([*SHARED, 9], 12), (SHARED, 5)]
     tickets = served(server, first) + served(server, after, first=1)
     assert server.prefix_hits == hits
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, first + after, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(tickets, lone, first + after)
 
 
 @pytest.mark.parametrize("kind, options, alone", [
@@ -101,7 +99,7 @@ def test_pieces_that_end_no_prompt_run_no_block_where_no_row_draws(kind, options
     requests = [([*SHARED, 4, 5], 9), ([9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3], 12)]
     server = Server.from_task(lone, slots=3, capacity=64, admission=2, **options)
     server.prepare([len(prompt) for prompt, _ in requests])
-    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    tickets = submitted(server, requests)
     with compiled_while(Server, "step") as compiled:
         for _ in range(alone):
             server.step()
@@ -110,8 +108,7 @@ def test_pieces_that_end_no_prompt_run_no_block_where_no_row_draws(kind, options
         assert server.steps == server.decode_steps
         server.run()
     assert not compiled, compiled
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes():
@@ -128,11 +125,11 @@ def test_pieces_that_end_no_prompt_are_admitted_by_the_room_their_own_step_takes
     assert alone < iterating
     with stand_in_gpus(jax.devices()[:1], iterating - 1, share=1.0):
         server = Server.from_task(lone, **options)
-        ticket = server.submit(prompt, 9, key=0)
+        tickets = submitted(server, [(prompt, 9)])
         server.step()
         assert [row.prefilled for row in server._rows.values()] == [chunk] and server.steps == 0
     server.run()
-    assert_same_draws(ticket.result(), lone([prompt], 9, key=0))
+    assert_drawn_alone(tickets, lone, [(prompt, 9)])
 
 
 def test_pieces_alone_are_one_program_whatever_the_blocks_they_run_beside_none_of():
@@ -142,9 +139,10 @@ def test_pieces_alone_are_one_program_whatever_the_blocks_they_run_beside_none_o
     lone = drafting("depths", block=6, price=0.4)
     server = Server.from_task(lone, slots=2, capacity=64, admission=1, chunk=3)
     server.prepare([14])
-    alone = {held for size, compiled in server._over.admits.items() if size.alone for held in compiled}
-    beside = {held for size, compiled in server._over.admits.items() if not size.alone for held in compiled}
-    assert alone == {(64, 6)} and len(beside) > 1
+    admits = server.programs.over.admits
+    alone = {held for size, compiled in admits.items() if size.alone for held in compiled}
+    beside = {held for size, compiled in admits.items() if not size.alone for held in compiled}
+    assert alone == {server.sizes.whole} and len(beside) > 1
 
 
 def test_a_server_prepares_the_piece_after_shared_pages_its_drafters_depths_reach_back_in():
@@ -161,8 +159,7 @@ def test_a_server_prepares_the_piece_after_shared_pages_its_drafters_depths_reac
         tickets = [ticket for key, request in enumerate(requests)
                    for ticket in served(server, [request], first=key)]
     assert server.prefix_hits and not compiled, compiled
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_one_no_state_was_kept_for():
@@ -204,8 +201,7 @@ def test_speculative_rows_of_a_mesh_verify_beside_the_prompts_their_groups_admit
     requests = [([*SHARED, 4], 9), ([5, 6], 7), ([7, 8, 9, 1, 2], 11), ([*SHARED, 5, 6, 7], 6), ([3], 12)]
     server = Server.from_task(placed, slots=4, capacity=64, admission=2, **options)
     assert server.groups == 2 and server.mixed_refusal is None, server.mixed_refusal
-    for key, (ticket, (prompt, budget)) in enumerate(zip(served(server, requests), requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(served(server, requests), lone, requests)
 
 
 def test_speculative_rows_over_pages_prefill_in_pieces_of_a_token():
@@ -217,26 +213,26 @@ def test_speculative_rows_over_pages_prefill_in_pieces_of_a_token():
                               cache=PagedKV(page_size=4, pages=32, prefix_cache=False))
     requests = [([*SHARED, 4], 9), ([5, 6], 7)]
     tickets = served(server, requests)
-    assert {call.size.piece.width for call in server._calls.values() if call.size is not None} == {1}
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert {call.size.piece.width for call in server.programs.calls.values() if call.size is not None} == {1}
+    assert_drawn_alone(tickets, lone, requests)
 
 
 @pytest.mark.mesh(devices=3)
 @pytest.mark.parametrize("kind, options", [
-    ("depths", {"chunk": 5}), ("depths", {"cache": PAGES}), ("depths", {"cache": PAGES, "chunk": 5}),
+    ("depths", {}), ("depths", {"chunk": 5}), ("depths", {"cache": PAGES}),
+    ("depths", {"cache": PAGES, "chunk": 5}),
     # A piece that begins with a page, whose drafter's depths write behind it, in the page before.
     ("depths", {"cache": PAGES, "chunk": 4}), ("hybrid", {"cache": PAGES, "chunk": 5}),
     ("loop", {"cache": PAGES, "chunk": 5}), ("drafter", {"cache": PAGES}),
     ("sampled", {"chunk": 5}), ("sampled", {"cache": PAGES, "chunk": 3}),
     ("sampled-hybrid", {"cache": PAGES, "chunk": 5}),
 ], ids=lambda given: given if isinstance(given, str) else "-".join(
-    f"{name}{value if isinstance(value, int) else ''}" for name, value in sorted(given.items())))
+    f"{name}{value if isinstance(value, int) else ''}" for name, value in sorted(given.items())) or "whole")
 def test_rows_prefilled_on_a_mesh_of_their_own_go_on_from_their_pieces_and_prefixes(kind, options):
-    """Prompts prefilled on two devices of their own in pieces, after pages an earlier prompt left on the
-    decoding device, or both (row 19439: refused): each piece goes on from the keys, the recurrent states and
-    the drafter's states its row holds there and hands back its own, prompts seated together that share pages
-    among them, and every request draws what the lone call draws."""
+    """Prompts prefilled on two devices of their own whole, in pieces, after pages an earlier prompt left on
+    the decoding device, or both (row 19439: refused): each piece goes on from the keys, the recurrent states
+    and the drafter's states its row holds there and hands back its own, prompts seated together that share
+    pages among them, and every request draws what the lone call draws."""
     from dew.training import MeshSpec
 
     lone = drafting({"sampled": "depths", "sampled-hybrid": "hybrid"}.get(kind, kind))
@@ -248,22 +244,7 @@ def test_rows_prefilled_on_a_mesh_of_their_own_go_on_from_their_pieces_and_prefi
     after = [([*SHARED, 4, 5, 7, 8], 7), ([*SHARED, 9], 12), (SHARED, 5), ([*SHARED, 9], 6)]
     tickets = served(server, first) + served(server, after, first=1)
     assert bool(server.prefix_hits) == ("cache" in options)
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, first + after, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
-
-
-@pytest.mark.mesh(devices=3)
-def test_speculative_rows_prefilled_on_a_mesh_of_their_own_draft_as_a_lone_call():
-    """Prompts prefilled on two devices of their own move to the decoding device with their drafter's caches
-    and states, and draw what the lone call draws."""
-    from dew.training import MeshSpec
-
-    lone = drafting("depths")
-    requests = [([*SHARED, 4], 9), ([5, 6], 7), ([7, 8, 9, 1, 2], 11)]
-    server = Server.from_task(lone, slots=2, capacity=64, admission=2,
-                              prefill_mesh=MeshSpec(fsdp=2).build(jax.devices()[1:3]))
-    for key, (ticket, (prompt, budget)) in enumerate(zip(served(server, requests), requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(tickets, lone, first + after)
 
 
 @pytest.mark.parametrize("options", [{}, {"cache": PAGES, "chunk": 5}], ids=["dense", "paged-in-pieces"])
@@ -279,13 +260,16 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     new = old.bind(drawn_weights(old.model, key=1))
     requests = [([*SHARED, 4, 5, 6], 20), ([*SHARED, 9], 24), ([5, 6], 16)]
     server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
-    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-    for _ in range(8):
+    tickets = submitted(server, requests)
+    # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
+    while not tickets[0].tokens:
         server.step()
+        if server.programs.behind is not None:
+            server.programs.behind[1].result()
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
     # Over shared pages the second prompt waits for the first one's, and the third takes its slot.
-    assert before[0] and sum(map(bool, before)) == 2
+    assert sum(map(bool, before)) == 2
     server.run()
     for ticket, held, (prompt, budget) in zip(tickets, before, requests, strict=True):
         drawn = np.asarray(ticket.result().tokens)[0, len(prompt):].tolist()
@@ -310,19 +294,22 @@ def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decod
     server.prepare([len(prompt) for prompt, _ in requests])
     tickets = served(server, requests)
     assert bool(server.preempted) == (cache is not None)
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone([prompt], budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
     if decode_steps == 1:
         # The steps that admit prompts beside the rows among them (row 19427).
-        admitting = [call.size is not None for call in server._calls.values()
+        admitting = [call.size is not None for call in server.programs.calls.values()
                      if (call.placement.width or 6) < 6]
         assert True in admitting and False in admitting
 
 
 def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs():
     """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
-    none feeds its first token alone, and a free draft is always worth its block; and a server prices a
-    further token between nothing and a whole step of one."""
+    none feeds its first token alone, and a free draft is always worth its block; and a server that times
+    its steps prices a further token at its share of a step's time, its rows drawing over a full cache as they
+    are timed and writing none of the pages a prompt left, refuses to while a request runs or once released,
+    and draws as before."""
+    from dew.inference.serving_kernel import joined
+    from dew.nn.kv_cache import CURSOR, leaf_name
     from dew.sampling.strategies import draft_depth
 
     plan = Speculative(block=5, price=0.3)
@@ -332,5 +319,35 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     dear = np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.9)))
     assert dear[2] < half
     assert (np.asarray(draft_depth(kept, tested, dataclasses.replace(plan, price=0.0))) == 5).all()
-    server = Server.from_task(drafting("depths"), slots=2, capacity=64)
-    assert 0 < server.draft_price() < 1
+    lone, requests = drafting("depths"), [(SHARED, 9)]
+    server = Server.from_task(lone, slots=2, capacity=64,
+                              cache=PagedKV(page_size=1, pages=60, prefix_cache=True))
+    # Two prompts of 40 tokens over 60 pages: the second's begin where the first's end, over the pool's last.
+    prompts = np.random.default_rng(0).integers(1, 10, (2, 40)).tolist()
+    for prompt in prompts:
+        served(server, [(prompt, 2)])
+    pool, kept = paged_rows(server).pages[0], [(prompts[1], 16)]
+    assert pool.count in pool._cached
+    server.draft_price()
+    cache = joined(server._resident, server._carried).decoder.cache
+    # Each row's furthest: a prediction depth's cache holds a token fewer.
+    reached = np.max([np.reshape(leaf, (-1, 2)).max(0) for path, leaf in
+                      jax.tree_util.tree_leaves_with_path(cache) if leaf_name(path) == CURSOR], axis=0)
+    assert (reached > 64 - server.sizes.written).all(), reached
+    assert_drawn_alone(served(server, kept), lone, kept)
+    timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
+
+    def stated(held, variables, resident, carried):
+        return took[held.tokens], resident, carried
+
+    server.programs.seconds = stated
+    assert server.draft_price() == 0.25  # Two tokens past the first add half a step.
+    server.programs.seconds = timed
+    tickets = submitted(server, requests)
+    with pytest.raises(ValueError):
+        server.draft_price()
+    server.run()
+    assert_drawn_alone(tickets, lone, requests)
+    server.release()
+    with pytest.raises(ValueError):
+        server.draft_price()

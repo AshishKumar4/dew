@@ -96,10 +96,11 @@ def test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan(accurate_forms):
     assert np.isnan(gradient(mixed)).all()
 
 
-def test_a_b200s_port_refuses_a_gated_delta_nets_gradient_its_tensor_memory_cannot_hold():
-    """Qwen3.5-27B's bf16 gated delta net on a B200 with the port of fla's kernels named: its forward runs
-    on the port, and its gradient, whose dq/dk/dw/dg launch asked 960 of the B200's 512 columns of tensor
-    memory and failed to run (row 16783), is refused as it is traced rather than launched."""
+def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():
+    """Qwen3.5-27B's bf16 gated delta net on a B200 with the port of fla's kernels named: its forward and its
+    gradient both take the port, the gradient's dq/dk/dw/dg launch (`fla_gdn.ChunkBwdDqkwg`) stepping past
+    any config whose kernel asks more of the B200's 512 columns of tensor memory than it holds (960 at 32-wide
+    value blocks; row 19543, where row 16783's port refused the gradient whole)."""
 
     shapes = [jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
     gates = (jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32),
@@ -109,11 +110,12 @@ def test_a_b200s_port_refuses_a_gated_delta_nets_gradient_its_tensor_memory_cann
         with generation.chosen(gated_delta_rule='fla'):
             return recurrence_chunk.chunk_gated_delta_rule(*operands)[0]
 
-    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', forward, *shapes, *gates)
-    assert {kernel for kernel, _ in found} == {'fla'}, found
-    with pytest.raises(KernelRefused), generation.assumed('sm100'):
-        jax.eval_shape(jax.grad(lambda *o: forward(*o).astype(jnp.float32).sum(), argnums=(0, 1, 2)),
-                       *shapes, *gates)
+    def trained(*operands):
+        return jax.grad(lambda *o: forward(*o).astype(jnp.float32).sum(), argnums=(0, 1, 2))(*operands)
+
+    for fn in (forward, trained):
+        found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', fn, *shapes, *gates)
+        assert {kernel for kernel, _ in found} == {'fla'}, (fn.__name__, found)
 
 
 S, BF, F32 = jax.ShapeDtypeStruct, jnp.bfloat16, jnp.float32

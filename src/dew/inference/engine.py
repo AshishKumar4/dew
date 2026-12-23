@@ -17,22 +17,31 @@ import contextlib
 import contextvars
 import functools
 import logging
+import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
+from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
+from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
+from dew.distributed.regions import in_order, moved, on_every_host, read_by
+from dew.mesh import whole_along
+from dew.nn.backbones.layer_names import Stacked, StoredRow
+from dew.nn.host_memory import empty_for
+from dew.nn.projections import Members
+from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
 
 _log = logging.getLogger(__name__)
 
@@ -73,29 +82,85 @@ def _thawed(tree: Variables) -> Variables:
     return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
 
 
-def checked(variables: Variables, served: Variables) -> Variables:
+def checked(variables: Variables, served: Variables, tables: HeldRows = NO_TABLES) -> Variables:
     """`variables`, each leaf as given, once the entire tree is checked against `served`: its nodes and static
     fields (a packed matrix's form) the served tree's, frozen and plain mappings alike, and each leaf the
-    served one's shape and a dtype it casts to (a float to a float). A leaf placed as it is cast is written
-    once (`reloaded`), no cast of it formed first."""
+    served one's shape, a host table the server holds (`tables`, row 19475) at its own rows whatever rows it
+    is handed in (its own, or a trainer's placement's padding of them, whose rows past its own are zeros),
+    and a dtype it casts to (a float to a float). A leaf placed as it is cast is written once (`reloaded`),
+    no cast of it formed first, a table padded or cut to the served rows as it is placed."""
     if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
-    for new, old in zip(jax.tree.leaves(variables), jax.tree.leaves(served), strict=True):
-        kind = jnp.result_type(new)
-        if np.shape(new) != old.shape or (kind != old.dtype and not (
-                jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
-            raise ValueError(f"a reloaded leaf is {kind}{list(np.shape(new))}, "
-                             f"the served leaf {old.dtype}{list(old.shape)}")
+    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
+                                strict=True):
+        names = tuple(parameter_path(path))
+        own = tables.own_shape(names, np.shape(new))
+        for kind in _dtypes(new):
+            if own != tables.own_shape(names, old.shape) or (kind != old.dtype and not (
+                    jnp.issubdtype(kind, jnp.floating) and jnp.issubdtype(old.dtype, jnp.floating))):
+                raise ValueError(f"a reloaded leaf is {kind}{list(np.shape(new))}, "
+                                 f"the served leaf {old.dtype}{list(old.shape)}")
     return variables
 
 
-def normalized(variables: Variables, served: Variables, *, place: bool = False) -> Variables:
-    """`variables` checked against `served` (`checked`) and each leaf cast to the served one's dtype where it
-    lies: what packing and restacking read on the source device, before stacking could promote an integer
-    row into a float bank. With `place`, a tree already in serving layout placed directly, each leaf cast as
-    it is placed (`reloaded`)."""
-    checked(variables, served)
+def _dtypes(leaf) -> set[np.dtype]:
+    """The dtypes `leaf` holds, a bank's not yet stacked (`Stacked`) its every row's."""
+    if isinstance(leaf, Stacked):
+        return {kind for row in leaf.rows for kind in _dtypes(row)}
+    return {jnp.dtype(leaf.dtype) if isinstance(leaf, StoredRow) else jnp.result_type(leaf)}
+
+
+def _lying(leaf, own: tuple[int, ...]) -> Iterator[tuple[jax.Array | np.ndarray, tuple[int, ...]]]:
+    """Each array `leaf`, whose own shape is `own`, lies in, and that array's own shape: a bank's not yet
+    stacked (`Stacked`) its rows', and a row's not yet cut (`StoredRow`) its bank."""
+    if isinstance(leaf, Stacked):
+        for row in leaf.rows:
+            yield from _lying(row, own[len(leaf.leading):])
+    elif isinstance(leaf, StoredRow):
+        yield leaf.bank, (*np.shape(leaf.bank)[:len(leaf.index)], *own)
+    else:
+        yield leaf, own
+
+
+def reachable(variables: Variables) -> Variables:
+    """`variables`, once this process's devices are found to hold a part of each array of them, else refused
+    (a trainer's, left on another process's alone, which this one could take no part in moving): a server over
+    several processes asks each of them, and all of them agree, before any moves a leaf (`Server.reload`), as
+    one that went on would wait in the program that joins a packed leaf's parts."""
+    for leaf in jax.tree.leaves(variables):
+        for array, _ in _lying(leaf, np.shape(leaf)):
+            if isinstance(array, jax.Array) and not array.addressable_shards:
+                raise ValueError("every process of a server takes part in its reload, and this one's devices "
+                                 f"hold no part of a weight of {list(array.shape)} it is handed")
+    return variables
+
+
+def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
+    """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
+    padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
+    (row 19596: one handed at the served rows went unread): read where they lie, each process its own shards,
+    so its server calls it where its processes agree (`Server.reload`)."""
+    for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
+                                strict=True):
+        own = tables.own_shape(tuple(parameter_path(path)), old.shape)
+        if np.shape(new) == own:
+            continue
+        # Each bank once, however many of its rows are read.
+        lying = {id(array): (array, its) for array, its in _lying(new, own)}
+        if any(held_past(array, its) for array, its in lying.values()):
+            raise ValueError(f"a reloaded table of {list(np.shape(new))} holds values past its own rows "
+                             f"{list(own)}, which a placement's padding holds zero")
+    return variables
+
+
+def normalized(variables: Variables, served: Variables, *, place: bool = False,
+               tables: HeldRows = NO_TABLES) -> Variables:
+    """`variables` checked against `served` (`checked`, a host table at its own rows where `tables` names it)
+    and each leaf cast to the served one's dtype where it lies: what packing and restacking read on the source
+    device, before stacking could promote an integer row into a float bank. With `place`, a tree already in
+    serving layout placed directly, each leaf cast as it is placed (`reloaded`)."""
+    checked(variables, served, tables)
     if place:
         return reloaded(variables, served)
     incoming, given = jax.tree.flatten(variables)
@@ -108,34 +173,203 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     its own: a cast written straight into its placement and layout (`_cast_into`) where the leaf lies on its
     devices (or on none it is committed to), else cast where it lies, moved across the device sets in the
     served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
-    already, left where it is. A CPU placement may alias its host buffer."""
+    already, left where it is. A leaf not made yet (`_formed`) is made in that write where all it is made of
+    lies so, else in the served dtype where that lies, on the host where some of it does; where its parts lie
+    so that no one program reads them all (`read_by`), each comes to the served leaf's devices first
+    (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
-    if not isinstance(new, jax.Array):
-        return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
     target = placement.sharding if isinstance(placement, Format) else placement
-    if target is not None and new.committed and new.sharding.device_set != target.device_set:
-        # Across device sets: the transfer moves the leaf in the served dtype, cast where it lies, and its
-        # layout is taken on its devices.
-        moved = jax.device_put(new if new.dtype == old.dtype else new.astype(old.dtype), target)
-        return moved if placement is target else jax.device_put(moved, placement)
+    if isinstance(new, (Members, Stacked, StoredRow)):
+        held: list[jax.Array | np.ndarray] = []
+        making, dtype = _formed(new, held), jnp.dtype(old.dtype)
+        arrays = [leaf for leaf in held if isinstance(leaf, jax.Array)]
+        spread = len({read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
+        if len(arrays) == len(held) and spread and target is not None:
+            # Every part, one on the served leaf's devices already among them: its mesh may be another's.
+            row, leading = old.shape[making.leading:], {part.array: part.leading for part in making.parts}
+            whole = drop_leading(target, making.leading) if isinstance(target, NamedSharding) else target
+            arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
+        if len(arrays) < len(held) or (spread and target is None):
+            made = _made_on_host(on_every_host(held, phase="reloaded weights"), making, dtype)
+            written = _placed(made, old, borrowed=True, form=form)
+        elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
+            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, form=form)
+        else:
+            written = _cast_into(dtype, placement, making)(*arrays)
+        # Waited for, so what one leaf was made of on its way is gone before the next one's is made.
+        return jax.block_until_ready(written)
+    if np.shape(new) != tuple(old.shape):
+        # A host table at its own rows or another placement's, which the served one holds padded or cut
+        # (`checked`), made on its placement in the served dtype, a shard at a time from wherever it lies,
+        # the server's own (row 19475).
+        new, borrowed = padded_leaf(new, tuple(old.shape), target, old.dtype), True
+    if not isinstance(new, jax.Array):
+        host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
+        if target is None or target.is_fully_addressable:
+            return jax.device_put(host, placement)
+        from dew.distributed.host import put
+
+        landed = put(host, target)
+        return landed if placement is target else jax.device_put(landed, placement)
+    if _apart(new, target):
+        # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies, and
+        # its layout is taken on its devices.
+        assert isinstance(target, jax.sharding.Sharding), "a leaf lies apart from a placement it names"
+        cast = new if new.dtype == old.dtype else new.astype(old.dtype)
+        there = moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
+        return there if placement is target else jax.device_put(there, placement)
     if new.dtype == old.dtype:
         return jax.device_put(new, placement, may_alias=None if borrowed else False)
     return _cast_into(jnp.dtype(old.dtype), placement)(new)
 
 
+def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
+    """Whether `leaf` is committed to other devices than `target`'s, or to the same ones in another order (a
+    trainer's mesh of another shape), which no one program reads and writes."""
+    return target is not None and leaf.committed and in_order(leaf.sharding) != in_order(target)
+
+
+def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sharding.Sharding,
+            dtype: np.dtype) -> jax.Array:
+    """`leaf`, one row of a served leaf or a bank of them past its `leading` axes, cast to `dtype` where it
+    lies and moved onto the devices the served leaf's rows, each of shape `row`, lie on by `target`: split as
+    they are along each axis it is as long on, and whole along any other (a packed leaf's member, a table's
+    other padding), in the memory `target` names, a host table's the host's."""
+    if isinstance(target, NamedSharding):
+        split = (*spec_partitions(target.spec), *(None,) * len(row))
+        target = NamedSharding(target.mesh, PartitionSpec(*(None,) * leading, *(
+            axes if size == whole else None
+            for axes, size, whole in zip(split, leaf.shape[leading:], row, strict=False))),
+            memory_kind=target.memory_kind)
+    cast = leaf if leaf.dtype == dtype else leaf.astype(dtype)
+    return moved(cast, target, phase="reloaded weights")
+
+
+class _Part(NamedTuple):
+    """What an array gives a leaf made of several (`_Making`): one row of it, or a run of a bank's."""
+
+    array: int
+    """Which of the arrays the leaf is made of."""
+    leading: int
+    """How many of its axes count its rows; 0 for an array that is one row."""
+    rows: tuple[int, int]
+    """The run of them it gives, counted over those axes."""
+    at: int
+    """The first of the leaf's rows it fills."""
+    offset: int = 0
+    """Where it begins on the leaf's last axis."""
+
+    def piece[A: (jax.Array, np.ndarray)](self, array: A) -> A:
+        """Its rows of `array`, `[rows, ...]`."""
+        if not self.leading:
+            return array[None]
+        rows = array.reshape(-1, *array.shape[self.leading:])
+        return rows if self.rows == (0, len(rows)) else rows[slice(*self.rows)]
+
+    def starts(self, ndim: int) -> tuple[int, ...]:
+        """Where its piece begins along each axis of the leaf's rows."""
+        starts = [0] * ndim
+        starts[-1] = self.offset
+        starts[0] += self.at
+        return tuple(starts)
+
+
+class _Making(NamedTuple):
+    """How a leaf is made of the arrays a program takes (`_made`)."""
+
+    shape: tuple[int, ...] = ()
+    leading: int = 0
+    """How many of its axes count its rows; 0 for a leaf that is one."""
+    parts: tuple[_Part, ...] = ()
+    """What fills it; none for the leaf that is the one array taken."""
+
+    @property
+    def rows(self) -> tuple[int, ...]:
+        """Its shape, its rows counted on one axis."""
+        return (math.prod(self.shape[:self.leading]), *self.shape[self.leading:])
+
+
+_ITSELF = _Making()
+
+
+def _formed(leaf, held: list[jax.Array | np.ndarray]) -> _Making:
+    """How a leaf not made yet is made, the arrays it is made of added to `held`: a packed leaf of its members
+    side by side on the last axis (`Members`), a bank of its rows (`Stacked`), those that follow one another
+    in another bank too (`StoredRow`) read as the run they are. A row of a bank alone is cut out here, so one
+    program makes every layer's."""
+    if isinstance(leaf, Members):
+        makings, offset, sides = [_formed(each, held) for each in leaf.leaves], 0, []
+        for making in makings:
+            sides += [part._replace(offset=offset) for part in making.parts]
+            offset += making.shape[-1]
+        return makings[0]._replace(shape=(*makings[0].shape[:-1], offset), parts=tuple(sides))
+    if not isinstance(leaf, Stacked):
+        held.append(leading_row(leaf.bank, leaf.index) if isinstance(leaf, StoredRow) else leaf)
+        return _Making(tuple(np.shape(held[-1])), parts=(_Part(len(held) - 1, 0, (0, 1), 0),))
+    parts: list[_Part] = []
+    for at, row in enumerate(leaf.rows):
+        bank, index = (row.bank, row.index) if isinstance(row, StoredRow) else (row, ())
+        first = int(np.ravel_multi_index(index, np.shape(bank)[:len(index)])) if index else 0
+        last = parts[-1] if parts else None
+        if index and last is not None and held[last.array] is bank and last.rows[1] == first:
+            parts[-1] = last._replace(rows=(last.rows[0], first + 1))
+            continue
+        array = next((place for place, each in enumerate(held) if each is bank), len(held))
+        if array == len(held):
+            held.append(bank)
+        parts.append(_Part(array, len(index), (first, first + 1), at))
+    return _Making(leaf.shape, len(leaf.leading), tuple(parts))
+
+
+def _made(arrays: Sequence[jax.Array], making: _Making, dtype: np.dtype) -> jax.Array:
+    """The leaf `making` states of `arrays`, each value cast to `dtype` as it is read, so no integer row is
+    promoted into a bank of floats, and written where it lands. XLA held a bank's rows stacked, and its
+    members joined, beside it (1.3 times a 64-layer bank's bytes, none written so), and gathered a bank split
+    over a trainer's stages once a row read of it (16 times its bytes), so a run of its rows is made whole and
+    written once."""
+    if not making.parts:
+        (array,) = arrays
+        return array.astype(dtype)
+    sources, made = [array.astype(dtype) for array in arrays], None
+    for place, leading in {part.array: part.leading for part in making.parts}.items():
+        for axis in range(leading):
+            sources[place] = whole_along(sources[place], axis)
+    for part in making.parts:
+        piece = part.piece(sources[part.array])
+        if piece.shape == making.rows:
+            return piece.reshape(making.shape)
+        if made is None:
+            made = empty_for(jax.typeof(piece).update(shape=making.rows))
+        made = jax.lax.dynamic_update_slice(made, piece, part.starts(piece.ndim))
+    assert made is not None
+    return made.reshape(making.shape)
+
+
+def _made_on_host(arrays: Sequence[np.ndarray], making: _Making, dtype: np.dtype) -> np.ndarray:
+    """`_made`'s leaf on the host."""
+    made = np.zeros(making.rows, dtype)
+    for part in making.parts:
+        piece = part.piece(arrays[part.array])
+        made[tuple(slice(start, start + size) for start, size in zip(
+            part.starts(piece.ndim), piece.shape, strict=True))] = piece.astype(dtype)
+    return made.reshape(making.shape)
+
+
 @functools.cache
-def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None) -> Callable:
-    """A leaf cast to `dtype` in one program whose output lies on `placement` (its layout where a `Format`):
-    the cast's values written once, where the served leaf lies, compiled through Dew's compile point."""
+def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None,
+               making: _Making = _ITSELF) -> Callable:
+    """A leaf made of a call's arrays as `making` states (`_made`), one array's own values by default, in
+    `dtype`, in one program whose output lies on `placement` (its layout where a `Format`): the values written
+    once, where the served leaf lies, compiled through Dew's compile point."""
     from dew.nn.kernels import options
 
-    return options.program(functools.partial(_cast, dtype=dtype), out_shardings=placement)
+    return options.program(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
 
 
-def _cast(leaf: jax.Array, *, dtype: np.dtype) -> jax.Array:
-    """`leaf` in `dtype` (`_cast_into`'s program)."""
-    return leaf.astype(dtype)
+def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:
+    """`_cast_into`'s program."""
+    return _made(arrays, making, dtype)
 
 
 def laid_formats(variables: Variables, formats: Variables | None) -> Variables | None:
@@ -265,6 +499,12 @@ class Kind(Protocol):
         """Whether a request waits for, or runs in, a step."""
         ...
 
+    @property
+    def awaiting(self) -> bool:
+        """Whether a step would find nothing to run until the kind calls `arrived`, though it is `busy`: it
+        waits for a file, say. An engine steps its other kinds meanwhile."""
+        ...
+
     def step(self) -> None:
         """One bounded device call: admit what fits, run it, settle what finished."""
         ...
@@ -276,8 +516,9 @@ class Kind(Protocol):
 
 class Engine:
     """Serves `kinds` from one thread of its own between `start` and `close`: each turn, every busy
-    kind takes one step, so a kind's long queue never starves another's; with none busy the thread
-    waits for a submission; a close with none serving starts one to answer what was queued before it. A
+    kind takes one step, so a kind's long queue never starves another's, but one that has nothing to run
+    until it wakes the engine (`Kind.awaiting`); with none to step the thread waits for a submission or
+    such a wake; a close with none serving starts one to answer what was queued before it. A
     step that fails stops every kind, each request settled with the failure, as one device's failure is
     every kind's.
 
@@ -407,10 +648,12 @@ class Engine:
                         # Read under the lock: a stop while a reload held it ends the turn here.
                         if self._stopped:
                             return
-                        kind.step()
+                        if not kind.awaiting:
+                            kind.step()
                 if self._stopped or (closed and not busy):
                     return
-                if not busy:
+                # One that stopped awaiting since woke the engine, so the wait returns at once.
+                if all(kind.awaiting for kind in busy):
                     self._arrived.wait()
         except BaseException as failure:
             # One device serves every kind: a failed step stops them all, each request told why.

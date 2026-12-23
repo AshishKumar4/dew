@@ -505,6 +505,37 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
     assert not trainer._compiler._executables, list(trainer._compiler._executables)
 
 
+def test_a_scope_letting_go_its_steps_keeps_an_equal_step_another_thread_kept_at_their_key():
+    """A scope that kept a step at a key (`keeping_last`) and lets it go as it ends, another thread having
+    kept an equal step at that key since (an equal trainer's compile): the other thread's step stays kept
+    under it, the scope letting go only the lowering it kept there (row 16614: it read the key alone and let
+    the other thread's step go)."""
+    import threading
+
+    from dew.training import _candidates
+    from dew.training.candidate import Candidate
+
+    def step(program: jax.stages.Lowered) -> Candidate:
+        return Candidate(micro={}, shapes=None, copies={}, shardings=None, prepared=None, held=0, built=0,
+                         program=program, kernels=None)
+
+    key = ("test_plan", "an equal step's key")
+    ours, theirs = (jax.jit(function).lower(1.0) for function in (jnp.sin, jnp.cos))
+
+    def made() -> None:
+        _candidates._kept(key, step(ours), None)
+        # Kept from a thread of its own, outside the scope, as another trainer's compile keeps it.
+        other = threading.Thread(target=_candidates._kept, args=(key, step(theirs), None))
+        other.start()
+        other.join()
+
+    try:
+        _candidates.keeping_last(made, lambda _: None)
+        assert _candidates._CANDIDATES[key].candidate.program is theirs
+    finally:
+        _candidates._dropped(key)
+
+
 def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short(monkeypatch):
     """A predicted miss gets a back-check. An allocator unable even to hold the prefetch does not."""
     from jax.sharding import NamedSharding, PartitionSpec
@@ -2049,3 +2080,55 @@ def test_the_executable_a_profile_replaces_goes_with_its_program(earlier):
     # Nothing live past what the trial held with the admitted step alive: the earlier trainer's, which no
     # store keeps (row 12131), may be freed with the unguided lowering the two shared.
     assert not live - trials.live and int(state.step) == 3, (live, trials.live)
+
+
+@pytest.mark.parametrize(("fits", "admitted"), [
+    (lambda loop: True, None),
+    (lambda loop: loop.checkpoints, "spanned"),
+    (lambda loop: loop.planned_remat == "whole", "whole")],
+    ids=["generous", "tighter", "tight"])
+def test_a_search_moves_an_auto_loops_passes_on_its_stated_rung_and_settles_where_they_fit(fits, admitted):
+    """A run stating its layers' rung whose loop leaves its passes' recomputation to the search
+    (`Loop(remat="auto")`): the search asks its passes kept whole first, a generous step settling there at its
+    first compile; then each pass recomputed with its sub-blocks spanned, then whole, its layers' rung as
+    stated at each (`FitSearch.ladder`, `keeping.same_rungs`), a step fitting only where the passes recompute
+    settling at the first of them it fits (row 17771)."""
+    from dew.nn.backbones import decoder_recompute
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training.planning import FitSearch
+
+    minimal = REMAT_POLICIES["minimal"]
+    spanned = dataclasses.replace(minimal, spanned_local=True)
+    # Each policy asked by its name, a policy past them as itself.
+    named = {minimal: "minimal", spanned: "spanned"}
+
+    class Stated(FitSearch):
+        """A search whose compiles' verdicts are stated by the place its loop's passes stand at (`fits`)."""
+
+        witnessed: list
+
+        def fits_here(self, split: int) -> bool:
+            (decoder,) = self.rung_now().modules
+            layers = decoder_recompute.layer_policy(decoder)
+            self.witnessed.append((decoder.loop.planned_remat, named.get(layers, layers)))
+            if fits(decoder.loop):
+                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None, None)
+                return True
+            return False
+
+        def kept(self, place, candidate, room, ratio):
+            return []
+
+    trainer = lm(policy="auto", layers=2, remat=minimal, loop=Loop(steps=2, remat="auto"))
+    search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
+                    trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False, ns_group=None,
+                    base=None, resumed=None)
+    search.witnessed = []
+    planned, _ = search.admitted([1], 0)
+    (decoder,) = planned.at.modules
+    assert decoder.loop.planned_remat == admitted, search.witnessed
+    # Each place as it was first asked, a place asked again under other options once.
+    places = [place for index, place in enumerate(search.witnessed) if place not in search.witnessed[:index]]
+    assert places == [(None, "minimal"), ("spanned", "spanned"), ("whole", "minimal")][
+        :1 + (None, "spanned", "whole").index(admitted)], search.witnessed

@@ -28,7 +28,7 @@ class Layered(struct.PyTreeNode):
     reads where it lies (`gemm.gemm`'s `layer`) rather than as a slice copied out a layer at a time (1.2 GB
     a layer at Qwen3-30B-A3B's experts, half a decode step on an H100)."""
 
-    stack: jax.Array | formats.NvFp4
+    stack: jax.Array | formats.NvFp4 | formats.MxFp8Bank
     layer: jax.Array
 
     @property
@@ -71,34 +71,47 @@ def expert_kernel(path: tuple[str, ...]) -> bool:
     return len(path) >= 3 and path[-1] == 'kernel' and path[-2] in BANK_AXES and path[-3] == 'experts'
 
 
-def recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
+def recipe_takes_experts(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
-    bank's, its checkpoint's own codes, frozen, its product the NVFP4 one under any recipe (as
-    `expert_projection` multiplies one)."""
-    if isinstance(matrix, formats.NvFp4):
+    bank's, its checkpoint's own codes, frozen, its product the packed one under any recipe."""
+    if isinstance(matrix, (formats.NvFp4, formats.MxFp8Bank)):
         return False
     with projection_role("experts"):
         return projections.recipe_takes(*matrix.shape[-2:])
 
 
-def holds_experts(params: Mapping) -> bool:
-    """Whether a banked run's `params` hold an expert bank's kernels (`experts_apart`)."""
-    return any(map(expert_kernel, leaves_by_path(params)))
+def holds_experts(params: Mapping, quantization: Mapping | None = None) -> bool:
+    """Whether a banked run's `params` or `QUANTIZATION` hold an expert bank's kernels (`experts_apart`)."""
+    return (any(map(expert_kernel, leaves_by_path(params)))
+            or (quantization is not None and any(map(expert_kernel, leaves_by_path(quantization)))))
 
 
 def experts_apart(variables: Mapping[str, Mapping]) -> dict:
-    """A banked run's `params` and `BANKED_EXPERTS` collections with its experts' kernels moved from the
-    first to the second, at their paths, so the run reads the rest a layer at a time and hands the kernels
-    whole to every layer (`at_iteration`)."""
+    """A banked run's `params`, optional `QUANTIZATION`, and `BANKED_EXPERTS` collections with its experts'
+    kernels moved into `BANKED_EXPERTS`, at their paths, so the run reads the rest a layer at a time and
+    hands both dense and packed (`MxFp8Bank`) expert kernels whole to every layer (`at_iteration`)."""
+    from dew.nn.dense import QUANTIZATION
+
     params: dict = {}
+    quant: dict = {}
     moved: dict = {}
     for keys, leaf in leaves_by_path(variables.get('params', {})).items():
         node = moved if expert_kernel(keys) else params
         for key in keys[:-1]:
             node = node.setdefault(key, {})
         node[keys[-1]] = leaf
-    return {'params': params, BANKED_EXPERTS: moved}
+    has_quant = QUANTIZATION in variables
+    if has_quant:
+        for keys, leaf in leaves_by_path(variables[QUANTIZATION]).items():
+            node = moved if expert_kernel(keys) else quant
+            for key in keys[:-1]:
+                node = node.setdefault(key, {})
+            node[keys[-1]] = leaf
+    collections = {'params': params, BANKED_EXPERTS: moved}
+    if has_quant:
+        collections[QUANTIZATION] = quant
+    return collections
 
 
 def at_iteration(variables: Mapping[str, Mapping], layer: jax.Array) -> dict:
@@ -128,9 +141,16 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
     stored, experts = [], []
     for parameter, axes in zip(jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True):
         if _layered(parameter):
-            stack = spec(parameter.stack, (None, *axes))
-            stored += [stack, P()]
-            experts.append(stack.update(partitions=stack.partitions[1:]))
+            if isinstance(parameter.stack, (formats.NvFp4, formats.MxFp8Bank)):
+                leaf_map = parameter.stack.leaf_axes((None, *axes))
+                leaf_specs = [spec(getattr(parameter.stack, name), leaf_ax)
+                              for name, leaf_ax in leaf_map.items()]
+                stored += [*leaf_specs, P()]
+                experts.append(leaf_specs[0].update(partitions=leaf_specs[0].partitions[1:]))
+            else:
+                stack = spec(parameter.stack, (None, *axes))
+                stored += [stack, P()]
+                experts.append(stack.update(partitions=stack.partitions[1:]))
         elif not axes:
             # A projection's state beside its experts (a delayed tensor scale, `delayed_scales`): whole.
             stored.append(P())
@@ -152,9 +172,36 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
     """A parameter leaf of an expert dispatch as its projections read it on a device of its map, its spec
     there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
     splits, a bank's in its readers' `dtype` (`sharding.narrowly`), whose transpose reduces and scatters the
-    master gradient before any rounding. An exchange's (`own_experts`, the experts each device holds) at
+    master gradient before any rounding. Packed `Layered(NvFp4 | MxFp8Bank)` planes preserve their own
+    storage dtypes when gathered. An exchange's (`own_experts`, the experts each device holds) at
     this device's experts, which the expert axis gathers none of: a copy held whole over that axis, its sum
     over it still to take, read at them; None for a parameter of no expert's own (`over_experts`)."""
+    if _layered(parameter) and isinstance(parameter.stack, (formats.NvFp4, formats.MxFp8Bank)):
+        planes, treedef = jax.tree.flatten(parameter.stack)
+        plane_specs = jax.tree.leaves(spec.stack)
+        needs_work = False
+        resolved_specs = []
+        for p_spec in plane_specs:
+            dropped = p_spec.update(partitions=p_spec.partitions[1:])
+            p_own = own_experts if own_experts is not None and EXPERT_AXIS in dropped.reduced else None
+            if own_experts is not None:
+                dropped = kept_axes(dropped, lambda axis: axis != EXPERT_AXIS)
+            if spec_axes(dropped) or p_own is not None:
+                needs_work = True
+            resolved_specs.append((dropped, p_own))
+        if not needs_work:
+            return parameter
+        gathered_planes = []
+        for plane, (p_spec, p_own) in zip(planes, resolved_specs, strict=True):
+            sliced = jax.lax.dynamic_index_in_dim(plane, parameter.layer, keepdims=False)
+            if p_own is not None:
+                sliced = jax.lax.dynamic_slice_in_dim(
+                    sliced, jax.lax.axis_index(EXPERT_AXIS) * p_own, p_own,
+                )
+            if spec_axes(p_spec):
+                sliced = gathered_whole(sliced, p_spec, None)
+            gathered_planes.append(sliced)
+        return jax.tree.unflatten(treedef, gathered_planes)
     if _layered(parameter):
         spec = spec.stack.update(partitions=spec.stack.partitions[1:])
     # A copy held whole over the expert axis read at this device's experts, as many as `own`.
@@ -167,7 +214,9 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | Non
         parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
     if own is not None:
         parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
-    return gathered_whole(parameter, spec, dtype)
+    narrow = (dtype if (isinstance(parameter, jax.Array) and jnp.issubdtype(parameter.dtype, jnp.floating)
+                        and parameter.dtype.itemsize >= 2) else None)
+    return gathered_whole(parameter, spec, narrow)
 
 
 def _read_wide[Parameters](parameters: Parameters) -> tuple[list, list, Callable[[list, list], Parameters]]:
@@ -178,8 +227,10 @@ def _read_wide[Parameters](parameters: Parameters) -> tuple[list, list, Callable
     matrix's dtype, where summed as the matrix every round past the second rounded the sum again. Its
     forward reads the matrix alone: the widened value's one reader is the reverse's. A bank read in place
     (`Layered`), a packed one and any other leaf are read as they are."""
-    leaves, tree = jax.tree.flatten(parameters,
-                                    is_leaf=lambda value: isinstance(value, Layered | formats.NvFp4))
+    leaves, tree = jax.tree.flatten(
+        parameters,
+        is_leaf=lambda value: isinstance(value, Layered | formats.NvFp4 | formats.MxFp8Bank),
+    )
     wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
             and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
 

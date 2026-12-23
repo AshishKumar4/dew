@@ -430,6 +430,8 @@ class Dense:
     steps run at the bucket its rows' extents reach, so a short
     context reads and scores that much of the cache; None reads all of it.
     `alone` admits prompt pieces and runs no iteration (`_admitted_alone`).
+    `rows` is the rows of each group a step runs, None for every row, as a
+    dense cache's steps always do (`Paged.rows`).
     """
 
     groups: int = 1
@@ -441,6 +443,7 @@ class Dense:
     width: int | None = None
     reach: int | None = None
     alone: bool = False
+    rows: int | None = None
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -488,6 +491,15 @@ class Piece(NamedTuple):
     continues: bool = False
 
 
+class Held(NamedTuple):
+    """What sizes a step beside its prompts: the `slots` it reads of each row (`Dense.reach`), the `tokens` of
+    a block it feeds one (`Dense.width`), and the `rows` of each group it runs (`Paged.rows`)."""
+
+    slots: int
+    tokens: int
+    rows: int
+
+
 class AdmittedSize(NamedTuple):
     """What sizes an admitting step's programs: the pieces a group it prefills, each at most a `piece`'s, the
     group fields they carry (`dew.nn.kv_cache.GROUPS`), whether its rows run at their own counts of a loop's
@@ -507,7 +519,11 @@ class Paged:
     `mixed` runs the admitting step as one forward, as `Dense.mixed` does;
     `continuing` pieces (chunks, or a shared prefix's pages) read their
     row's earlier keys; `plan`, `prng`, `counted`, `width`, `reach` and `alone` are `Dense`'s,
-    a reach reading each row's first pages of its table alone.
+    a reach reading each row's first pages of its table alone. `rows` is the
+    rows of each group a step runs, its first: the server seats its requests
+    there (`Server._compacted`), so a step costs what its busy rows do. The
+    pool is every row's, and only the rows' own state is taken out and put
+    back (`_running`); None runs every row over the state where it lies.
     """
 
     groups: int = 1
@@ -519,6 +535,7 @@ class Paged:
     width: int | None = None
     reach: int | None = None
     alone: bool = False
+    rows: int | None = None
 
     def prefilled(self, model: nn.Module, params: Variables, pad_id: int, state: Slots,
                   admission: Admission, progress: Progress = END) -> tuple[DecoderState, jax.Array]:
@@ -1080,6 +1097,30 @@ def joined(resident: Slots, carried: Slots) -> Slots:
                         is_leaf=lambda leaf: leaf is None)
 
 
+def _row_leaves(state: Slots, run: Callable[..., jax.Array], *others: Slots) -> Slots:
+    """`state` with `run(axis, leaf, *others')` of each leaf that lies by rows, `axis` the one its rows are on
+    (`row_axis`), and a pool's leaves, every row's (`POOLED`), the last given tree's."""
+    def taken(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, *rest: jax.Array) -> jax.Array:
+        return (leaf, *rest)[-1] if leaf_name(path) in POOLED else run(row_axis(path), leaf, *rest)
+
+    return jax.tree_util.tree_map_with_path(taken, state, *others)
+
+
+def _running(state: Slots, count: int | None, groups: int) -> Slots:
+    """The state of the rows a step runs (`Paged.rows`), the first `count` of each group's, over the whole
+    pool; every row's, as it lies, where None."""
+    return state if count is None else _row_leaves(state, lambda axis, leaf: jax.lax.slice_in_dim(
+        grouped(leaf, axis, groups), 0, count, axis=axis + 1).reshape(
+            *leaf.shape[:axis], groups * count, *leaf.shape[axis + 1:]))
+
+
+def _put_back(state: Slots, ran: Slots, count: int | None, groups: int) -> Slots:
+    """`state` with the rows a step `ran` (`_running`) where they lay, every other row's as it was."""
+    return ran if count is None else _row_leaves(state, lambda axis, leaf, rows: (
+        jax.lax.dynamic_update_slice_in_dim(grouped(leaf, axis, groups), grouped(rows, axis, groups), 0,
+                                            axis + 1).reshape(leaf.shape)), ran)
+
+
 @inference_exchanges()
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
@@ -1103,7 +1144,8 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
     (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     Every read of the cache takes each row's first `placement.reach` slots (`reaching`), the bucket of the
-    slots its rows hold once it runs. A placement that admits `alone` runs no iteration and draws None.
+    slots its rows hold once it runs. A placement that admits `alone` runs no iteration and draws None. One
+    that runs `placement.rows` of each group draws those rows' alone, `[steps, groups * rows, emitted]`.
     """
     with bodies.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
 
@@ -1127,7 +1169,11 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
 
             error, state = checkify.checkify(admitted, errors=checkify.user_checks)(joined(resident, carried))
             return error, (*split_donated(state), None)
-        error, (state, draws) = advanced(joined(resident, carried), admission)
+        whole = joined(resident, carried)
+        if admission is not None and placement.rows is not None:
+            # An unused row of the admission names a slot past the rows its group runs, as past them all.
+            admission = dataclasses.replace(admission, slots=jnp.minimum(admission.slots, placement.rows))
+        error, (state, draws) = advanced(_running(whole, placement.rows, placement.groups), admission)
         draws = jax.tree.map(lambda leaf: leaf[None], draws)
         if steps > 1:
             def following(state: Slots, _: None) -> tuple[Slots, tuple[checkify.Error, Draws]]:
@@ -1142,6 +1188,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
                 checkify.check_error(later)
 
             error, _ = checkify.checkify(raised, errors=checkify.user_checks)(error, later)
+        state = _put_back(whole, state, placement.rows, placement.groups)
         return error, (*split_donated(state), draws)
 
 
@@ -1462,19 +1509,20 @@ def prefix_rows(decoder: DecoderState) -> Variables:
 
 
 def _rows_set(held: Variables, places: jax.Array, rows: Variables, taken: jax.Array) -> Variables:
-    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, a place past it dropped: a
-    run's bank holds its layers first in both (`row_axis`)."""
+    """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, each `[groups, count]` of
+    each group's part (`_placed`, `_taken`), a place past the part dropped: a run's bank holds its layers
+    first in both (`row_axis`)."""
     def moved(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array, given: jax.Array) -> jax.Array:
-        layers = (slice(None),) * row_axis(path)
-        return leaf.at[(*layers, places)].set(given[(*layers, taken)].astype(leaf.dtype), mode="drop")
+        axis, groups = row_axis(path), len(places)
+        return _placed(leaf, _taken(given, taken.reshape(-1), groups, axis), places.reshape(-1), groups, axis)
 
     return jax.tree_util.tree_map_with_path(moved, held, rows)
 
 
 def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Array,
               entries: jax.Array) -> tuple[Slots, Slots]:
-    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, the rest as it is; a
-    slot past the rows is dropped."""
+    """The state with each of its `prefix_rows`' `slots` rows set to `states`' `entries`, both `[groups,
+    count]` of each group's own, the rest as it is; a slot past the group's is dropped."""
     state = joined(resident, carried)
     rows = _rows_set(prefix_rows(state.decoder), slots, states, entries)
     # A leaf the store keeps none of stays the slots'.
@@ -1485,9 +1533,78 @@ def _restored(resident: Slots, carried: Slots, states: Variables, slots: jax.Arr
 
 def _captured(states: Variables, resident: Slots, carried: Slots, slots: jax.Array,
               entries: jax.Array) -> Variables:
-    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`); an entry past the store
-    is dropped."""
+    """`states` with `entries` set to the `slots` rows a prefix keeps (`prefix_rows`), both `[groups, count]`
+    of each group's own; an entry past the group's is dropped."""
     return _rows_set(states, entries, prefix_rows(joined(resident, carried).decoder), slots)
+
+
+def _moved(resident: Slots, carried: Slots, sources: jax.Array, targets: jax.Array) -> tuple[Slots, Slots]:
+    """The state with each row at `sources` at `targets`, both `[groups, count]` of each group's own, and its
+    old slot drawing nothing more: its table and its own state move, its pages stay where its table names
+    them. A target past the group's is dropped, and its source stays."""
+    groups, held = len(sources), joined(resident, carried)
+    leaving, landing = sources.reshape(-1), targets.reshape(-1)
+    state = _row_leaves(held, lambda axis, leaf: _placed(leaf, _taken(leaf, leaving, groups, axis), landing,
+                                                         groups, axis))
+    left = jnp.where(landing < held.active.shape[0] // groups, leaving, DROPPED)
+    decoder = state.decoder
+    if decoder.pending is not None:
+        decoder = dataclasses.replace(decoder, pending=_placed(decoder.pending, jnp.full_like(left, -1), left,
+                                                               groups))
+    return split_donated(dataclasses.replace(
+        state, decoder=decoder, active=_placed(state.active, jnp.zeros(left.shape, bool), left, groups)))
+
+
+def move_program(formats: Formats) -> OuterProgram:
+    """The program that moves a server's rows between their groups' slots (`_moved`) over its state in
+    `formats`, the matrices updated in place."""
+    halves = split_donated(formats)
+    return outer_program(_moved, donate_argnums=(0,), in_shardings=(*halves, None, None),
+                         out_shardings=halves)
+
+
+def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int,
+            opening: np.ndarray | None) -> tuple[Slots, Slots]:
+    """The state with every row drawing on from `slots` cached tokens (whole pages of them), so a step reads
+    what it does once its rows are that long (`Programs.seconds`), over whatever keys lie there. A paged row's
+    table names its group's `pages` (0 for a dense cache) in turn up to there and the null page past it
+    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows draft as a fresh one
+    does (`opening`)."""
+    state = joined(resident, carried)
+    capacity, decoder = state.tokens.shape[1] // 2, state.decoder
+    columns = [leaf.shape[-1] for path, leaf in jax.tree_util.tree_leaves_with_path(decoder.cache)
+               if leaf_name(path) == TABLE]
+    page = capacity // columns[0] if columns else 1
+    slots -= slots % page
+
+    def filled(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array) -> jax.Array:
+        if leaf_name(path) in ROW_CURSORS:
+            return jnp.full_like(leaf, slots)
+        if leaf_name(path) != TABLE:
+            return leaf
+        rows, width = leaf.shape[-2] // groups, leaf.shape[-1]
+        named = 1 + jnp.arange(rows * width, dtype=leaf.dtype).reshape(rows, width) % pages
+        return jnp.broadcast_to(jnp.tile(jnp.where(jnp.arange(width) < slots // page, named, NULL_PAGE),
+                                         (groups, 1)), leaf.shape)
+
+    decoder = dataclasses.replace(
+        decoder, cache=jax.tree_util.tree_map_with_path(filled, decoder.cache),
+        positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
+        pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
+        acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
+            jnp.asarray(opening), decoder.acceptance.shape))
+    return split_donated(dataclasses.replace(
+        state, decoder=decoder, step=jnp.ones_like(state.step), budget=jnp.full_like(state.budget, capacity),
+        active=jnp.ones_like(state.active)))
+
+
+def filling_program(formats: Formats, slots: int, groups: int, pages: int,
+                    opening: np.ndarray | None) -> OuterProgram:
+    """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens
+    (`_filled`), the matrices updated in place."""
+    halves = split_donated(formats)
+    return outer_program(functools.partial(_filled, slots=slots, groups=groups, pages=pages, opening=opening),
+                         donate_argnums=(0,), in_shardings=halves, out_shardings=halves)
 
 
 def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
@@ -1497,29 +1614,40 @@ def _pages_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
 
 
 def _gathered(tree: Variables, places: jax.Array, axis_of: Callable[[tuple], int | None]) -> Variables:
-    """Each leaf of `tree` at `places` along its axis `axis_of` names, `[len(places), ...]`, the leaf's
-    every other axis after them, so the host keeps each place alike, an offloaded pool's a page at a time
-    (`pages_read`); None for a leaf it names none of."""
+    """Each leaf of `tree` at `places` `[groups, count]` of each group's part along its axis `axis_of` names,
+    `[groups, count, ...]`, the leaf's every other axis after them, so the host keeps each place alike
+    (`_pages_lent`: each group's on its own devices, an offloaded pool's a page at a time); None for a leaf it
+    names none of."""
     def read(path, leaf):
         axis = None if leaf is None else axis_of(path)
-        return None if axis is None else pages_read(leaf, places, axis)
+        if axis is None:
+            return None
+        held = jnp.moveaxis(_pages_lent(leaf, places, len(places), axis), axis, 0)
+        return held.reshape(*places.shape, *held.shape[1:])
 
     return jax.tree_util.tree_map_with_path(read, tree, is_leaf=lambda x: x is None)
 
 
 def _scattered(tree: Variables, places: jax.Array, held: Variables,
                axis_of: Callable[[tuple], int | None]) -> Variables:
-    """`tree` with its `places`, `[groups, count]`, each group's own, set to `held`'s, each leaf
-    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names, an offloaded pool's a
-    page at a time (`pages_written`); a place past the leaf is dropped."""
+    """`tree` with its `places`, `[groups, count]` of each group's part, set to `held`'s, each leaf
+    `[groups, count, ...]` as `_gathered` reads it along the axis `axis_of` names (`_pages_placed`); a place
+    past the part is dropped."""
     def written(path, leaf, values):
         if values is None:
             return leaf
         axis = axis_of(path)
         assert axis is not None
-        return pages_written(leaf, places.reshape(-1), values.reshape(-1, *values.shape[2:]), axis)
+        flat = jnp.moveaxis(values.reshape(-1, *values.shape[2:]), 0, axis)
+        return _pages_placed(leaf, flat, places, len(places), axis)
 
     return jax.tree_util.tree_map_with_path(written, tree, held, is_leaf=lambda x: x is None)
+
+
+def _one_groups(read: Callable, *held: Slots | Variables, count: int) -> Variables:
+    """The shapes `count` places of one group's take as `read` reads them out of `held`."""
+    shapes = jax.eval_shape(read, *held, jax.ShapeDtypeStruct((1, count), jnp.int32))
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype), shapes)
 
 
 def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
@@ -1528,14 +1656,15 @@ def _pooled_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int | None:
 
 
 def _read_pages(resident: Slots, carried: Slots, pages: jax.Array) -> Variables:
-    """The pool's `pages`, each leaf's `[len(pages), ...]`, a page's every other axis after it, its heads
-    and under a bank its run's layers (`_pages_axis`); None off the pool (`_gathered`)."""
+    """The pool's `pages`, `[groups, count]` of each group's part, each leaf's `[groups, count, ...]`, a
+    page's every other axis after it, its heads and under a bank its run's layers (`_pages_axis`); None off
+    the pool (`_gathered`)."""
     return _gathered(joined(resident, carried).decoder.cache, pages, _pooled_axis)
 
 
 def page_shapes(resident: Slots, carried: Slots, count: int) -> Variables:
     """The shapes `count` of the pool's pages take as `_read_pages` reads them."""
-    return jax.eval_shape(_read_pages, resident, carried, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_pages, resident, carried, count=count)
 
 
 def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Variables) -> tuple[Slots, Slots]:
@@ -1548,9 +1677,9 @@ def _written_pages(resident: Slots, carried: Slots, pages: jax.Array, held: Vari
 
 def page_programs(formats: Formats, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a paged pool's pages between the resident state, kept in `formats`, and the
-    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, the pages handed in a
-    row per group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX
-    writes no slice into an array in host memory, so the host keeps the pages it reads."""
+    host (`dew.inference.pages.Transfers`): reading pages out, and writing pages in, each a row of pages per
+    group placed as the server's admitted rows are (`rows`), the resident matrices donated. JAX writes no
+    slice into an array in host memory, so the host keeps the pages it reads."""
     resident, carried = split_donated(formats)
     return _host_moves(_read_pages, _written_pages, (resident, carried), (resident, carried), rows)
 
@@ -1619,9 +1748,10 @@ def grown_program(formats: Formats) -> OuterProgram:
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,
                 rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The pair of programs that move a device store's places, placed as `placed` (its arguments before the
-    places), to the host and back (`read`, `write`): the write's places handed in a row per group placed as
-    `rows`, its store donated and returned placed as `out`."""
-    return (outer_program(read, in_shardings=(*placed, None)),
+    places), to the host and back (`read`, `write`): each `[groups, count, ...]` with a row per group placed
+    as `rows`, so a process reads and writes its own groups' on its own devices, the write's store donated and
+    returned placed as `out`."""
+    return (outer_program(read, in_shardings=(*placed, None), out_shardings=rows),
             outer_program(write, donate_argnums=(0,), in_shardings=(*placed, None, rows), out_shardings=out))
 
 
@@ -1639,14 +1769,14 @@ def state_programs(formats: Formats, states: Variables) -> tuple[OuterProgram, O
 
 
 def _read_entries(states: Variables, entries: jax.Array) -> Variables:
-    """A row state store's `entries` (`state_programs`' store), each leaf's `[len(entries), ...]`, its run's
-    layers after (`row_axis`, `_gathered`); None off the store."""
+    """A row state store's `entries` (`state_programs`' store), `[groups, count]` of each group's part, each
+    leaf's `[groups, count, ...]`, its run's layers after (`row_axis`, `_gathered`); None off the store."""
     return _gathered(states, entries, row_axis)
 
 
 def entry_shapes(states: Variables, count: int) -> Variables:
     """The shapes `count` of a row state store's entries take as `_read_entries` reads them."""
-    return jax.eval_shape(_read_entries, states, jax.ShapeDtypeStruct((count,), jnp.int32))
+    return _one_groups(_read_entries, states, count=count)
 
 
 def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> Variables:
@@ -1658,8 +1788,8 @@ def _written_entries(states: Variables, entries: jax.Array, held: Variables) -> 
 def entry_programs(states: Variables, rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The programs that move a row state store's entries, placed as `states` is, between the device and
     the host (`dew.inference.pages.States`' spills and uploads): reading entries out, and writing entries
-    in, the entries handed in a row per group placed as the server's admitted rows are (`rows`), the store
-    donated (`_host_moves`)."""
+    in, each a row of entries per group placed as the server's admitted rows are (`rows`), the store donated
+    (`_host_moves`)."""
     placed = jax.tree.map(lambda leaf: leaf.sharding, states)
     return _host_moves(_read_entries, _written_entries, (placed,), placed, rows)
 
@@ -1709,7 +1839,7 @@ class Dispatched:
 
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
-        failed to compile, so that every process holds the same (`Server._drained`)."""
+        failed to compile, so that every process holds the same (`Programs.drained`)."""
         self._executables.pop(self._key(arguments), None)
 
     def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
@@ -1733,19 +1863,6 @@ def compiled_for(program: OuterProgram, *arguments) -> Callable:
     are not static, alone."""
     executable = program.executable(*arguments)
     return lambda *dynamic: program.invoked(executable, arguments, {}, *dynamic)
-
-
-def step_cost(lowered: jax.stages.Lowered) -> float:
-    """What a lowered step costs, for a ratio of two: its seconds as its devices' roofline takes them
-    (`dew.telemetry.instrumentation.roofline`), or its FLOPs where the devices state no rates."""
-    from dew.nn.kernels.generation import gpu_target
-    from dew.telemetry.instrumentation import roofline
-
-    if (seconds := roofline(lowered, gpu_target())) is not None:
-        return seconds
-    counted = lowered.cost_analysis()
-    assert counted is not None, "XLA counts a lowered step's work"
-    return float(counted["flops"])
 
 
 def state_shapes(shapes: Slots, formats: Formats) -> tuple[Slots, Slots]:
@@ -1778,7 +1895,7 @@ def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[
 
 
 class PoolPrograms(NamedTuple):
-    """What a server runs over its cache at one size of its pool (`Server._programs`)."""
+    """What a server runs over its cache at one size of its pool (`Programs.made`)."""
 
     model: nn.Module
     """The model over the pool."""
@@ -1795,19 +1912,18 @@ class PoolPrograms(NamedTuple):
     admitting: Step
     """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""
     movers: dict[str, Callable]
-    """The programs that move the state's pages, tables and row states (`Server._mover_programs`), where they
-    are compiled ahead of the pool."""
+    """The programs that move the state's pages, tables and row states (`Programs._mover_programs`), where
+    they are compiled ahead of the pool."""
     grown: dict[int, Callable]
     """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
-    decodes: set[tuple[int, int]]
-    """The decoding steps compiled beside `chosen`, by the slots each reads and the tokens it feeds a row
-    (`Dense.reach`, `Dense.width`)."""
-    admits: dict[AdmittedSize, set[tuple[int, int]]]
-    """The admitting steps compiled of each size, by the same two."""
+    decodes: set[Held]
+    """The decoding steps compiled beside `chosen`, by what each reads and runs."""
+    admits: dict[AdmittedSize, set[Held]]
+    """The admitting steps compiled of each size, by the same."""
     placed: dict[AdmittedSize, tuple[tuple[int, int, int] | None, ...]]
-    """The bytes each admitting step places on each mesh it runs on (`Server._terms`), as its compiles state
+    """The bytes each admitting step places on each mesh it runs on (`Programs.terms`), as its compiles state
     them (`dew.telemetry.room.admission`); None where one states none. What room the devices have for them is
-    read as it is admitted (`Server._fits`)."""
+    read as it is admitted (`Programs._fits`)."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
@@ -1816,7 +1932,7 @@ class PoolPrograms(NamedTuple):
         """The step a call of `placement` and `admission` runs."""
         if admission is not None:
             return self.admitting
-        plain = not placement.counted and placement.reach is None and placement.width is None
+        plain = not placement.counted and {placement.reach, placement.width, placement.rows} == {None}
         return self.chosen if plain and self.chosen is not None else self.decoding
 
 

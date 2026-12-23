@@ -7,20 +7,27 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
+from types import MappingProxyType
 
-type Facts = dict[Hashable, tuple[Callable[[], Hashable], Hashable]]
+type Facts = Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]
 """The facts a making read (`recording`): each by its reader and question, with a reader asking it again
 and the answer it got."""
 
 type Held[Value] = tuple[Value, Facts]
 """A held value with the facts its making read (`holding`)."""
 
-_RECORDINGS: contextvars.ContextVar[tuple[Facts, ...]] = contextvars.ContextVar("fact_recordings", default=())
+_RECORDINGS: contextvars.ContextVar[tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]] = (
+    contextvars.ContextVar("fact_recordings", default=()))
 """The facts read within each open `recording`, innermost last: what a trace records into, no trace reads,
 so a trace held by its state (`dew.nn.kernels.options.trace_context`) is held in any recording's scope
 (`recording` registers it `dew._cache.untraced` as it first sets it: this module imports no JAX as it
 loads)."""
+
+_LOCK = threading.Lock()
+"""Guards concurrent reads and writes of shared `Facts` recording dicts when a block's context is copied
+into worker threads."""
 
 
 _PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
@@ -98,7 +105,7 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
     from dew import _cache
 
     _cache.untraced(_RECORDINGS)
-    reads: Facts = {}
+    reads: dict[Hashable, tuple[Callable[[], Hashable], Hashable]] = {}
     token = _RECORDINGS.set((reads,) if alone else (*_RECORDINGS.get(), reads))
     try:
         yield reads
@@ -106,9 +113,29 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
         _RECORDINGS.reset(token)
 
 
+@contextlib.contextmanager
+def detached() -> Iterator[None]:
+    """Detach this thread's context from any enclosing `recording` stacks so background workers neither
+    pollute nor concurrently mutate a caller's live `Facts` dicts."""
+    token = _RECORDINGS.set(())
+    try:
+        yield
+    finally:
+        _RECORDINGS.reset(token)
+
+
+def copied(reads: Facts) -> Facts:
+    """Read-only snapshot of `reads` (`Facts`) taken once under `_LOCK`; already-frozen snapshots return in
+    O(1) without recopying."""
+    if isinstance(reads, MappingProxyType):
+        return reads
+    with _LOCK:
+        return MappingProxyType(dict(reads))
+
+
 def still(reads: Facts) -> bool:
     """Whether each fact of `reads` (a `recording`'s) answers now as it did when it was read."""
-    return all(asked() == answer for asked, answer in reads.values())
+    return all(asked() == answer for asked, answer in copied(reads).values())
 
 
 def of(fact: Callable, reads: Facts) -> Facts:
@@ -116,14 +143,19 @@ def of(fact: Callable, reads: Facts) -> Facts:
     of a value by one fact alone (a program's executables by the refusals of the launches its trace read,
     `dew.nn.kernels.options`)."""
     name = f"{fact.__module__}.{fact.__qualname__}"
-    return {key: answered for key, answered in reads.items() if isinstance(key, tuple) and key[0] == name}
+    return MappingProxyType({key: answered for key, answered in copied(reads).items()
+                             if isinstance(key, tuple) and key[0] == name})
 
 
 def replay(reads: Facts) -> None:
     """`reads`, a held value's (`recording`'s), recorded into each open recording, as if read again: a trace
     taking a held value read what its making read."""
-    for recorded in _RECORDINGS.get():
-        recorded.update(reads)
+    if not (recordings := _RECORDINGS.get()):
+        return
+    held = copied(reads)
+    with _LOCK:
+        for recorded in recordings:
+            recorded.update(held)
 
 
 @contextlib.contextmanager
@@ -135,8 +167,9 @@ def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: Tr
     or made again at every call."""
     with recording(alone=True) as reads:
         yield
-    set_here = {key for fact in facts for key in of(fact, reads) if own(key)}
-    replay({key: answered for key, answered in reads.items() if key not in set_here})
+    captured = copied(reads)
+    set_here = {key for fact in facts for key in of(fact, captured) if own(key)}
+    replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in set_here}))
 
 
 def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Question, Answer]:
@@ -154,8 +187,9 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
         if recordings := _RECORDINGS.get():
             key = name, stated((question, named))
             answered = (lambda: stated(reader(*question, **named))), stated(answer)
-            for recorded in recordings:
-                recorded[key] = answered
+            with _LOCK:
+                for recorded in recordings:
+                    recorded[key] = answered
         return answer
 
     return read

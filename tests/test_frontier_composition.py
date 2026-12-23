@@ -659,7 +659,6 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     _assert_hybrid_looped_sm103_contracts(
         lowered, launched_calls, calls, compiled, bins, batch=batch, seq_len=seq_len, fsdp=8,
         knots=read_at.knots, rank=rule.adapter_rank, width=2048)
-    _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
 
 
 def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *,
@@ -720,12 +719,20 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
              or any(any(_is_low(sh, dt) for sh, dt in c.signature[0])
                     and any(_is_b(sh) and dt == "bf16" for sh, dt in c.signature[0]) for c in gmm))
     rev_a = any(_is_a_grad(ops, res) for ops, res in dots)
-    rev_b = (any(_is_b_grad(ops, res) for ops, res in dots)
-             or any(_is_b_grad(c.signature[0], c.signature[1]) for c in tgmm))
-    assert fwd_a and fwd_b and rev_a and rev_b, (
-        fwd_a, fwd_b, rev_a, rev_b,
+    b_tgmm = [c for c in tgmm if _is_b_grad(c.signature[0], c.signature[1])]
+    assert fwd_a and fwd_b and rev_a and b_tgmm, (
+        fwd_a, fwd_b, rev_a, [(c.name, c.signature) for c in tgmm],
         [(ops, res) for ops, res in dots if any(width in sh and rank in sh for sh, _ in (*ops, *res))][:8],
     )
+    for b_call in b_tgmm:
+        assert b_call.kind == "mosaic_gpu", b_call
+        low_ops = [sh for sh, dt in b_call.signature[0]
+                   if dt == "bf16" and len(sh) >= 2 and sh[-1] == depth]
+        out_ops = [sh for sh, dt in b_call.signature[0]
+                   if dt == "bf16" and len(sh) >= 2 and sh[-1] == width]
+        assert (low_ops and out_ops
+                and all(math.prod(sh[:-1]) <= local_rows for sh in (*low_ops, *out_ops))), (
+            b_call.name, b_call.signature)
     assert {"dew_gmm", "dew_tgmm"} <= calls, calls
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     adapted_fwd = [c for c in launched_calls if any(_is_b(sh) for sh, _ in c.signature[0])
@@ -779,10 +786,12 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
         compiled.memory_analysis().temp_size_in_bytes)
 
 
-def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
+@pytest.mark.mesh(devices=2)
+def test_an_offloaded_loop_over_explicit_fsdp_and_manual_experts_steps_as_its_saving_twin():
     """Rows 19027 & 19028: composed `Loop(remat=False) + RematPolicy(offload=(Residual.Q_PROJ,)) + Explicit
     FSDP + all-Manual Mixture + ROUTER_COLLECTION`, plus lazy PJRT host memory defaults and
-    `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`."""
+    `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`: a case of its own, as
+    the sm103 hybrid step's case held it past its group's target (row 16719)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy

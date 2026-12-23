@@ -70,6 +70,26 @@ def assert_same_draws(served, alone) -> None:
         np.testing.assert_array_equal(getattr(served, field), getattr(alone, field), err_msg=field)
 
 
+def submitted(server: Server, requests: Sequence[tuple], first: int = 0) -> list:
+    """The tickets of `requests`, a prompt (text or ids) and its budget each, their keys from `first` on."""
+    return [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests, first)]
+
+
+def served(server: Server, requests: Sequence[tuple], first: int = 0) -> list:
+    """`submitted`'s tickets once all have drawn."""
+    tickets = submitted(server, requests, first)
+    server.run()
+    return tickets
+
+
+def assert_drawn_alone(tickets: Sequence, lone: TextGeneration, requests: Sequence[tuple], first: int = 0
+                       ) -> None:
+    """Each of `submitted`'s tickets drew what `lone` draws of its request alone."""
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
+        assert_same_draws(ticket.result(), lone(prompt if isinstance(prompt, str) else [prompt], budget,
+                                                key=key))
+
+
 def stacked_runs(model: nn.Module, variables: Variables, rows: int, *, held: Variables | None = None
                  ) -> list[tuple[int, ...]]:
     """The runs of layers a scanned decode step over `held`, `model`'s store of `variables` as a task reads
@@ -401,6 +421,8 @@ def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Seq
                 with cache_roundings.traced(), cache_roundings.collected() as written:
                     ticket = server.submit(served_inputs(row, request, vocab), budget, key=index)
                     server.run()
+                    # What it compiles behind its steps is traced under the capture too.
+                    server.programs.drained()
                     generation, = to_budgets([ticket.result().host()], budget, label)
                 shared.append(server.prefix_hits - before)
                 rounds.append(written)
@@ -487,8 +509,8 @@ def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (),
     them and no iteration after."""
     from dew.inference.serving_kernel import AdmittedSize
 
-    size = AdmittedSize(rows, server._piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
-    placed = server._terms(size)[0]
+    size = AdmittedSize(rows, server.sizes.piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
+    placed = server.programs.terms(size)[0]
     assert placed is not None
     return sum(placed)
 
