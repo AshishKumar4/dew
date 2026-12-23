@@ -913,33 +913,31 @@ def test_a_looped_mixture_replays_each_passs_own_routing(count):
 def test_each_exits_coda_replays_its_own_routing():
     """Where every pass exits through a routed coda (`Loop(exits=True)`), the record holds each exit's coda
     its own entries after the later passes' blocks (`looping.routed_exit_offset`), the last pass's coda the
-    stack's own: each coda run chooses the experts of one of them, every one read once."""
-    from dew.batch import sown_calls
-    from dew.nn.backbones.layer_names import layer_index
+    stack's own: moving one exit's entries moves that pass's exit state alone, each other pass's exit as it
+    was, bit for bit, and moving the stack's own moves the logits and no exit."""
     from dew.nn.backbones.looping import routed_exit_offset, routed_layers
-    from dew.nn.moe import ROUTER_COLLECTION, ROUTER_INDICES
 
     experts, loop = 4, Loop(3, layers=(1, 3), step_norm=False, exits=True)
     model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=experts, top_k=2), dtype='float32')
     ids = tokens(jax.random.key(1))
     variables = nn.unbox(model.init(jax.random.key(0), ids))
 
-    def codas(**replay) -> list[np.ndarray]:
-        _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION, 'exits'], **replay)
-        return [np.asarray(indices).reshape(*ids.shape, 2)
-                for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES)
-                if next(index for index in map(layer_index, path) if index is not None) == 3]
+    def run(record):
+        logits, sown = model.apply(variables, ids, train=True, mutable=['exits'],
+                                   routed_experts=jnp.asarray(record))
+        return np.asarray(logits), [np.asarray(state) for state in sown['exits']['states']]
 
-    base = codas()[0]
-    slots = [routed_exit_offset(loop, 4, of) for of in range(loop.steps - 1)] + [3]
     record = np.zeros((*ids.shape, routed_layers(loop, 4), 2), np.int32)
-    for shift, slot in enumerate(slots):
-        record[:, :, slot] = (base + shift + 1) % experts
-    unread = [record[:, :, slot] for slot in slots]
-    for chosen in codas(routed_experts=jnp.asarray(record)):
-        held = next(at for at, slot in enumerate(unread) if np.array_equal(slot, chosen))
-        unread.pop(held)
-    assert not unread
+    record[..., 1] = 1
+    logits, states = run(record)
+    assert len(states) == loop.steps - 1
+    for of, slot in [*((of, routed_exit_offset(loop, 4, of)) for of in range(loop.steps - 1)), (None, 3)]:
+        moved = record.copy()
+        moved[:, :, slot] = (record[:, :, slot] + 2) % experts
+        moved_logits, moved_states = run(moved)
+        for at, (state, was) in enumerate(zip(moved_states, states, strict=True)):
+            assert np.array_equal(state, was) == (at != of), (of, at)
+        assert np.array_equal(moved_logits, logits) == (of is not None), of
 
 
 def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():

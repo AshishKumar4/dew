@@ -33,9 +33,10 @@ from dew.batch import Variables
 from dew.collective import read_home
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, Unread
+from dew.interop.weights import checkpoint_dtype
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
-from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder
+from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder, prediction_depths
 
 if TYPE_CHECKING:
     from dew.interop.pretrained import _Translated
@@ -164,16 +165,18 @@ def without_section(config: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in config.items() if key != SECTION}
 
 
+def stating(config: Mapping[str, object], stated: Mapping[str, object]) -> Mapping[str, object]:
+    """`config` with its decoder's section stating the loop `stated` (`section`)."""
+    text = config.get("text_config")
+    if isinstance(text, Mapping):
+        return {**config, "text_config": {**text, SECTION: dict(stated)}}
+    return {**config, SECTION: dict(stated)}
+
+
 def released_config(config: Mapping[str, object], model) -> Mapping[str, object]:
     """The config a release of `model` from a source of `config` publishes: its decoder's section stating
     the residual-read loop it runs (`section`), where it runs one."""
-    if not held_loop(model):
-        return config
-    stated = dict(section(decoder_of(model)))
-    text = config.get("text_config")
-    if isinstance(text, Mapping):
-        return {**config, "text_config": {**text, SECTION: stated}}
-    return {**config, SECTION: stated}
+    return stating(config, section(decoder_of(model))) if held_loop(model) else config
 
 
 def decoder_of(model: nn.Module) -> nn.Module:
@@ -285,20 +288,29 @@ def apart(tensors: Mapping[str, Stored], release: Mapping[str, object]
 
 
 def looped_translation(translated: _Translated, stated: Mapping[str, object], tensors: Mapping[str, Stored],
-                       release: Mapping[str, object], dtype: str) -> _Translated:
+                       release: Mapping[str, object], param_dtype: str) -> _Translated:
     """A load's `translated` source, the decoder a residual-read loop repeats, running the loop its release
-    states (`loaded`), its axes the looped model's own."""
-    from dew.interop.decoder_parts import check_decoder_tree
-
+    states (`loaded`), each of the loop's own leaves held at the shape the looped model draws it, refused by
+    path where the release holds it at another or none; its axes the looped model's own."""
     built = translated.built
-    model, variables = loaded(built.model, built.variables, stated, tensors, release, dtype)
-    # Every leaf the looped model computes with held at its shape, or refused by path before any is read.
-    return translated._replace(built=built._replace(model=model, variables=variables,
-                                                    axes=check_decoder_tree(variables, model)))
+    model, variables = loaded(built.model, built.variables, stated, tensors, release, param_dtype)
+    drawn = flatten_dict(dict(_decoder_params(model, _drawn(model))))
+    held = flatten_dict(dict(_decoder_params(model, variables)))
+    wrong = sorted("/".join(path) for path, leaf in drawn.items()
+                   if own(path) and (path not in held or tuple(np.shape(held[path])) != tuple(leaf.shape)))
+    if wrong:
+        raise ValueError(f"the release's residual-read loop holds none of, or other shapes of, {wrong}")
+    return translated._replace(built=built._replace(model=model, variables=variables, axes=None))
+
+
+def _drawn(model: nn.Module) -> Variables:
+    """The shapes of `model`'s variables as a draw makes them, read off its init traced for shapes alone."""
+    ids = np.zeros((1, 2 + prediction_depths(model)), np.int32)
+    return jax.eval_shape(model.init, jax.random.key(0), ids)
 
 
 def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],
-           release: Mapping[str, object], dtype: str) -> tuple[nn.Module, Variables]:
+           release: Mapping[str, object], param_dtype: str) -> tuple[nn.Module, Variables]:
     """`model` and its `variables`, the decoder a residual-read loop repeats, running the loop its release's
     `stated` section states, the loop's own parameters read from the release's `tensors` (each by the name
     `loop_split` gives it, `loop_tensors`) in `dtype`; of a load reading no values, their shapes."""
@@ -306,6 +318,8 @@ def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: M
     at = prefix(release)
 
     def leaf(value: Stored, *, swapped: bool):
+        # Each leaf in the dtype the load keeps its stored one in (`checkpoint_dtype`): a float32 one whole.
+        dtype = checkpoint_dtype(np.dtype(value.dtype), param_dtype)
         value = value.swapaxes(1, 2) if swapped else value
         return (jax.ShapeDtypeStruct(value.shape, dtype) if isinstance(value, Unread)
                 else np.asarray(value).astype(dtype))

@@ -116,7 +116,11 @@ def lazy_route(config: Mapping[str, object]) -> DecoderRoute | WrapperRoute:
     """The route of a source read one tensor at a time (`native_backbone`): an unquantized registered
     decoder or its media wrapper, of a family whose preparation leaves its tensors as they are stored, or
     splits a packed one into views of it (`Packed.viewed`).
-    Any other source is refused on its config, before any weight is read or any verification runs."""
+    Any other source is refused on its config, before any weight is read or any verification runs. A
+    residual-read loop stated beside its decoder's fields routes the decoder it repeats (`loop_release`)."""
+    from dew.interop import loop_release
+
+    config = loop_release.without_section(config)
     if source_quantization(config) is not None:
         raise ValueError("a lazy read takes unquantized safetensors; a whole-model codec is not bounded")
     decoder_parts.refuse_drafter(config)
