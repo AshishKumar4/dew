@@ -229,7 +229,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  out_tensor_scale: float | None = None, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None) -> CompositeOut:
     del persistent, uses_clc, uses_pdl, accurate
-    e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, False)
+    e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
@@ -373,7 +373,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         outside = [jnp.zeros((), value.dtype) for value in made]
         if accum is not None:
             outside[0] = accum.astype(made[0].dtype)
-        made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in zip(made, outside))
+        pairs = zip(made, outside, strict=True)
+        made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in pairs)
         made = _scattered(made, rows_at)
         return made[0] if len(made) == 1 else made
     if bias is not None:
