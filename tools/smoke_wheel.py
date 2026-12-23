@@ -5,11 +5,12 @@
 
 The wheel is installed twice, each time into an empty environment, from PyPI's index and the indexes Dew's
 installs read (`INDEXES`: Dew's package index, which serves Dew's JAX build, dewml's releases and the forks
-Dew carries, and a release under test's staging), so a requirement none can serve fails here: as a user
-installs it (pip, every requirement at its newest), and at the lower bound each of dewml's requirements
+Dew carries, and a release under test's staging), so a requirement none can serve fails here: every
+requirement at its newest, as a user installs it, and at the lower bound each of dewml's requirements
 declares (uv's `lowest-direct` resolution), so a floor older than the code it runs fails here too (row 862: 11
-requirements had none, and optax's and huggingface_hub's predated an API Dew calls). Then, in each, from
-outside the checkout so nothing of it is importable:
+requirements had none, and optax's and huggingface_hub's predated an API Dew calls). uv installs what the
+wheel requires, and pip the wheel over it with no index, so pip's own reading of those requirements must find
+each met. Then, in each, from outside the checkout so nothing of it is importable:
 
 - every module the wheel installed compiles (`compileall`), so a syntax
   error anywhere in the package fails, imported or not;
@@ -22,8 +23,11 @@ outside the checkout so nothing of it is importable:
 - a real native Rime e-graph saturation and exact in-process HiGHS MILP solve
   succeeds and returns a positive optimal cost.
 
-Exits nonzero on the first failure. The release workflow runs this on the
-artifact it then uploads; CI's package job runs it on every push.
+Before them, the accelerator extras resolve from those indexes, and the wheel does not from PyPI alone, whose
+jax lacks Dew's fixes.
+
+Exits nonzero on the first failure, 75 where an index did not answer (`asked`). The release workflow runs this
+on the artifact it then uploads; CI's package job runs it on every push.
 """
 
 from __future__ import annotations
@@ -47,6 +51,8 @@ INDEXES = tuple(line.removeprefix("--extra-index-url ").strip() for line in
 (dew._builds.PACKAGE_INDEX), the one place Dew's JAX build is served, and, while a pin's release is under
 test, the index's staging of it, which /simple lists only once the pin's train is green (row 6829): the pin's
 own package gate installs from it, as its locks do (tools/lock_environment.sh)."""
+FROM = tuple(flag for index in INDEXES for flag in ("--extra-index-url", index))
+"""uv's options that read `INDEXES` beside PyPI, its default."""
 
 TRAIN = """
 import sys
@@ -124,6 +130,17 @@ def run(*command: str | Path, cwd: Path) -> None:
     subprocess.run([str(part) for part in command], cwd=cwd, check=True)
 
 
+def asked(*command: str | Path, cwd: Path) -> bool:
+    """Whether what uv's `command` asks of the indexes resolves, and is fetched. uv ends 1 where it does not,
+    and 2 where an index gave no answer (one answered 502), of a listing or of a file: that grades no wheel,
+    and ends 75. Every index is read here."""
+    print("+ uv pip", " ".join(map(str, command)), flush=True)
+    ended = subprocess.run(["uv", "pip", *map(str, command)], cwd=cwd, stdout=subprocess.DEVNULL).returncode
+    if ended == 2:
+        sys.exit(75)
+    return ended == 0
+
+
 def requirements(wheel: Path) -> list[str]:
     """The requirements `wheel` installs with no extra on this machine (its Requires-Dist, as
     tools/check_distribution.py reads it, each marker evaluated with no extra named)."""
@@ -131,28 +148,35 @@ def requirements(wheel: Path) -> list[str]:
             if (marker := Requirement(line).marker) is None or marker.evaluate({"extra": ""})]
 
 
-def smoke(wheel: Path, lowest: bool) -> None:
-    """`wheel` installed into an empty environment, every requirement at its newest or, `lowest`, at the lower
-    bound dewml declares, and used (the module's doc)."""
+def resolves(wheel: Path) -> None:
+    """`wheel`'s accelerator extras resolve from PyPI and `INDEXES`, and nothing of it from PyPI alone: an
+    install there would run on a jax without Dew's fixes, which only Dew's index serves."""
+    with tempfile.TemporaryDirectory(prefix="dew-wheel-") as scratch:
+        root, target = Path(scratch), ("--python-version", f"{sys.version_info[0]}.{sys.version_info[1]}",
+                                       "--python-platform", "x86_64-manylinux_2_31")
+        for name, indexes in (("dewml", ()), *((f"dewml[{accelerator},quantization,profile]", FROM)
+                                               for accelerator in ("cuda12", "cuda13", "tpu"))):
+            (root / "asked.in").write_text(f"{name} @ {wheel.as_uri()}\n")
+            if asked("compile", "--quiet", *target, *indexes, "asked.in", cwd=root) != bool(indexes):
+                sys.exit(f"{name} {'does not resolve' if indexes else 'resolves from PyPI alone'}")
+
+
+def smoke(wheel: Path, resolution: str) -> None:
+    """`wheel` installed into an empty environment, its requirements as uv's `resolution` chooses them, and
+    used (the module's doc)."""
     with tempfile.TemporaryDirectory(prefix="dew-wheel-") as scratch:
         root = Path(scratch)
         venv.create(root / "env", with_pip=True)
         python = root / "env" / "bin" / "python"
-        # tools/pip.txt's pip first: older pips trust the roots of eMudhra's compromised CAs (2026-10-20).
-        run(python, "-m", "pip", "install", "--quiet", "-r", Path(__file__).with_name("pip.txt"), cwd=root)
-        indexes = ("--index-url", "https://pypi.org/simple",
-                   *(flag for index in INDEXES for flag in ("--extra-index-url", index)))
-        if lowest:
-            # uv's lowest-direct lowers a project's own requirements, which a built wheel's are not to it:
-            # they are named here as direct ones, read from the wheel's metadata, and the wheel goes in after.
-            (root / "requirements.txt").write_text("\n".join(requirements(wheel)) + "\n")
-            run("uv", "pip", "install", "--quiet", "--python", python, "--resolution", "lowest-direct",
-                *indexes, "-r", root / "requirements.txt", cwd=root)
-            run("uv", "pip", "install", "--quiet", "--python", python, "--no-deps", wheel, cwd=root)
-            # What the lower bounds resolved to, for the log.
-            run("uv", "pip", "freeze", "--python", python, cwd=root)
-        else:
-            run(python, "-m", "pip", "install", "--quiet", *indexes, wheel, cwd=root)
+        # uv's lowest-direct lowers a project's own requirements, which a built wheel's are not to it: they
+        # are named here as direct ones, read from the wheel's metadata, and the wheel goes in after.
+        (root / "requirements.txt").write_text("\n".join(requirements(wheel)) + "\n")
+        if not asked("install", "--quiet", "--python", python, "--resolution", resolution, *FROM,
+                     "-r", "requirements.txt", cwd=root):
+            sys.exit(f"{wheel.name}: its requirements do not install ({resolution})")
+        run(python, "-m", "pip", "install", "--quiet", "--no-index", wheel, cwd=root)
+        # What they resolved to, for the log.
+        run("uv", "pip", "freeze", "--python", python, cwd=root)
         # find_spec locates the package without importing it, so a module
         # that does not compile fails at compileall, named.
         locate = ("import importlib.util, pathlib; "
@@ -162,16 +186,17 @@ def smoke(wheel: Path, lowest: bool) -> None:
         run(python, "-m", "compileall", "-q", package, cwd=root)
         run(root / "env" / "bin" / "dew", "--help", cwd=root)
         run(python, "-c", TRAIN, root / "tokens", cwd=root)
-    print(f"{wheel.name}: installs at its requirements' {'lower bounds' if lowest else 'newest'}, compiles, "
-          "runs `dew --help` and trains")
+    print(f"{wheel.name}: installs with its requirements at their {resolution}, compiles, runs `dew --help` "
+          "and trains")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     wheel = parser.parse_args().wheel.resolve()
-    for lowest in (False, True):
-        smoke(wheel, lowest)
+    resolves(wheel)
+    for resolution in ("highest", "lowest-direct"):
+        smoke(wheel, resolution)
 
 
 if __name__ == "__main__":

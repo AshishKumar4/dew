@@ -3,8 +3,8 @@
 A runner starts empty, so a shard compiled again every program the last train's shards had (37% of their
 CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kept for its CPU class, which
 it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
-Once its commit is main, gha-compiled.yml finds the run that tested it (`tested`) and joins them to the
-class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
+Once its commit is main, gha-compiled.yml finds what the runs that tested it left (`left`) and joins them to
+the class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
 that changed, or another jaxlib, flag or CPU, is another key, so no lock names the caches (a third of its
 changes left JAX as it was), and what no shard reads any more is the first to leave when a class outgrows
 its size.
@@ -14,6 +14,7 @@ program's code is much another's. JAX also writes each in place: one a killed te
 decompress, and is not packed."""
 
 import argparse
+import collections
 import concurrent.futures
 import io
 import json
@@ -22,6 +23,7 @@ import re
 import subprocess
 import tarfile
 import time
+import zipfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -131,22 +133,36 @@ def listed(path: str, name: str) -> list[dict[str, Any]]:
     return [each for page in asked(path, "--paginate", "--slurp") for each in page[name]]
 
 
-def tested(landed: str) -> tuple[int | str, list[str]]:
-    """The run whose shards tested commit `landed` and the CPU classes they left programs for, or neither:
-    main's own train workflow, started by the repository's owner as the land queue starts it, its archives
-    named by that whole commit. A run's title is its starter's words, and one on another branch runs that
-    branch's workflow: neither says what was tested (row 19604). A stopped run counts: a train takes the
-    shards that had finished, each of which left its programs only once every task of it was green
-    (`pack`)."""
+def left(landed: str) -> dict[str, list[int]]:
+    """The archives of programs commit `landed`'s test shards left, by CPU class: those named by that whole
+    commit, of every run of main's own train workflow the repository's owner started for it, as the land queue
+    does. A run's title is its starter's words, and one on another branch runs that branch's workflow: neither
+    says what was tested (row 19604). Every such run counts, stopped or not: a commit run twice lands by
+    either, and a shard left its programs only once every task of it was green (`pack`; row 19712)."""
+    found = collections.defaultdict(list)
     started = asked("actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100")
     for run in started["workflow_runs"]:
         if (run["head_branch"] == "main" and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
                 and run["display_title"].startswith(f"train-gha shards {landed[:9]}")):
-            names = (re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"])
-                     for each in listed(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"))
-            if classes := sorted({name[1] for name in names if name}):
-                return run["id"], classes
-    return "", []
+            for each in listed(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"):
+                name = re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"])
+                if name and not each["expired"]:
+                    found[name[1]].append(each["id"])
+    return found
+
+
+def fetch(into: Path, archives: Sequence[int], landed: str) -> None:
+    """Unpack each of `archives` (`left`'s) of commit `landed` into `into`. One GitHub no longer lists,
+    expired or replaced since it did, is said and left out, its programs for the next train to compile; one
+    it lists and does not give ends the job."""
+    for archive in archives:
+        zipped = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{archive}/zip"]
+        got = subprocess.run(zipped, stdout=subprocess.PIPE, check=False)
+        if got.returncode and not any(archive in kept for kept in left(landed).values()):
+            print(f"::warning::archive {archive} went before it was fetched: its programs are compiled again")
+            continue
+        got.check_returncode()
+        zipfile.ZipFile(io.BytesIO(got.stdout)).extractall(into / str(archive))
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
@@ -181,6 +197,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     commands.choices["join"].add_argument("limit", type=int)
     commands.choices["join"].add_argument("archives", type=Path, nargs="*")
     commands.add_parser("find")
+    commands.add_parser("fetch").add_argument("into", type=Path)
+    commands.choices["fetch"].add_argument("archives", type=int, nargs="*")
     for name in ("superseded", "replace"):
         commands.add_parser(name).add_argument("cpu_class")
     given = parser.parse_args(argv)
@@ -190,8 +208,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         case "pack":
             pack(given.root, given.held, given.archive, given.verdicts)
         case "find":
-            run, classes = tested(os.environ["GITHUB_SHA"])
-            print(f"run={run}\nclasses={json.dumps(classes)}")
+            kept = sorted(left(os.environ["GITHUB_SHA"]).items())
+            print("left=" + json.dumps([{"class": cpu_class, "archives": " ".join(map(str, archives))}
+                                        for cpu_class, archives in kept]))
+        case "fetch":
+            fetch(given.into, given.archives, os.environ["GITHUB_SHA"])
         case "superseded":
             later = landings(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])["behind"]
             print(f"superseded={json.dumps(bool(later))}")

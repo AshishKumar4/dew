@@ -1,8 +1,8 @@
 name: Keep the test shards' compiled programs
 
 # A train's test shards (train-gha.yml) only read the caches of compiled programs: an unlanded or red commit writes none.
-# The commit a train tested is main's next tip as it is, so this push finds the shards run whose archives name it and
-# joins the programs its shards left to their CPU classes' caches (tools/armada/compiled.py).
+# The commit a train tested is main's next tip as it is, so this push finds the archives that name it and joins the
+# programs in them to their CPU classes' caches (tools/armada/compiled.py).
 on:
   push:
     branches: [main]
@@ -21,8 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run: ${{ steps.find.outputs.run }}
-      classes: ${{ steps.find.outputs.classes }}
+      left: ${{ steps.find.outputs.left }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,7 +37,7 @@ jobs:
 
   keep:
     needs: find
-    if: needs.find.outputs.classes != '[]'
+    if: needs.find.outputs.left != '[]'
     permissions:
       contents: read
       actions: write
@@ -50,7 +49,7 @@ jobs:
       # would drop what was read longest ago, the environments and fixtures before the programs just restored here.
       max-parallel: 1
       matrix:
-        class: ${{ fromJson(needs.find.outputs.classes) }}
+        include: ${{ fromJson(needs.find.outputs.left) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,15 +63,17 @@ jobs:
           key: &kept compiled-${{ matrix.class }}-${{ github.sha }}
           restore-keys: |
             compiled-${{ matrix.class }}-
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ needs.find.outputs.run }}
-          github-token: ${{ github.token }}
-          pattern: compiled-${{ matrix.class }}-${{ github.sha }}-*
-          path: ${{ runner.temp }}/left
+      - name: Fetch what its shards left
+        shell: bash
+        run: python3 tools/armada/compiled.py fetch "$RUNNER_TEMP/left" $ARCHIVES
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVES: ${{ matrix.archives }}
       - name: Join them to the class's programs
         shell: bash
-        run: python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
+        run: |
+          shopt -s nullglob
+          python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
         env:
           # A class's programs plain, about a tenth of it as GitHub compresses them: six full classes are 4.4 GB of
           # the repository's 10.7, beside the 5.3 of environments and fixtures every shard starts from. A class's

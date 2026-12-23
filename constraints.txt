@@ -14,7 +14,7 @@
 # END package index
 jax==0.12.2.post35; sys_platform == 'linux' and platform_machine == 'x86_64'
 jax==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'
-rime==0.1.8
+rime==0.1.11
 
 # The CA bundle requests, httpx and the Hub verify TLS with: 2026.10.19 dropped emSign ECC Root CA - G3,
 # whose intermediates' private keys were compromised in October 2026 (tests/test_trust_store.py).
