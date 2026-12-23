@@ -2,7 +2,7 @@
 
 A Cloud TPU slice is a set of TPU chips attached to one or more worker VMs. A job on a multi-worker slice runs the same program on every worker, and the workers join one JAX process pool. `dew tpu` runs `gcloud`, SSH and rsync for you: it creates a slice, installs the environment on each worker and starts a recipe on all of them. To run some other program on every worker as one pool, use `dew launch --tpu NAME` ([Multi-node training](guides/multi-node.md)).
 
-Every resource command on this page has `--dry-run`, so it prints the commands `dew tpu` would run without creating cloud resources or connecting to any worker. A dry run that succeeds has not checked cloud permissions, capacity, networking, TPU execution or distributed training.
+Every resource command on this page has `--dry-run`, so it prints the commands `dew tpu` would run without creating cloud resources or connecting to any worker. A dry run does not check permissions or capacity.
 
 ## Prerequisites
 
@@ -77,11 +77,11 @@ Without a source flag, setup installs `jax[tpu]` and then the Dew release you ch
 
 `--git-key FILE` copies a private key to every worker as `~/.ssh/id_ed25519` and adds github.com to the trusted hosts, so the workers can clone private repositories over ssh. Use a deploy key that can reach only what the job needs.
 
-A real setup ends by asking each worker for `jax.device_count()` and `jax.local_device_count()`, and it compares the global count with the slice size you asked for. For a two-worker v5e-16, the preview expects 16 global devices and 8 local devices per worker. These are the counts setup expects; they were not read from a deployed slice.
+A real setup ends by asking each worker for `jax.device_count()` and `jax.local_device_count()`, and it compares the global count with the slice size you asked for. For a two-worker v5e-16, the preview expects 16 global devices and 8 local devices per worker.
 
 ## Checking a deployed slice
 
-After a real setup, read the report from every worker. READY means the resource exists. It does not mean your training program can finish a collective operation. The device-count check does not test checkpoint access, input throughput, or your model's sharding layout either.
+After a real setup, read the report from every worker. READY means only that the resource exists.
 
 To preview a command on all workers:
 
@@ -90,9 +90,9 @@ dew launch --tpu dew-16 --zone us-central2-b --dry-run -- \
     python -c 'import jax; print(jax.process_index(), jax.process_count(), jax.device_count(), jax.local_device_count())'
 ```
 
-`dew launch --tpu` starts one SSH command per worker. Each command sources `~/.dew-env` first, each line of output is prefixed with its worker's rank, and when one worker fails the launcher stops the rest. [Multi-node training](guides/multi-node.md) covers `--cwd` and multislice runs. Your program still has to initialize distributed JAX before it creates device arrays; the training recipes do that. The `python -c` command above only shows what JAX sees in each process, so it does not test distributed training.
+`dew launch --tpu` starts one SSH command per worker. Each command sources `~/.dew-env` first, each line of output is prefixed with its worker's rank, and when one worker fails the launcher stops the rest. [Multi-node training](guides/multi-node.md) covers `--cwd` and multislice runs. Your program still has to initialize distributed JAX before it creates device arrays; the training recipes do that.
 
-Before you trust a deployment, run a short recipe with the mesh and global batch size you plan to use. Check that every process joins, that updates are finite, and that every process can read the data and write to the checkpoint location. Then restore from that checkpoint in a second short run. None of the previews on this page do any of that on real hardware.
+Before you trust a deployment, run a short recipe with the mesh and global batch size you plan to use. Check that every process joins, that updates are finite, and that every process can read the data and write to the checkpoint location. Then restore from that checkpoint in a second short run.
 
 ## Data and training jobs
 
@@ -112,7 +112,7 @@ dew launch --tpu dew-16 --zone us-central2-b --cwd dew --dry-run -- \
     --trainer.checkpoint-dir /home/you/dew-checkpoints --trainer.name byte-demo --max-new-tokens 0
 ```
 
-The settings say nothing about TPU performance. `sync` copies the checkout to every worker, and `dew launch --tpu` starts the recipe on every worker as one pool, prefixing each line of output with its worker's rank.
+`sync` copies the checkout to every worker, and `dew launch --tpu` starts the recipe on every worker as one pool, prefixing each line of output with its worker's rank.
 
 In this example each worker writes checkpoints to its own local disk. The same local path on two workers is usually two different disks, so this is not durable shared storage for a multi-host run. Before a real run, pick a checkpoint store that every process can reach, set up its credentials and test it.
 
