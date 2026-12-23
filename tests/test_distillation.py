@@ -32,7 +32,7 @@ from reference_error import as_given, assert_as_exact, assert_rows_near, equatio
 from dew.batch import FROZEN, LOOP_PASSES, PHASE, TEXT_KEY, Phase, freeze, leaves_by_path
 from dew.data.chat import ROLES_KEY, Role
 from dew.data.dataset import Loader, replayed
-from dew.nn import categorical
+from dew.nn import categorical, programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
@@ -308,8 +308,9 @@ TABLE_VIEWS = frozenset({"slice", "dynamic_slice", "convert_element_type", "tran
 
 def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
     """The matmul work (2 * rows * columns * depth a product) `jaxpr` runs on a table, the values `marked`
-    holds and their views (`TABLE_VIEWS`), however its products are cut or outlined: a scan's body weighed by
-    its length, a cond by its costliest branch; and which of its outputs are views of the table."""
+    holds and their views (`TABLE_VIEWS`), however its products are cut or outlined: a call's program and a
+    high-level operation's expansion read through (`programs.called`, `programs.high_expansion`), a scan's
+    body weighed by its length, a cond by its costliest branch; and which of its outputs are its views."""
     marked, work = set(marked), 0.0
 
     def inner(sub, reads) -> tuple[float, list[bool]]:
@@ -330,10 +331,16 @@ def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
         elif name == "while":
             spent, _ = inner(params["body_jaxpr"].jaxpr, reads[params["cond_nconsts"]:])
             assert not spent, "a while loop's trips are unknown"
-        elif (sub := params.get("jaxpr", params.get("call_jaxpr"))) is not None:
-            sub = getattr(sub, "jaxpr", sub)
-            spent, outs = inner(sub, reads)
+        elif name in ("scan", "shard_map"):
+            spent, outs = inner(getattr(params["jaxpr"], "jaxpr", params["jaxpr"]), reads)
             work += spent * params.get("length", 1)
+        elif (sub := programs.called(equation)) is not None:
+            spent, outs = inner(sub, reads)
+            work += spent
+        elif (sub := programs.high_expansion(equation)) is not None:
+            spent, outs = inner(sub, [read for var, read in zip(equation.invars, reads, strict=True)
+                                      if not isinstance(var, jcore.Literal)])
+            work += spent
         elif name in TABLE_VIEWS and any(reads):
             outs = [True] * len(equation.outvars)
         marked |= {var for var, out in zip(equation.outvars, outs or (), strict=False) if out}
