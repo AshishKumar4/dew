@@ -99,7 +99,6 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     them (an H100 MoE step's expert casts, about 6.5 ms a step). A jump to the place priced closest where none
     cleared asks the start's Newton-Schulz stacks parted first, where its miss reads parting as clearing it,
     before that place (row 19659: the closest place's miss refused a Muon run its parting cleared)."""
-    import functools
     from types import SimpleNamespace
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
@@ -126,7 +125,7 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     fake.jumped, fake.asked_jump = jumped, asked_jump
     # A single device's search: its start asks no other effort.
     fake.at, fake.at_default_effort = (lambda rung: None), (lambda place, ask: None)
-    fake.asked_closest = functools.partial(FitSearch.asked_closest, fake)
+    fake.asked_closest = lambda *asked: FitSearch.asked_closest(fake, *asked)
     split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung, first=0, *, once=False: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
