@@ -599,7 +599,9 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                                                                                      rows):
     """A gated delta net's staged call (a speculative block's one verify) and the commit keeping a part of
     its tokens, lowered for an sm103: each steps every token in one launch a layer, as one decode token
-    takes, not a launch a token, the verify over the whole call's tokens; the state and the conv's history
+    takes (a lone token Rime's staged step of it where Rime takes it, `recurrence._rime_staged`), not a launch
+    a token, that launch reading the state, the conv's history and its taps together and no conv launched
+    apart, the verify over the whole call's tokens; the state and the conv's history
     written once, after the last token, by the verify, and alone, with no output, by the commit's fold (row
     19341); and the verify runs every other launch a decode token runs, the same kernel over the same arrays
     (row 17289's review). So with the fused token named, over a conv of four taps or of one, whose history
@@ -626,33 +628,51 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
         return decode_ops(model, params, 0, None).commit(state, after, kept).cache
 
     def launched(step, *given) -> collections.Counter:
-        # Each Mosaic launch some run reaches, by its kernel's name and module and the arrays it reads and
-        # returns.
+        # Each Mosaic or Rime launch some run reaches, by its kernel's name and module and the arrays it reads
+        # and returns.
         with generation.assumed("sm103"), generation.chosen(**({"delta_decode": named} if named else {})):
             lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
         return collections.Counter((call.name, call.ir, call.signature) for call in reached_calls(lowered)
-                                   if call.kind == "mosaic_gpu")
+                                   if call.kind in ("mosaic_gpu", "rime"))
 
     tokens, kept = jnp.zeros((rows, block), jnp.int32), jnp.ones(rows, jnp.int32)
     token, staged = launched(decoded, tokens[:, 0]), launched(verified, tokens)
     folded = launched(committed, tokens, kept) - staged
     cache = jax.tree.leaves(state.cache)
     states, histories = ({leaf.shape for leaf in cache if leaf.ndim == ndim} for ndim in (4, 3))
+    # The conv's taps `[width, taps]`, which a lone token's conv reads in a launch of its own beside its step.
+    filters = {(width, held + 1) for _, held, width in histories}
+    # A four-tap stage's one launch reads the conv's history and its taps beside the state, and the whole
+    # call's tokens `[rows, block, width]`; a one-tap conv's holds no history, its tokens scaled first
+    # (`recurrence._one_tap`), its launch reading their queries, keys and values.
+    convolved = (histories, filters) if taps > 1 else ()
+    streams = {(rows, block, width) for _, _, width in histories}
+
+    def reading(calls, shapes) -> list:
+        return [call for call in calls.elements() if any(shape in shapes for shape, _ in call[2][0])]
 
     def stepping(calls) -> list:
-        return [call for call in calls.elements() if any(shape in states for shape, _ in call[2][0])]
+        return reading(calls, states)
+
+    def convolving(calls) -> list:
+        # A conv of its own: its taps read apart from the state.
+        return [call for call in reading(calls, filters) if call not in reading(calls, states)]
 
     listed = [[(name, signature) for name, _, signature in calls] for calls in (token, staged, folded)]
     layers = model.num_layers
     assert [len(stepping(calls)) for calls in (staged, folded)] == [layers] * 2, listed
+    assert not convolving(staged) and not convolving(folded), listed
+    for _, _, (reads, _) in stepping(staged) + stepping(folded):
+        assert all({shape for shape, _ in reads} & shapes for shapes in convolved), listed
     assert named is None or len(stepping(token)) == layers, listed
     for _, _, (reads, writes) in stepping(staged):
-        assert any(shape[:2] == (rows, block) for shape, _ in reads), listed
+        read = {shape for shape, _ in reads}
+        assert read & streams if taps > 1 else any(shape[:2] == (rows, block) for shape in read), listed
         assert not any(shape[:1] == (block,) and shape[1:] in states | histories
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    assert staged >= token - collections.Counter(stepping(token)), listed
+    assert staged >= token - collections.Counter(reading(token, states | histories | filters)), listed
 
 
 @pytest.mark.parametrize("valid, segments", [

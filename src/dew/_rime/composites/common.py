@@ -48,6 +48,7 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.recurrence",
     "rime.recurrence_step",
     "rime.recurrence_step_pool",
+    "rime.recurrence_step_staged",
     "rime.recurrence_bwd",
     "rime.recurrence_chunk_bwd_dq_dh",
     "rime.recurrence_chunk_bwd_wy_key",
