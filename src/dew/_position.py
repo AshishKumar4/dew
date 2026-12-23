@@ -21,7 +21,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 from dew._records import JSON, boolean, integer, json_value, listed, record, text
 
@@ -246,7 +246,19 @@ type Cursor = Global | Ramped
 """A stream's place typed, as it stands after a batch (`dew.data.dataset.Cursored`): encoded only where a
 checkpoint stores it or a stream is restored to it (`stored`), not after every batch the stream reads."""
 
-type Place = bytes | Cursor | None
+@dataclasses.dataclass(frozen=True)
+class Unread:
+    """The place of a stream a run has not opened, read where a checkpoint stores it or a branch restores it
+    (`stored`) and nowhere else: a fit at its cap already rolls an update back with no read of its data, and
+    opens its stream only where a save or a branch needs where it starts."""
+
+    read: Callable[[], Read]
+
+
+type Read = bytes | Cursor | None
+"""A stream's place as it was read: its bytes, its typed place, or none."""
+
+type Place = Read | Unread
 """A run's data position as its prefetch hands it on: a stream's bytes, its typed place, or none."""
 
 
@@ -257,8 +269,9 @@ def encoded(place: Cursor) -> bytes:
 
 def stored(place: Place) -> bytes | None:
     """`place` as the bytes a checkpoint stores and a stream restores (`encoded`), bytes and none as they
-    are: the one encoding of a run's typed place."""
-    return encoded(place) if isinstance(place, (Global, Ramped)) else place
+    are, an unread one read first (`Unread`): the one encoding of a run's typed place."""
+    read = place.read() if isinstance(place, Unread) else place
+    return encoded(read) if isinstance(read, (Global, Ramped)) else read
 
 
 def global_of(place: bytes | Cursor) -> Global:

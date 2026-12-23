@@ -62,7 +62,13 @@ from dew.data.handed import Handed, native
 from dew.data.pipeline import Dataset
 from dew.data.plan import DataResume, PlanChanged
 from dew.data.ramp import RampedStream
-from dew.distributed.batches import DevicePrefetchIterator, Reads, restore_position, split_fields
+from dew.distributed.batches import (
+    DevicePrefetchIterator,
+    Reads,
+    restore_position,
+    source_place,
+    split_fields,
+)
 from dew.distributed.placement import MeshSpec, Placement, placed_shapes
 from dew.held_updates import waiting
 from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
@@ -602,12 +608,9 @@ class FitRun:
     committed: int = 0
     """The step the latest of `updates` committed at, as the run last read it (`committed_updates`): where
     each update after it commits a window of microbatches on."""
-    primed_from: _position.Place = None
+    primed_from: _position.Read = None
     """Where the stream the run's start read its first batch from stood before that read, read there where a
     rollback can use it (`dew.distributed.batches.DevicePrefetchIterator`'s `started`)."""
-    handed_window: int | None = None
-    """The step at which the update a state handed to the fit stands inside began (`window_handed`), until
-    the fit's first window opens."""
     window_start: WindowStart | None = None
     """Where the run's open window began (`window_opening`), the one record a run that ends inside an update
     rolls back to (`last_commit`), dropped where the window commits (`window_stepped`)."""
@@ -747,26 +750,30 @@ class FitRun:
         held = self.scoring[1] if self.scoring is not None and self.scoring[0] == rung else frozenset()
         self.scoring = (rung, held | suites)
 
-    def window_handed(self, state: TrainState) -> None:
-        """Note the step at which the update a state handed to the fit stands inside began
-        (`handed_window`, `dew.state.update_open`): in the fit that made the state, whose data this one never
-        read, so the fit's first window opens as begun there."""
+    def window_handed(self, state: TrainState, interval: Interval, rollout: Rollout | None,
+                      start: Callable[[], _position.Place]) -> None:
+        """Note the window of an update a state handed to the fit stands inside (`window_start`,
+        `dew.state.update_open`) as the fit admits it: begun at that update's step, in the fit that made the
+        state, whose data this one never read, so its data where this fit's stream starts (`start`), its
+        clocks and a rewinding rollout as they stand. A fit at its cap already, which opens no stream, rolls
+        back to it all the same, its stream's start read only where a save or a branch needs it
+        (`dew._position.Unread`)."""
         if update_open(state, phase="handed window").attempts:
             assert state.window is not None and state.window.started is not None
-            self.handed_window = local_count(state.window.started.step)
+            began = local_count(state.window.started.step)
+            self.window_start = WindowStart(began, start(), interval.consumed, interval.microbatches,
+                                            _rewinder(rollout))
 
     def window_opening(self, interval: Interval, rollout: Rollout | None, *, restarts: bool) -> None:
         """Note where the window the step about to train begins (`window_start`), as it consumes the batch it
         read: where none is open, or where the step `restarts` one (a stage's start drops a part-filled
         window, `Trainer._staged`). Its data where the stream stood before that batch (`read_from`), its
-        clocks and a rewinding rollout as they stand before the step; the fit's first window, inside an
-        update a handed state left, as begun where that update did (`handed_window`)."""
+        clocks and a rewinding rollout as they stand before the step; an update a handed state stands inside
+        was noted as the fit admitted it (`window_handed`)."""
         if self.window_start is not None and not restarts:
             return
-        step = self.current if restarts or self.handed_window is None else self.handed_window
-        self.handed_window = None
-        self.window_start = WindowStart(step, self.read_from, interval.consumed, interval.microbatches,
-                                        _rewinder(rollout))
+        self.window_start = WindowStart(self.current, self.read_from, interval.consumed,
+                                        interval.microbatches, _rewinder(rollout))
 
     def window_stepped(self, steps: int) -> None:
         """Drop `window_start` where the run's step committed its window: a window closes `steps` steps after
@@ -1899,6 +1906,16 @@ def _rollout_admitted(rollout: Rollout | None) -> Rollout | None:
                          f"{pool_size()} processes holds one of a process, and a checkpoint holds the "
                          "pool's; train it on one process")
     return rollout
+
+
+def stream_start(dataset: Loader, partition: DataPartition) -> _position.Read:
+    """Where the training stream of `partition` starts, read from a stream opened and closed on this thread:
+    for a fit that opened none, where a save or a branch needs it (`dew._position.Unread`)."""
+    stream = dataset.train(partition)
+    try:
+        return source_place(stream)
+    finally:
+        closed(stream)
 
 
 def _rewinder(rollout: Rollout | None) -> Callable[[], None] | None:

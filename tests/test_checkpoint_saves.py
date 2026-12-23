@@ -4,6 +4,7 @@ whose stored data a restore types as the key it was (row 3512); and a state the 
 its numbers are not finite, never for an optimizer's control values."""
 
 import dataclasses
+import itertools
 import json
 import math
 
@@ -95,6 +96,14 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
             resumed.checkpoints.control(2)
 
 
+class Overflowing(Counting):
+    """`Counting` whose first batch overflows a float32 loss: a microbatch a dynamic loss scale rejects."""
+
+    def __next__(self):
+        batch = super().__next__()
+        return {**batch, "x": batch["x"] * 1e30} if batch["index"][0] == 0 else batch
+
+
 def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_path):
     """A run resumed from a step its local tier alone holds (a local copy every second step, a persistent one
     every tenth), whose data then ends at once, saves that step to the persistent store as it ends, one save
@@ -142,11 +151,6 @@ def test_a_cooldown_asked_inside_an_update_runs_where_it_commits_and_again_where
     import dew.training.trainer as fitting
     from dew.training import Cooldowns
     from dew.training.runtime import Preempted, PreemptionNotice
-
-    class Overflowing(Counting):
-        def __next__(self):
-            batch = super().__next__()
-            return {**batch, "x": batch["x"] * 1e30} if batch["index"][0] == 0 else batch
 
     class Live(Regression):
         # Scored on the parameters it trains, which a branch's batches move, with no average beside them.
@@ -215,6 +219,64 @@ def test_a_run_that_rolls_back_past_a_batch_it_read_ahead_saves_where_that_batch
     jax.tree.map(np.testing.assert_array_equal, resumed.variables["params"], whole.variables["params"])
 
 
+# The split a run of (a stated split, steps an update) steps a handed state at, where it reads its window: its
+# own, or the handed state's where it leaves it "auto" (a run of two steps an update at split 2 handed it).
+HANDED_SPLITS = {(1, 2): 1, (2, 2): 2, ("auto", 2): 2, ("auto", 1): 4}
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("grouped, split, accumulation, taken", [
+    *(pytest.param(grouped, split, accumulation, "saving",
+                   id=f"{'DiLoCo' if grouped else 'plain'}, split {split}, {accumulation} steps an update")
+      for grouped, split, accumulation in itertools.product((False, True), (1, 2, "auto"), (2, 1, 3))),
+    pytest.param(False, "auto", 1, "saving nothing", id="one step an update, saving nothing"),
+    pytest.param(False, 1, 2, "after an overflow", id="two steps an update, after an overflow")])
+def test_a_run_at_its_cap_rolls_back_a_handed_update_whatever_it_accumulates(tmp_path, grouped, split,
+                                                                             accumulation, taken):
+    """A state a run of two steps an update returned one step into one, handed to a run at its cap already:
+    the run reads its window as a resume reads a checkpoint's (`compiler.resumed_stepping`), before anything
+    is written. Where it reads it (`HANDED_SPLITS`: the handed split inherited where the run's is "auto"), it
+    rolls back to the weights the handed update's start left, admitted by the state's own window
+    (`FitRun.window_handed`), its count of accepted microbatches kept (one where the update before closed
+    shortened, its first microbatch overflowing); its final checkpoint resumes in its own trainer an update
+    on, and saving nothing, over a stream that fails as it opens, it never opens it (`dew._position.Unread`).
+    A window it cannot read, or a part-filled one of another split than it states, is refused, as a resume
+    or a step refuses it, and nothing is saved."""
+
+    class Closed(Counting):
+        def __init__(self):
+            raise AssertionError("a run that reads no batch and saves nothing opened its stream")
+
+    # Two devices, each reading half of a split's rows.
+    made = {"accumulation": accumulation, "split": split,
+            "mesh": (MeshSpec(diloco=2) if grouped else MeshSpec()).build(jax.devices()[:2])}
+    if grouped:
+        made |= {"advanced": TrainerAdvanced(diloco=DiLoCo(every=2))}
+    if taken == "after an overflow":
+        made |= {"advanced": TrainerAdvanced(dynamic_scale=True)}
+    handing = 2 if split == "auto" else split
+    handed = make_trainer(**made | {"accumulation": 2, "split": handing}).fit(
+        dataset(Overflowing if taken == "after an overflow" else Counting), steps=3, log_every=100)
+    saving = taken != "saving nothing"
+    receiving = make_trainer(tmp_path, **made)
+    if (split, accumulation) not in HANDED_SPLITS:
+        with pytest.raises(ValueError):
+            receiving.fit(dataset(), steps=3, log_every=100, state=handed, checkpoint_final=True)
+        assert Checkpoints(str(tmp_path / "run")).latest is None
+        return
+    weights = jax.device_get(handed.variables["params"])
+    accepted = 1 if taken == "after an overflow" else 2 * handing
+    ended = receiving.fit(dataset(Counting if saving else Closed), steps=3, log_every=100, state=handed,
+                          checkpoint_final=saving)
+    assert (int(ended.step), int(ended.microstep)) == (2, accepted)
+    jax.tree.map(np.testing.assert_array_equal, ended.variables["params"], weights)
+    if saving:
+        assert Checkpoints(str(tmp_path / "run")).latest == 2
+        resumed = make_trainer(tmp_path, **made).fit(dataset(), steps=2 + accumulation, log_every=100)
+        assert (int(resumed.step), int(resumed.microstep)) == (
+            2 + accumulation, accepted + accumulation * HANDED_SPLITS[split, accumulation])
+
+
 @pytest.mark.parametrize("held", [
     "a window", pytest.param("DiLoCo's windows", marks=pytest.mark.mesh(devices=2)), "the optimizer"])
 def test_a_save_lands_where_an_update_commits_and_a_run_resumes_as_one_never_stopped(tmp_path, held):
@@ -258,16 +320,19 @@ def test_a_save_lands_where_an_update_commits_and_a_run_resumes_as_one_never_sto
             jax.tree.map(np.testing.assert_array_equal, getattr(resumed, field), getattr(whole, field))
 
 
-def test_a_run_handed_a_state_inside_an_update_ends_at_that_updates_start_and_resumes_there(tmp_path):
+@pytest.mark.parametrize("stop", [4, 5], ids=["at its cap already", "a step on"])
+def test_a_run_handed_a_state_inside_an_update_ends_at_that_updates_start_and_resumes_there(tmp_path, stop):
     """A state a run without checkpoints returned one step into an update of three (its fourth step), handed
-    to a run with checkpoints that stops at its fifth, inside that same update: the window began in the run
-    that made the state, whose data this one never read, so the run ends and saves at the window's start
-    (`FitRun.window_opened`), its weights the last update's and its data where its own stream began. A longer
-    run resumes there and reads that stream from its first batch, as a run handed the saved state does."""
+    to a run with checkpoints that stops inside that same update, at its cap already (opening no stream) or a
+    step on: the window began in the run that made the state, whose data this one never read, so the run ends
+    and saves at the window's start (`FitRun.window_handed`, as the fit admits it), its weights the last
+    update's and its data where its own stream starts, which the save at its cap reads, opening the stream
+    only then. A longer run resumes there and reads that stream from its first batch, as a run handed the
+    saved state does."""
     handed = make_trainer(accumulation=3).fit(dataset(), steps=4, log_every=100)
     # Read before the fit it is handed to donates it.
     weights = jax.device_get(handed.variables["params"])
-    ended = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=5, log_every=100, state=handed)
+    ended = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=stop, log_every=100, state=handed)
     assert int(ended.step) == Checkpoints(str(tmp_path / "run")).latest == 3
     jax.tree.map(np.testing.assert_array_equal, ended.variables["params"], weights)
     resumed = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=6, log_every=100)
