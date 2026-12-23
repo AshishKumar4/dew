@@ -2173,23 +2173,23 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         closest = not common
         if closest:
             # No place clears its shortfall on every process. Where each priced every place the ladder holds,
-            # the one priced nearest clearing it on the process that reads it least is asked once, a miss of
-            # it refusing (`Jump.closest`): one compile measures what a refusal on the price alone would
-            # assume. Where a process priced some place none (a remat no statement names, a tile no product
-            # prices), the climb asks on by its misses (row 19633).
+            # the one no compile asked priced nearest clearing it on the process that reads it least is asked
+            # once, a miss of it refusing (`Jump.closest`): one compile measures what a refusal on the price
+            # alone would assume, a jump's miss before it among the misses priced. Where a process priced
+            # some place none (a remat no statement names, a tile no product prices), the climb asks on by
+            # its misses (row 19633).
             margins = self.gather(sorted([at, index, frees - short]
                                          for (at, index), (frees, _, short) in nearest.items()))
             whole = set(range(len(places)))
-            if missed or not all(whole <= {at for at, *_ in each} for each in margins):
-                why = ("no place every process reads as fitting" if missed
-                       else "a place some process's schedule prices none of")
+            if not all(whole <= {at for at, *_ in each} for each in margins):
+                why = "a place some process's schedule prices none of"
                 self.jump = {"jumped": False, "why": why, **missed}
                 _log.warning("the start's schedule prices no place for its next compile: %s", why)
                 return None
             pairs = set.intersection(*({(at, index) for at, index, _ in each} for each in margins))
             least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
                      for pair in pairs}
-            common = [max(sorted(pairs), key=least.__getitem__)]
+            common = [max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair]))]
             quotes = {common[0]: nearest[common[0]]}
         if start.tile is None and not closest:
             # A head's route the run left to the search: among the places of one recomputation (the same

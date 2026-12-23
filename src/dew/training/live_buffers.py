@@ -609,7 +609,12 @@ class Assignment:
         copy, a tuple's element, a fusion's root over its parameters), with its index there; None where
         `value` computes a value of its own."""
         operands = [self.instructions[each] for each in value.operand_ids]
-        if value.opcode in (*_VIEWS, "copy-start", "copy-done") and not at:
+        if value.opcode in _VIEWS and not at:
+            return operands[0], ()
+        # An async copy's start holds its operand and its copy, its done the copy (`copy-start`, `copy-done`).
+        if value.opcode == "copy-done" and not at:
+            return operands[0], (0,)
+        if value.opcode == "copy-start" and at in ((0,), (1,)):
             return operands[0], ()
         if value.opcode == "get-tuple-element":
             return operands[0], (value.tuple_index, *at)
