@@ -18,7 +18,7 @@ from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
 from dew.batch import FROZEN, at_path, freeze, leaves_by_path
 from dew.checkpoints import Checkpoints
 from dew.distributed.host import companion_mesh
-from dew.inference.banks import holds_banks, placed_rows, spread
+from dew.inference.banks import holds_banks, spread
 from dew.lora import LoRA
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -131,7 +131,7 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
         trainer(objective, advanced=HOSTED).validate()
     seeded = trainer(objective).place()[0].variables
     for got, want in ((seeded[FROZEN], freeze(drawn(), trainable)[FROZEN]),
-                      (spread(seeded[TEACHER]["params"], placed_rows), drawn(teaching)["params"])):
+                      (spread(seeded[TEACHER]["params"], read_rows), drawn(teaching)["params"])):
         want = leaves_by_path(want)
         for path, held in leaves_by_path(got).items():
             np.testing.assert_array_equal(np.asarray(held), want[path])
@@ -157,14 +157,14 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
     assert (jax.tree.structure(seeded.variables[TEACHER]) == jax.tree.structure(resumed.variables[TEACHER])
             == jax.tree.structure(hosted.variables[TEACHER]))
     for state in (seeded, resumed):
-        for path, leaf in leaves_by_path(spread(state.variables[TEACHER]["params"], placed_rows)).items():
+        for path, leaf in leaves_by_path(spread(state.variables[TEACHER]["params"], read_rows)).items():
             np.testing.assert_array_equal(np.asarray(leaf), leaves_by_path(held["params"])[path])
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),
                                  jax.tree.leaves(plain.variables["params"]), strict=True):
         assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
     # Its loss over its banks bit for bit its loss over their layers, each scanned.
     layered = {**seeded.variables, TEACHER: {**seeded.variables[TEACHER], "params": spread(
-        seeded.variables[TEACHER]["params"], placed_rows)}}
+        seeded.variables[TEACHER]["params"], read_rows)}}
     step = Step(jnp.zeros((), jnp.int32), jax.random.key(6), None)
     with jax.set_mesh(again.device_mesh):
         (banked_loss, _), (layered_loss, _) = (jax.jit(again.objective.loss)(variables, BATCH, step)
@@ -184,6 +184,11 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
     assert len(made) == len(banks) and all(bank.is_deleted() == (id(bank) in stacked)
                                            for bank, stacked in made), len(made)
     assert banks or teacher.model.loop is not None
+
+
+def read_rows(bank: jax.Array, count: int) -> tuple[jax.Array, ...]:
+    """A bank's rows read where it lies, the bank kept (`spread`'s `rows`; `banks.placed_rows` deletes it)."""
+    return tuple(bank[index] for index in range(count))
 
 
 def on_par(run, reference, plain, variables, tokens, label: str) -> None:
