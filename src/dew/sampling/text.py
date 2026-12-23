@@ -53,7 +53,7 @@ from dew.layout import (
 )
 from dew.nn.block_draft import VISITS_SKIPPED, CheckedPasses
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
-from dew.nn.kernels.options import collected, program
+from dew.nn.kernels.options import answering as program, collected
 from dew.nn.kv_cache import (
     STAGED,
     RegroupedCall,

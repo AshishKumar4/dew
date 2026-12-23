@@ -137,13 +137,17 @@ def _code(code: types.CodeType) -> str:
 
 _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})
 _INSTALLED = contextvars.ContextVar("installed", default=False)
+_OWN = contextvars.ContextVar("own_code_stated", default=True)
+_HERE = contextvars.ContextVar("devices_stated_here", default=False)
 _EMPTY_ENTRY: tuple[type | None, frozenset[str]] = (None, frozenset())
 
 
 def _walked(name: str | None) -> bool:
     """Whether module `name`'s code is stated with what it reads (`own_source`, or installed plugin under
-    `installed=True`)."""
+    `installed=True`), a user's refused under `own=False`."""
     if _sources.own_source(name):
+        if not _OWN.get():
+            raise Unestablished(f"it holds the user's own code, {name}'s")
         return True
     if not _INSTALLED.get() or name is None or name not in sys.modules or name.partition(".")[0] == "dew":
         return False
@@ -152,7 +156,7 @@ def _walked(name: str | None) -> bool:
         return False
     path = _sources.recorded(name)
     owners = _owners(path, tuple(candidates)) if path is not None else ()
-    if owners and {_normalized(each) for each in owners} <= _dependencies():
+    if owners and {_normalized(each) for each in owners} <= dependencies():
         return False
     if path is None or path.suffix not in (".py", ".pyc"):
         raise Unestablished(f"the installed module {name}, whose state no statement reads (an extension's or "
@@ -177,7 +181,8 @@ def _owners(path: Path, candidates: tuple[str, ...]) -> tuple[str, ...]:
 
 
 @functools.cache
-def _dependencies() -> frozenset[str]:
+def dependencies() -> frozenset[str]:
+    """The packages Dew's metadata declares it runs on, and each one's own, by their normalized names."""
     import importlib.metadata
     import tomllib
 
@@ -299,6 +304,23 @@ def traceback_frames(traceback) -> list[str]:
     """Each frame of a JAX `traceback` as `dotted.module:12 (function)` independent of install root."""
     return [f"{_frame_module(frame.file_name)}:{frame.line_num} ({frame.function_name})"
             for frame in traceback.frames]
+
+
+@dataclasses.dataclass(frozen=True)
+class HeldTraceback:
+    """A traceback a program's trees hold, as its file holds it: its frames as text, none where the file keeps
+    none. A checkified program's error tree holds each check's (`jax.experimental.checkify`'s
+    `FailedCheckError.traceback_info`), which no file holds as JAX holds it; its check's message is its own,
+    so a loaded program's failed check says what the kept one's would."""
+
+    frames: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return "\n".join(self.frames)
+
+    def as_python_traceback(self) -> None:
+        """No Python traceback, which a failed check's error is raised with (checkify's `check_impl`): its
+        frames are text, which no live frame stands behind; the error says its check's message alone."""
 
 
 def _frame_module(file: str) -> str:
@@ -618,6 +640,8 @@ class _CanonWalker:
         if isinstance(cur, Tracer):
             raise Unestablished(f"{cur_at}: a value of a trace in progress")
         if isinstance(cur, jax.Array):
+            if not _OWN.get():
+                raise Unestablished(f"{cur_at}: an array on a device, which naming it would read whole")
             if not cur.is_fully_addressable:
                 raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
             from dew.algebra import terms
@@ -875,6 +899,14 @@ class _CanonWalker:
     ) -> int:
         from dew.algebra import terms
 
+        if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
+            # Down to its devices, each stated by its place (`stated`).
+            parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
+                     else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
+            nid = self.session.alloc_node(_NK.OBJECT, b"")
+            self._push_children(nid, [(part, cur_at, entry) for part in (type(cur), *parts)],
+                                use_known=use_known)
+            return nid
         key = terms.parameter_key(cur)
         if isinstance(key, tuple) and key[0] != "object":
             return self.session.alloc_node(_NK.NATIVE, _plain_check(key, cur_at))
@@ -893,8 +925,10 @@ class _CanonWalker:
         if cur is Layout.AUTO:
             return self.session.alloc_node(_NK.LAYOUT_AUTO, b"")
         if isinstance(cur, jax.Device):
+            here = cur.client.local_devices() if _HERE.get() else []
+            name = f"here {here.index(cur)}" if cur in here else cur.id
             return self.session.alloc_node(
-                _NK.DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode()
+                _NK.DEVICE, f"{cur.platform}\0{name}\0{cur.device_kind}".encode()
             )
         if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
             [device] = cur.device_set
@@ -1011,10 +1045,20 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
         _INSTALLED.reset(token)
 
 
-def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False) -> JSON:
+def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
+           own: bool = True, here: bool = False) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.CanonSession`)."""
-    digest, _ = stated_with_stats(value, at, known, installed=installed)
+    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.CanonSession`); with `own` False, a value
+    that holds a user's own code has none (`Unestablished`), nor one that holds an array on a device (a
+    program closing over a model's weights, which naming it would read whole); with `here`, a device of this
+    process's is stated by its place among them, so each process of a run states alike what it does on its
+    own devices."""
+    tokens = _OWN.set(own), _HERE.set(here)
+    try:
+        digest, _ = stated_with_stats(value, at, known, installed=installed)
+    finally:
+        _OWN.reset(tokens[0])
+        _HERE.reset(tokens[1])
     return digest
 
 

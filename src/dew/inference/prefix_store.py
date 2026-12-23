@@ -351,9 +351,9 @@ class PrefixStore:
         except NoRoom as failure:
             if not self._full:
                 self._full = True
-                _log.warning("%s: entries are kept again once it has some", failure)
+                _log.warning("%s: entries are kept again once it has some", str(failure))
         except OSError as failure:
-            _log.warning("a prefix entry was not stored: %s", failure)
+            _log.warning("a prefix entry was not stored: %s", str(failure))
         finally:
             self._writing.discard(name)
 

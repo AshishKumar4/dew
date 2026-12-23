@@ -5,10 +5,12 @@ process has to itself."""
 import contextlib
 import dataclasses
 import functools
+import gc
 import json
 import os
 import threading
 import time
+import weakref
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -280,7 +282,8 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     """A compile takes a slot of the process's (`CompileSlots`), whose count is read once a second wants
     one: work a server runs behind its steps (`engine.compiled_behind`) where one is free beside the slot
     held, and where none is after every compile a step waits on, in whatever order they came. One a step
-    waits on waits for no work behind it, nor does work behind it that a step comes to wait on."""
+    waits on waits for no work behind it, nor does work behind it that a step comes to wait on, whole or for
+    one program it compiles (`compiling.reserved`)."""
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.inference.engine import compiled_behind
@@ -333,7 +336,24 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     with gate.held():
         order.clear()
     begun(functools.partial(compiles, "waited on"))[1].result(timeout=10)
-    assert order == ["waited on"]
+    left: list[compiling.Behind[None]] = []
+
+    def part() -> None:
+        left.append(compiling.reserved())
+        compiles("a part waited on")
+        left[0].set_result(None)
+
+    whole = weakref.ref(begun(part)[1])
+    while not left:
+        time.sleep(1e-3)
+    left[0].result(timeout=10)
+    assert order == ["waited on", "a part waited on"]
+    # A program holds its compile for the process, and not with it what the work that began it left.
+    until = time.monotonic() + 10
+    while whole() is not None and time.monotonic() < until:
+        gc.collect()
+        time.sleep(1e-3)
+    assert whole() is None
     stepped.set()
     assert all(each.result(timeout=10) for each in each_behind)
 

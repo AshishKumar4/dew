@@ -5,18 +5,23 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import dataclasses
+import json
+import shutil
+import sysconfig
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from flax import linen as nn
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
-from process_support import fresh
+from process_support import REPO_ROOT, fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
 from dew.inference.engine import checked, laid_formats, reloaded, zero_padded
@@ -333,6 +338,220 @@ class Lowered(Named):
             for each in passes:
                 program(failing if "!" in each else (lambda x: x + 1))(jnp.ones(len(each)))
         return [("fails" if "!" in each else "runs", len(each)) for each in passes]
+
+
+RESTARTED = """
+import collections, json, sys
+
+import jax
+import numpy as np
+from jax.experimental import checkify
+from model_support import serving_task
+
+from dew.algebra import records
+from dew.decision import Decide
+from dew.inference import PagedKV, ScoringServer, Server
+from dew.nn.activations import logistic
+from dew.nn.kernels.options import answering
+from dew.sampling import Sampling
+
+task = Decide.from_pretrained(sys.argv[1], param_dtype="float32")
+heard = collections.Counter()
+jax.monitoring.register_event_listener(lambda event, **named: heard.update([event]))
+served = serving_task(Sampling(), capacity=64)
+
+def opened(task):
+    return Server.from_task(task, slots=2, capacity=64, decode_steps=2, cache=PagedKV(page_size=4, pages=12))
+
+server = opened(served)
+server.prepare([12])
+tickets = [server.submit(prompt, 12, key=key) for key, prompt in enumerate(("1234567", "89", "1234568"))]
+server.run()
+drawn = [ticket.result().host() for ticket in tickets]
+scorer = ScoringServer.from_task(*task.scoring(), ahead=True)
+answer = scorer.submit(json.loads(sys.argv[2]))
+scorer.run()
+drawn = [[each.tokens.tolist(), np.asarray(each.raw_log_probs).tolist()] for each in drawn]
+# The same programs over weights that are no numbers, whose steps' checks fail.
+broken = opened(served.bind(jax.tree.map(lambda leaf: leaf * np.nan, served.variables)))
+broken.submit("1234567", 12, key=0)
+try:
+    broken.run()
+except checkify.JaxRuntimeError as failure:
+    drawn.append(str(failure))
+# One call asked for its results' shapes, then for them.
+half = answering(logistic)
+assert half.shapes(jax.numpy.zeros(3)).shape == half(jax.numpy.zeros(3)).shape == (3,)
+drawn.append(half(jax.numpy.zeros(3)).tolist())
+print(json.dumps({"rewritten": len(records.passes()), "drawn": drawn, "scored": answer.result(),
+                  "compiled": heard["/jax/compilation_cache/cache_misses"]}))
+"""
+
+
+def test_a_restarted_server_and_scorer_trace_no_program_and_answer_as_before(tmp_path):
+    """A server and a scorer in a new process, over the compilation cache an earlier one left (row 5265): no
+    program they run, nor the draw a checkpoint's load is checked against, is traced and rewritten again, or
+    compiled, and every draw, its likelihoods and every score is the earlier process's bit for bit, and a
+    failed check's message its own, as are one's that keeps nothing."""
+    laya = REPO_ROOT / "tests" / "fixtures" / "laya"
+    asked = json.dumps(json.loads((laya / "cases.json").read_text())["quickstart"])
+    first, again, alone = (fresh(RESTARTED, str(laya / "tiny"), asked, cache_dir=tmp_path, variables={
+        "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": kept})
+        for kept in ("true", "true", "false"))
+    assert first["rewritten"] and first["compiled"]
+    assert (again.pop("rewritten"), again.pop("compiled")) == (0, 0)
+    assert again == {name: first[name] for name in again} == {name: alone[name] for name in again}
+    assert "check" in again["drawn"][3]
+
+
+KEPT = """
+import functools, json, site, sys
+
+sys.path.insert(0, site.getusersitepackages())
+import jax
+import witness_forward
+from dew.algebra import records
+from dew.nn.kernels.options import answering
+
+ones = jax.numpy.ones(2)
+ran = answering(witness_forward.forward)(ones).tolist()
+traced = len(records.passes())
+answering(functools.partial(witness_forward.weighed, ones))(ones)
+print(json.dumps([ran, traced, len(records.passes()) - traced]))
+"""
+
+
+def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
+    """A program of an installed package's code runs as an earlier process traced it. One a process left a
+    part of, ending as it kept it (JAX's cache writes in place and never over it), is traced again and kept
+    whole; one whose package's code is another, its release and arguments the same, is that code's. One that
+    closes over an array is traced by each process: naming it would read a model's weights whole. Under a
+    JAX edited where it is installed, whose code no manifest names, none kept is read."""
+    installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
+    kept, package = tmp_path / "kept", installed / "witness_forward.py"
+    (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
+    (release / "METADATA").write_text("Metadata-Version: 2.1\nName: witness\nVersion: 1.0\n")
+    (release / "top_level.txt").write_text("witness_forward\n")
+    settings = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "PYTHONUSERBASE": str(tmp_path)}
+
+    def run():
+        return fresh(KEPT, cache_dir=kept, variables=settings)
+
+    code = "def forward(x):\n    return x * 2\n\n\ndef weighed(weight, x):\n    return weight * x\n"
+    package.write_text(code)
+    assert run() == [[2.0, 2.0], 1, 1]
+    records = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
+    assert records
+    for record in records:
+        record.write_bytes(record.read_bytes()[:-1])
+    assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
+    package.write_text(code.replace("2", "3"))
+    assert run() == [[3.0, 3.0], 1, 1]
+
+    # The same release of JAX, a file of it edited where it is installed.
+    code_of_jax = Path(jax.__file__).parent
+    for held in (code_of_jax, *code_of_jax.parent.glob("jax-*.dist-info")):
+        shutil.copytree(held, installed / held.name, ignore=shutil.ignore_patterns("__pycache__"))
+    with (installed / "jax" / "version.py").open("a") as edited:
+        edited.write("# edited\n")
+    assert run() == [[3.0, 3.0], 1, 1]
+
+
+IN_A_BLOCK = """
+import contextlib, json, sys
+
+import jax
+import optax
+from dew.algebra import records
+from dew.nn.kernels import generation, options
+
+missed = []
+jax.monitoring.register_event_listener(
+    lambda event, **_: missed.append(event) if event == "/jax/compilation_cache/cache_misses" else None)
+blocks = {"plain": contextlib.nullcontext, "collected": options.collecting, "heard": generation.routes}
+block = blocks[sys.argv[1]]
+ones, counts = jax.numpy.ones(2), []
+missed.clear()
+for made in (options.answering, options.program):
+    before = len(records.passes()), len(missed)
+    with block():
+        made(optax.huber_loss)(ones)
+    counts.append([len(records.passes()) - before[0], len(missed) - before[1]])
+print(json.dumps(counts))
+"""
+
+
+def test_a_program_compiles_one_module_in_whatever_block_it_is_called(tmp_path):
+    """A program kept for a restart, compiled first in a block that collects its programs (a training run's,
+    whose resume compiles it outside one), is neither traced nor compiled by the next process, and in a block
+    that hears what its trace decides is traced there, and compiled no more. A program made without
+    `restarted` is traced by each process, and compiled by the first alone."""
+    ran = [fresh(IN_A_BLOCK, block, cache_dir=tmp_path,
+                 variables={"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0"})
+           for block in ("collected", "plain", "heard")]
+    assert ran == [[[1, 1], [1, 1]], [[0, 0], [1, 0]], [[1, 0], [1, 0]]]
+
+
+AHEAD = """
+import json, sys
+
+import jax
+import optax
+from dew.nn.kernels.options import answering, keeping as hearing
+from dew.training.ahead import kept, keeping
+
+ones, compiled = jax.numpy.ones(2), []
+if sys.argv[1] == "made":
+    with keeping() as programs:
+        answering(optax.huber_loss)(ones)
+    programs.save(sys.argv[2])
+else:
+    with kept(sys.argv[2]), hearing(lambda program, *_: compiled.append(program.called)):
+        answering(optax.huber_loss)(ones)
+print(json.dumps(compiled))
+"""
+
+
+def test_a_file_of_programs_hands_one_kept_for_a_restart_beside_a_cache(tmp_path):
+    """A program kept for a restart, saved to a file (`dew.training.ahead.keeping`, which compiles without
+    JAX's cache on a CPU), is the program a process that holds the cache looks for: it runs the file's."""
+    file = str(tmp_path / "programs")
+    made, taken = (fresh(AHEAD, turn, file, cache_dir=tmp_path / "cache") for turn in ("made", "taken"))
+    assert (made, taken) == ([], [])
+
+
+def test_a_program_staged_beside_anothers_compile_is_the_one_its_call_runs():
+    """Programs staged while another thread compiles the first of them, over arguments no device holds yet
+    (`compile_waiting` beside a scorer's compiles behind), are staged over what that program's call returns:
+    the calls after compile none."""
+    from dew.nn.kernels.options import answering, compiled_together, keeping
+
+    values, compiling, staged = jnp.ones(5), threading.Event(), threading.Event()
+    first, then = answering(optax.huber_loss), answering(optax.l2_loss)
+    heard = []
+
+    def compiled(*_):
+        compiling.set()
+        assert staged.wait(60)
+
+    def called(block, *programs):
+        with block:
+            value = values
+            for program in programs:
+                value = program(value)
+
+    # Each on a thread of the pool's own: a call is keyed by the settings its thread holds, and pytest's holds
+    # its own.
+    with ThreadPoolExecutor(3) as pool:
+        owner = pool.submit(called, keeping(compiled), first)
+        try:
+            assert compiling.wait(60)
+            pool.submit(called, compiled_together(), first, then).result(60)
+        finally:
+            staged.set()
+        owner.result(60)
+        pool.submit(called, keeping(lambda program, *_: heard.append(program.called)), first, then).result(60)
+    assert not heard
 
 
 ENDS = """

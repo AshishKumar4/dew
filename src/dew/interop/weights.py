@@ -12,7 +12,7 @@ import numpy as np
 from dew import _records
 from dew.batch import FROZEN, unboxed
 from dew.interop.unread import Stored, equal, held, valued
-from dew.nn.sharding import abstract
+from dew.nn.sharding import abstract_draw
 from dew.registry import dtype_name, resolve_dtype, storage_name
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ def check_tree(variables: Mapping[str, object], module: nn.Module, *inputs) -> M
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
     # A module's draw boxes the parameters it declares the axes of; their shapes are their values'.
-    drawn = abstract(module.init, jax.random.key(0), *inputs)
+    drawn = abstract_draw(module.init, jax.random.key(0), *inputs)
     check_shapes(shapes(unboxed(dict(variables))).items(), shapes(unboxed(drawn)))
     return drawn
 

@@ -30,7 +30,7 @@ from dew.interop.decoder_parts import layout_tensors, packed_layouts
 from dew.interop.layouts import NORMS, TABLE, Table, modules, one_of, same, tensor_routes, written
 from dew.interop.releases import HeadFiles
 from dew.interop.safetensors_io import LazyTensors
-from dew.nn.sharding import abstract
+from dew.nn.sharding import abstract_draw
 
 if TYPE_CHECKING:
     from dew.decision.sources import PretrainedDecision
@@ -65,8 +65,8 @@ def _shaped(width: int, head: nn.Module, params: dict) -> dict:
     inputs = DecisionInputs(tokens=jnp.zeros((1, 2), jnp.int32), segments=jnp.ones((1, 2), jnp.int32),
                             kinds=jnp.zeros((1, 1), jnp.int32), questions=one, spans=jnp.asarray([[[0, 1]]]),
                             option_spans=jnp.asarray([[[[0, 1]]]]), options=one[..., None])
-    shapes = unboxed(abstract(head.init, jax.random.key(0), jnp.zeros((1, 2, width)), inputs,
-                                     jnp.zeros((3, width))))["params"]
+    shapes = unboxed(abstract_draw(head.init, jax.random.key(0), jnp.zeros((1, 2, width)), inputs,
+                                   jnp.zeros((3, width))))["params"]
     flat_shapes = dict(jax.tree_util.tree_leaves_with_path(shapes))
     reshaped = {path: leaf.reshape(flat_shapes[path].shape)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(params)}
