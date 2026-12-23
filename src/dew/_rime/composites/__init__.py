@@ -27,6 +27,7 @@ from .common import (
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeOut,
+    planned,
     rime_composites_supported,
 )
 from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv, splitk_gemv_merge
@@ -90,6 +91,7 @@ __all__ = [
     "recurrence_step",
     "recurrence_step_pool",
     "reduction",
+    "planned",
     "rime_composites_supported",
     "router",
     "row_chain",

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import jax
 import jax.core
@@ -81,9 +83,45 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
 _FALLBACK_TRACERS: frozenset[str] = frozenset({"JVPTracer", "LinearizeTracer"})
 
 
+_PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = contextvars.ContextVar(
+    "rime_planning", default=None)
+
+
+@contextlib.contextmanager
+def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
+    """Rime's own planner's verdict on each composite traced within, as XLA's pass plans it at its operands
+    (`codegen_plan_xla_composite`): `(name, None)` where it takes the call, else `(name, its reason)`. Each
+    composite traces its decomposition alone, so a caller asks the planner by tracing its launch abstractly
+    (`jax.eval_shape`) with the very operands and attributes it would emit."""
+    verdicts: list[tuple[str, str | None]] = []
+    token = _PLANNING.set((target_sm, verdicts))
+    try:
+        yield verdicts
+    finally:
+        _PLANNING.reset(token)
+
+
+def _verdict(target_sm: str, name: str, args: tuple, results, attrs: dict) -> str | None:
+    """The planner's reason for refusing composite `name` at `args`, producing `results`; None where it takes it."""
+    from rime import _rime
+
+    def described(values):
+        return [(jnp.dtype(value.dtype).name, tuple(value.shape)) for value in jax.tree.leaves(values)]
+
+    plan = _rime.codegen_plan_xla_composite(target_sm, name, described(args), described(results), attrs)
+    return None if plan["admitted"] else (plan["reason"] or "declined")
+
+
 def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
-    """Emit a version-1 `stablehlo.composite` op with normalized attributes."""
+    """Emit a version-1 `stablehlo.composite` op with normalized attributes; within `planned`, its decomposition
+    and the planner's verdict on it instead."""
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
+    planning = _PLANNING.get()
+    if planning is not None:
+        out = decomposition(*args, **clean)
+        target_sm, verdicts = planning
+        verdicts.append((name, _verdict(target_sm, name, args, out, clean)))
+        return out
     if any(isinstance(a, jax.core.Tracer) and type(a).__name__ in _FALLBACK_TRACERS for a in args):
         return decomposition(*args, **clean)
     return lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)(*args, **clean)
