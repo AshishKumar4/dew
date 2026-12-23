@@ -27,42 +27,6 @@ def summed(x, index):
     return tripled(x, index).sum()
 
 
-def squared(x):
-    """`x` squared through a kernel whose derivative runs its forward held still (`nested` off): its forward
-    `x^2` saving `x`, its backward twice the saved `x` times the cotangent, its portable arithmetic `x^2`."""
-    return linear_tangent(
-        lambda x: (jax.lax.stop_gradient(x * x), jax.lax.stop_gradient(x)),
-        lambda saved, operands, cotangent: (2 * saved * cotangent,),
-        lambda x: x * x, kind=KernelGlue(), nested=False)(x)
-
-
-def _orders(square):
-    """Each higher-order derivative of the loss `sum(square(x)^2)`, nonlinear in `square`'s output, along a
-    direction: the Hessian's product with it by `jax.jvp` of the gradient and by the gradient of the
-    gradient's product with it, `12 x^2` times it, and the third derivative twice along it, `24 x` times its
-    square."""
-    def loss(x):
-        return jnp.sum(square(x) ** 2)
-
-    def forward_over_reverse(x, direction):
-        return jax.jvp(jax.grad(loss), (x,), (direction,))[1]
-
-    return {
-        "forward over reverse": forward_over_reverse,
-        "reverse over reverse": lambda x, direction: jax.grad(
-            lambda x: jnp.vdot(jax.grad(loss)(x), direction))(x),
-        "third order": lambda x, direction: jax.jvp(
-            lambda x: forward_over_reverse(x, direction), (x,), (direction,))[1],
-    }
-
-
-ORDERS = {label: (dew, _orders(lambda x: x * x)[label]) for label, dew in _orders(squared).items()}
-"""Each order's Dew arm, through `squared`'s kernel, beside its reference, through the portable `x * x`."""
-
-SEEDS = {"forward over reverse": 8, "reverse over reverse": 16, "third order": 8}
-"""Each order's declared seeds, sized paired (`seeds_for` with its Dew arm) at 1d187ee02f6 on armada."""
-
-
 def _shared_operand_pulled(rows, names: tuple, *, own_sum: bool):
     """The cotangent of `x` from a linear map `r · x` batched (`jax.vmap`, two lanes a device, a level of
     `names`, outermost first) over residuals `rows` a checked `shard_map` over two devices' "data" splits, `x`

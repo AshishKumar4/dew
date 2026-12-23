@@ -40,11 +40,6 @@ from tools.weighting_reference import RECORDED, closed_form, label_of, table_inp
 # input, 'flow' is the rectified-flow linear path.
 
 
-def drawn(seed: int, site: int):
-    """A seed's generator for the site numbered `site`, the same on every run."""
-    return np.random.default_rng([0x5C, site, seed])
-
-
 ############################################################################################################
 # min-SNR-gamma loss weighting (Hang et al. 2023), through Process
 ############################################################################################################

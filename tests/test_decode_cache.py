@@ -501,25 +501,6 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
         assert held and not stacked, (name, stacked)
 
 
-def _kernels_branched(jaxpr) -> tuple[int, int]:
-    """How many native Pallas kernels (`programs.NATIVE_KERNELS`) `jaxpr` stages, at any depth outside the
-    kernels' own bodies (`programs.bodies`), and how many of those sit in the branches of a `cond` the
-    program takes as it runs: one whose index no `platform_index` gives (a lowering's choice of platform)."""
-    produced = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
-    staged = branched = 0
-    for equation in jaxpr.eqns:
-        staged += equation.primitive in programs.NATIVE_KERNELS
-        index = (produced.get(equation.invars[0])
-                 if equation.invars and programs.computed(equation.invars[0]) else None)
-        platform = index is not None and index.primitive.name == "platform_index"
-        runs = equation.primitive.name == "cond" and not platform
-        for body in programs.bodies(equation):
-            found, within = _kernels_branched(body)
-            staged += found
-            branched += found if runs else within
-    return staged, branched
-
-
 @pytest.mark.parametrize("looped", COUNTED_LOOPS)
 def test_a_looped_decoder_generates_at_each_count_of_its_passes_on_one_program(looped):
     """A looped decoder generating at a count of its loop's passes given per call (`generate`'s

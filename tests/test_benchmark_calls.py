@@ -332,10 +332,6 @@ def test_a_projection_benchmark_names_a_grouped_matmul_kernel_and_runs_it(monkey
         assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"xla"}
 
 
-READ = "dew.tpu_read.0"
-"""The read's annotation a fixture's host enqueues its runs within (`_tpu_capture`, `TpuTime`'s)."""
-
-
 def test_a_tpu_call_is_timed_as_the_compiled_program_its_module_names_and_any_other_call_refused():
     """A TPU call is timed as a compiled program called with its dynamic operands (`benchmark._program_of`),
     or as the executable Dew's `OuterProgram` runs for its arguments, called on their dynamic part as its own

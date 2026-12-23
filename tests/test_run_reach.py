@@ -164,19 +164,6 @@ def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_lo
         dew.pipeline(str(named), precision="accurate")
 
 
-def earlier(run: RunConfig, root: Path, **fields) -> Path:
-    """`run` saved as a main before numerics saved it: no `precision`, its trainer's `attention_form`, and
-    `fields` its config named then (`pretrained_param_dtype`, `param_dtype`, `trainer`'s `dynamic_scale`)."""
-    record = root / "earlier"
-    run.save(str(record))
-    written = json.loads((record / "run.json").read_text())
-    trainer = {name: value for name, value in written["fields"]["trainer"].items() if name != "precision"}
-    trainer = {**trainer, "attention_form": "fast", **fields.pop("trainer", {})}
-    written["fields"] = {**written["fields"], **fields, "trainer": trainer}
-    (record / "run.json").write_text(json.dumps(written))
-    return record
-
-
 def test_a_decision_run_that_ends_on_its_best_loads_at_its_calibrated_step(tmp_path):
     """A decision run that ends on its best step (`--trainer.restore-best`) calibrates that step, and its
     saved task loads there by default, through `Decide.from_run` and `dew.pipeline` alike, where the

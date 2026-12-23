@@ -16,18 +16,6 @@ from dew.nn.kernels.templates import bundles, product
 SIZE = 64
 
 
-def _summed(left, right, held=None):
-    """`left @ right` in float32, each output's terms summed in one order, those `held` (`[M, N, K]`) does not
-    hold dropped where given."""
-    terms = np.asarray(left, np.float32)[:, None, :] * np.asarray(right, np.float32).T[None, :, :]
-    return (terms if held is None else np.where(held, terms, np.float32(0))).sum(axis=2, dtype=np.float32)
-
-
-def _whole(name, left, right):
-    del name
-    return _summed(left, right)
-
-
 def _tf32_products(lowered, name: str) -> int:
     """The TF32 mma.sync instructions the Mosaic GPU kernel `name` begins in `lowered` issues."""
     import jax.experimental.mosaic.gpu as mgpu

@@ -109,16 +109,6 @@ def test_a_first_run_that_brought_up_communicators_charges_no_later_program_its_
     assert refused.value.needed[0] == 3 * floor, (refused.value.needed, lost)
 
 
-@pytest.fixture
-def compilation_cache(tmp_path):
-    """The process's compilation cache named at a directory of the test's own while it runs, as a process that
-    sets JAX_COMPILATION_CACHE_DIR names it; nothing compiles in it."""
-    named = jax.config.jax_compilation_cache_dir
-    jax.config.update("jax_compilation_cache_dir", str(tmp_path / "xla"))
-    yield tmp_path / "xla"
-    jax.config.update("jax_compilation_cache_dir", named)
-
-
 @pytest.mark.gpu(reason="a program's admission charges a GPU's room outside XLA's pool alone")
 @pytest.mark.compiles_at_run(reason=AT_RUN)
 def test_a_step_whose_admission_refuses_every_candidate_is_refused_by_its_search_naming_it():
