@@ -184,13 +184,3 @@ def trained_batch(collector, state, objective, key=23, tasks=(31,)):
 def collect(collector, state, key=23, tasks=(31,)):
     """One cohort of `GROUPS` episodes of each of `tasks` under `state`, as the scheduler collects it."""
     return collector.episodes(cohort_snapshot(state, key), [Task(str(task)) for task in tasks], GROUPS)
-
-
-def per_call(batch, name, episodes):
-    """A packed column read back one `[TURNS * RESPONSE]`-wide row per call, in draw order."""
-    out = np.zeros((len(episodes) * TURNS, RESPONSE), np.asarray(batch[name]).dtype)
-    for index, episode in enumerate(episodes):
-        for turn, transition in enumerate(episode.transitions):
-            where = (batch["session_index"] == index) & (batch["call_index"] == turn)
-            out[index * TURNS + turn, :len(transition.action.tokens)] = np.asarray(batch[name])[where]
-    return out

@@ -8,8 +8,6 @@ grid, whatever the number of option slots: XLA's products sum in an order
 that may follow how many rows they multiply.
 """
 
-import json
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -26,12 +24,6 @@ from dew.decision import Choice, DecisionInputs, DecisionObjective, Example, Joi
 from dew.decision.layout import SegmentLayout
 from dew.decision.task import laid_out
 from dew.nn.backbones.causal_transformer import CausalTransformer
-
-FIXTURES = Path(__file__).parent / "fixtures"
-TINY = FIXTURES / "joint_checkpoint" / "tiny"
-BACKBONE = FIXTURES / "hf" / "qwen38-dense-tiny"
-CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
-
 
 CLAUSES, HYPOTHESES = 24, 6
 """The ragged rows' real options: one question of `CLAUSES` and `HYPOTHESES` of three. At three rows of 40,

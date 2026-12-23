@@ -19,24 +19,6 @@ def reference():
         return dict(arrays)
 
 
-def nvfp4(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
-    """`weight` as ModelOpt's NVFP4 exporter stores it: E2M1 codes under one E4M3 scale per 16
-    inputs and one float32 global scale, beside the static input multiplier it calibrated."""
-    import ml_dtypes
-
-    stem = name.removesuffix('.weight')
-    overall = np.float32(np.abs(weight).max() / (6 * 448))
-    blocks = np.abs(weight).reshape(weight.shape[0], -1, 16).max(-1) / (6 * overall)
-    grid = {stem + '.weight_scale': blocks.astype(ml_dtypes.float8_e4m3fn),
-            stem + '.weight_scale_2': np.asarray(overall, np.float32),
-            stem + '.input_scale': np.asarray(0.05, np.float32),
-            name: np.zeros((weight.shape[0], weight.shape[1] // 2), np.uint8)}
-    quantization = {'quant_method': 'modelopt', 'quant_algo': 'NVFP4', 'group_size': 16}
-    codec = codecs.source_quantization({'quantization_config': quantization}, grid=grid)
-    assert codec is not None
-    return codec.encode(name, weight)
-
-
 def fp8(name: str, weight: np.ndarray, input_scale: float, weight_scale: float | None = None
         ) -> dict[str, np.ndarray]:
     """`weight` as ModelOpt's FP8 exporter stores it: E4M3 codes under one float32 scale (amax/448
@@ -117,5 +99,3 @@ def test_a_modelopt_fp8_model_with_fused_projections_quantizes_every_member_inpu
                                       np.asarray(value, np.float32))
     reloaded = Pretrained.load(tmp_path / 'export', **load)
     np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)), logits)
-
-

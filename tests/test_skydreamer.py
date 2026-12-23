@@ -4,19 +4,12 @@ and ends over drawn flights on each track (Eq 1-2, Sec II-C), the frames of gate
 resampling (`dew.rl.hyperlux`); a world model reading proprioceptive entries beside its image; the
 policy-mean smoothness term (Eq 11); and the recipe's chunk scheduling (`tools/skydreamer_race.py`)."""
 
-import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from dew.objectives.rl.dreamer import DreamerV3Objective, WorldModel
-
-
-def axes_of(heading: float) -> tuple[np.ndarray, np.ndarray]:
-    heading = math.radians(heading)
-    return (np.asarray([math.cos(heading), math.sin(heading), 0.0]),
-            np.asarray([-math.sin(heading), math.cos(heading), 0.0]))
 
 
 def test_a_world_model_reads_its_proprioceptive_entries_beside_its_image():

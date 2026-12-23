@@ -274,11 +274,6 @@ def test_the_student_gradient_matches_the_reference_cotangents(kind, tiled):
 
 
 # --------------------------------------------------------------------------
-# Schedules, endpoints and the feature pairs through the objective
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
 # Through the trainer
 # --------------------------------------------------------------------------
 
@@ -288,13 +283,6 @@ def fixed(batch):
     declared to replay so a resumed run continues it."""
     return Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch[TEXT_KEY].shape[0],
                   records=None)
-
-
-def make_trainer(arrays, tmp_path=None):
-    objective, _ = fixture_objective(arrays)
-    return Trainer(objective, optax.adam(3e-3), key=jax.random.key(0), mesh=MeshSpec(),
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)),
-                   checkpoints=None if tmp_path is None else Checkpoints(str(tmp_path / "distill")))
 
 
 def looped(steps: int) -> CausalTransformer:

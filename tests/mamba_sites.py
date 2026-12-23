@@ -15,7 +15,6 @@ integer-derived ones, its arithmetic float64 on the host rounded once (`hosted`)
 """
 
 import dataclasses
-import functools
 import itertools
 import zlib
 from collections.abc import Callable
@@ -120,27 +119,3 @@ def sites() -> dict[str, Site]:
         found[f"stability/rated/{regime}/forward"] = Site(forward, FORWARD)
         found[f"stability/rated/{regime}/gradient"] = Site(gradient)
     return found
-
-
-def the_template_is_as_exact_as_mamba_ssm(rule: Callable[[Chunk], tuple], site: str, label: str | None = None,
-                                          under: Callable = lambda run: run) -> None:
-    """`rule` (a chunked call, `chunk_on`'s) on par from float64 with recorded mamba_ssm at `site`'s declared
-    seeds (check 1), its leaves the site's, the truth the recurrence a token at a time in float64, which the
-    recorder held to mamba_ssm's at every seed; `under` wrapping Dew's arm, which check 1 compiles."""
-    import test_recurrence_stability as stability
-    from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
-    from test_recurrence_chunk import token_by_token
-
-    found = sites()[site]
-    seeds, leaves = declared_seeds(RECORDED)[site], found.leaves
-    draw, reference, truth = indexed_recording(
-        recording(RECORDED), site, seeds, inputs_of=found.arrays, leaves=leaves,
-        truth_fn=jax.jit(lambda arrays: ruled(functools.partial(token_by_token, stability.SITES["rated"]),
-                                              arrays, leaves)))
-
-    def run(index, arrays):
-        del index
-        return ruled(rule, arrays, leaves)
-
-    assert_as_exact(under(run), as_given(reference), draw, label or f"the template against mamba_ssm, {site}",
-                    seeds=seeds, truth_fn=as_given(truth))

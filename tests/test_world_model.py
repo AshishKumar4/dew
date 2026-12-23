@@ -42,13 +42,6 @@ def _tiny_models():
     return tokenizer, tokenizer.init(jax.random.key(4), jnp.zeros((1, 8, 8, 1))), dynamics
 
 
-SQUARE_UNITS = 8
-"""The held-out clips the moving squares' reconstruction is judged over: `learning_gate.units_for` of a
-pilot over 64 held-out clips (armada at eab3c68e11), its contrasts' means and spreads 0.495 and 0.015 for
-lighting the squares, 0.5 and 0.0002 for the dark background, 0.124 and 0.003 for the error below the mean
-frame's."""
-
-
 def reconstructed(tokenizer, variables, clips: np.ndarray, mean: np.ndarray) -> dict[str, np.ndarray]:
     """What `tokenizer` at `variables` reconstructs of held-out `clips` `[clips, frames, H, W, C]` of lit
     shapes over a dark background (-1 and 1), as the learning gate's contrasts, one a clip, each positive

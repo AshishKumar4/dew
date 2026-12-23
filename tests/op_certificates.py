@@ -156,12 +156,6 @@ def truncated(value, fmt: Format) -> np.ndarray:
     return _quantized(value, fmt, 0.0)
 
 
-def exact_fma(a, b, c, fmt: Format) -> np.ndarray:
-    """RN(a·b + c) in `fmt`, one rounding: the exact product, then TwoSum with c."""
-    return rounded(*two_sum(np.asarray(a, np.float64) * np.asarray(b, np.float64), np.asarray(c, np.float64)),
-                   fmt)
-
-
 def exact_cast(value, fmt: Format) -> np.ndarray:
     """RN of an exact value (float64, fp32 or bf16) in `fmt`."""
     value = np.asarray(value, np.float64)
@@ -268,13 +262,6 @@ def mismatches(native, oracle, fmt: Format) -> np.ndarray:
         oracle.astype(np.float64))
 
 
-def _decided(low: np.ndarray, high: np.ndarray, fmt: Format) -> tuple[np.ndarray, np.ndarray]:
-    """RN in `fmt` of each end of an enclosure of the exact value, and where the ends agree, so the
-    rounding of every value between them is that one (round to nearest is monotone)."""
-    lower, upper = exact_cast(low, fmt), exact_cast(high, fmt)
-    return lower, (lower == upper) | (np.isnan(lower) & np.isnan(upper))
-
-
 @contextlib.contextmanager
 def interval_precision(bits: int):
     """mpmath's interval context at `bits` of precision, restored after (it has no workprec)."""
@@ -343,8 +330,7 @@ def _dd_add(a_hi, a_lo, b_hi, b_lo):
 
 _LN2 = fractions.Fraction(
     "0.6931471805599453094172321214581765680755001343602552541206800094933936219696947156058633269964186875")
-"""ln 2 to 100 digits (OEIS A002162), within 2^-330 of it, far below every bound here; the tests hold it
-to an exact enclosure of ln 2 = 2 atanh(1/3) (`ln2_enclosure`)."""
+"""ln 2 to 100 digits (OEIS A002162), within 2^-330 of it, far below every bound here."""
 _LN2_HI = float(fractions.Fraction(round(_LN2 * 2 ** 44), 2 ** 44))
 """ln 2 to 44 fractional bits, 0x1.62e42fefa3a00p-1: k·_LN2_HI is exact in float64 for |k| <= 160."""
 _LN2_LO = float(_LN2 - fractions.Fraction(_LN2_HI))
@@ -375,15 +361,6 @@ Total below 2^-88; the bound is 2^-80 to keep 2^8 of slack. Measured against mpm
 f·_LN2_LO (below 2^-49, rounded within 2^-103), the two parts' sum rounded within 2^-103, and
 f·(_LN2_HI + _LN2_LO) is within 2^-99 of f·ln 2: r is within 2^-98 of f·ln 2, |r| <= 0.3466, so
 exp(r) within 2^-97.9 relative, and the same series and exact scaling by 2^rint(x) follow."""
-
-
-def ln2_enclosure(terms: int = 110) -> tuple[fractions.Fraction, fractions.Fraction]:
-    """Exact rationals around ln 2 = 2 atanh(1/3) = 2 Σ (1/3)^(2k+1) / (2k+1): the series to `terms`
-    terms, and that plus a bound on the rest, 2 (1/3)^(2n+1) / (2n+1) / (1 - 1/9) for n = `terms`."""
-    third = fractions.Fraction(1, 3)
-    partial = 2 * sum(third ** (2 * k + 1) / (2 * k + 1) for k in range(terms))
-    rest = 2 * third ** (2 * terms + 1) / (2 * terms + 1) / (1 - third ** 2)
-    return partial, partial + rest
 
 
 def _exp_series(reduced_hi, reduced_lo, k):
@@ -474,5 +451,3 @@ def exp2_rounded(x, fmt: Format) -> np.ndarray:
     power = np.ldexp(1.0, np.where(whole, x, 0.0).astype(np.int64))
     least = fmt.emin - (fmt.precision - 1)
     return np.where(whole, np.where(x < least, 0.0, np.where(power > fmt.largest, np.inf, power)), result)
-
-

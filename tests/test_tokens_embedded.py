@@ -9,16 +9,10 @@ import numpy as np
 import pytest
 
 from dew.inputs import Field, OutsideTable
-from dew.registry import models
 
 ROWS = 200
 """A model's table short of it: ids 200 to 255 have no row."""
 SEQ_LEN = 16
-
-
-def short(**fields):
-    return models.build("causal_transformer", vocab_size=ROWS, emb_features=32, num_layers=1, num_heads=2,
-                        mlp_features=64, max_seq_len=64, **fields)
 
 
 def outside(raised: pytest.ExceptionInfo[OutsideTable]) -> tuple[int, int]:

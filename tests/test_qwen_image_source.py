@@ -35,7 +35,6 @@ from dew.nn.backbones.qwen_image import QwenImageTransformer
 from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ("square", "rect", "odd", "padded", "acausal", "eps")
 SEEDED = ROOT / "tests/fixtures/qwen_image_seeds.npz"
 """Each site's recording over check 1's seeds (tools/diffusers_qwen_image_reference.py's `record_seeds`)."""
 
@@ -137,18 +136,6 @@ def loaded(source):
     return Pretrained.load(str(source / "pipeline"), dtype="float32")
 
 
-def encoded(pipeline):
-    """`pipeline`'s prompt states for a draw's prompts (`prompts_of`), each row's real tokens, by row."""
-    encoder = pipeline.inputs.conditions["conditioning"].encoder
-    params = pipeline.variables["encoders"]["conditioning"]
-
-    def encode(inputs):
-        condition = encoder.encode(params, encoder.tokenize(prompts_of(inputs)))
-        lengths = np.asarray(condition.mask).sum(axis=1)
-        return {f"context.{row}": condition.context[row, :length] for row, length in enumerate(lengths)}
-    return encode
-
-
 def pipeline_walked(pipeline, record, *, alone: bool = False):
     """`Pretrained.load().text_to_image()`'s walk of a draw's prompts from its latents
     (`pipeline_draw`): the latents each row ends on, packed, and the images it decodes, as the source's
@@ -193,50 +180,3 @@ def test_a_published_qwen_image_prompt_walked_alone_matches_the_source(loaded, r
     over drawn prompts and latents (check 1): apart from the batch's walk, the two took 86 s in one test on
     armada."""
     judged("pipeline walk", pipeline_draw(record), pipeline_walked(loaded, record, alone=True))
-
-
-EXPORT_DIGESTS = ROOT / "tests/fixtures/qwen_image_export.json"
-"""The SHA-256 of every file of the export Diffusers' reading of was recorded (`perturbed_export`)."""
-EXPORT_RECORDING = ROOT / "tests/fixtures/qwen_image_export.npz"
-EXPORT_SEEDS = 8
-"""The export site's declared seeds, sized by `seeds_for` paired as its recording confirmed them."""
-
-
-def export_arms(loaded, variables, export):
-    """The export site's recording, draw, Dew run and leaf: drawn packed latents, prompt states and times
-    to the export's transformer, Dew's forward on the perturbed weights at a run's dtype."""
-    from tools.qwen_image_export_reference import GRID, PROMPT
-
-    config = json.loads((export / "transformer" / "config.json").read_text())
-
-    def draw(seed):
-        rng = np.random.default_rng([89, seed])
-        rows, columns = GRID
-        return {"packed": rng.standard_normal((1, rows * columns, config["in_channels"])).astype(np.float32),
-                "context": rng.standard_normal((1, PROMPT, config["context_in_dim"])).astype(np.float32),
-                "times": rng.uniform(0, 1000, 1).astype(np.float32)}
-
-    def dew(dtype, inputs):
-        model = loaded.model.clone(dtype=dtype)
-        params = jax.tree.map(lambda leaf: jnp.asarray(leaf, dtype), variables["params"])
-        context = jnp.asarray(inputs["context"], dtype)
-        condition = DenoisingCondition(context, mask=jnp.ones(context.shape[:2], bool))
-        output = model.apply({"params": params}, nhwc(jnp.asarray(inputs["packed"], dtype), *GRID),
-                             jnp.asarray(inputs["times"], dtype), condition)
-        return {"output": packed_of(output)}
-    return EXPORT_RECORDING, draw, dew, ("output",)
-
-
-def pipeline_arms(_):
-    """tools/venv_reference.py's `qwen-image-export` site, its export written where its worker reads it
-    (`EXPORT`) and held to the recorded digests."""
-    import shutil
-    import tempfile
-
-    from tools.qwen_image_export_reference import EXPORT, digests, perturbed_export
-
-    shutil.rmtree(EXPORT, ignore_errors=True)
-    with tempfile.TemporaryDirectory() as scratch:
-        loaded, variables = perturbed_export(EXPORT, Path(scratch))
-    assert digests(EXPORT) == json.loads(EXPORT_DIGESTS.read_text())
-    return export_arms(loaded, variables, EXPORT)

@@ -4,21 +4,13 @@
 import jax
 import numpy as np
 import optax
-from affine_run import FEATURES, TimingRegression as Regression, batches
+from affine_run import FEATURES, TimingRegression as Regression
 from recording import RecordingTracker
 
 from dew.data import Memory
-from dew.data.dataset import Loader
 from dew.data.pipeline import Pipeline
 from dew.telemetry.records import FitStarted
 from dew.training import Trainer
-
-
-def fit(tracker, objective=None):
-    """Two logged steps of the small regression through `tracker`."""
-    trainer = Trainer(objective or Regression(), optax.sgd(0.01), key=jax.random.key(0),
-                      tracker=tracker)
-    return trainer.fit(Loader(lambda partition: batches(), None, None, 8), steps=2, log_every=1)
 
 
 def test_a_clocked_fit_starts_its_display_on_its_bound_and_estimates_its_steps():
