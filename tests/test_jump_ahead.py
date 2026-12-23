@@ -124,13 +124,18 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
     miss, naming them (`refused_at_closest`), where a refusal on the price alone would refuse whenever the
     price erred, and the climb compiled every rung one after another (row 19633; row 16533: a large MoE step
     far past its devices' memory compiled every rung of its ladder for hours before it refused). Two devices,
-    which compile at XLA's effort O1 (`memory.pipelines`), each hold the decoder's arguments and not one tile
-    of its logits; its split the search's, which a closest place's compile keeps (row 19658)."""
+    which compile at XLA's effort O1 (`memory.pipelines`), its split the search's, which a closest place's
+    compile keeps (row 19658), each hold the decoder's arguments and half the temporaries of the least
+    place: recomputing everything, its head tiled, a row a microbatch."""
     from dew.training.planning import PlanRefused
 
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "least"))
+    least = decoder(ROOMY, "full", tiled=True, split=ROWS // 2, devices=2)
+    need = need_ahead(least, TEXT)
+    held = least.plan["probes"][0]["argument"]
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
     with pytest.raises(PlanRefused) as refused:
-        planned(decoder(2**28, split="auto", devices=2), TEXT)
+        planned(decoder((need + held) // 2, split="auto", devices=2), TEXT)
     refused_at_closest(refused.value)
 
 
