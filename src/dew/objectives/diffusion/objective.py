@@ -1099,7 +1099,8 @@ class DiffusionObjective(Objective[Ratio]):
         samples, tokens = hosted
         captions = ()
         for keyword, condition in self.inputs.conditions.items():
-            captions = condition.encoder.captions(tokens[keyword][:len(samples)])
+            captions = condition.encoder.captions(
+                jax.tree.map(lambda value: value[:len(samples)], tokens[keyword]))
             if captions:
                 break
         return self._grid(samples, captions)
