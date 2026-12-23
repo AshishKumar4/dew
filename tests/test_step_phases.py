@@ -1267,6 +1267,7 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
     position, saved again before any read, resumes as the read it was ended on; and it is refused by phases
     that ended the second at other tokens, where the first's position before the end restores under them."""
     from dew._position import STEP_PHASES, PlanChanged
+    from dew.data.plan import PLAN_VERSION
 
     def planned(**ends):
         return compile(committed_phases(**ends), read="indexed", loading=READ)
@@ -1286,6 +1287,14 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
             saved = json.loads(ended)[STEP_PHASES]
             assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
                                                                                        [10**6, 10**6 + 1]]
+            assert saved["version"] == PLAN_VERSION
+            # Saved under another version, or before the boundary stated one: its phases' identities, which
+            # name none, read alike (row 19680).
+            for other in ({**saved, "version": PLAN_VERSION - 1},
+                          {name: value for name, value in saved.items() if name != "version"}):
+                with own_streams(loader, share) as refusing, pytest.raises(PlanChanged) as refused:
+                    refusing.set_state(json.dumps({STEP_PHASES: other}).encode())
+                assert refused.value.differs == ("version",)
             assert {phase for _, phase in before} == {Phase(0)}
             assert {phase for _, phase in after} == {Phase(2)}
             with own_streams(loader, share) as resumed:

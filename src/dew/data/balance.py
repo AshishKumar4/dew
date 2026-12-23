@@ -6,10 +6,10 @@ parallel rank runs a step's microbatches together, so a rank whose rows hold the
 others at each microbatch's collectives. A device's microbatch `m` of a step run in `split` is every row of
 the device's own whose place among them is `m` modulo `split` (`dew.training.distributed.microbatch`), so
 where the rows at each place hold like work on every device, every microbatch does, whatever the split.
-Over a window of `steps` steps' rows, ranked by their work (`row_work`), each step takes one row of each
-`steps` of like rank, so the window's steps hold like work; each step's rows, ranked again, are cut into
-strata of one row a row shard (`DataPartition.row_multiple` of each share), the lightest at each device's
-first place, each stratum's rows dealt among the shards by the window's draw. A window is read whole
+Over a window of `steps` steps' rows, ranked by their work (`row_work`), each step takes one contiguous
+block of like-ranked rows, cut into strata of one row a row shard (`DataPartition.row_multiple` of each
+share), the lightest at each device's first place, each stratum's rows dealt among the shards by the
+window's draw. A window is read whole
 before its first row is given, the next read a row for each row given, and its position saved, as a window
 shuffle's (`dew.data.ordering.Windowed`): where its parent stood at its start, the window's count and the
 rows given of it, so a resume reads the window again and gives on from where it stood."""
@@ -20,29 +20,19 @@ import bisect
 import dataclasses
 import functools
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, integer, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import (
-    CONSUMED,
-    TOKEN_FIELDS,
-    Native,
-    Pack,
-    PackedLayout,
-    Pipeline,
-    Shuffle,
-    WorkBalance,
-)
+from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
 from dew.data.staging import Stage
 from dew.layout import token_fields, token_layout
 
@@ -81,203 +71,13 @@ def row_work(row: Batch, field: str) -> int:
     return int(lengths @ lengths)
 
 
-def shares_held(position: bytes, count: int) -> bytes:
-    """`position` with each plan it holds of a read balancing among microbatches (`WorkBalance.split`) that a
-    Dew saved before plans stated the count of shares it was read over (`plan.BALANCE_SHARES`) stating
-    `count`, the shares the processes of the checkpoint holding it read over, through every envelope a read
-    writes (`_position.replanned`: a global order's, its phases', an elastic read's, a ramp's read's, a read
-    of phases' own reader's), and a read of phases' finished phases' identities read by it
-    (`_position.shares_proven`): the evidence a resume over another count is refused by (rows 17560, 17627);
-    any other plan as it is."""
-    from dew import _position
-    from dew._records import record
-    from dew.data.plan import BALANCE_SHARES, described_order
-
-    def stated(plan: Mapping[str, object]) -> Mapping[str, object]:
-        derived = record(plan.get("derived", {}), "saved derived order")
-        if BALANCE_SHARES in derived or not _splits(described_order(record(plan, "saved data plan"))):
-            return plan
-        return {**plan, "derived": {**derived, BALANCE_SHARES: str(count)}}
-
-    return _position.shares_proven(_position.replanned(position, stated), count)
-
-
-def _splits(order: JSON) -> bool:
-    """Whether a saved order's description (`dew.data.plan.Plan.order`, `dew.data.plan.described_order`)
-    balances its batch among microbatches (`WorkBalance.split`)."""
-    match order:
-        case {"balance": {"split": int()}}:
-            return True
-        case dict():
-            return any(_splits(value) for value in order.values())
-        case list():
-            return any(_splits(value) for value in order)
-    return False
-
-
-def dealt_legacy(batch: int, shares: int, balance: WorkBalance) -> None:
-    """Refuse a step's `batch` rows over `shares` shares a balance dealing among `balance.split` microbatches
-    (`WorkBalance.split`) deals no whole stratum to: each share's rows a whole count of its microbatches."""
-    if balance.split is not None and batch % (shares * balance.split):
-        raise ValueError(f"a balance deals a step's {batch} rows over {shares} share(s) among "
-                         f"{balance.split} microbatches a share evenly; give a batch whose shares split so")
-
-
-def dealing(balance: WorkBalance, batch: int, ramp: tuple[Stage, ...] = ()) -> Dealing:
-    """Where `balance`'s windows of `batch` rows a step fall (`Dealing`): where a ramp's steps place them, or,
-    a balance dealing among microbatches (`WorkBalance.split`), over the read's whole batch whatever a ramp
-    steps, as it dealt them before it dealt by row shard."""
-    return Dealing(balance.steps, batch, () if balance.split is not None else ramp)
-
-
-def _microbatch_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, split: int, *,
-                      shares: int) -> list[int]:
-    """`balanced_order` of a balance dealing among `split` microbatches (`WorkBalance.split`), as it dealt
-    before it dealt by row shard: each step's `batch` rows (over `shares` shares, each taking every
-    `shares`-th) dealt among its microbatches, a stratum of like work a microbatch, alike on every share."""
-    micro = batch // split
-    steps = len(works) // batch
-    whole = steps * batch
-    ranked = sorted(range(whole), key=lambda place: (works[place], place))
-    strata = [ranked[at:at + micro] for at in range(0, whole, micro)]
-    draws = np.random.default_rng([balance.seed & 0xFFFFFFFF, window])
-    order = []
-    for step in map(int, draws.permutation(steps)):
-        # A step's microbatch m takes the m-th split of strata at the step's place, odd ones counted from the
-        # far end, so a step pairs light strata with heavy ones and every step's work is alike.
-        taken = [strata[part * steps + (step if part % 2 == 0 else steps - 1 - step)]
-                 for part in range(split)]
-        taken = [taken[slot] for slot in map(int, draws.permutation(split))]
-        # The step's rows by place: a share's row r is microbatch r % split's; across shares, the global row
-        # g is share g % shares's row g // shares.
-        dealt = [0] * batch
-        for part, stratum in enumerate(taken):
-            for rank, place in enumerate(stratum):
-                local, share = divmod(rank, shares)
-                dealt[(local * split + part) * shares + share] = place
-        order.extend(dealt)
-    return order + list(range(whole, len(works)))
-
-
-def resolved_dealing(rules: Mapping[str, object]) -> str:
-    """Resolved balance dealing rule from a plan's `rules` mapping (`WorkBalance.LEGACY_DEALING` for
-    saved legacy checkpoints, else `WorkBalance.DEALING`; row 19267)."""
-    if rules.get("balance") == WorkBalance.LEGACY_DEALING:
-        return WorkBalance.LEGACY_DEALING
-    return WorkBalance.DEALING
-
-
-def prior_dealings(phase: int, dealings: Mapping[int, str]) -> tuple[str, ...]:
-    """Per-phase resolved balance dealing tuple for phases `[0, phase)` (row 19267)."""
-    return tuple(dealings.get(index, WorkBalance.DEALING) for index in range(phase))
-
-
-def carried_dealings(saved: Mapping[str, object], phase: int, alike: Callable[[int, Mapping], bool]
-                     ) -> tuple[dict[str, list], dict[int, str]]:
-    """The plans and balance dealings of the phases before `phase` a restart carries (row 19276): each phase's
-    plan of a saved position's (`saved`, its plan record) that `alike` admits, dealt by the rule it was drawn
-    by (`resolved_dealing`), so a later phase continuing a corpus they share reads it as the run did; any
-    other phase none, dealt by the run's own rule. The plans ride the restart's position, its own phase
-    planless."""
-    plans = saved.get("phases") if "phases" in saved else [saved]
-    plans = plans if isinstance(plans, list) else []
-    carried: list[Mapping | None] = []
-    dealings: dict[int, str] = {}
-    for index in range(phase):
-        plan = plans[index] if index < len(plans) else None
-        if (isinstance(plan, Mapping) and isinstance(rules := plan.get("rules"), Mapping)
-                and alike(index, plan)):
-            dealings[index] = resolved_dealing(rules)
-            carried.append(plan)
-        else:
-            carried.append(None)
-    return {"phases": [*carried, None]}, dealings
-
-
-def plan_dealing(plan: Mapping[str, object]) -> str:
-    """The balance dealing a saved plan's rules state (`resolved_dealing`)."""
-    return resolved_dealing(record(plan.get("rules", {}), "saved data plan rules"))
-
-
-def matched_dealings(saved: bytes, phase: int,
-                     read_alike: Callable[[list[str], int, int | None], Mapping[int, str] | None]
-                     ) -> dict[int, str]:
-    """The dealings of the phases before `phase` a step-phases position `saved` completed, matched by their
-    identities there (`read_alike`, `StepPhases._read_alike`); none where they read otherwise (row 19276)."""
-    import json
-
-    from dew import _position
-    from dew._records import record
-    from dew.data.plan import saved_identity
-
-    place = _position.phased(record(record(json.loads(saved), "saved phases' position").get(
-        _position.STEP_PHASES), "saved phases' position"))
-    matched = read_alike([saved_identity(held) for held in place.identities], min(phase, place.phase),
-                         place.shares)
-    return {} if matched is None else dict(matched)
-
-
-def saved_phase_dealings(
-    plan: Mapping[str, object] | None, completed: int, *, unread: bool
-) -> dict[int, str]:
-    """Per-phase resolved balance dealing rules carried by a saved `PhasedStream` plan (row 19267)."""
-    if plan is None:
-        return {}
-    plans = plan.get("phases") if "phases" in plan else [plan]
-    if not isinstance(plans, list):
-        return {}
-    covered = plans[:completed] if unread else plans
-    return {
-        index: resolved_dealing(rules)
-        for index, phase_plan in enumerate(covered)
-        if isinstance(phase_plan, Mapping) and isinstance(rules := phase_plan.get("rules"), Mapping)
-    }
-
-
-def match_completed_dealings(
-    saved: Sequence[str], phase: int, identity: Callable[[int, str], str], shares: int | None,
-) -> dict[int, str] | None:
-    """Match saved completed-phase identities (`saved[:phase]`) under one `(unstated, published)` form,
-    admitting historical `WorkBalance.LEGACY_DEALING` per phase and returning each completed phase's matched
-    dealing rule, or None on mismatch (row 19267)."""
-    from dew.data.plan import PUBLISHED_FORMS, shares_unstated
-
-    if len(saved) < phase:
-        return None
-
-    def match_form(unstated: int | None) -> dict[int, str] | None:
-        with shares_unstated(unstated):
-            for form in PUBLISHED_FORMS:
-                with form():
-                    resolved: dict[int, str] = {}
-                    for index in range(phase):
-                        target = saved[index]
-                        if target == identity(index, WorkBalance.DEALING):
-                            resolved[index] = WorkBalance.DEALING
-                        elif target == identity(index, WorkBalance.LEGACY_DEALING):
-                            resolved[index] = WorkBalance.LEGACY_DEALING
-                        else:
-                            break
-                    else:
-                        return resolved
-        return None
-
-    matched = match_form(None)
-    return matched if matched is not None or shares is None else match_form(shares)
-
-
 def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
-                   shards: int = 1, dealing: str = WorkBalance.DEALING) -> list[int]:
+                   shards: int = 1) -> list[int]:
     """The places of a window's rows (each of `works`) in the order they are given: each step's `batch`
     rows over `shares` shares (each taking every `shares`-th) and `shards` row shards a share (each taking
-    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. New
-    runs (`WorkBalance.DEALING`) deal one contiguous block of `batch` like-ranked rows per step cut into
-    contiguous strata across the shards (row 18905); resumed checkpoints saved under
-    `WorkBalance.LEGACY_DEALING` (`'row-shard-strata'`) replay their original `steps`-strided order across
-    any count of shares or shards (row 19267). Its rows past its last whole step keep their order. A balance
-    dealing among microbatches deals as it did then (`_microbatch_order`)."""
-    if balance.split is not None:
-        return _microbatch_order(works, batch, balance, window, balance.split, shares=shares)
+    its consecutive rows), one contiguous block of like-ranked rows cut into contiguous strata across the
+    shards (`WorkBalance.DEALING`, row 18905), so each place on a row shard holds a stratum of like work,
+    alike on every shard. Its rows past its last whole step keep their order."""
     steps = len(works) // batch
     whole, spread = steps * batch, shares * shards
     ranked = sorted(range(whole), key=lambda place: (works[place], place))
@@ -285,11 +85,7 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     order = []
     places = batch // spread
     for step in map(int, draws.permutation(steps)):
-        if dealing == WorkBalance.LEGACY_DEALING:
-            held = [ranked[at + (step if at // steps % 2 == 0 else steps - 1 - step)]
-                    for at in range(0, whole, steps)]
-        else:
-            held = ranked[step * batch:(step + 1) * batch]
+        held = ranked[step * batch:(step + 1) * batch]
         dealt = [0] * batch
         for at in range(places):
             stratum = held[at * spread:(at + 1) * spread]
@@ -360,7 +156,6 @@ class Balanced(WindowOrder):
     field: str
     shares: int = 1
     shards: int = 1
-    dealing_rule: str = WorkBalance.DEALING
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
     def sized(self, window: int) -> int:
@@ -370,8 +165,7 @@ class Balanced(WindowOrder):
         works = [row_work(row, self.field) for row in records]
         batch = self.dealing.window(window)[2]
         return [records[place] for place in balanced_order(works, batch, self.balance, window,
-                                                            shares=self.shares, shards=self.shards,
-                                                            dealing=self.dealing_rule)]
+                                                            shares=self.shares, shards=self.shards)]
 
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
@@ -382,9 +176,9 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
     (`dew.data.ordering.Windowed`)."""
 
     def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing, field: str,
-                 *, shares: int = 1, shards: int = 1, dealing_rule: str = WorkBalance.DEALING):
+                 *, shares: int = 1, shards: int = 1):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards, dealing_rule)
+        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
@@ -400,12 +194,10 @@ class WorkBalancedRows[Item](Placed[Item]):
     resumed at another count trains them."""
 
     def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance,
-                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1,
-                 dealing_rule: str = WorkBalance.DEALING):
+                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1):
         super().__init__(given)
         self._given, self._rows, self._balance, self._dealing = given, rows, balance, dealing
         self._field, self._shares, self._shards = field, shares, shards
-        self._dealing_rule = dealing_rule
         self._window: tuple[int, int, list[int]] | None = None
 
     def __len__(self) -> int:
@@ -421,8 +213,7 @@ class WorkBalancedRows[Item](Placed[Item]):
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
             dealt = number, start, balanced_order(works, batch, self._balance, number,
-                                                  shares=self._shares, shards=self._shards,
-                                                  dealing=self._dealing_rule)
+                                                  shares=self._shares, shards=self._shards)
             self._window = dealt
         _, start, order = dealt
         return start + order[index - start]
@@ -523,9 +314,7 @@ def dealt_after(pipeline: Pipeline, *, ramped: bool) -> tuple[tuple[int, ...], t
     from dew.data.lowering import _MOVES
 
     after = pipeline.after_batch
-    balance = pipeline.fixed_batch.balance
-    # A balance dealing among microbatches deals the read's own batches, as it did before ramps dealt it.
-    moving = tuple(at for at in after if ramped and balance is not None and balance.split is None
+    moving = tuple(at for at in after if ramped and pipeline.fixed_batch.balance is not None
                    and isinstance(pipeline.stages[at], _MOVES))
     return moving, tuple(at for at in after if at not in moving)
 
@@ -578,69 +367,28 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
 
 
 class _WholeBatches(pygrain.IterDataset[list[Batch]]):
-    """A stream's whole batches of `size` rows (`_delivered_stream`), handed on as they come. One cursor at
-    the boundary the stages moving the batches read: its own, tagged (`BATCHES_TAG`), its batches' position
-    beside the tag as Grain nests a parent's, restored by them unchanged, whatever fields their stages add
-    as they read (row 17477: a Grain stage's field added after its first read refused the position); or one
-    an earlier Dew published there untagged, its batches' own as it stands, or that of a read that gave their
-    rows on and batched them again at that size (Grain's flat map of the batches under a batch of its rows,
-    `LEGACY`: where the batches stood before the one it handed last and that batch's rows it handed, all or
-    none), told apart by the live batches' iterators' own fields down their flat maps' parents (`_legacy`),
-    never a key's name alone, which the batches' may hold too (row 17393: that position was refused). That
-    reads only where Dew's and Grain's own iterators write every field it compares (`owned`): a chain's own
-    Grain stage before the batch (`Pipeline.grain`) may write a flat map's fields, or add one as it reads,
-    so an untagged position of a flat map's fields there is ambiguous, refused as no position this Dew can
-    read rather than moved on a guess (row 17497)."""
+    """A stream's whole batches (`_delivered_stream`), handed on as they come. One cursor at the boundary the
+    stages moving the batches read: its own, tagged (`BATCHES_TAG`), its batches' position beside the tag as
+    Grain nests a parent's, restored by them unchanged, whatever fields their stages add as they read (row
+    17477: a Grain stage's field added after its first read refused the position). A position without the
+    tag is another read's, refused."""
 
-    def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int, *, owned: bool):
+    def __init__(self, parent: pygrain.IterDataset[list[Batch]]):
         super().__init__(parent)
-        self._batches, self._size, self._owned = parent, size, owned
+        self._batches = parent
 
     def __iter__(self) -> pygrain.DatasetIterator[list[Batch]]:
-        return _WholeBatchesIterator(self._batches.__iter__(), self._size, owned=self._owned)
+        return _WholeBatchesIterator(self._batches.__iter__())
 
 
 BATCHES_TAG = "dew.delivered_batches"
 """The tag of the delivered batches' own position (`_WholeBatches`), beside their batches' under `parent`."""
 
-LEGACY = frozenset({"parent", "next_index_in_buffer"})
-"""The fields of the position a read that batched the delivered batches' rows again published (Grain's flat
-map's), untagged."""
-
-
-def _fields(state: Mapping[str, object], depth: int) -> list[frozenset[str]]:
-    """The fields of a Grain iterator's position and, down its `parent` (Grain's field for the iterator it
-    reads), of each under it, `depth` of them at most (one at least)."""
-    parent = state.get("parent")
-    deeper = _fields(parent, depth - 1) if depth > 1 and isinstance(parent, Mapping) else []
-    return [frozenset(state), *deeper]
-
-
-def _spine(state: Mapping[str, object]) -> list[frozenset[str]]:
-    """The fields of a Grain iterator's position and, down its `parent`, of each under a flat map's
-    (`LEGACY`), through the first that is no flat map's, never past it."""
-    parent = state.get("parent")
-    if frozenset(state) == LEGACY and isinstance(parent, Mapping):
-        return [LEGACY, *_spine(parent)]
-    return [frozenset(state)]
-
-
-def _legacy(state: Mapping[str, object], spine: list[frozenset[str]]) -> bool:
-    """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
-    batches' own, `spine` the fields of their position as the live read opened them (`_spine`): its fields
-    `LEGACY`'s, then, down its parent, the batches' own iterators' as the spine's through the first that is
-    no flat map's (a batches' position that is a flat map's, its fields `LEGACY`'s too, told apart there),
-    never deeper, where a stage's fields may grow as it reads."""
-    return _fields(state, len(spine) + 1) == [LEGACY, *spine]
-
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
-    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int, *, owned: bool):
+    def __init__(self, parent: pygrain.DatasetIterator[list[Batch]]):
         super().__init__(parent)
-        self._batches, self._size = parent, size
-        # The fields of the batches' position as the read opened them, which an untagged position is told by
-        # (`_legacy`), where the boundary owns them; none where a stage of the chain's own may write them.
-        self._opened = _spine(parent.get_state()) if owned else None
+        self._batches = parent
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -650,31 +398,11 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
 
     def set_state(self, state: Mapping[str, object]) -> None:
         parent = state.get("parent")
-        if BATCHES_TAG in state:
-            if not (set(state) == {"parent", BATCHES_TAG} and state[BATCHES_TAG] == 1
-                    and isinstance(parent, Mapping)):
-                raise ValueError("the saved position at this read's delivered batches is no position of "
-                                 "them; resume it with the chain that saved it")
-            self._batches.set_state(parent)
-            return
-        if set(state) == LEGACY and self._opened is None:
-            raise ValueError("the saved position at this read's delivered batches holds a flat map's fields, "
-                             "which a read that batched their rows again published around them and a Grain "
-                             "stage of the chain's own may write as its own: this Dew cannot tell which; "
-                             "resume it with the Dew that wrote it")
-        if self._opened is None or not _legacy(state, self._opened):
-            # An earlier Dew's position of the batches' own, untagged: theirs to restore.
-            self._batches.set_state(state)
-            return
-        assert isinstance(parent, Mapping)
-        handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")
-        if handed not in (0, self._size):
-            raise ValueError(f"a delivered batch of {self._size} rows is handed on whole or not at all, and "
-                             f"the saved position handed {handed} of its rows")
+        if not (set(state) == {"parent", BATCHES_TAG} and state[BATCHES_TAG] == 1
+                and isinstance(parent, Mapping)):
+            raise ValueError("the saved position at this read's delivered batches is no position of "
+                             "them; resume it with the chain that saved it")
         self._batches.set_state(parent)
-        if handed:
-            # The batch handed last, read again past (none where the batches ended there).
-            next(self._batches, None)
 
     def close(self) -> None:
         self._batches.close()
@@ -711,10 +439,7 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
         numbered = Numbered(gx.FlatMapIterDataset(placed, _Rows(size)), reach=hold.reach)
         placed = numbered.batch(size, batch_fn=list)
     else:
-        # Every field the boundary reads of an earlier Dew's position Dew's or Grain's own where no Grain
-        # stage of the chain's own runs before its batch (`Native`, `Pipeline.grain`).
-        owned = not any(isinstance(stage, Native) for stage in pipeline.stages[:pipeline.batch_at])
-        placed = _WholeBatches(placed, size, owned=owned)
+        placed = _WholeBatches(placed)
     for at in placing:
         placed = build.stage(placed, pipeline.stages[at], pipeline, over, at, counted=False)
     rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))
@@ -733,21 +458,15 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     assert balance is not None, "a balanced read's batch states its balance"
     batch, field = partition.rows(batching.size), work_field(balance, pipeline)
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
-    if balance.split is not None:
-        # Dealt among a share's microbatches, as before row shards were.
-        dealt_legacy(batch, shares, balance)
-        shards = 1
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
-    dealt = dealing(balance, batch, () if over is None else over.ramp)
+    dealt = Dealing(balance.steps, batch, () if over is None else over.ramp)
     if over is not None and over.ramp and delivers(pipeline):
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
-        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards,
-                            dealing_rule=build.balance_dealing)
+        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards)
     units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
-    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards,
-                                  dealing_rule=build.balance_dealing))
+    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards))
 
 
 def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
@@ -760,27 +479,23 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     balance = stage.balance
     assert balance is not None, "a balanced order's batch states its balance"
     field = work_field(balance, pipeline)
-    dealt_legacy(stage.size, partition.count, balance)
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return dealt_rows(given, rows, balance, field, partition, stage.size,
-                          dealing_rule=build.balance_dealing)
+        return dealt_rows(given, rows, balance, field, partition, stage.size)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
     return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
-                             blocks=dealing(balance, stage.size, partition.ramp).block)
+                             blocks=Dealing(balance.steps, stage.size, partition.ramp).block)
 
 
 def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, field: str,
-               partition: DataPartition, size: int, *, dealing_rule: str = WorkBalance.DEALING
-               ) -> WorkBalancedRows:
+               partition: DataPartition, size: int) -> WorkBalancedRows:
     """A global order's `given` rows balanced whole by block of `rows`' work in batches of `size`, as
     `partition`'s readers cut them (`WorkBalancedRows`): each window where the steps its ramp takes of the
-    order place it (`dealing`), each share's rows dealt among its row shards, or among its microbatches
-    (`WorkBalance.split`). The one dealing a read of the order (`ordered`) and its twin of draws
-    (`dew.data.compile._drawn_order`) take (row 17633: the twin dealt the rows as one share would)."""
-    shards = 1 if balance.split is not None else partition.row_multiple
-    return WorkBalancedRows(given, rows, balance, dealing(balance, size, partition.ramp), field,
-                            shares=partition.count, shards=shards, dealing_rule=dealing_rule)
+    order place it (`Dealing`), each share's rows dealt among its row shards. The one dealing a read of the
+    order (`ordered`) and its twin of draws (`dew.data.compile._drawn_order`) take (row 17633: the twin dealt
+    the rows as one share would)."""
+    return WorkBalancedRows(given, rows, balance, Dealing(balance.steps, size, partition.ramp), field,
+                            shares=partition.count, shards=partition.row_multiple)

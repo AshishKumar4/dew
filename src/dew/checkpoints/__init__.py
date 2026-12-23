@@ -157,19 +157,11 @@ from dew.checkpoints._step_files import (
 )
 from dew.checkpoints._step_records import (
     Selected,
-    adaptation_clean_revision,
-    adaptation_generation_id,
-    bind_adaptation_weighted,
-    bound_adaptation_weighted,
     counted_processes,
     gather_positions,
-    newest_committed_step,
     read_position,
     saved_under,
-    selected_generation,
-    selected_generations,
     step_header,
-    step_provenance,
     step_record,
 )
 from dew.checkpoints.averaging import (
@@ -1099,25 +1091,9 @@ class Checkpoints:
             return held
         return with_record_memory_timing(held, self.memory_timing(pinned))
 
-    def bind_adaptation_weighted(self, step: int | str | None = None, *, weighted: bool) -> None:
-        """Bind `ADAPTATION_WEIGHTED` provenance to verified holder generations of `step` (18849, 19020)."""
-        pinned = self.pinned(step)
-        custom, commits = selected_generations(self, pinned)
-        if jax.process_index() == 0:
-            bind_adaptation_weighted(self.directory, pinned, weighted=weighted, custom=custom,
-                                     commit_ns=commits)
-
     def training(self, step: int) -> JSON:
-        """Return `step`'s training record, resolving `ADAPTATION_WEIGHTED` on markerless saves."""
-        from dew.objectives.lm.objective import needs_adaptation_provenance, with_adaptation_provenance
-        held = saved_under(self, step, "training")
-        if not needs_adaptation_provenance(held):
-            return held
-        custom, commit_ns = selected_generation(self, step)
-        gen_id = adaptation_generation_id(custom, commit_ns)
-        weighted = bound_adaptation_weighted(self.directory, step, gen_id)
-        return with_adaptation_provenance(held, saved_under(self, step, "artifact"), weighted=weighted,
-                                          clean_revision=adaptation_clean_revision(custom))
+        """Return `step`'s training record, as it was written."""
+        return saved_under(self, step, "training")
 
     def control(self, step: int) -> dict:
         """Return `step`'s control record merged with any late published scores."""
@@ -1335,12 +1311,11 @@ class Checkpoints:
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
         """Newest step holding `reads` among committed persistent saves and the local whole state."""
-        persistent = newest_committed_step(
-            self.directory, reads,
-            steps=None if self._manager is None else self._manager.all_steps(),
-            complete=self._complete,
-            roles_of=self._roles_held,
-        )
+        steps = (self._manager.all_steps() if self._manager is not None
+                 else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
+        found = (step for step in sorted(steps, reverse=True)
+                 if self._complete(step) and (reads is None or reads in self._roles_held(step)))
+        persistent = next(found, None)
         return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
@@ -1478,7 +1453,7 @@ class Checkpoints:
         rules = self._ranked(rankings, scores)
         identity = _save or generation()
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
-        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity, saved=saved,
+        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
                                 profile_deltas=profile_deltas, delta_encoding=enc),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
@@ -1870,7 +1845,7 @@ class Checkpoints:
                 args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, _laid.held_apart)),
                 force=True,
                 custom_metadata={
-                    **step_record(state_tree, deltas, _laid, control, artifact, identity, saved=saved,
+                    **step_record(state_tree, deltas, _laid, control, artifact, identity,
                                   profile_deltas=profile_deltas, delta_encoding=enc),
                     "profiles": profile_metadata,
                     "processes": jax.process_count(),
@@ -2143,8 +2118,7 @@ class Checkpoints:
         recovery = self._recovering(step) if local else None
         table = (read() if recovery is None else _from_table_record(self._from_holder(
             recovery.holders, lambda: _table_record(read()))))
-        return read_position(table, self._local_source(step) if local else self.directory, share,
-                             provenance=lambda: step_provenance(self, step, snapshot, local))
+        return read_position(table, self._local_source(step) if local else self.directory, share)
 
     def rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None:
         """Restore the rollout alone at the template's placement when the step saved one."""
@@ -2225,8 +2199,7 @@ class Checkpoints:
             restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
                                        _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
-        saved = (None if table is None or share is None else read_position(
-            table, where, share, provenance=lambda: step_provenance(self, step, snapshot, from_local)))
+        saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})
