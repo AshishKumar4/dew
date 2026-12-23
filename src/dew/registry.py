@@ -1261,7 +1261,7 @@ def _argument_type(member: type | Callable[..., Configured], name: str) -> Annot
         # An annotation its module does not resolve declares nothing a record reads back, as `member_fields`
         # reads it.
         logging.getLogger(__name__).debug("%s's %s declares no type a record reads: %s", member, name,
-                                          unresolved)
+                                          str(unresolved))
         return None
 
 

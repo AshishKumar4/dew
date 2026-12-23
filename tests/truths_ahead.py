@@ -749,7 +749,7 @@ def arm_role(role: str, fn, label: str) -> str | None:
         _mutable_known(fn, known, set(), at)
         statement = stated(fn, at, known)
     except Unestablished as unstated:
-        _log.info("an arm no statement holds runs unprepared: %s", unstated)
+        _log.info("an arm no statement holds runs unprepared: %s", str(unstated))
         return None
     return f"{role} {hashlib.sha256(json.dumps(statement, sort_keys=True).encode()).hexdigest()[:16]}"
 

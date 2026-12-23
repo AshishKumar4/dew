@@ -174,7 +174,8 @@ def _read(path: str) -> tuple[_Store, list]:
     try:
         return _partitioned(path, tuning._contents(path))
     except OSError as unread:
-        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
+        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s",
+                     path, str(unread))
         return {}, []
 
 
@@ -213,7 +214,8 @@ def _stored(path: str, held: bytes | None, *, merging: bool = False) -> list:
         if merging:
             raise Unmerged(f"the kernel picks at {path} are no store this checkout reads ({error}): they are "
                            "kept, and this run's measurements are not stored") from error
-        _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
+        _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s",
+                     path, str(error))
         return []
 
 

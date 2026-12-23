@@ -531,7 +531,7 @@ def nvdisasm() -> Path | None:
         try:
             released[tool] = _release(tool)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
+            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, str(error))
             failed.append(error)
     if failed and not released:
         raise failed[0]
@@ -722,7 +722,7 @@ def gpu_memory(ordinal: int) -> tuple[int, int] | None:
     try:
         cuda, context, device = primary_context(ordinal)
     except (OSError, RuntimeError) as error:
-        _log.debug("no free memory read for GPU %d: %s", ordinal, error)
+        _log.debug("no free memory read for GPU %d: %s", ordinal, str(error))
         return None
     free, total = ctypes.c_size_t(), ctypes.c_size_t()
     try:

@@ -117,7 +117,7 @@ def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
         return read()
     except (OSError, tuning.Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
-                     unread)
+                     str(unread))
         return None
 
 
@@ -263,7 +263,7 @@ def _unstored(write: concurrent.futures.Future) -> None:
     """A queued write that raised (`_stored_queued`; a store it cannot reach logs its own `OSError`), logged:
     its choices are derived again by the next start."""
     if (error := write.exception()) is not None:
-        _log.warning("choices queued for the tuning store were not stored: %r", error)
+        _log.warning("choices queued for the tuning store were not stored: %s", repr(error))
 
 
 def _stored_queued(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
@@ -293,7 +293,7 @@ def _store_choices(target: str, directory: str, written: dict[str, _records.JSON
             with tuning._LOADING:
                 _RECORDS.pop((directory, PRICED, key), None)
     except OSError as error:
-        _log.warning("the choices for %s could not be stored in %s: %s", target, directory, error)
+        _log.warning("the choices for %s could not be stored in %s: %s", target, directory, str(error))
 
 
 def stored_choice(target: str, key: str) -> Rebuilt | None:
