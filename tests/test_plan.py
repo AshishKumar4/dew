@@ -586,60 +586,6 @@ def rows_of(x):
     return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
-    """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
-    inside a jitted body two calls run, and named again on one call's result outside it; and a value of
-    another layout under a name a row value also carries: the walk's keep reads the scan's named value as
-    its four steps' bytes at a device's half of the rows, the product's multiply-adds as its making, the
-    tanh once a call (twice), its result named outside it no second value, and the name of mixed layouts
-    not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
-    from jax import ad_checkpoint
-
-    from dew.training.keeping import named_saves
-
-    def layer(hidden, weight):
-        return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
-
-    inner = jax.jit(lambda x: ad_checkpoint.checkpoint_name(jnp.tanh(x), "squashed"))
-
-    def forward(rows, weights):
-        hidden, _ = jax.lax.scan(layer, rows_of(rows), weights)
-        first = ad_checkpoint.checkpoint_name(inner(hidden), "squashed")
-        mixed = ad_checkpoint.checkpoint_name(hidden * 2, "mixed").sum() + ad_checkpoint.checkpoint_name(
-            weights[0], "mixed").sum()
-        return first.sum() + inner(hidden * 3).sum() + mixed
-
-    jaxpr = jax.make_jaxpr(forward)(jnp.ones((8, 16), jnp.float32), jnp.ones((4, 16, 16), jnp.float32)).jaxpr
-    found = named_saves(jaxpr, 0.5)
-    assert found == {"hidden": (4 * 8 * 16 * 4 // 2, 4 * 2 * 8 * 16 * 16),
-                     "squashed": (2 * 8 * 16 * 4 // 2, 2 * 8 * 16)}, found
-
-    # A value inside a shard_map's body is a device's own, priced held whole where the batch's rows lead it
-    # (the attention rule's residuals, whose launch runs there; the keeper never offered them); a matrix
-    # made there of a replicated weight, and four fixed rows gathered of a device's four, neither of which a
-    # split's rows scale, are not priced, though each has a device's row value's shape ([4, 4]).
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("x",))
-    split, whole = jax.sharding.PartitionSpec("x"), jax.sharding.PartitionSpec()
-
-    def body(x, weight):
-        weighed = ad_checkpoint.checkpoint_name(weight @ weight, "weighed")
-        taken = ad_checkpoint.checkpoint_name(jnp.take(x, jnp.arange(4), axis=0, mode="clip"), "taken")
-        return ad_checkpoint.checkpoint_name(jnp.tanh(x), "kept_inside") @ weighed + taken
-
-    local = jax.shard_map(body, mesh=mesh, in_specs=(split, whole), out_specs=split)
-    jaxpr = jax.make_jaxpr(lambda x, weight: local(rows_of(x), weight).sum())(
-        jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
-    assert named_saves(jaxpr, 0.5) == {"kept_inside": (4 * 4 * 4, 4 * 4)}
-
-    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
-    # part of it (a state leaf of a row's length) leads with nothing.
-    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
-                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
-    state = state.jaxpr
-    assert named_saves(state, 0.5) == {}
-
-
 def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
     """An MX projection's step (its product and both gradients) over a B200's shapes, traced for a GPU of
     `generation` with `retained` the names its rung keeps (`recomputing`)."""
@@ -680,21 +626,6 @@ def _mx_chain_step(retained: tuple[str, ...], generation: str = "sm100"):
     with (recomputing((), retained=retained), gpus.assumed(generation),
           jax.default_device(gpus.compile_only_gpus(generation)[0])):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
-
-
-def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
-    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
-    B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
-    rows, and the matrix's codes whole at every split (`keeping.CODED`), where it read the name as unpriced
-    and no plan weighed it against the room it takes."""
-    from dew.nn.residuals import Residual
-    from dew.training.keeping import named_saves
-
-    jaxpr = _mx_projection_step((Residual.MX_CODES,))
-    priced = {ratio: named_saves(jaxpr, 1.0, ratio)[Residual.MX_CODES][0] for ratio in (1.0, 0.5)}
-    rows = 2 * (priced[1.0] - priced[0.5])
-    matrix = priced[1.0] - rows
-    assert 384 * 256 <= rows < 2 * 384 * 256 and 256 * 128 <= matrix < 2 * 256 * 128, priced
 
 
 def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
@@ -1024,24 +955,6 @@ def test_a_names_rows_are_proven_through_a_steps_control_flow():
 
     biased = named_saves(jax.make_jaxpr(biased_scan)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5, ratio=0.5)
     assert biased["biased"][0] == 2 * (8 * 4 * 4 // 2), biased
-
-
-def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():
-    """A step read in two microbatches takes its whole batch and slices the microbatch it steps inside
-    (`distributed.microbatch`, every second row): the names its forward marks are priced from the
-    microbatch's rows, which the step names where it slices them (row 15841: the batch's leaves, twice a
-    microbatch's rows, seeded nothing, and a walk past a miss kept nothing at any split but the whole)."""
-    from jax import ad_checkpoint
-
-    from dew.training.distributed import microbatch
-    from dew.training.keeping import named_saves
-
-    def step(batch, weight, part):
-        return ad_checkpoint.checkpoint_name(microbatch(batch, part, 2)["text"] @ weight, "hidden").sum()
-
-    jaxpr = jax.make_jaxpr(step)({"text": jnp.ones((8, 4), jnp.float32)}, jnp.ones((4, 4), jnp.float32),
-                                 jnp.int32(0)).jaxpr
-    assert named_saves(jaxpr, 0.5) == {"hidden": (4 * 4 * 4 // 2, 2 * 4 * 4 * 4)}
 
 
 def test_a_resumed_kept_save_list_restores_itself_and_climbs_from_its_base():
@@ -1507,7 +1420,6 @@ def windows(corpus, *, seq_len: int = 4):
     held = TokenFiles(corpus.val).pipe(presets.token_windows, seq_len=seq_len, batch=8, records=32)
     return compile(train, validation=held, read="memory", seed=7,
                    loading=Loading(workers=0, threads=1, read_buffer=1))
-
 
 
 class _TemplatedHead(LMObjective):

@@ -369,14 +369,14 @@ def _position_of(source: Checkpointable | None) -> _position.Cursor | Position |
     return source.get_state() if source is not None else None
 
 
-def stored_place(read: _position.Cursor | Position | None) -> _position.Place:
+def stored_place(read: _position.Cursor | Position | None) -> _position.Read:
     """A source's position as a run holds and a checkpoint stores it: Grain's state as its bytes, a record
     as its JSON's, Dew's own typed (`Cursored`), which the checkpoint encodes."""
     return (read if read is None or isinstance(read, (bytes, _position.Global, _position.Ramped))
             else json.dumps(read).encode())
 
 
-def source_place(source: Iterator[Batch]) -> _position.Place:
+def source_place(source: Iterator[Batch]) -> _position.Read:
     """Where `source` stands now, as a run holds it (`stored_place`); None for a source that keeps no
     position. Read on the thread that owns the source."""
     return stored_place(_position_of(source if isinstance(source, Checkpointable) else None))
@@ -423,7 +423,7 @@ class DevicePrefetchIterator:
                  reads: Reads | None = None,
                  restore: Callable[[Checkpointable, bytes], None] = restore_position,
                  primed: tuple[Batch, Position | None] | None = None, records_start: bool = False,
-                 started: _position.Place = None):
+                 started: _position.Read = None):
         if depth <= 0:
             raise ValueError("prefetch depth must be positive")
         self._iterator: Iterator | None = iter(iterator)
@@ -432,7 +432,7 @@ class DevicePrefetchIterator:
         self._mesh: Mesh | None = mesh
         # The placed batches waiting for the consumer, at most `depth`; `_ready` wakes whoever waits on
         # them, on an enqueue, a dequeue, a stop and the worker's end, so neither side polls.
-        self._queued: collections.deque[tuple[Batch, _position.Place, _position.Place]] = collections.deque()
+        self._queued: collections.deque[tuple[Batch, _position.Read, _position.Read]] = collections.deque()
         self._depth = depth
         self.full_reads = 0
         """Consecutive reads that found the prefetch queue full before asking the worker for a batch."""
@@ -446,7 +446,7 @@ class DevicePrefetchIterator:
         self._handover = threading.Lock()
         self._error: BaseException | None = None
         self._cleanup_error: BaseException | None = None
-        self.place = source_state
+        self.place: _position.Read = source_state
         """The source's position after the last batch handed out, as its source states it: typed where it
         keeps a cursor (`Cursored`), which a checkpoint encodes as it stores it (`source_state`)."""
         # The source's first batch, read already where the run started (an objective reading its input's
@@ -456,7 +456,11 @@ class DevicePrefetchIterator:
         # Each batch carries its source's position before its read where `records_start` asks (`before`): the
         # first's read on the worker after its restore and admission, a primed batch's `started` where it was.
         self._records, self._started = records_start, started
-        self.before: _position.Place = None
+        # Set once the worker knows where its first batch begins (`start`): at once for a primed batch's.
+        self._begun = threading.Event()
+        if primed is not None or not records_start:
+            self._begun.set()
+        self.before: _position.Read = None
         """The source's position before the last batch handed out, where `records_start` asks, as `place`
         is the one after it; once the source has run out, its end."""
         self._prepare = prepare
@@ -751,7 +755,7 @@ class DevicePrefetchIterator:
         self.before = self.place
         raise StopIteration
 
-    def _restored(self, iterator: Iterator, source: Checkpointable | None) -> _position.Place:
+    def _restored(self, iterator: Iterator, source: Checkpointable | None) -> _position.Read:
         """Restore the source to `source_state` where one is given, on the worker, and return where the first
         batch it hands out begins where `records_start` asks (`before`): the source's position once restored
         and admitted, or a primed batch's `started`; None otherwise."""
@@ -764,7 +768,25 @@ class DevicePrefetchIterator:
             self._restore(source, self.source_state)
         if not self._records:
             return None
-        return source_place(iterator) if self._primed is None else self._started
+        if self._primed is None:
+            start = source_place(iterator)
+            with self._ready:
+                self._started = start
+                self._begun.set()
+                self._notify()
+        return self._started
+
+    def start(self) -> _position.Read:
+        """Where the source stood before the first batch this hands out, where `records_start` asks: read on
+        the worker once restored and admitted (a primed batch's `started` where it was read), waited for
+        here, the worker begun; for one stopped before it read, the position it was handed."""
+        self.begin()
+        with self._ready:
+            self._waited(lambda: self._begun.is_set() or self._done.is_set() or self._stop.is_set())
+            if self._begun.is_set():
+                return self._started
+        self._raise_ended()
+        return self.place
 
     def _waited(self, ready: Callable[[], bool]) -> None:
         """Wait, holding `_ready`, until `ready()` holds: a consumer's wait on the worker. On the main

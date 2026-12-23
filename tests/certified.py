@@ -11,6 +11,7 @@ import math
 
 import jax
 import numpy as np
+from float64_terms import PRODUCTS
 from jax.extend.core import jaxpr_as_fun, primitives
 from op_certificates import (
     DTYPES,
@@ -643,7 +644,8 @@ def _cumulative(params, operands, result, fmt):
 
 def _dot(params, operands, result, fmt):
     """A dot_general's products, exact in float64 for operands no wider than fp32, summed (`_terms_hold`)
-    over the contracting dimensions in any order; for integers, wrapped to the result's width."""
+    over the contracting dimensions in any order (a CPU's blocks of a kernel gradient's positions among them:
+    each of `float64_terms.PRODUCTS`); for integers, wrapped to the result's width."""
     (contract_l, contract_r), (batch_l, batch_r) = params["dimension_numbers"]
     left, right = (np.asarray(value) for value in operands)
     free_l = [axis for axis in range(left.ndim) if axis not in contract_l and axis not in batch_l]
@@ -1675,7 +1677,7 @@ CONTRACTS = {
     jax.lax.cos_p: _rounding(jax.lax.cos_p, None),
     jax.lax.reduce_sum_p: _reduced_sum,
     jax.lax.cumsum_p: _cumulative,
-    jax.lax.dot_general_p: _dot,
+    **dict.fromkeys(PRODUCTS, _dot),
     jax.lax.eq_p: _compared(lambda params, a, b: np.equal(a, b)),
     jax.lax.ne_p: _compared(lambda params, a, b: np.not_equal(a, b)),
     jax.lax.lt_p: _compared(lambda params, a, b: np.less(a, b)),
