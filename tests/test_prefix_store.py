@@ -12,7 +12,6 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,11 +20,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import attending, decoder, initialized
+from process_support import compiled_on_this_thread
 from serving_support import assert_same_draws, assert_same_generation, paged_rows
 
 from dew import kernels
 from dew.inference import PagedKV, Server, TextGeneration
-from dew.inference.prefix_store import Entry, PrefixStore, store_identity
+from dew.inference.prefix_store import PrefixStore, store_identity
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import Numerics
@@ -249,44 +249,95 @@ def test_a_burst_after_a_restart_reads_its_shared_prefix_from_the_store(tmp_path
     assert later.prefix_hits == len(prompts) * len(SHARED)
 
 
+def longer(task: TextGeneration, capacity: int) -> TextGeneration:
+    """`task` over its model at `capacity` positions."""
+    return TextGeneration(task.model.clone(max_seq_len=capacity), task.variables, sampling=task.sampling)
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind, read", [("attention", 15), ("attention", 12), ("parallel", 12)],
+                         ids=["whole", "a page damaged", "a state partway"])
+def test_a_request_whose_prefix_is_stored_is_seated_over_a_grown_pool_by_a_step_compiled_behind(
+        kind, read, tmp_path):
+    """A pool's next size compiles behind the steps before the store looks for a waiting request's prefix.
+    The request is seated over the larger pool by a step compiled there, wherever its prefix's read ends: at
+    its last page, at a page before one that proves damaged (row 19582), or, its pages all stored, at the
+    deepest row state an earlier prompt left. The thread that serves compiles none."""
+    # A pool that grows begins at 2048 slots of pages a row: eight pages, then the row's sixteen.
+    task, size = longer(served(kind), 4096), 256
+    opening = functools.partial(opened, task, tmp_path, slots=1, capacity=4096, page_size=size)
+    prompt, beside = ([1 + step * place % 12 for place in range(length)] for step, length in (
+        (7, 15 * size + 1), (5, 1100)))
+    # Two states at once: one a prompt reads, and the one it leaves.
+    earlier, stored = opening(prefix_states=2), []
+    for pages in (12, 13, 15) if kind == "attention" else (12, 15):
+        # A page is stored once a second request reads it.
+        drawn(earlier, prompt[:pages * size + 1])
+        drawn(earlier, prompt[:pages * size + 1])
+        written(earlier)
+        stored.append(set(tmp_path.glob("*/page-*")))
+        assert len(stored[-1]) == pages
+    if kind == "attention" and read == 12:
+        page, = stored[1] - stored[0]
+        page.write_bytes(page.read_bytes()[:-1])
+    if kind == "parallel":
+        # Its fourteen pages are stored, and of the states kept, after twelve pages and fifteen, it reads one.
+        prompt = prompt[:14 * size + 1]
+
+    server = opening(pages=None)
+    pool, = paged_rows(server).pages
+    begun = pool.count
+    server.submit(beside, BUDGET, key=0)
+    waiting = server.submit(prompt, BUDGET, key=1)
+    while server.programs.ahead is None:
+        server.step()
+    server.programs.ahead[1].result()
+    with compiled_on_this_thread() as compiled:
+        server.run()
+    assert not [name for name in compiled if "step" in name or "grown" in name], compiled
+    assert begun < pool.count and server.prefix_hits == read * size
+    assert_same_draws(waiting.result(), task([prompt], BUDGET, key=1))
+
+
 @attending("reference")
 def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tmp_path):
-    """A server compiles a larger pool's admitting steps for what is left of each waiting prompt: past the
-    pages it shares now, and past those the store is still reading for it, which it shares by the time the
-    pool has grown (it counted the first alone, so the step that seated the prompt compiled as it met it)."""
-    task = served("attention")
-    prompt = [1 + 5 * place % 12 for place in range(100)]
-
-    opening = functools.partial(opened, task, tmp_path, pages=64, capacity=128)
+    """A larger pool is compiled for a waiting prompt whose stored pages are still being read, by all it may
+    have left once the read ends: its last token, or its tokens from any page's end where one proves gone."""
+    task, size = longer(served("attention"), 4096), 256
+    opening = functools.partial(opened, task, tmp_path, slots=2, capacity=4096, page_size=size)
+    prompt, beside = ([1 + step * place % 12 for place in range(length)] for step, length in (
+        (7, 15 * size + 1), (5, 2100)))
     earlier = opening()
-    # A page is stored once a second request reads it.
     drawn(earlier, prompt)
     drawn(earlier, prompt)
     written(earlier)
-    later = opening()
-    later.submit(prompt, BUDGET, key=0)
-    paged_rows(later).fetch_ahead(later._waiting.queue, later.slots)
-    row, = later._waiting.queue
-    assert row.looking is not None and row.looking.result()
-    paged_rows(later).fetch_ahead(later._waiting.queue, later.slots)
-    assert row.fetch is not None and row.fetch.pages == 24
-    # Every read still in flight: the prompt's 100 tokens now, its last 4 once they are done.
-    row.fetch = dataclasses.replace(row.fetch, entries=tuple(Entry(Future()) for _ in row.fetch.entries))
-    assert {piece.width for _, piece, *_ in later._waiting_sizes()} == {128, 64}
+    server = opening(pages=None)
+    with unread(tmp_path):
+        for key, each in enumerate((beside, prompt)):
+            server.submit(each, BUDGET, key=key)
+        while server.programs.ahead is None:
+            server.step()
+        larger = server.programs.ahead[1].result()
+        assert server.occupancy == 1 and server.queued == 1
+    assert {each.piece.width for each in larger.admits} == {64, 512, 1024, 2048, 4096}
+    server.run()
 
 
 @attending("reference")
 def test_a_pool_compiled_ahead_counts_the_pages_a_row_beside_still_writes():
-    """The same of a prompt whose first pages a row seated before it is to write in a later step: its 100
-    tokens now, its last 4 once they are written."""
-    first, second = ([place % 11 + start for place in range(100)] for start in (1, 2))
-    server = Server.from_task(served("attention"), slots=3, capacity=128, admission=1, cache=PagedKV(
-        page_size=4, pages=96, prefix_cache=True))
-    for prompt in (first, second, second):
+    """A larger pool is compiled for a waiting prompt whose first pages a row seated before it is to write in
+    a later step: its 1900 tokens now, its last 204 once they are written."""
+    first, second = ([place % 11 + start for place in range(1700)] for start in (1, 2))
+    # Two such rows hold more than half the pages the pool begins at, 2048 slots of them a row.
+    server = Server.from_task(longer(served("attention"), 4096), slots=3, capacity=4096, admission=1,
+                              cache=PagedKV(page_size=32, prefix_cache=True))
+    for prompt in (first, second, [*second, *first[:200]]):
         server.submit(prompt, BUDGET, key=0)
-    server.step()
+    while server.programs.ahead is None:
+        server.step()
     assert server.occupancy == 2 and server.queued == 1
-    assert {piece.width for _, piece, *_ in server._waiting_sizes()} == {128, 64}
+    larger = server.programs.ahead[1].result()
+    assert {size.piece.width for size in larger.admits} == {2048, 256}
 
 
 @attending("reference")
@@ -555,14 +606,10 @@ def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, t
     assert all(path.stat().st_size == 10 * SIZE for path in others)
 
 
-def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_at(tmp_path, monkeypatch):
-    """The admitting steps a waiting request's prompt comes to (`Server._waiting_sizes`, what a pool compiles
-    behind the steps), its prefix being read from the store: the one its whole read leaves, its whole prompt
-    where the first page proves gone, and each between where a later one does (row 19582: the thread that
-    serves compiled those as it met them). The server awaits the look for them, however many steps meet it
-    running, then that read, told of the look's end only once a step has taken what it found."""
-    short = served("attention")
-    task = TextGeneration(short.model.clone(max_seq_len=512), short.variables, sampling=short.sampling)
+def test_a_server_awaits_the_look_for_a_waiting_requests_pages_and_then_their_read(tmp_path, monkeypatch):
+    """The server awaits the look for a waiting request's prefix in the store, however many steps meet it
+    running, then the read of what it found, told of the look's end only once a step has taken that."""
+    task = longer(served("attention"), 512)
 
     opening = functools.partial(opened, task, tmp_path, slots=1, capacity=512, page_size=32)
     prompt = [1 + 7 * place % 12 for place in range(481)]
@@ -600,12 +647,6 @@ def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_a
         while row.fetch is None:
             server.step()
         assert told.wait(120) and server.awaiting
-        planned = set(server._waiting_sizes())
-        assert row.fetch is not None and row.fetch.pages == 15
-        for start in range(0, 481, 32):
-            left = server.sizes.admitted([(row, server._pieces(row, start=start))], 1)
-            assert {tuple(size) for size in left} <= planned, start
-    assert len({size[1] for size in planned}) > 2
     server.run()
 
 

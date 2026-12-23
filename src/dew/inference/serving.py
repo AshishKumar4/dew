@@ -1644,30 +1644,41 @@ class Server:
         return min(block, max((int(depth[2]) for depth in depths), default=1) + unread)
 
     def _waiting_sizes(self) -> list[tuple]:
-        """The admitting steps this process's waiting requests, as many as its slots, and its rows still
-        prefilling come to (`StepSizes.admitted`), each by what is left of its prompt past the pages it shares
+        """The admitting steps this process's rows still prefilling come to (`StepSizes.admitted`), and its
+        waiting requests, as many as its slots, each by what is left of its prompt past the pages it shares
         now, past those it will once another row has written them (`Pages.promised`) or the prefix store read
-        them (`Fetch.pages`; every full page of the prompt while the store looks for them), and past any fewer
-        of the store's, where a file proves gone or damaged (row 19582), but with a row state, which only the
-        last is read with: what a pool compiled behind the steps is compiled for beside the calls made."""
-        waiting = [row for row in self._rows.values() if row.prefilled < len(row.prompt)]
-        waiting += list(self._waiting.queue)[:self.slots]
+        them (`Fetch.pages`; every full page of the prompt until the store has looked for them, begun or not:
+        a request behind the one just seated was planned as if none were stored), and past any fewer of the
+        store's, where a file proves gone or damaged (row 19582) or the deepest row state it holds lies at
+        fewer, which its look says: what a pool compiled behind the steps is compiled for beside the calls
+        made."""
         parts = self.rows.pages if isinstance(self.rows, PagedRows) else ()
+        stored = [part for part in parts if part.store is not None]
+
+        def unread(row: Row) -> int:
+            """The full pages the store may still read for a waiting row; one whose read has ended is told by
+            the pages it left (`shared`), looked at after it."""
+            if row.fetch is not None:
+                return 0 if row.fetch.ready else row.fetch.pages
+            return max((part.whole(len(row.prompt) - 1) for part in stored), default=0)
 
         def pieces(row: Row) -> Iterator[dict[Piece, bool]]:
-            # A read that has ended is told by the pages it left (`shared`), looked at after it.
-            read = 0 if not row.reading else row.fetch.pages if row.fetch is not None else max(
-                part.whole(len(row.prompt) - 1) for part in parts)
-            shared = (len(part.shared(row.prompt, row.salt)) * part.size for part in parts)
-            now = max(row.prefilled, *shared, 0)
-            partly = max((read * part.size for part in parts if part.states is None), default=0)
+            read = unread(row)
+            now = max((len(part.shared(row.prompt, row.salt)) * part.size for part in parts), default=0)
+            partly = max((read * part.size for part in parts if part.states is None or row.fetch is None),
+                         default=0)
             yield self._pieces(row, start=now, reaches=partly)
             for start in {max(part.promised(row.prompt, row.salt), read) * part.size for part in parts}:
                 if start > now:
                     yield self._pieces(row, start=start)
 
+        # What a seated row shares its seat settled: its prompt goes on from where it is prefilled.
+        prefilling = [(row, self._pieces(row, start=row.prefilled)) for row in self._rows.values()
+                      if row.prefilled < len(row.prompt)]
+        waiting = list(self._waiting.queue)[:self.slots]
         return [tuple(size) for size in self.sizes.admitted(
-            [(row, each) for row in waiting for each in pieces(row)], len(waiting))]
+            [*prefilling, *((row, each) for row in waiting for each in pieces(row))],
+            len(prefilling) + len(waiting))]
 
     @staticmethod
     def _sizes_said(said: Sequence[Mapping]) -> list[AdmittedSize]:

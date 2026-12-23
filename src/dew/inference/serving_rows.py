@@ -286,11 +286,6 @@ class Row:
     it is seated."""
 
     @property
-    def reading(self) -> bool:
-        """Whether the store still looks for the waiting row's pages, or reads them."""
-        return self.looking is not None if self.fetch is None else not self.fetch.ready
-
-    @property
     def unread(self) -> bool:
         """Whether what the store does for the waiting row, its look or the reads after it, has still to end:
         what has ended is a step's to take."""
