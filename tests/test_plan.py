@@ -111,9 +111,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     def jumped(source, narrow, group, candidates, begun):
         # Priced from a source holding the copies: their release first, then the remat place keeping them.
         # Priced from the release, the place keeping them is charged their bank: the one without them clears.
-        if not source.narrow:
-            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False), closest=False)
-        return SimpleNamespace(rung=release if release not in fake.asked else recomputing, closest=False)
+        rung = (dataclasses.replace(recomputing, narrow=False) if not source.narrow
+                else release if release not in fake.asked else recomputing)
+        return SimpleNamespace(rung=rung, closest=False, defaults=None)
 
     def asked_jump(jump, candidates, named, ask):
         fake.asked.append(jump.rung)
