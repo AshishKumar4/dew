@@ -918,9 +918,9 @@ def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool,
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
     (`_rime_staged`) or a program's shared memory holds its block of the state (`_held_whole`), else a
     launch a token (`_in_turn`)."""
-    if (_rime_staged(hooks, _staged_call(hooks, given), dtype, last=last, outputs=outputs) is not None
-            or _held_whole(hooks, given)):
-        return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs)
+    staged = _rime_staged(hooks, _staged_call(hooks, given), dtype, last=last, outputs=outputs)
+    if staged is not None or _held_whole(hooks, given):
+        return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs, staged=staged)
     return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
                     outputs=outputs)
 
@@ -1256,11 +1256,12 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
 
 
 def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last: bool = False,
-              outputs: bool = True, kernel: str | None = None):
+              outputs: bool = True, kernel: str | None = None, staged: "StagedStep | None" = None):
     """`step`'s launch on its operands, or over `tokens` `steps`' (what the last alone leaves, `last`):
     Rime's unless the template is named (`kernel` 'step'), `rime.recurrence_step` on a single token with
     `outputs` where it plans one, else `rime.recurrence_step_staged` where its form admits the call
-    (`_rime_staged`; a token a call of one), else the recurrence template on Mosaic GPU
+    (`_rime_staged`; a token a call of one; several tokens' its caller admitted, `staged`, `_stepped_tokens`),
+    else the recurrence template on Mosaic GPU
     (`templates.recurrence.step`, a state-only launch without `outputs`), interpreted off a GPU, on each
     shard of the rows (`manual_map`): a launch left to the partitioner gathers its operands to every
     device; a one-tap conv's token taken as a scale first."""
@@ -1270,9 +1271,9 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
     use_rime = not tokens and outputs and kernel != 'step' and _rime_step_eligible(hooks, operands)
-    staged = (None if use_rime or kernel == 'step'
-              else _rime_staged(hooks, _staged_call(hooks, operands if tokens else _tokened(operands)), dtype,
-                                last=last, outputs=outputs))
+    if not (tokens or use_rime or kernel == 'step'):
+        staged = _rime_staged(hooks, _staged_call(hooks, _tokened(operands)), dtype, last=last,
+                              outputs=outputs)
     assert kernel != 'rime' or use_rime or staged is not None, "the decode selector's Rime step takes it"
     if use_rime:
         launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
