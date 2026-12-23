@@ -246,3 +246,34 @@ def test_a_policy_names_only_the_controls_that_shape_its_draws_to_a_remote_engin
     greedy = Sampling(strategy=Sample(), temperature=0.0, typical_p=0.5, top_k=4)
     assert greedy.active(names) == ["temperature"]
     assert Sampling(temperature=0.7, typical_p=0.5).active(names) == ["typical_p", "temperature"]
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
+@pytest.mark.parametrize("undefined", [np.nan, np.inf, -np.inf], ids=["nan", "infinity", "nothing finite"])
+def test_an_active_row_without_a_distribution_is_refused_and_an_idle_one_changes_no_draw(
+        undefined, temperature):
+    """A row whose logits hold a NaN or a `+inf`, or none finite, has no distribution: active, it raises,
+    drawn greedily or sampled; idle, it leaves the row beside it the token and likelihood it draws beside a
+    sound one."""
+    from jax.experimental import checkify
+
+    from dew.sampling import decoding
+    from dew.sampling.strategies import draw
+
+    sound = np.array([0.5, 3.0, -np.inf, 1.0], np.float32)
+    broken = np.where(np.arange(4) == 0, undefined, -np.inf if undefined < 0 else sound).astype(np.float32)
+    transform = decoding.chain(Sampling(temperature=temperature).components()[0])
+
+    def drawn(beside, *, active: bool) -> list[np.ndarray]:
+        """The first row's token and likelihood, drawn beside another, `active` or idle."""
+        state = decoding.StepState(
+            jnp.zeros((2, 4), jnp.int32), jnp.ones((2, 4), bool), jnp.ones(2, jnp.int32),
+            jnp.array([True, active]), jax.random.split(jax.random.key(0), 2))
+        failed, (token, _, likelihood, _) = checkify.checkify(
+            lambda logits: draw(state, logits, transform))(jnp.stack([sound, beside]))
+        failed.throw()
+        return [np.asarray(token)[0], np.asarray(likelihood)[0]]
+
+    with pytest.raises(checkify.JaxRuntimeError):
+        drawn(broken, active=True)
+    np.testing.assert_array_equal(drawn(broken, active=False), drawn(sound, active=True))

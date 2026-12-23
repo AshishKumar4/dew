@@ -26,7 +26,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
@@ -89,6 +89,18 @@ else, and in a model's draw of its variables (`generation.drawing`, `selection.s
 its own."""
 
 
+def _scores_case(query, keys: jax.Array | PagedEntries) -> LaunchCase:
+    """The launch of `query`'s scores against `keys` as its selector reads it."""
+    stored = keys.pool if isinstance(keys, PagedEntries) else keys
+    return LaunchCase(narrow=all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored)))
+
+
+def sums_in_launch(query, keys: jax.Array | PagedEntries) -> bool:
+    """Whether `summed_agreements` sums `query`'s agreements with `keys` in a launch, none in memory, asked
+    ahead of it."""
+    return selected(INDEXER_SCORES, _scores_case(query, keys)).name == 'triton'
+
+
 def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None,
                       offset: jax.Array | int = 0, window_count: int | None = None) -> jax.Array | None:
     """`sum_h relu(q_h . k) * scale` `[B, S, chunk]` of `query` `[B, S, H, D]` against the keys every query
@@ -99,13 +111,11 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the shards' groups each
     its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`' to sum. A row's
     keys past its `live` `[B]` first, where given, are no query's: neither read nor scored, zero. A score no
-    derivative reads (a selection's, its mask integers): its operands' tangents stop before the launch, which
-    has no rule for them."""
+    derivative reads (a selection's, its mask integers): its operands' tangents stop before the launch,
+    which has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    stored = keys.pool if isinstance(keys, PagedEntries) else keys
-    narrow = all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored))
-    if select(INDEXER_SCORES, LaunchCase(narrow=narrow)).kernel != 'triton':
+    if select(INDEXER_SCORES, _scores_case(query, keys)).kernel != 'triton':
         return None
     query, keys = jax.lax.stop_gradient((query, keys))
     has_offset = not (isinstance(offset, int) and offset == 0)

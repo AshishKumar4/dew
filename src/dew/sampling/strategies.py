@@ -341,10 +341,16 @@ def draw(state: StepState, logits: jax.Array,
     """
     model = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
     raw = logits.astype(jnp.float32)
-    checkify.check(jnp.all(wellformed(model) | ~state.active),
-                   "the model produced an active row without a distribution to score")
-    if isinstance(transform, decoding.LogitsChain) and transform.greedy:
-        scores = decoding.chain(transform.transforms[:-1])(state, raw)
+    undefined = "the model produced an active row without a distribution to score"
+    greedy = transform if isinstance(transform, decoding.LogitsChain) and transform.greedy else None
+    if greedy is not None and len(greedy.transforms) == 1 and model.dtype == raw.dtype:
+        # The model's own distribution's argmax: drawn, scored and checked in two walks of it.
+        token, selected, sound = categorical.likeliest(model)
+        checkify.check(jnp.all(sound | ~state.active), undefined)
+        return token, jnp.zeros(token.shape, jnp.float32), selected, Head.point(token, head) if head else None
+    checkify.check(jnp.all(wellformed(model) | ~state.active), undefined)
+    if greedy is not None:
+        scores = decoding.chain(greedy.transforms[:-1])(state, raw)
         checkify.check(jnp.all(wellformed(scores) | ~state.active),
                        "the transform chain left an active row without a distribution to draw from")
         token = jnp.argmax(scores, axis=-1).astype(jnp.int32)

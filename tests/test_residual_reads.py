@@ -1334,8 +1334,16 @@ DEPARTURE_SEEDS = 16
 
 
 def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool,
-                     mixture: bool):
+                     mixture: bool, adapters=None):
     values = [np.asarray(value, dtype) for value in values]
+    if adapters is not None:
+        # The adapters' maps of the normalized stream, each weight row's output weighed.
+        down, up = (np.asarray(each, dtype) for each in adapters)
+        stream = sum(dtype(start) * value for value, start in zip(values, starts, strict=True))
+        stream = stream / np.sqrt(np.mean(stream * stream, axis=-1, keepdims=True) + dtype(1e-6))
+        low = np.einsum("...d,rdk->...rk", stream, down) * np.asarray(at, dtype)[..., None]
+        return np.einsum("...rk,rkd->...d", low, up) + _numpy_departure(
+            values, at, queries, bias, identities, keys, starts, dtype, scaled=scaled, mixture=mixture)
     at = np.asarray(at, dtype)
     query = at @ np.asarray(queries, dtype)
     normed = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6))
@@ -1728,16 +1736,19 @@ def _assert_shifts_launch(launched, rows: int, depth: int, width: int, dtype) ->
                == (rows, depth) for each in launched), launched
 
 
-@pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
-                         ids=["scaled", "unscaled", "unscaled mixture"])
-def test_an_anchored_departure_reads_its_formula(scaled, mixture):
+@pytest.mark.parametrize("scaled, mixture, stepped", [
+    (True, False, False), (False, False, False), (False, True, False), (True, False, True)],
+    ids=["scaled", "unscaled", "unscaled mixture", "adapted, a decode step's"])
+def test_an_anchored_departure_reads_its_formula(scaled, mixture, stepped):
     """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
     identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
     score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
     its identity query's dot with the source's key (`mixed_sources.portable_departure`); of no bias, the
-    softmax mixture of
-    the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
-    mixed by their outputs, not their factors."""
+    softmax mixture of the sources less the stream they sum to (`ResidualReads.anchored` False); a rank-one
+    adapter's maps mixed by their outputs, not their factors; and an adapted read of fewer tokens than a GPU
+    launch's tile holds, a decode step's, its small products reductions (`xla_products.small_product`)."""
+    from dew.nn.kernels import generation
+
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
     a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
     tables = ReadTables(jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b)
@@ -1752,15 +1763,18 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
         queries, identities = ((0.5 * rng.standard_normal((3, 16))).astype(np.float32) for _ in range(2))
         bias = (0.5 * rng.standard_normal((3, len(starts), 16))).astype(np.float32)
         keys = rng.standard_normal((len(starts), 16)).astype(np.float32)
-        return values, at, queries, bias, identities, keys
+        adapters = tuple(rng.standard_normal(shape).astype(np.float32) for shape in ((3, 16, 4), (3, 4, 16)))
+        return values, at, queries, bias, identities, keys, adapters if stepped else (None, None)
 
-    def departed(values, at, queries, bias, identities, keys):
-        tables = ReadTables(queries, None if mixture else bias, identities=identities, keys=keys)
-        return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
+    def departed(values, at, queries, bias, identities, keys, adapters):
+        tables = ReadTables(queries, None if mixture else bias, *adapters, identities=identities, keys=keys)
+        with generation.assumed("sm103" if stepped else None):
+            return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
 
     def formula(dtype):
         form = {"scaled": scaled, "mixture": mixture}
-        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, **form))
+        return as_given(lambda *drawn: _numpy_departure(*drawn[:-1], starts, dtype, **form,
+                                                        adapters=drawn[-1] if stepped else None))
 
     assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
                     truth_fn=formula(np.float64))

@@ -176,14 +176,20 @@ def _gated_case():
     return draw, gated, apart, (slots, depth, width)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_do():
     """A looped router's change by pass (`Router.pass_delta`, `Loop.router_deltas`): its logits under each
     token's own rows (`[..., rows]` weights, a refined query's times, a product of the changes), or each row's
     over its tokens (`[B, 1, rows]`, a refined query's row times), are, token by token, its logits under that
     token's rows held over every token (a walk's pass, one change of the kernel), exactly on integer
-    operands (row 16812)."""
+    operands (row 16812), and so are a GPU's of fewer tokens than a launch's tile holds, a decode step's
+    (`xla_products.small_product`), which forms no product but for a router stating an algorithm that rounds
+    it, or one an Explicit axis splits as it does the rows."""
     from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
+    from dew.nn import programs
+    from dew.nn.kernels import generation
     from dew.nn.moe import Router, passed_with
 
     rng = np.random.default_rng(0x16812)
@@ -193,16 +199,42 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
     params = {**params, "kernel": jnp.asarray(rng.integers(-2, 3, (8, 4)), jnp.float32),
               "pass_delta": jnp.asarray(rng.integers(-2, 3, (3, 8, 4)), jnp.float32)}
 
-    def logits(weights):
-        with passed_with(weights):
-            return np.asarray(router.apply({"params": params}, x, method=Router.logits))
+    def logits(weights, target=None, tokens=5):
+        with passed_with(weights), generation.assumed(target):
+            return np.asarray(router.apply({"params": params}, x[:, :tokens], method=Router.logits))
 
     chosen, by_row = rng.integers(0, 3, (2, 5)), rng.integers(0, 3, (2,))
     own, rowed = logits(jax.nn.one_hot(chosen, 3)), logits(jax.nn.one_hot(by_row, 3)[:, None])
+    np.testing.assert_array_equal(logits(jax.nn.one_hot(chosen[:, :3], 3), "sm103", 3), own[:, :3])
     for row in range(3):
         held = logits(jax.nn.one_hot(row, 3))
+        np.testing.assert_array_equal(logits(jax.nn.one_hot(row, 3), "sm103", 3), held[:, :3])
         np.testing.assert_array_equal(own[chosen == row], held[chosen == row])
         np.testing.assert_array_equal(rowed[by_row == row], held[by_row == row])
+
+    def products(precision) -> int:
+        """The dots a decode step's logits take of a router stating `precision`."""
+        with generation.assumed("sm103"):
+            traced = jax.make_jaxpr(lambda x: router.clone(precision=precision).apply(
+                {"params": params}, x, method=Router.logits))(x[:, :3])
+        return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
+
+    assert not products(None) and products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+
+    @jax.jit
+    def routed(x, kernel, pass_delta, weights):
+        with passed_with(weights):
+            return router.clone(in_features=x.shape[-1]).apply(
+                {"params": {"kernel": kernel, "pass_delta": pass_delta}}, x, method=Router.logits)
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+    for width in (8, 24):  # A few terms, and as many as a reduction sums.
+        given = [*(jnp.asarray(rng.integers(-2, 3, shape), jnp.float32) for shape in (
+            (2, 3, width), (width, 4), (3, width, 4))), jax.nn.one_hot(chosen[:, :3], 3)]
+        with jax.set_mesh(mesh), generation.assumed("sm103"):
+            parted = routed(*(jax.device_put(each, NamedSharding(mesh, PartitionSpec(*spec))) for each, spec
+                              in zip(given, (("fsdp",), ("fsdp",), (None, "fsdp"), ("fsdp",)), strict=True)))
+        np.testing.assert_array_equal(parted, routed(*given))
 
 
 def _expert_layer(kind: str):
