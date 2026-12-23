@@ -170,17 +170,20 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
     """Runners take a train's bundles by the steps of .github/actions/bundle, each its own and then the
     others', until none is left that ends in time: so one that starts early takes several and one that
-    starts late none; no two run one; and a taking that fails though no runner has the bundle is said and
-    left for the next. GitHub's artifacts are files here, one of a name, which a listing that fails hides
-    without a bundle lost or run twice, and which only a runner that is to run another's asks for."""
+    starts late none; no two run one, though GitHub takes a second claim on it as it took the first, its
+    id often the lower; and one that could not be made is said, and left for the next. Where GitHub lists
+    nothing no bundle is lost: a second claim runs it again."""
     shard_task, clock = load("shard_task", "tools/armada"), [0.0]
-    artifacts, listing, requests = tmp_path / "artifacts", tmp_path / "listing", tmp_path / "requests"
-    artifacts.mkdir()
+    artifacts, silent = tmp_path / "artifacts", tmp_path / "silent"
+    artifacts.touch()
     given = {"mainline": "", "ends": 1000, "runners": 3, "shards": [
         {"id": number, "seconds": seconds, "tasks": [{"idx": number, "python": "3.12"}]}
         for number, seconds in enumerate((400, 400, 300, 200, 200, 100))]}
+    # `gh api --paginate URL ...`: every artifact, or those of the name asked for.
     (tmp_path / "gh").write_text(
-        f'#!/bin/sh\necho >> "{requests}"\n[ -e "{listing}" ] || exit 1\nls "{artifacts}"\n')
+        f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n'
+        f"""*"&name="*) awk -F'\\t' -v name="${{3##*&name=}}" '$3 == name' "{artifacts}";;\n"""
+        f'*) cat "{artifacts}";;\nesac\n')
     (tmp_path / "gh").chmod(0o755)
     payload = base64.b64encode(gzip.compress(json.dumps(given).encode())).decode()
     for name, value in (("PATH", f"{tmp_path}:{os.environ['PATH']}"), ("GITHUB_REPOSITORY", "o/dew"),
@@ -188,38 +191,39 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
                         ("INPUT_SHARDS_JSON", payload)):
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(shard_task.time, "time", lambda: clock[0])
-    ran: dict[int, int] = {}
+    ran: dict[int, list[int]] = {number: [] for number in range(6)}
 
-    def step(runner: int, now: float, *, broken: bool = False) -> str:
-        """What one use of the action does at `now`: its bundle, or what it says."""
+    def step(runner: int, now: float, *, broken: bool = False) -> int | None:
+        """What one use of the action does at `now`: the bundle it runs, or none."""
         clock[0] = now
         temp = tmp_path / str(runner)
         temp.mkdir(exist_ok=True)
         monkeypatch.setenv("RUNNER_TEMP", str(temp))
         shard_task.main(["pick", str(runner), "taken-n-"])
         if not (number := capfd.readouterr().out.strip().removeprefix("bundle=")):
-            return "none"
-        taken = artifacts / f"taken-n-{number}"
-        if broken or taken.exists():
-            shard_task.main(["refused", "taken-n-", number])
-            return capfd.readouterr().out
-        taken.touch()
-        assert int(number) not in ran
-        ran[int(number)] = runner
-        return number
+            return None
+        claim = "" if broken else str(5000 - int(now))
+        if claim:
+            with artifacts.open("a") as made:
+                made.write(f"{now:06}\t{claim}\ttaken-n-{number}\n")
+        shard_task.main(["claim", "taken-n-", number, claim])
+        told = capfd.readouterr()
+        assert (told.out == "first=true\n") or f"taken-n-{number}" in told.err
+        if told.out == "first=false\n":
+            return None
+        ran[int(number)].append(runner)
+        return int(number)
 
     shard_task.main(["pythons"])
     assert capfd.readouterr().out == "3.12\n"
-    assert [step(0, 100), step(1, 110), step(0, 500), step(1, 510)] == ["0", "1", "3", "4"]
-    assert not requests.exists()
-    # Its own done, a runner takes one of a runner yet to start, unlisted; which then is refused it.
-    assert step(0, 690) == "2"
-    assert step(2, 695).startswith("::warning::taken-n-2 failed, and GitHub does not say")
-    listing.touch()
-    assert step(1, 700, broken=True).startswith("::warning::taken-n-5 failed, and no runner has it")
-    assert step(0, 705) == "5" and step(2, 710) == "taken-n-5: another runner has it\n"
-    assert step(0, 720) == step(1, 720) == step(2, 720) == "none"
-    assert ran == {0: 0, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0} and step(0, 0) == "none"
+    assert [step(0, 100), step(1, 110), step(0, 500), step(1, 510)] == [0, 1, 3, 4]
+    # Its own done, a runner takes one of a runner yet to start, whose own claim on it comes second.
+    assert (step(0, 690), step(2, 695)) == (2, None)
+    assert (step(1, 700, broken=True), step(0, 705), step(2, 710)) == (None, 5, None)
+    assert [step(runner, 720) for runner in range(3)] == [None] * 3
+    assert ran == {0: [0], 1: [1], 2: [0], 3: [0], 4: [1], 5: [0]} and step(0, 0) is None
+    silent.touch()
+    assert step(3, 0) == 3 and ran[3] == [0, 3]
 
 
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
