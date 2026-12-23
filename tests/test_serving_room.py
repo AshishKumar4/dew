@@ -19,6 +19,7 @@ from serving_support import (
 )
 from test_serving import PROMPTS
 
+from dew._rime import composites
 from dew.inference import TextGeneration
 from dew.inference.loading import place
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -739,6 +740,46 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
             tickets = served(server, [short] * 2) + served(server, [short], first=2)
     assert not [name for name in compiled if "step" in name], compiled
     assert_drawn_alone(tickets, lone, [short] * 3)
+
+
+@pytest.mark.skipif(not composites.rime_composites_supported(), reason="routes to Rime's launches")
+@pytest.mark.parametrize("stack, devices", [("plain", 1), ("scanned", 1), ("plain", 2)])
+def test_a_server_lays_its_weights_while_a_devices_rows_take_rimes_gemv(stack, devices):
+    """What a server holds its matrices in on B300s, compile-only: depth-contiguous where a device decodes
+    four rows, which Rime's split GEMV reads so where they lie, and as stored where it decodes 64, past that
+    launch's rows; so at both where a block names Rime's GEMMs, which read no other order, though a mesh
+    splits its prompts' rows. A bank of a scanned stack is laid as the layers it stacks (row 19336)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation, readers
+    from dew.nn.sharding import FORWARD, held_by_stage, placing
+
+    model = decoder().clone(emb_features=1024, num_layers=2, num_heads=8, num_kv_heads=8, head_dim=128,
+                            mlp_features=2048, max_seq_len=1024, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", devices)), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def laid(rows: int, **named) -> set[str]:
+        with generation.chosen(layer_scan=stack):
+            server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0.0)),
+                                      slots=rows * devices, capacity=1024)
+            shapes = server.programs.shapes(server.model, server.variables)
+        variables = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
+                                 server.variables)
+        with compiling_for("sm103", mesh), placing(FORWARD), generation.chosen(layer_scan=stack, **named):
+            with held_by_stage(server._scanned[0]):
+                groups = serving_kernel.layable(variables)
+            found = readers.readers_layout(server.programs._steps(server.model, shapes, variables), groups)
+        with held_by_stage(server._scanned[0]):
+            assert serving_kernel.contiguous_paths(serving_kernel.depth_formats(variables, found)) == found
+        assert not found or found == frozenset().union(*groups)
+        return {path[1] for path in found}
+
+    assert laid(4) == {"layers_0", "layers_1"} and not laid(64)
+    assert laid(4, grouped_matmul="rime") == laid(64, grouped_matmul="rime") == {"layers_0", "layers_1"}
 
 
 @pytest.mark.mesh(devices=2)

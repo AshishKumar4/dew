@@ -881,11 +881,6 @@ def bind_again(bound: tuple) -> None:
     if (held := _held_by(KERNEL_BOUND)) is not None:
         held.found.extend(bound)
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
-keys its trace caches on their values' identities so a cached trace records again, and the program is the
-same under any of them, as the persistent cache's key reads none."""
-
 
 READ_AS_FACTS: set[contextvars.ContextVar] = set()
 """The context variables of Dew's a trace reads only through a traced fact (`read_as_fact`), which the key of
@@ -1288,10 +1283,22 @@ shift."""
 
 DEPTH_CONTIGUOUS = _context(default_value=frozenset(), priced=False)
 """The stored paths (key names) of the weights the program traced reads with their depth contiguous
-(`dew.inference.serving_kernel.parameter_formats`), keyed on as `GATHERED` is: each projection reading one
+(`dew.inference.serving_kernel.depth_formats`), keyed on as `GATHERED` is: each projection reading one
 presents that matrix as it lies (`dew.nn.kernels.projections.depth_contiguous`), so no launch relayouts a
 weight, and a program traced over one physical order is never run over another; registered after
 `OFFLOADED` so existing context labels never shift."""
+
+KERNEL_READS = _context(None)
+"""The collection `dew.nn.kernels.readers.readers_layout` has each served weight's read recorded into, as data
+(`readers.laid`): JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a
+step traced before (a server's second layout over the same model) traces, and records, again; a held trace
+keys on whether one collects, and collects its reads again (`collecting`); registered after `DEPTH_CONTIGUOUS`
+so existing context labels never shift."""
+
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND, KERNEL_READS)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
+keys its trace caches on their values' identities so a cached trace records again, and the program is the
+same under any of them, as the persistent cache's key reads none."""
 
 
 def keeps_picks() -> bool:

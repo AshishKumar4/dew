@@ -1816,6 +1816,19 @@ def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[No
 
 
 @contextlib.contextmanager
+def on_each_device() -> Iterator[None]:
+    """Within a map over every axis of the mesh traced under that none holds yet, as a product whose rows
+    split alone runs in (`dew.nn.kernels.projections.mapped_shards`), so a selector decides for one device's
+    operands; the context as it is where every axis is held."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not (left := (*mesh.auto_axes, *mesh.explicit_axes)):
+        yield
+        return
+    with within_map(mesh, left, check_vma=False):
+        yield
+
+
+@contextlib.contextmanager
 def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
     """No mesh in context, abstract or concrete, but `mesh` where given, nor its axes bound or checked, under
     a trace too: a program begun within another's trace (a shard_map's body, whose mesh JAX refuses to

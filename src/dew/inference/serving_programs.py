@@ -43,6 +43,7 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Formats,
     Held,
+    Piece,
     Placement,
     PoolPrograms,
     Slots,
@@ -50,21 +51,24 @@ from dew.inference.serving_kernel import (
     compiled_for,
     contiguous_paths,
     decode_programs,
+    depth_formats,
     entry_programs,
     filling_program,
     grown_program,
     joined,
+    layable,
     lending_program,
     move_program,
     opened,
     page_programs,
     page_shapes,
-    parameter_formats,
     resident_formats,
+    split_donated,
     state_programs,
     state_shapes,
     state_shardings,
     table_program,
+    traced,
 )
 from dew.inference.serving_keys import key_data, no_rows, row_keys
 from dew.inference.serving_moves import held_by_all, keyed_on, local_groups, row_groups
@@ -131,7 +135,9 @@ class Programs:
         self.over: PoolPrograms
         """The programs over the pool the server holds (`open`, `grown`)."""
         self.weight_formats: Variables | None = None
-        """The layout the steps read each weight in (`parameter_formats`)."""
+        """The layout the steps read each weight in (`depth_formats`)."""
+        self._contiguous: frozenset[tuple[str, ...]] = frozenset()
+        """The stored paths of the weights that lie with their depth contiguous (`contiguous_paths`)."""
         self.bindings: Bindings = {}
         """The steps bound to the weights served now, which a server drops as it gives those up."""
         self.movers: dict[str, Callable] = {}
@@ -270,16 +276,20 @@ class Programs:
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.sizes.capacity,
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
+    def _lies(self, model: nn.Module, shapes: Slots) -> Slots:
+        """Where each leaf of a state of `shapes`, `model`'s, lies (`state_shardings`)."""
+        return state_shardings(self.mesh, shapes,
+                               offloaded=isinstance(model, Layered) and model.kv_cache.offloaded)
+
     def made(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:
         """The programs the server's steps run over a state of `shapes`, `model`'s, and `weights`, arrays or
         their shapes: its layout-choosing decode step compiled (`resident_formats`), every other at its first
         call or before it (`compile`)."""
-        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         formats, chosen = resident_formats(
             model, weights, self.pad_id, self.rows.placement, self.sizes.decode_steps, shapes,
-            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, self.transforms,
+            self._lies(model, shapes), self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.head, pooled=self.pooled,
-            weights=self.weight_formats, bindings=self.bindings)
+            weights=self.weight_formats, contiguous=self._contiguous, bindings=self.bindings)
         step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
                                       bindings=self.bindings, contiguous=self._contiguous)
                            for program in decode_programs(formats, self._admitted, compiler_options(),
@@ -292,17 +302,48 @@ class Programs:
 
     def open(self, model: nn.Module, shapes: Slots, variables: Variables, sites: Sequence) -> Variables:
         """Make the programs over the server's first pool, whose state is of `shapes`, and give the weights
-        in the layout its steps read them (`parameter_formats`), each written there once: their runs stacked
-        by `sites` hold their stages (`held_by_stage`), and each projection reads its weight in one order
-        (`contiguous_paths`), no step bound to them yet."""
+        in the layout its steps read them, each written there once (`depth_formats`): with their depth
+        contiguous where those reading them take them so (`readers_layout` over `_steps`) on every process,
+        since a route reads the kernels its process has met refused, which its peers' may not have. Each
+        projection reads its weight in one order (`contiguous_paths`), no
+        step bound to them yet. A run stacked by `sites` is one leaf of its layers' weights
+        (`held_by_stage`)."""
         with held_by_stage(sites):
-            self.weight_formats = parameter_formats(variables, self.slots // self.groups)
+            groups = layable(variables)
+        if groups:
+            from dew.nn.kernels.readers import readers_layout
+
+            _, said = self.agreed("the weights' layout", lambda: readers_layout(
+                self._steps(model, shapes, variables), groups, alone=self.slots == self.groups),
+                lambda laid: [list(path) for path in sorted(laid)])
+            laid = frozenset.intersection(*(frozenset(map(tuple, each)) for each in said))
+            with held_by_stage(sites):
+                self.weight_formats = depth_formats(variables, laid)
+                self._contiguous = contiguous_paths(self.weight_formats)
         if self.weight_formats is not None:
             variables = reloaded(variables, variables, borrowed=True, formats=self.weight_formats)
             self.weight_formats = laid_formats(variables, self.weight_formats)
-        self._contiguous = contiguous_paths(self.weight_formats)
         self.over = self.made(model, shapes, variables)
         return variables
+
+    def _steps(self, model: nn.Module, shapes: Slots, weights: Variables) -> list[Callable[[], None]]:
+        """The steps the server runs over `weights` and a state of `shapes`, each as its trace (`traced`): a
+        decoding one, and an admitting one of its shortest prompt piece and of its longest (`PagedRows.chunk`)
+        beside the rows that decode. Where the prompts prefill on a mesh of their own, its copy of the weights
+        lies as given, and the step that seats them reads these as a decoding step does."""
+        sizes, chunk = self.sizes, self.rows.chunk or 0
+        state = split_donated(jax.tree.map(lambda leaf, lies: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=lies), shapes, self._lies(model, shapes)))
+
+        def trace(placement: Placement, admission: Admission | None) -> Callable[[], None]:
+            return traced(model, weights, self.pad_id, placement, sizes.decode_steps, *state, admission,
+                          self.transforms, self.stopping, self.grammar, self.progress, self.head)
+
+        widths = () if self.apart is not None else sorted(
+            {sizes.piece([(0, length, chunk)]).width for length in (1, chunk or sizes.capacity - 1)})
+        return [trace(self.rows.placement, None), *(
+            trace(sizes.admitting(AdmittedSize(sizes.share, Piece(width))),
+                  self.blank(sizes.share, width, ())) for width in widths)]
 
     def open_movers(self, states: Variables | None) -> None:
         """Make the programs that move the pool's pages and tables and its rows' states, the last to and from

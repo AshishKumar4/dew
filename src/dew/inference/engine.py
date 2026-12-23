@@ -387,7 +387,7 @@ def laid_formats(variables: Variables, formats: Variables | None) -> Variables |
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
              formats: Variables | None = None) -> Variables:
     """Place a packed tree after its original layers were checked and cast by `normalized`, each leaf
-    written once into its `formats` entry where one is given (`serving_kernel.parameter_formats`)."""
+    written once into its `formats` entry where one is given (`serving_kernel.depth_formats`)."""
     leaves, structure = jax.tree.flatten(served)
     forms = [None] * len(leaves) if formats is None else structure.flatten_up_to(formats)
     return structure.unflatten([_placed(new, old, borrowed, form) for new, old, form in
