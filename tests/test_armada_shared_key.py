@@ -23,7 +23,8 @@ def test_only_executable_changes_to_shared_python_inputs_rekey_every_row_and_pla
     module = tmp_path / name
     source = '"""{}"""\n\n\ndef read(path):\n    """{}"""\n    return {}\n'
     module.parent.mkdir(parents=True)
-    (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": ["tools/fetched_fixtures.py"]}}))
+    keyed = {"environment": {"key": ["tools/fetched_fixtures.py"]}}
+    (tmp_path / ".armada.json").write_text(json.dumps(keyed))
     module.write_text(source.format("Read.", "The file.", "path"))
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", ".")
