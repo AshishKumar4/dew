@@ -17,7 +17,6 @@ import numpy as np
 import pytest
 from tool_support import REPO_ROOT, linted, load
 
-
 # ---------------------------------------------------------------------------
 # tools/layout_parity.py
 # ---------------------------------------------------------------------------
