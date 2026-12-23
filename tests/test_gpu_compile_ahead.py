@@ -476,6 +476,49 @@ def test_a_sampled_run_compiled_ahead_for_this_gpu_compiles_none_of_its_counts_o
                    env=environment, check=True)
 
 
+PICKS_READ = """
+import jax
+import jax.numpy as jnp
+
+from dew.nn.kernels.templates import compiling
+
+lowered = jax.jit(jnp.matmul).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                                      for shape in ((1004, 1020), (1020, 1036))))
+with compiling.picks_read():
+    try:
+        compiling.xla_compiled(lowered, None)
+    except compiling.Untuned:
+        pass
+    else:
+        raise SystemExit("a compile beside a run's steps measured a product no compile had measured")
+compiling.xla_compiled(lowered, None)
+"""
+"""A fresh process on this GPU compiling a product no compile measured (an odd-shaped bf16 GEMM) within
+`compiling.picks_read`, then outside it."""
+
+
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+@pytest.mark.parametrize("level", [None, "4"], ids=["xlas-level", "a-runs-level"])
+def test_a_compile_beside_a_runs_steps_on_this_gpu_measures_no_product(level, tmp_path):
+    """A program compiled for this GPU within `compiling.picks_read` (a validation warm beside a run's steps,
+    `Evaluator.warmed`) takes each tuned choice from the autotune cache alone: in a fresh process on this
+    GPU, the autotuner on and its picks a store of its own, a product no compile measured is untuned
+    (`compiling.Untuned`), where the same compile outside it measures it; at XLA's autotune level and at a
+    run's own (row 19753). Its GPU attached, the compile no deviceless one, the picks read alone keep it
+    from measuring (row 19803)."""
+    (tmp_path / "picks_read.py").write_text(PICKS_READ)
+    environment = environment_of(tmp_path)
+    picks, mode = "--xla_gpu_per_fusion_autotune_cache_dir", "--xla_gpu_experimental_autotune_cache_mode"
+    # The lane's level 0 and deterministic ops left out (under which XLA measures nothing), every other flag
+    # kept; a store of picks and a compilation cache of its own, which no other process's compile serves.
+    flags = without_flags(environment.get("XLA_FLAGS", ""), "--xla_gpu_autotune_level",
+                          "--xla_gpu_deterministic_ops", picks, mode)
+    level_flag = () if level is None else (f"--xla_gpu_autotune_level={level}",)
+    environment["XLA_FLAGS"] = " ".join((flags, f"{picks}={tmp_path / 'picks'}", *level_flag))
+    environment["JAX_COMPILATION_CACHE_DIR"] = str(tmp_path / "cache")
+    subprocess.run([sys.executable, str(tmp_path / "picks_read.py")], env=environment, check=True)
+
+
 @pytest.mark.compiles_at_run(reason=AT_RUN)
 def test_a_deviceless_compile_stores_nothing_a_device_run_reads(tmp_path):
     """The contract between the persistent cache's key and the autotuner: a program compiled in a process that
