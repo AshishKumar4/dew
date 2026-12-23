@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from arm_arithmetic import FORMATTED, as_traced, on_float64_device, on_float64_host, rounds_nothing
-from float64_terms import evaluated_on, lowered, walked
+from float64_terms import PRODUCTS, evaluated_on, lowered, walked
 from jax.extend.core import primitives
 from reference_error import _floating, as_given, equations
 
@@ -28,7 +28,7 @@ def _replayed(primitive) -> bool:
     (`programs.UNROUNDED`)."""
     return (programs.entrywise(primitive) or rounds_nothing(primitive) or programs.reduction(primitive)
             or programs.cumulative(primitive) or programs.scatter(primitive)
-            or primitive in (primitives.dot_general_p, primitives.conv_general_dilated_p))
+            or primitive in PRODUCTS or primitive is primitives.conv_general_dilated_p)
 
 
 def float64_replay(fn, *, compiled: bool = False):
