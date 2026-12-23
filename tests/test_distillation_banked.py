@@ -146,17 +146,21 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
                        optax.sgd(1.0), key=jax.random.key(7), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
                        **options)
 
+    # The plain run's step saved persistently, its teacher in the frozen store, and locally, its teacher in
+    # the step's own tree (`Checkpoints.save_local`), each resumed into banks (rows 19635, 19826).
+    tiers = {"run": {}, "held": {"local_directory": str(tmp_path / "local"), "local_every": 1}}
     with generation.chosen(layer_scan="plain"):
-        plain = placed(checkpoints=Checkpoints(str(tmp_path))).fit(BATCH, steps=1, checkpoint_every=1,
-                                                                   log_every=100)
+        plain, _ = (placed(checkpoints=Checkpoints(str(tmp_path / name), **tier)).fit(
+            BATCH, steps=1, checkpoint_every=1, log_every=100) for name, tier in tiers.items())
     again = placed()
     seeded = again.fit(BATCH, steps=1, log_every=100)
-    resumed = placed(checkpoints=Checkpoints(str(tmp_path))).fit(BATCH, steps=2, resume="require",
-                                                                 log_every=100)
-    assert int(seeded.step) == 1 and int(resumed.step) == 2 and not holds_banks(plain.variables[TEACHER])
-    assert (jax.tree.structure(seeded.variables[TEACHER]) == jax.tree.structure(resumed.variables[TEACHER])
-            == jax.tree.structure(hosted.variables[TEACHER]))
-    for state in (seeded, resumed):
+    resumed = [placed(checkpoints=Checkpoints(str(tmp_path / name), **tier)).fit(
+        BATCH, steps=2, resume="require", log_every=100) for name, tier in tiers.items()]
+    assert int(seeded.step) == 1 and not holds_banks(plain.variables[TEACHER])
+    assert [int(state.step) for state in resumed] == [2, 2]
+    assert {jax.tree.structure(state.variables[TEACHER]) for state in (seeded, *resumed, hosted)} == {
+        jax.tree.structure(hosted.variables[TEACHER])}
+    for state in (seeded, *resumed):
         for path, leaf in leaves_by_path(spread(state.variables[TEACHER]["params"], read_rows)).items():
             np.testing.assert_array_equal(np.asarray(leaf), leaves_by_path(held["params"])[path])
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),

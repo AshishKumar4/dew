@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import collections
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
 import jax
@@ -93,6 +93,32 @@ def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | 
     if _paths(layered) == _paths(template) or _paths(template) <= held or not _paths(layered) <= held:
         return None, template
     return template, layered
+
+
+def banked_read(template: Mapping | None, stored
+                ) -> tuple[Mapping | None, Callable[[Mapping], Mapping] | None]:
+    """`template` as a read of `stored` (Orbax's metadata of it) takes it, and what stacks that read back
+    into `template`'s banks (`dew.inference.banks.stacked_bank`): the banks of each subtree that `stored`
+    holds on their layers alone, an earlier Dew's frozen model (`layered_banks`), read over their layers, the
+    first such subtree down each path; None where none is, the read `template`'s own. Every tier's read of a
+    collection takes it alike: the frozen store's and a local step's inline trees (rows 19635, 19826)."""
+    from dew.inference.banks import stacked_bank, stacked_like
+
+    banks, layered = layered_banks(template, stored)
+    if banks is not None:
+        return layered, lambda read: stacked_like(banks, read, stacked_bank)
+    if template is None or not isinstance(stored, Mapping):
+        return template, None
+    reads, stacks = dict(template), {}
+    for name, value in template.items():
+        if isinstance(value, Mapping) and isinstance(stored.get(name), Mapping):
+            reads[name], stack = banked_read(value, stored[name])
+            if stack is not None:
+                stacks[name] = stack
+    if not stacks:
+        return template, None
+    return reads, lambda read: {name: stacks[name](value) if name in stacks else value
+                                for name, value in read.items()}
 
 
 WEIGHTS: Path = ("variables", "params")

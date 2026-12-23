@@ -42,6 +42,7 @@ from dew.inference.images import ImageSettings, TextToImage
 from dew.inputs import InputSpec, encode_conditions, unit_range
 from dew.inputs.condition import ConditionEncoder
 from dew.lora import unadapted
+from dew.mesh import mesh_axes
 from dew.nn.autoencoders import AutoEncoder
 from dew.nn.autoencoders.kl import posterior_latent
 from dew.nn.flops import ConditionWork, MissingFlopsCount
@@ -1040,9 +1041,8 @@ class DiffusionObjective(Objective[Ratio]):
 
     def _sample_impl(self, params, batch, key, *, count: int):
         # The batch's first `count` rows, cut where the program traces them: a call over shapes (`collecting`,
-        # a preview compiled ahead) compiles the program a call over arrays runs. Rows an Explicit axis splits
-        # are held whole first: its slice keeps their split, which `count` need not divide (row 19794).
-        batch = jax.tree.map(lambda value: _whole_rows(value)[:count], batch)
+        # a preview compiled ahead) compiles the program a call over arrays runs (`_first_rows`).
+        batch = jax.tree.map(lambda value: _first_rows(value, count), batch)
         given, unconditional = self._conditions(params, batch, key)
         process, times = sampling_grid(self.process, self.steps, self.grid)
         noise_key, sample_key = jax.random.split(key)
@@ -1112,14 +1112,21 @@ class DiffusionObjective(Objective[Ratio]):
         DiffusionObjective.preview(self, params, batch, step)
 
 
-def _whole_rows(value: jax.Array) -> jax.Array:
-    """`value`, its rows whole where an Explicit axis splits them (`explicit_spec`), every other dimension
-    placed as it was."""
+def _first_rows(value: jax.Array, count: int) -> jax.Array:
+    """`value`'s first `count` rows, placed as `value`'s are where the cut keeps that placement: every row (a
+    whole batch's evaluation), or a count the split of an Explicit axis divides (`explicit_spec`), whose slice
+    keeps the split. A count it does not divide, which JAX's Explicit slice refuses, is cut from the rows held
+    whole, every other dimension placed as it was (rows 19794, 19830: every cut gathered the rows whole)."""
+    if count == value.shape[0]:
+        return value
     placed = explicit_spec(value)
     if placed is None or placed.spec[0] is None:
-        return value
+        return value[:count]
+    split = math.prod(placed.mesh.shape[axis] for axis in mesh_axes(placed.spec[0]))
+    if count % split == 0:
+        return value[:count]
     whole = jax.sharding.PartitionSpec(None, *placed.spec[1:])
-    return jax.sharding.reshard(value, jax.sharding.NamedSharding(placed.mesh, whole))
+    return jax.sharding.reshard(value, jax.sharding.NamedSharding(placed.mesh, whole))[:count]
 
 
 class FlowDistillationObjective(DiffusionObjective):

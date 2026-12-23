@@ -1346,6 +1346,7 @@ class Trainer(Generic[Loss, Effects]):
         dataset: Dataset | Loader | Handed,
         *,
         startup: Startup | None = None,
+        ahead: bool = False,
         steps: int | None = None,
         epochs: int | None = None,
         tokens: int | None = None,
@@ -1397,9 +1398,10 @@ class Trainer(Generic[Loss, Effects]):
         previewed = asked and tracked
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
+        # Planned `ahead` for a tracked run (`RunConfig.compiled_ahead`), its previews read its validation.
         has_ranked = self.checkpoints is not None and self.checkpoints.keep.ranked
         agreed("fit preflight", functools.partial(
-            self._preflight, loader, plateau, suites, previewed=previewed, stated=dataset,
+            self._preflight, loader, plateau, suites, previewed=asked if ahead else previewed, stated=dataset,
             loss=(has_ranked or restore_best) and not selection))
         return FitPlan(
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,

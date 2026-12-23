@@ -87,7 +87,7 @@ from dew.checkpoints._legacy import (
     _paths,
     asked,
     asked_fields,
-    layered_banks,
+    banked_read,
     migrated,
     migrated_fields,
     migration,
@@ -1642,8 +1642,9 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
-                # A frozen model's runs this run holds banked that an earlier Dew stored on their layers.
-                banks, template = layered_banks(template, stored)
+                # A frozen model's runs this run holds banked that an earlier Dew stored on their layers, read
+                # over their layers and stacked (`banked_read`), as a local step's inline trees are.
+                template, stack = banked_read(template, stored)
                 # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
                 # clock's of a row a knot), asked as the store holds it and handed back as the template holds
                 # it (rows 17203, 17181).
@@ -1680,10 +1681,9 @@ class Checkpoints:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
                 values[name] = migrated(tree, legacy, None if templates is None else
-                                        templates.get(name) if banks is None else template)
-                if banks is not None:
-                    from dew.inference.banks import stacked_bank, stacked_like
-                    values[name] = stacked_like(banks, values[name], stacked_bank)
+                                        templates.get(name) if stack is None else template)
+                if stack is not None:
+                    values[name] = stack(values[name])
         return values
 
     def profile_steps(self) -> list[int]:
@@ -2191,6 +2191,12 @@ class Checkpoints:
         held = _held_apart(state_tree, frozen)
         if frozen_top:
             state_tree = {k: v for k, v in state_tree.items() if k not in frozen_top or v}
+        # A frozen model's runs this run holds banked that an earlier Dew's step holds on their layers in its
+        # own tree (a local step's, `save_local`, which holds no frozen store), read over their layers and
+        # stacked as the frozen store's are (`banked_read`, `_frozen_values`; row 19826).
+        reads = {name: banked_read(value, metadata[name]) if isinstance(value, Mapping) and name in metadata
+                 else (value, None) for name, value in state_tree.items()}
+        state_tree = {name: read for name, (read, _) in reads.items()}
         recovery = self._recovering(step) if from_local else None
         placement = (snapshot.custom_metadata or {}).get("placement", {})
         if from_local:
@@ -2237,7 +2243,9 @@ class Checkpoints:
             restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                             deltas[path], local=from_local,
                                                             encoding=encoding))
-        return _decode_profile_averages_device(restored, p_plan, encoding), held, legacy
+        restored = {name: value if (stack := reads.get(name, (None, None))[1]) is None else stack(value)
+                    for name, value in _decode_profile_averages_device(restored, p_plan, encoding).items()}
+        return restored, held, legacy
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
         """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""

@@ -6,6 +6,8 @@ argument and not as a constant, evaluation produces the typed artifact from
 the step's key."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -103,7 +105,8 @@ def test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where
     """A conditional preview's four rows (`VALIDATION_SAMPLES`) of a sixteen-row batch an eight-way Explicit
     axis splits, compiled under a mesh of eight compile-only GPUs as an evaluation warmed ahead draws it
     (`collecting`): its rows are held whole before the sample program cuts its four, which no split of
-    eight divides (row 19794: JAX's Explicit slice refused the cut)."""
+    eight divides (row 19794: JAX's Explicit slice refused the cut); a cut of all sixteen (an evaluation's
+    whole batch) or of eight keeps them split (row 19830: every cut gathered the rows whole first)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
@@ -124,6 +127,18 @@ def test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where
     with jax.set_mesh(mesh), collecting() as collected:
         assert objective.preview(variables, batch, step) is None
     assert len(collected) == 1
+    from dew.objectives.diffusion.objective import _first_rows
+
+    leaf, split = jax.tree.leaves(batch)[0], {}
+
+    def cut(value, count: int):
+        split[count] = jax.typeof(rows := _first_rows(value, count)).sharding.spec[0]
+        return rows
+
+    with jax.set_mesh(mesh):
+        for count in (16, 8, 4):
+            jax.make_jaxpr(functools.partial(cut, count=count))(leaf)
+    assert split == {16: "data", 8: "data", 4: None}, split
 
 
 @pytest.fixture(scope="module")

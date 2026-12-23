@@ -867,6 +867,29 @@ def mode_pool_refusals(args) -> dict:
         except (ValueError, RuntimeError) as error:
             return {"refused": refusal(error), "step": None}
 
+    def cooled(fail: bool) -> dict:
+        # A cooldown branch at step 1, which opens the run's stream again for its own step, where this share
+        # opens once and then fails (row 19842).
+        from dew.training import Cooldowns
+
+        opens = [0]
+
+        def opened(partition):
+            opens[0] += 1
+            if fail and opens[0] > 1:
+                raise ValueError("this process's share cannot open again")
+            return batches(fail=False, fields=("x", "y"), ends=None)
+
+        data = Loader(opened, lambda partition: batches(fail=False, fields=("x", "y"), ends=2), batch=BATCH,
+                      records=None)
+        trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
+                          key=jax.random.key(0), mesh=MeshSpec())
+        try:
+            trainer.fit(data, steps=3, log_every=1, cooldowns=Cooldowns(at=(1,), length=1))
+            return {"refused": None}
+        except (ValueError, RuntimeError) as error:
+            return {"refused": refusal(error)}
+
     def trained(data, checkpoints=None, **flags) -> dict:
         from recording import RecordingTracker
 
@@ -895,6 +918,7 @@ def mode_pool_refusals(args) -> dict:
         "handed": handed(fail=other, steps=3),
         "handed_on": handed(fail=other, steps=4),
         "inferred": inferred(),
+        "cooled": cooled(fail=other),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)
@@ -2031,6 +2055,13 @@ def mode_whole_validation(args) -> dict:
             "compiled_while_scoring": scored}
 
 
+def mode_host_depths(args) -> dict:
+    """The scores `depth_reports` names on this pool, each process's pass over its own devices."""
+    from test_whole_validation import depth_reports
+
+    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()))}
+
+
 def mode_host_fields(args) -> dict:
     """The names a validation pass's metric read on this pool, as `named_records` reads them on one
     process: each process reads its share of the split, and the names, which no device holds, meet
@@ -2177,6 +2208,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
          "overfull_straddled": mode_overfull_straddled,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
+         "host_depths": mode_host_depths,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
          "packed_fit": mode_packed_fit, "reads": mode_reads, "placed_bank": mode_placed_bank,

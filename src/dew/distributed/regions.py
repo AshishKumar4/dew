@@ -172,24 +172,18 @@ def on_every_host(held: Sequence[jax.Array | np.ndarray], *, phase: str) -> Sequ
 
 def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region, jax.Array]:
     """The parts of `leaf` this process's devices of `target` need that no device of this process holds, each
-    sent by a device of another process that holds it: in rounds over both placements' devices, in each a
-    device sending one part and taking one, each padded to the round's largest, by one `ppermute` of every
-    device's one block (`_permute`), so no process holds more than its own devices' parts of the array. Read
-    off the whole placements, every process plans the same rounds; each round's blocks agreed made (`phase`)
-    before any process enters its collective, so a process that failed making its own ends every one."""
+    sent by a device of another process that holds it: in rounds over the devices of `target`'s platform, in
+    each a device sending one part and taking one, each padded to the round's largest, by one `ppermute` of
+    every device's one block (`_permute`), so no process holds more than its own devices' parts of the array.
+    A part held on another platform (a CPU-owned run's, moved onto a GPU mesh) is sent by a device of
+    `target`'s platform in its holder's process, copied there first, as one collective runs on one platform's
+    devices alone (`_moves`; row 19828: one mesh held both platforms' devices). Read off the whole
+    placements, every process plans the same rounds; each round's blocks agreed made (`phase`) before any
+    process enters its collective, so a process that failed making its own ends every one."""
     from dew.nn.kernels.options import program
 
-    lies, there = regions(leaf.sharding, leaf.shape), regions(target, leaf.shape)
-    holders: defaultdict[Region, list[Device]] = defaultdict(list)
-    for device, region in lies.items():
-        holders[region].append(device)
-    moves = []
-    for device, region in there.items():
-        for part, holding in holders.items():
-            meet = shared(part, region)
-            if size(meet) and not any(holder.process_index == device.process_index for holder in holding):
-                moves.append((holding[0], device, part, meet))
-    devices = sorted({*lies, *there}, key=lambda device: device.id)
+    moves = _moves(regions(leaf.sharding, leaf.shape), regions(target, leaf.shape))
+    devices = sorted({*(move[0] for move in moves), *target.device_set}, key=lambda device: device.id)
     order = {device: at for at, device in enumerate(devices)}
     mesh = Mesh(np.asarray(devices), ("moved",))
     lying = {shard.device: shard.data for shard in leaf.addressable_shards}
@@ -204,14 +198,14 @@ def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region,
                 taking.add(move[1])
         moves = rest
         extent = tuple(max(end - begin for begin, end in bounds)
-                       for bounds in zip(*(meet for *_, meet in round_), strict=True))
-        by_holder = {holder: (part, meet) for holder, _, part, meet in round_}
-        def made(by_holder=by_holder, extent=extent) -> jax.Array:
+                       for bounds in zip(*(meet for _, _, _, meet, _ in round_), strict=True))
+        by_sender = {sending: (part, meet, holder) for sending, _, part, meet, holder in round_}
+        def made(by_sender=by_sender, extent=extent) -> jax.Array:
             blocks = []
             for device in mesh.local_devices:
-                if device in by_holder:
-                    part, meet = by_holder[device]
-                    piece = lying[device][_within(meet, part)]
+                if device in by_sender:
+                    part, meet, holder = by_sender[device]
+                    piece = jax.device_put(lying[holder][_within(meet, part)], device)
                     block = jnp.pad(piece, [(0, wide - length)
                                             for length, wide in zip(piece.shape, extent, strict=True)])
                 else:
@@ -222,14 +216,40 @@ def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region,
                 jax.make_array_from_single_device_arrays((len(devices), *extent), laid, blocks))
 
         stacked = agreed(f"{phase}: the parts sent", made)
-        pairs = tuple((order[holder], order[device]) for holder, device, *_ in round_)
+        pairs = tuple((order[sending], order[device]) for sending, device, *_ in round_)
         taken = {shard.device: shard.data
                  for shard in program(_permute, static_argnames=("pairs", "mesh"))(
                      stacked, pairs=pairs, mesh=mesh).addressable_shards}
-        for _, device, _, meet in round_:
+        for _, device, _, meet, _ in round_:
             if device in taken:
                 sent[meet] = taken[device][0][tuple(slice(0, end - begin) for begin, end in meet)]
     return sent
+
+
+def _moves(lies: Mapping[Device, Region], there: Mapping[Device, Region]
+           ) -> list[tuple[Device, Device, Region, Region, Device]]:
+    """Each part of an array a device `there` needs that no device of its process holds where it `lies`
+    (`regions`'): its sender, that device, the part, what of it the device needs, and its holder. The
+    sender is a device of the platform `there` lies on, the holder where it is one, else its process's
+    first device of that platform `there` holds, else `jax.devices`', to which the part is copied (a CPU-owned
+    run's part moved onto a GPU mesh), as one collective runs on one platform's devices alone (row 19828)."""
+    platform = next(iter(there)).platform
+    holders: defaultdict[Region, list[Device]] = defaultdict(list)
+    for device, region in lies.items():
+        holders[region].append(device)
+    placed = sorted(there, key=lambda device: device.id)
+
+    def sender(holder: Device) -> Device:
+        if holder.platform == platform:
+            return holder
+        # The platform's devices of the pool asked for only where `there` holds none in the holder's process.
+        return next(device for devices in (lambda: placed, lambda: jax.devices(platform))
+                    for device in devices() if device.process_index == holder.process_index)
+
+    return [(sender(holding[0]), device, part, meet, holding[0])
+            for device, region in there.items() for part, holding in holders.items()
+            if size(meet := shared(part, region))
+            and not any(holder.process_index == device.process_index for holder in holding)]
 
 
 def _permute(blocks: jax.Array, *, pairs: tuple[tuple[int, int], ...], mesh: Mesh) -> jax.Array:

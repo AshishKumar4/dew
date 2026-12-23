@@ -614,6 +614,15 @@ def test_a_metric_reads_the_host_fields_of_every_process_share(tmp_path):
                                                       for index in range(RECORDS)]
 
 
+@pytest.mark.distributed
+def test_a_depth_one_processs_evaluate_reports_alone_is_finalized_by_every_process(tmp_path):
+    """`tests/test_whole_validation.py`'s pass whose host `evaluate` reports a depth on the last of a pool of
+    two alone, each process scoring its own devices' batch: both meet the depth's finalizing agreements
+    and end the pass, the root scoring its own rows (row 19827: the last process alone walked into them)."""
+    reports = run_pool("host_depths", tmp_path / "out", 2)
+    assert "val/rows" in reports[0]["scores"] and "val/pass_3/rows" not in reports[0]["scores"], reports
+
+
 # --------------------------------------------------------------------------
 # The same step, on more processes
 # --------------------------------------------------------------------------
@@ -2024,7 +2033,8 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
     stream (one Dew does not know endless) runs out a step before its peers',
     where its batch lacks a field, where its share fails to open, as a run handed
     a state inside an update starts reading on or, at its cap already, saves its
-    stream's start (row 19780), or where its listing has not yet seen the
+    stream's start (row 19780), or as a cooldown branch opens it again (row 19842), or where its listing has
+    not yet seen the
     newest checkpoint a resume reads, every process refuses with the cause,
     rather than one raising alone while its peers enter a step or a restore
     it never joins. Streams that run out at the same step on every process
@@ -2048,7 +2058,8 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         failed = {"type": "PeerFailure", "phase": "training read", "named": 1}
         own = {"type": "ValueError", "phase": None, "named": None}
         assert report["first_read"]["refused"] == (failed if rank == 0 else own), report
-        for case, phase in (("handed", "handed stream start"), ("handed_on", "training stream open")):
+        for case, phase in (("handed", "handed stream start"), ("handed_on", "training stream open"),
+                            ("cooled", "training stream reopen")):
             opening = {"type": "PeerFailure", "phase": phase, "named": 1}
             assert report[case]["refused"] == (opening if rank == 0 else own), (case, report)
         assert report["layout"]["refused"] == {"type": "PoolDiffers", "phase": "training batch layout",
