@@ -71,7 +71,7 @@ from .sharding import (
     over_replicas,
     residual_axes,
     whole_first,
-    whole_of,
+    whole_tables,
 )
 
 
@@ -243,22 +243,24 @@ def window_rolled(blocks: jax.Array, partial: jax.Array) -> jax.Array:
     return jnp.concatenate([first, older + held[:, :, :1], held[:, :, 1:], partial[:, :, None]], axis=2)
 
 
-class ReadTables(NamedTuple):
+class ReadTables[Table](NamedTuple):
     """A loop read's parameters (`DepthAttention.read_parameters`), each a row a pass's or a knot's, which a
-    read weighs by its rows' weights `at` `[..., rows]`, beside the loop's keys of its sources."""
+    read weighs by its rows' weights `at` `[..., rows]`, beside the loop's keys of its sources: each `Table`
+    an array, or one copy a device (`sharding.Replicas`) where the loop's passes hold them so, which a read
+    outside a map takes whole (`sharding.whole_tables`)."""
 
-    queries: jax.Array
+    queries: Table
     """Each row's content query `[rows, D]`, which scores each source's normalized rows."""
-    bias: jax.Array | None
+    bias: Table | None
     """Each row's bias `β` `[rows, n, D]` of each source's weight (`anchored_departure`); None for a mixture
     read, whose softmax mixture of its sources replaces the stream (`DepthAttention.mixture`)."""
-    adapter_a: jax.Array | None = None
+    adapter_a: Table | None = None
     """Each row's low-rank map into the read's adapter `[rows, D, r]`, where it adapts."""
-    adapter_b: jax.Array | None = None
+    adapter_b: Table | None = None
     """Each row's low-rank map out of it `[rows, r, D]`."""
-    identities: jax.Array | None = None
+    identities: Table | None = None
     """Each row's identity query `[rows, D]`, which scores each source's identity key (`keys`)."""
-    keys: jax.Array | None = None
+    keys: Table | None = None
     """Each source's identity key `[n, D]`, the loop's, which no source's value moves: where the source lies
     among the loop's blocks and passes (a trainable vector a block a pass)."""
 
@@ -969,9 +971,9 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
                                             rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
-        # XLA's arithmetic, no map: the tables whole (`sharding.whole_of`).
+        # XLA's arithmetic, no map: the tables whole (`sharding.whole_tables`).
         formed = tuple(_formed(value) for value in values)
-        departure = _formed_departure(formed, starts, at, whole_of(tables), norm_eps=norm_eps,
+        departure = _formed_departure(formed, starts, at, whole_tables(tables), norm_eps=norm_eps,
                                       scaled=scaled, valid=valid, fixed_scores=fixed_scores)
         if state is None:
             return departure
@@ -1143,8 +1145,8 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 
     if not fixed or tables.adapter_a is None or tables.adapter_b is None:
         return None
-    # Its tables whole (`sharding.whole_of`): a precompute over every site's layer stack, no read's map.
-    tables = whole_of(tables)
+    # Its tables whole (`sharding.whole_tables`): a precompute over every site's layer stack, no read's map.
+    tables = whole_tables(tables)
     leaf = _leaf(fixed[0])
     wide = at_least_fp32(leaf.dtype)
     at_w = jnp.asarray(weights, wide)
@@ -1242,7 +1244,7 @@ def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
     return low * over_streams(at, source.ndim).astype(at_least_fp32(source.dtype))[..., None]
 
 
-def _known(tables: ReadTables, wide) -> jax.Array | None:
+def _known(tables: ReadTables, wide) -> jax.Array | Replicas | None:
     """Each row's identity query against each source's key, `[rows, n]` (a token's rows weighing them), where
     the read holds identity queries; None, none."""
     if tables.identities is None:

@@ -1094,14 +1094,14 @@ def loop_keys(module, reads: ResidualReads,
               slots: Sequence[int] | None = None) -> jax.Array | Replicas | None:
     """The looped `module`'s keys of its `reads`' sources (`ResidualReads.identity_keys`), those of `slots`
     (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none. Held
-    as copies where the passes hold the module's parameters so (`held_keys`)."""
+    as copies where the passes hold the module's parameters so (`loop_held_keys`)."""
     if not reads.identity_keys:
         return None
-    keys = held_keys(module, KEYS, module.loop_keys)
+    keys = loop_held_keys(module, KEYS, module.loop_keys)
     return keys if slots is None else over_replicas(lambda each: each[np.asarray(slots)], keys)
 
 
-def held_keys(module, name: str, keys: jax.Array) -> jax.Array | Replicas:
+def loop_held_keys(module, name: str, keys: jax.Array) -> jax.Array | Replicas:
     """The looped `module`'s parameter `name`, a loop's keys, whole, or as copies (`sharding.Replicas`)
     where its passes hold them so (`sharding.REPLICAS`), as its reads' tables are (row 19614)."""
     whole = constrained(keys, jax.sharding.PartitionSpec())
@@ -1143,7 +1143,7 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
         prev_slots = split_slots(point, stream)
     values = (anchor.astype(stream), *prev_slots, *off_slots)
     valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
-    keys = held_keys(module, CORE_KEYS, module.loop_core_keys) if reads.identity_keys else None
+    keys = loop_held_keys(module, CORE_KEYS, module.loop_core_keys) if reads.identity_keys else None
     return module.loop_core_read.shifted(state, values, weights, keys, valid=valid).shifted
 
 

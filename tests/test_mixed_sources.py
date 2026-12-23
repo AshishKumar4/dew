@@ -53,10 +53,10 @@ def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bo
           copies: bool = False):
     def read(sources, queries, starts, bias, known):
         if copies:
-            # Each table one copy a device, as a loop's passes hold its reads' (`sharding.replicated`).
-            from dew.nn.sharding import replicated
+            # Each table one copy a device, as a loop's passes hold its reads' (`sharding.as_replicas`).
+            from dew.nn.sharding import as_replicas
 
-            queries, bias, known = (None if table is None else replicated(table)
+            queries, bias, known = (None if table is None else as_replicas(table)
                                     for table in (queries, bias, known))
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
         return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True, stream=stream,
@@ -190,7 +190,7 @@ def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_
     """An anchored read with its stream and a source unread on two devices whose data axis, Explicit or
     automatic, splits its sources' batch rows, or their features (moved onto the rows,
     `norm_swiglu.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
-    (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.replicated`, a
+    (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.as_replicas`, a
     loop's passes' copies, row 19614), and its outputs (placed back as the sources were) and every cotangent,
     the tables' summed over the shards or the copies, within a float32 sum's rounding of the read's float64
     truth."""

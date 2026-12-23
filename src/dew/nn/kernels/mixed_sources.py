@@ -43,7 +43,7 @@ from dew.nn.sharding import (
     spec_partitions,
     typed_mesh,
     whole_first,
-    whole_of,
+    whole_tables,
 )
 
 KINDS = ("anchored", "mixture")
@@ -163,7 +163,7 @@ def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, kn
     the public read, and a read composing it (`attention_residuals.anchored_departure`) take them first."""
     if kind not in KINDS:
         raise ValueError(f"a read is one of {KINDS}, not {kind!r}")
-    if (kind == "anchored") != (bias is not None and whole_of(bias).ndim == 3):
+    if (kind == "anchored") != (bias is not None and whole_tables(bias).ndim == 3):
         raise ValueError("an anchored read takes a bias a row a source `[r, n, D]`, a mixture none")
     values = tuple(values)
     if shifted and not isinstance(values[-1], Partial):
@@ -174,7 +174,7 @@ def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, kn
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
     return (rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked
-            else read(*whole_of(operands)))
+            else read(*whole_tables(operands)))
 
 
 def _table(table):
@@ -204,7 +204,7 @@ def whole_adapter_inputs(values, at, queries, *, starts, bias=None, known=None, 
     read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype))
     # Its shares a value a row a source, its normalized stream a row's features.
     shares, normed = (rows_per_shard(read, operands, axes, (False, True), rowed=1) if mapped
-                      else read(*whole_of(operands)))
+                      else read(*whole_tables(operands)))
     return shares, normed
 
 
@@ -613,7 +613,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
         if not automatic_axes():
-            return read(*whole_of(operands))
+            return read(*whole_tables(operands))
         given = explicit_spec(leaf)
         placed, lead, _ = whole_rows(leaf, axes, 1)
         first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
