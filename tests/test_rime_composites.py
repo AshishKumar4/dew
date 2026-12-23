@@ -30,11 +30,17 @@ x86_64), its fallback's own witnesses runnable everywhere."""
 
 
 def _assert_emits_rime(fn, *args, expected_names: set[str]):
+    """`fn` lowers each of Rime's `expected_names` composites, and so does its forward-mode derivative: a
+    composite's value stays its launch under `jax.jvp`, its tangent its decomposition's (`common._emit`)."""
+    tangents = tuple(np.ones(np.shape(each), np.float32).astype(np.asarray(each).dtype)
+                     if jnp.issubdtype(np.asarray(each).dtype, jnp.floating)
+                     else np.zeros(np.shape(each), jax.dtypes.float0) for each in args)
     lowered = jax.jit(fn).lower(*args)
-    calls = kernel_calls(lowered)
-    emitted = {call.name for call in calls if call.kind == "rime"}
-    missing = expected_names - emitted
-    assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
+    differentiated = jax.jit(lambda *each: jax.jvp(fn, each, tangents)).lower(*args)
+    for program in (lowered, differentiated):
+        emitted = {call.name for call in kernel_calls(program) if call.kind == "rime"}
+        missing = expected_names - emitted
+        assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
     return lowered.compile()(*args)
 
 
