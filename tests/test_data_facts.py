@@ -182,20 +182,9 @@ def test_measured_facts_follow_each_branch_over_a_shared_store():
             assert next(stream)["x"].tolist() == values
 
 
-def test_recompiling_a_changed_frame_reads_its_current_rows():
-    import pandas as pd
-
-    frame = pd.DataFrame({"x": [1, 2]})
-    source = Memory(frame)
-    chain = source.batch(2)
-    for values in ([1, 2], [7, 9]):
-        frame["x"] = values
-        data = compile(chain, read="memory", loading=Loading(workers=0))
-        with contextlib.closing(data.train(DataPartition())) as stream:
-            assert next(stream)["x"].tolist() == values
-
-
 def test_a_deferred_phase_uses_the_frame_its_run_compiled():
+    """A run reads the frame as it stood when its read compiled, its phases yet to open too, and one compiled
+    after the frame changed reads its rows as they stand then."""
     import pandas as pd
 
     from dew.data import Phase, Tokens, phases
@@ -303,17 +292,6 @@ def test_a_view_over_a_raw_parquet_store_states_its_asked_facts_reading_no_schem
 
 
 
-@dataclasses.dataclass(frozen=True)
-class Normalized:
-    """A step whose two fields hold equal tuples (a normalizer's mean and deviation)."""
-
-    mean: tuple
-    std: tuple
-
-    def __call__(self, row):
-        return row
-
-
 def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time(tmp_path):
     shared = counted_file(tmp_path)
     parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
@@ -324,16 +302,6 @@ def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert min(next(stream)["x"]) >= 17
     assert shared.opened == [shared.url]
-
-
-@dataclasses.dataclass
-class Called:
-    """A step's owner holding its own bound method as a callback."""
-
-    callback: object = None
-
-    def handle(self, row):
-        return row
 
 
 def test_published_holdout_parts_place_their_rows_from_one_file_read(tmp_path):
