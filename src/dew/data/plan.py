@@ -1094,13 +1094,13 @@ def saved_identity(identity: str) -> str:
     return f"{order}{separator}{parts}"
 
 
-def read_by(version: int) -> int:
-    """The version a run saved under `version` reads by, this Dew's, refused where it is another
-    (`PLAN_VERSION`): what a run asks before its data compiles (`dew.config.RunConfig.compiled`), the one
-    place a version is refused."""
+def read_by(version: object) -> int:
+    """The version a run or a position saved under `version` reads by, this Dew's, refused where it is another
+    (`PLAN_VERSION`): what a run asks before its data compiles (`dew.config.RunConfig.compiled`) and a saved
+    plan's comparison first (`Plan.check`), the one place a version is refused."""
     if version != PLAN_VERSION:
         raise PlanChanged(("version",), f"this Dew reads data plans by version {PLAN_VERSION}, not "
-                                        f"{version}: {_RESUMED}")
+                                        f"{version!r}: {_RESUMED}")
     return PLAN_VERSION
 
 
@@ -1265,12 +1265,7 @@ class Plan:
         (`Manifest.code`), the changed code and members returned. The code and machine that wrote a position
         are the checkpoint step's (`running_environment`), warned of where they changed
         (`environment_changes`)."""
-        written = saved.get("version")
-        if written != PLAN_VERSION:
-            raise PlanChanged(
-                ("version",),
-                f"the saved data position was written under data plan version {written!r}, and this Dew "
-                f"reads version {PLAN_VERSION} alone: {_RESUMED}")
+        read_by(saved.get("version"))
         # Its rules first, and what else differs beside them, named together (`PlanChanged.differs`).
         rules = None
         try:

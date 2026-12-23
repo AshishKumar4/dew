@@ -630,6 +630,26 @@ def test_a_position_main_saved_resumes_as_it_was_read(saved):
     assert restored == stopped and stopped
 
 
+def test_phases_an_earlier_plan_version_saved_are_refused_by_that_version():
+    """A position past the first of two phases on their own streams, saved under the plan version before this
+    Dew's, is refused by its version, which names the ways the run goes on, not as phases read otherwise,
+    which its finished phase's identity, written under that version, would read as."""
+    from saved_positions_support import SAVED
+
+    from dew.data.plan import PLAN_VERSION, PlanChanged
+
+    saved = json.loads((SAVED_BY_MAIN / "main-3113005df" / "step_phases_later.position").read_text())
+    phase = saved[_position.STEP_PHASES]
+    own = json.loads(base64.b64decode(phase["position"]))
+    own[_position.PLAN]["version"] = PLAN_VERSION - 1
+    phase["position"] = base64.b64encode(json.dumps(own).encode()).decode()
+    phase["identities"][0] += " as that version wrote it"
+    with contextlib.closing(SAVED["step_phases_later"][0]().train(DataPartition())) as stream:
+        with pytest.raises(PlanChanged) as refused:
+            stream.set_state(json.dumps(saved).encode())
+    assert refused.value.differs == ("version",)
+
+
 def test_a_profile_window_in_a_phase_that_reads_an_earlier_phases_batches_names_that_program(tmp_path):
     """A run over phases of batches of sixteen rows, then eight, then sixteen again, profiled in its third
     phase, names the step its window ran: the one compiled for the first phase's batches, which the third

@@ -433,8 +433,9 @@ def test_an_exact_resume_holds_a_steps_reached_code_and_random_key(read, tmp_pat
         assert _pull_rows(resumed, 2) == [14, 15, 16, 17]
     written = f'"version": {PLAN_VERSION}'.encode()
     assert written in saved
-    with opened(external.bump, 0) as another, pytest.raises(PlanChanged):
+    with opened(external.bump, 0) as another, pytest.raises(PlanChanged) as refused:
         another.set_state(saved.replace(written, f'"version": {PLAN_VERSION - 1}'.encode()))
+    assert refused.value.differs == ("version",)
     with opened(external.bump, 1) as rekeyed, pytest.raises(PlanChanged):
         rekeyed.set_state(saved)
     with opened(_write_external_recursive_step(tmp_path, module, bias=20).bump, 0) as edited, pytest.raises(
