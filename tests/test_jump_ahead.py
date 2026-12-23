@@ -34,12 +34,11 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
-def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1,
-            devices: int = 1) -> Trainer:
+def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
     model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
                     max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
     trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=devices).build(gpus("sm90", devices, limit=limit)), split=split)
+                      mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=split)
     if tiled:
         trainer.objective.tile_head()
     return trainer
@@ -391,11 +390,10 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 
 
 def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
-           routed: tuple[int, ...] = (1,), devices: int = 1) -> Trainer:
+           routed: tuple[int, ...] = (1,)) -> Trainer:
     """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
-    feed-forwards at `routed` route 32 experts, two a token, on compile-only B300s (`devices` of them, its
-    weights split over them): its experts' weights, which each microbatch reads whole, outweigh its
-    activations."""
+    feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
+    which each microbatch reads whole, outweigh its activations."""
     from dew.registry import models
 
     delta = {"class": "gated_delta_net", "fields": {
@@ -411,7 +409,7 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, l
                          mixture={"experts": 32, "top_k": 2, "layers": routed},
                          **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                   mesh=MeshSpec(fsdp=devices).build(gpus("sm103", devices, limit=limit)), split=split)
+                   mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
 
 
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
@@ -451,20 +449,19 @@ delta rule's scan and conv: its backward recomputes no product."""
 def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
         tmp_path, monkeypatch):
     """An eight-layer hybrid MoE decoder, three gated delta net layers to an attention layer and experts
-    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight, over two GPUs, which
-    compile at XLA's effort O1 (`memory.pipelines`): its start, on devices holding its step at the context
-    rung and not at the rung that recomputes its delta rule's memory alone, misses, and its second compile,
-    priced off the start's whole schedule, is the context rung, its narrow copies, effort and split as the
-    start's, and fits (row 19657: the second compile was the start at XLA's default effort); on devices short
-    of every rung by more than recomputing everything frees, the search asks the place priced nearest fitting
-    and refuses (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full'
-    without its copies, recomputing every expert's products, where the context rung fit with 28 GiB to
-    spare)."""
+    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight: its start, on a
+    device holding its step at the context rung and not at the rung that recomputes its delta rule's memory
+    alone, misses, and its second compile, priced off the start's whole schedule, is the context rung, its
+    narrow copies, options and split as the start's, and fits; on a device short of every rung by more than
+    recomputing everything frees, the search asks the place priced nearest fitting and refuses
+    (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full' without its
+    copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare). Two
+    devices' effort O1 is the looped decoder's witnesses' (row 19657)."""
     from dew.nn.kernels.generation import chosen
     from dew.training.planning import PlanRefused
 
     def cut(limit: int, remat: str | None = None) -> Trainer:
-        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)), devices=2)
+        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
@@ -480,6 +477,5 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
     kept = ("narrow", "split", "pipelined", "xla_defaults")
-    assert probes[0].get("pipelined") and all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
-    assert refused.value.probes[0].rung.get("pipelined"), refused.value.probes
+    assert all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
     refused_at_closest(refused.value)
