@@ -279,7 +279,8 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
             if code is None:  # Green, and killed as it packs.
                 laid(work, {f"{archive.relative_to(work).with_suffix('.partial')}": "cut short"})
             else:
-                laid(work, {f"bundle-{bundle}/task.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
+                verdicts = json.dumps({"3": {"exit": 0}, "4": {"exit": code}})
+                laid(work, {f"bundle-{bundle}/task.json": verdicts})
                 ran(packing, work, BUNDLE=str(bundle))
             assert archive.is_file() == (code == 0)
             if code == 0:
