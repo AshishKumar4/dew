@@ -1,5 +1,6 @@
 """The convolutional and embedding pieces the UNets and the DiT sandwich share."""
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection
@@ -457,12 +458,14 @@ class TokenEmbedding(nn.Embed):
         self.embedding = lookup_table(self, 'embedding', self.embedding_init,
                                       (self.num_embeddings, self.features), self.param_dtype)
 
-    def contracted(self) -> tuple[jax.Array, jax.Array | None]:
-        """The table as a product over all its rows contracts it (a tied head's, a soft lookup's), on the
-        device: its parameter and None; or, a frozen table held as its rows' codes (`CodedRows`), those
-        codes as held and each row's `[vocab]` scale, which the product's reader applies past it (row 19592:
-        a tied head sliced the codes' holder as a table). One in host memory is brought to the device whole,
-        as such a product reads every row."""
+    def contracted(self) -> jax.Array:
+        """The table as a product over all its rows reads it (a tied head's, a soft lookup's), on the device:
+        its parameter itself; or, a frozen table held as its rows' codes (`CodedRows`, row 19592: a tied head
+        sliced the codes' holder as a table), its rows decoded where the product reads them
+        (`CodedRows.decoded`), so the product's operands, and the roundings of the logits and their
+        cotangents, are the decoded table's (row 19623: its rows' scales applied past a bf16 product's
+        rounding rounded them otherwise). One in host memory is brought to the device whole, as such a
+        product reads every row."""
         def read(held: jax.Array | np.ndarray) -> jax.Array:
             # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
             if not isinstance(held, jax.Array):
@@ -471,8 +474,8 @@ class TokenEmbedding(nn.Embed):
 
         table = self.embedding
         if isinstance(table, CodedRows):
-            return read(table.codes), read(table.scales)[..., 0]
-        return read(table), None
+            return dataclasses.replace(table, codes=read(table.codes), scales=read(table.scales)).decoded()
+        return read(table)
 
     @property
     def rows_dtype(self) -> jnp.dtype:
