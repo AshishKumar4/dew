@@ -517,7 +517,7 @@ def _rime_product(case: GroupedCase) -> bool:
         return False
     args, options = case.stated
     hooks = options['hooks']
-    plain = hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes and not any(args[3])
+    plain = hooks.prologue is None and not any(args[3]) and (hooks.epilogue is None or _rime_epilogue(case) is not None)
     # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's its
     # side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has them, and
     # no pair, joined rows, matrices beside or chained products (`gmm_call`).
@@ -525,8 +525,28 @@ def _rime_product(case: GroupedCase) -> bool:
         return plain and len(args) == 4
     optional = args[5:]
     banked = len(optional) > 1 and optional[1] is not None
-    return (plain and not any(args[4]) and len(optional) <= 4 and (not optional or optional[0] is None)
+    return (plain and (hooks.epilogue is not None or not any(args[4])) and len(optional) <= 4
+            and (not optional or optional[0] is None)
             and not (case.kind.dense and (banked or case.gathered or case.scattered)))
+
+
+def _rime_epilogue(case: GroupedCase) -> str | None:
+    """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the lanes, its
+    side operands the call's epilogue operands over the output's rows and columns, its outputs the call's), or None
+    where it has none or its program says what Rime's programs do not (`hooks.Untranslatable`)."""
+    from dew._rime import hooks as rime_hooks
+
+    args, options = case.stated
+    hooks = options['hooks']
+    if (hooks.epilogue is None or hooks.epilogue_broadcast or hooks.out_forms is not None
+            or case.kind.made is Made.KERNEL_GRADIENT):
+        return None
+    sides = [(jnp.dtype(side.dtype), axes) for side, axes in zip(args[4], hooks.epilogue_axes, strict=True)]
+    try:
+        return rime_hooks.program(hooks.epilogue, hooks.accumulators, sides, ('rows', 'columns'), jnp.float32,
+                                  hooks.out_dtypes or (options['out_dtype'],))
+    except rime_hooks.Untranslatable:
+        return None
 
 
 def _rime_plan(case: GroupedCase) -> Callable | None:
@@ -557,18 +577,22 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     out_dtype = jnp.dtype(options['out_dtype'])
     if plan is _rime_composites.splitk_gemv:
         return functools.partial(plan, tokens, other[0], output_dtype=out_dtype)
+    # An epilogue hook as its program, its sides the call's epilogue operands after the product's own.
+    hook = _rime_epilogue(case) if len(args) > 4 else None
+    sides = tuple(args[4]) if hook is not None else ()
     if plan is _rime_composites.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
-        return functools.partial(plan, tokens, other[0], output_dtype=out_dtype, b_layout=b_layout)
+        return functools.partial(plan, tokens, other[0], *sides, output_dtype=out_dtype, b_layout=b_layout,
+                                 hook=hook)
     offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(args[2], jnp.int32))])
     if plan is _rime_composites.grouped_tgmm:
         return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
     gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
     return functools.partial(
-        plan, tokens, other, offsets, *gathered, output_dtype=out_dtype,
+        plan, tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype,
         b_layout='nk' if options['trans_rhs'] else 'kn', gather_mode='gathered_rows' if gathered else 'none',
-        first=first, scatter=scatter)
+        first=first, scatter=scatter, hook=hook)
 
 
 def _rime_direction(case: GroupedCase) -> bool:
