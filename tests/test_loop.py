@@ -863,6 +863,48 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
     assert shapes == [(*ids.shape, streams.emb_features)] * (COUNTED_CAP - 1), shapes
 
 
+
+@pytest.mark.parametrize('count', [None, 2], ids=['every', 'counted'])
+def test_a_looped_mixture_replays_each_passs_own_routing(count):
+    """A routing record of a looped mixture (an engine's, replayed in training, R3) holds an entry each time
+    a layer runs (`looping.routed_layers`: the stack's layers, then each later pass's block at its
+    `pass_offset`): replaying the routers' own choices, pass by pass, scores as the free call does, every
+    pass run or a count given per call (each pass a step of one scan); a record whose later passes hold the
+    first pass's choices scores otherwise, each later pass reading its own entries; a record of one entry a
+    layer is refused."""
+    from dew.batch import sown_calls
+    from dew.nn.backbones.layer_names import layer_index
+    from dew.nn.backbones.looping import pass_offset, routed_layers
+    from dew.nn.moe import ROUTER_COLLECTION, ROUTER_INDICES
+
+    loop = Loop(3, layers=(1, 3), step_norm=False)
+    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), dtype='float32')
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    passes = {} if count is None else {'loop_passes': jnp.int32(count)}
+
+    def scored(**replay):
+        return np.asarray(model.apply(variables, ids, train=True, **passes, **replay))
+
+    _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION], **passes)
+    calls: dict[int, list[np.ndarray]] = {}
+    for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES):
+        calls.setdefault(next(index for index in map(layer_index, path) if index is not None), []).append(
+            np.asarray(indices).reshape(*ids.shape, 2))
+    layers, (first, _) = model.num_layers, loop.span(model.num_layers)
+    own = np.zeros((*ids.shape, routed_layers(loop, layers), 2), np.int32)
+    stale = own.copy()
+    for layer, chosen in calls.items():
+        for step, indices in enumerate(chosen):
+            entry = layer if step == 0 else pass_offset(loop, layers, step) + layer - first
+            own[:, :, entry], stale[:, :, entry] = indices, chosen[0]
+    assert any(not np.array_equal(chosen[0], later) for chosen in calls.values() for later in chosen[1:2])
+    free = scored()
+    np.testing.assert_allclose(scored(routed_experts=jnp.asarray(own)), free, rtol=1e-5, atol=1e-6)
+    assert not np.allclose(scored(routed_experts=jnp.asarray(stale)), free, rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError):
+        scored(routed_experts=jnp.asarray(own[:, :, :layers]))
+
 def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
     """Under a capture of each module's call (`capture_intermediates`) a count of passes given per call
     captures each call its passes make, in their order, as the loop it stands for does. A cut count's are

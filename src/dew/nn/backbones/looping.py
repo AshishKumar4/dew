@@ -314,6 +314,15 @@ def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
     return layers + earlier + (step - 1) * (end - first)
 
 
+def routed_layers(loop: Loop | None, layers: int) -> int:
+    """The entries a routing replay's record holds a token (`dew.nn.inputs.LayerInputs.experts`): one each
+    time a layer runs, the stack's `layers` for its first pass, then each later pass's block where that pass
+    keeps its own (`pass_offset`), pass by pass, block by block, whatever count a call runs."""
+    if loop is None:
+        return layers
+    return layers + sum((loop.steps - 1) * (end - first) for first, end in loop.schedule(layers))
+
+
 def exit_offset(loop: Loop, layers: int, step: int) -> int:
     """Where pass `step`'s exit (from 0) keeps the entries of its coda, the layers after the block
     (`run_loop`'s exit states): after the later passes' own, which a shared cache's passes keep together."""
@@ -1661,6 +1670,16 @@ class _Passes:
         return _part(module, x, span=(end, layers), train=self.train, decode=self.decode,
                      kv_store=None if store is None else dict(store), **inputs)
 
+    def pass_inputs(self, inputs: dict, step) -> dict:
+        """The call's `inputs` as later pass `step` (static or traced) reads them: a routing replay's record
+        holding each pass's block apart (`routed_layers`), the block reads this pass's own entries."""
+        layered = inputs.get("per_layer_input")
+        if layered is None or layered.experts is None:
+            return inputs
+        first, end = self.span
+        offset = pass_offset(self.loop, self.model.num_layers, step, self.block)
+        return {**inputs, "per_layer_input": layered.passed(first, end - first, offset)}
+
     def given(self, inputs: dict, store) -> dict:
         """Each pass receives the same inputs and a private copy of any shared publications."""
         return {**inputs, "train": self.train, "decode": self.decode,
@@ -1940,6 +1959,7 @@ class _Passes:
         (`Driven.later`). Its state and bank, its exit, and the publications it leaves; θ `theta` its step's
         where None (`_theta`)."""
         inputs, store, injected = (self.inputs, self.prelude, self.injected) if operands is None else operands
+        inputs = self.pass_inputs(inputs, step)
         if self.driven is not None:
             # A driven loop's passes run each over its own collections (`form`'s `unrolled`).
             driven = self.driven

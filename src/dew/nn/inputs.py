@@ -909,8 +909,11 @@ class LayerInputs:
     `MIXER_ROUTES`, and a composed mixer's sites below it
     (`mixer/<branch>`, nested by `/`). Each layer reads the paths of its own
     sites; a stack whose layers route at different sites holds every path.
-    `depth` is each layer's index in the stack, for a mixer that computes by
-    it (`MixerBase.reads_depth`, MiniMax's lightning rates).
+    A looped stack's record holds an entry each time a layer runs, its later
+    passes' blocks after the stack's own layers
+    (`dew.nn.backbones.looping.routed_layers`), each pass reading its own
+    (`passed`). `depth` is each layer's index in the stack, for a mixer that
+    computes by it (`MixerBase.reads_depth`, MiniMax's lightning rates).
     """
 
     embeddings: jax.Array | None = None
@@ -926,6 +929,15 @@ class LayerInputs:
         """Return one layer's slice without the layer axis; `index` may be traced."""
         return jax.tree.map(
             lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, 2, keepdims=False), self)
+
+    def passed(self, first: int, count: int, offset) -> LayerInputs:
+        """A looped stack's later pass's inputs: the routing record's layers `first` through
+        `first + count - 1` read from the entries the pass keeps its own at, `offset` on (static or
+        traced, `dew.nn.backbones.looping.pass_offset`); every other leaf one a layer, whichever pass."""
+        def moved(record):
+            own = jax.lax.dynamic_slice_in_dim(record, offset, count, axis=2)
+            return jax.lax.dynamic_update_slice_in_dim(record, own, first, axis=2)
+        return self.replace(experts=jax.tree.map(moved, self.experts))
 
 
 def generation_signature(inputs: InputTree, controls: tuple) -> np.ndarray:
