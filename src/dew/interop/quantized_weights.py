@@ -47,25 +47,42 @@ def weight_records(codec: SourceQuantization, tensors: Mapping[str, unread.Store
         None if decoded is None else str(np.dtype(decoded[name].dtype))) for name in names}
 
 
+def source_aliases(tensors: Mapping[str, unread.Stored], config: Mapping[str, object],
+                   quantization: SourceQuantization, *, media: bool,
+                   packed: Mapping[str, unread.Compared]) -> tuple[tuple[str, str], ...]:
+    """The pairs of `tensors`' names holding equal values, read as the source stores them, each quantized
+    weight decoded in float32 one at a time (`SourceQuantization.read`, no float32 copy of the checkpoint),
+    or one a load serves packed as `packed` holds it (`quantized_loads.packed_banks`: its stored tensors,
+    compared a row at a time and decoded only where they differ, `unread.equal`): checked before a narrowing
+    cast rounds a quantized weight and its unquantized copy apart, and before a packed load's unread leaves
+    take its banks' places, whose shapes alone a later alias check sees. `media` as `decoded_weights`'."""
+    names = quantization.names(tensors)
+    read = partial(quantization.read, tensors, frozenset(names))
+    return decoders.validate_source_aliases(quantization.tensor_names(tensors, names=names),
+                                            lambda name: packed[name] if name in packed else read(name),
+                                            config, media=media)
+
+
 def decoded_weights(tensors: Mapping[str, unread.Stored], config: Mapping[str, object],
-                    quantization: SourceQuantization | None, param_dtype: str, *,
-                    media: bool) -> tuple[Mapping[str, unread.Stored], dict[str, QuantizedWeight], str | None,
-                                          decoders.Checked]:
+                    quantization: SourceQuantization | None, param_dtype: str, *, media: bool,
+                    aliases: tuple[tuple[str, str], ...] | None = None
+                    ) -> tuple[Mapping[str, unread.Stored], dict[str, QuantizedWeight], str | None,
+                               decoders.Checked]:
     """The tensors with a quantized source's weights decoded, and what `save`
     needs to write them back: each quantized weight's record (`QuantizedWeight`:
     its stored tensors, its grid and the dtype it was decoded into) and the
     scales' dtype; and the spellings checked equal before a narrowing cast,
     which the readers then take as equal (`decoders.Checked`). `media` is
     whether the loader reads the source as a media wrapper (`media_wrapper`), and `quantization` the
-    source's (`source_quantization`), None for a source of none."""
+    source's (`source_quantization`), None for a source of none. `aliases` are the spellings a packed
+    load checked before its banks took their places (`source_aliases`), else checked here where a cast
+    narrows."""
     if quantization is None:
         return tensors, {}, None, decoders.NOTHING_CHECKED
     names, scale_dtype = quantization.names(tensors), quantization.scale_dtype(tensors)
-    aliases: tuple[tuple[str, str], ...] = ()
-    if param_dtype != "float32":
-        aliases = decoders.validate_source_aliases(
-            quantization.tensor_names(tensors, names=names),
-            partial(quantization.read, tensors, frozenset(names)), config, media=media)
+    if aliases is None:
+        aliases = (() if param_dtype == "float32"
+                   else source_aliases(tensors, config, quantization, media=media, packed={}))
     # A new mapping: the source's own still holds the stored parts and grid each record states.
     decoded = quantization.dequantize(tensors, names=names, param_dtype=param_dtype)
     quantized = weight_records(quantization, tensors, names, decoded)
