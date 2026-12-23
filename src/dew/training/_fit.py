@@ -808,6 +808,14 @@ class FitRun:
         if stopped:
             self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
 
+    def started_updates(self, state: TrainState, *, listed: bool) -> None:
+        """At the run's start where an explicit step list is `listed`, the committed updates it falls past
+        and the step the latest of them committed at (`committed`, the microbatches a restored window holds
+        counted back from the start), read once: a run extended past a shortened update commits its next a
+        window past that update, not on the update clock's multiples (row 19676)."""
+        if listed:
+            self.updates, self.committed = int(state.updates), self.current - occupied(state.window)
+
     def committed_updates(self, listed: Sequence[int], state: TrainState, window: int, *,
                           last: bool) -> tuple[int, int]:
         """The run's committed updates after its latest step and before it (`TrainState.updates`), the clock

@@ -15,7 +15,7 @@ import operator
 import os
 import re
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, overload
 
 import tyro
 
@@ -85,6 +85,14 @@ _CADENCE_FORMS: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "log": ((), False, False), "eval": (_EVAL_CADENCES, False, True),
     "checkpoint": (_BASE_CADENCES, True, True)}
 """Each cadence's names, whether it takes a duration and whether a list of updates or steps (`cadence`)."""
+
+
+@overload
+def cadence(value, option: str, kind: Literal["log", "eval"]) -> int | str | AtSteps | None: ...
+
+
+@overload
+def cadence(value, option: str, kind: CadenceKind) -> int | str | AtSteps | datetime.timedelta | None: ...
 
 
 def cadence(value, option: str, kind: CadenceKind) -> int | str | AtSteps | datetime.timedelta | None:
@@ -427,7 +435,9 @@ class TrainerConfig:
         if self.wandb is not None and self.wandb.publish and self.wandb.offline:
             raise ValueError("trainer.wandb.publish links the final checkpoint into W&B's registry, which an "
                              "offline W&B run cannot reach; track online to publish")
-        for name, kind in (("log_every", "log"), ("eval_every", "eval"), ("checkpoint_every", "checkpoint")):
+        kinds: tuple[tuple[str, CadenceKind], ...] = (("log_every", "log"), ("eval_every", "eval"),
+                                                      ("checkpoint_every", "checkpoint"))
+        for name, kind in kinds:
             option = f"--trainer.{name.replace('_', '-')}"
             object.__setattr__(self, name, cadence(getattr(self, name), option, kind))
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
