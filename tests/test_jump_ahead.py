@@ -371,20 +371,24 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 """Sixteen rows of 512 tokens over a vocabulary of 1024."""
 
 
-def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> Trainer:
-    """A bf16 decoder of a gated delta net layer beside an attention layer whose feed-forward routes 32
-    experts, two a token, on a compile-only B300: its experts' weights, which each microbatch reads whole,
-    outweigh its activations."""
+def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
+           routed: tuple[int, ...] = (1,)) -> Trainer:
+    """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
+    feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
+    which each microbatch reads whole, outweigh its activations."""
     from dew.registry import models
 
     delta = {"class": "gated_delta_net", "fields": {
         "linear_num_key_heads": 4, "linear_num_value_heads": 8, "linear_key_head_dim": 64,
         "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}}
-    model = models.build("causal_transformer", vocab_size=1024, emb_features=512, num_layers=2, num_heads=4,
-                         num_kv_heads=2, head_dim=64, mlp_features=1536, max_seq_len=SEQ, dtype="bfloat16",
-                         layer_types=("linear_attention", "attention"),
+    period = min(layers, 4)
+    types = tuple("attention" if index % period == period - 1 else "linear_attention"
+                  for index in range(layers))
+    model = models.build("causal_transformer", vocab_size=1024, emb_features=512, num_layers=layers,
+                         num_heads=4, num_kv_heads=2, head_dim=64, mlp_features=1536, max_seq_len=SEQ,
+                         dtype="bfloat16", layer_types=types,
                          kinds={"attention": {}, "linear_attention": {"mixer": delta}},
-                         mixture={"experts": 32, "top_k": 2, "layers": (1,)},
+                         mixture={"experts": 32, "top_k": 2, "layers": routed},
                          **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                    mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
@@ -428,21 +432,35 @@ first no recurrence either; a decoder marking neither of those two values stands
 
 def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
         tmp_path, monkeypatch):
-    """A hybrid MoE decoder's start (`hybrid`, one microbatch) on a device holding its step at the context
-    rung and not at the rung that recomputes its delta rule's memory alone: its second compile, priced off the
-    start's whole schedule, is the context rung, its narrow copies and split as the start's, and it fits (row
-    19633: a 35B-A3B hybrid's start read no rung as fitting and compiled 'full' without its copies,
-    recomputing every expert's products, where the context rung fit with 28 GiB to spare)."""
+    """An eight-layer hybrid MoE decoder, three gated delta net layers to an attention layer and experts
+    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight: its start, on a
+    device holding its step at the context rung and not at the rung that recomputes its delta rule's memory
+    alone, misses, and its second compile, priced off the start's whole schedule, is the context rung, its
+    narrow copies and split as the start's, and fits; on a device short of every rung by more than recomputing
+    everything frees, its second compile is the place priced nearest fitting, which misses, and the search
+    refuses (`Jump.closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full' without
+    its copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare)."""
     from dew.nn.kernels.generation import chosen
+    from dew.training.planning import PlanRefused
+
+    def cut(limit: int, remat: str | None = None) -> Trainer:
+        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        recurrent, context = (need_ahead(hybrid(ROOMY, remat, 1), HYBRID_TEXT)
-                              for remat in ("all_but_recurrence_memory", CONTEXT[0]))
-        assert context < recurrent, (context, recurrent)
+        recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
+                                    for remat in ("all_but_recurrence_memory", CONTEXT[0], "full"))
+        assert full < context < recurrent, (full, context, recurrent)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
-        plan = planned(hybrid((context + recurrent) // 2, split=1), HYBRID_TEXT)
+        plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
+        with pytest.raises(PlanRefused) as refused:
+            planned(cut(2 * full - recurrent), HYBRID_TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     assert probes[1]["remat"] in CONTEXT and plan["remat"] == probes[1]["remat"], (probes, plan.get("jump"))
     assert probes[1]["narrow"] == probes[0]["narrow"] and probes[1]["split"] == probes[0]["split"], probes
+    asked, jump = refused.value.probes, refused.value.jump
+    assert jump["closest"] and "missed_by" in jump, jump
+    assert len(asked) == 2 + ("missed" in jump) and not any(probe.fits for probe in asked), (asked, jump)
+    assert asked[-1].rung == jump["rung"] and asked[-1].rung["narrow"] == asked[0].rung["narrow"], asked
