@@ -421,6 +421,8 @@ def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Seq
                 with cache_roundings.traced(), cache_roundings.collected() as written:
                     ticket = server.submit(served_inputs(row, request, vocab), budget, key=index)
                     server.run()
+                    # What it compiles behind its steps is traced under the capture too.
+                    server.programs.drained()
                     generation, = to_budgets([ticket.result().host()], budget, label)
                 shared.append(server.prefix_hits - before)
                 rounds.append(written)

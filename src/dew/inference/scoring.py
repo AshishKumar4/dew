@@ -34,6 +34,7 @@ from typing import Protocol, runtime_checkable
 import jax
 
 from dew import _cache
+from dew._coordination import agreed
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, compiled_behind, normalized, settled
 from dew.inference.tasks import held
@@ -485,7 +486,12 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
             variables = stored_layers(task.model, variables, lazily=True)
-        self._served = (task, normalized(variables, self.variables, place=True))
+
+        def placed() -> Variables:
+            return normalized(variables, self.variables, place=True)
+
+        # Over several processes each reloads together, or none does.
+        self._served = (task, agreed("reloaded weights", placed) if self.pooled else placed())
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:

@@ -674,7 +674,8 @@ BIT_DRAWS = 8
 
 @pytest.mark.parametrize("requests, options, hits, sized", [
     ((Served(12), Served(12, flipped=(1,)), Served(12)),
-     {"cache": dataclasses.replace(HYBRID_CACHE, prefix_states=1)}, (0, 0, 0), EVERY_PAGE),
+     {"slots": 1, "admission": 1, "cache": dataclasses.replace(HYBRID_CACHE, prefix_states=1)}, (0, 0, 0),
+     {**EVERY_PAGE, "slots": 1}),
     ((Served(9), Served(12, flipped=(0,)), Served(12, flipped=(0, 1)), Served(9)),
      {"slots": 1, "admission": 1,
       "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4, host_pages=1)},
@@ -700,8 +701,8 @@ def test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sit
     has an entry to keep a state in, a prompt's prefill is cut at its deepest shareable page, so a row that
     finds no state runs the same first piece that made the state another row restores, and the rest from
     the same bits. And the piece computed again runs among as many rows as the first did: every site here
-    seats one request a round, where a GPU's products choose their algorithm by their row count, so a
-    site that computes a row again inside a fuller step is no site of this kind."""
+    seats one request a round over one slot, where a GPU's products choose their algorithm by their row
+    count, so a site that computes a row again inside a fuller step is no site of this kind."""
     site = NARROW_HYBRID
     model = hybrid_model(vocab_size=site.vocab, width=site.width)
     task = TextGeneration(model, initialized(model),

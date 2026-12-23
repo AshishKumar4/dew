@@ -23,6 +23,42 @@ def halves() -> tuple[list, list]:
             [device for mine in held for device in mine[len(mine) // 2:]])
 
 
+def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
+    """Reload `server` with `model`'s weights as a trainer lays them over two meshes, neither the server's,
+    one of them the processes' devices in reverse; then with weights the first process alone holds, and return
+    whether each process refused those. One process reloads its own."""
+    import jax
+    import numpy as np
+    from model_support import initialized
+
+    from dew.inference.loading import place
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+
+    fresh = initialized(model, key=5)
+    if jax.process_count() == 1:
+        server.reload(fresh)
+        return False
+    with boxed(decoder_axes(model)):  # `place` takes its tree over, so each its own.
+        laid = [jax.tree.leaves(place(initialized(model, key=5), MeshSpec(fsdp=fsdp_size).build(order),
+                                      Layout(min_shard=1, tolerance=1.0)))
+                for order in (jax.devices(), jax.devices()[::-1])]
+    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), [
+        pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]))
+    # Every other leaf on its second device, so a packed leaf's parts lie apart.
+    left, own = initialized(model, key=7), jax.devices()[:2]
+    alone = [jax.make_array_from_callback(
+        leaf.shape, jax.sharding.make_single_device_sharding(own[index % 2]),
+        lambda part, leaf=leaf: np.asarray(leaf)[part], dtype=leaf.dtype)
+        for index, leaf in enumerate(jax.tree.leaves(left))]
+    try:
+        server.reload(jax.tree.unflatten(jax.tree.structure(left), alone))
+    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
+        return True
+    return False
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
@@ -35,7 +71,6 @@ def mode_pooled_server(args) -> dict:
     trainer lays over two meshes, neither its own, one of them the processes' devices in reverse, and once it
     `refused` weights the first process alone held. One process serves every prompt in both rounds."""
     import jax
-    import numpy as np
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from test_serving import hybrid_task
@@ -99,26 +134,7 @@ def mode_pooled_server(args) -> dict:
 
     found = {"drawn": served(server), "shared": server.prefix_hits}
     if args.interleaved:
-        fresh = initialized(bound.model, key=5)
-        if processes > 1:
-            with boxed(decoder_axes(bound.model)):  # `place` takes its tree over, so each its own.
-                laid = [jax.tree.leaves(place(initialized(bound.model, key=5), MeshSpec(
-                    fsdp=args.fsdp_size).build(order), Layout(min_shard=1, tolerance=1.0)))
-                    for order in (jax.devices(), jax.devices()[::-1])]
-            fresh = jax.tree.unflatten(jax.tree.structure(fresh), [
-                pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))])
-        server.reload(fresh)
-        # Weights the first process alone holds are refused on both, and the server serves on.
-        if processes > 1:
-            alone = jax.sharding.make_single_device_sharding(jax.devices()[0])
-            left = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-                leaf.shape, alone, lambda part: np.asarray(leaf)[part], dtype=leaf.dtype),
-                initialized(bound.model, key=7))
-            try:
-                server.reload(left)
-                found["refused"] = False
-            except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
-                found["refused"] = True
+        found["refused"] = reloaded_as_trained(server, bound.model, args.fsdp_size)
         found["reloaded"] = served(server)
     if args.store:
         assert isinstance(server.rows, PagedRows)

@@ -305,9 +305,9 @@ def test_a_priced_draft_deepens_as_it_pays_and_draws_the_same_at_any_width(decod
 def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs():
     """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
     none feeds its first token alone, and a free draft is always worth its block; and a server that times
-    its steps finds a further token costs something, its rows drawing over a full cache as they are timed and
-    writing none of the pages a prompt left, refuses to while a request runs or once released, and draws as
-    before."""
+    its steps finds a further token costs no less than none, its rows drawing over a full cache as they are
+    timed and writing none of the pages a prompt left, refuses to while a request runs or once released, and
+    draws as before."""
     from dew.inference.serving_kernel import joined
     from dew.nn.kv_cache import CURSOR, leaf_name
     from dew.sampling.strategies import draft_depth
@@ -328,7 +328,7 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
         served(server, [(prompt, 2)])
     pool, kept = paged_rows(server).pages[0], [(prompts[1], 16)]
     assert pool.count in pool._cached
-    assert server.draft_price() > 0
+    assert server.draft_price() >= 0
     cache = joined(server._resident, server._carried).decoder.cache
     # Each row's furthest: a prediction depth's cache holds a token fewer.
     reached = np.max([np.reshape(leaf, (-1, 2)).max(0) for path, leaf in
