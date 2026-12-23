@@ -602,15 +602,16 @@ def prefixed_fields(fields: Mapping[str, jax.Array | np.ndarray | Coordinates], 
 
 
 def text_preview[S](phase: str, setup: Callable[[], S | None],
-                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None]],
+                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None] | None],
                      decode: Callable[[list[int]], str] | None) -> TextSamples | None:
     """A text preview, on every process: agree on `setup`, generate from what
     it returns the rows, which of their slots are real (None for all), and the
     ids of the prompt they continue (None for none), gather them to process
     zero's host (`collective_host`, held by the first), and decode each row's
     real ids into `TextSamples` there. The other processes return None, as
-    every process does when `setup` returns None, which draws no preview.
-    Without `decode`, the artifact holds the ids alone."""
+    every process does when `setup` returns None, which draws no preview, or
+    `generate` (its programs compiled ahead, `options.collected`). Without
+    `decode`, the artifact holds the ids alone."""
     prepared = agreed(f"{phase} setup", setup)
     drawn = agreed(f"{phase} generation", lambda: None if prepared is None else generate(prepared))
     drawn = collective_host(drawn, phase=phase, held_by="first")
@@ -1040,11 +1041,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
         return (self._head_training_flops(model, lengths) if training
                 else self._head_forward_flops(model, lengths))
-
-    @staticmethod
-    def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:
-        return (model.training_flops(lengths)
-                if isinstance(model, CountedLogitsTraining) else 3.0 * counted_flops(model, lengths))
 
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
@@ -1678,8 +1674,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
             policy, prompt, max_new_tokens = prepared
             generated = policy(prompt, max_new_tokens, key=step.key)
-            if collected():
-                # Its programs compiled ahead of the evaluation that draws it (`collecting`), nothing drawn.
+            if collected():  # its programs compiled ahead of the evaluation that draws it, nothing drawn
                 return None
             tokens = np.asarray(generated.host().tokens)
             ids = np.asarray(prompt.tokens)

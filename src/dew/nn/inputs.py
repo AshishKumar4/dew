@@ -1344,7 +1344,15 @@ def host_rows(leaf: jax.typing.ArrayLike, rows: int | None) -> np.ndarray:
     return local_rows(leaf)[:rows]
 
 
-def request_key(key: int | jax.Array | jax.ShapeDtypeStruct | None) -> jax.Array:
+@overload
+def request_key(key: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+
+
+@overload
+def request_key(key: int | jax.Array | None) -> jax.Array: ...
+
+
+def request_key(key: int | jax.Array | jax.ShapeDtypeStruct | None) -> jax.Array | jax.ShapeDtypeStruct:
     """Normalize an integer seed or a single JAX key to one typed PRNG key. A seed's key under JAX's
     threefry implementation, the default, is its words as JAX derives them (`seeded_words`), wrapped
     on the host, so making it compiles no program: a run compiled ahead compiles none of its start on its
@@ -1353,7 +1361,7 @@ def request_key(key: int | jax.Array | jax.ShapeDtypeStruct | None) -> jax.Array
     if key is None or isinstance(key, bool):
         raise ValueError("key must be an integer seed or a single JAX PRNG key")
     if isinstance(key, jax.ShapeDtypeStruct):
-        if key.shape != () or not jax.dtypes.issubdtype(key.dtype, jax.dtypes.prng_key):
+        if key.shape != () or not jnp.issubdtype(key.dtype, jax.dtypes.prng_key):
             raise ValueError("key must be a single JAX PRNG key")
         return key
     if isinstance(key, (int, np.integer)):
@@ -1548,7 +1556,13 @@ class RowPlan:
 
         return jax.tree.map(put, tree)
 
-    def keys(self, key: jax.Array) -> jax.Array:
+    @overload
+    def keys(self, key: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+
+    @overload
+    def keys(self, key: jax.Array) -> jax.Array: ...
+
+    def keys(self, key: jax.Array | jax.ShapeDtypeStruct) -> jax.Array | jax.ShapeDtypeStruct:
         """Return one key per placed row, folded from `key` by global row index.
 
         A pool of processes therefore draws the same values as one process does
