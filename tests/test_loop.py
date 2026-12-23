@@ -910,6 +910,38 @@ def test_a_looped_mixture_replays_each_passs_own_routing(count):
         chosen(routed_experts=jnp.asarray(record[:, :, :layers]))
 
 
+def test_each_exits_coda_replays_its_own_routing():
+    """Where every pass exits through a routed coda (`Loop(exits=True)`), the record holds each exit's coda
+    its own entries after the later passes' blocks (`looping.routed_exit_offset`), the last pass's coda the
+    stack's own: each coda run chooses the experts of one of them, every one read once."""
+    from dew.batch import sown_calls
+    from dew.nn.backbones.layer_names import layer_index
+    from dew.nn.backbones.looping import routed_exit_offset, routed_layers
+    from dew.nn.moe import ROUTER_COLLECTION, ROUTER_INDICES
+
+    experts, loop = 4, Loop(3, layers=(1, 3), step_norm=False, exits=True)
+    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=experts, top_k=2), dtype='float32')
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+    def codas(**replay) -> list[np.ndarray]:
+        _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION, 'exits'], **replay)
+        return [np.asarray(indices).reshape(*ids.shape, 2)
+                for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES)
+                if next(index for index in map(layer_index, path) if index is not None) == 3]
+
+    base = codas()[0]
+    slots = [routed_exit_offset(loop, 4, of) for of in range(loop.steps - 1)] + [3]
+    record = np.zeros((*ids.shape, routed_layers(loop, 4), 2), np.int32)
+    for shift, slot in enumerate(slots):
+        record[:, :, slot] = (base + shift + 1) % experts
+    unread = [record[:, :, slot] for slot in slots]
+    for chosen in codas(routed_experts=jnp.asarray(record)):
+        held = next(at for at, slot in enumerate(unread) if np.array_equal(slot, chosen))
+        unread.pop(held)
+    assert not unread
+
+
 def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
     """Under a capture of each module's call (`capture_intermediates`) a count of passes given per call
     captures each call its passes make, in their order, as the loop it stands for does. A cut count's are
