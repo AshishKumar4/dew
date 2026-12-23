@@ -14,6 +14,7 @@ from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
 
 from dew import _cache
+from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -55,6 +56,25 @@ def step_rest(server: Server) -> tuple:
     """What a server's step takes past its weights and state."""
     held = server.programs
     return held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
+
+
+def admitting_compiled(server: Server, target: str, **named: str) -> jax.stages.Compiled:
+    """`server`'s step that admits a prompt piece of up to 128 tokens, compiled for `target` with the kernels
+    `named` for its ops."""
+    mesh, _, placed = on_gpus(target)
+    variables, model, rest = placed(server.variables), server.model, step_rest(server)
+    shapes = placed(serving_kernel.joined(server._resident, server._carried))
+    with compiling_for(target, mesh), generation.chosen(**named):
+        formats, _ = serving_kernel.resident_formats(
+            model, variables, server.pad_id, server.rows.placement, 1, shapes,
+            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
+            server.sizes.whole]})[0]
+        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+            model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
+            placed(call.admission), *rest))
+    return compiled
 
 
 def assert_reads_settled_weights(program, arguments) -> None:
@@ -114,21 +134,8 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     products' halves read (row 19742: at the widest, Mosaic's layout inference found none)."""
     server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
                          admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
-    mesh, _, placed = on_gpus(target)
-    variables, model, rest = placed(server.variables), server.model, step_rest(server)
-    shapes = placed(serving_kernel.joined(server._resident, server._carried))
-    with compiling_for(target, mesh):
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, server.rows.placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
-            server.sizes.whole]})[0]
-        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
-            model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
-            placed(call.admission), *rest))
     # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
-    (module,) = hlo.compiled_modules(compiled)
+    (module,) = hlo.compiled_modules(admitting_compiled(server, target))
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
@@ -145,22 +152,21 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    mesh, _, placed = on_gpus("sm80")
-    variables, model, rest = placed(server.variables), server.model, step_rest(server)
-    shapes = placed(serving_kernel.joined(server._resident, server._carried))
-    with compiling_for("sm80", mesh):
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, server.rows.placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
-            server.sizes.whole]})[0]
-        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
-            model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
-            placed(call.admission), *rest))
-    (module,) = hlo.compiled_modules(compiled)
+    (module,) = hlo.compiled_modules(admitting_compiled(server, "sm80"))
     assert any((each.custom_call_target or "").startswith("mosaic_gpu")
                for each in hlo.instructions(module))
+
+
+@pytest.mark.skipif(not composites.rime_composites_supported(),
+                    reason="this JAX build lowers no composite to Rime's native kernels")
+def test_a_server_named_on_rimes_gemms_admits_over_its_weights_as_stored():
+    """A bf16 server's admitting step compiled for a B300 under `grouped_matmul="rime"`: its dense products
+    run on Rime's GEMMs over the weights as they are stored, which a server lays out for no kernel."""
+    from dew.nn.kernels.templates.assembled import binaries
+
+    server = bf16_server(wide_decoder(emb_features=1024, mlp_features=1024), 4, capacity=256, admission=1)
+    ran = binaries(admitting_compiled(server, "sm103", grouped_matmul="rime"))
+    assert [each for each in ran if each.kind == "rime"], ran
 
 
 @pytest.mark.parametrize("dtype, layout", [

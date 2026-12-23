@@ -644,6 +644,7 @@ INKLING2 = DecoderFamily(
     routes=_ROUTES,
     prepare=_RESTACKED.prepare,
     unprepare=_RESTACKED.unprepare,
+    restacked=_RESTACKED,
     holds_extensions=True,
     packed=_PACKED,
     sidecars=lambda config: {'mtp.safetensors': DRAFT} if config.get('mtp_config') else {},

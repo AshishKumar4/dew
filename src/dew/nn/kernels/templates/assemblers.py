@@ -97,7 +97,7 @@ def nvjitlink_libraries() -> list[str] | None:
                                 check=True).stdout
     except (OSError, subprocess.SubprocessError) as error:
         _log.info("the linker cache cannot be listed (%s %s): no Triton launch's verdict is stored", ldconfig,
-                  error)
+                  str(error))
         return None
     # The loader splits LD_LIBRARY_PATH at ':' and ';', an empty entry the working directory; one it
     # expands (`$ORIGIN`, `$LIB`, `$PLATFORM`) is no directory this reads: the inventory unknown.
@@ -126,7 +126,7 @@ def ptxas_identity(ptxas: Path) -> PtxasIdentity | None:
     try:
         ran = subprocess.run([ptxas, "--version"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
-        _log.warning("certification stores no verdict: %s --version did not run: %s", ptxas, error)
+        _log.warning("certification stores no verdict: %s --version did not run: %s", ptxas, str(error))
         return None
     if ran.returncode or not (lines := ran.stdout.strip().splitlines()):
         _log.warning("certification stores no verdict: %s --version exited %d stating no build: %s", ptxas,

@@ -88,6 +88,7 @@ from dew.nn.protocols import Layered, Looped
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling.decoding import Finishing, LogitsTransform
 from dew.sampling.guided import Grammar
+from dew.telemetry.records import traceback_text
 from dew.telemetry.room import stated
 
 _log = logging.getLogger(__name__)
@@ -725,9 +726,9 @@ class Programs:
 
         _, compiled = compiled_behind(self.context, compiling, name="serving-pool-ahead",
                                       stream=self._stream)
-        compiled.add_done_callback(lambda ended: ended.exception() is None or _log.warning(
+        compiled.add_done_callback(lambda ended: (failed := ended.exception()) is None or _log.warning(
             "a server's pool of %d pages a group did not compile behind its steps; its rows draw on in the "
-            "pool it has", part, exc_info=ended.exception()))
+            "pool it has\n%s", part, traceback_text(failed)))
         self.ahead = part, compiled
 
     def call_ahead(self, said: Sequence[Mapping], admitted: AdmittedSize | None,
@@ -766,9 +767,9 @@ class Programs:
 
         _, compiled = compiled_behind(self.context, compiling, name="serving-call-ahead",
                                       stream=None if self._stream is None else f"{self._stream}/call")
-        compiled.add_done_callback(lambda ended: ended.exception() is None or _log.warning(
-            "a server's step %s did not compile behind its steps, which read and run more", chosen,
-            exc_info=ended.exception()))
+        compiled.add_done_callback(lambda ended: (failed := ended.exception()) is None or _log.warning(
+            "a server's step %s did not compile behind its steps, which read and run more\n%s", chosen,
+            traceback_text(failed)))
         self.behind = chosen, compiled
 
     def judged(self, sizes: Iterable[AdmittedSize]) -> None:

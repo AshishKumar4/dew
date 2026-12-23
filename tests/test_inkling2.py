@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import allocated_cache, attending, steps_from
+from model_support import allocated_cache, attending, float64_twin, steps_from
 from reference_error import assert_as_exact, declared_seeds, dew_path, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
@@ -194,6 +194,130 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
         assert codec is not None and codec.names(held) == tuple(named)
         for name in named:
             np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
+
+
+@pytest.mark.parametrize('spellings', [('model.llm.',), ('llm.',), ('model.llm.', 'llm.')],
+                         ids=['prefixed', 'unprefixed', 'both'])
+def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spellings):
+    """Inkling 2's NVFP4 expert banks loaded packed (`packed_weights=True`, `codecs._inkling2_as_nvfp4`),
+    no float32 decode of their bytes: the fused `w13_weight` bound to its two kernels along strided output
+    columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
+    holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
+    release exported byte for byte; its logits the dense load's against float64 truth; scales of other
+    blocks than its codes refused. Beside a vision tower (a media wrapper, which reads its decoder spelled
+    either way), a release spelling its decoder `llm.*`, or storing both spellings together, loads and
+    exports packed alike under its own names, each bank bound once."""
+    import ml_dtypes
+    from flax.traverse_util import flatten_dict
+
+    from dew.interop.codecs import _inkling2_as_nvfp4
+    from dew.interop.sources import load_shards
+    from dew.nn.kernels import formats
+    from dew.quantization import QUANTIZATION, packed_values
+
+    directory = FIXTURES / 'inkling2-tiny-nvfp4'
+    if spellings != ('model.llm.',):
+        directory = _nvfp4_release(tmp_path / 'release', {
+            spelled: tensor for name, tensor in load_shards(directory).items()
+            for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
+                            if name.startswith('model.llm.') else [name])})
+    abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
+    dense = Pretrained.load(directory, dtype='bfloat16', packed_weights=False)
+    packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+
+    def banks(loaded):
+        flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
+                            is_leaf=lambda _, leaf: isinstance(leaf, formats.NvFp4))
+        return {path: leaf for path, leaf in flat.items() if isinstance(leaf, formats.NvFp4)}
+
+    held, shapes = banks(packed), banks(abstract)
+    # Each bank bound once, however many spellings store it: the interleaved `w13_weight` as its two
+    # kernels, `w2_weight` as one.
+    nvfp4 = [name.removesuffix('_amax') for name in load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+             if name.endswith('_weight_amax')]
+    assert len(held) == sum(2 if name.endswith('w13_weight') else 1 for name in nvfp4) > 0
+    assert set(shapes) == set(held)
+    assert not set(held) & set(flatten_dict(dict(packed.variables['params'])))
+    dense_params = flatten_dict(dict(dense.variables['params']))
+    for path, bank in held.items():
+        assert tuple(shapes[path].shape) == tuple(bank.shape)
+        np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
+                                      np.asarray(dense_params[path], np.float32).view(np.uint32))
+    exported = packed.export()
+    for name, stored in load_shards(directory).items():
+        np.testing.assert_array_equal(np.asarray(exported[name]).view(np.uint8),
+                                      np.asarray(stored).view(np.uint8), err_msg=name)
+    wrong_blocks = {'k': np.zeros((8, 64, 32), np.uint8),
+                    'k_scale': np.ones((1, 64, 4), ml_dtypes.float8_e4m3fn),
+                    'k_amax': np.ones((8,), np.float32),
+                    'k_outer_scale_denominator': np.ones((8,), np.float32)}
+    with pytest.raises(ValueError):
+        _inkling2_as_nvfp4(wrong_blocks, 'k')
+    wide = float64_twin(dense.model)
+    widened_variables = widened(dense.variables)
+
+    def tokens(seed):
+        return (jnp.asarray(np.random.default_rng(seed).integers(0, 64, (2, 8)), jnp.int32),)
+
+    assert_as_exact(jax.jit(lambda ids: packed.model.apply(packed.variables, ids, train=False)),
+                    jax.jit(lambda ids: dense.model.apply(dense.variables, ids, train=False)), tokens,
+                    'packed NVFP4 Inkling 2', seeds=8,
+                    truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
+
+
+def _nvfp4_release(directory: Path, tensors):
+    """inkling2-tiny-nvfp4's decoder as `tensors` hold it beside inkling2-vision-tiny's tower (the same
+    decoder's), one release, saved at `directory`: a media wrapper, whose decoder its load reads spelled
+    `model.llm.*` or `llm.*`."""
+    from safetensors.numpy import save_file
+
+    from dew.interop.sources import load_shards
+
+    vision = FIXTURES / 'inkling2-vision-tiny'
+    quantization = json.loads((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())
+    config = {**json.loads((vision / 'config.json').read_text()),
+              'quantization_config': quantization['quantization_config']}
+    tower = {name: tensor for name, tensor in load_shards(vision).items() if name.startswith('model.visual.')}
+    directory.mkdir()
+    (directory / 'config.json').write_text(json.dumps(config))
+    save_file({name: np.asarray(tensor) for name, tensor in {**tensors, **tower}.items()},
+              str(directory / 'model.safetensors'))
+    return directory
+
+
+@pytest.mark.parametrize('factors', ['stored', 'one_row'])
+@pytest.mark.parametrize('agrees', [True, False], ids=['equal', 'different'])
+def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, agrees, factors):
+    """A release storing an NVFP4 bank beside a dense spelling of it (its `llm.*` alias decoded, which a
+    wrapper reads as the same weight) loads packed where the two hold equal values, the bank bound in the
+    dense leaf's place, and is refused where they differ: the alias is checked on the source's values, an
+    expert at a time, before the bank takes its place (`quantized_weights.source_aliases`); its experts'
+    factors stored as the fixture stores them or as one row `[1, experts]` over a scalar denominator."""
+    from dew.interop import codecs
+    from dew.interop.sources import load_shards
+    from dew.quantization import QUANTIZATION
+
+    tensors = dict(load_shards(FIXTURES / 'inkling2-tiny-nvfp4'))
+    bank = next(name.removesuffix('_amax') for name in tensors if name.endswith('w2_weight_amax'))
+    if factors == 'one_row':
+        tensors[bank + '_amax'] = np.asarray(tensors[bank + '_amax']).reshape(1, -1)
+        tensors[bank + '_outer_scale_denominator'] = np.asarray(
+            tensors[bank + '_outer_scale_denominator']).reshape(())
+        assert tensors[bank + '_amax'].size > 1
+    dense = np.array(codecs.inkling2_experts().decode(tensors, bank), np.float32)
+    if not agrees:
+        dense.flat[0] += 1.0
+    alias = 'llm.' + bank.removeprefix('model.llm.')
+    directory = _nvfp4_release(tmp_path / 'aliased', {**tensors, alias: dense})
+    if not agrees:
+        with pytest.raises(ValueError):
+            Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+        return
+    packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+    reference = Pretrained.load(_nvfp4_release(tmp_path / 'alone', tensors), dtype='bfloat16',
+                                packed_weights=True)
+    assert (jax.tree.structure(dict(packed.variables[QUANTIZATION]))
+            == jax.tree.structure(dict(reference.variables[QUANTIZATION])))
 
 
 def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):

@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Container, Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -153,17 +153,28 @@ def test_name(node: str) -> str:
     return node.partition("::")[2].split("[")[0].replace("::", ".")
 
 
-def arm_id(arm: ast.expr) -> str | None:
-    """The id pytest gives `arm` of a parametrize list, where the source states it: its own, or that of its
-    constants; None for one of values the plan does not evaluate."""
-    values = arm.elts if isinstance(arm, (ast.List, ast.Tuple)) else [arm]
-    if isinstance(arm, ast.Call) and ast.unparse(arm.func) == "pytest.param":
-        own = next((keyword.value for keyword in arm.keywords if keyword.arg == "id"), None)
-        if own is not None:
-            return own.value if isinstance(own, ast.Constant) and isinstance(own.value, str) else None
-        values = arm.args
-    stated = [str(value.value) for value in values if isinstance(value, ast.Constant)]
-    return "-".join(stated) if len(stated) == len(values) else None
+def arm_ids(parametrized: ast.Call, arms: Sequence[ast.expr]) -> list[str | None] | None:
+    """The id pytest gives each of `arms`, the values of decorator `parametrized`, where the source states it:
+    its own, else its place's in the decorator's `ids`, else that of its constants; None for one of values the
+    plan does not evaluate, and for all where `ids` is no literal list."""
+    ids = next((keyword.value for keyword in parametrized.keywords if keyword.arg == "ids"),
+               parametrized.args[3] if len(parametrized.args) > 3 else ast.Constant(None))
+    if isinstance(ids, ast.Constant) and ids.value is None:
+        ids = ast.List([])
+    if not isinstance(ids, (ast.List, ast.Tuple)) or not all(
+            isinstance(each, ast.Constant) for each in ids.elts):
+        return None
+    found = []
+    for at, arm in enumerate(arms):
+        values, names = arm.elts if isinstance(arm, (ast.List, ast.Tuple)) else [arm], ids.elts[at:at + 1]
+        if isinstance(arm, ast.Call) and ast.unparse(arm.func) == "pytest.param":
+            values, names = arm.args, [*(each.value for each in arm.keywords if each.arg == "id"), *names]
+        named = next((each for each in names
+                      if not isinstance(each, ast.Constant) or each.value is not None), None)
+        stated = [str(each.value) if isinstance(each, ast.Constant) else None
+                  for each in (values if named is None else [named])]
+        found.append(None if None in stated else "-".join(map(str, stated)))
+    return found
 
 
 def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int], int]]:
@@ -171,7 +182,7 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
     its mark's kind of `SHARDS`, its literal counts and the line that holds it: a test's own decorator, or a
     parameter's of the test's one literal parametrize list, `pytest.param(..., id="<id>", marks=...)`, its
     site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site of its own seeds), under an
-    id no other of the list has, marked or not (`arm_id`), as pytest numbers the alike; or an entry of the
+    id no other of the list has, marked or not (`arm_ids`), as pytest numbers the alike; or an entry of the
     file's module-level literal `CHECK1_SHARDS` (`declared`), whose generated cells its code marks from it
     (row 6444). A mark written otherwise would set its site aside from its file's tasks and plan none of its
     own, so nothing would run it: its file is refused, by the lines that hold it. None for a source that does
@@ -210,14 +221,14 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
         given = parametrized[0].args[1] if len(parametrized[0].args) > 1 else next(
             (keyword.value for keyword in parametrized[0].keywords if keyword.arg == "argvalues"), None)
         arms = given.elts if isinstance(given, (ast.List, ast.Tuple)) else ()
-        ids = [arm_id(arm) for arm in arms]
-        for value in arms:
+        ids = arm_ids(parametrized[0], arms)
+        for value in arms if ids is not None else ():
             if not (isinstance(value, ast.Call) and ast.unparse(value.func) == "pytest.param"):
                 continue
             keywords = {keyword.arg: keyword.value for keyword in value.keywords}
             named, marks = keywords.get("id"), keywords.get("marks")
             if not (isinstance(named, ast.Constant) and isinstance(named.value, str)
-                    and PARAM_ID.fullmatch(named.value) and ids.count(named.value) == 1):
+                    and PARAM_ID.fullmatch(named.value) and ids and ids.count(named.value) == 1):
                 continue
             for mark in marks.elts if isinstance(marks, (ast.List, ast.Tuple)) else [marks]:
                 if isinstance(mark, ast.Call) and test not in found:

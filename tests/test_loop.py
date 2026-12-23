@@ -1496,16 +1496,21 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     """A kernel traced inside a loop's pass, or one the loop recomputes (`spanned.recomputed_pass`), prices
     under the step's portable context (`options.price_context`), the pass's own setting in its trace's key
     (`_cache.outside_pricing`): the setting no price reads made the context no price's (None), so no
-    lowering of a looped step's kernels was kept or reused (row 17007)."""
+    lowering of a looped step's kernels was kept or reused (row 17007). So does one traced within a recipe
+    map's stated row split (`projections.rows_split_over`), whichever axes split the rows: a kernel lowered
+    under one split is the one kept for another (row 19647)."""
     from dew import _records
     from dew.nn.backbones.decoder_stages import LOOPED
     from dew.nn.backbones.spanned import recomputed_pass
-    from dew.nn.kernels import options
+    from dew.nn.kernels import options, projections
 
     priced = []
 
     def body(module, x):
         priced.append(options.price_context())
+        for axes in (("data",), ("expert", "data")):
+            with projections.rows_split_over(axes):
+                priced.append(options.price_context())
         return module.dense(x)
 
     class Pass(nn.Module):

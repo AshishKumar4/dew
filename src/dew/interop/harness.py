@@ -411,7 +411,7 @@ class HarnessSource:
                 try:
                     self._gateway.forget(session)
                 except httpx.HTTPError as error:
-                    _logger.warning("could not delete gateway session %s: %s", session, error)
+                    _logger.warning("could not delete gateway session %s: %s", session, str(error))
             future.set_result(verdict)
         except INFRASTRUCTURE as error:
             # The trial's own boundary failed (a missing executable or working directory, a pipe the

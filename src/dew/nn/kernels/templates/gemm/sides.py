@@ -66,11 +66,17 @@ def split(sides: tuple[Side, ...], hook: str,
 def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
     value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
-    as the tuple of its entries its hook takes (`axes.entries`), every other operand as it is: what the
-    hook's derivatives differentiate too, each entry's cotangent its slice's."""
+    as the tuple of its entries its hook takes (`axes.entries`), a block of the depth
+    (`axes.depth_blocks`) repeated over its depths, every other operand as it is: what the hook's
+    derivatives differentiate too, each entry's cotangent its slice's."""
     read = []
     for array, axes in zip(arrays, axes_of, strict=True):
-        if RUNS in axes:
+        spans = enumerate(map(side_axes_of.blocks_of, axes))
+        blocked = [(at, span) for at, span in spans if span is not None]
+        if blocked:
+            at, span = blocked[0]
+            read.append(jnp.repeat(array, span, axis=at))
+        elif RUNS in axes:
             at = axes.index(RUNS)
             read.extend(jax.lax.index_in_dim(array, run, at, keepdims=False)
                         for run in range(array.shape[at]))
