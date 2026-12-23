@@ -259,7 +259,8 @@ def _mx_rows_operand(x: jax.Array | MxFp8, *, tiled: bool) -> MxFp8:
     return x
 
 
-_SPLIT: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("rows_split", default=())
+_SPLIT: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
+    contextvars.ContextVar("rows_split", default=()))
 
 
 @contextlib.contextmanager
