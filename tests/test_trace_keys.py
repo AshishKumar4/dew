@@ -12,49 +12,15 @@ from model_support import attending
 from objective_cases import cases
 from objective_data import corpus_windows
 
-from dew.data.text import ByteTokenizer
-from dew.decision import DecisionObjective, Specials
-from dew.decision.layout import SegmentLayout
-from dew.diffusion.discrete import MDLM
 from dew.nn.backbones import CausalTransformer
 from dew.objectives.base import Objective, frozen_value, stated_trace
-from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.lm.objective import LMObjective
-from dew.objectives.rl.grpo import GRPOObjective
-from dew.objectives.rl.preference import DPOObjective
 from dew.optim import Adam
 
 
 def tiny(**fields) -> CausalTransformer:
     return CausalTransformer(**{"vocab_size": 8, "emb_features": 16, "num_layers": 1, "num_heads": 2,
                                 "max_seq_len": 8, **fields})
-
-
-def deciding(**settings) -> DecisionObjective:
-    """A decision objective over a tiny backbone, its rows a state first, read by bytes."""
-    backbone = CausalTransformer(vocab_size=256, emb_features=16, num_layers=1, num_heads=2, max_seq_len=96)
-    specials = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
-    layout = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)
-    tokenizer = ByteTokenizer()
-    return DecisionObjective(backbone, tokenizer=tokenizer, specials=specials, layout=layout, **settings)
-
-
-BUILT = {
-    # A decision objective's segments its loss reads as the windows it packs (`bounds`), never by name.
-    "decision": (deciding, {"label_smoothing": 0.1}),
-    "decision segments": (deciding, {"segments": 2}),
-    # Its model's reading of a row's context, its one setting beside the modules a key holds.
-    "decision context": (deciding, {"context_encoder": "backbone"}),
-    "lm": (lambda **settings: LMObjective(tiny(), 8, **settings), {"z_loss": 1e-4}),
-    "dpo": (lambda **settings: DPOObjective(tiny(), 8, **settings), {"beta": 0.5}),
-    "dpo pairs": (lambda **settings: DPOObjective(tiny(), 8, **settings), {"pairs": 2}),
-    "dpo segments": (lambda **settings: DPOObjective(tiny(), 8, **settings), {"segments": 1}),
-    "grpo": (lambda **settings: GRPOObjective(tiny(), 8, **settings), {"beta": 0.5}),
-    "masked": (lambda **settings: MaskedDiffusionObjective(tiny(causal=False), MDLM(mask_id=7)(), 8,
-                                                           **settings), {"steps": 3}),
-    "masked chunks": (lambda **settings: MaskedDiffusionObjective(tiny(causal=False), MDLM(mask_id=7)(), 8,
-                                                                  **settings), {"head_chunks": 2}),
-}
 
 
 RUN_KINDS = ("lm", "decision", "jepa", "diffusion")
@@ -106,13 +72,6 @@ def built_objectives(tmp_path_factory):
              "world tokenizer": functools.partial(world, "tokenizer")}
     windows = corpus_windows(tmp_path_factory.mktemp("corpus"))
     return {**cases(windows), **{f"run {kind}": functools.partial(run, kind) for kind in RUN_KINDS}, **keyed}
-
-
-@dataclasses.dataclass(frozen=True)
-class Other:
-    """A value no objective's setting holds."""
-
-    name: str
 
 
 KEYLESS: frozenset[str] = frozenset()

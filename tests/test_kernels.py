@@ -120,11 +120,6 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
                      keep=kept(tokens, tokens, causal=True, segment_ids=own["segment_ids"]))
 
 
-SHARDED_SEEDS = 8
-"""The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
-`seeds_for`: the fewest for which one device compared with itself resolves the factor."""
-
-
 @pytest.mark.parametrize("implementation", ["cudnn", "flash"])
 def a_fused_kernel_takes_forward_mode_through_the_reference(implementation, without_deterministic_ops):
     """A fused kernel defines only its reverse-mode derivative, so a JVP

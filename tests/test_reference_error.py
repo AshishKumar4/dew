@@ -608,22 +608,6 @@ def test_a_row_of_float64_zero_is_judged_over_the_runs_seeds():
 
 
 
-def _bits(value):
-    """`value` held to its bits: an array's or a float's dtype, shape and bytes (a NaN's and a zero's sign
-    included), a summary's field by field, a tuple's item by item."""
-    import dataclasses
-
-    if dataclasses.is_dataclass(value):
-        return [(field.name, _bits(getattr(value, field.name))) for field in dataclasses.fields(value)]
-    if isinstance(value, (tuple, list)):
-        return [_bits(item) for item in value]
-    if value is None or isinstance(value, (bool, str)):
-        return value
-    array = np.asarray(value)
-    return array.dtype.str, array.shape, array.tobytes()
-
-
-
 def rounding_apart(seed):
     """A draw whose two arms round apart, as two programs under fp32 sums do (ledger 2469): a value, its
     scale (lognormal, sigma 3, as a draw's conditioning sets it) and each arm's own rounding's size on it

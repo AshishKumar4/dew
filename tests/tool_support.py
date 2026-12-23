@@ -12,7 +12,6 @@ from pathlib import Path
 from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = REPO_ROOT / "tests" / "fixtures"
 loaded: Callable[[str, Path | str], ModuleType] = runpy.run_path(
     str(REPO_ROOT / "tools" / "reference_source.py"))["loaded"]
 """tools/reference_source.py's file-as-module loader, which `load` uses, taken by its path: test workers

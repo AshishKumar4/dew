@@ -8,30 +8,8 @@ answer at its last token, and its state cut only where its segments say."""
 import json
 from pathlib import Path
 
-import pytest
 
 from dew.data.text import HFTokenizer, least_tokens
-from dew.decision import Choice
-from dew.decision.layout import Specials
-from dew.decision.slot_source import SlotSource
-
-QWEN = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
-"""Qwen3.5's ChatML template, with its thinking switch, over a tiny vocabulary of bytes and Qwen's
-special tokens: no merges, so its ids are the text's bytes and the template's own tokens."""
-LAYA = Path(__file__).parent / "fixtures" / "laya" / "tiny" / "tokenizer"
-"""Laya's tiny BPE tokenizer, which merges."""
-
-release = SlotSource.layout
-
-
-SPECIALS = Specials(begin=None, separator=0, marker=1, marker_text="\x01", pad=0)
-STATE = "I was charged twice this month, please refund one of them."
-TEAM = Choice("Which team should handle this?", {"billing": "Charges, refunds, invoices",
-                                                  "technical": "App or site faults",
-                                                  "fraud": "Suspected unauthorised use"})
-@pytest.fixture(scope="module")
-def qwen() -> HFTokenizer:
-    return HFTokenizer(str(QWEN), local_files_only=True)
 
 
 _BLOCK = "\u2580"

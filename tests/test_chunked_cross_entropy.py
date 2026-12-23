@@ -25,7 +25,6 @@ import numpy as np
 import optax
 import pytest
 from arm_store import ShapedAlike
-from confident_support import log_softmax
 from reference_error import as_given, assert_as_exact, with_gradients
 from residual_orders import order
 from sharded import collectives
@@ -468,12 +467,6 @@ def a_gemma_sized_vocabulary_is_as_exact_as_the_whole_logits(softcap):
                     jax.jit(each(pulled(scored(None), has_aux=True))),
                     ShapedAlike(with_cotangent(draw, scored(None), has_aux=True)),
                     f"{softcap} gemma vocabulary", seeds=SEEDS["gemma"])
-
-
-@as_given
-def softmax(rows: np.ndarray) -> np.ndarray:
-    """NumPy's softmax over the last axis, in the rows' own dtype (`log_softmax`)."""
-    return np.exp(log_softmax(rows))
 
 
 @pytest.mark.parametrize("tile", [None, (512, 1024)], ids=["whole", "tiled"])

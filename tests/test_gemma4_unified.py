@@ -2,7 +2,6 @@
 
 import copy
 import functools
-import shutil
 from pathlib import Path
 
 import jax
@@ -22,11 +21,7 @@ from reference_error import (
     widened,
     windows,
 )
-from transformers import (
-    AutoModelForImageTextToText,
-    Gemma4UnifiedConfig,
-    Gemma4UnifiedForConditionalGeneration,
-)
+from transformers import AutoModelForImageTextToText, Gemma4UnifiedForConditionalGeneration
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
 from _dew_torch.precision import float64
@@ -52,59 +47,6 @@ def source_pair(directory, dtype="float32"):
 @attending("reference")
 def source():
     return source_pair(FIXTURE)
-
-
-def forward_functions(source):
-    native, reference, truth = source
-    ours = rows_forward(native)
-
-    def theirs(model, inputs, *, wide=False):
-        device = next(model.parameters()).device
-        tensors = {name: torch.from_numpy(np.asarray(value).copy()).to(device)
-                   for name, value in inputs.items()}
-        if wide:
-            tensors = {name: value.double() if value.is_floating_point() else value
-                       for name, value in tensors.items()}
-        with torch.no_grad():
-            return {f"row{row}": model(**single, use_cache=False).logits.to(
-                torch.float64 if wide else torch.float32).cpu().numpy()
-                    for row, single in enumerate(_row_slices(tensors, model))}
-
-    @as_given
-    def oracle(inputs):
-        with float64():
-            return theirs(truth, inputs, wide=True)
-
-    return ours, as_given(lambda inputs: theirs(reference, inputs)), oracle
-
-
-def rows_forward(native, wide: bool = False):
-    """Dew's forward of a draw's rows, each on its own valid length (read from its mask on the host), run as
-    given; `wide`, its float64 twin over its variables widened (`float64_twin`, Dew's own float64 path),
-    stating the program each row runs (`as_given`'s `programs`), which a recorded truth's roundings are
-    counted over."""
-    @functools.cache
-    def built():
-        # Under float64, at its first call, where `wide` (float64_held's arrays are float64 there).
-        if not wide:
-            return native.model, native.variables
-        return float64_twin(native.model), float64_held(native.variables)
-
-    @jax.jit
-    def forward(model_variables, batch):
-        return built()[0].apply(model_variables, batch.tokens, **batch.kwargs())
-
-    def rows(inputs):
-        batch = native.processor.from_hf(inputs)
-        for row, mask in enumerate(inputs["attention_mask"]):
-            single = batch.take_rows(jnp.asarray([row])).slice_tokens(0, int(np.sum(mask)))
-            yield forward, (built()[1], widened(single) if wide else single)
-
-    def run(inputs):
-        with jax.enable_x64(new_val=wide):
-            return {f"row{row}": program(*held) for row, (program, held) in enumerate(rows(inputs))}
-
-    return as_given(run, programs=rows if wide else None)
 
 
 AUDIO_FRAMES = 16
@@ -391,58 +333,3 @@ def test_unified_runtime_observations_follow_the_reference(source, site, functio
                                                         truth_fn=cached_run(source[0], wide=True))
     assert_as_exact(as_given(lambda index, inputs: ours(inputs)), reference, recorded_draw,
                     f"Gemma4 Unified {site}", seeds=seeds, truth_fn=truth)
-
-
-def optional_source(source, directory, media):
-    original = source[1]
-    config = copy.deepcopy(original.config)
-    if media != "vision":
-        config.vision_config = None
-    if media != "audio":
-        config.audio_config = None
-    reference = Gemma4UnifiedForConditionalGeneration(config).float().eval()
-    names = reference.state_dict().keys()
-    reference.load_state_dict({name: value for name, value in original.state_dict().items() if name in names},
-                               strict=True)
-    reference.save_pretrained(directory, safe_serialization=True)
-    reference.config.to_json_file(directory / "config.json", use_diff=False)
-    for name in ("processor_config.json", "tokenizer_config.json", "tokenizer.json"):
-        shutil.copyfile(FIXTURE / name, directory / name)
-
-    def draw(seed):
-        values = unified_draw(original.config, seed)
-        if config.vision_config is None:
-            vision = (values["input_ids"] == config.image_token_id) | (
-                values["input_ids"] == config.video_token_id)
-            values["input_ids"][vision] = 7
-            values["mm_token_type_ids"][vision] = 0
-            for name in ("pixel_values", "image_position_ids", "pixel_values_videos", "video_position_ids"):
-                del values[name]
-        if config.audio_config is None:
-            audio = values["input_ids"] == config.audio_token_id
-            values["input_ids"][audio] = 7
-            values["mm_token_type_ids"][audio] = 0
-            del values["input_features"], values["input_features_mask"]
-        return values
-
-    return source_pair(directory), draw
-
-
-def equal_geometry_source(source, directory):
-    from dew.interop.verify import scatter_weights
-
-    config = source[1].config.to_dict()
-    config["text_config"].update(global_head_dim=8, num_global_key_value_heads=2, per_layer_config={})
-    config = Gemma4UnifiedConfig.from_dict(config)
-    config._attn_implementation = "eager"
-    torch.manual_seed(502)
-    reference = Gemma4UnifiedForConditionalGeneration(config).float().eval()
-    scatter_weights(reference)
-    reference.save_pretrained(directory, safe_serialization=True)
-    # Preserve the explicitly empty per-layer geometry instead of reconstructing default global heads.
-    reference.config.to_json_file(directory / "config.json", use_diff=False)
-    for name in ("processor_config.json", "tokenizer_config.json", "tokenizer.json"):
-        shutil.copyfile(FIXTURE / name, directory / name)
-    return source_pair(directory), lambda seed: unified_draw(config, seed)
-
-

@@ -156,12 +156,6 @@ def truncated(value, fmt: Format) -> np.ndarray:
     return _quantized(value, fmt, 0.0)
 
 
-def exact_fma(a, b, c, fmt: Format) -> np.ndarray:
-    """RN(a·b + c) in `fmt`, one rounding: the exact product, then TwoSum with c."""
-    return rounded(*two_sum(np.asarray(a, np.float64) * np.asarray(b, np.float64), np.asarray(c, np.float64)),
-                   fmt)
-
-
 def exact_cast(value, fmt: Format) -> np.ndarray:
     """RN of an exact value (float64, fp32 or bf16) in `fmt`."""
     value = np.asarray(value, np.float64)
@@ -266,13 +260,6 @@ def mismatches(native, oracle, fmt: Format) -> np.ndarray:
     bits = np.uint32 if fmt.name == "float32" else np.uint16
     return (native.view(bits) != oracle.view(bits)) | np.isnan(native.astype(np.float64)) | np.isnan(
         oracle.astype(np.float64))
-
-
-def _decided(low: np.ndarray, high: np.ndarray, fmt: Format) -> tuple[np.ndarray, np.ndarray]:
-    """RN in `fmt` of each end of an enclosure of the exact value, and where the ends agree, so the
-    rounding of every value between them is that one (round to nearest is monotone)."""
-    lower, upper = exact_cast(low, fmt), exact_cast(high, fmt)
-    return lower, (lower == upper) | (np.isnan(lower) & np.isnan(upper))
 
 
 @contextlib.contextmanager

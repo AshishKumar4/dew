@@ -7,7 +7,6 @@ that is a bucket URI is referenced, not uploaded, with the run spec beside it.
 """
 
 import shutil
-import sys
 import types
 from pathlib import Path
 
@@ -57,23 +56,6 @@ class TrackedRun(Run):
         self.exit_codes.append(exit_code)
 
 
-class Artifact:
-    """wandb's artifact, reduced to what publish does to one."""
-
-    def __init__(self, name, type):
-        self.name, self.type = name, type
-        self.dirs, self.files, self.references = [], [], []
-
-    def add_dir(self, directory, name=None):
-        self.dirs.append((directory, name))
-
-    def add_file(self, path, name=None):
-        self.files.append((path, name))
-
-    def add_reference(self, uri, name=None):
-        self.references.append((uri, name))
-
-
 class Run:
     """The tracker's run: what was logged and what was linked."""
 
@@ -91,22 +73,6 @@ class Run:
 class Tracker:
     def __init__(self):
         self.run = Run()
-
-
-@pytest.fixture
-def wandb(monkeypatch):
-    """`import wandb` inside publish, without wandb."""
-    module = types.ModuleType("wandb")
-    module.created = []
-
-    def artifact(*, name, type):
-        created = Artifact(name, type)
-        module.created.append(created)
-        return created
-
-    module.Artifact = artifact
-    monkeypatch.setitem(sys.modules, "wandb", module)
-    return module
 
 
 class FileUri:

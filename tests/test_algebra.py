@@ -18,8 +18,6 @@ from dew import algebra
 from dew.algebra import records
 from dew.nn.kernels.templates import refusals
 
-SOURCE = Path(__file__).resolve().parents[1] / "src"
-
 
 def rows(seed: int, *shapes) -> tuple[jax.Array, ...]:
     """Rows of `shapes` drawn from `seed`, in float32."""

@@ -11,21 +11,11 @@ import pytest
 import test_run_budgets
 from reference_error import assert_fp32_reduction_bound
 
-from dew.data.dataset import Loader
 from dew.training import Inspection, MeshSpec, Trainer, TrainerAdvanced, inspected
 
 BATCH, RATE = 8, 0.25
 FEATURES = test_run_budgets.FEATURES
 ROWS = np.random.default_rng(0).normal(size=(BATCH, FEATURES)).astype(np.float32)
-STATISTICS = ("mean", "rms", "abs_max")
-
-
-class Pulled(test_run_budgets.Pulled):
-    """`test_run_budgets`' weight pulled toward the batch's rows, whose gradient is 2 (w - the rows' mean)
-    / FEATURES, starting at 1, 2, ... FEATURES, where no entry is zero."""
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.arange(1, FEATURES + 1, dtype=jnp.float32)}}
 
 
 class Kept:
@@ -40,28 +30,6 @@ class Kept:
 
     def close(self):
         pass
-
-
-def stream(rows=ROWS):
-    while True:
-        yield {"x": rows}
-
-
-def trainer(inspection, tracker=None):
-    return Trainer(Pulled(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracker,
-                   advanced=TrainerAdvanced(inspection=inspection))
-
-
-def trained(inspection, steps, rows=ROWS) -> dict[int, dict[str, float]]:
-    tracker = Kept()
-    trainer(inspection, tracker).fit(Loader(lambda partition: stream(rows), None, batch=BATCH, records=None),
-                                     steps=steps, log_every=1, eval_every=None, checkpoint_every=None)
-    return tracker.rows
-
-
-def summary(values):
-    """`dew.training.inspection`'s statistics of `values`, in their own dtype."""
-    return {"mean": values.mean(), "rms": np.sqrt(np.square(values).mean()), "abs_max": np.abs(values).max()}
 
 
 class Block(nn.Module):
@@ -97,16 +65,6 @@ def watched_run(model, inspection):
                            inputs=InputSpec(Field("x", (FEATURES,))))
     return Trainer(objective, optax.sgd(RATE), key=jax.random.key(0),
                    advanced=TrainerAdvanced(inspection=inspection))
-
-
-def accumulating(inspection, tracker=None, checkpoints=None, split=1, accumulation=2):
-    """A trainer of `accumulation` `split`-microbatch steps an update, over four data shards, whose rows
-    split in two."""
-
-    return Trainer(Pulled(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracker,
-                   advanced=TrainerAdvanced(inspection=inspection),
-                   accumulation=accumulation, split=split,
-                   checkpoints=checkpoints, mesh=MeshSpec().build(jax.devices()[:4]))
 
 
 def padding_invariant_summaries(tail, *, packed: bool = False, pipelined: bool = False,
@@ -199,10 +157,3 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
         assert_fp32_reduction_bound(watched[f"inspect/cotangents/Block_1/{statistic}"], expected[statistic],
                                     expected["rms"], ROWS.size)
     assert {name: value for name, value in watched.items() if "/cotangents/" not in name} == unwatched
-
-
-@pytest.fixture(scope="module")
-def windows(tmp_path_factory):
-    from objective_data import corpus_windows
-
-    return corpus_windows(tmp_path_factory.mktemp("corpus"))

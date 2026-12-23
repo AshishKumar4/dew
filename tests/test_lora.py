@@ -627,8 +627,6 @@ def test_an_adapter_over_two_packed_groups_at_one_path_adapts_a_member_of_each()
 # The Diffusers file on the tiny Stable Diffusion pipeline
 # --------------------------------------------------------------------------
 
-SD = FIXTURES / "sd-tiny"
-
 
 @pytest.fixture(scope="module")
 @attending("reference")

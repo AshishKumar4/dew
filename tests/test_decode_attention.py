@@ -23,7 +23,6 @@ from dew.nn.kernels.templates import refusals
 pytestmark = pytest.mark.kernel
 
 SINKS = (0.5, -1.0, 2.0, -3.0)
-SOFTCAP = 0.5
 SINK_SEEDS = 256
 CUDNN_DECODE_SEEDS = 8
 
