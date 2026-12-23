@@ -639,9 +639,14 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     folded = launched(committed, tokens, kept) - staged
     cache = jax.tree.leaves(state.cache)
     states, histories = ({leaf.shape for leaf in cache if leaf.ndim == ndim} for ndim in (4, 3))
+    # The conv's taps `[width, taps]`, which a lone token's conv reads in a launch of its own beside its step.
+    taps = {(width, held + 1) for _, held, width in histories}
+
+    def reading(calls, shapes) -> list:
+        return [call for call in calls.elements() if any(shape in shapes for shape, _ in call[2][0])]
 
     def stepping(calls) -> list:
-        return [call for call in calls.elements() if any(shape in states for shape, _ in call[2][0])]
+        return reading(calls, states)
 
     listed = [[(name, signature) for name, _, signature in calls] for calls in (token, staged, folded)]
     layers = model.num_layers
@@ -653,7 +658,7 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    assert staged >= token - collections.Counter(stepping(token)), listed
+    assert staged >= token - collections.Counter(reading(token, states | histories | taps)), listed
 
 
 @pytest.mark.parametrize("valid, segments", [
