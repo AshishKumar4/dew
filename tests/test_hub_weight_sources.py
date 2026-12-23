@@ -1,37 +1,138 @@
-"""Weight sources beside or instead of safetensors, over a Hub on the loopback (tests/local_hub.py), which
-keeps every request it answers. A commit of transformers' pickles alone loads SFconvertbot's open
-safetensors conversion of that commit where one sits on it, fetching none of its pickles, and converts the
-pickles where none does (`sources.snapshot`); the same load offline reads what the online one cached. A
-directory holding GGUF files alone, other pickles alone or no weights is refused, naming what loads."""
+"""Hub sources beside a load's weights, over a Hub on the loopback (tests/local_hub.py), which keeps every
+request it answers: a load an option of refuses fetches no weight, and a run records its backbone's commit."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
 from local_hub import LocalHub, hub_environment
+from safetensors.numpy import save_file
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hf" / "llama-tiny"
-LOAD = """
+REFUSED = """
+import json
 import sys
-import numpy as np
-from flax.traverse_util import flatten_dict
 from dew.interop import Pretrained
-loaded = Pretrained.load(sys.argv[1], dtype="float32")
-flat = flatten_dict(loaded.variables)
-np.savez(sys.argv[2], **{"/".join(path): np.asarray(leaf) for path, leaf in flat.items()})
+from dew.nn.dex import DifferentialExtension
+for options in json.loads(sys.argv[2]):
+    dex = DifferentialExtension(options.pop("dex")) if "dex" in options else None
+    try:
+        Pretrained.load(sys.argv[1], dtype="float32", dex=dex, **options)
+    except ValueError:
+        continue
+    sys.exit(f"{options} was not refused")
 """
-"""A load in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client: its variables
-written flat to the file named."""
+"""Loads each refused, in a process of its own, which reads `HF_ENDPOINT` as it imports the Hub client."""
 
 
-def loaded(repo: str, environment: dict, out: Path) -> dict[str, np.ndarray]:
-    """`repo` loaded in its own process under `environment`, its variables flat by path."""
-    done = subprocess.run([sys.executable, "-c", LOAD, repo, str(out)], env=environment, capture_output=True,
-                          text=True, check=False)
+def refused(hub: LocalHub, repo: str, root: Path, *options: dict) -> None:
+    done = subprocess.run([sys.executable, "-c", REFUSED, repo, json.dumps(options)], capture_output=True,
+                          text=True, env=hub_environment(hub, root), check=False)
     assert done.returncode == 0, done.stderr[-3000:]
-    with np.load(out) as stored:
-        return {name: stored[name] for name in stored.files}
+
+
+def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_headers(tmp_path):
+    """Packed weights computing in float32, of a Hub source that quantizes its inputs, are refused by the
+    ranges of its weights' headers: the Hub never sends the file, which the refusal once waited for."""
+    stem = "model.layers.0.mlp.down_proj."
+    save_file({stem + "weight": np.zeros((64, 64), np.uint8),
+               stem + "weight_scale": np.ones((64, 8), ml_dtypes.float8_e4m3fn),
+               stem + "weight_scale_2": np.asarray(0.01, np.float32),
+               stem + "input_scale": np.asarray(0.002, np.float32)},
+              tmp_path / "model.safetensors", metadata={"format": "pt"})
+    (tmp_path / "config.json").write_text(json.dumps({
+        **json.loads((FIXTURE / "config.json").read_text()), "quantization_config": {
+            "quant_method": "modelopt", "quant_algo": "NVFP4",
+            "producer": {"name": "modelopt", "version": "0.47.0"}}}))
+    files = {name: tmp_path / name for name in ("config.json", "model.safetensors")}
+    with LocalHub({"local/packed": files}) as hub:
+        refused(hub, "local/packed", tmp_path, {"packed_weights": True})
+        read = hub.sent("local/packed", "model.safetensors")
+        assert read and all(served.asked is not None for served in read), read
+
+
+def test_a_hub_gguf_files_header_alone_refuses_what_it_cannot_serve(tmp_path):
+    """Packed weights, or an extension over a layer or a head the model lacks, are refused of a GGUF file on
+    the Hub by its header's ranges, its tensors left there, and a load without weights reads their shapes and
+    dtypes and the file's tokenizer off the same (row 19530: it fetched the file); a load it serves fetches
+    it, and reads the model and the weights the file read off this disk holds."""
+    import gguf
+    import jax
+    from test_gguf import hf_tensors, write_gguf
+
+    from dew.interop import Pretrained
+
+    file, rng = tmp_path / "model.gguf", np.random.default_rng(0)
+    write_gguf(file, "llama", gguf.GGMLQuantizationType.Q8_0, hf_tensors("llama", rng), rng)
+    with file.open("ab") as stream:
+        stream.truncate(file.stat().st_size + (8 << 20))
+    selected = {"gguf_file": file.name}
+    with LocalHub({"local/gguf": {file.name: file}}) as hub:
+        refused(hub, "local/gguf", tmp_path, {**selected, "packed_weights": True},
+                {**selected, "dex": [[64, [0]]]}, {**selected, "dex": [[0, [64]]]})
+        read = hub.sent("local/gguf", file.name)
+        assert read and all(served.asked is not None for served in read), read
+        assert sum(served.sent for served in read) < file.stat().st_size / 2
+        done = subprocess.run([sys.executable, "-c", LOADED, "local/gguf", file.name, str(tmp_path / "out")],
+                              capture_output=True, text=True, env=hub_environment(hub, tmp_path), check=False)
+        assert done.returncode == 0, done.stderr[-3000:]
+    held = Pretrained.load(tmp_path, gguf_file=file.name, dtype="float32")
+    with np.load(tmp_path / "out.npz") as fetched:
+        leaves = jax.tree.leaves(held.variables)
+        assert len(fetched.files) == len(leaves)
+        for name, leaf in zip(fetched.files, leaves, strict=True):
+            np.testing.assert_array_equal(fetched[name], leaf)
+
+
+def test_a_gguf_headers_shapes_are_its_tensors(tmp_path):
+    """Every tensor is stated by its file's header in the shape and dtype it loads in: in each storage
+    llama.cpp writes, floats and blocks, and through what a load undoes of its converter's, Llama's row order,
+    Gemma's norm offset and an MoE's stacked experts. A header read off a stream leaves no file of its own
+    mapped, which Windows and NFS would not let it delete."""
+    import gguf
+    from test_gguf import hf_tensors, stacked_experts, write_gguf
+
+    from dew.interop.gguf import described, read
+
+    rng = np.random.default_rng(0)
+    cases = [*(("llama", form, False) for form in ("F32", "F16", "BF16", "Q8_0", "Q4_K")),
+             ("gemma2", "Q8_0", False), ("llama", "Q8_0", True), ("qwen2moe", "Q8_0", True)]
+    for number, (architecture, form, moe) in enumerate(cases):
+        path = tmp_path / f"{number}.gguf"
+        tensors = {name: value for name, value in hf_tensors(architecture, rng).items()
+                   if not (moe and ".mlp." in name)}
+        write_gguf(path, architecture, gguf.GGMLQuantizationType[form], tensors, rng,
+                   experts=stacked_experts(rng, shared=architecture == "qwen2moe") if moe else None)
+        with path.open("rb") as stream:
+            header = described(stream)
+        if sys.platform == "linux":
+            assert "header.gguf" not in Path("/proc/self/maps").read_text()
+        shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
+                          for tree in (header.shapes(), read(path).tensors()))
+        assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe
+
+
+LOADED = """
+import sys
+import jax
+import numpy as np
+from huggingface_hub import try_to_load_from_cache
+from dew.interop import Pretrained
+stated, left = (Pretrained.load(sys.argv[1], gguf_file=sys.argv[2], dtype="float32", weights=False),
+                try_to_load_from_cache(sys.argv[1], sys.argv[2]))
+held = Pretrained.load(sys.argv[1], gguf_file=sys.argv[2], dtype="float32")
+shapes, loaded = (jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), bundle.variables)
+                  for bundle in (stated, held))
+assert left is None and shapes == loaded
+words = [np.asarray(bundle.processor("the llama reads lollo").tokens) for bundle in (stated, held)]
+np.testing.assert_array_equal(*words)
+np.savez(sys.argv[3], *map(np.asarray, jax.tree.leaves(held.variables)))
+"""
+"""A Hub GGUF file loaded in a process of its own, without its weights and then with them, its leaves in
+order."""
 
 
 TRAIN_DECISION = """
@@ -62,8 +163,6 @@ rows' table and the runs' root."""
 def recorded(script: str, data: str, root, environment) -> dict:
     """The fields the run `script` records in its run.json under `root`, run over `data` in a process of
     its own under `environment`."""
-    import json
-
     done = subprocess.run([sys.executable, "-c", script, data, str(root)], env=environment,
                           capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr[-3000:]
@@ -76,7 +175,6 @@ def test_a_decision_run_records_its_hub_backbone_at_its_commit_online_and_from_t
     `revision`; with the Hub gone and none of Dew's recorded answers, the same command records the
     same commit from the Hub cache's ref the online run wrote."""
     import csv
-    import json
     import shutil
 
     import transformers

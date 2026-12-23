@@ -53,8 +53,9 @@ REFERENCE = "xla"
 CHOICES = frozenset(FORMS)
 """The `generation.CHOICES` entries the cells run, the kernel under test the Pallas kernels: each cell asserts
 that its routes run its op's kernel (`KERNEL`) and that any other choice runs at XLA."""
-KERNELS = dict.fromkeys(FORMS, frozenset({KERNEL}))
-"""The kernels under test of each choice the cells run: each op's Pallas kernel."""
+KERNELS = {op: frozenset({KERNEL, "rime"}) if op in ("rms_norm", "swiglu") else frozenset({KERNEL})
+           for op in FORMS}
+"""The kernels under test of each choice the cells run: each op's Pallas and Rime kernels."""
 
 
 def _entry(case: dict[str, str], output, axes=None):

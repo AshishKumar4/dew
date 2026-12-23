@@ -192,7 +192,7 @@ The committed generator uses the reference's public interface. Kernel qualificat
 
 ## Property tests
 
-Hypothesis is for property, metamorphic and fuzz tests: an invariant held over drawn inputs (an operation's algebraic law, an equivalence between two forms of one computation, a parser or planner's behavior on generated input). It is not an accuracy gate. A property test that judges numerics draws its shapes or configuration from Hypothesis and holds each with `assert_as_exact`, whose seeds draw the values; it carries no tolerance of its own.
+Hypothesis, which a test takes from `tests/drawn_examples.py` under the suite's profile, is for property, metamorphic and fuzz tests: an invariant held over drawn inputs (an operation's algebraic law, an equivalence between two forms of one computation, a parser or planner's behavior on generated input). It is not an accuracy gate. A property test that judges numerics draws its shapes or configuration from Hypothesis and holds each with `assert_as_exact`, whose seeds draw the values; it carries no tolerance of its own.
 
 A failure shrinks to a minimal example. That example joins the test as a regular case (`@example`, or a test of its own), so the defect stays covered whatever later strategies draw.
 

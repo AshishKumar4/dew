@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from jax.experimental import checkify
 from model_support import attending, decoder
+from reference_error import assert_rows_near
 
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
 
@@ -152,21 +153,37 @@ def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
 
 
 @attending("reference")
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel"])
-def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind):
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel", "fused", "fused one-tap"])
+def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind, request):
     """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
     keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
     depth drafting the greedy walk but where a row's pattern puts a token off it (no candidate, every third
     place, every candidate), so the rows keep their own counts of each block, every row emits the greedy
     walk (`greedy_walk`), a gated delta net's state and convolution window, and a Mamba-2 branch's beside
-    attention, each as its accepted tokens left it; and a block runs the target once (row 17289)."""
+    attention, each as its accepted tokens left it, a fused token's verify (`delta_decode="fused"`, its state
+    written once and its accepted tokens folded at the commit, `FusedSteps`, row 19341) too; and a block runs
+    the target once (row 17289)."""
+    import contextlib
+
     from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
     from dew.sampling.strategies import block_step
     from dew.sampling.text import decode_ops, prefill_state
 
-    model = predictor(kind)
+    if kind.startswith("fused"):
+        # A gated delta net at a head's widths its fused decode kernel takes, interpreted off a GPU; one of a
+        # one-tap conv, whose fold steps a token at a time, its history none (`recurrence._one_tap`).
+        stack = contextlib.ExitStack()
+        request.addfinalizer(stack.close)
+        stack.enter_context(generation.chosen(delta_decode="fused"))
+        model = predictor(mixer=GatedDeltaNetMixer(
+            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+            linear_value_head_dim=128, **({"linear_conv_kernel_dim": 1} if kind == "fused one-tap" else {})))
+    else:
+        model = predictor(kind)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
     (rows, prompt), steps, block = prompts.shape, 8, 3
     params = jax.jit(model.init)(jax.random.key(0), prompts)
@@ -318,10 +335,118 @@ temperature that spreads the tiny decoder's chances over every token, so each pa
 to be counted (`sampling_gate.FEWEST_EXPECTED`)."""
 
 
-def pair_law(model):
+@pytest.mark.parametrize("plan, top", [(Speculative(block=3), None), (Speculative(block=3), 5),
+                                       (Speculative(block=4, price=0.1), None)],
+                         ids=["whole", "top-k", "priced"])
+def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top):
+    """Speculation changes how a token is drawn, never its law: a block's first two tokens, the target's
+    own draw and the one its draft proposed after it (accepted at the ratio of the two distributions or
+    replaced from their difference), are drawn as the target alone draws them, the pair at the chance the
+    target's float64 run gives the first token times the second's given it, over every pair of a 13-token
+    vocabulary, or of the likeliest `top` a top-k keeps (the sampling gate); and so where a row drafts by its
+    own depth, short of the plan's block. The draft is the model's own prediction depth, untrained, so it
+    proposes off the target's law and the acceptance has to undo it."""
+    from sampling_gate import assert_draws_as_declared
+
+    model = predictor()
+    prompt, params, chances = pair_law(model, top)
+    vocab, kept = model.vocab_size, chances > 0
+    rows = jnp.broadcast_to(prompt, (LAW_ROWS, 3))
+
+    def counts(seed):
+        drawn = generate(model, params, rows, 2, key=jax.random.key(seed),
+                         sampling=Sampling(temperature=LAW_TEMPERATURE, top_k=top, strategy=plan))
+        tokens = np.asarray(drawn.tokens)[:, 3:5]
+        pairs = np.bincount(tokens[:, 0] * vocab + tokens[:, 1], minlength=vocab * vocab)
+        assert not pairs[~kept].any()
+        return pairs[kept]
+
+    assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
+
+
+@pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (13, None)])
+def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targets_law(top, p):
+    """A draft under a top-k proposes among exactly `k` tokens, the first places of scores tied at the cutoff,
+    where the target keeps every one tied: taken at the ratio of the two and replaced, where turned down, by
+    the target's less the draft's (`strategies.less`), each token comes at the target's own chance (arXiv
+    2211.17192, algorithm 1), over scores of a few values, most of them tied, and with a top-p after it. A
+    row that turned none down reads the target's own."""
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
+    scores = np.random.default_rng(0).integers(0, 4, (2, 64, 13)).astype(np.float32) / 2
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
+    assert kept is not None and kept.ids.shape == (64, top)
+    q = np.zeros((64, 13))
+    np.put_along_axis(q, np.asarray(kept.ids), np.asarray(jax.nn.softmax(kept.scores), np.float64), axis=1)
+    law = np.asarray(jax.nn.softmax(target), np.float64)
+    taken = np.minimum(q, law)
+    replaced = np.asarray(jax.nn.softmax(less(target, kept, jnp.ones(64, bool))), np.float64)
+    assert_rows_near(taken + (1 - taken.sum(axis=1, keepdims=True)) * replaced, law, "a block's law",
+                     scaled=1e-6)
+    np.testing.assert_array_equal(less(target, kept, jnp.zeros(64, bool)), target)
+
+
+@pytest.mark.parametrize("top", [1, 3, 13])
+def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
+    """A draft alike to the target leaves nothing of it once taken away, or a rounding's sliver of some token
+    of its own, so a row a rounding rejects in still holds a distribution over the target's tokens to draw
+    from, the target's own where nothing at all is left, as a one-token draft leaves."""
+    from dew._distributions import wellformed
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState, TopK
+    from dew.sampling.strategies import less
+
+    transforms = decoding.chain([TopK(top)])
+    rng = np.random.default_rng(0)
+    # No two scores of a row alike, so the target keeps the draft's own tokens and none beside them.
+    scores = jnp.asarray(rng.permuted(np.tile(np.arange(13, dtype=np.float32) / 3, (64, 1)), axis=1))
+    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
+                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    target, kept = transforms(step, scores), transforms.kept(step, scores)
+    assert kept is not None
+    alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
+    replaced = less(target, alike, jnp.ones(64, bool))
+    assert jnp.all(wellformed(replaced))
+    assert not jnp.any(jnp.isfinite(replaced) & ~jnp.isfinite(target))
+    if top == 1:
+        np.testing.assert_array_equal(replaced, target)
+
+
+def test_a_draft_under_a_top_k_draws_among_its_few_tokens():
+    """A block of four under a top-k draws noise for the vocabulary twice, the target's first token and the
+    one that ends the block, and for each candidate its draft proposes over the `k` alone; without a top-k,
+    for every one of them over the vocabulary."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.sampling.decoding import TopK
+
+    model = predictor()
+    prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompt)
+
+    def widths(*logits) -> list[int]:
+        block = block_program(model, params, prompt.shape, Speculative(block=4), logits)
+        traced = jax.make_jaxpr(block)(prompt)
+        drawn = [equation.outvars[0].aval for equation in programs.equations(traced.jaxpr)
+                 if equation.primitive.name == "random_bits"]
+        return [bits.shape[-1] for bits in drawn if isinstance(bits, ShapedArray) and bits.shape]
+
+    few, whole = widths(TopK(5)), widths()
+    assert few.count(model.vocab_size) == 2 and few.count(5) == 3, few
+    assert whole.count(model.vocab_size) == 5, whole
+
+
+def pair_law(model, top: int | None = None):
     """A prompt of three tokens, `model`'s parameters drawn over it, and the chance of each pair of the
     two tokens after it (`[V * V]`, the first's id times V plus the second's) at `LAW_TEMPERATURE`, from
-    the model's float64 run: the law a speculative strategy's first two draws are held to."""
+    the model's float64 run, of its likeliest `top` tokens where given: the law a speculative strategy's
+    first two draws are held to."""
     from reference_error import widened
 
     prompt = jnp.asarray([[1, 2, 3]], jnp.int32)
@@ -329,9 +454,14 @@ def pair_law(model):
     vocab = model.vocab_size
     with jax.enable_x64(new_val=True):
         wide, wide_params = model.clone(dtype=jnp.float64), widened(params)
-        first = jax.nn.softmax(wide.apply(wide_params, prompt)[0, -1] / LAW_TEMPERATURE)
+
+        def chances(scores):
+            least = -jnp.inf if top is None else jax.lax.top_k(scores, top)[0][..., -1:]
+            return jax.nn.softmax(jnp.where(scores < least, -jnp.inf, scores) / LAW_TEMPERATURE, axis=-1)
+
+        first = chances(wide.apply(wide_params, prompt)[0, -1])
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
-        second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
+        second = chances(wide.apply(wide_params, pairs)[:, -1])
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
 
 
@@ -442,6 +572,204 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
+def block_program(model, params, shape, plan, logits, *, depths=None, budget: int = 4):
+    """One speculative block of a prompt's rows, `shape` of them by their width, under the chain `logits`,
+    each row drafting as deep as `depths` says where given, as a function of the prompts: its checks' error,
+    its tokens `[rows, block + 1]` and which of them it emitted."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step, drafting_state
+    from dew.sampling.text import decode_ops, drafting_depths, prefill_state
+
+    transforms, finishing, _ = Sampling(logits=logits, strategy=plan).components()
+    ops = decode_ops(model, params, 0, drafting_depths(model, plan))
+    rows, width = shape
+
+    def drawn(prompts):
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        state = drafting_state(state, plan)
+        if depths is not None:
+            state = dataclasses.replace(state, acceptance=jnp.asarray(
+                [[0, 0, depth] for depth in depths], jnp.float32))
+        row = StepState(tokens=jnp.pad(prompts, ((0, 0), (0, budget))),
+                        valid=jnp.pad(jnp.ones(prompts.shape, bool), ((0, 0), (0, budget))),
+                        step=jnp.zeros(rows, jnp.int32), active=real,
+                        keys=jax.random.split(jax.random.key(0), rows), prompt_width=width,
+                        budget=jnp.full(rows, budget, jnp.int32))
+        block = block_step(state, row, jnp.zeros(rows, bool), plan, ops, decoding.chain(transforms),
+                           decoding.finish(finishing), budget)
+        return block.tokens, block.kept
+
+    return checkify.checkify(drawn, errors=checkify.user_checks)
+
+
+def one_block(model, params, prompts, plan, logits, *, depths=None):
+    """The tokens and the emitted ones of `block_program` over `prompts`."""
+    program = block_program(model, params, prompts.shape, plan, logits, depths=depths)
+    error, (tokens, kept) = jax.jit(program)(prompts)
+    error.throw()
+    return np.asarray(tokens), np.asarray(kept)
+
+
+def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_deeper():
+    """A row that drafts one token, in a block as wide as the row beside it drafts: the token it draws after
+    its own is drawn by a chain that sees the row active, as the walk's is (row 19431: it saw the row idle
+    past its own draft, so a guided or penalized row drew there by a free row's scores)."""
+    from flax import struct
+
+    from dew.sampling.decoding import TopK
+
+    @struct.dataclass
+    class NextWhereDrawing:
+        """The scores of each token's successor in a row still drawing, its own in one that is not."""
+
+        def __call__(self, state, logits):
+            return jnp.where(state.active[:, None], jnp.roll(logits, 1, axis=-1), logits)
+
+    model = predictor()
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    logits = (NextWhereDrawing(), TopK(1))
+    walked = np.asarray(generate(model, params, prompts, 4, key=jax.random.key(1),
+                                 sampling=Sampling(logits=logits)).tokens)[:, 3:]
+    tokens, kept = one_block(model, params, prompts, Speculative(block=3, price=0.5), logits, depths=(1, 3))
+    assert kept[0].sum() == 2 and kept[1].sum() >= 2
+    for row in range(2):
+        emitted = tokens[row][kept[row]]
+        np.testing.assert_array_equal(emitted, walked[row, :len(emitted)])
+
+
+def test_a_block_runs_its_chain_once_a_distribution():
+    """A speculative block of four runs its chain over the four scores its candidates are judged by, the one
+    its last token is drawn from and the three it drafted by, no draft's again for the token a rejection
+    draws (row 19437: a filter over the vocabulary run twice)."""
+    from flax import struct
+
+    runs = []
+
+    @struct.dataclass
+    class Counted:
+        """Scores as they are, each run counted as it is traced."""
+
+        def __call__(self, state, logits):
+            runs.append(logits.shape)
+            return logits
+
+    model = predictor()
+    prompts = jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    one_block(model, params, prompts, Speculative(block=4), (Counted(),))
+    assert len(runs) == 8
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class _Counted:
+    """Kept steps (`staged_steps.FoldsSteps`) whose fold adds ten a kept token to the state it starts from,
+    recording each run of it, and whose rows fed their `valid` tokens."""
+
+    valid: jax.Array
+
+    @property
+    def fed(self) -> jax.Array:
+        return jnp.sum(self.valid, axis=-1)
+
+    def folded(self, leaves, kept):
+        jax.debug.callback(lambda kept: _FOLDS.append(np.asarray(kept)), kept)
+        (state,) = leaves
+        return (state + 10.0 * kept[:, None],)
+
+
+_FOLDS: list = []
+
+
+def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed():
+    """A commit of a staged call's kept steps (`staged_steps.committed`, `folded_leaves`): a row
+    keeping none of its tokens holds what it held, one keeping every token it fed (a budget-limited row's
+    two of a three-wide block among them) or rebuilt (`whole`) what the call left, and the rest their fold,
+    which runs over theirs alone (every other row's count none) and not at all where no row keeps a part
+    (row 19341's review: a row's extent was read off the block's width, the fold handed every row's count
+    and run for every block)."""
+    from dew.nn.staged_steps import STEPS, Folding, committed
+
+    valid = jnp.asarray([[1, 1, 1], [1, 1, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1]], bool)
+    before, after = ({"layer": {"state": jnp.full((5, 2), value)}} for value in (0.0, 99.0))
+    steps = {"layer": {STEPS: Folding(_Counted(valid), ("state",))}}
+    whole = jnp.asarray([False, False, False, False, True])
+
+    def kept(*counts):
+        _FOLDS.clear()
+        state = committed(before, after, steps, jnp.asarray(counts), whole)["layer"]["state"]
+        jax.effects_barrier()
+        return np.asarray(state[:, 0]), [list(each) for each in _FOLDS]
+
+    state, folds = kept(0, 2, 1, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 10.0, 99.0, 99.0])
+    assert folds == [[0, 0, 1, 0, 0]], folds
+    state, folds = kept(0, 2, 3, 3, 1)
+    np.testing.assert_array_equal(state, [0.0, 99.0, 99.0, 99.0, 99.0])
+    assert folds == [], folds
+
+
+def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_not():
+    """On a B300 (148 SMs), a gated delta net's state of 8 rows by 32 value heads 128 wide fills more than
+    a wave: a decode call's one token runs the step alone, and a staged call's tokens (a verify's) the fused
+    token, which steps them in one launch, each state read and written once a call (row 19394: a staged
+    call chose as a lone token does, and ran a launch a token)."""
+    from dew._rime import composites as rime_composites
+    from dew.nn.kernels import generation
+    from dew.nn.linear import decode_kernel
+
+    state = jax.ShapeDtypeStruct((8, 32, 128, 128), jnp.float32)
+    step_kernel = "rime" if rime_composites.rime_composites_supported() else "step"
+    with generation.assumed("sm103"):
+        assert decode_kernel(state, groups=16, fuses=True) == step_kernel
+        assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
+
+
+def _committing(model):
+    """A staged verify of each row's tokens (`DecodeOps.verify`) and the commit keeping the first `kept` of
+    them (`DecodeOps.commit`), its cache, as one program of `(params, state, tokens, kept)`."""
+    from dew.sampling.text import decode_ops
+
+    def committing(params, state, tokens, kept):
+        ops = decode_ops(model, params, 0, None)
+        after = ops.verify(state, tokens, jnp.ones(tokens.shape, bool), rebuilds=False, staging=True)[0]
+        return ops.commit(state, after, kept).cache
+
+    return committing
+
+def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch():
+    """A gated delta net of a one-tap conv (`linear_conv_kernel_dim=1`, no history between its tokens), its
+    fused token named, lowered for an sm103: a staged verify of three tokens and a commit folding a part of
+    them each step their tokens in one launch a layer (`recurrence_steps`, the commit's state-only), every
+    token's conv scaled first, and none a launch a token (row 19462: its zero-width history held no block,
+    and each token ran a launch of its own, the state read and written a token)."""
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import reached_calls
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.sampling.text import decode_ops, prefill_state
+
+    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                               linear_value_head_dim=128, linear_conv_kernel_dim=1)
+    model = decoder().clone(mixer=mixer, max_seq_len=16)
+    rows, block = 4, 3
+    ids = jnp.ones((rows, 8), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
+                                                        decode_ops(model, params, 0, None))[0], params)
+
+    committing = _committing(model)
+
+    with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
+        lowered = jax.jit(committing).trace(params, state, jnp.zeros((rows, block), jnp.int32),
+                                            jnp.ones(rows, jnp.int32)).lower(lowering_platforms=("cuda",))
+    names = sorted({call.name.split("__l")[0] for call in reached_calls(lowered) if call.kind == "mosaic_gpu"
+                    and call.name.startswith("recurrence_step")})
+    assert names == ["recurrence_steps", "recurrence_steps_state"], names
+
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
     decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one
@@ -480,16 +808,19 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
         return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
                                                          rebuilds=False, staging=True)[1]
 
+    committing = _committing(model)
+
     calls = []
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
-        for step, width in ((decoded, ()), (verified, (block,))):
-            given = jnp.zeros((rows, *width), jnp.int32)
-            lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
+        for step, width in ((decoded, ()), (verified, (block,)), (committing, (block,))):
+            given = (jnp.zeros((rows, *width), jnp.int32),
+                     *((jnp.ones(rows, jnp.int32),) if step is committing else ()))
+            lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
             # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
             # trips) by its kernel's name and module and the typed arrays it reads and returns.
             calls.append(collections.Counter((call.name, call.ir, call.signature)
                                              for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
-    token, staged = calls
+    token, staged, commit = calls
     # The layer's state `[B, Hv, Dk, Dv]`, its conv's history `[B, taps - 1, width]` and its taps `[width,
     # taps]`, which the fused step reads beside the token's gates and norm, the step alone the state.
     cache = jax.tree.leaves(state.cache)
@@ -506,7 +837,17 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     assert steps and len(verifies) == len(steps), listed
     whole = {(rows, block, width) for _, _, width in histories}
     assert all(whole & {shape for shape, _ in call[2][0]} for call in verifies), listed
+    # The state and the history after the call's last token alone, written once (`FusedSteps`, row 19341:
+    # the state after each token, a leading axis of them, written and one kept).
+    assert not any(shape[:1] == (block,) and shape[1:] in states | histories
+                   for call in verifies for shape, _ in call[2][1]), listed
     assert staged >= token - collections.Counter({call: token[call] for call in steps}), listed
+    # The commit's fold of a row's accepted tokens: a launch a layer, its results the state and the history
+    # alone, no output (row 19341's review: the commit replayed every token's conv, update, readout and
+    # norm and wrote an output it dropped).
+    folds = fused(commit - staged)
+    assert folds and all({shape for shape, _ in call[2][1]} <= states | histories for call in folds), [
+        signature for _, _, signature in folds]
 
 
 @pytest.mark.parametrize("layout", ["packed", "gapped"])

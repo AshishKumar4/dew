@@ -70,10 +70,12 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
         return {name: leaf[kept] if name == "weights" else leaf
                 for name, leaf in zip(names, leaves, strict=True)}
 
+    initialized = jax.jit(dropless.init)
+
     def draw(seed):
         rng = np.random.default_rng([29, seed])
         x = rng.normal(size=(shape["batch"], shape["length"], 8)).astype(np.float32)
-        return nn.unbox(dropless.init(jax.random.key(seed), x, weights, indices)), x
+        return nn.unbox(initialized(jax.random.key(seed), x, weights, indices)), x
 
     def reference(parameters, x):
         return held(run(dropless, (parameters, x), np.where(kept, weights, 0).astype(np.float32)))

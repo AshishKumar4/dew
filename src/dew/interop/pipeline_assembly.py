@@ -52,6 +52,7 @@ from dew.sampling.guidance import CFG
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
+    from jax.typing import DTypeLike
 
     from dew.distributed.placement import Layout, MeshSpec
 
@@ -154,6 +155,60 @@ class SourceTask:
     grid: SourceGrid
 
 
+@dataclass(frozen=True)
+class _Reading:
+    """How a published pipeline's components are read from its `directory`: computing in `compute`, their
+    parameters in `param_dtype`, left `SourceLeaf`s where `lazy`, and their headers alone, from the `stored`
+    source, where `weights` is False. `stored` also states the layouts of a component bound from supplied
+    parameters."""
+
+    directory: Path
+    compute: DTypeLike | None
+    param_dtype: str = "float32"
+    lazy: bool = False
+    stored: StoredWeights | None = None
+    weights: bool = True
+
+    def config(self, component: str) -> dict:
+        """`component`'s own config file."""
+        return _component_config(self.directory, component)
+
+    def tensors(self, component: str, metadata: tuple[str, ...] = ()) -> Mapping[str, Stored]:
+        """`component`'s stored tensors, `metadata`'s small ones read whole beside headers alone
+        (`diffusion.component_tensors`)."""
+        from dew.interop import diffusion
+
+        return diffusion.component_tensors(self.directory, component, stored=self.stored,
+                                           weights_loaded=self.weights, metadata=metadata)
+
+    def shapes(self, component: str) -> dict[str, tuple[int, ...]] | None:
+        """The shapes of `component`'s stored tensors, by their headers, where a pipeline bound from saved
+        variables writes its export through its source's layouts (`StoredWeights`); None for a pipeline read
+        from its weights, or where the headers cannot be read offline."""
+        held = None if self.stored is None else self.stored.specs(component)
+        return None if held is None else {name: spec.shape for name, (_, spec) in held.items()}
+
+    def bound[Component](self, component: str, config: dict, model: nn.Module,
+                         path_of: Callable[[str], tuple[str, ...] | None],
+                         wrap: Callable[[Variables], Component], params: Variables | None, *,
+                         prefix: tuple[str, ...],
+                         validate: Callable[[Mapping[str, Stored]], None] | None = None,
+                         state: Callable[[str], bool] | None = None
+                         ) -> tuple[Component, Variables, tuple[WeightLayout, ...], dict]:
+        """`component`'s `model`, built from its `config`, bound into `wrap`, by `params` as they are or its
+        stored tensors (`bind_component`)."""
+        return bind_component(
+            self.directory / component, component, config, model,
+            lambda name, rank: path_of(name), wrap, prefix=prefix, params=params,
+            param_dtype=self.param_dtype, lazy=self.lazy, validate=validate, state=state,
+            shapes=self.shapes(component), tensors=None if params is not None else self.tensors(component))
+
+
+type _Conditioned[Conditioner] = tuple[Conditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
+                                       dict[str, Mapping[str, object]]]
+"""A conditioner, its parameters' layouts, the tensors it retains unread and its components' configs."""
+
+
 CLIP_PROJECTION_WIDTH = 512
 """The width a CLIP tower's `text_projection` maps to where its config states none: transformers'
 `CLIPTextConfig.projection_dim` default."""
@@ -177,36 +232,26 @@ class _TextTowers:
         return tuple(name for name in (*self.towers, self.t5_tower)
                      if name is not None and component_present(index, name))
 
-    def build(self, directory: Path, index: Mapping[str, object], denoiser: _Denoiser,
-              policy: _Call, compute, size: tuple[int, int], *, param_dtype: str,
-              params: Variables | None = None, lazy: bool = False,
-              stored: StoredWeights | None = None, weights: bool = True
-              ) -> tuple[DiffusionConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                         dict[str, Mapping[str, object]]]:
+    def build(self, source: _Reading, index: Mapping[str, object], denoiser: _Denoiser, policy: _Call,
+              size: tuple[int, int], params: Variables | None) -> _Conditioned[DiffusionConditioner]:
         """Construct the published text composition from metadata and either weight source."""
         names = tuple(name for name in self.towers if component_present(index, name))
         if not names:
             raise ValueError("A latent diffusion source needs at least one text encoder")
-        towers, tokenizers, text_params, layouts, pins = _clip_towers(
-            directory, names, compute, param_dtype=param_dtype, params=params, lazy=lazy, stored=stored,
-            weights=weights)
-        components: dict[str, Mapping[str, object]] = {
-            name: _component_config(directory, name) for name in names}
+        towers, tokenizers, text_params, layouts, pins, components = _clip_towers(source, names, params)
         t5 = None
         if self.t5_tower is not None and component_present(index, self.t5_tower):
             t5, t5_params, t5_layouts, components[self.t5_tower] = _t5_tower(
-                directory, compute, self.t5_tower, policy.sequence, param_dtype=param_dtype,
-                params=None if params is None else params[self.t5_tower], lazy=lazy, stored=stored,
-                weights=weights)
+                source, self.t5_tower, policy.sequence, None if params is None else params[self.t5_tower])
             if params is None:
                 text_params = {**text_params, self.t5_tower: t5_params}
             layouts += t5_layouts
         height, width = _geometry(index, size)
         encoder = DiffusionConditioner(
-            towers, tokenizers, names, text_params, str(directory), height, width,
+            towers, tokenizers, names, text_params, str(source.directory), height, width,
             denoiser.context_width, composition=self.composition, t5=t5,
             guidance=policy.guidance if self.embeds_guidance and not policy.guided else None,
-            aesthetics=bool(index.get("requires_aesthetics_score", False)), param_dtype=param_dtype,
+            aesthetics=bool(index.get("requires_aesthetics_score", False)), param_dtype=source.param_dtype,
             tokenizer_files=pins, projections={
                 name: _records.integer(components[name].get("projection_dim", CLIP_PROJECTION_WIDTH),
                                        "projection_dim") for name in names})
@@ -225,14 +270,11 @@ type _Encoded = QwenImageConditioner | HiddenStatesConditioner | WanConditioner
 
 
 class _EncoderBuilder(Protocol):
-    """How `_EncoderText` builds its conditioner: from the directory, the compute dtype, the token budget and
-    the guidance scale its transformer embeds (None for every other), its parameters, their layouts, the
-    tensors it retains and its components' configs."""
+    """How `_EncoderText` builds its conditioner: from the release, the token budget and the guidance scale
+    its transformer embeds (None for every other), bound to `params` where given."""
 
-    def __call__(self, directory: Path, compute, *, tokens: int, guidance: float | None, param_dtype: str,
-                 params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
-                 weights: bool = True) -> tuple[_Encoded, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                                                dict[str, Mapping[str, object]]]: ...
+    def __call__(self, source: _Reading, *, tokens: int, guidance: float | None, params: Variables | None
+                 ) -> _Conditioned[_Encoded]: ...
 
 
 @dataclass(frozen=True)
@@ -248,16 +290,11 @@ class _EncoderText:
     bound: _EncoderBuilder
     embeds_guidance: bool = False
 
-    def build(self, directory: Path, index: Mapping[str, object], denoiser: _Denoiser,
-              policy: _Call, compute, size: tuple[int, int], *, param_dtype: str,
-              params: Variables | None = None, lazy: bool = False,
-              stored: StoredWeights | None = None, weights: bool = True
-              ) -> tuple[_Encoded, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                         dict[str, Mapping[str, object]]]:
+    def build(self, source: _Reading, index: Mapping[str, object], denoiser: _Denoiser, policy: _Call,
+              size: tuple[int, int], params: Variables | None) -> _Conditioned[_Encoded]:
         """Construct the conditioner at the pipeline's prompt budget."""
-        return self.bound(directory, compute, tokens=policy.sequence,
-                          guidance=policy.guidance if self.embeds_guidance else None, param_dtype=param_dtype,
-                          params=params, lazy=lazy, stored=stored, weights=weights)
+        return self.bound(source, tokens=policy.sequence, params=params,
+                          guidance=policy.guidance if self.embeds_guidance else None)
 
     def unconditional(self, index: Mapping[str, object]) -> dict:
         """The empty prompt a guided call encodes as its negative."""
@@ -276,7 +313,7 @@ class _Denoiser:
 
     component: str
     model: nn.Module
-    weights: Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]]
+    weights: Callable[[_Reading], tuple[Variables, tuple[WeightLayout, ...]]]
     plan: Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]]
     """The layouts `weights` returns, from the stored tensors' shapes alone: what a
     pipeline bound from saved variables exports through (`assemble_pipeline`)."""
@@ -318,29 +355,25 @@ def assemble_pipeline(directory: Path, index: Mapping[str, object], *, dtype: st
     (`dew.interop.weights.record_layouts`). `text=False` binds the text
     encoder to no weights and leaves it out of the variables.
     """
-    compute = resolve_dtype(dtype)
+    source = _Reading(directory, resolve_dtype(dtype), param_dtype, lazy, stored, weights)
     denoiser = pipeline_denoiser(directory, dtype=dtype)
     if variables is None:
-        denoiser_variables, denoiser_layouts = denoiser.weights(param_dtype, lazy, stored, weights)
+        denoiser_variables, denoiser_layouts = denoiser.weights(source)
     else:
         denoiser_variables = {name: value for name, value in variables.items()
                               if name not in ("encoders", "autoencoder")}
-        shapes = _shapes(stored, denoiser.component)
+        shapes = source.shapes(denoiser.component)
         denoiser_layouts = () if shapes is None else denoiser.plan(shapes)
     held = {} if variables is None else variables["encoders"]
     if not text:
         held = {"conditioning": {name: {} for name in text_components(denoiser.text, index)}}
     policy = _call_policy(index, denoiser)
     autoencoder, vae_params, vae_layouts, vae_config = _diffusion_vae(
-        directory, compute, param_dtype=param_dtype,
-        params=None if variables is None else variables["autoencoder"], lazy=lazy, stored=stored,
-        weights=weights)
+        source, None if variables is None else variables["autoencoder"])
     rows, columns = denoiser.sample_size
     size = (rows * autoencoder.downscale_factor, columns * autoencoder.downscale_factor)
     encoder, text_layouts, text_retained, components = denoiser.text.build(
-        directory, index, denoiser, policy, compute, size, param_dtype=param_dtype,
-        params=held.get("conditioning"), lazy=lazy, stored=stored,
-        weights=weights)
+        source, index, denoiser, policy, size, held.get("conditioning"))
     components.update({denoiser.component: denoiser.config, "vae": vae_config})
     height, width = _geometry(index, size)
     # AutoencoderKLWan declares no channel count; it reads RGB.
@@ -362,9 +395,7 @@ def assemble_pipeline(directory: Path, index: Mapping[str, object], *, dtype: st
     encoders: dict[str, object] = {encoder.keyword: encoder.params} if text else {}
     finish, safety_layouts = None, ()
     if component_present(index, "safety_checker"):
-        finish, encoders["safety"], safety_layouts, safety_configs = _image_safety(
-            directory, compute, param_dtype=param_dtype, params=held.get("safety"), lazy=lazy,
-            stored=stored, weights=weights)
+        finish, encoders["safety"], safety_layouts, safety_configs = _image_safety(source, held.get("safety"))
         components.update(safety_configs)
     schedule = SourceSchedule.from_config(_component_config(directory, "scheduler"))
     components["scheduler"] = dict(schedule.config)
@@ -424,9 +455,9 @@ def load_diffusion_conditioner[C: ConditionEncoder](
     rows, columns = denoiser.sample_size
     streaming = params is None and (mesh is not None or layout is not None)
     encoder, _, _, _ = text.build(
-        directory, index, denoiser, policy if tokens is None else policy._replace(sequence=tokens), compute,
-        (rows * scale, columns * scale), param_dtype=param_dtype,
-        params=params, lazy=streaming)
+        _Reading(directory, compute, param_dtype, lazy=streaming), index, denoiser,
+        policy if tokens is None else policy._replace(sequence=tokens), (rows * scale, columns * scale),
+        params)
     if not isinstance(encoder, kind):
         raise TypeError(f"{type(text).__name__} built a {type(encoder).__name__}, not a {kind.__name__}")
     if streaming:
@@ -434,16 +465,14 @@ def load_diffusion_conditioner[C: ConditionEncoder](
     return encoder
 
 
-def _unet_denoiser(directory: Path, *, dtype: str | None) -> _Denoiser:
+def _unet_denoiser(config: dict, *, dtype: str | None) -> _Denoiser:
     """Build the published UNet: cross attention over one or two CLIP towers, whose
     pooled text conditioning is the one its added time features ask for."""
     from dew.interop import diffusion
 
-    config = _component_config(directory, "unet")
     fields = diffusion.unet_fields(config, dtype=dtype)
     model = fields.value
-    weights = _component_weights(directory, "unet", functools.partial(diffusion.translate_unet_weights,
-                                                                      model=model))
+    weights = _component_weights("unet", functools.partial(diffusion.translate_unet_weights, model=model))
 
     pooled = model.additional_time_features > 0
     built = {"class": "unet_2d_condition",
@@ -469,47 +498,23 @@ def pipeline_denoiser(directory: Path, *, dtype: str | None) -> _Denoiser:
     """Build the published denoiser this directory holds: its transformer, by the
     class it names, or else its UNet."""
     if not (directory / "transformer" / "config.json").is_file():
-        return _unet_denoiser(directory, dtype=dtype)
+        return _unet_denoiser(_component_config(directory, "unet"), dtype=dtype)
     config = _component_config(directory, "transformer")
     published = config.get("_class_name")
     builder = _DENOISERS.get(published) if isinstance(published, str) else None
     if builder is None:
         raise ValueError(f"Native diffusion does not implement the published transformer "
                          f"{published!r}")
-    return builder(config, directory, dtype=dtype)
-
-
-def _transformer_source(
-    directory: Path, path_of: Callable[[str, int], tuple[str, ...] | None]
-) -> tuple[
-    Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]],
-    Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]],
-]:
-    """Read a transformer denoiser's parameters, and their layouts, from its
-    component, each where its family's `path_of(name, rank)` places it;
-    `lazy` leaves them `SourceLeaf`s for a placement to read. Beside it, the
-    same layouts from the stored shapes alone (`_Denoiser.plan`)."""
-    from dew.interop import diffusion
-
-    weights = _component_weights(directory, "transformer", functools.partial(diffusion.read_transformer,
-                                                                             path_of=path_of))
-    return weights, functools.partial(diffusion.transformer_layouts, path_of=path_of)
+    return builder(config, dtype=dtype)
 
 
 def _component_weights(
-    directory: Path, component: str, read: Callable[..., tuple[LazyTree, tuple[WeightLayout, ...]]]
-) -> Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]]:
-    """A denoiser's `weights(param_dtype, lazy, stored, weights_loaded)`: its `component`'s tensors read by
-    `read`, the parameters under `params`, beside their layouts."""
-    from dew.interop import diffusion
-
-    def weights(
-        param_dtype: str, lazy: bool, stored: StoredWeights | None, weights_loaded: bool
-    ) -> tuple[Variables, tuple[WeightLayout, ...]]:
-        tensors = diffusion.component_tensors(
-            directory, component, stored=stored, weights_loaded=weights_loaded
-        )
-        params, layouts = read(tensors, param_dtype=param_dtype, lazy=lazy)
+    component: str, read: Callable[..., tuple[LazyTree, tuple[WeightLayout, ...]]]
+) -> Callable[[_Reading], tuple[Variables, tuple[WeightLayout, ...]]]:
+    """A denoiser's `weights`: its `component`'s tensors read by `read`, the parameters under `params`, beside
+    their layouts."""
+    def weights(source: _Reading) -> tuple[Variables, tuple[WeightLayout, ...]]:
+        params, layouts = read(source.tensors(component), param_dtype=source.param_dtype, lazy=source.lazy)
         return {"params": params}, layouts
 
     return weights
@@ -517,7 +522,7 @@ def _component_weights(
 
 def _transformer_denoiser(
     name: str, model: nn.Module, fields: Mapping[str, object], config: dict, dtype: str | None,
-    weights: Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]],
+    weights: Callable[[_Reading], tuple[Variables, tuple[WeightLayout, ...]]],
     plan: Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]],
     text: _TextTowers | _EncoderText, *, patch: int, latent_input: int, sample_size: tuple[int, int],
     context_width: int, pipeline: str, origin: Origin = "scheduler", frames: int | None = None,
@@ -531,23 +536,17 @@ def _transformer_denoiser(
         context_width=context_width, pipeline=pipeline, origin=origin, frames=frames)
 
 
-def _sd3_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
+def _sd3_denoiser(config: dict, *, dtype: str | None) -> _Denoiser:
     """Build SD3's MM-DiT: both CLIP towers and the T5 tower read jointly, with the
     stored position buffer in its own frozen collection."""
     from dew.interop import diffusion
 
-    fields = diffusion.sd3_fields(config, dtype=dtype)
+    fields = diffusion.TRANSFORMERS["sd3"].fields(config, dtype=dtype)
     model = fields.value
 
-    def weights(
-        param_dtype: str, lazy: bool, stored: StoredWeights | None, weights_loaded: bool
-    ) -> tuple[Variables, tuple[WeightLayout, ...]]:
-        tensors = diffusion.component_tensors(
-            directory, "transformer", stored=stored, weights_loaded=weights_loaded
-        )
+    def weights(source: _Reading) -> tuple[Variables, tuple[WeightLayout, ...]]:
         params, buffers, layouts = diffusion.translate_sd3_weights(
-            tensors, param_dtype=param_dtype, lazy=lazy
-        )
+            source.tensors("transformer"), param_dtype=source.param_dtype, lazy=source.lazy)
         return {"params": params, "buffers": buffers}, layouts
 
     return _transformer_denoiser(
@@ -559,8 +558,8 @@ def _sd3_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoi
 
 @dataclass(frozen=True)
 class _Family:
-    """A published transformer read by its family's fields and tensor routes (`diffusion.<family>_fields`,
-    `<family>_path`), conditioned on `text` of its model and laid out as its pipeline lays its latents:
+    """A published transformer read by its family's fields and tensor routes (`diffusion.TRANSFORMERS`),
+    conditioned on `text` of its model and laid out as its pipeline lays its latents:
     each geometry read from the built model, the sample size from its config."""
 
     family: str
@@ -573,14 +572,17 @@ class _Family:
     origin: Origin = "scheduler"
     frames: int | None = None
 
-    def __call__(self, config: dict, directory: Path, *, dtype: str | None) -> _Denoiser:
+    def __call__(self, config: dict, *, dtype: str | None) -> _Denoiser:
         from dew.interop import diffusion
 
-        fields = getattr(diffusion, f"{self.family}_fields")(config, dtype=dtype)
+        published = diffusion.TRANSFORMERS[self.family]
+        fields = published.fields(config, dtype=dtype)
         model = fields.value
         return _transformer_denoiser(
             f"{self.family}_transformer", model, fields, config, dtype,
-            *_transformer_source(directory, getattr(diffusion, f"{self.family}_path")), self.text(model),
+            _component_weights("transformer", functools.partial(diffusion.read_transformer,
+                                                                 routes=published.routes)),
+            functools.partial(diffusion.transformer_layouts, routes=published.routes), self.text(model),
             patch=self.patch(model), latent_input=self.latent_input(model),
             sample_size=self.sample_size(config), context_width=self.context_width(model),
             pipeline=self.pipeline(model), origin=self.origin, frames=self.frames)
@@ -715,61 +717,33 @@ def component_present(index: Mapping[str, object], name: str) -> bool:
     return isinstance(entry, list) and entry[0] is not None
 
 
-def _shapes(stored: StoredWeights | None, folder: str) -> dict[str, tuple[int, ...]] | None:
-    """The shapes of `folder`'s stored tensors, by their headers, where a pipeline
-    bound from saved variables writes its export through its source's layouts
-    (`StoredWeights`); None for a pipeline read from its weights, or where the
-    headers cannot be read offline."""
-    held = None if stored is None else stored.specs(folder)
-    return None if held is None else {name: spec.shape for name, (_, spec) in held.items()}
-
-
-def _component_tensors(directory: Path, component: str, stored: StoredWeights | None,
-                       params: Variables | None, *, weights: bool, metadata: tuple[str, ...] = ()
-                       ) -> Mapping[str, Stored] | None:
-    """What `component` binds its parameters from: nothing where `params` are given (bound as they are),
-    else its stored tensors, their headers alone (with `metadata`'s small tensors) where `weights` is False
-    (`diffusion.component_tensors`)."""
-    if params is not None:
-        return None
-    from dew.interop import diffusion
-
-    return diffusion.component_tensors(directory, component, stored=stored, weights_loaded=weights,
-                                       metadata=metadata)
-
-
-def _diffusion_vae(directory: Path, compute, *, param_dtype: str = "float32",
-                   params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
-                   weights: bool = True
+def _diffusion_vae(source: _Reading, params: Variables | None
                    ) -> tuple[AutoEncoder, Variables, tuple[WeightLayout, ...], dict]:
-    """Build the published autoencoder `vae/` holds, as `LOADERS` names its
-    class and an AutoencoderKL otherwise, with its parameters and their source
-    layouts; supplied `params` are bound without a weight read, and `lazy`
-    leaves read ones `SourceLeaf`s."""
-    from dew.interop.autoencoders.pretrained import LOADERS, load_kl_vae, registration
+    """Build the published autoencoder `vae/` holds, by the class its config
+    names and an AutoencoderKL otherwise, with its parameters and their source
+    layouts; supplied `params` are bound without a weight read."""
+    from dew.interop.autoencoders.pretrained import load_kl_vae, registration
 
-    class_name = _component_config(directory, "vae").get("_class_name")
-    entry = registration(class_name if isinstance(class_name, str) else None)
-    load = LOADERS.get(class_name or "", load_kl_vae)
-    tensors = _component_tensors(directory, "vae", stored, params, weights=weights,
-                                 metadata=() if entry is None else entry.metadata_tensors)
-    return load(directory, compute, subfolder="vae", param_dtype=param_dtype, params=params, lazy=lazy,
-                shapes=_shapes(stored, "vae"), tensors=tensors)
+    config = source.config("vae")
+    class_name = config.get("_class_name")
+    # A class no built-in loads is refused by name as the KL loader checks it.
+    load = registration(class_name if isinstance(class_name, str) else None) or load_kl_vae
+    return load(source.directory, source.compute, subfolder="vae", param_dtype=source.param_dtype,
+                params=params, lazy=source.lazy, read=config, shapes=source.shapes("vae"),
+                tensors=None if params is not None else source.tensors("vae", load.metadata_tensors))
 
-def _clip_towers(directory: Path, names: tuple[str, ...], compute, *, param_dtype: str = "float32",
-                 params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
-                 weights: bool = True):
+
+def _clip_towers(source: _Reading, names: tuple[str, ...], params: Variables | None):
     """Build the published CLIP text towers, their tokenizers, their parameters, the layouts those
-    parameters came from and the tokenizers' files, each pinned as it is loaded."""
+    parameters came from, the tokenizers' files, each pinned as it is loaded, and the towers' configs."""
     from dew.interop.text_encoders import translate_config
 
     towers, tokenizers, pins, layouts = [], [], [], ()
+    configs: dict[str, Mapping[str, object]] = {}
     bound = {} if params is None else params
     for name in names:
-        (tower, pinned), tree, recorded, _ = _conditioning_tower(
-            directory, name, translate_config, _text_head_path, compute,
-            lambda tower, pinned, _: (tower, pinned), params=params, param_dtype=param_dtype, lazy=lazy,
-            stored=stored, weights=weights)
+        (tower, pinned), tree, recorded, configs[name] = _conditioning_tower(
+            source, name, translate_config, _text_head_path, lambda tower, pinned, _: (tower, pinned), params)
         towers.append(tower)
         if params is None:
             bound = {**bound, name: tree}
@@ -777,12 +751,10 @@ def _clip_towers(directory: Path, names: tuple[str, ...], compute, *, param_dtyp
         pins.append(pinned)
         # The slow CLIP tokenizer the pipeline's own loads (`CLIPTokenizer`), through the one loader.
         tokenizers.append(pinned.transformers(cls="CLIPTokenizer"))
-    return tuple(towers), tuple(tokenizers), bound, layouts, tuple(pins)
+    return tuple(towers), tuple(tokenizers), bound, layouts, tuple(pins), configs
 
 
-def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dtype: str = "float32",
-              params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
-              weights: bool = True):
+def _t5_tower(source: _Reading, component: str, tokens: int, params: Variables | None):
     """Build the published T5 encoder as the conditioner's segment, with its
     parameters, their layouts and its config.
 
@@ -790,24 +762,20 @@ def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dt
     encoder, a Flux directory's second one; `tokens` is the sequence budget
     the pipeline pads to.
     """
-    from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_embedding, t5_path, translate_t5_config
 
     return _conditioning_tower(
-        directory, component, translate_t5_config, _t5_path, compute,
+        source, component, translate_t5_config, t5_path,
         lambda tower, pinned, _: T5Segment(tower, pinned.transformers(), component, tokens, files=pinned),
-        params=params, param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights,
-        validate=t5_embedding)
+        params, validate=t5_embedding)
 
 
-def _wan_conditioning(directory: Path, compute, *, tokens: int,
-                      guidance: float | None, param_dtype: str, params: Variables | None = None,
-                      lazy: bool = False, stored: StoredWeights | None = None, weights: bool = True
-                      ) -> tuple[WanConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                                 dict[str, Mapping[str, object]]]:
+def _wan_conditioning(source: _Reading, *, tokens: int, guidance: float | None, params: Variables | None
+                      ) -> _Conditioned[WanConditioner]:
     """Build Wan's conditioner (`_EncoderText`): the UMT5 encoder, its tokenizer, the parameters and their
     layouts; it embeds no guidance, and retains no tensor."""
     del guidance
-    from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
+    from dew.interop.text_encoders import t5_embedding, t5_path, translate_t5_config
 
     def umt5(config):
         if config.get("model_type") != "umt5":
@@ -816,30 +784,25 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int,
 
     def conditioner(tower, pinned, bound):
         held = bound if params is not None else {"text_encoder": bound}
-        return WanConditioner(tower, pinned.transformers(), held, str(directory), tokens=tokens,
-                              param_dtype=param_dtype, tokenizer_files=pinned)
+        return WanConditioner(tower, pinned.transformers(), held, str(source.directory), tokens=tokens,
+                              param_dtype=source.param_dtype, tokenizer_files=pinned)
     encoder, _, layouts, config = _conditioning_tower(
-        directory, "text_encoder", umt5, _t5_path, compute, conditioner, params=params,
-        param_dtype=param_dtype, lazy=lazy, stored=stored, weights=weights, validate=t5_embedding)
+        source, "text_encoder", umt5, t5_path, conditioner, params, validate=t5_embedding)
     return encoder, layouts, {}, {"text_encoder": config}
 
 
-def _conditioning_tower(directory: Path, component: str, translate, path_of, compute, wrap, *,
-                        params: Variables | None, param_dtype: str, lazy: bool, stored: StoredWeights | None,
-                        weights: bool, validate=None):
-    """`component`'s published text tower, translated at `compute`, its tokenizer pinned beside it, bound
-    (`bind_component`) into `wrap(tower, pinned, bound)`: that, the parameters, their layouts, the config."""
+def _conditioning_tower(source: _Reading, component: str, translate, path_of, wrap,
+                        params: Variables | None, *, validate=None):
+    """`component`'s published text tower, translated at the source's dtype, its tokenizer pinned beside it,
+    bound into `wrap(tower, pinned, bound)`: that, the parameters, their layouts, the config."""
     from dew.data.text import pin_tokenizer
 
-    config = _component_config(directory, component)
-    tower = translate(config).value.clone(dtype=compute)
-    pinned = pin_tokenizer(str(directory / ("tokenizer" + component.removeprefix("text_encoder"))))
-    tensors = _component_tensors(directory, component, stored, params, weights=weights)
-    return bind_component(
-        directory / component, component, config, tower, lambda name, rank: path_of(name),
-        lambda bound: wrap(tower, pinned, bound), prefix=("encoders", "conditioning", component),
-        params=params, param_dtype=param_dtype, lazy=lazy, validate=validate,
-        shapes=_shapes(stored, component), tensors=tensors)
+    config = source.config(component)
+    tower = translate(config).value.clone(dtype=source.compute)
+    pinned = pin_tokenizer(str(source.directory / ("tokenizer" + component.removeprefix("text_encoder"))))
+    return source.bound(component, config, tower, path_of, lambda bound: wrap(tower, pinned, bound), params,
+                        prefix=("encoders", "conditioning", component), validate=validate)
+
 
 def _qwen_vl_text_config(config: Mapping[str, object]) -> dict:
     """The Qwen3-VL encoder's text_config as the Qwen3 decoder it computes for a prompt.
@@ -864,12 +827,11 @@ _TEXT_ENCODER = ("encoders", "conditioning", "text_encoder")
 
 
 def _bind_language_model[C: ConditionEncoder](
-        directory: Path, record: decoder_parts.DecoderFields, family: str, rename: Callable[[str], str],
-        conditioner: Callable[[Variables], C], *, vision: tuple[str, ...], param_dtype: str,
-        params: Variables | None, lazy: bool, stored: StoredWeights | None = None, weights: bool = True
+        source: _Reading, record: decoder_parts.DecoderFields, family: str, rename: Callable[[str], str],
+        conditioner: Callable[[Variables], C], params: Variables | None, *, vision: tuple[str, ...]
         ) -> tuple[C, tuple[WeightLayout, ...], Mapping[str, np.ndarray]]:
     """Bind a language-model text encoder into the conditioner its pipeline runs."""
-    from dew.interop import diffusion
+    stored = source.stored
 
     def read(tensors: Mapping[str, Stored], *, lazy: bool
              ) -> tuple[Variables, tuple[WeightLayout, ...], list[str]]:
@@ -884,7 +846,7 @@ def _bind_language_model[C: ConditionEncoder](
                 aliases.setdefault(local, []).append(name)
         variables, readings = decoders.read_decoder(
             {local: tensors[names[0]] for local, names in aliases.items()}, record, family,
-            param_dtype=param_dtype, lazy=lazy)
+            param_dtype=source.param_dtype, lazy=lazy)
         layouts, kept = decoder_parts.decoder_layouts(
             readings, record, decoders.family_entry(family), place=lambda path: (*_TEXT_ENCODER, *path))
         bound = tuple(replace(layout, name=f"text_encoder/{name}")
@@ -893,19 +855,17 @@ def _bind_language_model[C: ConditionEncoder](
             name for name in tensors if name.startswith(vision)]
 
     if params is None:
-        tensors = diffusion.component_tensors(
-            directory, "text_encoder", stored=stored, weights_loaded=weights
-        )
-        variables, bound, unread = read(tensors, lazy=lazy)
-        if weights:
+        tensors = source.tensors("text_encoder")
+        variables, bound, unread = read(tensors, lazy=source.lazy)
+        if source.weights:
             retained: Mapping[str, np.ndarray] = {
                 f"text_encoder/{name}": np.asarray(tensors[name]) for name in unread
             }
         elif stored is not None and (held := stored.specs("text_encoder")) is not None:
-            source = stored.tensors({name: held[name] for name in unread})
+            kept = stored.tensors({name: held[name] for name in unread})
             retained = LazyTensors(
-                {f"text_encoder/{name}": source.specs[name] for name in unread},
-                lambda name: source[name.removeprefix("text_encoder/")],
+                {f"text_encoder/{name}": kept.specs[name] for name in unread},
+                lambda name: kept[name.removeprefix("text_encoder/")],
             )
         else:
             retained = {}
@@ -915,10 +875,10 @@ def _bind_language_model[C: ConditionEncoder](
     # The stored tensors as their specs alone (`Unread`), which a tie or an alias the read checks compares
     # by shape: no value of the encoder's is read where the supplied variables hold its weights.
     _, bound, unread = read(unread_specs({name: spec for name, (_, spec) in held.items()}), lazy=True)
-    source = stored.tensors({name: held[name] for name in unread})
+    kept = stored.tensors({name: held[name] for name in unread})
     return conditioner(params), bound, LazyTensors(
-        {f"text_encoder/{name}": source.specs[name] for name in unread},
-        lambda name: source[name.removeprefix("text_encoder/")])
+        {f"text_encoder/{name}": kept.specs[name] for name in unread},
+        lambda name: kept[name.removeprefix("text_encoder/")])
 
 def _text_name(name: str) -> str:
     """A multimodal text encoder's language-model tensor under its decoder's own name, its head too, as a
@@ -929,12 +889,8 @@ def _text_name(name: str) -> str:
     return named
 
 
-def _qwen_image_conditioning(directory: Path, compute, *,
-                             tokens: int, guidance: float | None, param_dtype: str,
-                             params: Variables | None = None, lazy: bool = False,
-                             stored: StoredWeights | None = None, weights: bool = True
-                             ) -> tuple[QwenImageConditioner, tuple[WeightLayout, ...],
-                                        Mapping[str, np.ndarray], dict[str, Mapping[str, object]]]:
+def _qwen_image_conditioning(source: _Reading, *, tokens: int, guidance: float | None,
+                             params: Variables | None) -> _Conditioned[QwenImageConditioner]:
     """Build Qwen-Image's conditioner: the Qwen3-VL language model, its
     processor's tokenizer and chat template, the parameters, their layouts
     and the vision tower as stored, which the text-to-image prompt never
@@ -942,19 +898,19 @@ def _qwen_image_conditioning(directory: Path, compute, *,
     del guidance
     from dew.data.text import pin_tokenizer
 
-    config = _component_config(directory, "text_encoder")
+    config = source.config("text_encoder")
     record = decoders.translate_config(_qwen_vl_text_config(config))
-    pinned = pin_tokenizer(str(directory / "processor"))
-    named = dtype_name(compute)
+    pinned = pin_tokenizer(str(source.directory / "processor"))
+    named = dtype_name(source.compute)
     if named is None:
         raise ValueError("Qwen-Image's Qwen3-VL encoder computes in a named dtype; pass dtype")
     decoder = from_record(CausalTransformer, {**record, "dtype": named})
     encoder, layouts, retained = _bind_language_model(
-        directory, record, "qwen3", _text_name,
-        lambda bound: QwenImageConditioner(decoder, pinned.transformers(), bound, str(directory),
-                                           tokens=tokens, param_dtype=param_dtype, tokenizer_files=pinned),
-        vision=("model.visual.",), param_dtype=param_dtype, params=params, lazy=lazy, stored=stored,
-        weights=weights)
+        source, record, "qwen3", _text_name,
+        lambda bound: QwenImageConditioner(
+            decoder, pinned.transformers(), bound, str(source.directory), tokens=tokens,
+            param_dtype=source.param_dtype, tokenizer_files=pinned),
+        params, vision=("model.visual.",))
     return encoder, layouts, retained, {"text_encoder": config}
 
 _FLUX2_TEXT: Mapping[str, tuple[Literal["qwen3", "mistral3"], tuple[int, ...]]] = MappingProxyType({
@@ -979,13 +935,9 @@ def _hidden_states_name(multimodal: bool) -> Callable[[str], str]:
     return _text_name if multimodal else lambda name: name
 
 
-def _hidden_states_conditioning(directory: Path, compute, *,
-                                pipeline: Literal["flux2", "z_image"], tokens: int, guidance: float | None,
-                                param_dtype: str,
-                                params: Variables | None = None, lazy: bool = False,
-                                stored: StoredWeights | None = None, weights: bool = True
-                                ) -> tuple[HiddenStatesConditioner, tuple[WeightLayout, ...],
-                                           Mapping[str, np.ndarray], dict[str, Mapping[str, object]]]:
+def _hidden_states_conditioning(source: _Reading, *, pipeline: Literal["flux2", "z_image"], tokens: int,
+                                guidance: float | None, params: Variables | None
+                                ) -> _Conditioned[HiddenStatesConditioner]:
     """Build FLUX.2's or Z-Image's conditioner: the text encoder's language
     model, the tokenizer and chat template, the parameters, their layouts and
     a Mistral-3's vision tower and projector as stored, which a text prompt
@@ -993,9 +945,9 @@ def _hidden_states_conditioning(directory: Path, compute, *,
     encoder's second-to-last layer with the template's thinking on."""
     from dew.data.text import pin_tokenizer
 
-    config = _component_config(directory, "text_encoder")
+    config = source.config("text_encoder")
     kind = _records.text(config.get("model_type"), "model_type")
-    pinned = pin_tokenizer(str(directory / "tokenizer"))
+    pinned = pin_tokenizer(str(source.directory / "tokenizer"))
     known = _FLUX2_TEXT if pipeline == "flux2" else {"qwen3": _FLUX2_TEXT["qwen3"]}
     if kind not in known:
         raise ValueError(f"The {pipeline} text encoder is one of {sorted(known)}, not {kind!r}")
@@ -1005,7 +957,7 @@ def _hidden_states_conditioning(directory: Path, compute, *,
     # text_config under the wrapper's head policy, Mistral3Config's tied head where the file states none.
     text = decoders.language_model_config(config) if multimodal else config
     record = decoders.translate_config(text)
-    named = dtype_name(compute)
+    named = dtype_name(source.compute)
     if named is None:
         raise ValueError(f"The {pipeline} text encoder computes in a named dtype; pass dtype")
     decoder = from_record(CausalTransformer, {**record, "dtype": named})
@@ -1017,53 +969,48 @@ def _hidden_states_conditioning(directory: Path, compute, *,
         raise ValueError(f"{pipeline} reads hidden state {max(layers)}, which a {decoder.num_layers}-layer "
                          "encoder does not have before its final norm")
     encoder, layouts, retained = _bind_language_model(
-        directory, record, _records.text(text["model_type"], "model_type"), _hidden_states_name(multimodal),
+        source, record, _records.text(text["model_type"], "model_type"), _hidden_states_name(multimodal),
         lambda bound: HiddenStatesConditioner(
-            decoder, pinned.transformers(), bound, str(directory),
+            decoder, pinned.transformers(), bound, str(source.directory),
             template=template, layers=layers, thinking=pipeline == "z_image", tokens=tokens,
-            guidance=guidance, param_dtype=param_dtype, tokenizer_files=pinned),
-        vision=_MISTRAL3_VISION if multimodal else (), param_dtype=param_dtype, params=params, lazy=lazy,
-        stored=stored, weights=weights)
+            guidance=guidance, param_dtype=source.param_dtype, tokenizer_files=pinned),
+        params, vision=_MISTRAL3_VISION if multimodal else ())
     return encoder, layouts, retained, {"text_encoder": config}
 
-def _image_safety(directory: Path, compute, *, param_dtype: str = "float32",
-                  params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
-                  weights: bool = True):
+def _image_safety(source: _Reading, params: Variables | None):
     """Build the safety head a file declares: the finish, its parameters, their
     layouts and the two configs it ships; supplied `params` are bound without
     a weight read."""
     from dew.inputs.diffusion import CLIPImageTransform, CLIPSafetyHead, ImageSafety
     from dew.interop.text_encoders import translate_vision_config
 
-    config = _component_config(directory, "safety_checker")
-    with open(directory / "feature_extractor" / "preprocessor_config.json") as handle:
+    config = source.config("safety_checker")
+    with open(source.directory / "feature_extractor" / "preprocessor_config.json") as handle:
         transform = json.load(handle)
-    head = CLIPSafetyHead(translate_vision_config(config).value.clone(dtype=compute),
-                          int(config["projection_dim"]), dtype=compute)
-    tensors = _component_tensors(directory, "safety_checker", stored, params, weights=weights)
-    finish, params, layouts, _ = bind_component(
-        directory / "safety_checker", "safety_checker", config, head, lambda name, rank: _safety_path(name),
-        lambda bound: ImageSafety(head, CLIPImageTransform.from_config(transform)),
-        prefix=("encoders", "safety"), params=params, param_dtype=param_dtype, lazy=lazy,
+    head = CLIPSafetyHead(translate_vision_config(config).value.clone(dtype=source.compute),
+                          int(config["projection_dim"]), dtype=source.compute)
+    finish, bound, layouts, _ = source.bound(
+        "safety_checker", config, head, _safety_path,
+        lambda bound: ImageSafety(head, CLIPImageTransform.from_config(transform)), params,
+        prefix=("encoders", "safety"),
         # The root scoring vectors and thresholds, the head's only one-name paths.
-        state=lambda name: (path := _safety_path(name)) is not None and len(path) == 1,
-        shapes=_shapes(stored, "safety_checker"), tensors=tensors)
-    return finish, params, layouts, {"safety_checker": config, "feature_extractor": transform}
+        state=lambda name: (path := _safety_path(name)) is not None and len(path) == 1)
+    return finish, bound, layouts, {"safety_checker": config, "feature_extractor": transform}
 
 
 def _text_head_path(name: str):
-    from dew.interop.text_encoders import _text_path
+    from dew.interop.text_encoders import text_path
     if name == "text_projection.weight":
         return ("text_projection", "kernel")
-    path = _text_path(name)
+    path = text_path(name)
     return None if path is None else ("text_model", *path)
 
 
 def _safety_path(name: str):
-    from dew.interop.text_encoders import _clip_path
+    from dew.interop.text_encoders import clip_path
     if name.startswith(("concept_embeds", "special_care_embeds")):
         return (name,)
-    return _clip_path(name.removeprefix("vision_model."))
+    return clip_path(name.removeprefix("vision_model."))
 
 
 class PipelineParts(TypedDict):

@@ -48,6 +48,7 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike, VariableDict
 from jax.typing import DTypeLike
 
+from dew.batch import thaw
 from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
 from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
@@ -57,7 +58,6 @@ if TYPE_CHECKING:
 
     from dew._records import JSON
     from dew.lora import _Bound
-    from dew.mesh import LogicalAxes
     from dew.nn.attention_residuals import AttentionResiduals
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.backbones.decoder_stack import DecoderBank, Loop, StackView
@@ -66,8 +66,6 @@ if TYPE_CHECKING:
     from dew.nn.cross_pass import CrossPass
     from dew.nn.dex import DifferentialExtension
     from dew.nn.dit import TextContext
-    from dew.nn.expert_low_rank import LowRank
-    from dew.nn.expert_routes import Variants
     from dew.nn.flops import ConditionWork
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.inputs import DenoisingCondition
@@ -107,7 +105,6 @@ __all__ = [
     "Decoding",
     "DenoisingModel",
     "DrawsAlone",
-    "ExpertBank",
     "Exposing",
     "Generating",
     "HiddenStates",
@@ -778,8 +775,13 @@ class AffineHead(Protocol):
 def head_table(model: nn.Module, variables) -> OutputTable | None:
     """`model`'s head over `variables` as one matrix (`AffineHead.output_table`),
     or None for a model whose head no matrix alone is, or that names none: the
-    one checked read of a model's output table, which a loss and a readout share."""
-    table = model.apply(variables, method="output_table") if isinstance(model, AffineHead) else None
+    one checked read of a model's output table, which a loss and a readout share.
+    A run's frozen leaves are read among its parameters (`dew.batch.thaw`): a
+    frozen tied embedding is the head, as a frozen untied head is (row 19372:
+    read apart from them, a tied head's read failed and an untied one's whole
+    logits were taken)."""
+    table = (model.apply(thaw(variables), method="output_table") if isinstance(model, AffineHead)
+             else None)
     if table is not None and not isinstance(table, OutputTable):
         raise TypeError(f"{type(model).__name__}.output_table gives a {type(table).__name__}, "
                         f"not an OutputTable")
@@ -794,6 +796,7 @@ def label_logits(model: nn.Module, variables, answers: jax.Array, ids: Sequence[
     (`LogitsFromHidden`), the labels' columns taken. No product is rebuilt from the vocabulary's rows,
     which carry no bias and no softcap."""
     held = np.asarray(ids, np.int64)
+    variables = thaw(variables)
     table = head_table(model, variables)
     if table is not None:
         return table.columns(answers, held.reshape(-1).tolist(), exact=True).reshape(
@@ -1676,6 +1679,15 @@ class TritonGemm(Protocol):
 
 
 @runtime_checkable
+class WorksBySlot(Protocol):
+    """Whether a mixer of a model works over every slot of the cache a call is handed
+    (`MixerBase.works_by_slot`), or `drafting`, its block drafter, which attends a row's whole context under a
+    mask: a server's steps over a dense cache then stop at their rows' reach."""
+
+    def works_by_slot(self, *, drafting: bool) -> bool: ...
+
+
+@runtime_checkable
 class BlockDenoiser(Protocol):
     """A diffusion language model that generates a canvas at a time, as
     DiffusionGemma does. `init_cache` allocates `batch_size` rows of a
@@ -1762,23 +1774,6 @@ class TimeScaled(Protocol):
 
     @property
     def time_scale(self) -> float: ...
-
-
-@runtime_checkable
-class ExpertBank(Protocol):
-    """A bank of one matrix an expert (`dew.nn.moe.ExpertLinear`), `[num_experts, in_features, features]`
-    over its `kernel_axes`, whose layer's dispatch adds an adapter's update to each of its grouped products:
-    its `low_rank`, which an adapter over the bank answers with its factors (`dew.lora`), each row's own
-    adapter's over a set (`variants`), and which are None where none does."""
-
-    num_experts: int
-    in_features: int
-    features: int
-    kernel_axes: LogicalAxes | None
-
-    def low_rank(self) -> LowRank | None: ...
-
-    def variants(self) -> Variants | None: ...
 
 
 @runtime_checkable

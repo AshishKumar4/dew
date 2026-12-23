@@ -233,13 +233,15 @@ def called_name(name: str, equation) -> str:
     took = launch_name(kernel, final, index)
     if not portable:
         _log.debug("kernel %s calls a hook of a local program: kept by none", took)
+    unstated = pending.context is None and pending.stated
     with _GUARD:
-        first = kernel_names.stated(name)
-        # An identity-only parameter cannot be kept across processes. Keep its canonical label
-        # but let JAX lower it in the context where it was traced.
-        held = None if first is None or not portable else (
-            hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
-        kernel_names.state(took, held, pending.context)
+        if not unstated:
+            first = kernel_names.stated(name)
+            # An identity-only parameter cannot be kept across processes. Keep its canonical label
+            # but let JAX lower it in the context where it was traced.
+            held = None if first is None or not portable else (
+                hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
+            kernel_names.state(took, held, pending.context)
         _LAUNCHES.setdefault(final, _LAUNCHES[digest])
     return took
 
@@ -334,7 +336,8 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     if not carried:
         read_launch()
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
-    own = _digest(traced)
+    unstated = pending.context is None and pending.stated
+    own = _digest(f"{traced}|unstated" if unstated else traced)
     took = launch_name(kernel, own)
     stated = None if pending.context is None or not pending.stated else (
         hashlib.sha256(f"{traced}|{kernel}|{pending.context!r}".encode()).hexdigest(), provenance)
@@ -344,7 +347,8 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
             launch.kernels[kernel] = model
         if pending.hooked:
             pending.provisional.add(took)
-        kernel_names.state(took, stated, pending.context)
+        if not unstated:
+            kernel_names.state(took, stated, pending.context)
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,

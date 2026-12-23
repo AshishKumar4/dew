@@ -98,18 +98,21 @@ def open_latent_cache(module: nn.Module, store: KVSpec, index: Opened | None, ke
     indexer's keys beside them where `index` states them (None on a layer that owns no indexer and reads
     another layer's selection), one compact row each, which a paged server keeps as a row's state.
     Returns the [B, S] slots of `key`'s tokens, an `append` that writes the new rows and returns the
-    whole cache, the index keys last or None, and the attention cache's own append, whose `query` puts a
-    query in the basis the stored keys are in."""
+    cache, the index keys last or None, each of the slots its keys are read at (`kv_cache.reaching`), and
+    the attention cache's own append, whose `query` puts a query in the basis the stored keys are in."""
     positions, written = open_kv_cache(module, store, key, valid=valid)
     cached_index = None if index is None else cache_variables(module, {INDEX_KEYS: index})[INDEX_KEYS]
 
     def append(new_key, new_value, new_index_keys):
-        full_key, full_value = written(new_key, new_value)
+        # Each to the slots the call reaches: the indexer scores every key it is handed, and its selection
+        # masks as many.
+        full_key, full_value = written(new_key, new_value, cut=True)
         if cached_index is not None:
             written_as(INDEX_KEYS, cached_index.value.dtype, new_index_keys.dtype)
             kept(cached_index, write_cache(cached_index.value, new_index_keys, written.positions), INDEX_KEYS,
                  positioned=True)
-        return full_key, full_value, None if cached_index is None else cached_index.value
+        index_keys = None if cached_index is None else cached_index.value[:, :full_key.shape[1]]
+        return full_key, full_value, index_keys
 
     return positions, append, written
 
@@ -138,6 +141,22 @@ def sow_selection(module: nn.Module, scores, agreements, visible, budget: int, *
               "budget": jnp.asarray(budget), **({} if agreements is None else {"agreements": agreements})}
     module.sow(SELECTIONS, "selection",
                {**record, **{name: jnp.asarray(value) for name, value in pooled.items()}})
+
+
+def sow_selection_bounds(module: nn.Module, kept_min, rejected_max, max_score, zero_gap,
+                         max_agreement) -> None:
+    """Sow bounded per-query selection margin statistics under SELECTIONS as `selection_bounds`, for chunked
+    selectors (`qsa.decode_slots`, `qsa.piece_bits`) that rank live windows without materializing full-width
+    score/agreement tables. Never at initialization."""
+    if module.is_initializing():
+        return
+    module.sow(SELECTIONS, "selection_bounds", {
+        "kept_min": kept_min,
+        "rejected_max": rejected_max,
+        "max_score": max_score,
+        "zero_gap": zero_gap,
+        "max_agreement": max_agreement,
+    })
 
 INDEXER_EPS = 1e-8
 """MaxText's `EPS` (src/maxtext/utils/globals.py at 538fe7a3), which its
@@ -1038,7 +1057,8 @@ class MultiHeadLatentAttention(LinearProducts):
             q_rot, rot, _, _ = self._rotated(
                 q_rot, rot,
                 positions if logical_positions is None else logical_positions)
-            latent, rot = append(latent[:, :, None], rot[:, :, None])
+            # The slots the call reaches alone: each latent read is expanded to its heads' keys and values.
+            latent, rot = append(latent[:, :, None], rot[:, :, None], cut=True)
             latent, rot = append.store.plain(latent)[:, :, 0], rot[:, :, 0]
             key, value = self._expand(latent, rot)
             own = self._cached_visibility(call.metadata, positions if logical_positions is None
@@ -1221,6 +1241,7 @@ class MLAMixer(MixerBase):
     # Dense and indexed layers alike read each token's ancestors' keys and its own (`call_visibility`).
     reads_forks = True
     reads_phase = True
+    works_by_slot = True
 
     q_lora_rank: int | None = None
     kv_lora_rank: int = 512

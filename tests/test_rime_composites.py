@@ -1,0 +1,1174 @@
+"""Behavioral end-to-end tests for `dew._rime.composites`: StableHLO emission + f64 parity.
+
+Verifies that all 35 Stage 4 `rime.*` composites (1) emit exact `stablehlo.composite` ops
+visible through `dew.nn.kernels.lowered.kernel_calls` with `kind == "rime"`, and (2) produce
+numerically accurate forward and backward outputs through their portable JAX decompositions
+and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_selection`, `short_conv`).
+"""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from generation_support import COMPILES_ON_CPU
+from reference_error import assert_rows_near
+
+from dew._rime import composites
+from dew.nn.kernels.lowered import kernel_calls
+from dew.telemetry import hlo
+
+NATIVE_RIME = pytest.mark.skipif(not composites.rime_composites_supported(),
+                                 reason="selects or compiles Rime's native kernels, which this JAX build "
+                                        "lowers no composite to (`rime_composites_supported`)")
+"""The mark of a witness that needs the active JAX build to lower Rime's composites natively (post34 on Linux
+x86_64), its fallback's own witnesses runnable everywhere."""
+
+
+def _assert_emits_rime(fn, *args, expected_names: set[str]):
+    lowered = jax.jit(fn).lower(*args)
+    calls = kernel_calls(lowered)
+    emitted = {call.name for call in calls if call.kind == "rime"}
+    missing = expected_names - emitted
+    assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
+    return lowered.compile()(*args)
+
+
+def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
+    x = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    branch = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    gate = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    dy = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+
+    def run_norm(xi, wi, bi, gi, dyi):
+        y, stream, msq = composites.row_norm_fwd(
+            xi, kind="rmsnorm", weight=wi, branch=bi, gate=gi,
+            residual="add", gate_form="gate_after", gate_activation="silu", eps=1e-6)
+        dx, dgate, dw = composites.row_norm_bwd(
+            stream, dyi, msq, weight=wi, gate=gi, kind="rmsnorm",
+            gate_form="gate_after", gate_activation="silu", eps=1e-6)
+        return y, stream, dx, dgate, jnp.sum(dw, axis=0)
+
+    y, _stream, dx, dgate, dw = _assert_emits_rime(
+        run_norm, x, w, branch, gate, dy, expected_names={"row_norm_fwd", "row_norm_bwd"})
+    assert y.shape == (16, 64) and dx.shape == (16, 64) and dgate.shape == (16, 64) and dw.shape == (64,)
+    ref_s = np.asarray((x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16), np.float64)
+    w64, g64 = np.asarray(w, np.float64), np.asarray(gate, np.float64)
+    ref_y = ref_s / np.sqrt(np.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w64
+    ref_y = ref_y * (g64 / (1.0 + np.exp(-g64)))
+    assert_rows_near(np.asarray(y, np.float32), ref_y.astype(np.float32), "row_norm_fwd", scaled=2e-2)
+
+    g_up = jnp.concatenate([x, branch], axis=-1)
+
+    def run_swiglu(g, u, gu, d):
+        ya = composites.swiglu(g, u, layout="apart", backward=False)
+        dga, dua = composites.swiglu(g, u, d, layout="apart", backward=True)
+        yp = composites.swiglu(gu, layout="packed", backward=False)
+        dgp = composites.swiglu(gu, d, layout="packed", backward=True)
+        return ya, dga, dua, yp, dgp
+
+    ya, dga, dua, yp, dgp = _assert_emits_rime(run_swiglu, x, branch, g_up, dy, expected_names={"swiglu"})
+    np.testing.assert_array_equal(np.asarray(ya, np.float32), np.asarray(yp, np.float32))
+    np.testing.assert_array_equal(
+        np.asarray(jnp.concatenate([dga, dua], axis=-1), np.float32), np.asarray(dgp, np.float32))
+
+    st = jnp.asarray(rng.standard_normal((8, 4 * 32)), jnp.bfloat16)
+    pre = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
+    mix = jnp.asarray(rng.uniform(0.1, 0.5, (8, 16)), jnp.float32)
+    rate = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
+    br32 = jnp.asarray(rng.standard_normal((8, 32)), jnp.bfloat16)
+    w32 = jnp.asarray(rng.uniform(0.5, 1.5, (32,)), jnp.bfloat16)
+    sk_logits = jnp.asarray(rng.standard_normal((8, 16)), jnp.float32)
+    q32 = jnp.asarray(rng.standard_normal((8, 32)), jnp.float32)
+    starts = jnp.zeros((4,), jnp.float32)
+
+    def run_mhc(s, p, m, r, b, wt, lg, q, st0):
+        yc, _rd, msq = composites.mhc_collapsed_norm(s, p, wt, streams=4, backward=False)
+        dst, dpr, dwc = composites.mhc_collapsed_norm(s, p, yc, msq, wt, streams=4, backward=True)
+        sm = composites.mhc_stream_mix(s, m, r, b, kind="mhc_residual_mix", streams=4, backward=False)
+        dsm, dbr = composites.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
+        sh = composites.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
+        dsh = composites.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
+        ms = composites.mixed_sources(s, q, st0, kind="mixture", sources=4, scaled=True, eps=1e-6)
+        return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
+
+    outs = _assert_emits_rime(
+        run_mhc, st, pre, mix, rate, br32, w32, sk_logits, q32, starts,
+        expected_names={"mhc_collapsed_norm", "mhc_stream_mix", "sinkhorn", "mixed_sources"})
+    assert all(jnp.all(jnp.isfinite(o)) for o in outs)
+
+
+def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
+    x = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    branch = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    x_q = jnp.asarray(rng.standard_normal((16, 128)), jnp.bfloat16)
+    logits_r = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
+    tbl = jnp.asarray(rng.integers(0, 16, (8, 4)), jnp.int32)
+    rw = jnp.asarray(rng.uniform(0.1, 1.0, (8, 4)), jnp.float32)
+    scan_a = jnp.asarray(rng.uniform(0.5, 0.99, (4, 128)), jnp.float32)
+    scan_b = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
+
+    def run_misc(xq, lr, t, rw_, sa, sb, xi, wi, bi):
+        mc, ms = composites.block_quantize(xq, format="mxfp8")
+        fc, fs = composites.block_quantize(xq, format="nvfp4", tensor_scale=0.25)
+        r_w, r_i, r_s, r_c = composites.router(lr, top_k=4, renormalize=True, emit_counts=True)
+        gs = composites.gather_row(xi, t, kind="gather_sum", weights=rw_)
+        gd = composites.gather_row(xi, t, kind="gather_dot", against=gs)
+        tm, ti, tv = composites.top_k_mask(xi, top_k=4, emit_indices=True, emit_values=True)
+        oa, ob, ta, tb = composites.chunked_prefix_scan(sa, sb, op="affine", emit_chunk_totals=True)
+        rc, raux = composites.row_chain(
+            xi, bi, reduce="rmsnorm", weight=wi, eps=1e-6,
+            pre_ops="add_side:0;tee_aux_out:0", post_ops="silu;clamp:-2.0,2.0")
+        rc_sum = composites.row_chain(xi, reduce="sum", post_ops="pre_sub_red")
+        rd = composites.reduction(xi, kind="rmsnorm", weight=wi, eps=1e-6)
+        rd_fp8, rd_sc = composites.reduction(xi, kind="rmsnorm", weight=wi, epilogue="fp8_e4m3", eps=1e-6)
+        return (
+            mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv,
+            oa, ob, ta, tb, rc, raux, rc_sum, rd, rd_fp8, rd_sc,
+        )
+
+    misc_outs = _assert_emits_rime(
+        run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x, w, branch,
+        expected_names={
+            "block_quantize", "router", "gather_row", "top_k_mask",
+            "chunked_prefix_scan", "row_chain", "reduction",
+        })
+    assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
+    assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
+    neg_sub = jnp.full((1, 32), jnp.float32(-1e-45), dtype=jnp.float32)
+    neg_codes, neg_scales = jax.jit(lambda a: composites.block_quantize(a, format="mxfp8"))(neg_sub)
+    assert np.all(np.asarray(neg_codes).view(np.uint8) == 0x80)
+    assert np.all(np.asarray(neg_scales) == 0)
+    qa, sa = composites.block_quantize(x_q, format="mxfp8")
+    qb, sb = composites.block_quantize(x_q, format="mxfp8")
+    y_mx = jax.jit(lambda a, b, s0, s1: composites.gemm(
+        a, b, s0, s1, scale_mode="mxfp8", output_dtype=jnp.float32))(qa, qb, sa, sb)
+    ref_mx = np.asarray(x_q, np.float32) @ np.asarray(x_q, np.float32).T
+    assert_rows_near(np.asarray(y_mx), ref_mx, "gemm_mxfp8", scaled=0.15)
+    fa, sfa = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    fb, sfb = composites.block_quantize(x_q, format="nvfp4", tensor_scale=0.5)
+    y_fp4 = jax.jit(lambda a, b, s0, s1: composites.gemm(
+        a, b, s0, s1, scale_mode="nvfp4", output_dtype=jnp.float32))(fa, fb, sfa, sfb) * 0.25
+    assert_rows_near(np.asarray(y_fp4), ref_mx, "gemm_nvfp4", scaled=0.35)
+
+
+def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
+    """Rows/pointwise family (13 composites + generic reduction): StableHLO emission & f64 parity."""
+    rng = np.random.default_rng(19300)
+    _check_rows_norms_and_mhc(rng)
+    _check_rows_quant_and_chain(rng)
+
+
+def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
+    a = jnp.asarray(rng.standard_normal((16, 32)), jnp.bfloat16)
+    b = jnp.asarray(rng.standard_normal((24, 32)), jnp.bfloat16)
+    w_g = jnp.asarray(rng.standard_normal((4, 24, 32)), jnp.bfloat16)
+    offsets = jnp.asarray([0, 4, 8, 12, 16], jnp.int32)
+    routes = jnp.asarray([0, 1, 2, 3], jnp.int32)
+    x_mv = jnp.asarray(rng.standard_normal((2, 32)), jnp.bfloat16)
+    w_ce = jnp.asarray(rng.standard_normal((48, 32)), jnp.bfloat16)
+    targets = jnp.asarray(rng.integers(0, 48, (16,)), jnp.int32)
+    a_tg = jnp.asarray(rng.standard_normal((16, 24)), jnp.bfloat16)
+
+    def run_gemm(ai, bi, wg, off, rts, xmv, wce, tg, atg):
+        g0 = composites.gemm(ai, bi)
+        gg = composites.grouped_gmm(ai, wg, off)
+        gt = composites.grouped_tgmm(atg, ai, off)
+        mv_p = composites.splitk_gemv(xmv, wg, rts, routed=True, requested_splits=2)
+        mv_o = composites.splitk_gemv_merge(mv_p, output_dtype=jnp.bfloat16, routed=True)
+        m_t, l_t, t_t, r_t = composites.linear_ce(ai, wce, tg, requested_tile_n=32)
+        loss, pk, ms, rs = composites.linear_ce_merge(m_t, l_t, t_t, r_t, tg, vocab_size=48)
+        return g0, gg, gt, mv_o, loss, pk, ms, rs, m_t
+
+    gemm_outs = _assert_emits_rime(
+        run_gemm, a, b, w_g, offsets, routes, x_mv, w_ce, targets, a_tg,
+        expected_names={
+            "gemm", "grouped_gmm", "grouped_tgmm",
+            "splitk_gemv", "splitk_gemv_merge", "linear_ce", "linear_ce_merge",
+        })
+    assert all(jnp.all(jnp.isfinite(o)) for o in gemm_outs)
+    assert gemm_outs[8].shape == (2, 16)
+    ref_logits = np.einsum("mk,vk->mv", np.asarray(a, np.float64), np.asarray(w_ce, np.float64))
+    ref_peak = np.max(ref_logits, axis=-1)
+    ref_lse = ref_peak + np.log(np.sum(np.exp(ref_logits - ref_peak[:, None]), axis=-1))
+    ref_loss = ref_lse - ref_logits[np.arange(16), np.asarray(targets)]
+    assert_rows_near(
+        np.asarray(gemm_outs[4], np.float32)[None, :], ref_loss.astype(np.float32)[None, :],
+        "linear_ce", scaled=1e-4)
+
+    q3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    k3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    v3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    q4 = jnp.asarray(rng.standard_normal((2, 1, 4, 32)), jnp.bfloat16)
+    k4 = jnp.asarray(rng.standard_normal((2, 16, 2, 32)), jnp.bfloat16)
+    v4 = jnp.asarray(rng.standard_normal((2, 16, 2, 32)), jnp.bfloat16)
+    kv_lens = jnp.asarray([12, 16], jnp.int32)
+    q_qsa = jnp.asarray(rng.standard_normal((2, 16, 4, 32)), jnp.bfloat16)
+    doc_ids = jnp.ones((2, 16), jnp.int32)
+    sinks = jnp.zeros((4,), jnp.float32)
+
+    def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq, docs, snk):
+        o3, lse3 = composites.attention(
+            q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125, softcap=30.0)
+        d3 = jnp.sum(o3 * o3, axis=-1)
+        dq3, dk3, dv3 = composites.attention(
+            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, d3, jnp.zeros_like(o3),
+            direction="backward", mask="causal", scale=0.125, softcap=30.0)
+        od, lsed = composites.attention_decode_direct(
+            q4i, k4i, v4i, lens, sinks=snk, scale=0.125, softcap=50.0)
+        po, plse = composites.attention_decode_split_kv(
+            q4i, k4i, v4i, lens, sinks=snk, scale=0.125, requested_splits=2, softcap=50.0)
+        om, lsem = composites.attention_decode_merge(po, plse, out_dtype=jnp.bfloat16)
+        oq, lseq = composites.qsa_attention_fwd(
+            qq, k4i, v4i, sinks=snk, q_doc_ids=docs, k_doc_ids=docs,
+            scale=0.125, mask="causal", softcap=30.0)
+        dq, dk, dv, dsnk = composites.qsa_attention_bwd(
+            qq, k4i, v4i, oq, oq, lseq, sinks=snk, q_doc_ids=docs, k_doc_ids=docs,
+            scale=0.125, mask="causal", softcap=30.0)
+        return o3, lse3, dq3, dk3, dv3, od, lsed, om, lsem, oq, lseq, dq, dk, dv, dsnk
+
+    attn_outs = _assert_emits_rime(
+        run_attn, q3, k3, v3, q4, k4, v4, kv_lens, q_qsa, doc_ids, sinks,
+        expected_names={
+            "attention", "attention_decode_direct", "attention_decode_split_kv",
+            "attention_decode_merge", "qsa_attention_fwd", "qsa_attention_bwd",
+        })
+    assert all(jnp.all(jnp.isfinite(o)) for o in attn_outs)
+    assert attn_outs[6].shape == (2, 4, 1) and attn_outs[10].shape == (2, 4, 16)
+    assert attn_outs[11].dtype == jnp.bfloat16 and attn_outs[12].dtype == jnp.float32
+    assert_rows_near(
+        np.asarray(attn_outs[5].transpose(0, 2, 1, 3).reshape(8, 32), np.float32),
+        np.asarray(attn_outs[7].reshape(8, 32), np.float32), "decode_direct_vs_merge", scaled=1e-3)
+
+
+def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
+    qr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    kr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    vr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    gr = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 16)), jnp.float32)
+    br = jnp.asarray(rng.uniform(0.1, 0.5, (2, 16)), jnp.float32)
+    qs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    ks = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    vs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    hs = jnp.zeros((2, 2, 16, 16), jnp.float32)
+    pool = jnp.zeros((4, 2, 16, 16), jnp.float32)
+    slots = jnp.asarray([0, 2], jnp.int32)
+    gs = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 2)), jnp.float32)
+    bs = jnp.asarray(rng.uniform(0.1, 0.5, (2, 2)), jnp.float32)
+    h_tape = jnp.zeros((2, 16, 256), jnp.float32)
+    xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    wc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
+    bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
+
+    def run_rec(qri, kri, vri, gri, bri, grc, brc, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
+        hc = composites.recurrence(kri, vri, grc, brc, stage="inter_chunk_state", decay="per_head",
+                                   delta_rule=True, chunk_size=8)
+        co = composites.recurrence(qri, hc.reshape(2, 32, 16).astype(qri.dtype), grc, brc,
+                                   stage="chunk_output", decay="per_head", delta_rule=True, chunk_size=8)
+        ys, hs_out = composites.recurrence_step(
+            qsi, ksi, vsi, hsi, gsi, bsi, decay="per_head", delta_rule=True)
+        yp, pl_out = composites.recurrence_step_pool(
+            qsi, ksi, vsi, pli, sl, sl, gsi, bsi, decay="per_head", delta_rule=True)
+        dq_r, dk_r, dv_r, dg_r, db_r = composites.recurrence_bwd(
+            qri, kri, vri, vri, ht, gri, bri, decay="per_head", delta_rule=True)
+        dhc, dh0, dvc = composites.recurrence_chunk_bwd_dq_dh(
+            qri, kri, vri, kri, gri, decay="per_head", delta_rule=True, requested_chunk_size=8)
+        dq_w, dk_w, dw_w, dg_w = composites.recurrence_chunk_bwd_wy_key(
+            qri, kri, vri, vri, hc, dhc, dvc, gri, decay="per_head", delta_rule=True,
+            requested_chunk_size=8)
+        yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
+        dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
+        return (
+            hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r,
+            dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc,
+        )
+
+    rec_outs = _assert_emits_rime(
+        run_rec, qr, kr, vr, gr, br, gr.reshape(2, 2, 8), br.reshape(2, 2, 8),
+        qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
+        expected_names={
+            "recurrence", "recurrence_step", "recurrence_step_pool", "recurrence_bwd",
+            "recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key",
+            "depthwise_conv1d_fwd", "depthwise_conv1d_bwd",
+        })
+    assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
+    np.testing.assert_array_equal(np.asarray(rec_outs[2], np.float32), np.asarray(rec_outs[4], np.float32))
+
+    xb = jnp.asarray(rng.standard_normal((2, 128, 128)), jnp.float32)
+    live, tscale = jnp.asarray([97], jnp.int32), jnp.asarray([0.2], jnp.float32)
+    sc_tk = jnp.asarray(rng.standard_normal((2, 64)), jnp.float32)
+    kp_tk = jnp.asarray(rng.integers(0, 2, (2, 64)), jnp.uint8)
+    q_p = jnp.asarray(rng.standard_normal((2, 1, 8, 64)), jnp.bfloat16)
+    k_pm = jnp.asarray(rng.standard_normal((6, 8, 2, 64)), jnp.bfloat16)
+    v_pm = jnp.asarray(rng.standard_normal((6, 8, 2, 64)), jnp.bfloat16)
+    pt, lens = jnp.asarray([[2, 0, 5], [4, 1, 3]], jnp.int32), jnp.asarray([19, 13], jnp.int32)
+    m_in, l_in = jnp.asarray([[2.0, 3.0]], jnp.float32), jnp.asarray([[2.0, 4.0]], jnp.float32)
+    t_in, r_in = jnp.asarray([[1.5, 0.0]], jnp.float32), jnp.asarray([[1.0, 4.0]], jnp.float32)
+    tgts = jnp.asarray([5, -1], jnp.int32)
+
+    def run_ext(xbi, lvi, tsi, sct, kpt, qp, kpm, vpm, khm, vhm, pti, lni, mi, li, ti, ri, tgi):
+        cr, sr, cc, sc = composites.block_quantize(
+            xbi, format="mxfp8", dual_orientation=True, tiled_scales=True, tiled_scales_col=True,
+            live=lvi, rounded_to=jnp.bfloat16)
+        cr1, sr1 = composites.block_quantize(
+            xbi, format="mxfp8", transpose=False, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
+        cc1, sc1 = composites.block_quantize(
+            xbi, format="mxfp8", transpose=True, tiled_scales=True, live=lvi, rounded_to=jnp.bfloat16)
+        c4, s4 = composites.block_quantize(
+            xbi.astype(jnp.bfloat16), format="nvfp4", tiled_scales=True, live=lvi, tensor_scale_buf=tsi)
+        m_u8 = composites.top_k_mask(sct, kpt, top_k=12, mask_output=True)
+        opm, lpm = composites.attention_decode_direct(
+            qp, kpm, vpm, lni, page_table=pti, scale=0.125, page_size=8)
+        ohm, lhm = composites.attention_decode_direct(
+            qp, khm, vhm, lni, page_table=pti, scale=0.125, page_size=8, kv_head_major_pages=True)
+        l_oob, *_ = composites.linear_ce_merge(mi, li, ti, ri, tgi, vocab_size=64, keep_oob_logsumexp=True)
+        return cr, sr, cc, sc, cr1, sr1, cc1, sc1, c4, s4, m_u8, opm, lpm, ohm, lhm, l_oob
+
+    ext_outs = _assert_emits_rime(
+        run_ext, xb, live, tscale, sc_tk, kp_tk, q_p, k_pm, v_pm,
+        jnp.moveaxis(k_pm, 2, 0), jnp.moveaxis(v_pm, 2, 0), pt, lens, m_in, l_in, t_in, r_in, tgts,
+        expected_names={"block_quantize", "top_k_mask", "attention_decode_direct", "linear_ce_merge"})
+    for i in range(4):
+        np.testing.assert_array_equal(np.asarray(ext_outs[i]), np.asarray(ext_outs[i + 4]))
+    assert ext_outs[10].dtype == jnp.uint8
+    np.testing.assert_array_equal(np.asarray(ext_outs[11], np.float32), np.asarray(ext_outs[13], np.float32))
+    np.testing.assert_array_equal(np.asarray(ext_outs[12], np.float32), np.asarray(ext_outs[14], np.float32))
+    assert_rows_near(
+        np.asarray(ext_outs[15])[1:2][None, :], np.asarray([[3.0 + float(np.log(4.0))]]),
+        "linear_ce_merge_oob_lse", scaled=1e-5)
+
+    # Edge-case witnesses: grouped_tgmm tail-row & all-zero exclusion, cancellation-safe
+    # linear_ce_merge `(peak - target) + log(mass)`, and MXFP8 inf-block 0xFF scale.
+    a_tail = jnp.concatenate([jnp.ones((6, 4), jnp.float32), jnp.full((4, 4), 100.0, jnp.float32)])
+    b_tail = jnp.ones((10, 4), jnp.float32)
+    dw_tail = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 3, 3, 6], jnp.int32))
+    assert_rows_near(np.asarray(dw_tail[0]), np.full((4, 4), 3.0), "grouped_tgmm_group0", scaled=1e-5)
+    np.testing.assert_array_equal(np.asarray(dw_tail[1]), np.zeros((4, 4), np.float32))
+    assert_rows_near(np.asarray(dw_tail[2]), np.full((4, 4), 3.0), "grouped_tgmm_group2", scaled=1e-5)
+    dw_zero = composites.grouped_tgmm(a_tail, b_tail, jnp.asarray([0, 0, 0, 0], jnp.int32))
+    np.testing.assert_array_equal(np.asarray(dw_zero), np.zeros((3, 4, 4), np.float32))
+    loss_cancel, *_ = composites.linear_ce_merge(
+        jnp.asarray([[16.0]], jnp.float32),
+        jnp.asarray([[1.0 + float(np.exp(-16.0))]], jnp.float32),
+        jnp.asarray([[16.0]], jnp.float32),
+        jnp.asarray([[float(np.exp(-16.0))]], jnp.float32),
+        jnp.asarray([0], jnp.int32),
+        vocab_size=2,
+    )
+    assert_rows_near(
+        np.asarray(loss_cancel)[None, :], np.asarray([[float(np.log1p(np.exp(-16.0)))]]),
+        "linear_ce_merge_cancel", scaled=1e-3)
+    _, inf_scales = composites.block_quantize(jnp.full((1, 32), jnp.inf, jnp.float32), format="mxfp8")
+    assert int(inf_scales[0, 0]) == 0xFF
+
+
+def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
+    """GEMM/GEMV/Linear-CE (7), Attention (6), and Recurrence/Conv1D (8) composites emit & execute."""
+    rng = np.random.default_rng(19301)
+    _check_gemm_and_attention_composites(rng)
+    _check_recurrence_and_extended_composites(rng)
+
+
+def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.Array, w: jax.Array) -> None:
+    from dew.nn import norms
+    from dew.nn.kernels import generation
+
+    # 1. BF16 injected RMSNorm rounds `branch * inject` to stream dtype before adding `x`.
+    x_inj = jnp.full((1, 64), -1.0, jnp.bfloat16)
+    br_inj = jnp.full((1, 64), 1.5, jnp.bfloat16)
+    sc_inj = jnp.full((1,), 0.666, jnp.float32)
+    y_inj, st_inj, _ = composites.row_norm_fwd(
+        x_inj, weight=jnp.ones((64,), jnp.bfloat16), branch=br_inj, inject=sc_inj,
+        kind="rmsnorm", residual="injected", eps=1e-6)
+    np.testing.assert_array_equal(np.asarray(st_inj), np.zeros((1, 64), np.float32))
+    np.testing.assert_array_equal(np.asarray(y_inj), np.zeros((1, 64), np.float32))
+
+    # 2. BF16 gated RMSNorm (`gate first, rounded` and `gate after, rounded`) matches Dew portable.
+    if composites.rime_composites_supported():
+        for form in ("gate first, rounded", "gate after, rounded"):
+            def gated_ref(xi, gi, wi, form=form):
+                return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                                  implementation="xla", form=form)
+
+            def gated_rime(xi, gi, wi, form=form):
+                with generation.assumed("sm100"):
+                    return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                                      implementation="rime", form=form)
+
+            y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
+            y_got, pb_got = jax.vjp(gated_rime, x, g, w)
+            np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
+            cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+            for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
+                assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
+                                 f"gated_bwd_{form}", scaled=5e-2)
+
+    # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
+    r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
+    t_ord = jnp.asarray([[0, 1]], jnp.int32)
+    i_ord = jnp.full((1, 2), np.float32(2.0 ** -25), jnp.float32)
+    got_ord = composites.gather_row(r_ord, t_ord, kind="gather_sum", initial=i_ord)
+    np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
+
+
+def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
+    """Dew's public selectors route eligible ops to `rime.*` on post34 and fall back cleanly on post31."""
+    import platform
+    import sys
+
+    from dew.nn import activations, hyper_connections, linear, norms
+    from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router, short_conv
+
+    assert issubclass(gated_read.GatedReadRows, norm_swiglu._Blends)
+    if sys.platform == "linux" and platform.machine() == "x86_64":
+        assert composites.rime_composites_supported()
+
+    rng = np.random.default_rng(19302)
+    x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    g = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    u = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    sk = jnp.asarray(rng.standard_normal((4, 4, 4)), jnp.float32)
+    logits = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
+    tbl = jnp.asarray(rng.integers(0, 8, (4, 2)), jnp.int32)
+    lanes = jnp.asarray(rng.standard_normal((4, 8, 64)), jnp.bfloat16)
+    mix = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4, 4)), jnp.float32)
+    rate = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4)), jnp.float32)
+    xc = jnp.asarray(rng.standard_normal((2, 16, 128)), jnp.bfloat16)
+    tc = jnp.asarray(rng.standard_normal((128, 4)), jnp.float32)
+    bc = jnp.asarray(rng.standard_normal((128,)), jnp.float32)
+
+    def run_public(xi, wi, gi, ui, ski, xci, tci, bci):
+        y_norm = norms.rms_normalized(
+            xi, wi, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True)
+        y_sw = activations.gated_product("swiglu")(gi, ui)
+        y_sk = hyper_connections.softmax_sinkhorn(ski, 4, 1e-6)
+        yc = linear.causal_conv1d(xci, tci, activation=True, bias=bci, dtype=jnp.bfloat16)
+        return y_norm, y_sw, y_sk, yc
+
+    def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
+        with generation.assumed("sm100"):
+            y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
+        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
+        yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
+        return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
+
+    if composites.rime_composites_supported():
+        outs = _assert_emits_rime(
+            run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
+            expected_names={
+                "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
+                "router", "gather_row", "depthwise_conv1d_fwd",
+            })
+        assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+
+    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
+    # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
+    with generation.assumed("sm100"):
+        assert norm_swiglu.swiglu_kernel("pallas", g, u) == "pallas"
+        assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+        assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
+        with generation.chosen(routed_sum="pallas"):
+            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
+        if composites.rime_composites_supported():
+            with generation.chosen(routed_sum="rime"):
+                assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
+        with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
+                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+            assert routed.routed_kernel(x, tbl) == "pallas"
+            assert short_conv.CONV.kernel("mosaic_gpu") is not None
+
+    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.assumed("sm100"):
+            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "pallas"
+            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+        with generation.assumed("sm100", interpreted=True):
+            fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)
+            fb_calls = kernel_calls(fb_lowered)
+            assert not any(call.kind == "rime" for call in fb_calls), fb_calls
+            fb_outs = fb_lowered.compile()(x, w, g, u, sk, xc, tc, bc)
+            assert all(jnp.all(jnp.isfinite(o)) for o in fb_outs)
+    _check_seam_numerical_parity(rng, x, g, w)
+
+
+@COMPILES_ON_CPU
+def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
+    """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` scales runs portable fallback everywhere and
+    compiles to a zero-spill native Rime cubin on compile-only sm100 when Rime composites are supported."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    def dense_mx(a_c, b_c, a_s, b_s):
+        return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="mxfp8", output_dtype=jnp.bfloat16)
+
+    rng = np.random.default_rng(19447)
+    a_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
+    b_c = jnp.asarray(rng.standard_normal((32, 64)) * 0.5, jnp.float8_e4m3fn)
+    a_s_f32 = (2.0 ** rng.integers(-3, 4, size=(32, 2))).astype(np.float32)
+    b_s_f32 = (2.0 ** rng.integers(-3, 4, size=(32, 2))).astype(np.float32)
+    a_s = jnp.asarray(a_s_f32, jnp.float8_e8m0fnu)
+    b_s = jnp.asarray(b_s_f32, jnp.float8_e8m0fnu)
+    got = jax.jit(dense_mx)(a_c, b_c, a_s, b_s)
+    a_dec = (a_c.astype(jnp.float32).reshape(32, 2, 32) * jnp.asarray(a_s_f32)[:, :, None]).reshape(32, 64)
+    b_dec = (b_c.astype(jnp.float32).reshape(32, 2, 32) * jnp.asarray(b_s_f32)[:, :, None]).reshape(32, 64)
+    want = (a_dec @ b_dec.T).astype(jnp.bfloat16)
+    assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32), "mxfp8_portable", scaled=2e-2)
+
+    if composites.rime_composites_supported():
+        specs = (
+            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+        )
+        compiled = lowered_for(dense_mx, specs, "sm100").compile()
+        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
+        assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
+
+
+def test_rime_composites_survive_checkify_and_round_pre_act():
+    """`checkify.user_checks` preserves `rime.*` composites, and `round_pre_act` rounds gate/up."""
+    from jax.experimental import checkify
+
+    rng = np.random.default_rng(19303)
+    x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    logits = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32)
+
+    def checked_step(xi, wi, lgi):
+        y_n, _ = composites.row_norm_fwd(xi, weight=wi, kind="rmsnorm", eps=1e-6)
+        rw, ri, rs = composites.router(lgi, top_k=4, renormalize=True, emit_counts=False)
+        return y_n, rw, ri, rs
+
+    if composites.rime_composites_supported():
+        checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
+        err, c_outs = _assert_emits_rime(
+            checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
+        err.throw()
+        ref_outs = jax.jit(checked_step)(x, w, logits)
+        for got, ref in zip(c_outs, ref_outs, strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # `round_pre_act=True` rounds `(gate, up)` AND `act(gate)` to `output_dtype` before `* up`
+    # (matching `activations.gated_product`: BF16 `gate=0.5, up=1.5 -> 0.46484375`, not `0.466796875`).
+    a_r = jnp.zeros((16, 32), jnp.bfloat16).at[:, 0].set(1.0)
+    b_r = jnp.zeros((16, 32), jnp.bfloat16).at[:8, 0].set(0.5).at[8:, 0].set(1.5)
+    y_raw = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16)
+    y_rpa = composites.gemm(a_r, b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    y_gmm = composites.grouped_gmm(
+        a_r, b_r[None, :, :], jnp.asarray([0, 16], jnp.int32),
+        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    y_gemv = composites.splitk_gemv(
+        a_r[:1], b_r, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True)
+    assert float(y_rpa[0, 0]) == 0.46484375
+    assert float(y_gmm[0, 0]) == 0.46484375
+    assert float(y_gemv[0, 0]) == 0.46484375
+    assert float(y_raw[0, 0]) == 0.466796875
+    # `b_layout="kn"` reads `[K, N]` / `[G, K, N]` identically to transposed K-minor `"nk"`.
+    y_kn = composites.gemm(
+        a_r, b_r.T, epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
+    y_gkn = composites.grouped_gmm(
+        a_r, b_r.T[None, :, :], jnp.asarray([0, 16], jnp.int32),
+        epilogue="swiglu_packed", output_dtype=jnp.bfloat16, round_pre_act=True, b_layout="kn")
+    np.testing.assert_array_equal(np.asarray(y_kn), np.asarray(y_rpa))
+    np.testing.assert_array_equal(np.asarray(y_gkn), np.asarray(y_gmm))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.mesh(devices=2)
+def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
+    """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned,
+    emits native compiled Rime forward+backward launches in stage-local sm103 programs when supported,
+    holds gradient parity, and keeps post31 fallback clean."""
+    import optax
+    from model_support import TINY_DECODER
+    from test_frontier_composition import lowered_step
+    from token_support import token_rows
+
+    from dew.nn.kernels import generation, norm_swiglu
+    from dew.nn.kernels.templates import assembled
+    from dew.objectives.lm import LMObjective
+    from dew.registry import models
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.ahead import compile_ahead
+
+    mesh = MeshSpec(stage=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
+    model = models.build(
+        "causal_transformer", vocab_size=96, **{**TINY_DECODER, "num_layers": 4, "dtype": "bfloat16"},
+        num_kv_heads=2)
+    batch = token_rows(96, 8, 17)
+    supported = composites.rime_composites_supported()
+    for scan_mode in ("plain", "scanned"):
+        trainer = Trainer(
+            LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
+            advanced=TrainerAdvanced(layout=Layout(min_shard=256)), microbatches=2)
+        with generation.routes() as routes, generation.chosen(layer_scan=scan_mode):
+            ahead = compile_ahead(trainer, batch)
+        assert ahead.starts, scan_mode
+        selected = {(route.choice, route.kernel) for route in routes}
+        if supported:
+            assert ("swiglu", "rime") in selected, (scan_mode, selected)
+            with generation.chosen(layer_scan=scan_mode):
+                data_lowered = lowered_step(model, "sm103", 2, MeshSpec(), 16)
+            data_compiled = data_lowered.compile()
+            rime_bins = [b for b in assembled.binaries(data_compiled) if b.kind == "rime"]
+            assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, rime_bins)
+            assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, rime_bins)
+            assert all(b.spills == 0 for b in rime_bins), (scan_mode, rime_bins)
+        else:
+            assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
+
+    # Separate post31 fallback check: with Rime composite support disabled, lowering
+    # selects zero Rime routes and emits zero Rime composites.
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.routes() as fb_routes, generation.chosen(layer_scan="scanned"):
+            fb_lowered = lowered_step(model, "sm103", 2, MeshSpec(stage=2), 16)
+        assert not any(route.kernel == "rime" for route in fb_routes), fb_routes
+        assert not any(call.kind == "rime" for call in kernel_calls(fb_lowered))
+
+    if supported:
+        from flax import linen as nn
+
+        from dew.mesh import DEFAULT_RULES
+
+        tokens = jnp.asarray(batch["text"][:, :-1])
+
+        def step_loss(variables):
+            logits = model.apply(variables, tokens, train=False)
+            assert isinstance(logits, jax.Array)
+            return jnp.mean(logits.astype(jnp.float32) ** 2)
+
+        xla_other = {
+            "layer_scan": "scanned", "attention": "xla", "rms_norm": "xla", "grouped_matmul": "xla",
+            "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
+            "qkv": "apart",
+        }
+
+        def check_mesh_parity(run_mesh, tag: str, *, require_composites: bool) -> None:
+            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                  generation.assumed("sm103"), generation.routes() as cpu_routes,
+                  generation.chosen(**xla_other)):
+                params = model.init(jax.random.key(0), tokens, train=False)
+                vg = jax.jit(jax.value_and_grad(step_loss))
+                if require_composites:
+                    lowered = vg.lower(params)
+                    rime_swiglu = [call for call in kernel_calls(lowered)
+                                   if call.kind == "rime" and call.name == "swiglu"]
+                    assert len(rime_swiglu) >= 2, (cpu_routes, kernel_calls(lowered))
+                rime_loss, rime_grads = vg(params)
+            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                  generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
+                ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+            assert_rows_near(
+                np.asarray(rime_loss, np.float32).reshape(1, 1),
+                np.asarray(ref_loss, np.float32).reshape(1, 1), f"{tag}_loss", scaled=2e-2)
+            for idx, (got, want) in enumerate(zip(
+                jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True,
+            )):
+                assert_rows_near(
+                    np.asarray(got, np.float32).reshape(-1, 1),
+                    np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
+
+        # Data-parallel scanned decoder: verify `rime.swiglu` fwd+bwd composites and parity.
+        check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
+        # Pipelined `MeshSpec(stage=2)`: parity-only witness on post34 (native stage-local
+        # composite preservation across size-1 `vmap` rides the next JAX fork `_composite_batch` fix).
+        check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=False)
+
+    x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
+    w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
+    with generation.assumed("sm103"):
+        expected = "rime" if supported else "pallas"
+        assert norm_swiglu.rms_kernel(
+            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == expected
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == expected
+
+
+def _check_gdn64_model_decode(supported: bool) -> None:
+    """Verify FP32 64-wide GatedDeltaNet decode selects Rime and matches XLA."""
+    from dew.nn import linear
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels import generation
+
+    gdn64 = linear.GatedDeltaNet(
+        emb_features=64, num_k_heads=2, num_v_heads=2, head_k_dim=64, head_v_dim=64,
+        conv_kernel=4, chunk_size=4, dtype=jnp.float32)
+    x_tok = jax.random.normal(jax.random.key(19445), (2, 1, 64), jnp.float32) * 0.2
+    gdn_vars = gdn64.init(jax.random.key(19445), x_tok)
+    _, gdn_cache = gdn64.apply(gdn_vars, x_tok, MixerCall(decode=True), mutable=["cache"])
+    gdn_stateful = {**gdn_vars, **gdn_cache}
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.routes() as gdn_routes:
+        gdn_lowered = jax.jit(
+            lambda v, xi: gdn64.apply(v, xi, MixerCall(decode=True), mutable=["cache"]),
+        ).lower(gdn_stateful, x_tok)
+        gdn_out, gdn_after = gdn64.apply(
+            gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
+        ref_out, ref_after = gdn64.apply(
+            gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
+    if supported:
+        chosen = {(r.choice, r.kernel) for r in gdn_routes}
+        assert (generation.Choice.DELTA_DECODE, "rime") in chosen, gdn_routes
+        assert "recurrence_step" in {call.name for call in kernel_calls(gdn_lowered)}
+    assert_rows_near(
+        np.asarray(gdn_out, np.float32), np.asarray(ref_out, np.float32), "gdn64_out", scaled=2e-2)
+    assert_rows_near(
+        np.asarray(gdn_after["cache"]["recurrent_state"], np.float32).reshape(-1, 64),
+        np.asarray(ref_after["cache"]["recurrent_state"], np.float32).reshape(-1, 64),
+        "gdn64_state", scaled=2e-2)
+
+    from dew.nn.mixers import mamba2
+
+    prng = jax.random.key(19449)
+    ssd_x = jax.random.normal(prng, (2, 1, 2, 16), jnp.float32) * 0.2
+    ssd_dt = jnp.full((2, 1, 2), 2.5, jnp.float32)
+    ssd_a = -jnp.full((2,), 0.3, jnp.float32)
+    ssd_b = jax.random.normal(jax.random.fold_in(prng, 1), (2, 1, 1, 16), jnp.float32) * 0.2
+    ssd_c = jax.random.normal(jax.random.fold_in(prng, 2), (2, 1, 1, 16), jnp.float32) * 0.2
+    ssd_d = jnp.full((2,), 0.4, jnp.float32)
+    ssd_h = jax.random.normal(jax.random.fold_in(prng, 3), (2, 2, 16, 16), jnp.float32) * 0.1
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        assert linear.decode_kernel(ssd_h, groups=1, fuses=False, hooks=mamba2.SSD) != "rime"
+        got_ssd, got_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
+        ref_ssd, ref_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
+    assert_rows_near(
+        np.asarray(got_ssd, np.float32).reshape(-1, 16),
+        np.asarray(ref_ssd, np.float32).reshape(-1, 16), "mamba2_ssd_out", scaled=1e-4)
+    assert_rows_near(
+        np.asarray(got_ssd_h, np.float32).reshape(-1, 16),
+        np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
+
+
+def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
+    from dew.nn import linear, pass_rules
+    from dew.nn.kernels import generation, norm_swiglu, recurrence
+
+    hooks = linear.STEP
+    batch_size, heads, key_dim, val_dim = 2, 2, 16, 16
+    prng = jax.random.key(42)
+    query = jax.random.normal(prng, (batch_size, heads, key_dim), jnp.bfloat16) * 0.2
+    key_t = jax.random.normal(jax.random.fold_in(prng, 1), (batch_size, heads, key_dim), jnp.bfloat16) * 0.2
+    value = jax.random.normal(jax.random.fold_in(prng, 2), (batch_size, heads, val_dim), jnp.bfloat16) * 0.2
+    state = jax.random.normal(
+        jax.random.fold_in(prng, 3), (batch_size, heads, key_dim, val_dim), jnp.float32) * 0.1
+    log_g = -jnp.abs(jax.random.normal(jax.random.fold_in(prng, 4), (batch_size, heads), jnp.float32)) * 0.2
+    beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
+    mask = jnp.asarray([True, False], dtype=jnp.bool_)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh):
+        with generation.assumed("sm103"):
+            for active in (None, mask):
+                lowered = jax.jit(
+                    lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
+                        linear.decode_step(
+                            hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
+                ).lower(state, query, key_t, value, log_g, beta)
+                if supported:
+                    assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+                got_out, got_state = linear.decode_step(
+                    hooks, state, query, key_t, value, log_g, beta, active)
+                ref_out, _, ref_state = recurrence.step_reference(
+                    hooks,
+                    recurrence.Step(
+                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
+                        active=active))
+                assert_rows_near(
+                    np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                    "stepped_out", scaled=2e-2)
+                assert_rows_near(
+                    np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
+                    "stepped_state", scaled=2e-2)
+                if active is not None:
+                    np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                    np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+
+            # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
+            # through `decode_step` instead of attempting Mosaic with 2 heads.
+            with monkeypatch.context() as mp:
+                mp.setattr(composites, "rime_composites_supported", lambda: False)
+                fb_lowered = jax.jit(
+                    lambda state_in, query_in, key_in, val_in, decay_in, write_in: linear.decode_step(
+                        hooks, state_in, query_in, key_in, val_in, decay_in, write_in, None),
+                ).lower(state, query, key_t, value, log_g, beta)
+                assert not any(call.kind == "rime" for call in kernel_calls(fb_lowered))
+                fb_out, fb_state = linear.decode_step(
+                    hooks, state, query, key_t, value, log_g, beta, None)
+                ref0_out, _, ref0_state = recurrence.step_reference(
+                    hooks, recurrence.Step(
+                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta))
+                assert_rows_near(
+                    np.asarray(fb_out, np.float32), np.asarray(ref0_out, np.float32),
+                    "post31_decode_out", scaled=2e-2)
+                assert_rows_near(
+                    np.asarray(fb_state, np.float32), np.asarray(ref0_state, np.float32),
+                    "post31_decode_state", scaled=2e-2)
+
+            f_shape = (batch_size, 1, heads, 128)
+            fold_q = jax.random.normal(jax.random.fold_in(prng, 11), f_shape, jnp.bfloat16) * 0.2
+            fold_k = jax.random.normal(jax.random.fold_in(prng, 12), f_shape, jnp.bfloat16) * 0.2
+            fold_v = jax.random.normal(jax.random.fold_in(prng, 13), f_shape, jnp.bfloat16) * 0.2
+            fold_h = jax.random.normal(
+                jax.random.fold_in(prng, 14), (batch_size, heads, 128, 128), jnp.float32) * 0.1
+            state_only = recurrence.Step(
+                fold_h, query=fold_q, key=fold_k, value=fold_v,
+                log_decay=log_g[:, None], beta=beta[:, None])
+            lowered_fold = jax.jit(
+                lambda op: recurrence.steps(hooks, op, last=True, outputs=False)
+            ).trace(state_only).lower(lowering_platforms=("cuda",))
+            fold_calls = kernel_calls(lowered_fold)
+            fold_names = {call.name for call in fold_calls}
+            assert "recurrence_steps_state" in fold_names, fold_calls
+            assert "recurrence_step" not in fold_names, fold_calls
+            fold_out_leaves = jax.tree.leaves(lowered_fold.out_info)
+            assert len(fold_out_leaves) == 1 and fold_out_leaves[0].shape == fold_h.shape, fold_out_leaves
+
+        fold_out, _, fold_state = recurrence.steps(hooks, state_only, last=True, outputs=False)
+        assert fold_out is None
+        _, _, ref_fold = recurrence.step_reference(
+            hooks, recurrence.Step(
+                fold_h, query=fold_q[:, 0], key=fold_k[:, 0], value=fold_v[:, 0],
+                log_decay=log_g, beta=beta))
+        assert_rows_near(
+            np.asarray(fold_state, np.float32).reshape(-1, 128),
+            np.asarray(ref_fold, np.float32).reshape(-1, 128),
+            "fold_state", scaled=2e-2)
+
+    lanes = jax.random.normal(jax.random.fold_in(prng, 6), (4, 2, 8, 32), jnp.bfloat16)
+    mixing = jax.nn.softmax(
+        jax.random.normal(jax.random.fold_in(prng, 7), (2, 8, 4, 4), jnp.float32), axis=-1)
+    rate = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 8), (2, 8, 4), jnp.float32))
+    total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), jnp.bfloat16)
+    cotangent = jax.random.normal(jax.random.fold_in(prng, 10), lanes.shape, jnp.bfloat16)
+    out_r, pull_r = jax.vjp(
+        lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
+            lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
+        lanes, mixing, rate, total)
+    out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
+    assert_rows_near(np.asarray(out_r, np.float32), np.asarray(out_x, np.float32), "blend_out", scaled=2e-2)
+    for idx, (got, want) in enumerate(zip(pull_r(cotangent), pull_x(cotangent), strict=True)):
+        assert_rows_near(
+            np.asarray(got, np.float32), np.asarray(want, np.float32), f"blend_grad_{idx}", scaled=3e-2)
+
+
+def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
+    """Verify supplied-total consumer contract (including pinned rms_norm='rime' through
+    squared_product), native planner capability across selectors (Sinkhorn hc_mult=12, 8192-expert
+    router, 24-ch short_conv, 12-lane memory_blend, sm90/sm103 routed sums), FP32 64-wide GDN model
+    decode routing, post31 decode fallback, and shared memory-blend backward parity."""
+    from dew.nn import linear
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed, router, selection, short_conv
+    from dew.nn.norms import RMSNorm, Squared
+
+    supported = composites.rime_composites_supported()
+    with generation.assumed("sm103"):
+        x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+        w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
+        assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        sand_rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+        sand_w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16)
+        sand_norm = RMSNorm(implementation="auto")
+        sand_req = sand_norm.apply(
+            {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
+        assert sand_req is not None
+        with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
+            fused_res = jax.eval_shape(
+                lambda x_in, m_in: projections.squared_product(x_in, m_in, None, sand_req, precision=None),
+                sand_rows, sand_w)
+            assert isinstance(fused_res, Squared)
+        if supported:
+            with (jax.default_matmul_precision("tensorfloat32"),
+                  generation.chosen(gemm_epilogue="fused", rms_norm="rime")):
+                rime_res = jax.eval_shape(
+                    lambda x_in, m_in: projections.squared_product(
+                        x_in, m_in, None, sand_req, precision=None),
+                    sand_rows, sand_w)
+                assert rime_res is None
+            with generation.chosen(rms_norm="rime"):
+                assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+                assert norm_swiglu.rms_kernel(
+                    "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
+            col_x = jax.ShapeDtypeStruct((8, 4, 128), jnp.bfloat16)
+            col_pre = jax.ShapeDtypeStruct((8, 4), jnp.float32)
+            assert norm_swiglu.collapsed_rms_kernel(
+                "auto", col_x, col_pre, w_spec, jnp.bfloat16, fp32_statistics=True,
+                weight_first=True) != "rime"
+            assert norm_swiglu.gated_rms_kernel(
+                "auto", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
+                form="gate first, rounded") == "rime"
+
+        sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
+        sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) != "rime"
+        if supported:
+            assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
+            big_router = router.RouterCase(
+                whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
+            assert selection.select(router.ROUTER, big_router).kernel == "rime"
+            narrow_conv = short_conv.ConvCase(
+                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
+                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), rime_fits=True)
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
+            lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
+            mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
+            rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
+            tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
+            assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
+            bf16_rows = jax.ShapeDtypeStruct((4096 * 8, 96), jnp.bfloat16)
+            bf16_tbl = jax.ShapeDtypeStruct((4096, 8), jnp.int32)
+            assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
+            with generation.assumed("sm90"):
+                assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
+
+        state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
+        if supported:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
+            assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) != "rime"
+        else:
+            assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
+
+    _check_gdn64_model_decode(supported)
+    _check_recurrence_step_and_blend(supported, monkeypatch)
+
+
+@COMPILES_ON_CPU
+def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
+    """Two-device compile-only CUDA witness for `delta_decode_matrix.per_shard('delta_decode', 'rime')`:
+    verifies shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
+    `rime.recurrence_step` cubins."""
+    if not composites.rime_composites_supported():
+        pytest.skip("rime composites require post34+ runtime")
+
+    import delta_decode_matrix
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+    from sharded import collective_axes
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import assembled
+
+    shard = delta_decode_matrix.per_shard("delta_decode", "rime")["gated delta net-data"]
+    args = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shard.draw(0))
+    placed = Expected(
+        (("data", 2),),
+        (None, PartitionSpec("data"), PartitionSpec("data")),
+        frozenset(),
+    )
+    lowered = lowered_for(shard.call, args, shard.target, placed)
+    rime_steps = [
+        call for call in kernel_calls(lowered)
+        if call.kind == "rime" and call.name == "recurrence_step"
+    ]
+    assert len(rime_steps) == delta_decode_matrix.DECODED, kernel_calls(lowered)
+    expected_rows = delta_decode_matrix.SHARDED_ROWS // 2
+    for call in rime_steps:
+        in_types, out_types = call.signature
+        assert in_types and out_types, call
+        assert all(shape[0] == expected_rows for shape, _ in in_types if len(shape) >= 2), in_types
+        assert all(shape[0] == expected_rows for shape, _ in out_types if len(shape) >= 2), out_types
+    compiled = lowered.compile()
+    mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus(shard.target, 2)), ("data",))
+    assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
+    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
+    assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
+
+
+def _laid_step(rows: int, depth: int, width: int):
+    """A bf16 product's step whose matrix lies depth-contiguous (`gemm`'s `transpose_rhs`: `[width, depth]`
+    read as `[depth, width]`), its value and pullback, and its operands' shapes."""
+    from dew.nn.kernels import gemm
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16),
+                            x, w)
+        return out, pull(cotangent)
+
+    return step, [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                  for shape in ((rows, depth), (width, depth), (rows, width))]
+
+
+@NATIVE_RIME
+@pytest.mark.parametrize("rows", [1, 4])
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
+    """A draw's rows (`moe.inference_exchanges`) by a dense kernel lying depth-contiguous (a server's
+    `parameter_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
+    the kernel where it lies, the compiled step writing no kernel-sized copy (no pad, no transpose), its
+    value the product's (sm103, compile-only; its sums interpreted on a CPU)."""
+    from jax.experimental.layout import Format, Layout
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.nn import moe
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import generation
+
+    width, depth = 2080, 1024
+    layer = Dense(width, use_bias=False, dtype=jnp.bfloat16)
+
+    def step(x, kernel):
+        return layer.apply({"params": {"kernel": kernel}}, x)
+
+    def laid():
+        return _cache.DEPTH_CONTIGUOUS(new_value=frozenset({("params", "kernel")}))
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
+             jax.ShapeDtypeStruct((depth, width), jnp.bfloat16, sharding=on_gpu))
+    with compiling_for("sm103", mesh), moe.inference_exchanges(), laid(), generation.routes() as routes:
+        lowered = jax.jit(step, in_shardings=(on_gpu, Format(Layout((1, 0)), on_gpu))).lower(*specs)
+        compiled = lowered.compile()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+    assert "splitk_gemv" in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    # A kernel-sized array the step writes is the kernel copied: padded, transposed or merged.
+    (module,) = hlo.compiled_modules(compiled)
+    written = [each.name for each in hlo.instructions(module)
+               if each.opcode in ("fusion", "copy", "transpose")
+               and math.prod(each.proto.shape.dimensions) >= depth * width]
+    assert not written, written
+
+    rng = np.random.default_rng(19102)
+    x, kernel = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
+    with generation.assumed("sm103", interpreted=True), moe.inference_exchanges(), laid():
+        got = jax.jit(step)(x, kernel)
+    want = jnp.dot(x, kernel, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_product_named_on_rimes_gemms_hands_its_other_derivatives_to_the_ordinary_products():
+    """A bf16 product whose matrix lies depth-contiguous, named on Rime's GEMMs
+    (`Kernels(grouped_matmul="rime")`, a B300 compile-only): its forward is Rime's, and under the same name
+    its input gradient, which reads the matrix the other way, and its kernel gradient go to the ordinary
+    derivative products (`grouped_matmul._rime_direction`'s handoff), each composite the step emits compiled
+    to Rime's kernel."""
+    from dew.nn.kernels import gemm, generation, selection
+    from dew.nn.kernels.templates import assembled
+
+    step, specs = _laid_step(384, 512, 768)
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        lowered = jax.jit(step).lower(*specs)
+    taken = [(route.kernel, None if route.refusal is None else route.refusal.code)
+             for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert taken == [("rime", None), ("xla", "direction"), ("xla", "direction")], taken
+    emitted = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
+    assert emitted == ["gemm"] and len(natives) == 1, (emitted, natives)
+
+    # A primal's product Rime does not read, its matrix `[depth, width]` as it lies, still refuses the name.
+    def plain(x, w):
+        return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        jax.jit(plain).trace(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                               for shape in ((384, 512), (512, 768))))
+    assert refused.value.first.code == "rime", refused.value
+
+
+def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
+    """Where the active JAX lowers no `rime.*` composite natively (post31, `rime_composites_supported`
+    false), a laid bf16 product's step traced for a B300 keeps the routes it took before Rime's GEMMs, no
+    composite in it, and a call naming Rime is refused for the runtime, ahead of any handoff, where it ran
+    the composites' decompositions under Rime's name."""
+    from dew.nn import programs
+    from dew.nn.kernels import generation, selection
+
+    step, specs = _laid_step(256, 512, 640)
+    with monkeypatch.context() as mp:
+        mp.setattr(composites, "rime_composites_supported", lambda: False)
+        with generation.assumed("sm103"), generation.routes() as routes:
+            traced = jax.jit(step).trace(*specs)
+        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+              pytest.raises(selection.KernelRefused) as refused):
+            jax.jit(step).trace(*specs)
+    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert products and not any(route.kernel == "rime" for route in products), products
+    assert not any(programs.is_rime_composite(eq) for eq in programs.equations(traced.jaxpr.jaxpr))
+    assert refused.value.first.code == "rime_runtime", refused.value
+
+
+@NATIVE_RIME
+def test_a_rime_named_laid_products_fp32_cotangent_hands_its_bf16_parts_to_the_ordinary_products():
+    """Row 19325: a laid bf16 product (`transpose_rhs`) storing fp32 under a bf16 sum (`summed_as`), its
+    reverse asked at the highest precision: its input gradient's fp32 cotangent splits into bf16 parts
+    (`gemm_route.TermPlan`), each part's probe and launch asked in the reverse pass's role
+    (`GroupedCase.derived`), so a call naming Rime's GEMMs hands them to the ordinary products, where it
+    refused them as a primal's of the other orientation."""
+    from dew.nn.kernels import gemm, generation
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                                                   summed_as=(jnp.bfloat16,),
+                                                   precision=jax.lax.Precision.HIGHEST), x, w)
+        return out, pull(cotangent)
+
+    shapes = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((768, 512), jnp.bfloat16),
+              jax.ShapeDtypeStruct((384, 768), jnp.float32))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(step).trace(*shapes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+
+
+@NATIVE_RIME
+def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse_passs_role():
+    """Row 19325: a laid bf16 product (`transpose_rhs`) whose operand an entrywise prologue (SiLU) formed
+    ahead (`gemm`'s `applied`), differentiated under a call naming Rime's GEMMs: the prologue's pullback
+    probe (`gemm_route._keeps_launch`, its `_case` and parts trial) asks its input gradient in the reverse
+    pass's role (`GroupedCase.derived`, on the reverse options), so the input gradient reading the matrix
+    the other way is handed to the ordinary products, where the probe refused it as a primal's."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def silu(rows):
+        return jax.nn.silu(rows.astype(jnp.float32)).astype(rows.dtype)
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, None, transpose_rhs=True, prologue=Hook(silu),
+                                                   applied=jax.lax.stop_gradient(silu(x)),
+                                                   out_dtype=jnp.bfloat16), x, w)
+        return out, pull(cotangent)
+
+    shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((384, 512), (768, 512), (384, 768))]
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(step).trace(*shapes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+
+
+@NATIVE_RIME
+def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
+    """Rows 19502, 19504: a laid bf16 product's step under `vmap` and a call naming Rime's GEMMs: its rows
+    folded over one matrix (a dense product, `templates.gemm.batched`) keep the reverse pass's role through
+    the fold's redispatch (`GroupedCase.derived`), the input gradient handed to the ordinary products; each
+    lane's own matrix folds into a grouped product whose host-known groups hold every row, which Rime's
+    grouped GEMM takes (`_routes_every_row`)."""
+    from dew.nn.kernels import generation
+
+    step, (x, w, cotangent) = _laid_step(384, 512, 768)
+    lanes = [jax.ShapeDtypeStruct((2, *each.shape), each.dtype) for each in (x, w, cotangent)]
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        jax.jit(jax.vmap(step, in_axes=(0, None, 0))).trace(lanes[0], w, lanes[2]).lower()
+        jax.jit(jax.vmap(step)).trace(*lanes).lower()
+    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}

@@ -122,9 +122,15 @@ def _apart(held: dict) -> tuple[dict, dict]:
     for path, leaf in flatten_dict(held).items():
         (host if on_host(leaf) else device)[path] = leaf
     hosted, in_place = unflatten_dict(host), unflatten_dict(device)
+    from dew.nn.dense import QUANTIZATION
+
     params = in_place.get('params')
-    if params is not None and holds_experts(params):
-        in_place = {**in_place, **experts_apart({'params': params})}
+    quant = in_place.get(QUANTIZATION)
+    if (params is not None or quant is not None) and holds_experts(params or {}, quant):
+        source = {'params': params or {}}
+        if quant is not None:
+            source[QUANTIZATION] = quant
+        in_place = {**in_place, **experts_apart(source)}
     return hosted, in_place
 
 
@@ -670,8 +676,8 @@ class Loop:
             raise ValueError(f"a θ's starting value is an implicit loop's (implicit), within float32's "
                              f"range, θ's storage, got theta_init={self.theta_init} with "
                              f"implicit={self.implicit}")
-        if residual_reads(self) is not None:
-            self._check_residual_reads()
+        if (reads := residual_reads(self)) is not None:
+            self._check_residual_reads(reads)
         elif self.rule is not None and not self.implicit:
             raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
                              "θ-method: it takes implicit")
@@ -712,13 +718,11 @@ class Loop:
                              f"exits={named}")
         object.__setattr__(self, "exits", named or False)
 
-    def _check_residual_reads(self) -> None:
+    def _check_residual_reads(self, rule: ResidualReads) -> None:
         """Refuse what a residual-read loop (`ResidualReads`) does not run with: another way of moving the
         state, several blocks, a shared cache or an exit threshold (which skip an evaluation's cache),
         more passes than its reads by pass hold, a sampler its reads by pass have no times for, and exits
         where its evaluations are steps of an integration."""
-        rule = residual_reads(self)
-        assert rule is not None
         if (self.step_norm or self.reinject or self.implicit or self.euler or self.messages is not None
                 or self.blocks is not None or self.theta_passes is not None):
             raise ValueError("a residual-read loop starts every later evaluation from the block's input and "
@@ -915,8 +919,8 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None
-                  ) -> jax.Array | SpanCarry:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None,
+                  publishes: bool = True) -> jax.Array | SpanCarry:
     """`run_stack` without the inference prefetch: each run of one layer called as the plain loop calls it,
     and each longer run under flax's scan, a periodic run's (a `PipelineStage` of its period) over its
     repeats. Training, or a forward that keeps intermediates, through host-resident banks scans with
@@ -944,7 +948,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         periodic = isinstance(run, PipelineStage)
         inputs, store, read_rows = _run_inputs_and_rows(
             run, specs[first], first, count, periodic=periodic, kv_store=kv_store,
-            per_layer_input=per_layer_input, prior_bank=prior_bank)
+            per_layer_input=per_layer_input, prior_bank=prior_bank, publishes=publishes)
 
         def step(layer, carry, per_layer_input, store, *, row=None, bank=prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
@@ -1012,7 +1016,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
                                read_rows, attention_metadata=attention_metadata, first=first,
                                period=len(run.specs) if periodic else 1, kept=kept,
-                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None)
+                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
+                               store=store)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1024,11 +1029,26 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     return x
 
 
+def _run_store(kv_store, specs: Sequence[LayerSpec], count: int, *, publishes: bool):
+    """The publications (`kv_store`) a run of `count` layers of `specs` (a period's every layer) is handed:
+    a run of one where its stack publishes, a provider being always one (`LayerSpec.provider`: its spec holds
+    its index, which no other layer's equals), and any run holding a layer that reads its keys and values from
+    an earlier one (`LayerSpec.kv_shared`), which only reads them. A periodic run's layers repeat, so none
+    provides, and they read what the layers before the run left; a period's own layers publish nothing
+    (`publishes`, `PipelineStage`). None for the rest: a layer handed a store leaves its keys and values in
+    it, and defers no prologue (`Attention._defers`)."""
+    if kv_store is None or not ((publishes and count == 1) or any(spec.kv_shared for spec in specs)):
+        return None
+    return kv_store
+
+
 def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,
-                         kv_store, per_layer_input, prior_bank):
-    """Prepare per-layer inputs, KV store, and residual-read rows for one scanned or singleton run."""
+                         kv_store, per_layer_input, prior_bank, publishes: bool = True):
+    """Prepare per-layer inputs, KV store (`_run_store`), and residual-read rows for one scanned or singleton
+    run."""
     inputs = None if per_layer_input is None else per_layer_input.span(first, count)
-    store = None if periodic else (kv_store if count == 1 or first_spec.kv_shared else None)
+    store = _run_store(kv_store, run.specs if periodic else (first_spec,), count,
+                       publishes=publishes and not periodic)
     if periodic and inputs is not None:
         period = len(run.specs)
         inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
@@ -1072,9 +1092,11 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which
     # each iteration fetches its layer's alone (`fetched`): handed whole, every iteration would copy every
     # layer's to the device.
+    from dew.nn.dense import QUANTIZATION
+
     experts = (decode and not train and not quantized and not fetching
                and not run.is_mutable_collection('params')
-               and holds_experts(run.variables.get('params', {})))
+               and holds_experts(run.variables.get('params', {}), run.variables.get(QUANTIZATION)))
     whole = tuple(name for name, held in ((LAYER_ROWS, rows), (BANKED_EXPERTS, experts)) if held)
     # A decode carries the run's cache whole, each layer reading and writing its keys and values where the
     # bank holds them, a step's tokens at their slots alone (a paged pool's at their layer, page and offset;
@@ -1140,8 +1162,10 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                        split_rngs={True: True}, length=repeats, metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=not decode and run.is_initializing())
     if experts:
-        # The expert kernels moved out of the scanned params into the collection it broadcasts.
-        scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
+        # The expert kernels moved out of scanned params / QUANTIZATION into the broadcast collection.
+        moved_cols = (('params', QUANTIZATION, BANKED_EXPERTS)
+                      if QUANTIZATION in run.variables else ('params', BANKED_EXPERTS))
+        scanning = nn.map_variables(scanning, moved_cols, init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
@@ -1154,15 +1178,16 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
     training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
-    layers' parameters stacked as its scan reads them (made: no initialization's),
-    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
+    layers' parameters stacked as its scan reads them (made: no initialization's), reading the publications
+    the layers before it left as operands of its own (`store`, `_run_store`: its layers only read them),
+    reading no per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
     no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
     whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
     sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
     each stream they draw a row each (`scoped.fanned_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
-            and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
+            and not fetching and inputs is None and LAYER_ROWS not in run.variables
             and not run.is_mutable_collection('intermediates'))
 
 
@@ -1242,11 +1267,14 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
               groups: Sequence[tuple[int, int]], x, *, train: bool, decode: bool,
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
-              periods: Sequence[int] = (), prior_bank=None):
+              periods: Sequence[int] = (), prior_bank=None, publishes: bool = True):
     """Run resident layers through the same boundary regardless of period. Providers publish
-    into `kv_store` from singleton runs. Training, and a looped pass reading the bank its pass before left
-    (`prior_bank`), refetches offloaded banks under remat. In inference prefetch at most the next row,
-    crossing a run boundary only on the last row."""
+    into `kv_store` from singleton runs, and a run reading it is handed it (`_run_store`); a period's
+    layers (`publishes` False) read it alone. Training, and a pass reading its bank a row a layer
+    (`ReadBank`, `PeriodReads`, `SpanReads`), refetches offloaded banks under remat. In inference prefetch
+    at most the next row, crossing a run boundary only on the last row, every layer handed a looped pass's
+    bank as a layer's call takes it (`prior_bank`: the one the pass before left, which each layer reads
+    whole; row 19389)."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
             for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
     # Periodic bodies are selected only for resident layers. Avoid opening a second
@@ -1255,16 +1283,13 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
-    if streaming and prior_bank is not None:
-        raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which a stack "
-                            "streamed from disk reads none of: run the loop's layers resident or from host "
-                            "banks")
     fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
-    if not fetching or train or prior_bank is not None:
+    if not fetching or train or isinstance(prior_bank, ReadBank | PeriodReads | SpanReads):
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
-                             remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank)
+                             remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank,
+                             publishes=publishes)
 
     # Split each collection once, before the first prefetch. Reads of the first row and
     # the remaining rows then agree on which leaves stay on device.
@@ -1292,51 +1317,63 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     for index, (first, count) in enumerate(groups):
         run, reading, in_place, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
-        store = kv_store if count == 1 or specs[first].kv_shared else None
-        first_slice = None if inputs is None else inputs.layer(0)
-        opened = _opened(run, specs[first], probed, _with(staged, in_place, 0),
-                         state if count == 1 else _layer_slice(state, 0),
-                         cached if count == 1 or cached is None else _layer_slice(cached, 0), x,
-                         first_slice, store=store, train=train, decode=decode,
-                         attention_metadata=attention_metadata)
+        store = _run_store(kv_store, (specs[first],), count, publishes=publishes)
 
-        layer = functools.partial(_applied, run, store, opened=opened, train=train, decode=decode,
-                                  attention_metadata=attention_metadata)
+        def through(apply, *, index=index, first=first, count=count, run=run, reading=reading,
+                    in_place=in_place, state=state, cached=cached, inputs=inputs, store=store, staged=staged,
+                    x=x):
+            # Every layer call of the run, its probe's among them, at the run's own scope
+            # (`applied_in_scope`), where each interceptor and stored path meets its layers as the run's.
+            call = functools.partial(_applied, apply, train=train, decode=decode,
+                                     attention_metadata=attention_metadata, prior_bank=prior_bank)
+            first_slice = None if inputs is None else inputs.layer(0)
+            layer = functools.partial(call, store, opened=_opened(
+                run, call, specs[first], probed, _with(staged, in_place, 0),
+                state if count == 1 else _layer_slice(state, 0),
+                cached if count == 1 or cached is None else _layer_slice(cached, 0), x, first_slice,
+                store=store))
+            if count == 1:
+                following = first_of(index + 1, x)
+                return (*layer(staged, state, cached, x, first_slice), following)
+            return _prefetched_run(reading, staged, state, cached, x, inputs, layer, count,
+                                   following=functools.partial(first_of, index + 1), in_place=in_place,
+                                   parents=None if cached is None else regrouped_rows(run.path))
 
-        if count == 1:
-            following = first_of(index + 1, x)
-            x, changed = layer(staged, state, cached, x, first_slice)
-        else:
-            x, changed, following = _prefetched_run(
-                reading, staged, state, cached, x, inputs, layer, count,
-                following=functools.partial(first_of, index + 1), in_place=in_place,
-                parents=None if cached is None else regrouped_rows(run.path))
-        staged = following
+        x, changed, staged = applied_in_scope(run, through, method=_publishing)
         for collection, tree in changed.items():
             for name, value in tree.items():
                 run.put_variable(collection, name, value)
     return x
 
 
-def _applied[Hidden: (jax.Array, Carried)](run: nn.Module, store, read, state, cache, hidden: Hidden,
+def _applied[Hidden: (jax.Array, Carried)](apply: Callable, store, read, state, cache, hidden: Hidden,
                      per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
-                     attention_metadata) -> tuple[Hidden, dict]:
-    """One layer of `run` applied in a scope of its own: `read` its read-only variables, `state`
-    the caller's held collections and `cache` its cache slice, writing the `opened` collections
-    (`run_stack`). Binding instead of nesting `apply` leaves Linen's enclosing
-    capture policy active, including a filter over individual sublayers.
-    The hidden state comes out as it went in, a residual stream or `Carried` streams."""
+                     attention_metadata, prior_bank=None) -> tuple[Hidden, dict]:
+    """One layer of a run applied at the run's own scope by `apply` (`scoped.applied_in_scope`'s): `read`
+    its read-only variables, `state` the caller's held collections and `cache` its cache slice, returning
+    the `opened` collections it wrote (`run_stack`), reading a looped pass's `prior_bank` where it is handed
+    one, as `_scanned_runs`'s layers do. The hidden state comes out as it went in, a residual stream or
+    `Carried` streams."""
     variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
-    bound = run.bind(variables, mutable=opened)
-    hidden = bound(hidden, train=train, decode=decode, kv_store=store,
-                   per_layer_input=per_layer_slice, attention_metadata=attention_metadata)
-    return hidden, {name: tree for name, tree in bound.variables.items()
-                    if bound.is_mutable_collection(name)}
+    (hidden, left), written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=store,
+                                    per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
+                                    **({} if prior_bank is None else {'prior_bank': prior_bank}))
+    if store is not None:
+        # A provider's keys and values, which its call left in the store it was handed (`_publishing`).
+        store.update(left)
+    return hidden, {name: tree for name, tree in written.items() if opened is True or name in opened}
 
 
-def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read, state,
-            cache, hidden, per_layer_slice, *, store, train: bool, decode: bool,
-            attention_metadata) -> list[str]:
+def _publishing(module: nn.Module, *args, kv_store=None, **kwargs):
+    """A run's layer call, `applied_in_scope`'s target: its output and the store it was handed (`kv_store`)
+    as the call left it. A lifted call is handed its arguments' containers anew (flax's `set_module_scopes`),
+    so a provider's keys and values reach its caller's store as an output alone: written into the store
+    the layer was handed, they were left in a copy no later layer read."""
+    return module(*args, kv_store=kv_store, **kwargs), kv_store
+
+
+def _opened(run: nn.Module, call: Callable, spec: LayerSpec, probed: list[tuple[LayerSpec, list[str]]], read,
+            state, cache, hidden, per_layer_slice, *, store) -> list[str]:
     """The collections a run applied in a scope of its own opens: those its caller
     opened that a layer of it writes into, DSpark's `prediction_inputs` among them,
     which a layer reads to choose what it records, and the ones the caller holds
@@ -1352,10 +1389,9 @@ def _opened(run: nn.Module, spec: LayerSpec, probed: list[tuple[LayerSpec, list[
         # A provider writes its keys and values into the store it is given: the
         # abstract run writes into a copy, so nothing it traces leaves it.
         with generation.probing():
-            _, changed = jax.eval_shape(lambda variables: _applied(
-                run, None if store is None else dict(store), variables, {}, None, hidden,
-                per_layer_slice, opened=True, train=train, decode=decode,
-                attention_metadata=attention_metadata), variables)
+            _, changed = jax.eval_shape(lambda variables: call(
+                None if store is None else dict(store), variables, {}, None, hidden, per_layer_slice,
+                opened=True), variables)
         written = list(changed)
         probed.append((spec, written))
     # Capture filters may select one module name but not another with the same layer spec. Keep
@@ -1498,8 +1534,8 @@ class PipelineStage(nn.Module):
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
                  decode: bool = False, kv_store=None, prior_bank=None,
                  layer_slice: tuple[int, int] | None = None):
-        # A period's scan calls it as it calls a layer, which leaves nothing a later layer reads.
-        assert kv_store is None, "a stage's or a period's layers leave nothing a later layer reads"
+        # A period's scan hands it the publications its layers read (`_run_store`): its layers repeat, so
+        # none of them provides one, and they leave none; a pipeline's stage is handed none.
         groups = self.groups
         if layer_slice is not None:
             start, stop = layer_slice
@@ -1508,9 +1544,9 @@ class PipelineStage(nn.Module):
             groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
         return run_stack(self.layers, self._block, self.specs, groups, x,
-                         train=self.train if train is None else train, decode=decode, kv_store=None,
+                         train=self.train if train is None else train, decode=decode, kv_store=kv_store,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
-                         prior_bank=prior_bank)
+                         prior_bank=prior_bank, publishes=False)
 
 
 class BlockStage(nn.Module):

@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan
+    from dew.interop.saved_sources import SavedSource
     from dew.nn.backbones.decoder_block import RematPolicy
 
 TASK_FILE = "decide.json"
@@ -789,17 +790,13 @@ class Decide(SavedRunTask, InItsForm):
         return format_unstated(head.release_format, backbone)
 
     @classmethod
-    def source_of(cls, run: SavedRun, *, mesh: "MeshSpec | Mesh | None", layout: "Placement | None",
-                  dtype: DTypeLike | None, param_dtype: DTypeLike | None,
-                  on_host: bool) -> "PretrainedDecision":
-        """`run`, a step its native release holds, as the source a decision run that names it starts from
-        (`ReleasedTask.source_of`): the bundle of its task (`PretrainedDecision.of`), its head, layout,
-        calibration and weights the run's, under the numerics its step trained in (`SavedRun.formed`)."""
+    def source(cls, run: SavedRun, dtype: DTypeLike | None) -> "SavedSource[PretrainedDecision]":
+        """A decision run's bundle, the source a run that names its native release starts from, which builds
+        this task (`from_saved`)."""
         from dew.decision.sources import PretrainedDecision
+        from dew.interop.saved_sources import SavedSource
 
-        task = cls.from_saved(run, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype,
-                              on_host=on_host)
-        return PretrainedDecision.of(run.formed(task))
+        return SavedSource(PretrainedDecision, None)
 
     @classmethod
     def from_saved(cls, run: SavedRun, *, ema: bool | None = None, mesh: "MeshSpec | Mesh | None" = None,
@@ -1171,12 +1168,6 @@ class Decide(SavedRunTask, InItsForm):
         return replace(packing(replace(self.layout, max_len=shape.length), bounds,
                                None if held is None else max(shape.length, held), trained=False),
                        bins=shape.rows)
-
-    def compile_scoring(self, variables: Variables | None = None, *,
-                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
-        """Warm every text shape whose option width is known. A server of a known workload can
-        instead warm the exact passes its queue will run (`ScoringServer.compile_waiting`)."""
-        return self._compiled(variables, self._probes(), confidence_exit)
 
     def _probes(self) -> tuple[PlannedPass[Encoded], ...]:
         if self.budget.options is None:

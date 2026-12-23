@@ -9,10 +9,11 @@ import dataclasses
 import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax.extend.core as jcore
 import numpy as np
+import rime as _rime
 from flax import linen as nn
 from jax._src.state import types as state_types
 from jax.core import ShapedArray
@@ -329,13 +330,11 @@ class _Provenance:
               pricing: bool, offered: bool = False) -> None:
         """A name on a value: the microbatch's seeds the rows; any other prices it where the rows lead it, and
         a coded name's (`CODED`) where they reach it, at the rows' scale, or where they do not, whole at every
-        split (a matrix's codes). An `offered` residual's (`dew.nn.residuals.offer`) is priced alike, as wide
-        as its offer says, beside the names (`offers`)."""
+        split (a matrix's codes). An `offered` residual's (`dew.nn.residuals.offer`) is priced alike, its
+        value's bytes at the offer's scale, beside the names (`offers`)."""
         held = _token(values, equation.invars[0])
         values[equation.outvars[0]] = held
         aval, named = equation.invars[0].aval, equation.params["name"]
-        if offered and isinstance(aval, ShapedArray):
-            aval = ShapedArray((*aval.shape[:-1], equation.params["width"]), equation.params["dtype"])
         coded = named in CODED and held not in self.rowed
         if named == MICROBATCH_ROWS:
             self.rowed[held] = 1
@@ -349,8 +348,9 @@ class _Provenance:
             total = priced.get(named, (0, 0))
             scaled = held in self.reached if coded else held not in self.tainted
             shared = 1 if local or (coded and not scaled) else self.share
+            # An offered residual's bytes its value's at the offer's scale (`dew.nn.residuals.offer`).
             held_bytes = int(math.prod(aval.shape) * aval.dtype.itemsize * shared
-                             * (self.ratio if scaled else 1))
+                             * (self.ratio if scaled else 1) * (equation.params["scale"] if offered else 1))
             priced[named] = (total[0] + times * held_bytes,
                              total[1] + times * (0 if maker is None else _made(maker)))
 
@@ -561,19 +561,37 @@ def unmade(named: Mapping[str, tuple[int, int]], kept: frozenset[str], offered: 
     return tuple(sorted(name for name in offered if name not in named and name not in kept))
 
 
-def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str, int]]:
-    """The names of `offered` (each with a device's bytes and the operations its making takes) kept within
-    `room`, the most operations a byte first, while their bytes stay within it: those a remat policy may
-    name alone (`RESIDUALS`), a trace's other names (a layer's own, a step's bookkeeping) none of a
-    policy's, and each with bytes to charge (one a split's rows scaled to none is no offer, which no room
-    could refuse)."""
-    taken, used = [], 0
-    saveable = [each for each in offered if each[0] in RESIDUALS and each[1] > 0]
-    for name, held, _ in sorted(saveable, key=lambda each: -each[2] / each[1]):
-        if used + held <= room:
-            taken.append((name, held))
-            used += held
-    return taken
+class Offer(NamedTuple):
+    """A value a step could keep: its name, the operations its making takes, and the bytes a device of each
+    process holds of it."""
+
+    name: str
+    work: int
+    held: tuple[int, ...]
+
+
+def chosen(offers: Sequence[Offer], rooms: Sequence[int]) -> list[str]:
+    """The names of `offers` whose values fit each process's room of `rooms` together and save the most
+    operations: those a remat policy may name alone (`RESIDUALS`), a trace's other names (a layer's own, a
+    step's bookkeeping) none of a policy's, and each with bytes to charge (one a split's rows scaled to none
+    is no offer, which no room could refuse).
+
+    Rust's planner chooses, and proves that no other choice saves more. It plans memory over time, so each
+    process is a moment of its own, short of the roomiest by a buffer nothing can drop, and each value a stack
+    across them, which holds no memory at all where it is dropped."""
+    saveable = [offer for offer in offers if offer.name in RESIDUALS and any(offer.held)]
+    if not saveable:
+        return []
+    most, processes = max(rooms), len(rooms)
+    # Each value by what each process holds of it, with the unit that drops it; then what no unit drops.
+    rows = [*((offer.held, place) for place, offer in enumerate(saveable)),
+            (tuple(most - room for room in rooms), None)]
+    dropped = _rime.remat_plan_schedule(
+        [{"storage_group": row * processes + at, "stack_group": unit, "remat_unit": unit, "bytes": held,
+          "start": at, "end": at + 1, "recompute_start": at + 1}
+         for row, (each, unit) in enumerate(rows) for at, held in enumerate(each)],
+        [float(offer.work) for offer in saveable], most)["drop_units"]
+    return [offer.name for offer, drop in zip(saveable, dropped, strict=True) if not drop]
 
 
 @runtime_checkable

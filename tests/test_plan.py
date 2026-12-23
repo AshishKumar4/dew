@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import logging
 import struct
@@ -612,6 +613,29 @@ def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
 
 
+def _mx_chain_step(retained: tuple[str, ...], generation: str = "sm100"):
+    """An MX gated chain's step (its value and every gradient) over a B200's shapes, traced for a
+    `generation` GPU (a B200's by default) with `retained` the names its rung keeps (`recomputing`)."""
+    from dew.nn.kernels import generation as gpus, projections
+    from dew.nn.residuals import Residual, recomputing
+
+    shapes = ((384, 256), (1, 256, 512), (1, 256, 512), (1, 512, 128), (384, 128))
+
+    def chain(rows, gate, up, down):
+        return projections._chained(
+            "mxfp8", rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16, gate=gate,
+            live=rows.shape[0], interpret=False, names=(Residual.GATE_PROJ, Residual.UP_PROJ), grouped=False,
+            group_blocks=jnp.asarray([3], jnp.int32))
+
+    def step(x, gate, up, down, cotangent):
+        out, pull = jax.vjp(chain, rows_of(x), gate, up, down)
+        return out, pull(cotangent)
+
+    with (recomputing((), retained=retained), gpus.assumed(generation),
+          jax.default_device(gpus.compile_only_gpus(generation)[0])):
+        return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
+
+
 def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
     """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
     B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
@@ -652,12 +676,17 @@ def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_k
     assert Residual.MX_CODES not in named and Residual.MX_CODES in offers, (named, offers)
     assert Residual.MX_CODES not in priced_saves(keeping_codes, 1.0)[1]
     # An H100's MX product decodes its gradient's operands off the template, holding no codes at any rung,
-    # so it offers none, its route asked of shapes alone (row 19329).
-    assert Residual.MX_CODES not in priced_saves(_mx_projection_step((), "sm90"), 1.0)[1]
-    # The offer holds what keeping them holds, at every split's share of the rows.
+    # so it offers none, its route asked of shapes alone (row 19329); a gated chain's alike (row 19429).
+    for offering in (_mx_projection_step((), "sm90"), _mx_chain_step((), "sm90")):
+        assert Residual.MX_CODES not in priced_saves(offering, 1.0)[1]
+    # The offer holds what keeping them holds, at every split's share of the rows; a gated chain's, every
+    # operand's codes its forward's plan holds, its down matrix's among them (row 19385).
+    chained, keeping_chain = (_mx_chain_step(names) for names in ((), (Residual.MX_CODES,)))
     for ratio in (1.0, 0.5):
         assert (priced_saves(plain, 1.0, ratio)[1][Residual.MX_CODES][0]
                 == named_saves(keeping_codes, 1.0, ratio)[Residual.MX_CODES][0])
+        assert (priced_saves(chained, 1.0, ratio)[1][Residual.MX_CODES][0]
+                == named_saves(keeping_chain, 1.0, ratio)[Residual.MX_CODES][0])
     held = offers[Residual.MX_CODES][0]
 
     def kept(gather, room: int, traced=plain) -> list[tuple[str, int]]:
@@ -725,6 +754,69 @@ def test_a_swiglu_feed_forward_offers_its_gated_product_and_a_short_room_lowers_
     candidate = SimpleNamespace(traced=plain, share=1.0)
     assert FitSearch.kept(search, place, candidate, held - 1, 1.0) == []
     assert FitSearch.kept(search, place, candidate, held, 1.0) == [(Residual.GATED_PRODUCT, held)]
+
+
+def test_a_step_keeps_what_saves_the_most_work_in_its_room_and_every_process_keeps_the_same():
+    """What a step keeps is the best of every choice its room holds: taken by most operations a byte first,
+    the first case's room went to one value where two saving more fit it. Two processes holding different
+    shares of a step's rows, in different rooms, keep the same names, each at its own bytes."""
+    from types import SimpleNamespace
+
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.nn.residuals import RESIDUALS, Residual
+    from dew.training import keeping
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+    up, down, gate = Residual.UP_PROJ, Residual.DOWN_PROJ, Residual.GATE_PROJ
+
+    def chosen(offers, *rooms: int) -> list[str]:
+        return keeping.chosen([keeping.Offer(*offer) for offer in offers], rooms)
+
+    assert chosen([(up, 66, (6,)), (down, 50, (5,)), (gate, 50, (5,))], 10) == [down, gate]
+    # Each process's bytes count against its own room, not the most of any against the least.
+    halved = [(up, 528, (96, 48)), (down, 400, (80, 40)), (gate, 400, (80, 40))]
+    assert chosen(halved, 256, 128) == [up, down, gate]
+    # A policy names no value of a layer's own, and no room refuses a value of no bytes.
+    assert chosen([("a layer's own", 5, (1,)), (up, 5, (0,))], 10) == []
+    rng = np.random.default_rng(0)
+    for processes in (1, 2) * 20:
+        offers = [(name, int(rng.integers(1, 1 << 44)), tuple(map(int, rng.integers(1, 1 << 33, processes))))
+                  for name in RESIDUALS[:9]]
+        rooms = tuple(map(int, rng.integers(0, 1 << 35, processes)))
+        fitting = [some for count in range(10) for some in itertools.combinations(offers, count)
+                   if all(sum(held[at] for *_, held in some) <= room for at, room in enumerate(rooms))]
+        kept = tuple(offer for offer in offers if offer[0] in chosen(offers, *rooms))
+        assert kept in fitting, (offers, rooms, kept)
+        assert sum(work for _, work, _ in kept) == max(sum(work for _, work, _ in some) for some in fitting)
+
+    def loss(wide, rows, widened, narrowed, gated):
+        wide, rows = rows_of(wide), rows_of(rows)
+        return (checkpoint_name(wide @ widened, up).sum() + checkpoint_name(rows @ narrowed, down).sum()
+                + checkpoint_name(rows @ gated, gate).sum())
+
+    # `up` holds 96 bytes and saves 528 operations, the others 80 and 400 each.
+    step = jax.make_jaxpr(loss)(*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+        (4, 11), (4, 10), (11, 6), (10, 5), (10, 5)))).jaxpr
+    model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["full"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=False)
+
+    def keeps(share: float, room: int, gather) -> list[tuple[str, int]]:
+        candidate = SimpleNamespace(traced=step, share=share)
+        return FitSearch.kept(SimpleNamespace(gather=gather), place, candidate, room, 1.0)
+
+    said: list = []
+
+    def alone(value) -> list:
+        said.append(json.loads(json.dumps(value)))
+        return [value]
+
+    processes = ((1.0, 160), (0.5, 176))
+    apart = [keeps(share, room, alone) for share, room in processes]
+    assert apart == [[(down, 80), (gate, 80)], [(down, 40), (gate, 40), (up, 48)]]
+    assert [keeps(share, room, lambda _: said) for share, room in processes] == [
+        [(down, 80), (gate, 80)], [(down, 40), (gate, 40)]]
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

@@ -13,6 +13,7 @@ import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 import jax
+import rime as _rime
 from jax import dtypes, numpy as jnp
 from jax._src import core as jax_core
 from jax._src.pallas import core as pallas_core
@@ -51,9 +52,7 @@ def swizzle_for(dtype, *contractions: int) -> int:
     operands so stages them at 64 bytes, at which its partner block must stage too (K32SWZ3: S = K Qᵀ
     over a 128-wide head lowers with both at 64 and both at 128, not mixed; dV += P dO over 32 rows lowers
     at 64, not 128)."""
-    return next((swizzle for swizzle in (SWIZZLE_BYTES, SWIZZLE_BYTES // 2, NARROWEST_SWIZZLE_BYTES)
-                 if all(contraction % swizzle_columns(dtype, swizzle) == 0 for contraction in contractions)),
-                NARROWEST_SWIZZLE_BYTES)
+    return _rime.schedule_swizzle_for(dtypes.itemsize_bits(dtype), contractions)
 
 
 TILING: Callable[[tuple[int, int]], object] = plgpu.TilingTransform

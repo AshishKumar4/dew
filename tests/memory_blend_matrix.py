@@ -22,7 +22,7 @@ LANES, ROWS = 4, (2, 37)
 CHOICES = frozenset({"memory_blend"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
 `memory_blend` `pallas` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"memory_blend": frozenset({"pallas"})}
+KERNELS = {"memory_blend": frozenset({"pallas", "rime"})}
 """The kernels under test of each choice the cells run: the memory blend's kernel."""
 
 
@@ -30,8 +30,9 @@ def _entry(kernel: str):
     """The blend as its caller takes it, its selector asked (`norm_swiglu.blend_kernel`), `kernel` named."""
     def call(lanes, mixing, rate, total):
         with generation.chosen(memory_blend=kernel):
-            if norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total) == "pallas":
-                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable)
+            chosen = norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total)
+            if chosen in ("rime", "pallas"):
+                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable, kernel=chosen)
             return portable(lanes, mixing, rate, total)
     return call
 

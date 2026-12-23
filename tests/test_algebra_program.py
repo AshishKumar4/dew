@@ -1139,9 +1139,7 @@ import numpy as np
 from jax.core import eval_jaxpr
 
 from dew import algebra
-from dew._rime.algebra import eq, rule, union, var
 from dew.algebra import program, rules
-from dew.algebra.terms import Term
 
 
 def sums(x, y):
@@ -1171,8 +1169,11 @@ def computed():
 
 
 before = computed()
-variable, root, params = var("x", Term), var("root", Term), var("params", int)
-rewritten = rule(eq(variable.unary("exp", params)).to(root)).then(union(root).with_(variable))
+variable, root = ({"kind": "var", "name": name, "sort": "Term"} for name in ("x", "root"))
+params = {"kind": "var", "name": "params", "sort": "i64"}
+exponent = {"kind": "call", "op": "TermUnary", "args": [variable, {"kind": "str", "value": "exp"}, params]}
+rewritten = {"kind": "rule", "facts": [{"kind": "eq", "lhs": exponent, "rhs": root}],
+             "actions": [{"kind": "union", "lhs": root, "rhs": variable}]}
 exponential = rules.RuleFamily("the exponential as its argument", (rewritten,), (jnp.exp, lambda x: x, None))
 rules.register(rules.Rules.declared("registered after", "reorders", (exponential,), "a test's"))
 os.environ["DEW_DERIVED_DIR"] = sys.argv[1]

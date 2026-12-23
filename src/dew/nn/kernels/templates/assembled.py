@@ -188,9 +188,11 @@ def carried_entries(thunks: list[tuple[str, bytes]], *,
         if MOSAIC_TARGET in proto or ELF in proto:
             found.extend(_mosaic_entries(proto, fields))
         if ((kernel := _custom_kernel(name, fields)) is not None
-                and (LAUNCH_SUFFIX.search(kernel[0]) or kernel_of(kernel[0])[0] in named)):
+                and (kernel[0].startswith("rime_") or LAUNCH_SUFFIX.search(kernel[0])
+                     or kernel_of(kernel[0])[0] in named)):
             name, elf, shared = kernel
-            found.append((dataclasses.replace(binary_of(name, elf, kind="triton"), shared=shared), elf))
+            kind = "rime" if name.startswith("rime_") else "triton"
+            found.append((dataclasses.replace(binary_of(name, elf, kind=kind), shared=shared), elf))
     return found
 
 

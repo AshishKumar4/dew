@@ -46,8 +46,9 @@ from .inputs import PLAIN_CALL, MixerCall
 from .kernels import recurrence
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
-from .kv_cache import Opened, compute_dtype, tokenwise
+from .kv_cache import Opened, compute_dtype, decode_tokens
 from .linear import (
+    KEY_STEP,
     DepthwiseConv1d,
     RMSNormGated,
     decode_delta_rule,
@@ -225,15 +226,19 @@ class KimiDeltaAttention(nn.Module):
         gate = gate.reshape(B, S, self.num_heads, self.head_dim)
         token = None
         forked = tokens.forks is not None
-        steps_tokens = tokenwise(decode, S, forks=tokens.forks, admitted=admitted)
+        # The tokens a row decodes one at a time, and whether they are the whole call: a mixed call's pieces
+        # run whole beside its rows' tokens.
+        fed = decode_tokens(decode, S, forks=tokens.forks, admitted=admitted)
+        steps_tokens = fed > 0 and admitted is None
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.o_norm)
         # An initialization runs the general path, where the layer makes its parameters.
         # Not fusing, the decode step selects (and reports) its own route (`decode_delta_rule`).
-        if steps_tokens and fusing and decode_kernel(
-                jax.ShapeDtypeStruct((B, self.num_heads, self.head_dim, self.head_dim), wide),
-                groups=self.num_heads, fuses=True) == 'fused':
+        if fed and fusing and decode_kernel(
+                jax.ShapeDtypeStruct((B if admitted is None else admitted.rows, self.num_heads,
+                                      self.head_dim, self.head_dim), wide),
+                groups=self.num_heads, fuses=True, tokens=fed, hooks=KEY_STEP) == 'fused':
             token = self._fused_token(taps, projected.dtype)
 
         def split(part):
@@ -241,8 +246,10 @@ class KimiDeltaAttention(nn.Module):
 
         # The chunked op, where the layer has made its parameters, gates and norms its output in its epilogue
         # (`_chunk_hooks`), as the decode token does. A mixed call's rows run each recurrence as their own
-        # calls do, a decoding row's a token's, and norm on the call's one row.
-        normed = (S > 1 or forked) and not steps_tokens and fusing and admitted is None
+        # calls do, its pieces' output normed in their epilogue where its decoding rows' tokens norm theirs,
+        # else both on the call's one row.
+        normed = ((S > 1 or forked) and not steps_tokens and fusing
+                  and (admitted is None or token is not None))
         # The epilogue's gate, weight and output dtype, the sequence's either path's.
         hooks = self._chunk_hooks(projected.dtype, normed)
         weight = {'weight': self.o_norm.variables['params']['weight']} if normed else {}

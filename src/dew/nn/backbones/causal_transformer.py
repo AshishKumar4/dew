@@ -116,7 +116,7 @@ from .decoder_block import (
     residual_normed,
 )
 from .decoder_cache import named_caches, trunk_cache
-from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
+from .decoder_fields import refuse_dex, refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import (
     LAYER_ROWS,
     DecoderBank,
@@ -933,10 +933,10 @@ class CausalTransformer(LinearProducts):
         if self.loop is not None and self.loop.messages is not None:
             # Its passes' memory and core read (`CrossPass`), drawn so a later pass is the first.
             message_modules(self, self.emb_features, self.norm_eps)
-        if residual_reads(self.loop) is not None:
+        if (reads := residual_reads(self.loop)) is not None:
             # A read at each layer of the block (`ResidualReads`), drawn at zero (`pass_rules.read_modules`).
             computed = jnp.dtype(self.dtype or jnp.float32)
-            read_modules(self, self.num_layers, self.emb_features, self.norm_eps,
+            read_modules(self, reads, self.num_layers, self.emb_features, self.norm_eps,
                          at_least_fp32(computed) if self.residual_in_fp32 else computed)
             self._refuse_unreferenced()
         if self.loop is not None and self.loop.exit_gate:
@@ -2099,8 +2099,11 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def with_dex(self, extension: DifferentialExtension | None) -> Self:
-        """This decoder with `extension`'s differential on its chosen heads (`dew.nn.dex`), None for none."""
-        return self.clone(dex=extension)
+        """This decoder with `extension`'s differential on its chosen heads (`dew.nn.dex`), None for none;
+        refused where it names a layer the decoder lacks or extends no heads of, or a head it lacks."""
+        extended = self.clone(dex=extension)
+        refuse_dex(extended)
+        return extended
 
     @nn.nowrap
     def reads_progress(self) -> bool:
@@ -2256,6 +2259,12 @@ class CausalTransformer(LinearProducts):
     @property
     def keeps_triton_gemm(self) -> bool:
         return any(mixer.keeps_triton_gemm for mixer in self.declared_mixers)
+
+    @nn.nowrap
+    def works_by_slot(self, *, drafting: bool) -> bool:
+        """Whether its layers' work runs over every slot they are handed (`dew.nn.protocols.WorksBySlot`)."""
+        return ((drafting and (self.block_draft is not None or self.dspark is not None))
+                or any(mixer.works_by_slot for mixer in self.declared_mixers))
 
 
 __all__ = ["CausalTransformer"]

@@ -352,10 +352,17 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
 
 @pytest.mark.mesh(devices=2)
 def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
-    """Each local contraction can store BF16, including the per-device partial before reduce-scatter."""
+    """Each local contraction stores BF16, including the per-device partial before reduce-scatter: all three
+    products XLA's local dots, which the gathered price reads. Its kernel lying depth-contiguous (a one-row
+    server's, its prompt rows split) and Rime's GEMMs named where the runtime lowers them, the map's price
+    reads it as the map's launch does (`presented`), Rime's GEMM taking each device's rows."""
+    from dew import _cache
+    from dew._rime import composites
+    from dew.nn import programs
     from dew.nn.kernels import gemm_xla, projections
     from dew.nn.sharding import tied_at_layer
 
+    native = composites.rime_composites_supported()
     shapes = ((4, 1024, 256), (256, 12), (12,), (4, 1024, 12))
     mesh, (x, w, _, dy) = _placed("fsdp", shapes, target="sm103")
     layer = Dense(12, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, kernel_axes=KERNEL_AXES)
@@ -370,15 +377,23 @@ def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
         # gathered preview should agree with all three dots in the map.
         local = jax.ShapeDtypeStruct((2048, 256), x.dtype)
         assert gemm_xla.direct_dtype(local, 1, w, 0, x.dtype, None, jnp.float32) == jnp.float32
-        preview = projections._gathered_projection(local, (w,), x.dtype, None)
+        preview = projections._gathered_projection(local, (w,), (None,), x.dtype, None)
         step = jax.jit(with_gradients(project)).trace(x, w, dy)
         compiled = step.lower().compile()
+        if native:
+            with (_cache.DEPTH_CONTIGUOUS(new_value=frozenset({("params", "kernel")})),
+                  generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+                jax.jit(project).trace(x, w).lower()
+                laid = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
+            assert laid == {"rime"}, laid
+    # What CUDA runs (`platform`), a launch's body its own (`opaque`). A retained primal can occur in more
+    # than one differentiated body.
+    run = list(equations(step.jaxpr.jaxpr, platform="cuda", prune=programs.opaque))
+    dots = {(math.prod(eq.outvars[0].aval.shape), eq.outvars[0].aval.dtype) for eq in run
+            if eq.primitive is jax.lax.dot_general_p}
+    assert dots == {(size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}, dots
+    assert not any(programs.is_rime_composite(eq) for eq in run)
     assert preview is projections._Placement.LOCAL_DOT
-    # A retained primal can occur in more than one differentiated body.
-    # Matrix gradients can also be formed transposed.
-    dots = {eq.outvars[0].aval for eq in equations(step.jaxpr.jaxpr) if eq.primitive is jax.lax.dot_general_p}
-    assert {(math.prod(dot.shape), dot.dtype) for dot in dots} == {
-        (size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}
     assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
     assert compiled.memory_analysis().temp_size_in_bytes < x.size * jnp.dtype(jnp.float32).itemsize // 2
 

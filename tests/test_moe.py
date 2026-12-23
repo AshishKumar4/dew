@@ -398,17 +398,21 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
     """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
-    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) reduces a decode
-    row along that depth where it lies (XLA), while another matrix of the same program keeps its vector, a
-    prompt's rows keep the template's tile, and a named vector reads a laid matrix where it lies."""
+    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) is read where it
+    lies: a decode row by Rime's GEMV where the runtime lowers its composites, else reduced along that depth
+    (XLA), and a prompt's rows on the template's tile; another matrix of the same program keeps its vector,
+    and a named vector reads a laid matrix where it lies."""
     from dew import _cache
+    from dew._rime import composites
     from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
     from dew.nn.kernels.templates.product import declared
     from dew.nn.moe import inference_exchanges
 
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
+    native = composites.rime_composites_supported()
     cases = ((1, False, (), 'vector'), (16, False, (), 'vector'), (64, False, (), 'mosaic'),
-             (1, True, (), 'xla'), (64, True, (), 'mosaic'), (1, False, (('params', 'kernel'),), 'vector'))
+             (1, True, (), 'rime' if native else 'xla'), (64, True, (), 'mosaic'),
+             (1, False, (('params', 'kernel'),), 'vector'))
     for rows, transposed, laid, route in cases:
         held = _cache.DEPTH_CONTIGUOUS(new_value=frozenset(laid))
         with generation.assumed('sm103'), inference_exchanges(), held:
@@ -496,3 +500,592 @@ def test_decode_only_yields_to_the_expert_projections_own_pin():
         with generation.chosen(gated_mlp="fused"):
             selected = launches()
             assert "dew_gmm" in selected and "expert_vectors_in" not in selected
+
+
+def _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts: int, depth: int) -> None:
+    """Verify 2-device EP (`dispatch='exchange'` + `capacity_factor` dropping routes) and scanned
+    `Layered(MxFp8Bank)` per-plane spec/read dtypes on `MxFp8Bank` against decoded parameters, plus
+    compile-only `sm103` typed-FP8 build with zero spills."""
+    from fla_gdn_support import KernelCase
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from kernel_compile import compile_kernels, failures
+    from reference_error import assert_rows_near
+
+    from dew import quantization
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import expert_parameters, moe
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+    from dew.training import MeshSpec
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("expert",), axis_types=(AxisType.Explicit,))
+    model = CausalTransformer(
+        vocab_size=32, emb_features=64, num_layers=2, num_heads=2, num_kv_heads=2, head_dim=32,
+        mlp_features=64, max_seq_len=16, dtype="bfloat16",
+        mixture=Mixture(experts=4, top_k=2, dispatch="exchange", capacity_factor=0.5),
+    )
+    toks = jnp.asarray(rng.integers(0, 32, size=(2, 4)), jnp.int32)
+    raw_vars = nn.unbox(jax.jit(model.init)(jax.random.key(0), toks))
+    mxfp8_vars = quantization.mxfp8_experts(raw_vars)
+    decoded_vars = quantization.decoded_packed(mxfp8_vars)
+
+    def place_tree(tree):
+        def put(path, leaf):
+            names = tuple(k.key for k in path if isinstance(k, jax.tree_util.DictKey))
+            is_exp = "experts" in names and any(n in names for n in ("gate_proj", "up_proj", "down_proj"))
+            ndim = jnp.ndim(leaf)
+            spec = (P(None, "expert") if ndim == 4 else P("expert")) if is_exp and ndim >= 3 else P()
+            return jax.device_put(leaf, NamedSharding(mesh, spec))
+        return jax.tree_util.tree_map_with_path(put, tree)
+
+    toks_s = jax.device_put(toks, NamedSharding(mesh, P("expert", None)))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), moe.inference_exchanges():
+        out_mx = jax.jit(lambda v, t: model.apply(v, t, train=False))(place_tree(mxfp8_vars), toks_s)
+        out_ref = jax.jit(lambda v, t: model.apply(v, t, train=False))(place_tree(decoded_vars), toks_s)
+    assert bool(jnp.all(jnp.isfinite(out_mx)))
+    assert_rows_near(np.asarray(out_mx, np.float32).reshape(-1, out_mx.shape[-1]),
+                     np.asarray(out_ref, np.float32).reshape(-1, out_ref.shape[-1]),
+                     "mxfp8 ep exchange decode", scaled=2e-2)
+
+    # Scanned + sharded `Layered(MxFp8Bank)` plane spec expansion & EP read preserve storage dtypes.
+    layered_mx = expert_parameters.Layered(gate_bank, jnp.int32(1))
+    ep_mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+    with jax.set_mesh(ep_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        stored_specs, exp_specs = expert_parameters._parameter_specs(
+            (layered_mx,), (expert_parameters.EXPERT_AXES["gate_proj"],), {"expert"}, explicit=False)
+        assert len(stored_specs) == 3 and len(exp_specs) == 1 and exp_specs[0].partitions[0] == "expert"
+        red_spec = expert_parameters.Layered(
+            formats.MxFp8Bank(P(None, None, None, None, reduced={"expert"}),
+                              P(None, None, None, None, reduced={"expert"})), P())
+        read_fn = jax.shard_map(
+            lambda p: expert_parameters._read_parameter(p, red_spec, jnp.bfloat16, experts // 2),
+            mesh=ep_mesh, in_specs=(expert_parameters.Layered(formats.MxFp8Bank(P(), P()), P()),),
+            out_specs=formats.MxFp8Bank(P("expert"), P("expert")), check_vma=False)
+        read_mx = read_fn(layered_mx)
+        assert isinstance(read_mx, formats.MxFp8Bank)
+        assert read_mx.codes.dtype == jnp.float8_e4m3fn and read_mx.scales.dtype == jnp.float8_e8m0fnu
+
+    s_x = jax.ShapeDtypeStruct((16, depth), jnp.bfloat16)
+    s_sizes = jax.ShapeDtypeStruct((experts,), jnp.int32)
+    s_layer = jax.ShapeDtypeStruct((), jnp.int32)
+    s_bank, s_up, s_down = (
+        jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), b)
+        for b in (gate_bank, up_bank, down_bank))
+
+    def compiled_mx(x_in, gb, ub, db, sz, ly):
+        hid = mxfp8_grouped.mxfp8_grouped_gated(
+            x_in, gb, ub, sz, activation="swiglu", compute=jnp.bfloat16, layer=ly, out_dtype=jnp.bfloat16)
+        return mxfp8_grouped.mxfp8_grouped_gemm(
+            hid, db, sz, compute=jnp.bfloat16, layer=ly, out_dtype=jnp.bfloat16)
+
+    with generation.assumed("sm103"):
+        records = compile_kernels(
+            [KernelCase("mxfp8_grouped_sm103", lambda: (compiled_mx, (s_x, s_bank, s_up, s_down,
+                                                                      s_sizes, s_layer)))],
+            "sm103")
+    assert not (failed := failures(records)), "\n".join(failed)
+    launches = records[0]["launches"]
+    assert launches.get("mxfp8_grouped_gated", 0) >= 1 and launches.get("mxfp8_grouped_gemm", 0) >= 1, (
+        records)
+
+
+@pytest.mark.mesh(devices=2)
+def test_mxfp8_expert_bank_serving_ep_dropped_and_sm103_compile():
+    """Row 19342: persistent prepacked `MxFp8Bank` serving bank (`quantization.mxfp8_experts`,
+    `formats.MxFp8Bank`, `mxfp8_grouped`): canonical `expert_kernel` discovery ignores dense 3D banks,
+    `placement_leaf` + checkpoint round-trip work across all packed formats, interpreted Triton
+    `mxfp8_grouped_gemm`/`mxfp8_grouped_gated` match decoded XLA (including stacked `Layered` banks and
+    zero-initialized dropped/padding rows), 2-device EP (`dispatch='exchange'` + `capacity_factor`) and
+    scanned banked decode match decoded parameters, and `sm103` compiles cleanly."""
+    from reference_error import assert_rows_near
+
+    from dew import quantization
+    from dew.checkpoints import _packed
+    from dew.nn import expert_parameters
+    from dew.nn.backbones.decoder_stack import _apart
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+
+    rng = np.random.default_rng(19342)
+    layers, experts, depth, width = 2, 4, 64, 64
+    gate_w = jnp.asarray(rng.normal(size=(layers, experts, depth, width)) * 0.2, jnp.bfloat16)
+    up_w = jnp.asarray(rng.normal(size=(layers, experts, depth, width)) * 0.2, jnp.bfloat16)
+    down_w = jnp.asarray(rng.normal(size=(layers, experts, width, depth)) * 0.2, jnp.bfloat16)
+    dense_3d = jnp.asarray(rng.normal(size=(layers, depth, width)) * 0.2, jnp.bfloat16)
+
+    fake_vars = {
+        "params": {
+            "layers": {
+                "attn": {"q_proj": {"kernel": dense_3d}},
+                "mlp": {
+                    "shared_experts": {"gate_proj": {"kernel": dense_3d}},
+                    "experts": {
+                        "gate_proj": {"kernel": gate_w},
+                        "up_proj": {"kernel": up_w},
+                        "down_proj": {"kernel": down_w},
+                    },
+                },
+            }
+        }
+    }
+    packed_vars = quantization.mxfp8_experts(fake_vars)
+    assert QUANTIZATION in packed_vars
+    assert "q_proj" in packed_vars["params"]["layers"]["attn"]
+    assert "shared_experts" in packed_vars["params"]["layers"]["mlp"]
+    q_exp = packed_vars[QUANTIZATION]["layers"]["mlp"]["experts"]
+    assert all(isinstance(q_exp[k]["kernel"], formats.MxFp8Bank)
+               for k in ("gate_proj", "up_proj", "down_proj"))
+    assert "experts" not in packed_vars["params"]["layers"]["mlp"]
+    _, in_place = _apart(packed_vars)
+    assert expert_parameters.BANKED_EXPERTS in in_place
+    assert isinstance(in_place[expert_parameters.BANKED_EXPERTS]["layers"]["mlp"]["experts"][
+        "gate_proj"]["kernel"], formats.MxFp8Bank)
+
+    gate_bank, up_bank, down_bank = (q_exp[k]["kernel"] for k in ("gate_proj", "up_proj", "down_proj"))
+    nv_mat = formats.NvFp4.quantized(jnp.asarray(rng.normal(size=(128, 128)) * 0.2, jnp.bfloat16))
+    win_mat = formats.Bf16Window.of(jnp.asarray(rng.normal(size=(128, 128)) * 0.2, jnp.bfloat16))
+    assert formats.placement_leaf(gate_bank) is gate_bank.codes
+    assert formats.placement_leaf(nv_mat) is nv_mat.words
+    assert formats.placement_leaf(win_mat) is win_mat.words
+    rec = formats.stored(gate_bank)
+    assert formats.placement_leaf(rec) is rec.codes
+    restored = formats.restored(gate_bank, rec)
+    np.testing.assert_array_equal(np.asarray(restored.codes), np.asarray(gate_bank.codes))
+    tpl = _packed._stored_template({"k": gate_bank}, {"k": {"form": rec.form}})
+    assert tpl["k"].form.shape == rec.form.shape
+    with pytest.raises(ValueError):
+        formats.MxFp8Bank(gate_bank.codes.astype(jnp.uint8), gate_bank.scales).checked()
+
+    total_rows = 10
+    x_rows = jnp.asarray(rng.normal(size=(total_rows, depth)) * 0.25, jnp.bfloat16)
+    sizes = jnp.asarray([3, 0, 2, 1], jnp.int32)
+    gather = jnp.asarray([9, 1, 4, 0, 7, 2, 3, 5, 6, 8], jnp.int32)
+    scatter = jnp.asarray([5, 0, 8, 2, 9, 1, 3, 4, 6, 7], jnp.int32)
+    bias = jnp.asarray(rng.normal(size=(experts, width)) * 0.1, jnp.bfloat16)
+    layer_idx = jnp.asarray(1, jnp.int32)
+
+    got_gemm = mxfp8_grouped.mxfp8_grouped_gemm(
+        x_rows, gate_bank, sizes, compute=jnp.bfloat16, layer=layer_idx, gather=gather, bias=bias,
+        out_dtype=jnp.bfloat16, interpret=True)
+    with generation.chosen(grouped_matmul="xla"):
+        ref_gemm = mxfp8_grouped.mxfp8_grouped_gemm(
+            x_rows, gate_bank, sizes, compute=jnp.bfloat16, layer=layer_idx, gather=gather, bias=bias,
+            out_dtype=jnp.bfloat16)
+    assert_rows_near(got_gemm, ref_gemm, "mxfp8_grouped_gemm gather+bias", scaled=2e-2)
+    assert np.all(np.asarray(got_gemm[6:], np.float32) == 0.0)
+
+    got_scat = mxfp8_grouped.mxfp8_grouped_gemm(
+        x_rows, gate_bank, sizes, compute=jnp.bfloat16, layer=layer_idx, scatter=scatter,
+        out_dtype=jnp.bfloat16, interpret=True)
+    with generation.chosen(grouped_matmul="xla"):
+        ref_scat = mxfp8_grouped.mxfp8_grouped_gemm(
+            x_rows, gate_bank, sizes, compute=jnp.bfloat16, layer=layer_idx, scatter=scatter,
+            out_dtype=jnp.bfloat16)
+    assert_rows_near(got_scat, ref_scat, "mxfp8_grouped_gemm scatter+dropped", scaled=2e-2)
+    for unwritten in (3, 4, 6, 7):
+        assert np.all(np.asarray(got_scat[unwritten], np.float32) == 0.0)
+
+    got_gated = mxfp8_grouped.mxfp8_grouped_gated(
+        x_rows, gate_bank, up_bank, sizes, activation="swiglu", compute=jnp.bfloat16, layer=layer_idx,
+        gather=gather, out_dtype=jnp.bfloat16, interpret=True)
+    with generation.chosen(grouped_matmul="xla"):
+        ref_gated = mxfp8_grouped.mxfp8_grouped_gated(
+            x_rows, gate_bank, up_bank, sizes, activation="swiglu", compute=jnp.bfloat16, layer=layer_idx,
+            gather=gather, out_dtype=jnp.bfloat16)
+    assert_rows_near(got_gated, ref_gated, "mxfp8_grouped_gated swiglu", scaled=2e-2)
+    assert np.all(np.asarray(got_gated[6:], np.float32) == 0.0)
+
+    _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts, depth)
+    _check_mxfp8_tp_gating_t4_and_dense(rng, depth, width)
+
+
+def _check_mxfp8_tp_gating_t4_and_dense(rng, depth: int, width: int) -> None:
+    """Verify `MxFp8Bank` sharding, gating, target, and dense/gemm contracts: `MeshSpec(tensor=2)` +
+    `dispatch='global'` does not crash `per_shard`, `gated_mlp='apart'` is honored and reported by
+    `GATED_MLP`, T4 (`sm75`) routes to XLA and refuses forced `vector`, and 2D `MxFp8Bank` in `Dense`/`gemm`
+    decodes cleanly instead of falling into NVFP4/Ternary paths."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew import quantization
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import expert_parameters
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.training import MeshSpec
+
+    tp_mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
+    tp_model = CausalTransformer(
+        vocab_size=32, emb_features=64, num_layers=1, num_heads=2, num_kv_heads=2, head_dim=32,
+        mlp_features=64, max_seq_len=16, dtype="bfloat16",
+        mixture=Mixture(experts=4, top_k=2, dispatch="global"),
+    )
+    toks = jnp.asarray(rng.integers(0, 32, size=(2, 4)), jnp.int32)
+    tp_raw = nn.unbox(jax.jit(tp_model.init)(jax.random.key(1), toks))
+    tp_mx = quantization.mxfp8_experts(tp_raw)
+    tp_dec = quantization.decoded_packed(tp_mx)
+    b3_real = tuple(
+        formats.MxFp8Bank.of(jnp.asarray(rng.normal(size=(4, depth, width)) * 0.2, jnp.bfloat16))
+        for _ in range(3))
+    x_tp = jnp.asarray(rng.normal(size=(8, depth)) * 0.25, jnp.bfloat16)
+    sz_tp = jnp.asarray([3, 0, 2, 1], jnp.int32)
+    b_tp = jnp.asarray(rng.normal(size=(4, width)) * 0.1, jnp.bfloat16)
+    with jax.set_mesh(tp_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        out_tp_mx = jax.jit(lambda v, t: tp_model.apply(v, t, train=False))(tp_mx, toks)
+        out_tp_ref = jax.jit(lambda v, t: tp_model.apply(v, t, train=False))(tp_dec, toks)
+        assert_rows_near(np.asarray(out_tp_mx, np.float32).reshape(-1, out_tp_mx.shape[-1]),
+                         np.asarray(out_tp_ref, np.float32).reshape(-1, out_tp_ref.shape[-1]),
+                         "mxfp8 tp global decode", scaled=2e-2)
+        got_tp = jax.jit(lambda x_, g_, u_, d_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+            mxfp8_grouped.mxfp8_grouped_gated(
+                x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                interpret=True, weight_axes=expert_parameters.EXPERT_AXES["gate_proj"]),
+            d_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16, interpret=True,
+            weight_axes=expert_parameters.EXPERT_AXES["down_proj"]))(x_tp, *b3_real, sz_tp, b_tp)
+        with generation.chosen(grouped_matmul="xla"):
+            ref_tp = jax.jit(lambda x_, g_, u_, d_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+                mxfp8_grouped.mxfp8_grouped_gated(
+                    x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16),
+                d_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16))(
+                x_tp, *b3_real, sz_tp, b_tp)
+        assert_rows_near(got_tp, ref_tp, "mxfp8 tp packed shard_map+psum", scaled=2e-2)
+    tp_gpu = generation.gpu_mesh(tp_mesh, "sm103")
+    tp_mx_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), tp_mx)
+    toks_s = jax.ShapeDtypeStruct(toks.shape, toks.dtype)
+    with (generation.assumed("sm103"), jax.sharding.use_abstract_mesh(tp_gpu),
+          nn.logical_axis_rules(DEFAULT_RULES)):
+        tp_lowered = jax.jit(lambda v, t: tp_model.apply(v, t, train=False)).trace(
+            tp_mx_s, toks_s).lower(lowering_platforms=("cuda",))
+    tp_calls = kernel_calls(tp_lowered, unrun=True)
+    tp_by_name = {c.name.split("__")[0]: c for c in tp_calls}
+    assert "mxfp8_grouped_gated" in tp_by_name and "mxfp8_grouped_gemm" in tp_by_name, list(tp_by_name)
+    assert (4, 32, 64) in [s for s, _ in tp_by_name["mxfp8_grouped_gated"].signature[0]]
+    assert (4, 64, 32) in [s for s, _ in tp_by_name["mxfp8_grouped_gemm"].signature[0]]
+    _check_mxfp8_explicit_xla_fallback(x_tp, sz_tp, b3_real, b_tp, ref_tp)
+    _check_mxfp8_gating_t4_and_dense(rng, x_tp, sz_tp, b3_real, depth, width)
+
+
+def _check_mxfp8_explicit_xla_fallback(x_tp, sz_tp, b3_real, b_tp, ref_tp) -> None:
+    """Rows 19527 & 19595: aligned Explicit tensor-parallel `MxFp8Bank` MoE calls run packed Triton on local
+    shards (both fused gated and ordinary/apart projections, preserving Explicit `PartitionSpec`s without
+    decoding weights), while named `grouped_matmul='xla'` and declined splits (such as depth-split gated
+    banks) route cleanly through `xla_products.xla_ragged_dot`."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES, spec_partitions
+    from dew.nn import moe
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+
+    exp_mesh = Mesh(np.array(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    rep = NamedSharding(exp_mesh, P())
+    col_sh = NamedSharding(exp_mesh, P(None, "tensor", None))
+    dep_sh = NamedSharding(exp_mesh, P(None, None, "tensor"))
+    b_col = NamedSharding(exp_mesh, P(None, "tensor"))
+    with jax.set_mesh(exp_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        g_exp = formats.MxFp8Bank(jax.device_put(b3_real[0].codes, col_sh),
+                                  jax.device_put(b3_real[0].scales, col_sh))
+        u_exp = formats.MxFp8Bank(jax.device_put(b3_real[1].codes, col_sh),
+                                  jax.device_put(b3_real[1].scales, col_sh))
+        d_exp = formats.MxFp8Bank(jax.device_put(b3_real[2].codes, dep_sh),
+                                  jax.device_put(b3_real[2].scales, dep_sh))
+        x_exp, sz_exp, bi_exp = (jax.device_put(a, rep) for a in (x_tp, sz_tp, b_tp))
+        bi_col = jax.device_put(b_tp, b_col)
+        # Aligned Explicit packed Triton execution (CPU interpret=True) preserves exact output specs & values.
+        hid_packed = jax.jit(lambda x_, g_, u_, sz_: mxfp8_grouped.mxfp8_grouped_gated(
+            x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+            interpret=True))(x_exp, g_exp, u_exp, sz_exp)
+        assert spec_partitions(jax.typeof(hid_packed).sharding.spec, 2) == (None, "tensor"), (
+            jax.typeof(hid_packed).sharding)
+        out_packed = jax.jit(lambda h_, d_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+            h_, d_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16, interpret=True))(
+            hid_packed, d_exp, sz_exp, bi_exp)
+        assert jax.typeof(out_packed).sharding.is_fully_replicated, jax.typeof(out_packed).sharding
+        assert_rows_near(out_packed, ref_tp, "mxfp8 explicit packed shard_map+psum", scaled=2e-2)
+        col_packed = jax.jit(lambda x_, g_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, g_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16, interpret=True))(
+            x_exp, g_exp, sz_exp, bi_col)
+        assert spec_partitions(jax.typeof(col_packed).sharding.spec, 2) == (None, "tensor"), (
+            jax.typeof(col_packed).sharding)
+        with generation.chosen(grouped_matmul="xla"):
+            col_ref = jax.jit(lambda x_, g_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+                x_, g_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16))(
+                x_exp, g_exp, sz_exp, bi_col)
+        assert_rows_near(col_packed, col_ref, "mxfp8 explicit packed column+bias", scaled=2e-2)
+        # Declined Explicit split (depth-split gated pair) + named XLA route run via xla_ragged_dot.
+        x_dep = jax.device_put(x_tp, b_col)
+        g_dep = formats.MxFp8Bank(jax.device_put(b3_real[0].codes, dep_sh),
+                                  jax.device_put(b3_real[0].scales, dep_sh))
+        u_dep = formats.MxFp8Bank(jax.device_put(b3_real[1].codes, dep_sh),
+                                  jax.device_put(b3_real[1].scales, dep_sh))
+        assert not mxfp8_grouped.admits_sharding(x_dep, (g_dep, u_dep), sz_exp, None, None, None, None, None)
+        declined_out = jax.jit(lambda x_, g_, u_, sz_: mxfp8_grouped.mxfp8_grouped_gated(
+            x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+            interpret=True))(x_dep, g_dep, u_dep, sz_exp)
+        with generation.chosen(grouped_matmul="xla"):
+            declined_ref = jax.jit(lambda x_, g_, u_, sz_: mxfp8_grouped.mxfp8_grouped_gated(
+                x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16))(
+                x_dep, g_dep, u_dep, sz_exp)
+        assert_rows_near(declined_out, declined_ref, "mxfp8 explicit declined depth-gated xla", scaled=2e-2)
+        for pin in ({"grouped_matmul": "xla"}, {"grouped_matmul": "xla", "gated_mlp": "apart"}):
+            with generation.chosen(**pin):
+                out_exp = jax.jit(lambda x_, g_, u_, d_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+                    mxfp8_grouped.mxfp8_grouped_gated(
+                        x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16,
+                        out_dtype=jnp.bfloat16),
+                    d_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16))(
+                    x_exp, g_exp, u_exp, d_exp, sz_exp, bi_exp)
+                assert_rows_near(out_exp, ref_tp, f"mxfp8 explicit xla {pin}", scaled=2e-2)
+        for gated_mode in ("fused", "apart"):
+            with generation.chosen(grouped_matmul="xla", gated_mlp=gated_mode):
+                moe_exp = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+                    x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None))(
+                    x_exp, g_exp, u_exp, d_exp, sz_exp)
+                moe_ref = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+                    x_, g_.decoded(jnp.bfloat16), u_.decoded(jnp.bfloat16),
+                    d_.decoded(jnp.bfloat16), sz_, jnp.bfloat16, "auto", None, "swiglu", None))(
+                    x_exp, g_exp, u_exp, d_exp, sz_exp)
+                assert_rows_near(moe_exp, moe_ref, f"moe.gated_experts explicit {gated_mode}", scaled=2e-2)
+    _check_mxfp8_explicit_asymmetric_and_numpy(exp_mesh, x_exp, sz_exp, b3_real, g_exp, hid_packed)
+    _check_mxfp8_explicit_sm103(x_tp, sz_tp, b3_real, b_tp)
+
+
+def _check_mxfp8_explicit_asymmetric_and_numpy(exp_mesh, x_exp, sz_exp, b3_real, g_exp, hid_packed) -> None:
+    """Host NumPy banks, asymmetric codes/scales splits, and asymmetric paired banks all merge cleanly
+    into packed Triton launches on Explicit meshes (row 19595)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES, spec_partitions
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+
+    rep = NamedSharding(exp_mesh, P())
+    col_sh = NamedSharding(exp_mesh, P(None, "tensor", None))
+    with jax.set_mesh(exp_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        np_bank = formats.MxFp8Bank(np.asarray(b3_real[0].codes), np.asarray(b3_real[0].scales))
+        with generation.chosen(grouped_matmul="xla"):
+            np_ref = jax.jit(lambda x_, g_, sz_: mxfp8_grouped.mxfp8_grouped_gemm(
+                x_, g_, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16))(x_exp, g_exp, sz_exp)
+        with generation.chosen(grouped_matmul="vector"):
+            np_out = jax.jit(lambda x_, sz_: mxfp8_grouped.mxfp8_grouped_gemm(
+                x_, np_bank, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16, interpret=True))(
+                x_exp, sz_exp)
+            assert_rows_near(np_out, np_ref, "mxfp8 explicit numpy host bank", scaled=2e-2)
+            asym_plane = formats.MxFp8Bank(jax.device_put(b3_real[0].codes, col_sh),
+                                           jax.device_put(b3_real[0].scales, rep))
+            asym_out = jax.jit(lambda x_, g_, sz_: mxfp8_grouped.mxfp8_grouped_gemm(
+                x_, g_, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16, interpret=True))(
+                x_exp, asym_plane, sz_exp)
+            assert spec_partitions(jax.typeof(asym_out).sharding.spec, 2) == (None, "tensor")
+            assert_rows_near(asym_out, np_ref, "mxfp8 explicit asymmetric codes/scales", scaled=2e-2)
+            u_rep = formats.MxFp8Bank(jax.device_put(b3_real[1].codes, rep),
+                                      jax.device_put(b3_real[1].scales, rep))
+            asym_gated = jax.jit(lambda x_, g_, u_, sz_: mxfp8_grouped.mxfp8_grouped_gated(
+                x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                interpret=True))(x_exp, g_exp, u_rep, sz_exp)
+            assert spec_partitions(jax.typeof(asym_gated).sharding.spec, 2) == (None, "tensor")
+            assert_rows_near(asym_gated, hid_packed, "mxfp8 explicit asymmetric paired banks", scaled=2e-2)
+
+
+def _check_mxfp8_explicit_sm103(x_tp, sz_tp, b3_real, b_tp) -> None:
+    """Compile-only `sm103` Explicit & hybrid mesh witness: packed Triton launches directly on local shards
+    (fused gated, apart, ordinary + bias, outside ambient mesh, hybrid data=Auto/tensor=Explicit, and
+    `ordered_axes` preserving logical axis order) with zero decode."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.kernels import generation, mxfp8_grouped
+    from dew.nn.kernels.lowered import kernel_calls
+
+    exp_gpu = Mesh(generation.compile_only_gpus("sm103", 2), ("tensor",), axis_types=(AxisType.Explicit,))
+    rep_g = NamedSharding(exp_gpu, P())
+    col_g = NamedSharding(exp_gpu, P(None, "tensor", None))
+    dep_g = NamedSharding(exp_gpu, P(None, None, "tensor"))
+    b_col_g = NamedSharding(exp_gpu, P(None, "tensor"))
+    x_s = jax.ShapeDtypeStruct(x_tp.shape, x_tp.dtype, sharding=rep_g)
+    sz_s = jax.ShapeDtypeStruct(sz_tp.shape, sz_tp.dtype, sharding=rep_g)
+    g_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=col_g), b3_real[0])
+    u_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=col_g), b3_real[1])
+    d_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=dep_g), b3_real[2])
+    bi_s = jax.ShapeDtypeStruct(b_tp.shape, b_tp.dtype, sharding=b_col_g)
+    with (generation.assumed("sm103"), jax.set_mesh(exp_gpu),
+          nn.logical_axis_rules(DEFAULT_RULES)):
+        low_fused = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+            x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
+            x_s, g_s, u_s, d_s, sz_s).lower(lowering_platforms=("cuda",))
+        fused_by_name = {c.name.split("__")[0]: c for c in kernel_calls(low_fused, unrun=True)}
+        assert "mxfp8_grouped_gated" in fused_by_name and "mxfp8_grouped_gemm" in fused_by_name, fused_by_name
+        assert (4, 32, 64) in [s for s, _ in fused_by_name["mxfp8_grouped_gated"].signature[0]]
+        assert (4, 64, 32) in [s for s, _ in fused_by_name["mxfp8_grouped_gemm"].signature[0]]
+        with generation.chosen(gated_mlp="apart"):
+            low_apart = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+                x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
+                x_s, g_s, u_s, d_s, sz_s).lower(lowering_platforms=("cuda",))
+        apart_calls = kernel_calls(low_apart, unrun=True)
+        apart_names = {c.name.split("__")[0] for c in apart_calls}
+        assert "mxfp8_grouped_gated" not in apart_names and "mxfp8_grouped_gemm" in apart_names, apart_names
+        apart_shapes = {s for c in apart_calls if c.name.startswith("mxfp8_grouped_gemm")
+                        for s, _ in c.signature[0]}
+        assert {(4, 32, 64), (4, 64, 32)} <= apart_shapes, apart_shapes
+        low_ord = jax.jit(lambda x_, g_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, g_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16)).trace(
+            x_s, g_s, sz_s, bi_s).lower(lowering_platforms=("cuda",))
+        ord_calls = kernel_calls(low_ord, unrun=True)
+        assert any(c.name.startswith("mxfp8_grouped_gemm") and (4, 32, 64) in [s for s, _ in c.signature[0]]
+                   for c in ord_calls), ord_calls
+    with generation.assumed("sm103"), nn.logical_axis_rules(DEFAULT_RULES):
+        low_outside = jax.jit(lambda x_, g_, sz_, bi_: mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, g_, sz_, compute=jnp.bfloat16, bias=bi_, out_dtype=jnp.bfloat16)).trace(
+            x_s, g_s, sz_s, bi_s).lower(lowering_platforms=("cuda",))
+    out_calls = kernel_calls(low_outside, unrun=True)
+    assert any(c.name.startswith("mxfp8_grouped_gemm") and (4, 32, 64) in [s for s, _ in c.signature[0]]
+               for c in out_calls), out_calls
+    _check_mxfp8_hybrid_sm103(x_tp, sz_tp, b3_real)
+
+
+def _check_mxfp8_hybrid_sm103(x_tp, sz_tp, b3_real) -> None:
+    """Hybrid Auto+Explicit `sm103` witness: unassigned Auto axes stay packed via `manual_map` replication,
+    and combined Auto+Explicit weight axes preserve logical `ordered_axes` ordering."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation, mxfp8_grouped
+    from dew.nn.kernels.lowered import kernel_calls
+
+    hyb_gpu = Mesh(np.array(generation.compile_only_gpus("sm103", 4)).reshape(2, 2), ("data", "tensor"),
+                   axis_types=(AxisType.Auto, AxisType.Explicit))
+    h_rep, h_col = NamedSharding(hyb_gpu, P()), NamedSharding(hyb_gpu, P(None, "tensor", None))
+    hx_s = jax.ShapeDtypeStruct(x_tp.shape, x_tp.dtype, sharding=h_rep)
+    hsz_s = jax.ShapeDtypeStruct(sz_tp.shape, sz_tp.dtype, sharding=h_rep)
+    hg_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=h_col), b3_real[0])
+    hu_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=h_col), b3_real[1])
+    with generation.assumed("sm103"), jax.set_mesh(hyb_gpu), nn.logical_axis_rules(DEFAULT_RULES):
+        low_hyb = jax.jit(lambda x_, g_, u_, sz_: mxfp8_grouped.mxfp8_grouped_gated(
+            x_, g_, u_, sz_, activation="swiglu", compute=jnp.bfloat16, out_dtype=jnp.bfloat16)).trace(
+            hx_s, hg_s, hu_s, hsz_s).lower(lowering_platforms=("cuda",))
+    hyb_calls = kernel_calls(low_hyb, unrun=True)
+    assert any(c.name.startswith("mxfp8_grouped_gated") and (4, 32, 64) in [s for s, _ in c.signature[0]]
+               for c in hyb_calls), hyb_calls
+    ord_gpu = Mesh(np.array(generation.compile_only_gpus("sm103", 4)).reshape(2, 2), ("fsdp", "tensor"),
+                   axis_types=(AxisType.Auto, AxisType.Explicit))
+    o_col = NamedSharding(ord_gpu, P(None, "tensor", None))
+    ox_s = jax.ShapeDtypeStruct(x_tp.shape, x_tp.dtype, sharding=NamedSharding(ord_gpu, P()))
+    osz_s = jax.ShapeDtypeStruct(sz_tp.shape, sz_tp.dtype, sharding=NamedSharding(ord_gpu, P()))
+    og_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=o_col), b3_real[0])
+    seen_specs: list = []
+
+    def check_ordered(x_, g_, sz_):
+        plan, whole = mxfp8_grouped._shard_plan(
+            x_, (g_,), sz_, None, None, None, None, x_.shape[-1], g_.shape[-1], ("exp", "embed", "mlp"))
+        seen_specs.append((whole, None if plan is None else plan.width_spec))
+        return mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, g_, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16, weight_axes=("exp", "embed", "mlp"))
+
+    with (generation.assumed("sm103"), jax.set_mesh(ord_gpu),
+          nn.logical_axis_rules((("mlp", ("fsdp", "tensor")), ("embed", None)))):
+        low_ord = jax.jit(check_ordered).trace(ox_s, og_s, osz_s).lower(lowering_platforms=("cuda",))
+    assert seen_specs == [(True, ("fsdp", "tensor"))], seen_specs
+    assert any(c.name.startswith("mxfp8_grouped_gemm") and (4, 16, 64) in [s for s, _ in c.signature[0]]
+               for c in kernel_calls(low_ord, unrun=True))
+    # D=64 with Explicit tensor=2 leaves 1 complete MX_GROUP=32 block; Auto fsdp=2 on the same logical depth
+    # rule cannot divide 1 block and stays replicated so the packed launch still runs on (4, 64, 32).
+    o_dep = NamedSharding(ord_gpu, P(None, None, "tensor"))
+    od_s = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=o_dep), b3_real[2])
+    ox_dep = jax.ShapeDtypeStruct(x_tp.shape, x_tp.dtype, sharding=NamedSharding(ord_gpu, P(None, "tensor")))
+    with (generation.assumed("sm103"), jax.set_mesh(ord_gpu),
+          nn.logical_axis_rules((("mlp", ("fsdp", "tensor")), ("embed", None)))):
+        low_rem = jax.jit(lambda x_, d_, sz_: mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, d_, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+            weight_axes=("exp", "mlp", "embed"))).trace(
+            ox_dep, od_s, osz_s).lower(lowering_platforms=("cuda",))
+    rem_calls = kernel_calls(low_rem, unrun=True)
+    assert any(c.name.startswith("mxfp8_grouped_gemm") and (4, 64, 32) in [s for s, _ in c.signature[0]]
+               for c in rem_calls), rem_calls
+
+
+def _check_mxfp8_gating_t4_and_dense(rng, x_tp, sz_tp, b3_real, depth: int, width: int) -> None:
+    """Verify `gemm` `Gather`/named-kernel handoff, `gated_mlp='apart'`/`fused`, T4 `sm75` routing/refusal,
+    and 2D `MxFp8Bank` in `Dense`/`gemm`."""
+    from jax.sharding import Mesh
+    from reference_error import assert_rows_near
+
+    from dew.nn import dense, moe
+    from dew.nn.kernels import formats, gemm, generation, mxfp8_grouped, selection
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates.gemm import Gather
+
+    x_s = jax.ShapeDtypeStruct((8, depth), jnp.bfloat16)
+    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32)
+    b3_s = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), b) for b in b3_real)
+    g_tbl = jnp.asarray([7, 1, 4, 0, 5, 2, 3, 6], jnp.int32)
+    got_g = gemm.gemm(x_tp, b3_real[0], sz_tp, gather=Gather(g_tbl), compute=jnp.bfloat16,
+                      precision=jax.lax.Precision.DEFAULT, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
+    with generation.chosen(grouped_matmul="xla"):
+        ref_g = gemm.gemm(x_tp, b3_real[0], sz_tp, gather=Gather(g_tbl), compute=jnp.bfloat16,
+                          precision=jax.lax.Precision.DEFAULT, out_dtype=jnp.bfloat16)
+    assert_rows_near(got_g, ref_g, "gemm grouped Gather(mx_bank)", scaled=2e-2)
+    one_gpu = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm103")
+    g_s = jax.ShapeDtypeStruct(g_tbl.shape, g_tbl.dtype)
+    with generation.assumed("sm103"), jax.sharding.use_abstract_mesh(one_gpu):
+        with generation.chosen(grouped_matmul="mosaic"):
+            low_mos = jax.jit(lambda x_, b_, sz_, gt_: gemm.gemm(
+                x_, b_, sz_, gather=Gather(gt_), compute=jnp.bfloat16, out_dtype=jnp.bfloat16)).trace(
+                x_s, b3_s[0], sz_s, g_s).lower(lowering_platforms=("cuda",))
+        mos_names = {c.name.split("__")[0] for c in kernel_calls(low_mos, unrun=True)}
+        assert "mxfp8_grouped_gemm" not in mos_names and any("gmm" in n for n in mos_names), mos_names
+        with generation.chosen(gated_mlp="apart"), generation.routes() as apart_routes:
+            low_apart = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+                x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
+                x_s, *b3_s, sz_s).lower(lowering_platforms=("cuda",))
+        apart_names = {c.name.split("__")[0] for c in kernel_calls(low_apart, unrun=True)}
+        assert "mxfp8_grouped_gated" not in apart_names and "mxfp8_grouped_gemm" in apart_names, apart_names
+        assert any(r.choice is generation.Choice.GATED_MLP and r.kernel == "apart"
+                   for r in apart_routes), apart_routes
+
+        with generation.routes() as fused_routes:
+            low_fused = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
+                x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
+                x_s, *b3_s, sz_s).lower(lowering_platforms=("cuda",))
+        fused_names = {c.name.split("__")[0] for c in kernel_calls(low_fused, unrun=True)}
+        assert "mxfp8_grouped_gated" in fused_names, fused_names
+        assert any(r.choice is generation.Choice.GATED_MLP and r.kernel == "fused"
+                   for r in fused_routes), fused_routes
+
+    with generation.assumed("sm75"):
+        t4_case = mxfp8_grouped.MxFp8GroupedCase(jnp.dtype(jnp.bfloat16), None, whole=True, interpret=False)
+        assert selection.select(mxfp8_grouped.MXFP8_GROUPED, t4_case).kernel == "xla"
+        with generation.chosen(grouped_matmul="vector"), pytest.raises(selection.KernelRefused):
+            selection.select(mxfp8_grouped.MXFP8_GROUPED, t4_case)
+
+    w_2d = jnp.asarray(rng.normal(size=(depth, width)) * 0.2, jnp.bfloat16)
+    mx_2d = formats.MxFp8Bank.of(w_2d)
+    x_2d = jnp.asarray(rng.normal(size=(4, depth)) * 0.25, jnp.bfloat16)
+    ref_2d = (x_2d.astype(jnp.float32) @ mx_2d.decoded(jnp.bfloat16).astype(jnp.float32)).astype(jnp.bfloat16)
+    got_dense = dense.Dense(width, use_bias=False, dtype=jnp.bfloat16).apply(
+        {"params": {}, dense.QUANTIZATION: {"kernel": mx_2d}}, x_2d)
+    got_gemm = gemm.gemm(x_2d, mx_2d, out_dtype=jnp.bfloat16)
+    assert_rows_near(np.asarray(got_dense, np.float32), np.asarray(ref_2d, np.float32),
+                     "dense 2d mxfp8", scaled=2e-2)
+    assert_rows_near(np.asarray(got_gemm, np.float32), np.asarray(ref_2d, np.float32),
+                     "gemm 2d mxfp8", scaled=2e-2)
+    # Row 19578: E8M0 scale byte 0xFF decodes to OCP NaN (not inf) and 0x00 to 2^-127 in mxfp8_grouped.
+    edge_codes = jnp.ones((1, 2, 64), jnp.float8_e4m3fn)
+    edge_u8 = jnp.asarray([[[0x00, 0x7F], [0xFF, 0x80]]], jnp.uint8)
+    edge_bank = formats.MxFp8Bank(edge_codes, jax.lax.bitcast_convert_type(edge_u8, jnp.float8_e8m0fnu))
+    edge_x = jnp.ones((1, 64), jnp.bfloat16)
+    edge_out = np.asarray(mxfp8_grouped.mxfp8_grouped_gemm(
+        edge_x, edge_bank, jnp.asarray([1], jnp.int32), out_dtype=jnp.bfloat16, interpret=True))
+    edge_ref = np.asarray((edge_x.astype(jnp.float32)
+                           @ edge_bank.decoded(jnp.bfloat16)[0].astype(jnp.float32)).astype(jnp.bfloat16))
+    np.testing.assert_array_equal(np.isnan(edge_out), np.isnan(edge_ref))
+    assert not np.any(np.isinf(edge_out)), edge_out
+    np.testing.assert_array_equal(edge_out[~np.isnan(edge_ref)], edge_ref[~np.isnan(edge_ref)])

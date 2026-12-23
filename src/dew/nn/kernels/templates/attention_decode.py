@@ -533,7 +533,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                   hooks: Hooks | None, *, scale: float | None, interpret: bool, table: jax.Array | None,
                   sources: jax.Array | None, scales: tuple[jax.Array, jax.Array] | None,
-                  bounds: jax.Array | None, finished: bool, in_key: bool, accurate: bool | None = None
+                  finished: bool, in_key: bool, accurate: bool | None = None
                   ) -> tuple[Callable[[], jax.Array | Initial], Callable[[], jax.Array | Initial]] | None:
     """`attend`'s step planned once (`planned`): `(run, common)`, where `run` executes the full step and
     `common` executes its unscaled/bounded common arm for pricing (`priced_step`); None where its walks
@@ -603,11 +603,10 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         if "plain" in work:
             return walked("plain")
         init_acc = None if initial is None else initial.acc
-        if bounds is None and table is None and scales is None and sources is None:
+        if table is None and scales is None and sources is None:
             may = algebra.may_scale(value, keys_axis=1, initial=init_acc)
         else:
-            largest = _largest(value, table, sources, scales) if bounds is None else _held(
-                bounds, table, sources)
+            largest = _largest(value, table, sources, scales)
             may = algebra.bounded_past(largest, keys_axis=-1, initial=init_acc)
         return jax.lax.cond(may, lambda: walked("scaled"), lambda: walked("bounded"))
 
@@ -627,7 +626,7 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
     def step(q, k, v, t):
         # Price the common arm alone (never summing exclusive scaled/bounded fallback arms).
         found = _planned_step(q, k, v, spans, None, scale=None, interpret=False, table=t, sources=None,
-                              scales=None, bounds=None, finished=True, in_key=False)
+                              scales=None, finished=True, in_key=False)
         return None if found is None else found[1]()
 
     with generation.assumed(target):
@@ -655,7 +654,7 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: Literal[True] = True, in_key: bool = False,
+           finished: Literal[True] = True, in_key: bool = False,
            accurate: bool | None = None) -> jax.Array: ...
 
 
@@ -663,7 +662,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: Literal[False], in_key: bool = False,
+           finished: Literal[False], in_key: bool = False,
            accurate: bool | None = None) -> Initial: ...
 
 
@@ -671,13 +670,13 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: bool = True, in_key: bool = False,
+           finished: bool = True, in_key: bool = False,
            accurate: bool | None = None) -> jax.Array | Initial:
     """Decode attention over dense, source-indexed, paged, or quantized caches via packed Mosaic walks and
     split merging; returns `[B, T, H, Dv]` when `finished=True` or a normalized `Initial` state. `accurate`
     the call's form where it states one, else the run's (`launched`)."""
     found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=interpret, table=table,
-                          sources=sources, scales=scales, bounds=bounds, finished=finished, in_key=in_key,
+                          sources=sources, scales=scales, finished=finished, in_key=in_key,
                           accurate=accurate)
     if found is None:
         raise NotImplementedError(f"the template's decode derives no config on {generation.gpu_target()}")
@@ -690,7 +689,7 @@ def stepped(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     """A finished step over a dense cache (`attend`'s) planned now, its launch run when called: None where
     its packed walks derive no config, the call then another launch's to admit (`attention_route`)."""
     found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=False, table=None,
-                          sources=None, scales=None, bounds=None, finished=True, in_key=in_key,
+                          sources=None, scales=None, finished=True, in_key=in_key,
                           accurate=accurate)
     return None if found is None else found[0]
 

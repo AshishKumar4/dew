@@ -113,8 +113,9 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
         rhs = layer_of(rhs)
         paired = None if paired is None else layer_of(paired)
-    given = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
-    matrices = tuple(jnp.swapaxes(each, 1, 2) if transpose_rhs else each for each in given)
+    # A transposed read's matrices as given, `[groups, width, depth]`, each product contracting the depth
+    # where it lies (`xla_ragged_dot`'s and `xla_dot`'s `transposed`), the portable projection's too.
+    matrices = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
     rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
             else (lhs, joined))
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
@@ -128,7 +129,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         products = tuple(row if prologue is None
                          else prologue(row.astype(compute), *prologue_arrays).astype(compute)
                          for row in rows)
-        accs = tuple(xla_products.portable_projection(product, matrix, group_sizes, compute, precision, wide)
+        accs = tuple(xla_products.portable_projection(product, matrix, group_sizes, compute, precision, wide,
+                                                      transpose_rhs)
                      for product, matrix in zip(products, matrices, strict=True))
     else:
         products = tuple(row if prologue is None else prologue(row, *prologue_arrays).astype(lhs.dtype)
@@ -140,14 +142,15 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         for index, (product, each) in enumerate(zip(products, matrices, strict=True)):
             if dense:
                 # A transposed read's matrix as given (`[width, depth]`), contracted along the depth it holds.
-                matrix = given[index][0].astype(lhs.dtype)
+                matrix = each[0].astype(lhs.dtype)
                 target = (direct_dtype(product, 1, matrix, int(transpose_rhs), dtypes[index], precision, wide)
                           if direct else wide)
                 accs.append(xla_products.xla_dot(product, matrix, transposed=transpose_rhs,
                                                  precision=precision, preferred_element_type=target))
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
-                                                        precision=precision, preferred_element_type=wide))
+                                                        precision=precision, preferred_element_type=wide,
+                                                        transposed=transpose_rhs))
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
@@ -166,12 +169,6 @@ def stored_products(values, dtypes, epilogue, *, several: bool, scatter):
 def as_tuple(outs) -> tuple:
     """`outs`, one array or a tuple of them, as a tuple."""
     return outs if isinstance(outs, tuple) else (outs,)
-
-
-CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
-    dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
-"""A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
-grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
 
 
 def gathered(operands: tuple, tables: tuple) -> tuple:
@@ -241,13 +238,7 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
                   if direct_bf16 and call.epilogue is None else wide)
         out = accumulated(product, left, right, preferred_element_type=target)[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
-    # Its operands and precision are XLA's ragged dot's as every one of its products takes them
-    # (`xla_products.as_multiplied`): XLA's TPU kernel refuses 16-bit operands at HIGHEST, which a v5e's
-    # grouped weight gradient met under a highest default (row 7064, "Bad lhs type").
-    rows, columns, multiplied = xla_products.as_multiplied(lhs.astype(compute), rhs.astype(compute),
-                                                           precision)
-    product = functools.partial(
-        jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS, precision=multiplied,
-        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1)), group_sizes))
-    return stored_through(call.epilogue, accumulated(product, rows, columns, group_sizes,
-                                                     preferred_element_type=wide), call.out_dtype, stored)
+    placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
+    summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,
+                                          precision=precision, placed=placed, preferred_element_type=wide)
+    return stored_through(call.epilogue, summed, call.out_dtype, stored)

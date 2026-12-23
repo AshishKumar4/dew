@@ -14,8 +14,12 @@ from flax import linen as nn
 from flax.core import lift
 from flax.linen.transforms import lift_direct_transform
 
-_FANNED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_fanned_streams", default=None)
-"""The streams the calls applied in the innermost fan-out drew from (`fanned_streams`)."""
+from dew._cache import outside_pricing
+
+_FANNED: contextvars.ContextVar[set[str] | None] = outside_pricing(
+    contextvars.ContextVar("dew_fanned_streams", default=None))
+"""The streams the calls applied in the innermost fan-out drew from (`fanned_streams`), which no kernel
+reads (`_cache.outside_pricing`)."""
 
 
 def _rewound(lifted):

@@ -325,11 +325,11 @@ class _LoopedMiddle(nn.Module):
         return False
 
     def setup(self):
-        refuse_unexiting_reads(self.loop, "a U-Net's middle stage")
+        reads = refuse_unexiting_reads(self.loop, "a U-Net's middle stage")
         self.kinds = [kind for kind, _ in self.middle.layers()]
         self.layers = [self.middle.module(kind, name) for kind, name in self.middle.layers()]
         stream, features = jnp.dtype(self.middle.dtype or jnp.float32), self.middle.features
-        read_modules(self, self.num_layers, features, 1e-5, stream)
+        read_modules(self, reads, self.num_layers, features, 1e-5, stream)
 
     def stack(self, x, *, span: tuple[int, int] | None = None, train: bool = False, decode: bool = False,
               kv_store=None, temb=None, text=None, height: int):

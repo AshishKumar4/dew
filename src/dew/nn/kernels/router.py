@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -99,24 +100,34 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
 """What the kernel needs of a router: a GPU it compiles for, whole rows, the softmax router's arithmetic,
 float32 logits, and the experts and choices it holds."""
 
-ROUTER: Op[RouterCase] = Op(Choice.ROUTER, (Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
-                            lambda case: 'fused' if generation.backend() == 'gpu' else 'xla')
-"""The router selector: the kernel on a GPU where its requirements hold, else XLA's router."""
+
+def _rime_router_plan(case: RouterCase, sm: str) -> bool:
+    return case.experts > 0 and 0 < case.top_k <= case.experts and _rime_rows.router_planned(sm, case.top_k)
+
+
+RIME_ROUTER = _rime_rows.rime_kernel(
+    SUPPORTS, _rime_router_plan,
+    lambda case: f"rime.router native planner declined {case.experts} experts with top-{case.top_k}",
+    skip=("capability", "experts"))
+
+ROUTER: Op[RouterCase] = Op(
+    Choice.ROUTER,
+    (RIME_ROUTER, Kernel('fused', SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: ('rime' if _rime_rows.rime_planned(case, _rime_router_plan) else 'fused')
+    if generation.backend() == 'gpu' else 'xla')
+"""The router selector: `rime` or `fused` on a GPU where its requirements hold, else XLA's router."""
 
 
 def routed(logits: jax.Array, *, top_k: int, normalized: bool,
-           counted: bool = False) -> tuple[jax.Array, ...]:
-    """A softmax router's choice over its gate `logits` `[..., E]` float32 on the kernel: the chosen experts'
-    weights `[..., top_k]`, their logits' softmax where `normalized`, else their scores, the experts
-    `[..., top_k]` int32, best first, and every expert's score `[..., E]`, as XLA's router gives them
-    (`moe.Router`, its generic route); with `counted`, of one token row alone, also each expert's count of
-    the row's chosen slots `[E]` int32, written in the same launch, which a dispatch whose slots are these
-    choices reads as its group sizes (`moe.expert_dispatch`'s `sizes`, row 14176)."""
+           counted: bool = False, kernel: str | None = None) -> tuple[jax.Array, ...]:
+    """A softmax router's choice over `[..., E]` float32 logits (`'rime'` or `'fused'`)."""
     *leading, experts = logits.shape
     if counted and math.prod(leading) != 1:
         raise ValueError(f"the router counts one token row's choices, and these logits hold "
                          f"{math.prod(leading)} rows")
-    weights, indices, scores, *counts = _differentiated(top_k, normalized, counted)(
+    default = 'rime' if _rime_composites.rime_composites_supported() else 'fused'
+    chosen = default if kernel is None else kernel
+    weights, indices, scores, *counts = _differentiated(top_k, normalized, counted, chosen)(
         logits.reshape(-1, experts))
     held = [weights.reshape(*leading, top_k), indices.reshape(*leading, top_k),
             scores.reshape(*leading, experts)]
@@ -124,14 +135,13 @@ def routed(logits: jax.Array, *, top_k: int, normalized: bool,
 
 
 @functools.cache
-def _differentiated(top_k: int, normalized: bool, counted: bool = False):
-    """`_launch` over `[T, E]` logits, its outputs cut to `top_k` and the experts, with the tangent XLA's
-    router takes, read from the kernel's own outputs, so a step's forward runs the kernel alone: the scores'
-    softmax tangent and the chosen weights' (`categorical.probabilities`), of the chosen logits'
-    directions where they renormalize, else the chosen scores' tangents; the experts' integers none, and
-    with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
-    again."""
+def _differentiated(top_k: int, normalized: bool, counted: bool = False, kernel: str = 'fused'):
+    """`_launch` or `rime.router` over `[T, E]` logits with the softmax tangent."""
     def value(logits):
+        if kernel == 'rime':
+            accurate = generation.numerics().forms == "accurate"
+            return _rime_composites.router(
+                logits, top_k=top_k, renormalize=normalized, emit_counts=counted, accurate=accurate)
         weights, indices, scores, *counts = _launch(logits, top_k, normalized, counted)
         return (weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]],
                 *(held[:logits.shape[1]] for held in counts))

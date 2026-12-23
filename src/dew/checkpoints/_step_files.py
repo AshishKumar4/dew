@@ -62,7 +62,7 @@ def stored_memory_timing(step_directory: str, run_directory: str) -> str:
     (`legacy_named`), else 'reader'. What a record written before the timing was recorded reads its memory's
     timing by (`dew.inference.tasks.with_record_memory_timing`, `Checkpoints.memory_timing`); read off the
     files alone, no array or device touched."""
-    from dew.nn.pass_rules import legacy_named
+    from dew.nn.pass_rules import MEMORY, legacy_named
 
     def key(entry: JSON, name: str) -> str:
         return text(record(entry, name).get("key"), name)
@@ -77,6 +77,6 @@ def stored_memory_timing(step_directory: str, run_directory: str) -> str:
         for leaf in record(held.get("tree_metadata", {}), "tree metadata leaves").values():
             path = listed(record(leaf, "tree leaf").get("key_metadata", []), "tree leaf keys", read=key,
                           what="a list of tree keys")
-            if "loop_memory" in path[:-1] and legacy_named(path[-1]):
+            if MEMORY in path[:-1] and legacy_named(path[-1]):
                 return "writer"
     return "reader"

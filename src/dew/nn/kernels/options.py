@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unp
 
 import jax
 import numpy as np
-from jax._src import api_util, config as jax_config, core as jax_core
+from jax._src import api_util, config as jax_config, core as jax_core, xla_metadata_lib
 from jax._src.array import ArrayImpl
 from jax._src.interpreters import partial_eval, pxla
 from jax._src.layout import AutoLayoutSingleton
@@ -1702,7 +1702,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (sharding.STORING if launch else set()))
+             | ((sharding.STORING | _cache.OUTSIDE_LAUNCH) if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
@@ -1829,6 +1829,16 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return tuple(entry for entry in _selector_schema() if isinstance(entry, contextvars.ContextVar))
 
 
+@functools.cache
+def _told_unstated(names: tuple[str, ...]) -> None:
+    """Warn, once a process, that kernels traced where the context variables `names` are set are priced and
+    lowered afresh in each: no price states them (`price_context`), nor were they registered as none's
+    (`dew._cache.outside_pricing`, a variable of Dew's)."""
+    _log.warning("kernels traced while the context variables %s are set are priced and lowered again in "
+                 "every process, as Dew cannot tell what a kernel reads of them: it costs compile time, no "
+                 "result, and a trace outside the code that sets them keeps its kernels", ", ".join(names))
+
+
 @functools.lru_cache(maxsize=64)
 def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
@@ -1838,7 +1848,7 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
-        _log.debug("selector context is not portable: settings %s are no price's", unstated)
+        _told_unstated(tuple(unstated))
         return None
     assumed = _lowering_mode()
     try:
@@ -1913,6 +1923,10 @@ def _price_state(value, *, provenance: bool = True):
         return ("tokamax default",)
     if value is None or type(value) in (bool, int, float, str):
         return value
+    if isinstance(value, xla_metadata_lib.XlaMetadata):
+        # The attributes a block marks its operations with (`jax.experimental.xla_metadata.set_xla_metadata`):
+        # none left (a mark lifted within it) as none set.
+        return priced(value.val) if value.val else None
     if isinstance(value, enum.Enum):
         return type(value).__module__, type(value).__qualname__, value.name
     if isinstance(value, type) and "<locals>" not in value.__qualname__:

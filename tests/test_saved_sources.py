@@ -22,6 +22,7 @@ from dew.config import Diagnostics, ObjectiveConfig, SourceOptions
 from dew.config.diffusion import DEFAULT_MODEL_CONFIG, DiffusionRunConfig
 from dew.data import presets
 from dew.data.sources.tokens import TokenFiles
+from dew.decision import Decide
 from dew.decision.config import DecisionRunConfig
 from dew.inference import TextToImage
 from dew.inference.tasks import SavedRun
@@ -342,23 +343,45 @@ def test_a_language_model_run_of_a_decoder_subclass_loads_as_its_native_release(
         adapted.export()
 
 
+class Named(Decide):
+    """A decision task whose reader names its encoder."""
+
+    @classmethod
+    def from_saved(cls, run, **placing):
+        return dataclasses.replace(super().from_saved(run, **placing), named_encoder="named")
+
+
 @pytest.mark.shared_setup("native_release_run")
 def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(native_release_run, tmp_path,
                                                                                  monkeypatch):
     """A decision run whose backbone is a looped decoder subclass (`Doubled` over the run's decoder, a loop
     of two passes), which no family's layout holds, loop or none, exports as its native release, which
-    loads as the source a run continuing it starts from (`Decide.source_of`): its backbone the subclass,
-    its loop kept, with its weights and as their shapes alone; a run started from it holds the run's final
-    parameters, its head's among them, and trains; and its export is refused, no format holding the
-    subclass (row 16008: the release laid the backbone out without its loop and took it through the bundle
-    of a family's layout, which refused the subclass, so no run continued it)."""
-    from dew.decision.task import Decide
+    loads as the source a run continuing it starts from (`PretrainedDecision.from_saved`): its backbone the
+    subclass, its loop kept, with its weights and as their shapes alone; a run started from it holds the
+    run's final parameters, its head's among them, and trains; and its export is refused, no format holding
+    the subclass (row 16008: the release laid the backbone out without its loop and took it through the
+    bundle of a family's layout, which refused the subclass, so no run continued it). The run itself reads as
+    the same kind of source, built by its own task's reader, a subclass's among them, and is refused as
+    another kind before it exports."""
+    from dew.decision import DecisionObjective
+    from dew.decision.sources import PretrainedDecision
     from dew.inference.models import ReleasedRun
     from dew.inference.tasks import saved_model
+    from dew.interop import Pretrained, PretrainedDecoder
+    from dew.interop.saved_sources import RELEASES
     from dew.nn.backbones.decoder_stack import Loop
     from dew.registry import to_record
 
     root, first, source, state = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "unwritten"))
+    for reader in (PretrainedDecoder.from_run, PretrainedDecoder.load):
+        with pytest.raises(TypeError):
+            reader(str(source))
+    assert not (tmp_path / "unwritten" / "dew" / RELEASES).exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(DecisionObjective, "saved_task", Named)
+        read_back = Pretrained.from_run(str(source))
+    assert isinstance(read_back, PretrainedDecision) and read_back.named_encoder == "named"
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     saved = SavedRun.pinned(str(source))
     subclass = ModelConfig(functools.partial(Doubled, **{**saved_model(saved.record, None).fields,
@@ -367,10 +390,9 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     export_run(dataclasses.replace(saved, record={**saved.record, "model": to_record(subclass, ModelConfig)}),
                release)
     run = ReleasedRun.of(str(release))
-    placed = {"mesh": None, "layout": None, "dtype": None, "param_dtype": None, "on_host": False}
-    loaded = Decide.source_of(run, **placed)
+    loaded = PretrainedDecision.from_saved(run)
     assert type(loaded.model) is Doubled and loaded.model.loop == Loop(2)
-    shapes = Decide.source_of(dataclasses.replace(run, shapes=True), **placed)
+    shapes = PretrainedDecision.from_saved(dataclasses.replace(run, shapes=True))
     assert type(shapes.model) is Doubled
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
     with pytest.raises(ValueError):
@@ -379,6 +401,11 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     leaves_alike(continued.prepare().objective.init(jax.random.key(0))["params"], state.variables["params"])
     second, _ = trained(continued, tmp_path, "second", trainer={"checkpoint_final": True})
     assert int(second.step) == 1
+    # Asked for as another kind of source, it is refused off its record: no weight is left here to read.
+    for weights in release.glob("*.safetensors"):
+        weights.unlink()
+    with pytest.raises(TypeError):
+        PretrainedDecoder.load(release)
 
 
 def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):

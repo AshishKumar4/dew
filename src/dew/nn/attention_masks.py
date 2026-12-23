@@ -5,7 +5,7 @@ and grouped key heads repeated to the query's (`repeat_kv_heads`).
 
 import dataclasses
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import jax
 import jax.numpy as jnp
@@ -138,6 +138,15 @@ class KeyBits:
     words: jax.Array
     documented: bool = dataclasses.field(default=False, metadata={"static": True})
     bounded: bool = dataclasses.field(default=False, metadata={"static": True})
+
+    def over(self, keys: int) -> Self:
+        """These bits of a call over `keys` keys, none set past their own: a selection formed over the slots a
+        cached call's rows reach (`dew.nn.kv_cache.reaching`), read against a cache whose keys lie whole."""
+        from .kernels.templates import attention as template
+
+        words = template.key_words(keys)
+        return self if self.words.shape[1] >= words else dataclasses.replace(
+            self, words=template.worded(self.words, words))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,

@@ -81,19 +81,19 @@ _AT_END = "100%"
 def _cadence_argument(*, timed: bool = True, names: tuple[str, ...] = _BASE_CADENCES,
                       step_list: bool = False):
     """A cadence's command-line form: steps, `names` (`epoch`, `passes`, and `checkpoint` for `eval_every`
-    alone), a share of the run such as `5%`, optional `steps:a,b,...` list (`step_list`), None, and with
-    `timed` a duration such as `30m`."""
+    alone), a share of the run such as `5%`, optional `updates:a,b,...` list of committed updates or
+    `steps:a,b,...` of the run's steps (`step_list`, `AtSteps`), None, and with `timed` a duration such as
+    `30m`."""
     def read(given):
         value = given[0]
         if value == 'None':
             return None
         if value in names or is_share(value):
             return value
-        if step_list and value.startswith("steps:"):
-            parse_step_list(value)
+        if step_list and parse_step_list(value) is not None:
             return value
         return int(value) if value.isdecimal() or not timed else duration(value)
-    named = "|".join((*names, *(("steps:a,b",) if step_list else ())))
+    named = "|".join((*names, *(("updates:a,b", "steps:a,b") if step_list else ())))
     return tyro.constructors.PrimitiveConstructorSpec(
         nargs=1,
         metavar=f"STEPS|DURATION|SHARE%|{named}" if timed else f"STEPS|SHARE%|{named}",
@@ -101,7 +101,7 @@ def _cadence_argument(*, timed: bool = True, names: tuple[str, ...] = _BASE_CADE
         is_instance=lambda value: value is None or isinstance(value, (int, str, datetime.timedelta, AtSteps)),
         str_from_instance=lambda value: [
             recorded_duration(value) if isinstance(value, datetime.timedelta)
-            else f"steps:{','.join(map(str, value.steps))}" if isinstance(value, AtSteps) else str(value)
+            else value.literal if isinstance(value, AtSteps) else str(value)
         ],
     )
 
@@ -410,11 +410,17 @@ class TrainerConfig:
             raise ValueError(f"--trainer.log-every is steps or a share such as 1%, not {self.log_every!r}")
         if (isinstance(self.eval_every, str) and self.eval_every not in _EVAL_CADENCES
                 and not is_share(self.eval_every) and parse_step_list(self.eval_every) is None):
-            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint, steps:a,b or a "
-                             f"share such as 5%, not {self.eval_every!r}")
+            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint, updates:a,b, "
+                             f"steps:a,b or a share such as 5%, not {self.eval_every!r}")
         if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in _BASE_CADENCES
                 and not is_share(self.checkpoint_every) and parse_step_list(self.checkpoint_every) is None):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
+        # A step list held as its clocked record (`AtSteps`), which a saved run states its clock in
+        # (row 19499).
+        for name in ("eval_every", "checkpoint_every"):
+            value = getattr(self, name)
+            if isinstance(value, str) and (listed := parse_step_list(value)) is not None:
+                object.__setattr__(self, name, listed)
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
             # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
             # full budget, neither paused nor stopped (row 12115).

@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
+  each candidate where it held the whole vocabulary's; a rejected candidate is replaced by a draw that
+  changes the target's own scores at those tokens alone. The law of the tokens is as it was; a seed's own
+  tokens may differ from an earlier version's.
 - MiMo-V2.6's image processor takes an image as a path, a URL, base64 or its encoded bytes, as Inkling 2's
   does, turns a photo upright by its EXIF orientation, and lays a transparent image over white, each as
   vLLM loads one. It took only arrays and PIL images, and read a rotated photo on its side.
@@ -29,19 +33,82 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the next size compiles on a background thread while the server serves, and a row that needs pages sooner
   preempts the one seated last. A QSA layer over a paged cache scores its windows where the pool keeps them,
   through each row's page table and up to its last key, where each decoding step gathered every row's first.
+- A server step whose prompt pieces end no prompt, where no row draws, runs those pieces alone: a server drawing
+  speculative blocks, or several iterations a call, drafted, verified and drew over rows that keep nothing
+  until the first prompt ended. `Server.steps` counts the iterations that ran.
+- A decoding QSA layer over a paged cache reads the keys each query keeps where the pool holds them, on a GPU
+  through the paged decode kernels, a quantized pool's codes too: a request of few keys reads few, where every
+  query's budget of keys and values was copied out of the pool first.
+- A server drawing speculative blocks prefills prompts in pieces (`chunk`), reuses their prefixes
+  (`PagedKV.prefix_cache`) and prefills on a mesh of their own (`prefill_mesh`), each of which it refused.
+  Rows that draft with prediction depths share a page where the few tokens their depths read past it agree.
+- `Server.reload` takes effect for the rows running, speculative ones among them: each prefills its prompt and
+  its draws again under the new weights and draws on, where a sampled row drew on over the old weights' cache
+  and a speculative server refused. A reload costs one prefill a running row.
+- `Speculative(price=...)` lets each row draft as deep as its own blocks have paid for, `price` being what one
+  more token of a block costs as a share of a block of one (`Server.draft_price()` reads it off a server's
+  steps); a server then steps blocks as wide as its deepest row. A row's depth hangs on its own history alone,
+  so a request draws the same tokens whatever it is served beside. 0, the default, drafts every block whole.
+- A speculative block forms the target's and the draft's distributions again only at the slot a row's block
+  ends on, where it held both over the whole vocabulary at every slot; its draws and likelihoods are the same.
+- A served row that reaches further than any before it, or drafts deeper, waits on no compile: the decoding step
+  for it compiles on a background thread while a step already compiled, which reads and feeds more, serves it.
+- `Server.from_task`'s `admission` caps the prompts a step prefills and defaults to every slot: a step takes as
+  many as its devices have room for its compiled workspace, and a prompt too long for that alone goes in
+  pieces, where up to eight prompts of any length went together and could run out of memory.
 - A server that draws speculative blocks prefills an admitted prompt in the forward that verifies its other
   rows' blocks, where it ran each prompt in a forward of its own: the projections read their weights once for
   both, and the prompt's drafting state is seeded from that forward as its own prefill seeds it. The row
   draws its first block an iteration later. A model whose layers take no mixed step keeps the two forwards
   (`Server.mixed_refusal`).
+- A server over a mesh whose devices hold several groups of rows prefills its prompts in the forward its rows
+  decode in, as one group's server does, and so takes `chunk` over a dense cache there, which it refused.
+- An admitting step reads its rows' caches up to the slots they hold, as a decoding step does, where a prompt
+  in pieces copied its row's whole capacity of keys and values for each piece.
+- `Server.prepare` takes prompts as well as their lengths, compiles what a step admitting prompts of image
+  groups, of block groups or of both runs, and compiles a `prefill_mesh`'s prefills without running any. A pool
+  that grows behind the steps compiles the steps its waiting prompts need too.
+- `Server.from_task(prefill_mesh=...)` serves paged caches, reused prefixes and prompts in pieces, sampled or
+  speculative, where it took only whole prompts over a dense cache: a piece is lent what its row holds on the
+  decoding mesh and hands back the pages it wrote.
+- A server never launches an admission it knows its devices have no room for: it reads the room at each one,
+  works up from one prompt to as many as fit, compiling no program that does not come to fit, cuts the next
+  piece of a prompt too long for it, down to a token, and takes prompts whole again once they fit. A request
+  whose piece fits nowhere fails alone with a `MemoryError`.
+- An admitting step of speculative rows feeds each row as few tokens as its deepest row drafts by, as the
+  steps between do, and pieces of a prompt run as short as `chunk` asks.
+- A speculative row that drafts less than the row beside it draws its next token by a chain that sees it still
+  drawing: a grammar, a penalty or a forced token was dropped there.
+- `Server.reload` places the new weights on every mesh before it serves any of them, so a reload that fails
+  leaves the server as it was; and `Server.prepare` waits for what compiles behind the steps before it compiles.
 - `Layout.host_parameters` may name a lookup table inside a layer (an n-gram or per-layer embedding's) on its
   own: the table stays in host memory, the host gathers the rows a call names and those alone cross to the
   device, where the layer copied the whole table at every step and no other weight was packed or scanned. A
   server reloads new weights into the same place.
+- `PagedKV(prefix_store=path, store_bytes=n)` keeps a server's prefix cache in files, past what the host's
+  memory holds and past the server: a page is written behind the steps the first time a second request reads
+  it, or as the device reclaims it, with the row state and the drafter's keys it is read with, and a later
+  request reads it back before it is seated, on this server or the next over the same model and weights.
+  Files are named by what computed them, so other weights, settings or code read none of them; a missing or
+  damaged one is computed again.
+- A served step that reads fewer slots than its cache holds runs with DeepSeek V3.2's sparse latent attention
+  over pages and with a QSA model under an adapter over a dense cache, neither of which had a trace, and
+  scores GLM-5.3-Flash's pools over those slots alone: a layer's selection is formed over the slots its keys
+  are read at. Latent attention, DeepSeek V4's window and compressed entries and a block drafter's context
+  work over those slots alone in a dense cache too, where a step of short rows expanded and scored every slot
+  of it.
+- Kernels traced in a served step, a decision model's or a watched training step, or a wrapped Torch model keep
+  the prices, verdicts and lowerings other processes stored, and go to lowering workers: a setting those steps
+  make for their own layers left every kernel in them priced and lowered again in each process. A setting
+  that does so now warns once.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
   fp32, every step).
+- An adapter over projections or expert banks a load serves packed (`packed_weights`: NVFP4, ternary or
+  bfloat16-window codes) binds its factors to each packed matrix's shape, adds its update beside the packed
+  product, trains, saves and loads as over dense weights, the codes left as they are; merging it into them
+  is refused by name.
 - `LoRA.trained` (`--lora.trained`, PEFT's `modules_to_save`) trains modules of the base whole beside
   the factors (a head, a looped decoder's `loop_bridge`): they train, merge, record, save under their own
   names with `modules_to_save` in the config, and load back. An adapter adapts an expert bank
@@ -54,8 +121,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   expert banks too: an adapter adapts them, saves each expert's factors under its own PEFT names, and counts
   their work at each token's chosen experts. Shards of an n-gram table an adapter trains whole
   (`--lora.trained shard_2`) step under AdamW, as the table would, and sum their gradient at their master's
-  width over a bfloat16 table. An adapter over a bank served packed (`packed_weights`) is refused by name,
-  whether it adapts the bank or trains some of its experts whole.
+  width over a bfloat16 table. Training some of a bank's experts whole where a load serves the bank packed
+  (`packed_weights`) is refused by name: no step trains its codes.
 - `AdapterSet` serves adapters over expert banks: each routed token takes its own row's adapter's factors of
   its expert, and the experts that adapter trains whole.
 - A speculative block's verify steps a recurrent layer (a gated delta net, Kimi delta attention, Mamba-2)
@@ -663,6 +730,22 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   memory. `AheadTarget.capacity_gib` is that memory, and `AheadOfTime.capacity` the limit the plan held to.
 
 
+- A published diffusion component, text encoder, vision tower or decision checkpoint is refused where its config
+  states a field as another type (a string for a boolean, an interpolation mode the tower does not compute) or a
+  tensor's name only resembles one the component holds. Such a config was read as whatever its value was taken
+  for, and such a tensor was loaded onto a leaf it does not name.
+- `Pretrained.load` refuses what a source cannot serve before it fetches a weight: packed weights, modeling
+  overrides or DEX on a diffusion pipeline, DEX over a layer or a head the decoder lacks or does not extend,
+  packed weights on a GGUF file, on a release that states no quantization or, computing in another dtype than
+  bf16, on one that quantizes its inputs, or a source of another kind than the class it is called on. A GGUF
+  file on the Hub is judged by its header. A saved run is judged by its record, before it is restored or
+  exported, by `from_run` as by `load`; `Pretrained.from_run` of a decision run returns its
+  `PretrainedDecision`, where it paired the backbone with the whole task's weights. `max_seq_len` on a
+  pipeline and `text_only` with the transformers fallback were ignored and are refused. A `CompositeSource`
+  names its bundle's class (`kind`), which a source kind registered outside Dew must state, and a
+  `ReleasedTask` names its bundle's class (`source_kind`) in place of building it (`source_of`).
+- `Decide.compile_scoring` is gone: compile the passes a workload runs with `Decide.compile_passes`, or a
+  server's queue with `ScoringServer.compile_waiting`.
 - Dew requires its JAX build 0.12.0.1.post97 and its CUDA and PJRT plugins 0.12.0.1.post96 (post81's until now). A
   compiled Mosaic GPU kernel's record keeps what ptxas noted of a loss of performance (`assembler_notes`), so
   certification refuses a kernel whose warpgroup MMAs ptxas serialized as it refuses a spilling one; XLA builds

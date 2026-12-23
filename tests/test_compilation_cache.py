@@ -104,7 +104,7 @@ observer.finish()
 
 
 LOWERED = """
-import collections, json, sys
+import collections, contextvars, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
@@ -118,12 +118,19 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
+opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
 with generation.chosen(grouped_matmul="mosaic"), generation.assumed("sm90"), \\
         jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-    for at, precision in enumerate(sys.argv[1].split(",")):
+    for at, spec in enumerate(sys.argv[1].split(",")):
+        precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
-        with jax.default_matmul_precision(None if precision == "default" else precision):
-            jax.jit(lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16) + at).trace(x, x).lower()
+        token = opaque.set(object()) if unstated else None
+        try:
+            with jax.default_matmul_precision(None if precision == "default" else precision):
+                jax.jit(lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16) + at).trace(x, x).lower()
+        finally:
+            if token is not None:
+                opaque.reset(token)
 print(json.dumps([dict(counts) for counts in served]))
 """
 
@@ -155,6 +162,17 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert torn.get("miss") and not torn.get("hit") and all(entry.exists() for entry in entries)
     both = lowered("default,highest,default", cache="both")
     assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
+    # An unstated (opaque context) trace neither inherits an existing portable entry by name nor poisons the
+    # portable name for later traces: each unstated lowering keys by its own portable body instead (19511).
+    mixed = lowered("default,highest:opaque,default,highest:opaque", cache="unstated")
+    assert mixed[0].get("miss") and not mixed[0].get("hit"), mixed
+    assert mixed[1].get("miss") and not mixed[1].get("hit"), mixed
+    assert mixed[2].get("hit") and not mixed[2].get("miss"), mixed
+    assert mixed[3].get("hit") and not mixed[3].get("miss"), mixed
+    first_unstated = lowered("default:opaque,default,default", cache="unstated_first")
+    assert first_unstated[0].get("miss") and not first_unstated[0].get("hit"), first_unstated
+    assert first_unstated[1].get("miss") and not first_unstated[1].get("hit"), first_unstated
+    assert first_unstated[2].get("hit") and not first_unstated[2].get("miss"), first_unstated
 
 
 TRITON_LOWERED = """

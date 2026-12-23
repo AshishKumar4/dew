@@ -123,6 +123,7 @@ class _Call:
 
 
 _XLA_CALLS: dict[str, _Call] = {
+    "__rime$kernel": _Call("rime"),
     **{target: _Call("gemm", scratched=True) for target in (
         "__cublas$gemm", "__cublas$lt$matmul", "__cublas$lt$matmul$f8", "__cublas$lt$matmul$mx")},
     # cuBLAS calls nothing here sizes, each its result and its scratch (the triangular solve's temp bytes,

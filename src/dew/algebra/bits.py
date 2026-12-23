@@ -1012,13 +1012,15 @@ def nvfp4_given_scale(tensor) -> jax.Array:
     return jnp.asarray(tensor, jnp.float32)
 
 
-def nvfp4_own_scale(values: jax.Array) -> jax.Array:
+def nvfp4_own_scale(values: jax.Array, axes: tuple[str, ...] = ()) -> jax.Array:
     """`values`' own NVFP4 tensor scale, current scaling's: their largest peak's (`largest_peak`, a NaN
     masked, an infinity kept), correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a float64 truth's at its
-    own width. The one rule a quantization of them (`nvfp4_blocks`) and a map's whole rows
-    (`dew.nn.kernels.projections._mapped_tensor_scale`) read."""
+    own width. Inside a map splitting a tensor's rows over the manual `axes`, each device's `values` its
+    share, the whole tensor's: the peak taken over every share (`jax.lax.pmax`). The one rule a quantization
+    of them (`nvfp4_blocks`, `nvfp4_quantize`) and a recipe's map (`dew.nn.kernels.projections`) read."""
     wider = nvfp4_quotient(values.dtype) if values.dtype == jnp.float64 else None
-    return nvfp4_tensor_scale(largest_peak(None, values), wider)
+    peak = largest_peak(None, values)
+    return nvfp4_tensor_scale(jax.lax.pmax(peak, axes) if axes else peak, wider)
 
 
 def nvfp4_quotient(dtype):

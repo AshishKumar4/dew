@@ -1,0 +1,126 @@
+"""A server's prefill on a mesh of its own (`Server.from_task`'s `prefill_mesh`), as disaggregated serving
+splits a pool's devices: the prompts' pieces run there, over a copy of the weights, and the rows they leave
+move to the decoding mesh, which a step seats them on.
+
+The decoding mesh holds every row between steps, whole or in its pool's pages, and the prefill mesh none: a
+piece that goes on from others, or from a shared prefix's pages, is lent what its row holds
+(`dew.inference.serving_kernel.lent_rows`) and hands back its row's state and the pages it wrote, so a row
+preempted, withdrawn or read again by reloaded weights leaves nothing behind there. A prompt cut into many
+pieces sends its earlier pages over with each."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import functools
+
+import jax
+from flax import linen as nn
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
+
+from dew.batch import Variables
+from dew.distributed.placement import placed_bytes
+from dew.inference.serving_kernel import (
+    Admission,
+    Dense,
+    Dispatched,
+    Piece,
+    Placement,
+    apart_program,
+    narrow_shapes,
+)
+from dew.inference.serving_moves import moved, on_mesh, row_groups
+from dew.inference.serving_rows import PagedRows, Rows
+from dew.mesh import batch_axes
+from dew.nn.progress import Progress
+from dew.nn.sharding import FORWARD, placing, whole
+from dew.sampling.strategies import DecoderState
+
+
+class PrefillMesh:
+    """The mesh a server prefills on, its program there and its copy of the weights."""
+
+    def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables) -> None:
+        spans = {device.process_index for device in mesh.devices.flat}
+        if spans != ({jax.process_index()} if decoding is None else
+                     {device.process_index for device in decoding.devices.flat}):
+            # Each process's requests reach the prefill mesh through the server's own steps, which the
+            # processes take together only where the server's mesh spans them all.
+            raise ValueError("a server prefills on a mesh over the processes its own mesh spans; place its "
+                             "weights over the same processes as prefill_mesh")
+        self.mesh = mesh
+        self.program = Dispatched(apart_program(), varying=Dispatched.APART)
+        self.variables = self.copied(variables)
+        self._narrow: dict[tuple[int, int], tuple] = {}
+        """The shapes a dense cache's rows are cut to as they are lent, by their slots and their count."""
+
+    @property
+    def whole(self) -> NamedSharding:
+        """Every device of the mesh holding an array whole."""
+        return NamedSharding(self.mesh, P())
+
+    def copied(self, variables: Variables) -> Variables:
+        """A copy of a server's `variables` on the mesh."""
+        return on_mesh(variables, self.mesh)
+
+    def lending(self, model: nn.Module, weights: Variables, rows: Rows, slots: int, count: int
+                ) -> tuple[int, int | None, tuple | None]:
+        """What `lent_rows` reads of `count` rows of a server's cache of `model` that go on over their first
+        `slots` slots, as its static arguments."""
+        placement = rows.placement
+        if isinstance(rows, PagedRows):
+            return placement.groups, rows.needed(slots), None
+        assert isinstance(placement, Dense)
+        if (slots, count) not in self._narrow:
+            self._narrow[slots, count] = narrow_shapes(model, weights, placement, slots, count)
+        return placement.groups, None, self._narrow[slots, count]
+
+    def running(self) -> contextlib.AbstractContextManager:
+        """The mesh's context: each weight whole on it (`FORWARD`), whether or not the decode has a mesh of
+        its own."""
+        stack = contextlib.ExitStack()
+        for context in (jax.set_mesh(self.mesh), whole(), placing(FORWARD)):
+            stack.enter_context(context)
+        return stack
+
+    def _arguments(self, model: nn.Module, pad_id: int, placement: Placement, piece: Piece,
+                   admission: Admission, progress: Progress, lent: DecoderState | None, *, shapes: bool
+                   ) -> tuple:
+        """What the program takes for `admission`'s pieces, prefilled as the step's `placement` would: its
+        rows and what they are `lent` on the mesh, or with `shapes` those there, split over the mesh's row
+        groups where they divide, else each device's all."""
+        split = admission.slots.shape[0] % row_groups(self.mesh) == 0
+        there = NamedSharding(self.mesh, P(batch_axes(self.mesh) or None) if split else P())
+        place = functools.partial(_shaped if shapes else moved, sharding=there)
+        placement = dataclasses.replace(
+            placement, groups=row_groups(self.mesh) if split else 1, continuing=piece.continues, mixed=False,
+            width=None, reach=None, alone=False)
+        return (model, self.variables, pad_id, placement, piece.slots,
+                place(admission, phase="an admission to the prefill mesh"), progress,
+                None if lent is None else place(lent, phase="rows to the prefill mesh"))
+
+    def prefilled(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
+        """The admitted rows' state once their pieces ran, and their real slots, placed `onto` the decoding
+        rows (`Admission.prefilled`); `call` is `_arguments`'."""
+        arguments = self._arguments(*call, shapes=False)
+        with self.running():
+            left = self.program(*arguments)
+        return moved(left, onto, phase="prefilled rows to the decoding mesh")
+
+    def prepared(self, *call, onto: Sharding
+                 ) -> tuple[jax.stages.Compiled, tuple[DecoderState, jax.Array], int]:
+        """The executable `prefilled` runs, compiled and not run; the shapes of what it leaves; and the bytes
+        each device of the mesh is sent for it, the admission and what its rows are lent."""
+        model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
+        with self.running():
+            executable, _ = self.program.prepared(model, params, pad_id, placement, slots, *dynamic)
+            left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
+                model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
+        admission, _, lent = dynamic
+        return executable, _shaped(left, onto), placed_bytes((admission, lent))
+
+
+def _shaped[T](tree: T, sharding: Sharding, *, phase: str = "") -> T:
+    """The shapes of `tree`, arrays or shapes, placed by `sharding` as `moved` places them."""
+    del phase
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding), tree)

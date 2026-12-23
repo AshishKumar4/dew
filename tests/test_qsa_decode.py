@@ -14,7 +14,12 @@ from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from reference_error import assert_as_exact
-from serving_support import Served, assert_served_as_exact, assert_served_through_its_cache_as_exact
+from serving_support import (
+    Served,
+    assert_same_draws,
+    assert_served_as_exact,
+    assert_served_through_its_cache_as_exact,
+)
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
@@ -35,6 +40,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.rope import LongRopeScaling
 from dew.registry import mixers
+from dew.sampling import Sampling
 
 QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
@@ -209,7 +215,7 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
                                    "qsa cached decode, 33 slots in pages of 3"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
-    thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
+    thirteen more, its steps reading only the keys they keep (`_kept_read`), with sinks its queries project
     or none, its cache dense or in pages of 8 (its keys, values, indexer keys and windows each in its row's
     pages, read through their tables), or under LongRoPE switching its factors at 16 tokens, prefilled with
     17 (each window its prompt closes turned at the factors its prompt's keys take, the long ones, as a full
@@ -251,7 +257,7 @@ def test_a_qsa_pass_past_its_longrope_switch_turns_its_windows_at_its_rows_reach
                                    "qsa blocked decode of eight, packed"])
 def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over 32 slots, prefilled with three tokens and continued by cached calls of
-    four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
+    four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_kept_read`:
     `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
     its cache dense or in pages of 8, or by calls of eight, whose kept keys outnumber a row's slots, each
     query's selection packed as bits over the row's keys (`_bits_kept`): on par with its full passes (check
@@ -282,7 +288,7 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 @pytest.mark.parametrize("named", ["reference", None])
 def test_a_qsa_decode_step_takes_the_attention_its_caller_names(named, budget):
     """A bf16 QSA decoder over 32 slots, windows of two, past its budget of four (its decode step reading its
-    kept keys alone, `_gathered`) or within a budget of 64 (its ordinary cached step, its route planned ahead
+    kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its route planned ahead
     of its launch, `step_route`), the step carrying its row's coordinates as a generation's step does,
     traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
     reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
@@ -370,6 +376,32 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     task = TextGeneration(model, initialized(model))
     assert_served_as_exact(task, requests, label, serving=serving, seeds=(SEEDS[label],) * 2,
                            **{"budget": 8, **given})
+
+
+@pytest.mark.parametrize("options", [{}, {"cache": PagedKV(page_size=64, pages=16), "chunk": 5}],
+                         ids=["dense", "paged-in-pieces"])
+def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
+    """A server of QSA rows of twice the least reach a step reads (`SHARED_PAGES_FROM`), prepared for its
+    prompts (`Server.prepare`), admits them in steps that read that many slots of each row (`Dense.reach`; row
+    19417: a prompt's every piece copied its row's whole capacity of keys), and each request draws what it
+    draws alone."""
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
+
+    capacity = 2 * SHARED_PAGES_FROM
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    lone = TextGeneration(model, initialized(model), sampling=Sampling(temperature=0.0))
+    requests = [(np.arange(length, dtype=np.int32) % 7 + 1, budget)
+                for length, budget in ((12, 20), (5, 9), (22, 30))]
+    server = Server.from_task(lone, slots=2, capacity=capacity, admission=1,
+                              **({"cache": DenseKV()} | options))
+    server.prepare([prompt for prompt, _ in requests])
+    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    server.run()
+    admitted = {call.placement.reach for call in server._calls.values() if call.admission is not None}
+    assert admitted == {SHARED_PAGES_FROM}, admitted
+    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt[None], budget, key=key))
 
 
 @attending("reference")
@@ -879,7 +911,8 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
     (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
     4096 slots (row 17287: its selection scored every slot and its attention read them all). Its indexer
     reads the windows where the cache keeps them: a dense cache's rows of them, or a paged one's pool through
-    its rows' tables, none gathered (row 19335)."""
+    its rows' tables, none gathered (row 19335). Over pages its attention reads its kept keys from the pool
+    too, its 128 pages of 64 slots as 8192 of one through its own slots' table, and copies none out."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -901,12 +934,21 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
         names = [call.name for call in calls]
         split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
         read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
-        assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
-                                                                                                      split)
-        assert not read, read
-        (scored,) = [[shape for shape, _ in call.signature[0]] for call in calls
-                     if call.name == "indexer_scores"]
-        assert scored == [(2, 1, 4, 128), *kept, (2,)], scored
+        assert "top_k_mask" in names and not read, (names, read)
+        if layout.page_size is None:
+            assert split and all(259 <= keys[1] < capacity for keys in split), (names, split)
+        else:
+            operands = [[shape for shape, _ in call.signature[0]] for call in calls
+                        if call.name.startswith("attention_forward")]
+            assert operands and all(shapes.count((4, 8192, 128)) == 2 for shapes in operands), operands
+            tables = [[shape for shape in shapes if len(shape) == 2] for shapes in operands]
+            assert all(any(rows == 2 and 259 <= keys < capacity for rows, keys in held)
+                       for held in tables), tables
+        (scored_call,) = [call for call in calls if call.name == "indexer_scores"]
+        scored = [shape for shape, _ in scored_call.signature[0]]
+        assert scored == [(2, 1, 4, 128), *kept, (2,), (1,)], scored
+        scored_out = [shape for shape, _ in scored_call.signature[1]]
+        assert scored_out == [(2, 1, 128)], scored_out
 
 
 @COMPILES_ON_CPU

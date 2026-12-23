@@ -1,5 +1,5 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
-launch (`_one_launch`, `_keeps_launch`, `_prologue_keeps_launch`), the route Mosaic GPU's grouped launch takes
+launch (`_one_launch`, `_keeps_launch`, `_prologue_launch`), the route Mosaic GPU's grouped launch takes
 it by (`_launch_route`, `_mosaic_route`, a pin's refusal its binding's), and whether its bf16 parts are
 launched (`part_counts`, `_parts_launched`). A launch-side module: it reads the grouped launches
 (`grouped_matmul`), which `gemm`'s callers import where a call decides, so a model's import of the product's
@@ -121,7 +121,8 @@ def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whol
                                precision=options['precision'], dense=options['dense'],
                                paired=form.get('paired'), first=options['first'], gather=None, scatter=None,
                                summed_as=(dtype,), joined=form.get('joined'), chained=form.get('chained', ()))
-    return _mosaic_route(grouped_matmul.grouped_case(*call, product=product, whole=whole))
+    return _mosaic_route(grouped_matmul.grouped_case(*call, product=product, whole=whole,
+                                                     derived=options.get('derived', False)))
 
 
 def _mosaic_route(case: grouped_matmul.GroupedCase,
@@ -503,7 +504,8 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
 
 def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, *,
           stages: tuple[generation.Choice, ...] = ()) -> grouped_matmul.GroupedCase:
-    """Bind the stated epilogue as `_gemm` runs it, including a product formed in bf16 parts."""
+    """Bind the stated epilogue as `_gemm` runs it, including a product formed in bf16 parts, in the role its
+    options carry (`derived`, a reverse pass's)."""
     group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
     called = {'transpose_rhs': options['transpose_rhs'], 'precision': options['precision'],
               'interpret': xla_products.interpreted(options['interpret_on_cpu']),
@@ -517,12 +519,13 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, 
                             formation=counts, **called)
     parts = None if before[0] is not None or len(dtypes) > 1 else functools.partial(
         in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, stages=stages, **called)
-    formed, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=hooks[0])
+    derived = options.get('derived', False)
+    formed, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=hooks[0], derived=derived)
     if plan is None or parts is None:
         call, product = own(formed=formed)
     else:
         call, product, _ = tuple(parts(plan=plan))[-1]
-    return grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
+    return grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages, derived=derived)
 
 
 def _weight_block(d, matrix, group_sizes, width: int, stored, summed, options: dict) -> int | None:
@@ -609,9 +612,11 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
             inputs = ((lhs, prologue, arrays, axes_of) if retained is None else (retained, None, (), ()))
             source, weighing, sides, axes = combined.scaled_operand(inputs, combine)
             with _cache.trial():
-                in_kernel = _prologue_keeps_launch(
+                # The kernel gradient's own decision (`gemm._made_kernel_gradient`): rows formed in a
+                # template's launch alone; XLA's program forms them first.
+                in_kernel = _prologue_launch(
                     source, d, group_sizes, weighing, sides, axes, matrices[0].dtype,
-                    {**options, 'gather': (None, options['gather'])})
+                    {**options, 'gather': (None, options['gather'])}) not in (None, 'xla')
         # The operand cotangent has the input's shape and compute dtype.
         case, _ = pulled.plan(meaning, dtype, (lhs, lhs, *arrays), group_sizes)
         reverse = selection.selected(pulled.PULLED, case)
@@ -769,14 +774,14 @@ def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
     return waves, cta_area
 
 
-def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
-                           options: dict) -> bool:
-    """Whether a kernel gradient with `prologue` on its rows runs on the launch its plain product runs on
-    (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`), each the call
-    `_gemm_t` makes of it (`grouped_matmul.tgmm_call`), and forms them once there: its tile one column tile
-    of the gradient (`_formed_once`). Elsewhere (a launch taking no prologue on its kernel gradient; a
-    gradient wider than its tile) the rows are formed by XLA and the product is the plain one's
-    (`_kernel_gradient`), never XLA's program of the whole product."""
+def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
+                     options: dict) -> str | None:
+    """The kernel a kernel gradient with `prologue` on its rows runs on, where it is the launch its plain
+    product runs on (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`),
+    each the call `_gemm_t` makes of it (`grouped_matmul.tgmm_call`), and forms them once there: its tile one
+    column tile of the gradient (`_formed_once`). Elsewhere (a launch taking no prologue on its kernel
+    gradient; a gradient wider than its tile) the rows are formed by XLA and the product is the plain one's
+    (`_kernel_gradient`), never XLA's program of the whole product: None."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
@@ -797,9 +802,10 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
         except selection.KernelRefused:
             if hooks is NO_HOOKS:
                 raise
-            return False
+            return None
         cases.append(case)
-    return kernels[0] == kernels[1] and _formed_once(cases[1], kernels[1], rhs.shape[-1])
+    held = kernels[0] == kernels[1] and _formed_once(cases[1], kernels[1], rhs.shape[-1])
+    return kernels[1] if held else None
 
 
 def _formed_once(case, kernel: str, width: int) -> bool:
@@ -845,6 +851,8 @@ class TermPlan:
     tf32: bool = False
     direct: bool = False
     separate: bool = False
+    derived: bool = False
+    """Whether a reverse pass asks for the product its terms form (`GroupedCase.derived`), each term alike."""
 
     @staticmethod
     def operands(left, right):
@@ -905,7 +913,7 @@ class TermPlan:
                          transpose_rhs=transpose_rhs, precision=precision, interpret_on_cpu=interpret_on_cpu,
                          dense=dense, first=first, gather=gather, scatter=scatter if term.final else None,
                          summed_as=_FP32, visible_epilogue=term.final and visible_epilogue,
-                         stages=term.stages)
+                         stages=term.stages, derived=self.derived)
 
         if self.direct and generation.Choice.GEMM_EPILOGUE in grouped_matmul.required(stages):
             # A direct read bypasses the ordinary formation probe. Check
@@ -915,7 +923,7 @@ class TermPlan:
                              plan=self, stages=stages, several=several, precision=precision, first=first,
                              dense=dense, transpose_rhs=transpose_rhs, gather=gather, scatter=scatter,
                              interpret=xla_products.interpreted(interpret_on_cpu))
-            _terms_admitted(probes, whole)
+            _terms_admitted(probes, whole, self.derived)
         _, join = self.layout(lhs, rhs, transpose_rhs, gather)
         sums = self.issue(product, lhs, rhs, finish, arrays, axes, outputs, stages=stages,
                           depth_axis=join, paired=paired)
@@ -1023,26 +1031,29 @@ def widened_read(lhs, rhs, compute, precision, *, paired=None) -> tuple[jnp.dtyp
 
 
 def parts_route(own: Callable, counts: tuple[int, int] | None, whole: bool,
-                parts: Callable | None, *, stages=(), epilogue=None) -> tuple[bool, TermPlan | None]:
-    """Use the same formation and partial-launch probes in discovery and both product directions."""
+                parts: Callable | None, *, stages=(), epilogue=None,
+                derived: bool = False) -> tuple[bool, TermPlan | None]:
+    """Use the same formation and partial-launch probes in discovery and both product directions, each asked
+    in the role its dispatch carries (`derived`, a reverse pass's)."""
     if counts is not None:
-        if _parts_launched(*own(formed=True), whole=whole, stages=stages):
+        if _parts_launched(*own(formed=True), whole=whole, stages=stages, derived=derived):
             return True, None
         if parts is not None:
-            plan = TermPlan(counts[0], (counts[1],))
-            if _terms_admitted(parts(plan=plan), whole):
+            plan = TermPlan(counts[0], (counts[1],), derived=derived)
+            if _terms_admitted(parts(plan=plan), whole, derived):
                 return False, plan
             if (epilogue is not None
                     and generation.Choice.GEMM_EPILOGUE not in grouped_matmul.required(stages)):
                 bare = dataclasses.replace(plan, separate=True)
-                if _terms_admitted(parts(plan=bare), whole):
+                if _terms_admitted(parts(plan=bare), whole, derived):
                     return False, bare
     return False, None
 
 
-def _terms_admitted(probes, whole):
+def _terms_admitted(probes, whole, derived: bool = False):
     for call, product, stages in probes:
-        case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
+        case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages,
+                                           derived=derived)
         if not grouped_matmul.takes_launch(case):
             return False
     return True
@@ -1102,13 +1113,13 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     return bf16_part_count(lhs_dtype), bf16_part_count(rhs_dtype)
 
 
-def _parts_launched(call: tuple, product, *, whole: bool, stages=()) -> bool:
+def _parts_launched(call: tuple, product, *, whole: bool, stages=(), derived: bool = False) -> bool:
     """Whether a launch (the template's, CUTLASS's) takes a call of an fp32 product's bf16 parts (`call`, a
     part's or the whole product's its launch forms them of, and its `product`) as the grouped selector
     chooses (`selection.selected`, unreported: each part's own call reports its route): where XLA's program
     would run it instead, or a chosen kernel refuses it (a B200's, which forms none), the fp32 product runs
     otherwise."""
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages)
+    case = grouped_matmul.grouped_case(*call, product=product, whole=whole, stages=stages, derived=derived)
     try:
         return grouped_matmul.takes_launch(case)
     except selection.KernelRefused:

@@ -244,103 +244,126 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
     assert max(scan_ep_outs, default=0) == 1, scan_ep_outs
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
-    """FSDP=2 gathered cut-window exercises `_dedup_window_passes`, `ExpertBalance` router sows under
-    `spanned_chunk=2`, `exits=True` histories under Explicit sharding, and checked `shard_map` Manual axes."""
+def _window_rule() -> ResidualReads:
+    """The cut windows' residual reads (`test_a_cut_residual_read_window_*`): blocks of three layers read
+    at two knots, an adapter of rank 4, one memory lane, identity keys and the core read."""
+    return ResidualReads(block_size=3, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                         adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
+
+
+def _window_tokens(vocab: int) -> jax.Array:
+    """The cut windows' four rows of 13 tokens."""
+    return jnp.asarray(np.random.default_rng(7).integers(1, vocab, (4, 13)), jnp.int32)
+
+
+def _window_policy():
+    """The cut windows' rematerialization: the minimal policy keeping its context, spanned locally in
+    chunks of two."""
     import dataclasses
 
-    import numpy as np
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    return dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_local=True, spanned_chunk=2)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("exits", [False, True], ids=["passes", "exits"])
+def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh(exits):
+    """A `Trainer`'s step over a gathered cut window on an FSDP=2 mesh, its passes sampled, its experts'
+    router sowing `ExpertBalance` under `spanned_chunk=2`: its window's passes deduplicated
+    (`_dedup_window_passes`), or with `exits=True` its histories under Explicit sharding, neither
+    deduplicated nor recomputed; its loss finite."""
     import optax
     from test_loop import VOCAB, tiny
 
     from dew.distributed.batches import shard_batch
     from dew.layout import coordinates
     from dew.nn.backbones import loop_window
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture
+    from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.kernels import generation
     from dew.objectives.lm import LMObjective
     from dew.objectives.routing import ExpertBalance
     from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
 
-    rule = ResidualReads(
-        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
-        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
-        identity_keys=True, core_read=True,
-    )
-    pol = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_local=True, spanned_chunk=2)
     segs = jnp.asarray([[1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0]] * 4, jnp.int32)
     pos = jnp.asarray([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0]] * 4, jnp.int32)
-    toks = jnp.asarray(np.random.default_rng(7).integers(1, VOCAB, (4, 13)), jnp.int32)
-    raw_batch = {"text": toks, "text_coordinates": coordinates(segments=segs, positions=pos,
-                                                               valid=segs > 0, max_segments=2)}
+    raw_batch = {"text": _window_tokens(VOCAB),
+                 "text_coordinates": coordinates(segments=segs, positions=pos, valid=segs > 0,
+                                                 max_segments=2)}
     sampled = SampledPasses(law="discrete", cap=6, choices=(2, 4, 6), weights=(0.2, 0.5, 0.3))
     mesh = MeshSpec(fsdp=2)
     built_mesh = mesh.build(jax.devices()[:2])
+    remat, layers = (False, 9) if exits else (True, 8)
+    loop_g = Loop(steps=6, layers=(1, 7), gathered=True, step_norm=False, remat=remat,
+                  backprop_steps=4, sampler="exp", exits=exits, rule=_window_rule())
+    m_g = tiny(num_layers=layers, dtype="bfloat16", mixture=Mixture(experts=4, top_k=2),
+               remat=_window_policy(), loop=loop_g)
+    obj = LMObjective(m_g, 12, balance=ExpertBalance(aux_loss_alpha=0.001),
+                      pass_weights="mean" if exits else None)
+    trainer = Trainer(obj, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
+                                               sampled_passes=sampled),
+                      checkpoints=None, tracker=None)
+    trainer.device_mesh = built_mesh
+    orig_dedup = loop_window._dedup_window_passes
+    orig_recomp = loop_window.recomputed_pass
+    fsdp_calls: list[bool] = []
+    recomp_calls: list[bool] = []
 
-    for exits_flag, remat_flag, n_layers in ((False, True, 8), (True, False, 9)):
-        loop_g = Loop(steps=6, layers=(1, 7), gathered=True, step_norm=False, remat=remat_flag,
-                      backprop_steps=4, sampler="exp", exits=exits_flag, rule=rule)
-        m_g = tiny(num_layers=n_layers, dtype="bfloat16", mixture=Mixture(experts=4, top_k=2),
-                   remat=pol, loop=loop_g)
-        obj = LMObjective(m_g, 12, balance=ExpertBalance(aux_loss_alpha=0.001),
-                          pass_weights="mean" if exits_flag else None)
-        trainer = Trainer(obj, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                                   sampled_passes=sampled),
-                          checkpoints=None, tracker=None)
-        trainer.device_mesh = built_mesh
-        orig_dedup = loop_window._dedup_window_passes
-        orig_recomp = loop_window.recomputed_pass
-        fsdp_calls: list[bool] = []
-        recomp_calls: list[bool] = []
+    def _spy_fsdp(*a, **kw):
+        out = orig_dedup(*a, **kw)
+        fsdp_calls.append(out is not None)
+        return out
 
-        def _spy_fsdp(*a, _orig=orig_dedup, _calls=fsdp_calls, **kw):
-            out = _orig(*a, **kw)
-            _calls.append(out is not None)
-            return out
+    def _spy_recomp(*a, **kw):
+        recomp_calls.append(True)
+        return orig_recomp(*a, **kw)
 
-        def _spy_recomp(*a, _orig=orig_recomp, _calls=recomp_calls, **kw):
-            _calls.append(True)
-            return _orig(*a, **kw)
+    loop_window._dedup_window_passes = _spy_fsdp
+    loop_window.recomputed_pass = _spy_recomp
+    try:
+        with generation.chosen(layer_scan="scanned"):
+            state = trainer.place()[0]
+            batch = shard_batch(built_mesh, raw_batch)
+            _, loss_v, *_ = trainer.compile(state, batch)(state, batch)
+    finally:
+        loop_window._dedup_window_passes = orig_dedup
+        loop_window.recomputed_pass = orig_recomp
+    if exits:
+        assert not fsdp_calls and not recomp_calls, (fsdp_calls, recomp_calls)
+    else:
+        assert fsdp_calls and all(fsdp_calls), fsdp_calls
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss_v)), loss_v
 
-        loop_window._dedup_window_passes = _spy_fsdp
-        loop_window.recomputed_pass = _spy_recomp
-        try:
-            with generation.chosen(layer_scan="scanned"):
-                state = trainer.place()[0]
-                batch = shard_batch(built_mesh, raw_batch)
-                _, loss_v, *_ = trainer.compile(state, batch)(state, batch)
-        finally:
-            loop_window._dedup_window_passes = orig_dedup
-            loop_window.recomputed_pass = orig_recomp
-        if exits_flag:
-            assert not fsdp_calls and not recomp_calls, (fsdp_calls, recomp_calls)
-        else:
-            assert fsdp_calls and all(fsdp_calls), fsdp_calls
-        assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss_v)), loss_v
 
-    # Checked Manual batch axis (`check_vma=True`): skip zeros, router sows, and reverse
-    # accumulators preserve `.varying`.
+@pytest.mark.mesh(devices=2)
+def test_a_cut_residual_read_window_steps_under_a_checked_manual_map():
+    """A cut window's mixture step within a checked Manual map over its batch (`shard_map`,
+    `check_vma=True`): its skipped passes' zeros, its router's sows and its reverse accumulators keep
+    `.varying`, its loss and gradients finite."""
+    from test_loop import VOCAB, tiny
+
+    from dew.nn.backbones.decoder_block import Mixture
+
+    tokens = _window_tokens(VOCAB)[:, :12]
     loop_m = Loop(steps=6, layers=(1, 7), step_norm=False, remat=True, backprop_steps=4,
-                  sampler="exp", exits=False, rule=rule)
-    m_m = tiny(num_layers=8, dtype="float32", mixture=Mixture(experts=4, top_k=2), remat=pol, loop=loop_m)
-    v_m = nn.unbox(m_m.init(jax.random.key(3), toks[:, :12], train=True))
-    manual_out = _run_manual_moe_step(m_m, v_m, toks[:, :12], passes=2)
+                  sampler="exp", exits=False, rule=_window_rule())
+    m_m = tiny(num_layers=8, dtype="float32", mixture=Mixture(experts=4, top_k=2), remat=_window_policy(),
+               loop=loop_m)
+    v_m = nn.unbox(m_m.init(jax.random.key(3), tokens, train=True))
+    manual_out = _run_manual_moe_step(m_m, v_m, tokens, passes=2)
     assert np.isfinite(np.asarray(manual_out)).all(), manual_out
-    _check_dedup_coda_grads_and_offload_spanned(tiny, VOCAB, rule, toks[:, :12], built_mesh)
 
 
-def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, built_mesh) -> None:
-    """Verify (1) `_dedup_window_passes` differentiates caller-mesh exit-coda leaves in `static_params`
-    on gathered Explicit FSDP with nonzero coda gradients; (2) `RematPolicy(spanned_local=True,
-    offload=(Residual.Q_PROJ,))` offloads the spanned `Q_PROJ` residual inside the span and both dedup
-    and fallback windows offload endpoints under public `jax.jit` on `sm103`; (3) `_through_taps`
-    normalizes mixed `FrozenDict`/`dict` trees."""
-    import numpy as np
+@pytest.mark.mesh(devices=2)
+def test_a_deduplicated_cut_window_differentiates_its_exit_coda_on_fsdp():
+    """A deduplicated cut window (`_dedup_window_passes`) on a gathered Explicit FSDP=2 mesh differentiates
+    the exit coda's leaves it holds static (`static_params`, the caller's mesh's), their gradients not all
+    zero and on par with the window run without deduplication."""
     import optax
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
+    from test_loop import VOCAB, tiny
 
     from dew.nn.backbones import loop_window
     from dew.nn.backbones.decoder_block import RematPolicy
@@ -352,7 +375,7 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     loop_ex = Loop(steps=4, layers=(1, 7), gathered=True, step_norm=False, remat=True,
-                   backprop_steps=2, sampler="exp", exits=True, rule=rule)
+                   backprop_steps=2, sampler="exp", exits=True, rule=_window_rule())
     pol_ex = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), spanned_local=True)
     m_ex = tiny(num_layers=8, dtype="float32", remat=pol_ex, loop=loop_ex)
     layout_ex = Layout(min_shard=1, tolerance=1.0)
@@ -360,13 +383,15 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
     tr_ex = Trainer(obj_ex, optax.adam(1e-3), split=1, key=jax.random.key(41), mesh=MeshSpec(fsdp=2),
                     advanced=TrainerAdvanced(layout=layout_ex),
                     checkpoints=None, tracker=None)
+    built_mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
     tr_ex.device_mesh = built_mesh
     v_ex = tr_ex.place()[0].variables
     row_sh = NamedSharding(built_mesh, P("fsdp", None))
     cot_sh = NamedSharding(built_mesh, P("fsdp", None, None))
+    ids = _window_tokens(VOCAB)[:, :12]
     ids_sh = jax.device_put(ids, row_sh)
     cot = jax.device_put(
-        jax.random.normal(jax.random.key(42), (*ids.shape, vocab), jnp.float32) * 0.1, cot_sh)
+        jax.random.normal(jax.random.key(42), (*ids.shape, VOCAB), jnp.float32) * 0.1, cot_sh)
 
     def run_grad(*, dedup: bool):
         orig = loop_window._dedup_window_passes
@@ -410,9 +435,10 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
         b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
         assert_rows_near(a2, b2, "dedup exit-coda grad", scaled=1e-4)
 
-    _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab, rule, ids)
 
-    # `_through_taps` normalizes mixed `FrozenDict`/`dict` subtrees and bare array leaves cleanly.
+def test_through_taps_reads_mixed_frozen_and_plain_trees_alike():
+    """`pass_rules._through_taps` maps a tap over mixed `FrozenDict`/`dict` subtrees and bare array leaves,
+    a `None` tap leaving its leaf as it is."""
     from flax.core import freeze
 
     from dew.nn.pass_rules import _through_taps
@@ -428,19 +454,20 @@ def _check_dedup_coda_grads_and_offload_spanned(tiny, vocab: int, rule, ids, bui
     np.testing.assert_array_equal(np.asarray(mixed["leaf"]), np.asarray([4.0, 4.0]))
 
 
-def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids) -> None:
+def test_a_spanned_q_and_its_window_endpoints_offload_to_the_host_on_sm103():
     """Compile 6-layer all-loop models (`layers=(0, 6)`, zero prelude/coda layers) with public `jax.jit` on
     `sm103` to verify (a) `RematPolicy(spanned_local=True, offload=(Residual.Q_PROJ,))` offloads `Q_PROJ`
     inside the span (not prelude/coda), and (b) both dedup (`step_gate=False`) and fallback
     (`step_gate=True`) windows honor host endpoint offloading under public `jax.jit`."""
     import dataclasses
 
-    import numpy as np
+    from test_loop import VOCAB, tiny
 
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels import generation
     from dew.nn.residuals import Residual
 
+    rule, ids = _window_rule(), _window_tokens(VOCAB)[:, :12]
     pol_off = RematPolicy(save=(Residual.K_PROJ, Residual.V_PROJ), offload=(Residual.Q_PROJ,),
                           spanned_local=True)
     pol_save = RematPolicy(save=(Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ), offload=(),
@@ -448,7 +475,7 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
     gpu_mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
     spec = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
     abs_ids = jax.ShapeDtypeStruct(ids.shape, ids.dtype, sharding=spec)
-    abs_cot = jax.ShapeDtypeStruct((*ids.shape, vocab), jnp.float32, sharding=spec)
+    abs_cot = jax.ShapeDtypeStruct((*ids.shape, VOCAB), jnp.float32, sharding=spec)
     abs_k = jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)
 
     def compile_all_loop(pol, use_rule, *, steps: int = 3, loop_remat: bool = True,

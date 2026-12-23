@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
 from dew.nn.dense import (
@@ -100,7 +100,7 @@ if TYPE_CHECKING:
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
-    from dew.nn.kernels.formats import NvFp4
+    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
 
 QuantizedDtype = Literal["int8", "fp8"]
 """The gemm dtypes a run trains with: int8 on any backend, fp8 where the
@@ -612,6 +612,37 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
 
 
+@dataclasses.dataclass(frozen=True)
+class MatrixGeometry:
+    """A target's matrix as its adapter reads it (row 19373): its shape as the module multiplies it (`[in,
+    out]`, a bank's `[experts, in, out]`), and what holds it: the module's `kernel`, a frozen FP8 site's
+    codes (`FROZEN_FP8`), or a load's packed codes (`dense.packed_matrix`), which only a merge would rewrite
+    (`dew.lora.LoRA.merge` refuses them): a bind, a save and a call read its shape, the adapter's update
+    added beside the module's product."""
+
+    shape: tuple[int, ...]
+    held: Literal["kernel", "fp8", "packed"]
+
+
+def matrix_geometry(variables: Variables, path: tuple[str, ...]) -> MatrixGeometry:
+    """The matrix of the module at `path` (under `params`) in `variables` (`MatrixGeometry`), read without
+    decoding any codes."""
+    from dew.nn.kernels.formats import PACKED_FORMATS
+
+    site = variables.get(QUANTIZATION, {})
+    for name in path[1:]:
+        site = site.get(name, {}) if isinstance(site, Mapping) else {}
+    if isinstance(site, Mapping) and FROZEN_FP8[0] in site:
+        # A frozen FP8 site's codes are [out, in], its kernel's transpose.
+        return MatrixGeometry(tuple(reversed(np.shape(site[FROZEN_FP8[0]]))), "fp8")
+    if isinstance(site, Mapping) and isinstance(packed := site.get("kernel"), PACKED_FORMATS):
+        return MatrixGeometry(tuple(packed.shape), "packed")
+    held: Any = variables
+    for name in (*path, "kernel"):
+        held = held[name]
+    return MatrixGeometry(tuple(np.shape(held)), "kernel")
+
+
 def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:
     """`variables` with each frozen bfloat16 `[in, out]` kernel of `sites` (`/`-joined paths of `dew.nn.Dense`
     layers under `params`, named, "" the root's: a kernel's rank and name do not say its layer reads a
@@ -715,13 +746,44 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                                                  dtype=np.uint32))
 
 
-def expert_leaf_axes(matrix: jax.Array | NvFp4, axes: Sequence[str | None]) -> list[tuple[str | None, ...]]:
+def expert_leaf_axes(
+    matrix: jax.Array | NvFp4 | MxFp8Bank, axes: Sequence[str | None],
+) -> list[tuple[str | None, ...]]:
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`NvFp4.leaf_axes`)."""
-    from dew.nn.kernels.formats import NvFp4
+    (`NvFp4.leaf_axes`, `MxFp8Bank.leaf_axes`)."""
+    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
 
-    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, NvFp4) else [tuple(axes)]
+    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, (NvFp4, MxFp8Bank)) else [tuple(axes)]
+
+
+def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
+    """`variables` with every routed expert bank kernel (`dew.nn.expert_parameters.expert_kernel`: unstacked
+    `[experts, in, out]` or stacked `[layers, experts, in, out]` with `in % 32 == 0`) packed once as an
+    `MxFp8Bank` in `QUANTIZATION`, leaving dense banked and shared MLP weights untouched."""
+    from dew.nn.expert_parameters import expert_kernel
+    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.nn.kernels.templates.product import MXFP8
+
+    params = flatten_dict(dict(variables.get("params", {})))
+    packed: dict[tuple[str, ...], MxFp8Bank] = {}
+    for path, leaf in params.items():
+        if not expert_kernel(path):
+            continue
+        raw = meta.unbox(leaf)
+        if not isinstance(raw, (jax.Array, np.ndarray)) or jnp.ndim(raw) not in (3, 4):
+            continue
+        if not jnp.issubdtype(jnp.result_type(raw), jnp.floating):
+            continue
+        experts, depth = raw.shape[-3], raw.shape[-2]
+        if experts < min_experts or depth % MXFP8.depth != 0:
+            continue
+        packed[path] = MxFp8Bank.of(raw)
+    if not packed:
+        return variables
+    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **packed}
+    rest = {path: leaf for path, leaf in params.items() if path not in packed}
+    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
 
 
 def packed_values(matrix: NvFp4) -> jax.Array:
@@ -758,10 +820,10 @@ def deferred_packed(variables: Variables) -> Variables:
     value its code times its block's scale times its matrix's, exactly (`packed_values`, on this host,
     `programs.on_host`); a lossless bfloat16 window (`bf16_windows`) its kernel bitwise the one it stored,
     once its format admits it (`Bf16Window.admitted`, as every reader of it asks)."""
-    from dew.nn.kernels.formats import Bf16Window, NvFp4
+    from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
 
     def packed(leaf) -> bool:
-        return isinstance(leaf, (NvFp4, Bf16Window))
+        return isinstance(leaf, (NvFp4, Bf16Window, MxFp8Bank))
 
     held = flatten_dict(dict(variables.get(QUANTIZATION, {})), is_leaf=lambda _, leaf: packed(leaf))
     # One decode held between this tree's leaves, released with the tree once its export is written.
@@ -879,8 +941,10 @@ class PackedDecode:
         return jnp.asarray(np.asarray(self))
 
 
-MOVING: contextvars.ContextVar[bool] = contextvars.ContextVar("dew.quantization.MOVING", default=False)
-"""Whether the products a trace forms multiply by moving weights (`moving_weights`)."""
+MOVING: contextvars.ContextVar[bool] = outside_pricing(
+    contextvars.ContextVar("dew.quantization.MOVING", default=False))
+"""Whether the products a trace forms multiply by moving weights (`moving_weights`), which the rule reads as
+it picks a product, no kernel."""
 
 
 @contextlib.contextmanager

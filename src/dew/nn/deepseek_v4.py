@@ -74,6 +74,7 @@ from dew.nn.kv_cache import (
     is_staged,
     kept,
     open_kv_cache,
+    reached_entries,
     write_cache,
     written_as,
 )
@@ -389,7 +390,7 @@ class CompressedEntries(FakeQuantizing):
     def cached_entries(self, x, slots, capacity: int, places):
         """Append closed windows to the rotated-entry cache (`_entries`).
 
-        Returns the cache, the latents this call closed, the window each one
+        Returns the cache's entries within the call's reach, the latents this call closed, the window each one
         is (-1 for none) and its origin, its first token's place among
         `places`. The incomplete window and its origin stay in the cache; a
         window of one token closes with the token, so at rate 1 every valid
@@ -422,7 +423,7 @@ class CompressedEntries(FakeQuantizing):
         written_as("compressed", held["compressed"].value.dtype, stored.dtype)
         kept(held["compressed"], write_cache(held["compressed"].value, stored, emitted), "compressed",
              positioned=True)
-        return held["compressed"].value, latents, emitted, origins
+        return reached_entries(held["compressed"].value, self.rate), latents, emitted, origins
 
 
 class IndexScorer(nn.Module):
@@ -783,7 +784,7 @@ class DeepseekV4Attention(FakeQuantizing):
                                                              dtype=at_least_fp32(latents.dtype)))
             written_as(CSA2_INDEX_KEYS, held.value.dtype, fresh.dtype)
             kept(held, write_cache(held.value, fresh, windows), CSA2_INDEX_KEYS, positioned=True)
-            keys = held.value
+            keys = reached_entries(held.value, rate)
         seen = (entries_visible(positions, entries.shape[1], rate) if by_document is None
                 else by_document.visible(rate))
         seen = jnp.broadcast_to(seen, (x.shape[0], *seen.shape[1:]))
@@ -873,14 +874,14 @@ class DeepseekV4Attention(FakeQuantizing):
         values = keys
         if cache is not None and append is not None:
             slots = cache[0]
-            stored, values = append(keys[:, :, None], keys[:, :, None])
+            stored, values = append(keys[:, :, None], keys[:, :, None], cut=True)
             keys, values = append.store.plain(stored)[:, :, 0], values[:, :, 0]
             allowed = causal_attention_mask(
                 slots, keys.shape[1], self.sliding_window,
                 key_valid=cached_validity(self, keys.shape[1]))[:, 0]
             # Each token reads its own document's cached keys alone, as the cache numbers them
             # (`Append.documents`: a call's first document continues its row's last).
-            kept = append.documents(segment_ids)
+            kept = append.documents(segment_ids)[:, :keys.shape[1]]
             own = jnp.take_along_axis(kept, jnp.maximum(slots, 0), axis=1)
             allowed = allowed & (own[:, :, None] == kept[:, None, :])
 
@@ -1052,7 +1053,7 @@ class DSparkAttention(DeepseekV4Attention):
                 held.write(written, written, slots)
             else:
                 cache_variables(self, cursor(batch))
-            main_keys, main_values = held.read()
+            main_keys, main_values = held.read(cut=True)
             main_keys, main_values = held.plain(main_keys)[:, :, 0], main_values[:, :, 0]
             last = self.get_variable('cache', CURSOR) - 1
             places, real = jnp.arange(main_keys.shape[1])[None], None
@@ -1108,6 +1109,7 @@ class DeepseekV4Mixer(MixerBase):
 
     # Its attention the reference's (`reference_attention`), which keeps nothing of a kernel route's.
     residuals = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
+    works_by_slot = True
 
     def fork_refusal(self) -> str | None:
         """Why the layer reads no forks (`MixerBase.fork_refusal`): its compressed kinds pool a document's

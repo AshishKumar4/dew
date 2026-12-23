@@ -45,6 +45,7 @@ from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
+from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.candidate import (
@@ -77,8 +78,6 @@ from dew.training.memory import (
     local_devices,
     offloads,
     pipelines,
-    placeable,
-    placed_beside,
     pool_record,
     recompute_more,
     recompute_record,
@@ -791,7 +790,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """The bytes a device holds of the state the search plans over that the devices hold none of yet, None
     where they hold it (`dew.training.compiler.StepCompiler.planned_unplaced`): each candidate is judged with
     them beside it, which its step's first call needs as it needs the copies and accumulators it builds, on
-    the devices' free bytes in all (`memory.available`), not on their allocators' largest block, which placing
+    the devices' free bytes in all (`room.available`), not on their allocators' largest block, which placing
     the state reshapes, so a state its pool's largest block cannot hold beside the step still fits. A
     candidate holds none of them (`Candidate.held`), so one cached for a placed state serves an unplaced
     one."""
@@ -1772,18 +1771,21 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
         `candidate` marks values by and each residual its producers offered as they traced it, making none
         of it here (`keeping.priced_saves`, `keeping.unmade`), both at `ratio` of its rows at the place's,
-        that the place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps
-        (`gather`, which every process calls), sorted, each process's bytes its own. The walk lowers the place
-        keeping them alone, no step lowered to price them (row 19356). Empty where the place saves by no
-        list; with no room, its step's names unread, an empty offer still gathered (row 15919)."""
+        that the place recomputes, chosen within `room` (`keeping.chosen`), sorted, each process's bytes its
+        own. Every process calls it and chooses alike: among what all of them offer, within the room of each
+        (`gather`). The walk lowers the place keeping them alone, no step lowered to price them (row 19356).
+        Empty where the place saves by no list; with no room, its step's names unread, an empty offer still
+        gathered (row 15919)."""
         kept = keeping.saved(place.modules)
         named, offered = ({}, {}) if kept is None or candidate is None or candidate.traced is None or (
             room <= 0) else keeping.priced_saves(candidate.traced, candidate.share, ratio)
         made = {name: offered[name] for name in keeping.unmade(named, kept or frozenset(), offered)}
-        taken = keeping.chosen([(name, held, work) for name, (held, work) in {**made, **named}.items()
-                                if name not in (kept or ())], room)
-        common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
-        return sorted((name, held) for name, held in taken if name in common)
+        mine = {name: priced for name, priced in {**made, **named}.items() if name not in (kept or ())}
+        rooms, offers = zip(*self.gather([room, mine]), strict=True)
+        shared = [keeping.Offer(name, max(each[name][1] for each in offers),
+                                tuple(each[name][0] for each in offers))
+                  for name in sorted(mine) if all(name in each for each in offers)]
+        return [(name, mine[name][0]) for name in keeping.chosen(shared, rooms)]
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None], coarsest: int = 0) -> int | None:

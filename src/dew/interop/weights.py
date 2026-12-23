@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.traverse_util import flatten_dict
 
 from dew import _records
 from dew.batch import FROZEN, unboxed
@@ -281,22 +280,6 @@ def stored_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ..
     a kernel's axes as the source stores them, any other leaf's as they are."""
     _, inverse = orders(path, len(shape))
     return tuple(shape) if inverse is None else tuple(shape[axis] for axis in inverse)
-
-
-def native_layouts(variables: Mapping[str, Mapping[str, object]], name_of: Callable[[tuple[str, ...]], str],
-                   path_of: TensorPath) -> tuple[WeightLayout, ...]:
-    """The layouts that write every leaf of `variables` (its collections) back as the source tensor
-    `name_of` names it from its path, for a tree built natively rather than read; `path_of`, the
-    reader's own map, places each name, and a name it does not place back at its leaf is refused."""
-    shapes = {}
-    for collection, tree in variables.items():
-        for path, leaf in flatten_dict(dict(tree)).items():
-            name = name_of((collection, *path))
-            if path_of(name) != (collection, *path) or not isinstance(leaf, (np.ndarray, jax.Array)):
-                raise ValueError(f"{name} reads into {path_of(name)}, not an array at ({collection}, "
-                                 f"{', '.join(path)})")
-            shapes[name] = stored_shape(path, leaf.shape)
-    return source_layouts("", shapes, path_of, ())
 
 
 def source_layouts(component: str, shapes: Mapping[str, tuple[int, ...]], path_of: TensorPath,

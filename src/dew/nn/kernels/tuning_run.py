@@ -929,17 +929,13 @@ def _fuse_oracle_estimates(
         entry = prices[cfg]
         assert entry is not None
         oracle_entry = oracle_timings.get(cfg)
-        if policy is not None:
-            fitted, use_features = policy.resolve(entry.features)
-            priors.append(_estimate_priced(
-                fitted, entry, sku, family, use_features=use_features, ranker=calibration.ranker,
-            ))
-        elif oracle_entry is None:
-            priors.append(
-                cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
-            )
-        else:
-            priors.append(None)
+        # When uncalibrated and timed by the oracle, pass `None` so `refine_finalists_with_oracle`
+        # takes the simulator observation directly; otherwise use the shared `_prior_estimate`
+        # (profile is applied once by `refine_finalists_with_oracle`).
+        priors.append(
+            None if (policy is None and oracle_entry is not None)
+            else _prior_estimate(entry, policy, sku, family, ranker=calibration.ranker)
+        )
         oracles.append(oracle_entry)
         feats.append(entry.features)
         counts.append(entry.launch_count)
@@ -1006,15 +1002,12 @@ def _ranked(
     ]
     chosen = None
     if policy is not None:
-        estimates = []
-        for at in priced_at:
-            entry = prices[space[at]]
-            assert entry is not None
-            fitted, use_features = policy.resolve(entry.features)
-            estimates.append(_estimate_priced(
-                fitted, entry, sku, family, use_features=use_features,
-                profile=active_profile, ranker=calibration.ranker,
-            ))
+        estimates = [
+            _prior_estimate(
+                entry, policy, sku, family, profile=active_profile, ranker=calibration.ranker,
+            )
+            for at in priced_at if (entry := prices[space[at]]) is not None
+        ]
         chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
         if oracle_timings is None and oracle_provider is not None and len(chosen.shortlist) >= 2:
             finalists = [

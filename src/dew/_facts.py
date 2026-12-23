@@ -23,6 +23,11 @@ so a trace held by its state (`dew.nn.kernels.options.trace_context`) is held in
 loads)."""
 
 
+_PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
+"""The types whose values state themselves (`stated`), told by the type alone: most of what a fact is asked
+and answers is made of them."""
+
+
 def stated(value) -> Hashable:
     """`value` as a fact's answer or question is held and compared: by its contents, equal wherever they
     are however often its holder is built anew (a reader returning a fresh mapping): a hashable value by
@@ -43,6 +48,8 @@ def stated(value) -> Hashable:
     entered: set[int] = set()
 
     def state(value) -> Hashable:
+        if type(value) in _PLAIN:
+            return value
         if isinstance(value, jax.Array):
             return Same(value)
         if isinstance(value, GpuTarget):
@@ -145,9 +152,10 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
         if recordings := _RECORDINGS.get():
-            held = stated((question, named))
+            key = name, stated((question, named))
+            answered = (lambda: stated(reader(*question, **named))), stated(answer)
             for recorded in recordings:
-                recorded[name, held] = (lambda: stated(reader(*question, **named))), stated(answer)
+                recorded[key] = answered
         return answer
 
     return read

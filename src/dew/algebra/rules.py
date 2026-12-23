@@ -21,7 +21,6 @@ import rime as _rime
 from jax.typing import DTypeLike
 
 from dew._cache import ALGEBRA, Same
-from dew._rime.algebra import RuleSpec
 from dew.algebra import terms
 
 CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
@@ -102,10 +101,11 @@ _CUSTOM_COUNTER = itertools.count(1)
 
 @dataclasses.dataclass(frozen=True)
 class RuleFamily:
-    """One named rewrite family: its Rust AST or runtime `RuleSpec`s and its JAX check-1 oracle."""
+    """One named rewrite family: its rules, as the data `rime_algebra::ast::RuleSpec` is read from, and its
+    JAX check-1 oracle."""
 
     name: str
-    rules: tuple[object, ...]
+    rules: tuple[Mapping[str, object], ...]
     instance: Instance
 
 
@@ -146,11 +146,8 @@ class Rules:
         rules_ast: list[Mapping[str, object]] = []
         rule_families: list[str] = []
         for family in families:
-            for spec in family.rules:
-                if not isinstance(spec, RuleSpec):
-                    raise TypeError(f"runtime Rules.declared requires RuleSpec rules, got {spec!r}")
-                rules_ast.append(spec.to_ast_dict())
-                rule_families.append(family.name)
+            rules_ast.extend(family.rules)
+            rule_families.extend([family.name] * len(family.rules))
         compiled = _rime.algebra_compile_runtime_ruleset(egglog_id, rules_ast)
         patterns = {
             str(root): frozenset(tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats)

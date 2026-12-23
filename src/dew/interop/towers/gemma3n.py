@@ -127,11 +127,3 @@ GEMMA3N_VISION = TowerLayout("vision_tower.", _GEMMA3N_ROUTES)
 
 
 GEMMA3N_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA3N_PROJECTOR_TENSORS, complete=True)
-
-TOWERS = {Gemma3nVision: GEMMA3N_VISION}
-"""Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""
-
-
-PROJECTORS = {Gemma3nProjector: GEMMA3N_PROJECTOR}
-"""Where each of these projector kinds' tensors sit in a media checkpoint
-(`dew.interop.towers.projector_layout`)."""

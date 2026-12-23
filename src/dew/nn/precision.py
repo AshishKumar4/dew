@@ -863,13 +863,15 @@ def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) 
 
 
 def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type: DTypeLike | None = None,
-           summed_wide: bool = False) -> jax.Array:
+           summed_wide: bool = False, narrow: Callable[..., jax.Array] | None = None) -> jax.Array:
     """`product(*operands, preferred_element_type=...)`, a ragged dot (`jax.lax.ragged_dot_general` bound,
     `_ragged`; its last operand its group sizes, which count its rows and multiply nothing): where its groups
     are statically none (the sizes' last axis empty) and count its rows (`_counts_groups`) its zeros
     (`_no_groups`), as it multiplies no row; else, `summed_wide` (`accumulated`'s), its products summed as a
     wide CPU process sums them (`_summed_wide`, over the program traced here, none traced twice), or as
-    written. XLA's CUDA backend refuses a ragged dot of no
+    written: `narrow`, where given, the product as written, called as `product` is, its derivatives its own (a
+    transposed read's, `xla_products.xla_ragged_dot`), a wide CPU sum's still the float64 sum's of `product`.
+    XLA's CUDA backend refuses a ragged dot of no
     groups (row 14112: a forward's legalization left its result unmaterialized, a kernel gradient's
     contraction aborted the process; a bank of no experts on a GH200). Every ragged product Dew forms passes
     here (`accumulated`'s, `xla_products.placed_ragged_dot`'s, the fuser's dot as written)."""
@@ -881,8 +883,9 @@ def ragged(product: Callable[..., jax.Array], *operands, preferred_element_type:
         if _counts_groups(traced, product):
             return _no_groups(traced, operands)
     if summed_wide and not _cache.INLINE_DEFAULT.value and sums_in_float64(*multiplied):
-        return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced)
-    return product(*operands, preferred_element_type=preferred_element_type)
+        return _summed_wide(product, preferred_element_type, *operands, counts=1, traced=traced,
+                            narrow=narrow)
+    return (narrow or product)(*operands, preferred_element_type=preferred_element_type)
 
 
 def _counts_groups(traced: core.Jaxpr, product: Callable) -> bool:
@@ -981,14 +984,16 @@ def _traced_once(key: tuple) -> Callable:
 
 
 def _summed_wide(product: Callable, preferred_element_type, *operands, counts: int = 0,
-                 traced: core.Jaxpr | None = None) -> jax.Array:
+                 traced: core.Jaxpr | None = None, narrow: Callable | None = None) -> jax.Array:
     """`accumulated`'s product under Dew's wide CPU arithmetic: its float64 sum where it takes the
     platform's choice (`platform_dependent`), the plain product where its result is wider than float32 or
     its library states its derivative; its last `counts` operands multiply nothing (`float64_sum`).
-    `traced`, the product's program where its caller traced it (`ragged`'s), else traced here."""
+    `traced`, the product's program where its caller traced it (`ragged`'s), else traced here. `narrow`, the
+    plain product where it is not `product` as written (`ragged`'s)."""
 
-    narrow = functools.partial(product, preferred_element_type=preferred_element_type)
-    traced = jax.make_jaxpr(narrow)(*operands) if traced is None else traced
+    written = functools.partial(product, preferred_element_type=preferred_element_type)
+    narrow = functools.partial(narrow or product, preferred_element_type=preferred_element_type)
+    traced = jax.make_jaxpr(written)(*operands) if traced is None else traced
     dtype = next(aval for aval in traced.out_avals if isinstance(aval, ShapedArray)).dtype
     if jnp.promote_types(dtype, jnp.float32) != jnp.float32 or _own_backward(traced.jaxpr):
         # A wider result converts the operands to it, so the products are not float32's; a product
@@ -1315,9 +1320,10 @@ def _as_they_are(values: tuple) -> tuple:
 _UNBARRIERED = dict.fromkeys(MARKED_BACKENDS, _as_they_are)
 """`uncontracted`'s branches by the platform a program lowers for, each that fences the mark's."""
 
-_MARKING = contextvars.ContextVar("dew.nn.precision.marking", default=False)
+_MARKING = _cache.elided_at_default(contextvars.ContextVar("dew.nn.precision.marking", default=False))
 """Whether the arithmetic traced now is marked to round alone (`rounding_alone`), so the operands it reads
-need no barrier (`uncontracted`)."""
+need no barrier (`uncontracted`); lifted within a block (`rounding_as_compiled`: a model a solver's step
+calls), as one no block marks."""
 
 
 def no_contract(platform: str) -> str | None:

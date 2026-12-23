@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset, val_batches
+from affine_run import BATCH, Counting, dataset, val_batches
 from recording import RecordingTracker
 
 from dew.artifacts import TokenScores
@@ -594,3 +594,65 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
     with pytest.raises(ValueError), config._reading("run", prepared):
         pytest.fail("reopened a replaced persistent step")
 
+
+
+def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exactly(tmp_path):
+    """An explicit step list (`AtSteps`) of a run whose update adds up two batches lists committed updates:
+    its evaluations fall at the batch each listed update commits at and at the run's end, never on a batch
+    an update has not committed (row 19388: an evaluation after the first batch read the weights before any
+    update), beside its periodic saves at their own cadence; and a run paused after its second update and
+    resumed evaluates where the run straight through does and ends on its weights (row 19371)."""
+    from dew.checkpoints import Keep
+    from dew.telemetry.records import FitStarted
+    from dew.training.budget import Pause
+    from dew.training.cadence import AtSteps
+
+    started: dict[str, object] = {}
+
+    def run(directory: str, listed: tuple[int, ...] | AtSteps = (2, 3), accumulation=2, steps=8,
+            checkpoint_every=4, data=None, **options):
+        tracker = RecordingTracker()
+        saves = Checkpoints(str(tmp_path / directory), keep=Keep(latest=5, ranked=False))
+        state = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), accumulation=accumulation,
+                        tracker=tracker, checkpoints=saves).fit(
+            dataset(train=Training) if data is None else data, steps=steps,
+            eval_every=listed if isinstance(listed, AtSteps) else AtSteps(listed),
+            checkpoint_every=checkpoint_every, log_every=2, validation=two_suites(), **options)
+        started[directory] = next(value.cadences["eval_every"] for _, value in tracker.artifacts
+                                  if isinstance(value, FitStarted))
+        return state, sorted({at for at, scalars in tracker.scalars if "near/loss" in scalars})
+
+    straight, evaluated = run("straight")
+    assert evaluated == [4, 6, 8], evaluated
+    assert sorted(record.step for record in Checkpoints(str(tmp_path / "straight")).kept()) == [4, 8]
+    _, paused = run("resumed", stop=Pause(0.5))
+    resumed, again = run("resumed", resume="require")
+    assert (paused, again) == ([4], [6, 8]), (paused, again)
+    assert int(resumed.step) == int(straight.step) == 8
+    np.testing.assert_array_equal(np.asarray(resumed.variables["params"]["w"]),
+                                  np.asarray(straight.variables["params"]["w"]))
+    _, first = run("first", listed=(1,))
+    assert first == [2, 8], first
+    # A list an earlier Dew recorded (`steps:a,b`) falls on the run's steps, as it did; one written now names
+    # its clock (`updates:a,b`), read back as the run wrote it (row 19461).
+    from dew.training.cadence import parse_step_list
+
+    legacy = AtSteps((2, 3), "steps")
+    assert parse_step_list("steps:2,3") == legacy
+    assert parse_step_list(AtSteps((2, 3)).literal) == AtSteps((2, 3))
+    _, stepped = run("legacy", listed=legacy)
+    assert stepped == [2, 3, 8], stepped
+    # Its record names its clock (row 19485).
+    assert (started["first"], started["legacy"]) == ({"updates": [1]}, {"steps": [2, 3]}), started
+    # A run on the examples clock (over a chain it bounds) whose last update its batches end inside commits
+    # that update shortened, at its last batch: a step list naming it saves there, no final save beside it
+    # (row 19434).
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+
+    count = 5 * BATCH
+    columns = {"x": np.zeros((count, 3), np.float32), "y": np.zeros((count, 2), np.float32),
+               "index": np.arange(count), "validation": np.zeros(count, bool)}
+    run("short", listed=(2,), accumulation=4, steps=None, examples=count, checkpoint_every=AtSteps((2,)),
+        checkpoint_final=False, data=Pipeline(Memory(columns)).read("streamed").batch(BATCH))
+    assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5]

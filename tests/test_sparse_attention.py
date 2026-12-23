@@ -342,6 +342,26 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
     got_empty = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
                             (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)), interpret=True)
     np.testing.assert_array_equal(np.asarray(got_empty), np.zeros_like(np.asarray(got_empty)))
+    # Multi-document packed sequence with both contiguous blocks and an interleaved document ID (row 19032).
+    p_rows, p_queries, p_entries, p_words = 2, 256, 64, 16
+    p_keys = 32 * p_words
+    p_chosen = rng.random((p_rows, p_queries, p_entries)) < 0.25
+    p_entry = rng.integers(-1, p_entries + 1, (p_rows, p_keys)).astype(np.int32)
+    p_q_ids = np.repeat(np.arange(1, 5, dtype=np.int32), 64)[None, :]
+    p_q_ids = np.broadcast_to(p_q_ids, (p_rows, p_queries)).copy()
+    p_k_ids = np.repeat(np.arange(1, 5, dtype=np.int32), 128)[None, :]
+    p_k_ids = np.broadcast_to(p_k_ids, (p_rows, p_keys)).copy()
+    p_k_ids[1, 384:416] = 1  # non-contiguous doc 1 reappearing in a distant word block
+    p_named = (p_entry >= 0) & (p_entry < p_entries)
+    p_read = np.broadcast_to(np.clip(p_entry, 0, p_entries - 1)[:, None, :], (p_rows, p_queries, p_keys))
+    p_picked = np.take_along_axis(p_chosen, p_read, axis=2) & p_named[:, None, :]
+    p_alike = (p_k_ids[:, None, :] == p_q_ids[..., None]) & (p_k_ids[:, None, :] != 0)
+    p_expected = ((p_picked & p_alike).reshape(p_rows, p_queries, p_words, 32).astype(np.uint64)
+                  << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32).view(np.int32).transpose(
+                      0, 2, 1)
+    p_got = packed_bits(jnp.asarray(p_chosen), jnp.asarray(p_entry), None,
+                        (jnp.asarray(p_q_ids), jnp.asarray(p_k_ids)), interpret=True)
+    np.testing.assert_array_equal(np.asarray(p_got), p_expected)
 
 
 def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:
@@ -436,6 +456,15 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert pallas_doc and any(
         eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
     ), pallas_doc
+    # Rows 19032(b) & 19554: 4K fits in two B300 waves (direct per-block grid); 32K uses resident splits.
+    doc_grid = pallas_doc[0].params["grid_mapping"].grid
+    assert doc_grid[1] == pl.cdiv(jax.eval_shape(packed, *args).shape[1], packed_bits_mod.WORDS), doc_grid
+    long_args = (jax.ShapeDtypeStruct((1, 32768, entries), jnp.bool_),
+                 *(jax.ShapeDtypeStruct(s, jnp.int32) for s in ((1, 32768), (1, 32768, 2), (1, 32768))))
+    with generation.assumed("sm103"):
+        long_p = [eq for eq in programs.equations(jax.jit(packed).trace(*long_args).jaxpr.jaxpr)
+                  if "pallas_call" in eq.primitive.name]
+    assert 1 < long_p[0].params["grid_mapping"].grid[1] < pl.cdiv(32768 // 32, packed_bits_mod.WORDS)
 
     def _unguarded_doc_packed(chosen, groups, own, docs):
         rows_b, queries_b, entries_b = chosen.shape
@@ -929,3 +958,416 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
                 jax.device_put(selected, split), None if given is None else jax.device_put(given, split))
         np.testing.assert_array_equal(np.asarray(runs), np.asarray(alone))
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
+
+
+def _check_sm103_chunked_qsa_compile():
+    """Verify `sm103` `decode_slots` and long-budget `B=1, Q=16, budget=2048, T=16384` `piece_bits` emit
+    chunk-bounded `indexer_scores` (`< total` windows) and multi-CTA word-block `packed_slot_bits`
+    (honoring `selected_bits='triton'`, 64 word-block CTAs over 512 words) with zero spills and zero frame."""
+    from kernel_compile import lowered_for
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, attention as attn_template, compiling
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.qsa import QSA, QSAIndexer, decode_slots, piece_bits
+
+    big_spec = QSA(4, 32, 32 * 4, 4)
+    big_idx = QSAIndexer(big_spec, dtype=jnp.bfloat16)
+    big_vars = jax.eval_shape(
+        lambda: big_idx.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1])))
+    s_q = jax.ShapeDtypeStruct((2, 2, 4, 32), jnp.bfloat16)
+    s_tab = jax.ShapeDtypeStruct((2, 128), jnp.int32)
+    s_b = PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), s_tab, 4, 64)
+    s_f = PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), s_tab, 4, 64)
+    s_p = jax.ShapeDtypeStruct((2, 2), jnp.int32)
+
+    # Representative long-budget QSA verify: B=1, Q=16, budget=2048 (512 windows * 4), T=16384 (4096 windows).
+    v_spec = QSA(4, 32, 2048, 4)
+    v_idx = QSAIndexer(v_spec, dtype=jnp.bfloat16)
+    v_vars = jax.eval_shape(
+        lambda: v_idx.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
+                           method=lambda m, x: m.pooled(m(x)[1])))
+    vq = jax.ShapeDtypeStruct((1, 16, 4, 32), jnp.bfloat16)
+    vtab = jax.ShapeDtypeStruct((1, 256), jnp.int32)
+    vb = PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), vtab, 4, 64)
+    vf = PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), vtab, 4, 64)
+    vp = jax.ShapeDtypeStruct((1, 16), jnp.int32)
+    vst = jax.ShapeDtypeStruct((1, 16384), jnp.int32)
+    vhd = jax.ShapeDtypeStruct((1, 16384), jnp.bool_)
+
+    def compiled_decode(v, q, b, f, s, p):
+        return big_idx.apply(v, q, b, f, s, p, method=lambda m, *a: decode_slots(big_spec, *a, m))
+
+    def compiled_piece(v, q, b, f, p, st, hd):
+        with generation.chosen(selected_bits="triton"):
+            return v_idx.apply(v, q, b, f, p, st, hd, method=lambda m, *a: piece_bits(v_spec, *a, m))
+
+    with generation.assumed("sm103"):
+        lowered = lowered_for(jax.jit(compiled_decode), (big_vars, s_q, s_b, s_f, s_p, s_p), "sm103")
+        lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
+        piece_traced = jax.make_jaxpr(compiled_piece)(v_vars, vq, vb, vf, vp, vst, vhd)
+    score_calls = [c for c in kernel_calls(lowered, unrun=True) if c.name.startswith("indexer_scores")]
+    assert score_calls, [c.name for c in kernel_calls(lowered, unrun=True)]
+    assert all(out_shape[-1] == 128 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
+    v_calls = kernel_calls(lowered_p, unrun=True)
+    v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
+    assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
+    v_pack = [c for c in v_calls if c.name.startswith("packed_slot_bits")]
+    assert v_pack, [c.name for c in v_calls]
+    expected_words = attn_template.bits_words(16384)
+    assert all(out_shape == (1, expected_words, 16)
+               for c in v_pack for out_shape, _ in c.signature[1]), v_pack
+    pack_grids = [e.params["grid_mapping"].grid for e in programs.equations(piece_traced.jaxpr)
+                  if e.params.get("name") == "packed_slot_bits"]
+    assert pack_grids == [(1, (expected_words + 7) // 8, 1)], pack_grids
+    # Row 19554: `packed_bits` derives split parallelism from usable CTA residency on B300:
+    # unpacked B=1 Q=8192 launches full (1, 33, 128) = 4224 CTAs with zero `filled` kernel;
+    # long B=1 Q=32768 launches resident splits (1, 5, 512) = 2560 CTAs over document-local spans.
+    from dew.nn.kernels.packed_bits import packed_bits
+
+    def _compile_packed(length: int):
+        words = attn_template.bits_words(length)
+        chosen_s = jax.ShapeDtypeStruct((1, length, length // 4), jnp.int8)
+        entry_s = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
+        q_doc = jax.ShapeDtypeStruct((1, length), jnp.int32)
+        k_doc = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
+        kept_tr: list = []
+        low = lowered_for(lambda c, e, qd, kd: packed_bits(c, e, documents=(qd, kd)),
+                          (chosen_s, entry_s, q_doc, k_doc), "sm103", kept=kept_tr)
+        grids = [e.params["grid_mapping"].grid for e in programs.equations(kept_tr[0].jaxpr)
+                 if e.params.get("name") == "packed_bits"]
+        return low, grids
+
+    low_8k, grids_8k = _compile_packed(8192)
+    assert grids_8k == [(1, (attn_template.bits_words(8192) + 7) // 8, 128)], grids_8k
+    low_32k, grids_32k = _compile_packed(32768)
+    assert len(grids_32k) == 1 and grids_32k[0][0] == 1 and grids_32k[0][2] == 512, grids_32k
+    assert 1 < grids_32k[0][1] < (attn_template.bits_words(32768) + 7) // 8, grids_32k
+    for mod, names in (
+        (lowered, ("indexer_scores",)),
+        (lowered_p, ("indexer_scores", "packed_slot_bits")),
+        (low_8k, ("packed_bits",)),
+        (low_32k, ("packed_bits",)),
+    ):
+        compiled = compiling.xla_compiled(mod, None)
+        bins = [b for b in assembled.binaries(compiled, named=names)
+                if any(k in b.kernel for k in names)]
+        assert bins and all(b.spills == 0 and b.frame == 0 for b in bins), bins
+
+
+def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,
+                                          start, place, ref_sl, ref_ct, starts_row, held_row, ref_bits):
+    """Verify multi-row `slice_at(live=None)`, `packed_slot_bits` interpreted parity, multi-chunk `float64`
+    portable scores (`lax.while_loop` carry dtype), and row-sharded multi-document decode/piece_bits with
+    rank-2 scalar `INDEX_FIRSTS` pools (both `Auto` and `Explicit` row meshes)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.packed_bits import packed_slot_bits
+    from dew.nn.qsa import QSAIndexer, decode_slots, piece_bits
+
+    # Multi-row slice_at with live=None must broadcast cleanly without reshape failure.
+    sliced_all = blocks_paged.slice_at(4, 16, live=None)
+    assert sliced_all.shape == (blocks_paged.table.shape[0], 16, blocks_paged.pool.shape[-1])
+    np.testing.assert_array_equal(np.asarray(sliced_all), np.asarray(blocks_paged.gathered()[:, 4:20]))
+
+    # `packed_slot_bits` interpreted matches XLA bit-for-bit (same zero-start document layout as `ref_bits`).
+    docs = (jnp.ones_like(place), held_row.astype(jnp.int32))
+    piece_sl, piece_ct = indexer.apply(
+        vars_idx, q_arr, blocks_paged, firsts_paged, jnp.zeros_like(place), place,
+        method=lambda m, *a: decode_slots(spec, *a, m))
+    triton_words = packed_slot_bits(piece_sl, piece_ct, starts_row.shape[1], docs, interpret=True)
+    np.testing.assert_array_equal(np.asarray(triton_words), np.asarray(ref_bits.words))
+
+    # Multi-chunk float64 portable scores carry float64 through `lax.while_loop` without dtype mismatch.
+    with jax.enable_x64(new_val=True):
+        idx_f64 = QSAIndexer(spec, dtype=jnp.float64)
+        vars_f64 = jax.tree.map(lambda a: a.astype(jnp.float64), vars_idx)
+        q_f64 = q_arr.astype(jnp.float64)
+        assert q_f64.dtype == jnp.dtype(jnp.float64)
+        b_f64 = blocks_paged.replace(pool=blocks_paged.pool.astype(jnp.float64))
+        sl_f64, ct_f64 = idx_f64.apply(vars_f64, q_f64, b_f64, firsts_paged, start, place,
+                                       method=lambda m, *a: decode_slots(spec, *a, m))
+        assert isinstance(sl_f64, jax.Array) and isinstance(ct_f64, jax.Array)
+        assert sl_f64.shape == ref_sl.shape and ct_f64.shape == ref_ct.shape
+
+    # Row-sharded multi-document decode & piece_bits with rank-2 scalar INDEX_FIRSTS pool (Auto + Explicit,
+    # both ungrouped replicated pool and 2-group sharded pool).
+    if len(jax.devices()) >= 2:
+        half_p = blocks_paged.pool.shape[0]
+        g_b_pool = jnp.concatenate([blocks_paged.pool, blocks_paged.pool], axis=0)
+        g_f_pool = jnp.concatenate([firsts_paged.pool, firsts_paged.pool], axis=0)
+        g_tab = blocks_paged.table
+        assert g_b_pool.shape[0] == 2 * half_p
+        for axis_type in (AxisType.Auto, AxisType.Explicit):
+            mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(axis_type,))
+            rep_sh = NamedSharding(mesh, P())
+            row2_sh = NamedSharding(mesh, P("data", None))
+            row3_sh = NamedSharding(mesh, P("data", None, None))
+            with jax.set_mesh(mesh):
+                q_s = jax.device_put(q_arr, NamedSharding(mesh, P("data", None, None, None)))
+                st_s = jax.device_put(start, row2_sh)
+                pl_s = jax.device_put(place, row2_sh)
+                sr_s = jax.device_put(starts_row, row2_sh)
+                hd_s = jax.device_put(held_row, row2_sh)
+                cases = (
+                    (blocks_paged.replace(pool=jax.device_put(blocks_paged.pool, rep_sh),
+                                          table=jax.device_put(g_tab, row2_sh)),
+                     firsts_paged.replace(pool=jax.device_put(firsts_paged.pool, rep_sh),
+                                          table=jax.device_put(g_tab, row2_sh))),
+                    (blocks_paged.replace(pool=jax.device_put(g_b_pool, row3_sh),
+                                          table=jax.device_put(g_tab, row2_sh), groups=2),
+                     firsts_paged.replace(pool=jax.device_put(g_f_pool, row2_sh),
+                                          table=jax.device_put(g_tab, row2_sh), groups=2)),
+                )
+                for b_s, f_s in cases:
+                    sh_sl, sh_ct = jax.jit(lambda q, b, f, s, p: indexer.apply(
+                        vars_idx, q, b, f, s, p, method=lambda m, *a: decode_slots(spec, *a, m)))(
+                            q_s, b_s, f_s, st_s, pl_s)
+                    sh_bits = jax.jit(lambda q, b, f, p, sr, hd: indexer.apply(
+                        vars_idx, q, b, f, p, sr, hd, method=lambda m, *a: piece_bits(spec, *a, m)))(
+                            q_s, b_s, f_s, pl_s, sr_s, hd_s)
+                    np.testing.assert_array_equal(np.asarray(sh_ct), np.asarray(ref_ct))
+                    np.testing.assert_array_equal(np.asarray(sh_sl), np.asarray(ref_sl))
+                    np.testing.assert_array_equal(np.asarray(sh_bits.words), np.asarray(ref_bits.words))
+
+
+def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity: int, held_row) -> None:
+    """Verify row 19554 (CPU `packed_bits(..., interpret=True)` without assumed GPU) and row 19557 (direct
+    Explicit XLA `_packed_slots_xla` and `_shard_pack`-backed `selected_slot_bits` value + sharding)."""
+    from dew.nn.kernels.packed_bits import packed_bits
+    from dew.nn.sparse_selection import _packed_slots_xla, _packed_xla, selected_slot_bits
+
+    ch_i = jnp.asarray([[[1, 0, 1, 0], [0, 1, 0, 1]]], jnp.int8)
+    ent_i = jnp.pad(jnp.arange(16, dtype=jnp.int32) // 4, (0, 16), constant_values=-1)[None]
+    qd_i = jnp.asarray([[1, 2]], jnp.int32)
+    kd_i = jnp.pad(jnp.asarray([1] * 8 + [2] * 8, jnp.int32), (0, 16))[None]
+    np.testing.assert_array_equal(
+        np.asarray(packed_bits(ch_i, ent_i, documents=(qd_i, kd_i), interpret=True)),
+        np.asarray(_packed_xla(ch_i, ent_i, None, (qd_i, kd_i))),
+    )
+    if len(jax.devices()) < 4:
+        return
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    mesh4 = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "seq"),
+                 axis_types=(AxisType.Explicit, AxisType.Explicit))
+    sl_e = jnp.pad(ref_sl, ((0, 0), (0, 1), (0, 0)))
+    ct_e = jnp.pad(ref_ct, ((0, 0), (0, 1)))
+    qd_e, kd_e = jnp.ones_like(ct_e), held_row.astype(jnp.int32)
+    ref_e = np.asarray(_packed_slots_xla(sl_e, ct_e, capacity, (qd_e, kd_e)))
+    want = NamedSharding(mesh4, P("data", None, "seq"))
+    with jax.set_mesh(mesh4):
+        args_e = (
+            jax.device_put(sl_e, NamedSharding(mesh4, P("data", "seq", None))),
+            jax.device_put(ct_e, NamedSharding(mesh4, P("data", "seq"))),
+            jax.device_put(qd_e, NamedSharding(mesh4, P("data", "seq"))),
+            jax.device_put(kd_e, NamedSharding(mesh4, P("data", None))),
+        )
+        direct_e = jax.jit(lambda s, c, qd, kd: _packed_slots_xla(s, c, capacity, (qd, kd)))(*args_e)
+        got_e = jax.jit(lambda s, c, qd, kd: selected_slot_bits(s, c, capacity, (qd, kd)).words)(*args_e)
+        for arr in (direct_e, got_e):
+            assert arr.sharding.is_equivalent_to(want, 3)
+            np.testing.assert_array_equal(np.asarray(arr), ref_e)
+
+
+def _check_observed_live_chunks_and_explicit_slots(
+    spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
+    ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, capacity: int, held_row,
+) -> None:
+    """Verify rows 19555 (explicit `selection_bounds` dispatched by `selection_margins.margin`), 19556
+    (runtime chunk count with `effects_barrier` + unordered counts), plus 19554/19557."""
+    import collections
+    from collections.abc import Mapping
+
+    from reference_error import assert_within_roundings
+    from selection_margins import bounded_indexer_margins, indexer_margins, margin
+
+    from dew.nn import qsa
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.qsa import decode_slots
+
+    per, kept = spec.indexer_compress_ratio, spec.blocks
+    rows_n, queries_n = place.shape
+
+    def run_decode(m, q, b, f, s, p):
+        return decode_slots(spec, q, b, f, s, p, m)
+
+    (obs_sl, obs_ct), obs_col = indexer.apply(
+        vars_idx, q_arr, blocks_paged, firsts_paged, start, place, method=run_decode, mutable=[SELECTIONS])
+    np.testing.assert_array_equal(np.asarray(obs_ct), np.asarray(ref_ct))
+    np.testing.assert_array_equal(np.asarray(obs_sl), np.asarray(ref_sl))
+    assert "selection" not in obs_col[SELECTIONS]
+    obs_rec = obs_col[SELECTIONS]["selection_bounds"][0]
+    assert isinstance(obs_rec, Mapping)
+    for field in ("kept_min", "rejected_max", "max_score", "zero_gap", "max_agreement"):
+        leaf = obs_rec[field]
+        assert isinstance(leaf, jax.Array) and leaf.shape == (rows_n, queries_n), (field, leaf)
+    got_margin = bounded_indexer_margins(
+        obs_rec["kept_min"], obs_rec["rejected_max"], obs_rec["max_score"],
+        obs_rec["zero_gap"], obs_rec["max_agreement"])
+    ref_margin = indexer_margins(
+        np.asarray(ref_sc, np.float64), np.asarray(ref_agr, np.float64), np.asarray(ref_comp, bool), kept)
+    np.testing.assert_array_equal(np.isinf(got_margin), np.isinf(ref_margin))
+    finite = np.isfinite(ref_margin)
+    if np.any(finite):
+        assert_within_roundings(jnp.asarray(got_margin[finite]), jnp.asarray(ref_margin[finite]),
+                                roundings=4, dtype=jnp.float32)
+    got_s = margin({"mixer": {"index_topk": kept}}, obs_col, "qsa_decode_bounds")
+    ref_s = margin({"mixer": {"index_topk": kept}}, ref_col, "qsa_ref_raw")
+    assert_within_roundings(jnp.asarray([got_s]), jnp.asarray([ref_s]), roundings=4, dtype=jnp.float32)
+
+    seen_offsets: list[int] = []
+    orig_scores = qsa._scores
+
+    def traced_scores(*args, **kwargs):
+        jax.debug.callback(lambda off: seen_offsets.append(int(off)), kwargs.get("offset", 0))
+        return orig_scores(*args, **kwargs)
+
+    qsa._scores = traced_scores
+    try:
+        for live_hi, expected_offs in ((40, [0]), (150, [0, 128])):
+            seen_offsets.clear()
+            p_cur = jnp.asarray([[20 * per, 18 * per, -1], [live_hi * per, 25 * per, 10 * per]], jnp.int32)
+            out_sl, _ = jax.jit(lambda q_, p_: indexer.apply(
+                vars_idx, q_, blocks_paged, None, jnp.zeros_like(p_), p_, method=run_decode))(q_arr, p_cur)
+            jax.block_until_ready(out_sl)
+            jax.effects_barrier()
+            assert collections.Counter(seen_offsets) == collections.Counter(expected_offs), (
+                live_hi, seen_offsets)
+    finally:
+        qsa._scores = orig_scores
+    _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity, held_row)
+
+
+def _expand_chosen_ref(chosen, firsts, start, place, *, per: int, kept: int, total: int):
+    """Expand reference boolean window mask `chosen` `[B, Q, total]` to `(slots, count)`."""
+    rows_n, queries_n = place.shape
+    ch = chosen.reshape(-1, total)
+    ff = jnp.repeat(firsts, queries_n, axis=0)
+    sr, pr = start.reshape(-1), place.reshape(-1)
+    rows_i = jnp.arange(ch.shape[0])[:, None]
+    ord_i = jnp.where(ch, jnp.cumsum(ch, axis=1, dtype=jnp.int32) - 1, kept)
+    taken = jnp.zeros((ch.shape[0], kept), jnp.int32).at[rows_i, ord_i].set(ff, mode="drop")
+    win_n = jnp.sum(ch, axis=1, dtype=jnp.int32)[:, None] * per
+    pref = (sr + (pr - sr + 1) // per * per)[:, None]
+    held_n = win_n + jnp.where(pr[:, None] >= 0, pr[:, None] + 1 - pref, 0)
+    at_i = jnp.arange(kept * per + per - 1, dtype=jnp.int32)
+    sl = jnp.where(at_i < win_n, taken[:, jnp.minimum(at_i // per, kept - 1)] + at_i % per,
+                   jnp.where(at_i < held_n, pref + at_i - win_n, 0))
+    return sl.reshape(rows_n, queries_n, -1), held_n[:, 0].reshape(rows_n, queries_n)
+
+
+@COMPILES_ON_CPU
+def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_table_buffer():
+    """Rows 19417, 19335, 19554-19557: chunked live-bounded paged QSA selection (`decode_slots` and
+    `piece_bits`) carries `PagedEntries` page ownership and per-row live spans through ranking in both
+    unobserved and `mutable=[SELECTIONS]` modes (row 19555), executes only live chunks (verified via runtime
+    offset trace at short vs medium live cursor on a 512-window table, row 19556), handles recycled foreign
+    pages and cross-chunk equal-score ties bit-for-bit identically to full-table ranking, shares Explicit
+    `(data, seq)` sharding with `selected_bits` (row 19557), and compiles `sm103` `indexer_scores`,
+    `packed_slot_bits`, and residency-scaled `packed_bits` (row 19554) with zero spills."""
+    from collections.abc import Mapping
+
+    from dew.nn.attention_masks import KeyBits
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.qsa import QSA, QSAIndexer, _scores, decode_slots, piece_bits
+    from dew.nn.sparse_selection import selected_bits, top_k_keys
+
+    rng = np.random.default_rng(19417)
+    per, page_size, columns, total = 4, 6, 214, 214 * 6 // 4  # 321 windows > chunk 128
+    kept, heads, width, rows_n, queries_n = 16, 2, 16, 2, 3
+    spec = QSA(heads, width, kept * per, per)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    closing = np.arange(total, dtype=np.int32) * per + per - 1
+    col_of, off_of = closing // page_size, (closing % page_size) // per
+    order = rng.permutation(rows_n * columns + 12).astype(np.int32)
+    table = order[:rows_n * columns].reshape(rows_n, columns)
+    live = np.array([10, 210], np.int32)  # row 0 < kept, row 1 spans 2 chunks (chunk 2 untouched)
+
+    keys_pool = rng.normal(size=(len(order), 2, width)).astype(np.float32)
+    keys_pool[table[1, col_of[135]], off_of[135]] = keys_pool[table[1, col_of[5]], off_of[5]]
+    unheld = np.arange(columns) > col_of[live - 1][:, None]
+    foreign = np.concatenate([order[rows_n * columns:], table[unheld]])
+    keys_pool[foreign] = 4096.0
+    firsts_pool = np.full((len(order), 2), -1, np.int32)
+    for r in range(rows_n):
+        for g in range(live[r]):
+            firsts_pool[table[r, col_of[g]], off_of[g]] = g * per
+    firsts_pool[table[1, col_of[20]], off_of[20]] = 999 * per
+    firsts_pool[foreign] = 777 * per
+
+    q_arr = jnp.asarray(rng.normal(size=(rows_n, queries_n, heads, width)), jnp.bfloat16)
+    place = jnp.asarray([[live[0] * per - 1, live[0] * per, -1],
+                         [live[1] * per - 1, 140 * per + 2, 200 * per + 1]], jnp.int32)
+    start = jnp.asarray([[0, 0, 0], [0, 4 * per, 0]], jnp.int32)
+    blocks_paged = PagedEntries(jnp.asarray(keys_pool, jnp.bfloat16), jnp.asarray(table), per, page_size)
+    firsts_paged = PagedEntries(jnp.asarray(firsts_pool), jnp.asarray(table), per, page_size)
+    owned_dense = firsts_paged.slice_owned(0, total, jnp.asarray(live))
+    vars_idx = indexer.init(jax.random.key(0), jnp.zeros((1, 1, width), jnp.bfloat16),
+                            method=lambda m, x: m.pooled(m(x)[1]))
+
+    def ref_full_table(m, q, b, f, s, p):
+        from dew.nn.mla import sow_selection
+
+        live_r = (jnp.max(p, axis=1) + 1) // per
+        sc, agr = _scores(spec, q, b, m, live=live_r)
+        first = f[:, None, :]
+        opened = first - s[..., None]
+        comp = ((p >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % per == 0)
+                & (first + per <= p[..., None] + 1))
+        sow_selection(m, sc, agr, comp, kept)
+        return top_k_keys(sc, comp, kept), sc, agr, comp
+
+    def run_decode(m, q, b, f, s, p):
+        return decode_slots(spec, q, b, f, s, p, m)
+
+    (ref_chosen, ref_sc, ref_agr, ref_comp), ref_col = indexer.apply(
+        vars_idx, q_arr, blocks_paged, owned_dense, start, place,
+        method=ref_full_table, mutable=[SELECTIONS])
+    ref_sl, ref_ct = _expand_chosen_ref(ref_chosen, owned_dense, start, place, per=per, kept=kept,
+                                        total=total)
+    for f_arg in (firsts_paged, owned_dense):
+        got_sl, got_ct = indexer.apply(vars_idx, q_arr, blocks_paged, f_arg, start, place, method=run_decode)
+        np.testing.assert_array_equal(np.asarray(got_ct), np.asarray(ref_ct))
+        np.testing.assert_array_equal(np.asarray(got_sl), np.asarray(ref_sl))
+
+    single_dense = jnp.broadcast_to(jnp.arange(total, dtype=jnp.int32) * per, (rows_n, total))
+    short_place = jnp.asarray([[8 * per + 1, 5 * per, -1], [12 * per + 2, 10 * per, 3 * per]], jnp.int32)
+    for p_case, s_case in ((place, start), (short_place, jnp.zeros_like(short_place))):
+        r_ch, *_ = indexer.apply(vars_idx, q_arr, blocks_paged, single_dense, s_case, p_case,
+                                 method=ref_full_table)
+        r_sl, r_ct = _expand_chosen_ref(r_ch, single_dense, s_case, p_case, per=per, kept=kept, total=total)
+        g_sl, g_ct = indexer.apply(vars_idx, q_arr, blocks_paged, None, s_case, p_case, method=run_decode)
+        np.testing.assert_array_equal(np.asarray(g_ct), np.asarray(r_ct))
+        np.testing.assert_array_equal(np.asarray(g_sl), np.asarray(r_sl))
+
+    capacity = total * per
+    starts_row = jnp.zeros((rows_n, capacity), jnp.int32)
+    held_row = jnp.arange(capacity)[None, :] < (live * per + 2)[:, None]
+    got_bits, obs_pcol = indexer.apply(
+        vars_idx, q_arr, blocks_paged, firsts_paged, place, starts_row, held_row,
+        method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
+    assert isinstance(got_bits, KeyBits) and "selection" not in obs_pcol[SELECTIONS]
+    p_rec = obs_pcol[SELECTIONS]["selection_bounds"][0]
+    assert isinstance(p_rec, Mapping)
+    p_kept = p_rec["kept_min"]
+    assert isinstance(p_kept, jax.Array) and p_kept.shape == (rows_n, queries_n)
+    ref_p_chosen, *_ = indexer.apply(vars_idx, q_arr, blocks_paged, owned_dense, jnp.zeros_like(place),
+                                     place, method=ref_full_table)
+    key_idx = jnp.arange(capacity, dtype=jnp.int32)[None]
+    groups = jnp.where(held_row, (starts_row + (key_idx - starts_row) // per * per) // per, -1)
+    prefix = (jnp.maximum(place, 0) + 1) // per * per
+    runs = jnp.where((place >= 0)[..., None], jnp.stack((prefix, jnp.maximum(place + 1, prefix)), -1), 0)
+    ref_bits = selected_bits(ref_p_chosen, groups, runs, (jnp.ones_like(place), held_row.astype(jnp.int32)))
+    np.testing.assert_array_equal(np.asarray(got_bits.words), np.asarray(ref_bits.words))
+    _check_observed_live_chunks_and_explicit_slots(
+        spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
+        ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, capacity, held_row)
+    _check_row_sharded_and_fp64_paged_qsa(
+        spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
+        ref_sl, ref_ct, starts_row, held_row, ref_bits)
+    _check_sm103_chunked_qsa_compile()

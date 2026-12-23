@@ -18,4 +18,3 @@ def patch_convolution(tower: TowerBase) -> tuple[int, ...]:
 
 
 PATCH_SHAPES = {PATCH_CONVOLUTION: patch_convolution}
-

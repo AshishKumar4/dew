@@ -313,13 +313,19 @@ class KPoolSparseAttention(MultiHeadLatentAttention):
         hit = (origin.value >= 0) & active if prediction_phase == "draft" else jnp.zeros((batch,), bool)
         width = saved.value.shape[-1]
         frozen = jnp.broadcast_to(saved.value[:, None], (batch, length, width))
+
+        def selected(indexer) -> jax.Array:
+            """The call's selection, as wide as the cache keeps one: over fewer slots than the cache's
+            (`kv_cache.reaching`) it may hold fewer pools, the rest empty slots."""
+            tokens = indexer.select_indices(x, q_resid, index_keys, keep)
+            return jnp.pad(tokens, ((0, 0), (0, 0), (0, width - tokens.shape[-1])), constant_values=-1)
         if prediction_phase == "draft":
             indices = nn.cond(
                 jnp.all(hit | ~active), lambda module: frozen,
-                lambda module: module.indexer.select_indices(x, q_resid, index_keys, keep), self)
+                lambda module: selected(module.indexer), self)
             indices = jnp.where(hit[:, None, None], frozen, indices)
         else:
-            indices = self.indexer.select_indices(x, q_resid, index_keys, keep)
+            indices = selected(self.indexer)
         if prediction_phase == "ordinary":
             kept(origin, jnp.where(active, -1, origin.value), SELECTED_AT, positioned=True)
         else:
@@ -376,6 +382,7 @@ class KPoolSparseAttentionMixer(MixerBase):
     residuals = ATTENTION_CONTEXT_RESIDUALS
     reads_phase = True
     shares_prediction_index = True
+    works_by_slot = True
 
     def fork_refusal(self) -> str | None:
         """Why the layer reads no forks (`MixerBase.fork_refusal`): its indexer scores pools of

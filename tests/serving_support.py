@@ -1,10 +1,11 @@
 """Check 1 of a server's draws against a full forward of its decoder, shared by the serving tests."""
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
 import itertools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import cache_roundings
 import jax
@@ -16,6 +17,7 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 from dew._hashing import array_fingerprint
 from dew.batch import Variables
 from dew.inference.serving import Server
+from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
 from dew.nn.inputs import ModelInputs
 from dew.nn.kv_cache import KVCache
@@ -41,6 +43,22 @@ class Served:
     def conditioned(self, row: np.ndarray) -> dict[str, np.ndarray]:
         """The request's conditioning in the draw of `row`, empty where it has none."""
         return {} if self.conditioning is None else dict(self.conditioning(row))
+
+
+@contextlib.contextmanager
+def projections_priced() -> Iterator[list]:
+    """The context each projection called within the block is priced in (`options.price_context`), in turn."""
+    from dew.nn.kernels import options
+
+    priced: list = []
+
+    def watched(call, args, kwargs, context):
+        if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
+            priced.append(options.price_context())
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(watched):
+        yield priced
 
 
 def assert_same_draws(served, alone) -> None:
@@ -462,3 +480,20 @@ def assert_served_through_its_cache_as_exact(task: TextGeneration, requests: Seq
     assert_as_exact(served, reference, draw, label, seeds=seeds, followed=followed)
 
 
+def admission_bytes(server, rows: int, width: int, fields: tuple[str, ...] = (), *, alone: bool = False
+                    ) -> int:
+    """The bytes the program that admits `rows` prompts of `width` tokens carrying `fields` to `server` holds
+    and places, as its compile states them (a prefill mesh's, where it has one); `alone`, the one that runs
+    them and no iteration after."""
+    from dew.inference.serving_kernel import AdmittedSize
+
+    size = AdmittedSize(rows, server._piece([(0, width, server.rows.chunk or 0)]), fields, alone=alone)
+    placed = server._terms(size)[0]
+    assert placed is not None
+    return sum(placed)
+
+
+def paged_rows(server: Server) -> PagedRows:
+    """The host side of `server`'s rows, which lie in pages."""
+    assert isinstance(server.rows, PagedRows)
+    return server.rows

@@ -502,6 +502,36 @@ def test_a_lookup_table_kept_on_the_host_serves_as_one_on_the_device_its_touched
     assert any(not np.array_equal(new, old) for new, old in zip(after, before, strict=True))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_mesh_keeps_a_lookup_table_in_host_memory_as_its_server_does():
+    """A server that prefills on a mesh of its own over a decoder whose n-gram table lies in host memory: the
+    copy of the weights there keeps the table in host memory too (it lay in that mesh's device memory whole),
+    after a reload as before, and each request draws what it draws over a table on the device."""
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.host_memory import on_host
+    from dew.training import MeshSpec
+
+    model, variables, hosted, tables = looked_up_model("engram")
+    greedy = Sampling(temperature=0.0)
+    lone = TextGeneration(model, variables, sampling=greedy)
+    server = Server.from_task(TextGeneration(model, hosted, sampling=greedy), slots=2, capacity=32,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    prompts = [np.arange(1, 8, dtype=np.int32) % VOCAB, np.arange(3, 12, dtype=np.int32) % VOCAB]
+    for reloads in range(2):
+        assert server._apart is not None
+        kept = [leaf for leaf in jax.tree.leaves(server._apart.variables) if on_host(leaf)]
+        assert len(kept) == len(tables)
+        tickets = [server.submit(prompt, 8, key=key) for key, prompt in enumerate(prompts)]
+        server.run()
+        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+            np.testing.assert_array_equal(np.asarray(ticket.result().tokens),
+                                          np.asarray(lone(prompt[None], 8, key=key).tokens))
+        if not reloads:
+            server.reload(variables)
+
+
+
 @COMPILES_ON_CPU
 def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_memory():
     """The rows of a 65536-row table in host memory (`host_memory.rows_at`), compiled by XLA for a B300: the

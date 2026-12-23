@@ -475,12 +475,6 @@ def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:
     return session.own(session.standing(name, tests), sites(name))
 
 
-def durations_record(path: Path = invocation.DURATIONS) -> dict[str, float]:
-    """The durations record (`invocation.DURATIONS`, or the one at `path`): each test's node id and its cost
-    (`session.cost`)."""
-    return session.costs(path)
-
-
 def members(name: str, split: str, reading: Reading | None = None, *, evenly: bool = False) -> list[str]:
     """The node ids split.py cuts into group `split` ("G/N") of test file `name`'s recorded tests but its
     sites' (`own_tests`), once a reading (`Reading.cut`): as the task's groups are cut, by their record's
@@ -1101,12 +1095,19 @@ def sealed(python: str, run: Run, names: Mapping[str, str]) -> None:
 
 
 def kept_evidence(python: str, run: Run, began: Mapping[str, str], token: str, until: float | None) -> None:
-    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`). Its parts are
-    its `place`'s, whose lookups weigh them: by a map task's own split, every judge would read as run on other
-    inputs than it."""
+    """Keep red run `run`'s evidence by each epoch it begins (`began`, by class, `revokers`), and take back
+    what `sealed` left for the node's agent where it is kept. Its parts are its `place`'s, whose lookups weigh
+    them: by a map task's own split, every judge would read as run on other inputs than it."""
     for each, name in began.items():
-        if name != UNREAD and run.evidence is not None:
-            written(red_key(python, run.place, each, name), token, run.evidence, until=until)
+        if name == UNREAD or run.evidence is None:
+            continue
+        key = red_key(python, run.place, each, name)
+        if written(key, token, run.evidence, until=until) and (left := records.spooled(key)) is not None:
+            try:
+                left.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"run_keys: {left} stays for the node's agent, which writes it again: {error}",
+                      file=sys.stderr)
 
 
 def epoch_ran_in(python: str, row_name: str, held: str, common: str, token: str,

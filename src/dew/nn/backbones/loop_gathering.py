@@ -30,7 +30,7 @@ from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, kept_axes, logical
 from .. import programs
 from ..cross_pass import MERGE_PREFIX
 from ..moe import pass_weighed
-from ..pass_rules import residual_reads
+from ..pass_rules import read_scope, residual_reads
 from ..protocols import COPIES, GATHERED_COPY, Looped, LoopGathering
 from ..sharding import (
     RESIDUAL,
@@ -129,9 +129,7 @@ def _read_leaf(loop: Loop, own: str) -> bool:
     """Whether the decoder's own subtree `own` is a residual read's (`read_modules`: `loop_read_<layer>`,
     `loop_shift`, the core read, the keys of its reads' sources and its bridge) or a message's
     (`message_modules`)."""
-    return (residual_reads(loop) is not None or loop.messages is not None) and (
-        own.startswith("loop_read_") or own in ("loop_shift", "loop_step_gate", "loop_memory", "loop_keys",
-                                                "loop_core_read", "loop_core_keys", "loop_bridge"))
+    return (residual_reads(loop) is not None or loop.messages is not None) and read_scope(own)
 
 
 def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:

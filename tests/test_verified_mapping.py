@@ -36,6 +36,8 @@ on logits of magnitude 0.59.
 """
 
 
+import json
+
 import pytest
 from interop_support import tiny_config
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -61,17 +63,24 @@ SEED_OSS = {"architectures": ["SeedOssForCausalLM"], "attention_bias": True, "at
 """ByteDance-Seed/Seed-OSS-36B-Instruct's config.json."""
 
 
-def test_a_deep_release_verifies_at_its_probes_cut_depth_as_at_its_own():
+def test_a_deep_release_verifies_at_its_probes_cut_depth_as_at_its_own(tmp_path):
     """Seed-OSS-36B's release, 64 identical layers, probes as its first two (`verify.shallow`) at its
     probe's widths, and verifies as Qwen2's convention there as at full depth: the probe holds the
     candidate's float64 logits to the source's float64 twin's within the source's own float32 rounding
     (`verify.logits_mapped`), which a computation of the same function meets at any depth and width,
     where a fixed rounding per layer measured on narrow fixtures refused it at two layers. The load's
-    route reads it so (`source_route`), before any weight downloads."""
+    route reads it so (`source_route`), before any weight downloads, and so refuses an extension over a
+    layer or a head the release lacks: this directory holds no weights for a load to go on to."""
+    from dew.interop import Pretrained
     from dew.interop.routes import VerifiedRoute, source_route
+    from dew.nn.dex import DifferentialExtension
 
     route = source_route(SEED_OSS)
     assert isinstance(route, VerifiedRoute) and route.verified.family == "qwen2"
+    (tmp_path / "config.json").write_text(json.dumps(SEED_OSS))
+    for layer, head, refusal in ((63, 79, FileNotFoundError), (64, 0, ValueError), (0, 80, ValueError)):
+        with pytest.raises(refusal):
+            Pretrained.load(tmp_path, dex=DifferentialExtension(((layer, (head,)),)))
 
 
 def _registered(kind: str, **fields) -> dict:

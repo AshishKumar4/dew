@@ -15,6 +15,7 @@ always part."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, Protocol, Self, runtime_checkable
 
@@ -50,20 +51,28 @@ class StackedLeaf(Protocol):
     bank's experts, a table's shards), whose reader takes the slices an adapter trains whole from `kept`:
     None where none does. The slices' own leaf is declared over `slice_axes`, as its reader reads them: an
     expert bank's a batch of matrices no mesh axis splits (`groups`), which its dispatch reads each device
-    whole; a table's the table's own (`vocab` rows), which an optimizer steps and a gathered region reads
-    as a lookup's table (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
+    whole; a table's laid as a table of their `count` shards is (`vocab` rows: on the shards where several,
+    on one shard's rows where one), which an optimizer steps and a gathered region reads as a lookup's table
+    (`dew.optim`, `sharding.looked_up`). None where the leaf declares no axes."""
 
-    def stacked(self) -> jax.Array | formats.NvFp4 | Layered: ...
+    def stacked(self) -> jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered: ...
 
-    def slice_axes(self) -> LogicalAxes | None: ...
+    def slice_axes(self, count: int) -> LogicalAxes | None: ...
 
     def kept(self) -> Kept | None: ...
 
 
-class AdaptedBank(StackedLeaf, Protocol):
-    """An expert bank as its layer's dispatch reads what an adapter adds to it (`moe.ExpertLinear`): its
-    update (`low_rank`), the experts it trains whole (`StackedLeaf`) and the adapters a call's rows run under
-    (`variants`)."""
+@runtime_checkable
+class ExpertBank(StackedLeaf, Protocol):
+    """A bank of one matrix an expert (`moe.ExpertLinear`), `[num_experts, in_features, features]` over its
+    `kernel_axes`, as an adapter binds to it (`dew.lora`) and its layer's dispatch reads what the adapter adds
+    (`BankReads`): its update (`low_rank`), each row's own adapter's over a set (`variants`), None where none
+    does, and the experts it trains whole (`StackedLeaf`)."""
+
+    num_experts: int
+    in_features: int
+    features: int
+    kernel_axes: LogicalAxes | None
 
     def low_rank(self) -> LowRank | None: ...
 
@@ -142,6 +151,22 @@ class KeptSite:
 
         return self._each(alone, banks, matrices)
 
+    def variant_banks(self, banks: Sequence, matrices: Sequence[jax.Array], own: int, variant: int) -> tuple:
+        """Each projection's bank (of the caller's `own` groups' experts) as an adapter set's `variant` holds
+        it: the rows of the experts that adapter trains its own matrices, in its bank's dtype, the bank's
+        every other row, each adapter's bank whole as a merge of it alone writes it."""
+        def held(bank, trained: tuple[int, ...], values: jax.Array | None):
+            if isinstance(bank, Layered):
+                bank = jax.tree.map(lambda stack: stack[bank.layer], bank.stack)
+            mine = [index for index, group in enumerate(trained) if group % self.variants == variant]
+            if values is None or not mine:
+                return bank
+            # An exchange's device sets the rows of the experts it owns: another's, before or past them, drop.
+            local, here = Groups(tuple(trained[index] for index in mine), self.count).local(own)
+            return with_slices(bank, jnp.where(here, local // self.variants, own), values[np.asarray(mine)])
+
+        return self._each(held, banks, matrices)
+
     def _each(self, made: Callable, banks: Sequence, matrices: Sequence[jax.Array]) -> tuple:
         """`made` of each projection's bank, its trained experts and their matrices (None where it trains
         none), each of `matrices` its next such projection's."""
@@ -203,6 +228,36 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
         out, observed = through(_rows_at(tokens, run.order, at), run.sizes, ids[run.order], held)
         return _scattered(out, at) if isinstance(tokens, formats.MxFp8) else out, observed
 
+    if kept.variants > 1 and any(_scaled_whole(bank.stack if isinstance(bank, Layered) else bank)
+                                 for bank in banks):
+        # A recipe scaling a bank and its rows as one tensor each (`_scaled_whole`): each adapter's rows run
+        # by its own bank, its experts' matrices in their places, under that bank's scale and its rows' own,
+        # as it serves alone (row 19395: the bank's run and the kept experts' each took a scale of its own,
+        # every adapter's rows the same).
+        def run(variant: int) -> tuple:
+            # A variant's rows, counted as the dispatch counts its groups, every other variant's empty.
+            others = Groups(tuple(group for group in range(kept.count) if group % kept.variants != variant),
+                            kept.count)
+            return projected(others.parted(sizes, ids.shape[0])[0], plain,
+                             (*kept.variant_banks(banks, matrices, own, variant), *rest))
+
+        def added(variant: int, held: tuple) -> tuple:
+            out, observed = run(variant)
+            return held[0] + out, tuple(map(jnp.maximum, held[1], observed))
+
+        # Only a variant some of this call's rows route to runs (a request's adapter alone, not every adapter
+        # the set loads), by the call's own rows; where its products take their rows' current scales over the
+        # axes splitting them (`projections.stated_row_axes`), by every member's, so each member reaches the
+        # same products' collectives.
+        routed = (sizes.reshape(-1, kept.variants) > 0).any(0)
+        if axes := projections.stated_row_axes():
+            routed = jax.lax.pmax(routed.astype(jnp.int32), axes) > 0
+        held = jax.tree.map(lambda shape: jnp.zeros(shape.shape, shape.dtype), jax.eval_shape(lambda: run(0)))
+        for variant in range(kept.variants):
+            held = jax.lax.cond(routed[variant], functools.partial(added, variant), lambda held: held, held)
+        out, observed = held
+        return _scattered(out, slots) if isinstance(slots, Combined) else out, observed
+
     scales, factors = rest[:sum(project.delayed)], iter(rest[sum(project.delayed):])
     updates = [None if site is None else site.bound(factors) for site in project.updates]
     among = [None if update is None else update.among(kept.groups, own) for update in updates]
@@ -241,7 +296,7 @@ def stated_updates(sites: tuple[LowRankSite | None, ...]) -> tuple[LowRankSite |
     return sites if any(site is not None for site in sites) else ()
 
 
-def _scaled_whole(matrix: jax.Array | formats.NvFp4) -> bool:
+def _scaled_whole(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool:
     """Whether the run's recipe takes experts of `matrix`'s widths under one scale a tensor
     (`projections.Recipe.tensor_scaled`: NVFP4's), which every expert's values and every row's share."""
     held = recipe_role()
@@ -249,14 +304,14 @@ def _scaled_whole(matrix: jax.Array | formats.NvFp4) -> bool:
             and recipe_takes_experts(matrix))
 
 
-def _bank_variants(banks: Iterable[AdaptedBank]) -> Variants | None:
+def _bank_variants(banks: Iterable[ExpertBank]) -> Variants | None:
     """The adapters a layer's rows run under, of an adapter set over any of its `banks`; None for none."""
     return next((found for bank in banks if (found := bank.variants()) is not None), None)
 
 
 @dataclasses.dataclass(frozen=True)
 class BankReads:
-    """What an expert layer's dispatch reads of its banks (`AdaptedBank`, its projections in order) past
+    """What an expert layer's dispatch reads of its banks (`ExpertBank`, its projections in order) past
     their kernels, `ExpertMLP`'s and `value_experts.RoutedValues`' one wiring of them: the `kernels` as it
     reads them (`_kept_apart`), each bank's adapter update (`ExpertLinear.low_rank`), the experts an adapter
     trains whole that run apart (`ExpertLinear.kept`) over their axes (`ExpertLinear.slice_axes`), and the
@@ -270,13 +325,15 @@ class BankReads:
     count: int
 
     @classmethod
-    def of(cls, banks: Sequence[AdaptedBank], kernels: tuple, count: int) -> Self:
+    def of(cls, banks: Sequence[ExpertBank], kernels: tuple, count: int) -> Self:
         """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
         updates = tuple(bank.low_rank() for bank in banks)
         variants = _bank_variants(banks)
         kernels, kept = _kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,
                                    1 if variants is None else variants.count)
-        return cls(kernels, updates, kept, tuple(bank.slice_axes() for bank in banks), variants, count)
+        axes = tuple(bank.slice_axes(0 if own is None else len(own.indices))
+                     for bank, own in zip(banks, kept, strict=True))
+        return cls(kernels, updates, kept, axes, variants, count)
 
     @property
     def each(self) -> int:
@@ -307,5 +364,5 @@ class BankReads:
                   if own is not None))
 
 
-__all__ = ["AdaptedBank", "BankReads", "KeepsExperts", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
+__all__ = ["BankReads", "ExpertBank", "KeepsExperts", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
            "stated_updates", "with_slices"]

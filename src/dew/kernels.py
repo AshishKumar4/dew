@@ -42,7 +42,7 @@ class Kernels:
     attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
     blockwise_fp8: Literal['mosaic', 'xla'] | None = None
     decode: Literal['cudnn', 'reference', 'template', 'xla'] | None = None
-    delta_decode: Literal['fused', 'step', 'xla'] | None = None
+    delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None
     gate_up: Literal['apart', 'joined'] | None = None
@@ -52,12 +52,12 @@ class Kernels:
     gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'vector', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'rime', 'vector', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
-    memory_blend: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    memory_blend: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
     mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
@@ -69,16 +69,16 @@ class Kernels:
     paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
     prologue_pullback: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     qkv: Literal['apart', 'joined'] | None = None
-    rms_norm: Literal['pallas', 'xla'] | None = None
-    routed_sum: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    router: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    rms_norm: Literal['pallas', 'rime', 'xla'] | None = None
+    routed_sum: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    router: Literal['fused', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
-    short_conv: Literal['mosaic_gpu', 'xla'] | None = None
-    sinkhorn: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    short_conv: Literal['mosaic_gpu', 'rime', 'xla'] | None = None
+    sinkhorn: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['template', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
-    swiglu: Literal['pallas', 'xla'] | None = None
+    swiglu: Literal['pallas', 'rime', 'xla'] | None = None
     syrk: Literal['mosaic', 'xla'] | None = None
     top_k: Literal['mosaic', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
