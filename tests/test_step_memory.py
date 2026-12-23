@@ -1,9 +1,9 @@
 """The ordering rule's guard over every case of `step_memory.cases()`: what a device holds at the trainer
 step's peak grows from one block to three by no more than the forward saves and the added blocks' gradients
-in the dtype the update reads them (`step_memory.holds`). Every case runs with the trainer's narrow copies, as a run takes them;
-a step without them is guarded at depth by tests/test_layer_boundary.py's own case (every mixer whose case
-here went red did so with the copies and without them alike, the choice the trainer's and no mixer's). CI
-cuts its cases among tasks by their recorded seconds, as any file's."""
+in the dtype the update reads them (`step_memory.holds`). Every case runs with the trainer's narrow copies,
+as a run takes them; a step without them is guarded at depth by tests/test_layer_boundary.py's own case
+(every mixer whose case here went red did so with the copies and without them alike, the choice the
+trainer's and no mixer's). CI cuts its cases among tasks by their recorded seconds, as any file's."""
 
 import pytest
 from step_memory import cases, holds
