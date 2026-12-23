@@ -529,7 +529,7 @@ class Statement:
             try:
                 return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
             except Unestablished as unstated:
-                _log.debug("a protected span keys by its identity alone: %s", unstated)
+                _log.debug("a protected span keys by its identity alone: %s", str(unstated))
                 records.record_span("identified")
                 return object()
         return self
@@ -719,7 +719,7 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
         stated(statics, "a protected span's statics")
         held = copy.deepcopy(statics)
     except (Unestablished, TypeError, copy.Error) as unheld:
-        _log.debug("a protected span's statics no statement holds: its statement left out: %s", unheld)
+        _log.debug("a protected span's statics no statement holds: its statement left out: %s", str(unheld))
         records.record_span("undeclared")
         return undeclared
     return dataclasses.replace(kind, statics=held)
@@ -1485,7 +1485,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
     try:
         statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
     except Unestablished as unstated:
-        _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
+        _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
         records.record_span("unkeyed")
         return None
     # Whether a block around it collects what its trace selects or prices, never which collection: a held

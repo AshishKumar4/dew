@@ -127,7 +127,7 @@ def _revalidated(directory: str) -> None:
         try:
             os.close(os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY))
         except OSError as unopened:
-            _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor, unopened)
+            _log.debug("the shared directory's ancestor %s is not revalidated: %s", ancestor, str(unopened))
 
 
 def agreed[T](phase: str, operation: Callable[[], T]) -> T:

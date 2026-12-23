@@ -527,7 +527,7 @@ def _profile_from_metadata(
             if restored.sku == cost.sku_for_device(kind, pinned_only=True):
                 base_profile = restored
         except (ValueError, TypeError) as err:
-            _log.debug("ignoring unreadable silicon_profile metadata on %s (%s)", kind, err)
+            _log.debug("ignoring unreadable silicon_profile metadata on %s (%s)", kind, str(err))
     raw_clk = metadata.get("sm_clock_after_mhz")
     if isinstance(raw_clk, (int, float)) and not isinstance(raw_clk, bool) and raw_clk > 0:
         return cost.validated_silicon_profile(kind, sm_clock_mhz=float(raw_clk), base=base_profile)
@@ -599,7 +599,7 @@ def _nvml() -> ctypes.CDLL | None:
     try:
         nvml = ctypes.CDLL("libnvidia-ml.so.1")
     except OSError as error:
-        _log.debug("no NVML library loads here (%s): its measurements record no SM clock", error)
+        _log.debug("no NVML library loads here (%s): its measurements record no SM clock", str(error))
         return None
     if status := nvml.nvmlInit_v2():
         _log.info("NVML starts none here (status %d): its measurements record no SM clock", status)
@@ -623,7 +623,7 @@ def _clock_reader(device, *, nvml=None,
     try:
         place = resolve(device.local_hardware_id)
     except RuntimeError as error:
-        _log.info("no PCI bus of %s (%s): its measurements record no SM clock", device, error)
+        _log.info("no PCI bus of %s (%s): its measurements record no SM clock", device, str(error))
         return None
     if place is None:
         return None
@@ -679,7 +679,7 @@ def _entrywise_combine(equation: jcore.JaxprEqn) -> bool:
         try:
             flat, _, _ = programs.flattened(body, _open_for_pricing)
         except emission.Unpriced as error:
-            _log.debug("unpriced combine platform choice (%s)", error)
+            _log.debug("unpriced combine platform choice (%s)", str(error))
             return False
         for inner in flat.eqns:
             if any(jcore.jaxprs_in_params(inner.params)):
@@ -765,7 +765,7 @@ def _flattened_live(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr | None:
     try:
         flat, _, _ = programs.flattened(jaxpr, _open_for_pricing)
     except emission.Unpriced as error:
-        _log.debug("unpriced XLA platform choice (%s)", error)
+        _log.debug("unpriced XLA platform choice (%s)", str(error))
         return None
     return flat.replace(eqns=programs.live(flat.eqns, flat.outvars))
 
@@ -845,7 +845,7 @@ def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _P
         flat = _flattened_live(traced)
         found = None if flat is None else emission.launched_kernels(flat)
     except ValueError as error:
-        _log.info("no price of %s (%s): its sweep ranks no config", timed, error)
+        _log.info("no price of %s (%s): its sweep ranks no config", timed, str(error))
         return None
     if flat is None or not found:
         return None
@@ -1442,7 +1442,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     except CuptiHeld as error:
         # The session's profiler held: the configs read before it kept, the batch it held marked (`measure`),
         # the reserve's never compiled.
-        _log.info("%s's sweep stopped at a held profiler (%s): %d configs read", type(op).__name__, error,
+        _log.info("%s's sweep stopped at a held profiler (%s): %d configs read",
+                  type(op).__name__, str(error),
                   len(read))
     evidence = {} if admission is None else admission.programs
     cal_code = _calibration_code(op)

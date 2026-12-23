@@ -108,6 +108,11 @@ Scope is per rule, because the rules are not all about the same thing:
 - SLOP036 (tools/lint_owned.py): no module of `src/<package>` parses JAX's
   checkpoint names by their "checkpoint_name/" prefix; JAX's own
   `checkpoint_names` reads them.
+- SLOP037 (tools/lint_logged.py) is about every file: no logging call takes an
+  exception itself as an argument, or its traceback (`exc_info`, a logger's
+  `exception`), only their text (`str(error)`, `traceback_text(error)`): the
+  record holds every caller's frame as long as a handler keeps the record, and
+  a server dropped meanwhile stays whole.
 - SLOP029 is about `tests`: no test's every assertion is that a process
   failed, read from its exit status alone (a `returncode`, `subprocess.call`
   or `os.system` unequal to 0, equal to 1, an uncaught error's, or tested for
@@ -165,6 +170,7 @@ from pathlib import Path
 from tools import (
     lint_assertions as assertion_rules,
     lint_derivatives as derivative_rules,
+    lint_logged as logging_rules,
     lint_owned as owned_rules,
     lint_precisions as precision_rules,
     lint_promotions as promotion_rules,
@@ -2304,7 +2310,13 @@ def compile_pools(module: Module) -> Iterator[Finding]:
 
 CONTRACT_RULES = (contracts, probes, names, imports, calls, authorities, waits, detections, compile_points,
                   pallas_launches, owned_constructs, derivative_contracts, precisions)
-UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile_pools)
+def logged(module: Module) -> Iterator[Finding]:
+    """SLOP037: an exception or its traceback a log's record keeps (tools/lint_logged.py)."""
+    for line, col, message in logging_rules.logged(module.tree):
+        yield Finding(module.relative, line, col + 1, "SLOP037", message)
+
+
+UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile_pools, logged)
 
 
 def assertions(module: Module) -> Iterator[Finding]:

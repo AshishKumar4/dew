@@ -208,7 +208,7 @@ def _parse_sharding_metadata(raw: str | Mapping[str, object]) -> ocp.metadata.Sh
     try:
         return ocp_sharding.from_serialized_string(text)
     except (ValueError, KeyError, TypeError) as err:
-        _log.warning("ignoring unreadable sharding metadata: %s", err)
+        _log.warning("ignoring unreadable sharding metadata: %s", str(err))
         return None
 
 

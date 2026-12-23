@@ -584,6 +584,45 @@ def test_a_sleep_a_poll_or_a_retry_is_reported_where_nothing_leaves_the_process(
         "        HTML('<b>waiting</b>')\n"), "SLOP018", (5, 8, 12, 38, 44, 48, 50, 66, 86, 99))
 
 
+def test_an_exception_a_logging_call_takes_whole_is_reported(tmp_path):
+    """SLOP037: an exception given to a logging call as an argument, bound by an `except`, by a future's
+    `exception()`, by its annotation or an `isinstance`, or either side of a choice, whatever the logger is
+    read from; and its traceback, by `exc_info` or a logger's `exception`. Its text, its type's name and a
+    name that is one in another function or the other branch are not."""
+    assert_reported(tmp_path, "src/sparx/store.py", ("import logging\n"
+        "_log = logging.getLogger(__name__)\n"
+        "def read(path):\n"
+        "    try:\n"
+        "        return path.read_text()\n"
+        "    except OSError as unread:\n"
+        "        _log.warning('%s cannot be read: %s', path, unread)\n"
+        "        _log.warning('%s cannot be read: %s', path, str(unread))\n"
+        "        _log.log(20, '%s', unread if path else 'none')\n"
+        "        raise LookupError(path) from unread\n"
+        "def wrote(done, failure: OSError | None, error: str):\n"
+        "    if (kept := done.exception()) is not None:\n"
+        "        _log.info('not kept: %s', kept)\n"
+        "    logging.error('not kept: %s', done.exception())\n"
+        "    _log.debug('%s, %s', failure, error)\n"
+        "    _log.debug('%s', type(failure).__name__)\n"
+        "def named(unread, kept):\n"
+        "    _log.info('%s %s', unread, kept)\n"
+        "def planned(made):\n"
+        "    if isinstance(failed := made[1], BaseException):\n"
+        "        logging.getLogger(__name__).info('%r', failed)\n"
+        "    else:\n"
+        "        _log.info('%s', failed)\n"
+        "    _log.error('not planned', exc_info=True)\n"
+        "    _log.exception('not planned')\n"
+        "def held(made, whole):\n"
+        "    if whole and not isinstance(made, Exception):\n"
+        "        _log.info('%s', made)\n"
+        "    if not isinstance(made, Exception):\n"
+        "        _log.info('%s', made)\n"
+        "    else:\n"
+        "        _log.info('%s', made)\n"), "SLOP037", (7, 9, 13, 14, 15, 21, 24, 25, 32))
+
+
 def test_a_feature_detected_by_its_exception_is_reported(tmp_path):
     """SLOP019: a handler of the ImportError, ModuleNotFoundError or AttributeError a missing feature
     raises, by any name it is imported as, that carries on instead of raising, in the package's

@@ -435,7 +435,7 @@ def validated_silicon_profile(
                 launch_gap_seconds=launch_gap_seconds,
             )
         except ValueError as err:
-            _log.debug("discarding out-of-range silicon probe rates for %s (%s)", sku, err)
+            _log.debug("discarding out-of-range silicon probe rates for %s (%s)", sku, str(err))
     if prior is not None:
         return _reclock(prior, valid_clock)
     return NodeSiliconProfile.from_probe(sku, valid_clock)

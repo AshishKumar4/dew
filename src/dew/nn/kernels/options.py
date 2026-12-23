@@ -348,7 +348,7 @@ def stated_digest(lowered: jax.stages.Lowered,
     try:
         return program_digest(lowered, options)
     except Unestablished as refusal:
-        _log.info("a program no file of programs states is none a file holds: %s", refusal)
+        _log.info("a program no file of programs states is none a file holds: %s", str(refusal))
         return None
 
 
@@ -1983,7 +1983,7 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
         return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
                             tuple(map(priced, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
-        _log.debug("selector context is not portable: %s", refused)
+        _log.debug("selector context is not portable: %s", str(refused))
         return None
 
 

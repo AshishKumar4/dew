@@ -158,7 +158,7 @@ def start_capture(profiler: "Profiler") -> bool:
             profiler.start()
         except Exception as failure:
             _log.warning("the profile window's capture did not start on this process, and the run trains on "
-                         "without it: %r", failure)
+                         "without it: %s", repr(failure))
             return False
         return True
 
@@ -206,7 +206,7 @@ def _stopped(profiler: "Profiler", *, wait: bool) -> bool:
         profiler.stop(wait=wait)
     except Exception as failure:
         _log.warning("the profile window's capture did not stop or export cleanly, and the run trains on: "
-                     "%r", failure)
+                     "%s", repr(failure))
         return False
     return True
 
@@ -231,7 +231,7 @@ def _exported_under(profiler: "Profiler", run: "FitRun") -> None:
         try:
             telemetry_profile.exported(profiler.directory)
         except RuntimeError as failure:
-            _log.warning("the run's profile was not exported whole, and its outcome stands: %s", failure)
+            _log.warning("the run's profile was not exported whole, and its outcome stands: %s", str(failure))
             run.unexported = str(failure)
 
 

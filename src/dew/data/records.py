@@ -382,7 +382,7 @@ def _invocation(entry: Piped, input: Pipeline, pipeline: Pipeline) -> dict[str, 
         made = function(input, **again)
         same = isinstance(made, Pipeline) and _makes(entry, made, pipeline)
     except _REPLAY_ERRORS as refused:
-        _log.info("the call of %s is recorded as the stages it made: %s", function.__qualname__, refused)
+        _log.info("the call of %s is recorded as the stages it made: %s", function.__qualname__, str(refused))
         return None
     return {"pipe": path, "settings": settings} if same else None
 
@@ -447,7 +447,7 @@ def _reads_alike(original: Source, rebuilt: Source, where: str) -> str | None:
         same = json_value(original.fingerprint(), where) == json_value(rebuilt.fingerprint(), where)
     except FileNotFoundError as missing:
         _log.info("%s (%s) is not here, so its record is its settings: %s", where, original.describe(),
-                  missing)
+                  str(missing))
         return None
     return None if same else f"{where} reads back other records"
 

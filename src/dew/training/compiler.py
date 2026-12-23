@@ -1321,7 +1321,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # compile takes, or with none where it refuses or the run turns from it (`_settles`).
             if settle is not None:
                 self._settles.append(settle)
-            _log.info(UNPLACED_REFUSED, raised)
+            _log.info(UNPLACED_REFUSED, str(raised))
             self._unplaced, self._refused = None, (signature, raised)
             return signature
         settle = self._provisional() or (lambda _: None)

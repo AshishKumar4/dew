@@ -196,13 +196,13 @@ def read_kept(path: Path) -> JSON | None:
     try:
         held = path.read_bytes()
     except OSError as unopened:
-        _log.debug("no record kept at %s to read (%s)", path, unopened)
+        _log.debug("no record kept at %s to read (%s)", path, str(unopened))
         return None
     try:
         # Decoding and parsing alike: a `UnicodeDecodeError` is a `ValueError`.
         return json.loads(held.decode())
     except ValueError as unread:
-        _log.warning("the record kept at %s is unreadable (%s): it is made again", path, unread)
+        _log.warning("the record kept at %s is unreadable (%s): it is made again", path, str(unread))
         return None
 
 
@@ -216,7 +216,7 @@ def keep(path: Path, record: JSON, what: str, *, once: bool = False) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         (written_once if once else write_atomically)(path, json.dumps(record, sort_keys=True))
     except OSError as refused:
-        _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, refused)
+        _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, str(refused))
 
 
 _LOCAL_CACHE_LIMIT: int | None = None
@@ -461,7 +461,8 @@ def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
         try:
             return read() // 100
         except Exception as refused:
-            _log.debug("a CUDA library does not load, so a compile writes none of its state: %s", refused)
+            _log.debug("a CUDA library does not load, so a compile writes none of its state: %s",
+                       str(refused))
             return None
 
     return (("cublas", loaded(cuda_versions.cublas_get_version)),

@@ -1478,8 +1478,8 @@ class Evaluator[L, E]:
         # the run's end (`FitEnded.evaluations_failed`), so a run missing a score or a preview says why.
         failed = EvaluationFailed.of(phase, step, failure)
         run.evaluation_failures.append(failed)
-        _log.error("the %s evaluation at step %d failed; the run goes on, the step unscored", phase, step,
-                   exc_info=failure)
+        _log.error("the %s evaluation at step %d failed; the run goes on, the step unscored\n%s", phase, step,
+                   failed.traceback)
 
         def said() -> None:
             if jax.process_index() != 0:
