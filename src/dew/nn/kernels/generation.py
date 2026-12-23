@@ -196,7 +196,6 @@ class Choice(enum.StrEnum):
     SPARSE_ATTENTION = 'sparse_attention'
     SSD = 'ssd'
     SWIGLU = 'swiglu'
-    SYRK = 'syrk'
     TOP_K = 'top_k'
     WKV4 = 'wkv4'
 
