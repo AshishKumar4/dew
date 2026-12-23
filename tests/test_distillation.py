@@ -981,6 +981,69 @@ def test_a_head_tiled_by_columns_distills_as_its_whole_logits_do(gate, tile):
     assert read and all(vocab not in shape for shape in read), read
 
 
+def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_at_every_order():
+    """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher
+    (`chunked.head_distillation`'s KL of a non-finite row): the KL's second order at unit temperature, the
+    meaning's (`derivatives.bind`), on par with the uniform teacher's written out (row 19818: the row's finite
+    logits read at the uniform peak of 0 overflowed, and the KL's discarded branch differentiated to NaN)."""
+    rows, positions, vocab = 2, 4, 37
+    keys = jax.random.split(jax.random.key(5), 3)
+    states, table = (0.4 * jax.random.normal(key, shape) for key, shape in zip(
+        keys, ((rows, positions, 8), (vocab, 8)), strict=False))
+    reference = jnp.zeros((rows, positions, 3)).at[..., 0].set(1.0)
+    reference_table = jnp.zeros((vocab, 3)).at[0, 0].set(jnp.nan).at[1, 0].set(100.0)
+    targets = jax.random.randint(keys[2], (rows, positions), 0, vocab, jnp.int32)
+    weights = jnp.ones((rows, positions))
+
+    def tiled(states):
+        heads = (OutputTable(leaf, vocab_major=True, precision=jax.lax.Precision.HIGHEST)
+                 for leaf in (table, reference_table))
+        _, read = chunked.head_distillation(states, next(heads), targets, weights, reference, next(heads),
+                                            weights > 0, 1.0, tile=(4, 12), predict=False)
+        return jnp.sum(read.divergence)
+
+    def uniform(states):
+        logits = jnp.einsum("bsd,vd->bsv", states, table, precision=jax.lax.Precision.HIGHEST)
+        return jnp.sum(categorical.kl_divergence(logits, jnp.zeros_like(logits)))
+
+    def second(loss):
+        return jax.grad(lambda at: jax.jvp(loss, (at,), (0.1 * states[::-1],))[1])(states)
+
+    np.testing.assert_allclose(second(tiled), second(uniform), rtol=1e-4, atol=1e-6)
+
+
+def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
+    """A bf16 head distilled at a float64 temperature of 1e-50 (`chunked.head_distillation`) pulls back as
+    XLA's head does where the fused loss is chosen (`linear_ce='mosaic'`, an sm90's launches interpreted):
+    its KL's arithmetic float64's, which the template's f32 epilogue (`_ForwardKL`) cannot hold (row 19818:
+    the fused backward took it, its logits over 1e-50 past f32's range)."""
+    rows, positions, features, vocab = 2, 16, 128, 256
+    keys = jax.random.split(jax.random.key(42), 5)
+    states, reference = ((0.5 * jax.random.normal(key, (rows, positions, features))).astype(jnp.bfloat16)
+                         for key in keys[:2])
+    table, theirs = ((0.2 * jax.random.normal(key, (vocab, features))).astype(jnp.bfloat16)
+                     for key in keys[2:4])
+    targets = jax.random.randint(keys[4], (rows, positions), 0, vocab, jnp.int32)
+    weights = jnp.ones((rows, positions), jnp.float32).at[0, :4].set(0.0)
+    with jax.enable_x64(new_val=True):
+        temperature = jnp.asarray(1e-50, jnp.float64)
+
+        def pulled(choice: str):
+            def loss(states, table):
+                heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16)
+                         for leaf in (table, theirs))
+                with generation.assumed("sm90"), generation.chosen(linear_ce=choice, grouped_matmul=choice):
+                    _, read = chunked.head_distillation(states, next(heads), targets, weights, reference,
+                                                        next(heads), weights > 0, temperature, tile=(8, 128),
+                                                        predict=False, gate="none")
+                return jnp.sum(weights.astype(jnp.float64) * temperature * read.divergence)
+
+            return jax.grad(loss, argnums=(0, 1))(states, table)
+
+        for found, held in zip(pulled("mosaic"), pulled("xla"), strict=True):
+            np.testing.assert_allclose(np.asarray(found, np.float32), np.asarray(held, np.float32), atol=1e-5)
+
+
 def test_a_distilling_heads_cross_entropy_pulls_no_teacher_product_back():
     """The gradient of the student's cross entropy alone, read beside the teacher's head, runs no product of
     the teacher's 13 features."""

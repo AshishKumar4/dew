@@ -41,14 +41,15 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
     return logits, picked, peak, mass, rest, top
 
 
-def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, s_p, s_m_t,
+def _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, finite, s_p, s_m_t,
                       t_p_safe, t_m_safe, tau, kl_work, valid_col, *, unit_temp: bool):
     """Merge one vocabulary tile into the running shift-invariant forward KL accumulators, the student's and
     the teacher's tiles (`own`, `theirs`) as their products hold them, each widened to `kl_work` where it is
-    read: the teacher's non-finite logits read as 0 and its columns past the vocabulary as -inf
-    (`_teacher_safe`) in the same pass, no widened copy of either tile held."""
+    read: a row whose teacher tile is not finite (`finite`, `_teacher_fin`) read as the uniform one its
+    peak and mass are (`t_p_safe`, `t_m_safe`), and the columns past the vocabulary as -inf
+    (`_teacher_safe`), in the same pass, no widened copy of either tile held."""
     zero = jnp.zeros((), kl_work)
-    t_safe = _teacher_safe(theirs, valid_col, kl_work)
+    t_safe = _teacher_safe(theirs, finite, valid_col, kl_work)
     if unit_temp:
         s_k, t_k = own.astype(kl_work), t_safe
         st_p_t, st_m_t = s_p.astype(kl_work), s_m_t.astype(kl_work)
@@ -91,11 +92,12 @@ def _teacher_fin(theirs, valid_col) -> jax.Array:
     return jnp.all(finite if valid_col is None else finite | ~valid_col[None, :], axis=-1)
 
 
-def _teacher_safe(theirs, valid_col, dtype) -> jax.Array:
-    """The teacher's tile widened to `dtype`, its non-finite logits read as 0 and its columns past the
-    vocabulary (`valid_col` False) as -inf, which its exponentials read as none."""
-    wide = theirs.astype(dtype)
-    clean = jnp.where(jnp.isfinite(wide), wide, jnp.zeros((), dtype))
+def _teacher_safe(theirs, finite, valid_col, dtype) -> jax.Array:
+    """The teacher's tile widened to `dtype`, a row not `finite` read as zeros (the uniform teacher its
+    divergence reads, `kl_unif`, whose exponentials stay finite at its row's peak of 0: a non-finite row's
+    finite logits read at that peak overflowed, its KL's discarded branch differentiated to NaN) and its
+    columns past the vocabulary (`valid_col` False) as -inf, which its exponentials read as none."""
+    clean = jnp.where(finite[:, None], theirs.astype(dtype), jnp.zeros((), dtype))
     return clean if valid_col is None else jnp.where(valid_col[None, :], clean, jnp.asarray(-jnp.inf, dtype))
 
 
@@ -328,7 +330,7 @@ def _distill_update_tok_summary(
     ns_rs = rescaled(s_pk, s_rs, ns_pk) + rescaled(s_p, s_r_t, ns_pk)
     nt_pk = jnp.maximum(t_pk, t_p_safe)
     nt_ms = rescaled(t_pk, t_ms, nt_pk) + rescaled(t_p_safe, t_m_safe, nt_pk)
-    kl_next = _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, s_p, s_m_t,
+    kl_next = _distill_merge_kl(st_pk, st_ms, tt_pk, tt_ms, kl_sum, s_sum, own, theirs, tile_fin, s_p, s_m_t,
                                 t_p_safe, t_m_safe, tau_used, kl_work, valid_col, unit_temp=unit_temp)
     extra_out, extra_slot = list(extra), 0
     if predict:
@@ -710,10 +712,12 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     t_flat, w_flat, tau_flat = (layout.flatten(arr) for arr in (targets, weights, temperatures))
     # Both heads plain bf16 ones (`chunked._fused_gradients`, the teacher's of no cap or column terms): the
     # student's gradients through the template's products, the KL's cotangent formed beside the cross
-    # entropy's in its epilogue (`_ForwardKL`), no fp32 logits or cotangent of a tile held.
+    # entropy's in its epilogue in f32 (`_ForwardKL`), no fp32 logits or cotangent of a tile held, where the
+    # KL's arithmetic is f32: a wider temperature's (`kl_work`) keeps its own width off the template.
     fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0,
                               picked=False, group=vocab_group)
-             and _plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns))
+             and _plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns)
+             and (not has_div or jnp.dtype(kl_work) == jnp.float32))
     vocabulary = functools.partial(
         _distill_bwd_vocab_tile, layout=layout, table=table, ref_table=ref_table, columns=columns,
         ref_columns=ref_columns, table_dtype=table.dtype, table_live=table_live, h_flat=h_flat,
