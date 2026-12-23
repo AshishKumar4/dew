@@ -841,6 +841,17 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
             got = [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
                    for e in _planned_file(ci, 480.0, dl_whole, file=uf)]
             assert got == [("", 480.0, 900.0, None)]
+        # Rewritten since its record, which names one of its two tests: cut by what its rows took, where that
+        # record read as 20 s of tests put it whole in one task (2026-12-23: planned at 333 s, it ran 1,707).
+        record = tmp_path / "tests/test_durations.json"
+        held = record.read_text()
+        record.write_text(json.dumps({f"{uf}::test_{name}": [seconds, None, 0]
+                                      for name, seconds in (("a", 20.0), ("gone", 600.0), ("left", 300.0))}))
+        rows = {f"3.12:{uf}#{index}/4": 240.0 for index in range(1, 5)}
+        for proof in ({}, {"unproven_rows": list(rows)}):
+            assert [e["split"] for e in _planned_file(ci, 480.0, {"rows": rows, **proof}, file=uf)] == [
+                "1/4", "2/4", "3/4", "4/4"]
+        record.write_text(held)
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
     # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.

@@ -1114,8 +1114,9 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
                    limit: float | None = None) -> float | None:
     """Project a `cut`-shard total onto one whole-file run, lower-bounded by `heaviest` observed shard
     and any applicable cold floor without deriving setup or additive totals from deadline/unproven runs.
-    Returns None whenever neither verified completions nor standing node durations supply an additive
-    estimate so the planner routes the file through its unmeasured-file path."""
+    With neither verified completions nor standing node durations, what its shards took is the estimate where
+    it is past `limit`, the file then cut by it, and None otherwise: the planner runs the file alone, as one
+    never measured."""
     if cut > 1:
         if units:
             setup = ci.cuts.baseline_setup(
@@ -1135,9 +1136,9 @@ def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
             return whole
         if samples and not all(sample.is_proven_complete() for sample in samples.values()):
             proven = [sample.seconds for sample in samples.values() if sample.is_proven_complete()]
-            if not proven:
-                return None
             cap = ci.session.WALL_CAP * ci.session.WALL_FILL if limit is None else limit
+            if not proven:
+                return seconds if seconds > cap else None
             trusted = [sample.seconds for sample in samples.values() if sample.is_trusted_complete(cap)]
             fill = ci.cuts.statistics.median(trusted) if trusted else 0.0
             return sum(proven) + (cut - len(proven)) * fill
