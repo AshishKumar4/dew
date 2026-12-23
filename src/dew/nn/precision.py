@@ -966,6 +966,11 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
             or holds_sum(rhs)):
         return None
     written = functools.partial(product, preferred_element_type=preferred_element_type)
+    # The kernel cotangent's parameters as JAX's dot wrapper canonicalizes the product's at its call: a named
+    # precision as JAX's enum, an omitted one the run's configured, its result's dtype JAX's.
+    stated = canonical_precision(keywords.get("precision"))
+    result_dtype = (None if preferred_element_type is None
+                    else jax.dtypes.canonicalize_dtype(preferred_element_type))
     (contracted, against), (lhs_batch, rhs_batch) = numbers
     # JAX's transpose of the product for its right operand: the cotangent `[batch, positions, columns]`
     # contracted with the input over the positions, `[batch, columns, rows]` laid back as the kernel is.
@@ -988,8 +993,8 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
 
     def kernel_cotangent(lhs: jax.Array, rhs: jax.Array, cotangent: jax.Array) -> jax.Array:
         def local(cotangent, lhs, out_sharding):
-            return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=keywords.get(
-                "precision"), preferred_element_type=preferred_element_type, out_sharding=out_sharding)
+            return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=stated,
+                                        preferred_element_type=result_dtype, out_sharding=out_sharding)
 
         if mesh is None or not across:
             part = local(cotangent, lhs, landed)

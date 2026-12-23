@@ -794,26 +794,38 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("placement", ["no positions", "columns", "positions"])
+@pytest.mark.parametrize("placement", ["no positions", "columns", "positions", "named precision",
+                                       "configured precision"])
 def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
     """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
     context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
     kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
     where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with its positions split over an
     Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
-    gradient."""
+    gradient; and its tangent (forward over reverse) at a precision the layer names or the run configures,
+    the product's own, where a named one reached the program uncanonicalized."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
     positions = 0 if placement == "no positions" else 80
     lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
+    named = "highest" if placement == "named precision" else None
 
     def kernel_gradient(lhs, rhs, cotangent):
-        _, pulled = jax.vjp(
-            lambda lhs, rhs: precision.float32_dot_general(lhs, rhs, (((2,), (0,)), ((), ()))), lhs, rhs)
+        _, pulled = jax.vjp(lambda lhs, rhs: precision.float32_dot_general(
+            lhs, rhs, (((2,), (0,)), ((), ())), precision=named), lhs, rhs)
         return pulled(cotangent)[1]
 
     whole = jax.jit(kernel_gradient)
     if placement == "no positions":
         np.testing.assert_array_equal(np.asarray(whole(lhs, rhs, cotangent)), np.zeros((16, 6), np.float32))
+        return
+    if placement.endswith("precision"):
+        # The gradient is bilinear in the input and the cotangent: along themselves, its tangent is twice it.
+        configured = jax.default_matmul_precision("highest") if named is None else contextlib.nullcontext()
+        with configured:
+            _, tangent = jax.jit(lambda *operands: jax.jvp(kernel_gradient, operands, operands))(
+                lhs, rhs, cotangent)
+        exact = 2 * np.einsum("btk,btn->kn", np.asarray(lhs, np.float64), np.asarray(cotangent, np.float64))
+        np.testing.assert_allclose(np.asarray(tangent), exact, rtol=1e-5, atol=1e-5)
         return
     axis = "tensor" if placement == "columns" else "data"
     mesh = jax.make_mesh((2,), (axis,), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
