@@ -26,7 +26,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments, util
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
-from dew.nn.kernels import launches
+from dew.nn.kernels import launches, targets
 from dew.nn.kernels.templates import (
     axes,
     handoffs,
@@ -751,7 +751,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         del addressed
         return self.held_registers
 
-    rows = 16
+    rows = targets.WARP_PRODUCT_ROWS
 
     # Its kernels take hooks and exact sums: an epilogue's side values read in its accumulator's layouts
     # (`side_tile`, `chunks`), its running sum counted beside the fragments its products hold and one

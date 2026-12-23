@@ -1040,10 +1040,13 @@ def _under_a_tile(values) -> bool:
     """Whether an adapted read's tokens are fewer than one tile of its shift's launch holds, on a GPU whose
     grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
     and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
-    departure in the reduction its adapters' product is (`_formed_departure`)."""
-    from .kernels.grouped_matmul import under_a_tile
+    departure in the reduction its adapters' product is (`_formed_departure`). Its launch a grouped product's,
+    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows and the GPU alone)."""
+    from .kernels import generation, selection
+    from .kernels.xla_products import under_a_tile
 
-    return under_a_tile(math.prod(_leaf(values[0]).shape[:-1]))
+    return (selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla")
+            and under_a_tile(math.prod(_leaf(values[0]).shape[:-1])))
 
 
 def _shift_launches(values) -> bool:
