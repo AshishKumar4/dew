@@ -38,7 +38,7 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -79,6 +79,8 @@ ADAMW = {"b1": 0.9, "b2": 0.95, "eps": 1e-8, "learning_rate": 3e-4, "weight_deca
 SMALL_CHUNK = 256 * 1024
 DICTIONARY_BYTES = 112640
 """Zstd's own default dictionary size (`zstd --train`'s `--maxdict`)."""
+SAMPLE_BYTES = 4096
+"""The pieces of exponent plane the dictionary is trained on, thousands of them as Zstd's trainer asks."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,7 +113,7 @@ def built(preset: str, steps: int, tokens: int, seed: int, analysed: int):
     params = meta.unbox(jax.jit(model.init)(key, batch(0)[:, :-1])["params"])
 
     def loss(weights, rows):
-        logits = model.apply({"params": weights}, rows[:, :-1])
+        logits = cast(jax.Array, model.apply({"params": weights}, rows[:, :-1]))
         return optax.softmax_cross_entropy_with_integer_labels(logits, rows[:, 1:]).mean()
 
     gradient = jax.jit(jax.grad(loss))
@@ -127,11 +129,12 @@ def built(preset: str, steps: int, tokens: int, seed: int, analysed: int):
     leaves, tree = jax.tree.flatten(params)
     del params
     moments = [jnp.zeros_like(leaf) for leaf in leaves], [jnp.zeros_like(leaf) for leaf in leaves]
-    before = None
+    before: dict[str, np.ndarray] = {}
     for step in range(1, steps + 1):
         if step == steps:
             before = {name: np.array(leaf) for name, leaf in _analysed(
-                *(tree.unflatten(held) for held in (leaves, *moments)), analysed).items()}
+                tree.unflatten(leaves), tree.unflatten(moments[0]), tree.unflatten(moments[1]),
+                analysed).items()}
         grads = jax.tree.leaves(gradient(tree.unflatten(leaves), batch(step)))
         # Leaf by leaf, each array replaced as its update lands: the state is never held twice.
         for at, grad in enumerate(grads):
@@ -250,12 +253,15 @@ def candidates(arrays: Mapping[str, np.ndarray], before: Mapping[str, np.ndarray
     names = sorted(exponents)
     trained_on, measured_on = names[::2], names[1::2]
     report: dict = {"arrays": {name: list(arrays[name].shape) for name in names}}
-    samples = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, 16384)]
-    samples = samples[::max(1, len(samples) // 1000)]
+    samples = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, SAMPLE_BYTES)]
+    # Zstd's stub types its samples as the abstract byte strings, of which a list of `bytes` is none.
+    samples = cast(list, samples[::max(1, len(samples) // 4000)])
     # Zstd's guidance for its trainer (zdict.h): samples about a hundred times the dictionary's size.
     dictionary = zstd.train_dictionary(min(DICTIONARY_BYTES, sum(map(len, samples)) // 100), samples)
     with_dictionary = zstd.ZstdCompressor(level=1, dict_data=dictionary)
-    pooled = sum(np.bincount(exponents[name].reshape(-1), minlength=256) for name in names)
+    pooled = np.zeros(256, np.int64)
+    for name in names:
+        pooled += np.bincount(exponents[name].reshape(-1), minlength=256)
     for label, size in (("chunks", None), ("small_chunks", SMALL_CHUNK)):
         totals = dict.fromkeys(("raw", "chunk", "dictionary", "entropy", "shared_table"), 0.0)
         for name in measured_on:
