@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from flax import linen as nn
 
 from dew._records import JSON
+from dew.nn.backbones.layer_names import group_layers
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
@@ -135,9 +136,11 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
     readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution fused
     into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own) holds
     that value in its place, made at the buffer's forward's last read and held to the buffer's end, at its
-    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). None
-    where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or
-    `tiled` does not price."""
+    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). Its
+    backward replays a layer at a time what it recomputes, held while that layer's backward reads it: the most
+    one layer's recomputed buffers hold is charged against what it frees (`_replayed`, rows 15547 and 19633).
+    None where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of
+    (`HEAD_SCOPE`) or `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
@@ -167,7 +170,25 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
                 return None
             added.append(Held(held, call.op_name, (), scaled=False, residual=False, trace=call.trace,
                               start=call.start, end=call.end, buffer=-1, storage=-1 - len(added)))
-    return profile.most - profile.peak(keeps, ratio, added, recomputed)
+    replayed = _replayed(profile, recomputed, ratio)
+    return profile.most - profile.peak(keeps, ratio, added, recomputed) - replayed
+
+
+def _replayed(profile: LiveProfile, recomputed: Callable[[Held], bool], ratio: int) -> int:
+    """The most bytes one layer's buffers a rung recomputes (`recomputed`) hold in the backward that replays
+    them, at `ratio` times the profile's microbatches where a microbatch's rows scale a buffer: each buffer
+    its layer's (its op's scope naming a layer or a scanned run of them, `group_layers`, a run's stacked
+    buffer a layer's share of it each), summed by layer, the largest layer's."""
+    held: dict[int, int] = {}
+    for buffer in profile.held:
+        scopes = (group_layers(scope) for scope in buffer.op_name.split("/"))
+        layers = next((run for run in scopes if run is not None), None)
+        if layers is None or not recomputed(buffer):
+            continue
+        size = -(-buffer.bytes // ratio) if buffer.scaled else buffer.bytes
+        for layer in layers:
+            held[layer] = held.get(layer, 0) + -(-size // len(layers))
+    return max(held.values(), default=0)
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:

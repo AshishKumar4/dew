@@ -681,6 +681,9 @@ class Jump(NamedTuple):
     short: int
     coarsest: int = 0
     """Its walk's lowest split past a fit: above the finest below `first` a process priced short."""
+    closest: bool = False
+    """Whether no place cleared its shortfall where the schedule priced every one: this the place priced to
+    free the most, asked once, a miss of it the search's refusal (row 19633)."""
 
 
 class Lower(Protocol):
@@ -802,11 +805,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     """How its search parted its joined Newton-Schulz stacks (`searched`), None before it climbed."""
     jumping: Rung | None = None
     """The place a jump is asking (`asked_jump`), whose miss's whole schedule is read as the start's is."""
-    floor: tuple[Rung, ...] = ()
-    """The places of least memory (`jumped`) where a jump's whole schedule read no place as fitting at any
-    split: for each head and XLA option the ladder reads, its most recomputed place, without copies, its
-    Newton-Schulz stacks parted. The climb walks them first and refuses where every one misses at every split
-    its walk reads (`floored`, row 16533)."""
     copies: bool = True
     """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`), the
     same on every process: where it reads none, a rung and its copy-free form lower one program, and a
@@ -1476,7 +1474,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return split
 
         # Try the most promising place first. Every split left untried remains available below.
-        split, jumped = self.jumps(start, resumed, narrow, group, candidates, named, ask, parted)
+        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
         if split is not None:
             return split
         if resumed is not None:
@@ -1650,70 +1648,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.at(fit)
         return split
 
-    def floors(self, start: Rung, ladder: Sequence[Sequence[Rung]]) -> tuple[Rung, ...]:
-        """The places of least memory among `start`'s and `ladder`'s (`floor`): for each head and XLA option
-        they read (a tile, fused or not, the whole head only where no tile is read under its options; the
-        step's options or XLA's defaults), the most recomputed place of it, the ladder running by increasing
-        recomputation, without copies where the step reads them, its Newton-Schulz stacks parted one at a
-        time where the optimizer joins any (`Parting`): at a split, recomputing more, dropping copies, parting
-        stacks and tiling the head each keep less."""
-        least: dict[tuple[tuple[int, int] | None, bool, tuple[bool, bool]], Rung] = {}
-        # The start first: the ladder leaves out its own head at its own recomputation.
-        for rung in (start, *(rung for rungs in ladder for rung in rungs)):
-            least[rung.tile, rung.fused, rung.options] = rung
-        # A tiled head holds a tile of the logits where the whole head holds them all: no floor where a tile
-        # of its options is one.
-        tiled = {options for tile, _, options in least if tile is not None}
-        least = {key: rung for key, rung in least.items() if key[0] is not None or key[2] not in tiled}
-        # A place at XLA's effort holds more than its twin at the default effort, which is its floor.
-        least = {key: rung for key, rung in least.items()
-                 if key[2] != (False, True) or (key[0], key[1], (False, False)) not in least}
-        parts = self.parting is not None and bool(self.parting.estimate)
-        floors: list[Rung] = []
-        for rung in least.values():
-            place = dataclasses.replace(rung, narrow=rung.narrow and not self.copies,
-                                        ns_group=1 if parts else rung.ns_group)
-            # Told apart by equality: a rung's modules need not hash.
-            if place not in floors:
-                floors.append(place)
-        return tuple(floors)
-
-    def floored(self, ask: Callable[[Rung, str, int, int], int | None], start: Rung,
-                resumed: tuple[int, int] | None, candidates: Sequence[int]) -> int | None:
-        """Where the start's whole schedule read no place as fitting at any split (`floor`), the places of
-        least memory walked first, each from the coarsest split up as any place's walk reads them, the start
-        on from where its own walk stopped (`resumed`): the split the first that fits fits at, the search left
-        at it, as any fit the climb reaches is its plan. `_NoneFits` where every one misses at every split
-        its walk reads, the search stopping without compiling the lighter places between (a stopping policy,
-        docs/design/training.md, the memory planner; row 16533: a large MoE step far past its devices' memory
-        compiled every rung of its ladder for hours). None where it read a place."""
-        if not self.floor:
-            return None
-        for place in self.floor:
-            if place == start:
-                self.at(start)
-                split = None if resumed is None else walked(
-                    candidates, resumed[0], self.fits_here, functools.partial(self.after, candidates),
-                    coarsest=resumed[1] + 1)
-            else:
-                split = ask(place, "the step's schedule reads no place as fitting; compiling a place of "
-                            "least memory first, %s", 0, 0)
-            if split is not None:
-                return split
-        # A walk's forecast can pass over a split (from 1 to 4, say) where neither it nor the split before it
-        # was read, and XLA schedules each split anew, so a split its walk skipped may fit (`untried`): each
-        # one its arguments alone do not rule out is read before the search stops.
-        legal = [split for split in candidates if not self.ruled_out(split)]
-        if (split := self.untried(legal, self.floor, self.fits_here)) is not None:
-            return split
-        raise _NoneFits
-
-    def jumps(self, start: Rung, resumed: tuple[int, int] | None, narrow: bool, group: int | None,
+    def jumps(self, start: Rung, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Callable[[Rung, str, int, int], int | None],
               parted: Callable[[Rung], int | None]) -> tuple[int | None, list[Rung]]:
         """Ask the start at XLA's default effort where it missed at XLA's effort (`at_default_effort`); then
-        price one jump from the starting miss, and on a miss there, one from that new schedule; where the
-        start's schedule reads no place, walk the places of least memory (`floored`)."""
+        price one jump from the starting miss, and on a miss there, one from that new schedule. A jump to the
+        place priced closest where none cleared (`Jump.closest`) that misses refuses (`_NoneFits`): a second
+        compile measured it, where a refusal on the price alone would refuse whenever the price erred (row
+        19633). Where no jump reads a place, the climb asks on (`climbed`)."""
         jumped: list[Rung] = []
         if (split := self.at_default_effort(start, ask)) is not None:
             return split, jumped
@@ -1722,8 +1664,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
             if jump is None:
                 break
-            if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
+            if (split := self.asked_jump(jump, candidates, named, ask)
+                    or (None if jump.closest else parted(jump.rung))) is not None:
                 return split, jumped
+            if jump.closest:
+                raise _NoneFits
             jumped.append(jump.rung)
             # A release of the copies alone that missed gives them back: the next jump is priced from their
             # source, where one from the release charged a place keeping them their whole bank, whatever less
@@ -1731,7 +1676,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if jump.rung != dataclasses.replace(source, narrow=False):
                 source = jump.rung
         self.at(start)
-        return self.floored(ask, start, resumed, candidates), jumped
+        return None, jumped
 
     def gathers(self, executable: jax.stages.Compiled | None) -> Mapping[str, float] | None:
         """The weights a frontier's compile gathers (`weight_gathers`), the variables among its step's
@@ -2193,7 +2138,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
-        seen: set[tuple[int, int]] = set()  # each place and split priced, fitting or short
+        # Each place and split priced, fitting or short, by the quote nearest clearing it.
+        nearest: dict[tuple[int, int], tuple[int, int, int]] = {}
         # A tile priced by the product the head takes at the split it is priced for, as that split's step
         # traced (trains 1580 and 1582: one product kept for the search, then the profile's own split's,
         # priced a finer split's tile by another's); none where that split's trace states none.
@@ -2207,8 +2153,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             for at, place in enumerate(places):
                 for index, ratio in finer:
                     frees = priced(place, start, profile, tiled_at[candidates[index]], ratio)
-                    if frees is not None and short is not None:
-                        seen.add((at, index))
+                    if frees is not None and short is not None and (
+                            (near := nearest.get((at, index))) is None or frees - short > near[0] - near[2]):
+                        nearest[(at, index)] = (frees, split, short)
                     held = quotes.get((at, index))
                     if (short is not None and frees is not None and frees >= short
                             and (held is None or frees - short > held[0] - held[2])):
@@ -2223,14 +2170,28 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             _log.warning("the start's schedule prices no place for its next compile: %s", self.jump["why"])
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
-        if not common:
-            self.jump = {"jumped": False, "why": "no place every process reads as fitting", **missed}
-            _log.warning("the start's schedule prices no place for its next compile: %s", self.jump["why"])
-            # The start's own schedule only: a second jump's source is the first jump's place, whose ladder
-            # leaves out the heads and the sharded block a floor needs.
-            self.floor = () if missed else self.floors(start, ladder)
-            return None
-        if start.tile is None:
+        closest = not common
+        if closest:
+            # No place clears its shortfall on every process. Where each priced every place the ladder holds,
+            # the one priced nearest clearing it on the process that reads it least is asked once, a miss of
+            # it refusing (`Jump.closest`): one compile measures what a refusal on the price alone would
+            # assume. Where a process priced some place none (a remat no statement names, a tile no product
+            # prices), the climb asks on by its misses (row 19633).
+            margins = self.gather(sorted([at, index, frees - short]
+                                         for (at, index), (frees, _, short) in nearest.items()))
+            whole = set(range(len(places)))
+            if missed or not all(whole <= {at for at, *_ in each} for each in margins):
+                why = ("no place every process reads as fitting" if missed
+                       else "a place some process's schedule prices none of")
+                self.jump = {"jumped": False, "why": why, **missed}
+                _log.warning("the start's schedule prices no place for its next compile: %s", why)
+                return None
+            pairs = set.intersection(*({(at, index) for at, index, _ in each} for each in margins))
+            least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
+                     for pair in pairs}
+            common = [max(sorted(pairs), key=least.__getitem__)]
+            quotes = {common[0]: nearest[common[0]]}
+        if start.tile is None and not closest:
             # A head's route the run left to the search: among the places of one recomputation (the same
             # remat, split, options and NS group), copies kept first, an unfused tile's chunked backward last
             # where the head may fuse, then the one whose quote clears the shortfall by most on the process
@@ -2254,7 +2215,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]
         # Below its split, the finest a process priced it short at, where a compile misses on that process.
-        below = sorted(split for place, split in seen - quotes.keys() if place == at and split < index)
+        below = sorted(split for place, split in nearest.keys() - quotes.keys()
+                       if place == at and split < index)
         coarsest = max((max(each, default=-1) for each in self.gather(below)), default=-1) + 1 if index else 0
         jump = places[at]
         self.at(jump)
@@ -2272,16 +2234,17 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # With the copy its block's gathered read is priced at (None where the place may not read it so),
         # which the quote held or not.
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
-                     "priced_at": priced_at, "short": short, "freed": frees, "copy": copy, **missed}
+                     "priced_at": priced_at, "short": short, "freed": frees, "copy": copy, "closest": closest,
+                     **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"
             return None
-        _log.info("the start's schedule reads as fitting the place recomputing %s, its head's tile %s, %s "
-                  "narrow copies, at %d microbatches: %s", keeping.stated(jump.modules), jump.tile,
-                  "with" if jump.narrow else "without", candidates[index],
-                  json.dumps(self.jump, sort_keys=True))
-        return Jump(jump, index, frees, short, coarsest)
+        _log.info("the start's schedule reads as %s the place recomputing %s, its head's tile %s, %s narrow "
+                  "copies, at %d microbatches: %s", "nearest fitting" if closest else "fitting",
+                  keeping.stated(jump.modules), jump.tile, "with" if jump.narrow else "without",
+                  candidates[index], json.dumps(self.jump, sort_keys=True))
+        return Jump(jump, index, frees, short, coarsest, closest)
 
     def by_shortfall(self, rungs: list[Rung], missed: tuple[int, LiveSet] | None
                      ) -> tuple[list[Rung], Rung | None]:

@@ -116,24 +116,23 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
     assert not [split for split, _, rung in asked if rung == place and split < jump["split"]], (jump, asked)
 
 
-def test_a_start_no_place_fits_asks_the_places_of_least_memory_and_refuses(tmp_path, monkeypatch):
-    """A tight start whose whole schedule reads no place of its ladder as fitting at any split asks, for each
-    head the ladder reads, its place of least memory and, where every one misses, refuses
-    (`FitSearch.floored`), compiling no lighter place of any head: a device that holds the decoder's arguments
-    and not one tile of its logits (row 16533: a large MoE step far past its devices' memory compiled every
-    rung of its ladder for hours before it refused)."""
-    import json
-
+def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
+    """A tight start whose whole schedule prices every place of its ladder and reads none as fitting at any
+    split asks the place priced nearest clearing its shortfall once, its narrow copies as the start holds
+    them, and refuses where it misses, naming it (`Jump.closest`): two compiles in all, where a refusal on the
+    price alone would refuse whenever the price erred, and the places of least memory, each asked, compiled a
+    third and more (row 19633; row 16533: a large MoE step far past its devices' memory compiled every rung of
+    its ladder for hours before it refused). A device holds the decoder's arguments and not one tile of its
+    logits."""
     from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     with pytest.raises(PlanRefused) as refused:
         planned(decoder(2**28), TEXT)
     probes, jump = refused.value.probes, refused.value.jump
-    assert jump["why"] == "no place every process reads as fitting", jump
-    heads = [(json.dumps(probe.rung["head_tile"]), probe.rung["head_fused"], probe.rung["xla_defaults"])
-             for probe in probes[1:]]
-    assert heads and len(heads) == len(set(heads)) and not any(probe.fits for probe in probes), probes
+    assert jump["closest"] and "missed_by" in jump, jump
+    assert len(probes) == 2 and not any(probe.fits for probe in probes), probes
+    assert probes[1].rung == jump["rung"] and probes[1].rung["narrow"] == probes[0].rung["narrow"], probes
 
 
 HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
@@ -189,8 +188,8 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
 
 
 PLACES = {"own": None, **{name: REMAT_POLICIES[name] for name in (
-    "all_but_recurrence_memory", "minimal_with_mixer_normed_delta_proj_scan_and_conv",
-    "save_dot_except_mlpwi", "full")}}
+    "all_but_recurrence_memory", "minimal_with_context_mixer_normed_delta_proj_scan_and_conv",
+    "minimal_with_mixer_normed_delta_proj_scan_and_conv", "save_dot_except_mlpwi", "full")}}
 """The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
 attention decoder tells apart, beside 'minimal''s, which
 test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy: the
@@ -418,3 +417,32 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     # Its compile's probe holds the work of the lowering its pricing made: its trace's algebra passes.
     settled = next(probe for probe in plan["probes"] if probe["fits"] and probe["split"] == 2)
     assert settled["work"]["passes"] > 0, settled["work"]
+
+
+CONTEXT = ("minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory",
+           "minimal_with_context_mixer_normed_delta_proj_scan_and_conv")
+"""The ladder's rungs keeping every product's output, the attention's context, the norms' outputs and the
+delta rule's scan and conv, its memory and inverse too, then not: their backwards recompute no product, the
+first no recurrence either; a decoder marking neither of those two values stands on the second alone."""
+
+
+def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
+        tmp_path, monkeypatch):
+    """A hybrid MoE decoder's start (`hybrid`, one microbatch) on a device holding its step at the context
+    rung and not at the rung that recomputes its delta rule's memory alone: its second compile, priced off the
+    start's whole schedule, is the context rung, its narrow copies and split as the start's, and it fits (row
+    19633: a 35B-A3B hybrid's start read no rung as fitting and compiled 'full' without its copies,
+    recomputing every expert's products, where the context rung fit with 28 GiB to spare)."""
+    from dew.nn.kernels.generation import chosen
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        recurrent, context = (need_ahead(hybrid(ROOMY, remat, 1), HYBRID_TEXT)
+                              for remat in ("all_but_recurrence_memory", CONTEXT[0]))
+        assert context < recurrent, (context, recurrent)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+        plan = planned(hybrid((context + recurrent) // 2, split=1), HYBRID_TEXT)
+    probes = plan["probes"]
+    assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
+    assert probes[1]["remat"] in CONTEXT and plan["remat"] == probes[1]["remat"], (probes, plan.get("jump"))
+    assert probes[1]["narrow"] == probes[0]["narrow"] and probes[1]["split"] == probes[0]["split"], probes

@@ -112,8 +112,8 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         # Priced from a source holding the copies: their release first, then the remat place keeping them.
         # Priced from the release, the place keeping them is charged their bank: the one without them clears.
         if not source.narrow:
-            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False))
-        return SimpleNamespace(rung=release if release not in fake.asked else recomputing)
+            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False), closest=False)
+        return SimpleNamespace(rung=release if release not in fake.asked else recomputing, closest=False)
 
     def asked_jump(jump, candidates, named, ask):
         fake.asked.append(jump.rung)
@@ -122,9 +122,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
     # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
-    fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
+    fake.at = lambda rung: None
     fake.at_default_effort = lambda start, ask: None
-    split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
 

@@ -737,6 +737,10 @@ NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"
 """The rung keeping each pre-norm's output (`Residual.NORMED`)."""
 MIXER_NORMED_RUNG = "minimal_with_mixer_normed_delta_proj_scan_and_conv"
 """The rung keeping a mixer's own norm's output beside them (`Residual.MIXER_NORMED`)."""
+CONTEXT_RUNGS = ("minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory",
+                 "minimal_with_context_mixer_normed_delta_proj_scan_and_conv")
+"""The rungs keeping every product's output and the attention's context beside the norms' (a delta rule's
+memory and inverse too, then not), which recompute no product (row 19633)."""
 
 
 def _two_layers(remat: str | None = None, *, delta: bool = True):
@@ -778,8 +782,9 @@ def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_produc
     output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
     projections)."""
     rung = "minimal_with_delta_proj_scan_and_conv"
-    assert _climbed(_two_layers("all_but_delta_memory"))[:5] == [
-        "all_but_delta_memory", MIXER_NORMED_RUNG, NORMED_RUNG, rung, "minimal_with_scan_and_conv"]
+    assert _climbed(_two_layers("all_but_delta_memory"))[:7] == [
+        "all_but_delta_memory", *CONTEXT_RUNGS, MIXER_NORMED_RUNG, NORMED_RUNG, rung,
+        "minimal_with_scan_and_conv"]
     assert rung not in _climbed(_two_layers(delta=False))
     # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
     # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
@@ -794,7 +799,9 @@ def test_a_rung_keeping_its_pre_norms_outputs_replays_none_of_them(delta):
     for the rows its projections' weight gradients read: each layer's two, a seam norm's among them (row
     15425)."""
     climbed = _climbed(_two_layers("all_but_recurrence_memory", delta=delta))
-    assert climbed[1:3] == ([MIXER_NORMED_RUNG, NORMED_RUNG] if delta else [NORMED_RUNG, "minimal"]), climbed
+    assert climbed[1:5 if delta else 4] == (
+        [*CONTEXT_RUNGS, MIXER_NORMED_RUNG, NORMED_RUNG] if delta
+        else [CONTEXT_RUNGS[1], NORMED_RUNG, "minimal"]), climbed
     # The norms inside a layer's mixer (its queries' and keys' heads, a delta net's own) are replayed on both
     # rungs alike: two layers' two pre-norms, each one root, are the difference.
     assert _formed("minimal_with_delta_proj_scan_and_conv", "rsqrt", delta=delta) - _formed(
