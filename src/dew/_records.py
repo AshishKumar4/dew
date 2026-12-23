@@ -372,13 +372,15 @@ def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[
 
 REMOVED_FIELDS: Mapping[str, frozenset[str]] = {
     "dew.decision.layout:OptionLines": frozenset({"stream"}),
+    "dew.decision.layout:SegmentLayout": frozenset({"streamed"}),
     "dew.nn.backbones.causal_transformer:CausalTransformer": frozenset({"scan_layers", "attention_impl"}),
     "dew.interop.source_options:SourceOptions": frozenset({"scan_layers"}),
     **{holder: frozenset({"attention_impl"}) for holder in ATTENTION_KERNEL_HOLDERS},
 }
 """The fields a configuration lost after runs were saved with them, by its class's import path: each always
-another's (a question's option lines' stream, its instructions', rows 2008 to 2450), or how a model executes
-and never what it computes (a decoder's layer scan, which its structure decides since row 4074; an attention
+another's (a question's option lines' stream, its instructions', rows 2008 to 2450), one no plan this Dew
+reads set (a decision layout's rows in streams, before plan version 12), or how a model executes and never
+what it computes (a decoder's layer scan, which its structure decides since row 4074; an attention
 kernel, the run's since row 11938), so a saved
 record of one means what today's, which has none, does. A saved run's records read without them
 (`earlier_fields`)."""

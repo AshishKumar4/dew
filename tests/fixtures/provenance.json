@@ -594,17 +594,6 @@
    ],
    "note": "The Flux DreamBooth script's noising and loss statements (v0.34.0), which the test executes with compute_loss_weighting_for_sd3 around a stand-in velocity network on Dew's draws, with that network's pixels and weights; FlowMatchEulerDiscreteScheduler(shift=3)'s sigma grid."
   },
-  "flow/resolution_shift.npz": {
-   "tool": "tools/flux_shift_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "0.34.0",
-     "runs": "diffusers"
-    }
-   ],
-   "note": "Flux's calculate_shift read from the installed pipeline module; the test runs the scheduler's time_shift live."
-  },
   "flux2_published.npz": {
    "tool": "tools/diffusers_flux2_reference.py",
    "sources": [
@@ -869,17 +858,6 @@
     }
    ],
    "note": "The release's own inference/kernel.py (tilelang 0.1.8, torch 2.10.0+cu128) run on an RTX 4080 by --kernels: act_quant and fp4_act_quant in place on bf16 rows, sparse_attn and hc_split_sinkhorn; inputs and outputs as bits."
-  },
-  "hf/diffusion-gemma-sc-tiny/ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "write_diffusion_sc_tiny rewrites it bit for bit under transformers 5.16.1."
   },
   "hf/diffusion-gemma-sft": {
    "tool": "tools/diffusion_gemma_sft_reference.py",
@@ -1513,48 +1491,6 @@
     }
    ]
   },
-  "hf/gemma4-vision-tiny/projector_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ]
-  },
-  "hf/gemma4-vision-tiny/tower_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ]
-  },
-  "hf/gemma4-vision-wide-tiny/projector_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "No checked-in invocation writes the wide variant."
-  },
-  "hf/gemma4-vision-wide-tiny/tower_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "No checked-in invocation writes the wide variant."
-  },
   "hf/glm-moe-dsa-tiny/logits.npy": {
    "tool": "tools/hf_reference_b.py",
    "sources": [
@@ -1959,26 +1895,6 @@
     }
    ]
   },
-  "hf/llama4-vision-tiny/projector_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ]
-  },
-  "hf/llama4-vision-tiny/tower_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ]
-  },
   "hf/mamba2-tiny/logits.npy": {
    "tool": "tools/mamba2_reference.py",
    "sources": [
@@ -2098,17 +2014,6 @@
     }
    ],
    "note": "Dew's reference_logits helper calls the actual Transformers model; no Dew model forward."
-  },
-  "hf/qwen3-0.6b": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "4.51.0",
-     "runs": "transformers"
-    }
-   ],
-   "note": "Pin is downloaded release config metadata, not a recorded generator version; reference.npz holds top-32 logits."
   },
   "hf/qwen3-moe-tiny/logits.npy": {
    "tool": "tools/hf_reference.py",
@@ -2403,28 +2308,6 @@
     }
    ],
    "note": "Actual Qwen3.5 Transformers classes; saved config retains older source version, not the generator version."
-  },
-  "hf/siglip-tiny/projector_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "Actual Gemma3MultiModalProjector; same Transformers upstream."
-  },
-  "hf/siglip-tiny/tower_ref.npy": {
-   "tool": "tools/hf_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "Actual SiglipVisionModel."
   },
   "inception": {
    "tool": "tools/pytorch_fid_reference.py",
@@ -3120,17 +3003,6 @@
    ],
    "note": "tools/diffusers_extended_reference.py:73,131 writes xl-img2img/xl-inpaint/refiner/safety numerical members; bundle packs both tools' results."
   },
-  "torch_optim": {
-   "tool": "tools/torch_optim_reference.py",
-   "sources": [
-    {
-     "repo": "pytorch/pytorch",
-     "version": "2.14.1",
-     "runs": "torch"
-    }
-   ],
-   "note": "OneCycleLR, ExponentialLR and CosineAnnealingLR values over their steps, and a grouped Adam run with coupled weight decay, a beta1 cycle and a clamp, in float64 on float32 initial parameters and gradients, on CPU."
-  },
   "vae/encoder.npz": {
    "tool": "tools/vae_encoder_reference.py",
    "sources": [
@@ -3528,9 +3400,6 @@
     "hf/diffusion-gemma-denoise-tiny/canvas.npy",
     "hf/diffusion-gemma-denoise-tiny/model.safetensors",
     "hf/diffusion-gemma-denoise-tiny/prompt.npy",
-    "hf/diffusion-gemma-sc-tiny/inputs.npy",
-    "hf/diffusion-gemma-sc-tiny/model.safetensors",
-    "hf/diffusion-gemma-sc-tiny/signal.npy",
     "hf/gemma-tiny/input_ids.npy",
     "hf/gemma-tiny/model.safetensors",
     "hf/gemma2-tiny/input_ids.npy",
@@ -3544,23 +3413,12 @@
     "hf/gemma4-tiny-mm/model.safetensors",
     "hf/gemma4-tiny-mm/pixels.npy",
     "hf/gemma4-tiny-mm/positions.npy",
-    "hf/gemma4-vision-tiny/model.safetensors",
-    "hf/gemma4-vision-tiny/pixels.npy",
-    "hf/gemma4-vision-tiny/positions.npy",
-    "hf/gemma4-vision-tiny/projector.safetensors",
-    "hf/gemma4-vision-wide-tiny/model.safetensors",
-    "hf/gemma4-vision-wide-tiny/pixels.npy",
-    "hf/gemma4-vision-wide-tiny/positions.npy",
-    "hf/gemma4-vision-wide-tiny/projector.safetensors",
     "hf/llama-tiny/input_ids.npy",
     "hf/llama31-tiny/input_ids.npy",
     "hf/llama31-tiny/model.safetensors",
     "hf/llama4-tiny-mm/input_ids.npy",
     "hf/llama4-tiny-mm/model.safetensors",
     "hf/llama4-tiny-mm/pixels.npy",
-    "hf/llama4-vision-tiny/model.safetensors",
-    "hf/llama4-vision-tiny/pixels.npy",
-    "hf/llama4-vision-tiny/projector.safetensors",
     "hf/mistral-tiny/input_ids.npy",
     "hf/mistral-tiny/model.safetensors",
     "hf/mixtral-tiny/input_ids.npy",
@@ -3578,10 +3436,7 @@
     "hf/qwen35-tiny-mm/pixels.npy",
     "hf/qwen35-vision-tiny/model.safetensors",
     "hf/qwen35-vision-tiny/pixels.npy",
-    "hf/qwen35-vision-tiny/projector.safetensors",
-    "hf/siglip-tiny/model.safetensors",
-    "hf/siglip-tiny/pixels.npy",
-    "hf/siglip-tiny/projector.safetensors"
+    "hf/qwen35-vision-tiny/projector.safetensors"
    ]
   },
   {
