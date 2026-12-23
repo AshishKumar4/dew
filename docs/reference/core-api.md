@@ -321,7 +321,7 @@ The transforms port `transformers/generation/logits_process.py` from Transformer
 | `sequence_bias(entries)` | `SequenceBiasLogitsProcessor` | `(token ids, bias)` pairs compiled into one table |
 | `bad_words(ids, eos_token_ids=None)` | `NoBadWordsLogitsProcessor` | a `-inf` table; single-token EOS sequences are dropped |
 | `SuppressTokens(tokens)` | `SuppressTokensLogitsProcessor` | |
-| `BeginSuppressTokens(tokens, offset=0)` | `SuppressTokensAtBeginLogitsProcessor` | `offset` is the generated index to suppress at: 0 for the first drawn token, 1 when a forced BOS takes that slot |
+| `BeginSuppressTokens(tokens, forced_bos=False)` | `SuppressTokensAtBeginLogitsProcessor` | suppresses the first drawn token; pass `forced_bos=True` beside `ForcedBOS`, so it suppresses the one after a forced first token |
 | `ForcedBOS(token)` | `ForcedBOSTokenLogitsProcessor` | |
 | `ForcedEOS(eos, max_length=None)` | `ForcedEOSTokenLogitsProcessor` | `max_length` counts prompt and generated tokens; `None` is the request's own end, so a per-call budget moves it |
 | `MinLength(length, eos)` | `MinLengthLogitsProcessor` | suppresses EOS below a total length |
