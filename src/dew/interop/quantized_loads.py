@@ -6,7 +6,7 @@ source's expert banks and a ModelOpt source's W4A16_NVFP4 Linears."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +15,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.typing import DTypeLike
 
-from dew.interop import unread
+from dew.interop import decoder_parts, unread
 from dew.interop.codecs import SourceQuantization
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import NvFp4
@@ -135,7 +135,7 @@ def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: So
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
-                  ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4]]:
+                  ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4], dict[str, unread.Compared]]:
     """`tensors` with each 4-bit weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken
     out of the source's decoding, and those weights by their source names as NVFP4 banks
     (`dew.nn.kernels.formats.NvFp4`, built on the host, exactly the values the source's codes state), each
@@ -146,24 +146,29 @@ def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuant
     MXFP4 weight, its experts' powers past one tensor scale's reach, a ModelOpt FP8 product) is decoded as
     the source states it, its values exactly, and named in the load's log with why, once a load.
     `quantization` is the source's (`source_quantization`), which `Pretrained.load` refuses a source of none
-    for."""
-    tensors, banks = dict(tensors), {}
-    for name in quantization.names(tensors):
-        packed = quantization.as_nvfp4(tensors, name)
-        if not isinstance(packed, str):
-            parts, shape = packed
-            # A load that reads no values holds the bank's shapes (`jax.eval_shape`), as it holds a weight's.
-            packing = (NvFp4.of if all(isinstance(part, np.ndarray) for part in parts)
-                       else lambda *parts: jax.eval_shape(NvFp4.of, *parts))
-            packed = packing(*parts), shape
+    for. Beside them, each packed weight as an alias check compares it before the unread leaf takes its
+    place (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never
+    decoded whole), or of a load reading no values its unread leaf."""
+    source, tensors, banks, compared = tensors, dict(tensors), {}, {}
+    for name in quantization.names(source):
+        packed = quantization.as_nvfp4(source, name)
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue
-        banks[name], shape = packed
+        parts, shape, rows = packed
+        placeholder = unread.Unread(shape, np.dtype(np.float32))
+        stored = tuple(source[part] for part in (name, *quantization.partners(name)) if part in source)
+        if all(isinstance(part, np.ndarray) for part in parts):
+            banks[name] = NvFp4.of(*parts)
+            compared[name] = unread.Sliced(shape, stored, rows)
+        else:
+            # A load that reads no values holds the bank's shapes (`jax.eval_shape`), as it holds a weight's.
+            banks[name] = jax.eval_shape(NvFp4.of, *parts)
+            compared[name] = placeholder
         for part in (name, *quantization.partners(name)):
             tensors.pop(part, None)
-        tensors[name] = unread.Unread(shape, np.dtype(np.float32))
-    return tensors, banks
+        tensors[name] = placeholder
+    return tensors, banks, compared
 
 
 def _kernel_of(layout: WeightLayout, bank: NvFp4) -> bool:
@@ -174,8 +179,74 @@ def _kernel_of(layout: WeightLayout, bank: NvFp4) -> bool:
             and layout.paths[0][-1] == "kernel")
 
 
-def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, NvFp4]
-                ) -> Variables:
+def _strided_columns(bank: NvFp4, start: int, step: int) -> NvFp4:
+    """Slice strided output columns `start::step` along `bank`'s width axis (`-2` of `words`/`scales`),
+    using `jax.eval_shape` for abstract `ShapeDtypeStruct` banks (`weights=False`)."""
+    def slice_concrete(words, scales, scale):
+        w_out, s_out = words[..., start::step, :], scales[..., start::step, :]
+        if isinstance(w_out, np.ndarray):
+            w_out = np.ascontiguousarray(w_out)
+        if isinstance(s_out, np.ndarray):
+            s_out = np.ascontiguousarray(s_out)
+        sc_out = scale[..., start::step] if bank.columned else scale
+        return NvFp4(w_out, s_out, sc_out, form=bank.form, depth=bank.depth)
+
+    if isinstance(bank.words, jax.ShapeDtypeStruct):
+        return jax.eval_shape(slice_concrete, bank.words, bank.scales, bank.scale)
+    return slice_concrete(bank.words, bank.scales, bank.scale)
+
+
+def _stacked_target(parts: Sequence[str], bound: Mapping[str, WeightLayout],
+                    experts: int, depth: int, width: int) -> tuple[str, ...] | None:
+    """Single `params` kernel path bound by `experts` unstacked expert layouts `(width, depth)` transposed
+    `(1, 0)` with `expert_index == 0..experts-1`, else None."""
+    if len(parts) != experts:
+        return None
+    target: tuple[str, ...] | None = None
+    for expert, part in enumerate(parts):
+        layout = bound.get(part)
+        if (layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params"
+                or layout.expert_index != expert or layout.transpose != (1, 0)
+                or layout.concatenate is not None or layout.padded or layout.chunks
+                or tuple(layout.shape) != (width, depth) or layout.paths[0][-1] != "kernel"):
+            return None
+        path = layout.paths[0][1:]
+        if target is None:
+            target = path
+        elif target != path:
+            return None
+    return target
+
+
+def _bind_stacked_bank(name: str, bank: NvFp4, stack: decoder_parts.Stacked,
+                       bound: Mapping[str, WeightLayout], params: dict, held: dict) -> bool:
+    """Bind a packed `[experts, in, out]` `NvFp4` bank whose release tensor was unstacked by `Restacked`
+    into per-expert `WeightLayout`s (either plain `[E, D, I]` -> one path, or interleaved `[E, 2I, D]` ->
+    two paths split along output columns without dequantizing)."""
+    experts, depth, width = bank.shape
+    if not stack.view:
+        path = _stacked_target(stack.parts, bound, experts, depth, width)
+        if path is None or path not in params:
+            return False
+        del params[path]
+        held[path] = bank
+        return True
+    interleaved = (decoder_parts.Split(1, 2), decoder_parts.Transposed((0, 2, 1, 3)))
+    if stack.view == interleaved and stack.grid == (experts, 2) and width % 2 == 0:
+        half = width // 2
+        first = _stacked_target(stack.parts[0::2], bound, experts, depth, half)
+        second = _stacked_target(stack.parts[1::2], bound, experts, depth, half)
+        if first is None or second is None or first == second or first not in params or second not in params:
+            return False
+        del params[first], params[second]
+        held[first] = _strided_columns(bank, 0, 2)
+        held[second] = _strided_columns(bank, 1, 2)
+        return True
+    return False
+
+
+def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, NvFp4], *,
+                stacks: Mapping[str, decoder_parts.Stacked] | None = None) -> Variables:
     """`variables` with each packed bank (`packed_banks`) in `QUANTIZATION` under the path its source name's
     layout binds, the unread leaf there taken out of `params`: one path, uncut, whole, and a bank its
     layout reads as it stands (gpt-oss's experts, `[experts, in, out]`, which the expert layers read so,
@@ -194,8 +265,17 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     held = dict(flatten_dict(dict(variables.get(QUANTIZATION, {}))))
     bound = {layout.name: layout for layout in layouts}
     members: dict[tuple[str, ...], dict[int, tuple[str, NvFp4]]] = {}
+    spelled: dict[object, str] = {}
     for name, bank in banks.items():
         layout = bound.get(name)
+        # Spellings of one weight a source stores together (a wrapper's `model.llm.` and `llm.`), checked
+        # equal on its values before the banks took their places (`quantized_weights.source_aliases`), are
+        # one bank, bound once; each is written back under its own name (`weight_records`).
+        stack = None if stacks is None else stacks.get(name)
+        target = (stack.name if stack is not None else name if layout is None
+                  else (layout.paths, layout.expert_index))
+        if spelled.setdefault(target, name) != name:
+            continue
         if layout is not None and layout.expert_index is not None:
             if (len(layout.paths) != 1 or layout.paths[0][0] != "params" or layout.concatenate is not None
                     or layout.padded or layout.chunks or len(bank.shape) != 2
@@ -212,6 +292,9 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
             raise ValueError(f"{name} is a packed matrix of shape {bank.shape}: a Linear's kernel [in, out] "
                              "or a bank [experts, in, out]; load it without packed_weights")
         dense = len(bank.shape) == 2
+        if (layout is None and not dense and stack is not None
+                and _bind_stacked_bank(name, bank, stack, bound, params, held)):
+            continue
         if layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params" or (
                 layout.concatenate is not None or layout.expert_index is not None or layout.padded
                 or layout.chunks) or (

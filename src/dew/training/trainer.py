@@ -130,14 +130,15 @@ from dew.training._fit import (
     fit_policies,
     handed,
     handed_splits,
+    handed_start,
     pooled_first,
     read_batch,
     restored,
     settled_heap,
+    source_opened,
     stage_reached,
     staged,
     stages_of,
-    stream_start,
     unrecorded_parts,
     validation_read,
     waited_read,
@@ -657,7 +658,7 @@ class Trainer(Generic[Loss, Effects]):
         except TypeError as unhashable:
             # A module the objective states by itself whose field holds an open value (a mapping a layer
             # kind names) hashes by none of it: the step states no value it is kept by, and traces again.
-            _log.debug("a step keyed by no value is traced at each compile: %s", unhashable)
+            _log.debug("a step keyed by no value is traced at each compile: %s", str(unhashable))
             return None
         return key
 
@@ -1464,9 +1465,8 @@ class Trainer(Generic[Loss, Effects]):
         run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.split or 1)
         run.rolls_back = self._rolls_back
         if self.checkpoints is not None and initial is not None:
-            run.window_handed(state, interval, self.rollout, run.train.start if run.train is not None else (
-                lambda: _position.Unread(functools.cache(functools.partial(
-                    stream_start, plan.dataset, self._stream_partition(plan.dataset))))))
+            run.window_handed(state, interval, self.rollout, handed_start(
+                run.train, plan.dataset, self._stream_partition(plan.dataset)))
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -1760,12 +1760,11 @@ class Trainer(Generic[Loss, Effects]):
         self._refusal = None
         if continuing:
             partition = self._stream_partition(plan.dataset)
-            opened, ahead = self._source_opened(plan, run, partition, position)
-            run.source = opened
-            run.unworked = isinstance(run.source, ReadsInProcess) and run.source.in_process
-            check_stream(run.source, mesh, self.microbatches, plan.dataset.batch, rows=self.rollout is None,
+            opened, ahead = source_opened(run, plan.dataset, partition, position)
+            run.unworked = isinstance(opened, ReadsInProcess) and opened.in_process
+            check_stream(opened, mesh, self.microbatches, plan.dataset.batch, rows=self.rollout is None,
                          resumed=current if resumed and position is None and run.restarted is None else None)
-            self._shape = staged(self._shape, stages_of(run.source))
+            self._shape = staged(self._shape, stages_of(opened))
             run.partition = partition
             # A stream handed on (`ahead`) stands where it was restored already: restored once.
             run.train = self._prefetched(plan, run, opened, None if ahead is not None else position, ahead)
@@ -1917,21 +1916,6 @@ class Trainer(Generic[Loss, Effects]):
             except LayoutRefused as refused:
                 refusals.append(refused)
         raise refusals[-1]
-
-    @staticmethod
-    def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
-                       ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
-        """The training stream of `partition` and its primed first batch when resuming from start."""
-        primed, run.primed = run.primed, None
-        mine = primed is not None and primed[0] == partition and primed[4] == position
-        if run.resumed is not None and run.resumed.step is not None and jax.process_count() > 1:
-            from dew._coordination import from_every_process
-            mine = all(from_every_process(mine))
-        if mine and primed is not None:
-            return primed[1], (primed[2], primed[3])
-        if primed is not None:
-            closed(primed[1])
-        return plan.dataset.train(partition), None
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
                     primed: tuple[Batch, Position | None] | None = None) -> DevicePrefetchIterator:
@@ -2425,7 +2409,7 @@ class Trainer(Generic[Loss, Effects]):
                 return prepare_counts(objective, batch, count_model=True, counts=self.phase_passes.counted())
             except MissingFlopsCount as missing:
                 self._refusal = str(missing)
-                _log.debug("train/mfu is not reported for %s: %s", type(self.objective).__name__, missing)
+                _log.debug("no train/mfu for %s: %s", type(self.objective).__name__, str(missing))
         counted = prepare_counts(self.objective, batch, count_model=False)
         return counted if self._refusal is None else uncounted(counted, self.phase_passes.drawn_cap())
 

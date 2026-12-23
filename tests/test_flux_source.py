@@ -254,8 +254,17 @@ def test_published_flux_prompt_encoding_matches_the_source_pipeline(source, pipe
 @attending("xla")
 def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_path):
     """A coupled-loss step over the published Flux source, the CLIP tower pooling and the T5 tower encoding
-    the prompt, with the distilled guidance its checkpoint embeds (`assert_trained_exports`)."""
-    from diffusion_support import assert_trained_exports, image_batch, source_objective
+    the prompt, with the distilled guidance its checkpoint embeds (`assert_trained_exports`). A run over the
+    pipeline rebuilds over the trained weights from its metadata alone, scoring them as over the pipeline
+    itself, and has no headers to export through (`assert_rebuilds_without_weights`, row 19837)."""
+    from diffusion_support import (
+        assert_rebuilds_without_weights,
+        assert_trained_exports,
+        image_batch,
+        pipeline_run,
+        source_objective,
+        value,
+    )
 
     loaded, objective = source_objective(source)
     with np.load(source / "flux_transformer.npz") as arrays:
@@ -283,10 +292,15 @@ def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_pa
                        txt_ids=tensor(np.zeros((condition.context.shape[1], 3)))).sample
         return unpacked(output.numpy(), grid, grid)
 
-    assert_trained_exports(
+    _, state = assert_trained_exports(
         loaded, objective, image_batch(loaded, pipeline_record["prompts"]), tmp_path, call=call, draw=draw,
         forward=lambda variables, drawn: loaded.model.apply({"params": variables["params"]}, drawn, times,
                                                             condition), label="trained Flux")
+    run, size = pipeline_run(source / "pipeline", pipeline_record["size"]), pipeline_record["size"]
+    whole = run.build()
+    rows = image_batch(whole, pipeline_record["prompts"], size)
+    assert_rebuilds_without_weights(run, size, state.variables, rows, value(whole, state.variables, rows),
+                                    tmp_path)
 
 
 GUIDANCE_SEEDS = 8

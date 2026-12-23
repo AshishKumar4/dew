@@ -1,6 +1,6 @@
 """One process of a real pool whose tracker fails off the step loop (row 2313).
 
-Driven by tests/test_multiprocess.py. The objective is `multiprocess_worker`'s scoring objective;
+Driven by tests/test_multiprocess.py. The objective is `pool_evaluation`'s scoring objective;
 the mode records what it saw into --out, and the test reads it back. dew is imported inside the
 mode, as `multiprocess_worker`'s are, so the pool joins before any JAX backend opens.
 """
@@ -8,7 +8,7 @@ mode, as `multiprocess_worker`'s are, so the pool joins before any JAX backend o
 from __future__ import annotations
 
 import numpy as np
-from multiprocess_worker import _evaluation_parts, _EvaluationCase
+from pool_evaluation import _evaluation_parts, _EvaluationCase
 from process_support import serve_mode, worker_parser
 
 

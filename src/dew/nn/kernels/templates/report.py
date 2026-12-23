@@ -654,7 +654,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     """Lower the launch alone at the caller's placement, including its pullback in reverse mode, its lowering
     (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
     reads)."""
-    from jax.sharding import NamedSharding, PartitionSpec
+    from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
     from dew.nn.kernels.templates.replay import typed_map
@@ -667,7 +667,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     with meshless(mesh if concrete else None):
         launch, shapes = op.lowering(arguments, config)
         run = reversed_run(launch) if reverse else launch
-        whole = NamedSharding(mesh, PartitionSpec())
+        # Whole on its call's concrete mesh; where its call's trace held none, on no axis of its device: the
+        # kernels its workers lower keyed on that device as its call's, and no reshape a kernel's body
+        # transposes stating a placement on it (JAX drops one on an empty mesh), which Mosaic GPU refuses.
+        held = mesh if concrete else AbstractMesh((), (), abstract_device=mesh.abstract_mesh.abstract_device)
+        whole = NamedSharding(held, PartitionSpec())
         mapped = typed_map(run, list(map(jax.typeof, shapes)), mesh, manual, checked) if manual else None
         program, specs = (mapped.program, mapped.arguments) if mapped else (run, [
             jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=whole) for shape in shapes])
@@ -686,7 +690,9 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         # its lowering (`lowerings`), which one of them may read.
         with unblocked():
             traced = owned_program(certified).trace(*specs)
-            with contextlib.nullcontext() if lowering is None else lowering:
+            # On no concrete mesh, lowered for the device its placement names.
+            with (contextlib.nullcontext() if lowering is None else lowering,
+                  contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0])):
                 return traced.lower()
 
 
@@ -864,7 +870,10 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
     manual (`sharding.per_shard`), so the launch lowers to the jaxpr and mesh its call does and the program
     reads its kernels' lowerings back (`kept_lowerings`); a map staged on no concrete mesh holding every such
     axis manual, its abstract mesh on `device`'s GPU (`lowering_workers.Placement.mapped`), as no concrete
-    mesh; else a mesh of its own on `device`. Its map's check of variance as its call's trace recorded it."""
+    mesh; else a mesh of its own on `device`, held as no concrete one, as its call's trace held none: the
+    kernels its workers lower named as its call's, each read back where it would be lowered again (a served
+    step's every grouped product, on its own thread). Its map's check of variance as its call's trace
+    recorded it."""
     from jax._src import config as jax_config, mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
@@ -878,7 +887,7 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
             and all(size == 1 or name in manual for name, size in held.shape.items())):
         mapped = lowering_workers.Placement.mapped(device, held, checked).mesh()
         return lowering_workers.Certifying(mapped, manual, concrete=False, checked=checked)
-    return lowering_workers.Certifying(jax.sharding.Mesh([device], ("launch",)), frozenset(), concrete=True,
+    return lowering_workers.Certifying(jax.sharding.Mesh([device], ("launch",)), frozenset(), concrete=False,
                                        checked=False)
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from types import EllipsisType
 from typing import TYPE_CHECKING, NoReturn
 
@@ -303,12 +304,58 @@ def valued(value: Stored) -> TypeIs[np.ndarray]:
     return not isinstance(value, Unread)
 
 
-def equal(first: Stored, second: Stored) -> bool:
+@dataclass(frozen=True, eq=False)
+class Sliced:
+    """A stored tensor a load never builds whole (a weight it serves packed, `quantized_loads.packed_banks`):
+    its shape, the stored tensors encoding it (`stored`), and its value's rows `[start:stop]` along its first
+    axis, decoded from those tensors' own rows (`rows`). `equal` reads it a row at a time."""
+
+    shape: tuple[int, ...]
+    stored: tuple[Stored, ...]
+    rows: Callable[[int, int], Stored]
+
+
+type Compared = Stored | Sliced
+"""A value an alias check compares (`equal`)."""
+
+
+def equal(first: Compared, second: Compared) -> bool:
     """Whether `first` and `second` hold equal values, as `np.array_equal`; where either is `Unread`,
-    whether their shapes are, all a load without its weights can check."""
+    whether their shapes are, all a load without its weights can check; where either is `Sliced`, a row
+    along their first axis at a time, so neither is held whole, two whose stored tensors are the same bits
+    equal with no value decoded."""
     if isinstance(first, Unread) or isinstance(second, Unread):
         return tuple(first.shape) == tuple(second.shape)
-    return bool(np.array_equal(first, second))
+    if not (isinstance(first, Sliced) or isinstance(second, Sliced)):
+        return bool(np.array_equal(first, second))
+    if tuple(first.shape) != tuple(second.shape):
+        return False
+    if isinstance(first, Sliced) and isinstance(second, Sliced) and _same_bits(first.stored, second.stored):
+        return True
+    return all(np.array_equal(_rows(first, row), _rows(second, row)) for row in range(first.shape[0]))
+
+
+def _rows(value: Compared, row: int) -> Stored:
+    """Row `row` of `value` along its first axis, keeping the axis."""
+    return value.rows(row, row + 1) if isinstance(value, Sliced) else value[row:row + 1]
+
+
+def _same_bits(first: Sequence[Stored], second: Sequence[Stored]) -> bool:
+    """Whether two runs of stored tensors are the same bits, each tensor compared a row at a time as unsigned
+    words of its width (a NaN scale the same bits as itself)."""
+    def words(held) -> np.ndarray:
+        held = np.asarray(held)
+        return held.view(f"u{held.dtype.itemsize}")
+
+    def same(one: Stored, other: Stored) -> bool:
+        if one.shape != other.shape or one.dtype != other.dtype:
+            return False
+        if not one.ndim:
+            return bool(np.array_equal(words(one), words(other)))
+        return all(np.array_equal(words(one[row]), words(other[row])) for row in range(one.shape[0]))
+
+    return len(first) == len(second) and all(same(one, other)
+                                             for one, other in zip(first, second, strict=True))
 
 
 def lookup(table: np.ndarray, index: Stored) -> Stored:

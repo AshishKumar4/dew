@@ -457,16 +457,6 @@ def _drawn(case: GroupedCase) -> bool:
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
 
 
-def under_a_tile(rows: int) -> bool:
-    """Whether a product's `rows` fill less than one tile of a GPU launch's walk (a decode step's few), which
-    would pad them, a launch of its own, and multiply rows no token holds; none where a caller names the
-    kernel of its grouped products."""
-    from .templates.mosaic_sm80 import MmaIssuer
-
-    return (generation.backend() == "gpu" and rows < MmaIssuer.rows
-            and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla"))
-
-
 def _decode_dot(case: GroupedCase) -> bool:
     """A draw's rows that fit one warp's matrix tile: its local rows as the executed product holds them, a
     prompt's or a verified block's past them keeping their own tiles and epilogues."""

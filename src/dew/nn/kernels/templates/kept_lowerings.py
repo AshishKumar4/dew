@@ -628,7 +628,7 @@ class PallasLowerings:
             # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
             _files.write_atomically(path, hashlib.sha256(artifact).digest() + artifact, durable=False)
         except OSError as unwritten:
-            _log.debug("the lowering kept as %s is kept by no process: %s", key, unwritten)
+            _log.debug("the lowering kept as %s is kept by no process: %s", key, str(unwritten))
 
 
 def body_identity(request) -> str | None:
@@ -683,7 +683,7 @@ def _keyed(request, identity: str | None) -> list | None:
     try:
         given, read = _given(request)
     except TypeError as unstated:
-        _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
+        _log.debug("the lowering of %s is kept by no process: %s", request.name, str(unstated))
         return None
     return [_kind(request), installed, identity, given, read]
 

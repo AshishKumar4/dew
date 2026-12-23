@@ -595,7 +595,9 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     shapes (`collecting`) while compiles read the run's picks alone (`compiling.picks_read`, a validation
     warm beside a run's steps) meets it as a program to compile where it first runs: its result's shapes
     answered, nothing kept, the program named; outside it, the refusal raised (row 19705). A run that names
-    its own autotune level reads the picks alike, at its level: it measured an untuned product (row 19753)."""
+    its own autotune level reads the picks alike, at its level: it measured an untuned product (row 19753).
+    Deviceless, the compile reads the picks alone already; on an attached GPU the picks read alone keep it
+    from measuring, as tests/test_gpu_compile_ahead.py holds (row 19803)."""
     if level is not None:
         monkeypatch.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level={level}")
     from jax.sharding import Mesh, NamedSharding, PartitionSpec

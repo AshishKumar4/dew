@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Container, Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -116,9 +116,10 @@ site map tasks at up to 1.21 times what the plan weighed them (test_linear_atten
 timings held no cold run of ran long cold."""
 
 
-PARAM_ID = re.compile(r"[\w-]+")
+PARAM_ID = re.compile(r"[\w-]+", re.ASCII)
 """A marked parameter's id (`pytest.param(..., id=...)`), as a site's name carries it (`SITE`): letters,
-digits, `_` and `-`, so its node id, its rows' names and its tasks' split hold it whole."""
+digits, `_` and `-`, so its node id, where pytest escapes any but ASCII's, its rows' names and its tasks'
+split hold it whole."""
 
 
 class Unplannable(SystemExit):
@@ -152,16 +153,40 @@ def test_name(node: str) -> str:
     return node.partition("::")[2].split("[")[0].replace("::", ".")
 
 
+def arm_ids(parametrized: ast.Call, arms: Sequence[ast.expr]) -> list[str | None] | None:
+    """The id pytest gives each of `arms`, the values of decorator `parametrized`, where the source states it:
+    its own, else its place's in the decorator's `ids`, else that of its constants; None for one of values the
+    plan does not evaluate, and for all where `ids` is no literal list."""
+    ids = next((keyword.value for keyword in parametrized.keywords if keyword.arg == "ids"),
+               parametrized.args[3] if len(parametrized.args) > 3 else ast.Constant(None))
+    if isinstance(ids, ast.Constant) and ids.value is None:
+        ids = ast.List([])
+    if not isinstance(ids, (ast.List, ast.Tuple)) or not all(
+            isinstance(each, ast.Constant) for each in ids.elts):
+        return None
+    found = []
+    for at, arm in enumerate(arms):
+        values, names = arm.elts if isinstance(arm, (ast.List, ast.Tuple)) else [arm], ids.elts[at:at + 1]
+        if isinstance(arm, ast.Call) and ast.unparse(arm.func) == "pytest.param":
+            values, names = arm.args, [*(each.value for each in arm.keywords if each.arg == "id"), *names]
+        named = next((each for each in names
+                      if not isinstance(each, ast.Constant) or each.value is not None), None)
+        stated = [str(each.value) if isinstance(each, ast.Constant) else None
+                  for each in (values if named is None else [named])]
+        found.append(None if None in stated else "-".join(map(str, stated)))
+    return found
+
+
 def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int], int]]:
     """The sites test file `name`, whose source is `text`, declares (ci.py's `sites`), each by its name with
     its mark's kind of `SHARDS`, its literal counts and the line that holds it: a test's own decorator, or a
     parameter's of the test's one literal parametrize list, `pytest.param(..., id="<id>", marks=...)`, its
-    site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site
-    of its own seeds); or an entry of the file's module-level literal `CHECK1_SHARDS` (`declared`),
-    whose generated cells its code marks from it (row 6444). A mark written otherwise would set its site
-    aside from its file's tasks and plan none of its own, so nothing would run it: its file is refused, by
-    the lines that hold it. None for a source that does not parse, whose collection fails its row, saying
-    why."""
+    site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site of its own seeds), under an
+    id no other of the list has, marked or not (`arm_ids`), as pytest numbers the alike; or an entry of the
+    file's module-level literal `CHECK1_SHARDS` (`declared`), whose generated cells its code marks from it
+    (row 6444). A mark written otherwise would set its site aside from its file's tasks and plan none of its
+    own, so nothing would run it: its file is refused, by the lines that hold it. None for a source that does
+    not parse, whose collection fails its row, saying why."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -195,13 +220,15 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
             continue
         given = parametrized[0].args[1] if len(parametrized[0].args) > 1 else next(
             (keyword.value for keyword in parametrized[0].keywords if keyword.arg == "argvalues"), None)
-        for value in given.elts if isinstance(given, (ast.List, ast.Tuple)) else ():
+        arms = given.elts if isinstance(given, (ast.List, ast.Tuple)) else ()
+        ids = arm_ids(parametrized[0], arms)
+        for value in arms if ids is not None else ():
             if not (isinstance(value, ast.Call) and ast.unparse(value.func) == "pytest.param"):
                 continue
             keywords = {keyword.arg: keyword.value for keyword in value.keywords}
             named, marks = keywords.get("id"), keywords.get("marks")
             if not (isinstance(named, ast.Constant) and isinstance(named.value, str)
-                    and PARAM_ID.fullmatch(named.value)):
+                    and PARAM_ID.fullmatch(named.value) and ids and ids.count(named.value) == 1):
                 continue
             for mark in marks.elts if isinstance(marks, (ast.List, ast.Tuple)) else [marks]:
                 if isinstance(mark, ast.Call) and test not in found:
@@ -215,9 +242,9 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
                           f"with conditioning=C, conditioning_per_task=Q where it declares a weighed check, "
                           f"or @pytest.mark.shards(units=N, per_task=P), of literal counts above zero, or a "
                           f"parameter of its one literal parametrize list once, as pytest.param(..., "
-                          f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of letters, "
-                          f"digits, _ and -, which the plan reads from the source "
-                          f"(tools/armada/ci.py `sites`)", unread[0])
+                          f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of ASCII "
+                          f"letters, digits, _ and -, its list's only one, which the plan reads from the "
+                          f"source (tools/armada/ci.py `sites`)", unread[0])
     return found
 
 

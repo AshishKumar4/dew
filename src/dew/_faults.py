@@ -153,7 +153,8 @@ def recording(directory: str | None):
     except OSError as error:
         # A run directory it cannot keep a record in (a regular file named as its directory beside the
         # checkpoints, a read-only mount): the fit runs, its faults on standard error (row 13017).
-        _log.warning("no fault record at %s (%s): a fatal signal's stacks go to standard error", path, error)
+        _log.warning("no fault record at %s (%s): a fatal signal's stacks go to standard error",
+                     path, str(error))
         yield None
         return
     with record:

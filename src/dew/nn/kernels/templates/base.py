@@ -130,7 +130,7 @@ def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tu
                   tuning.encoded(refusals), deterministic,
                   *(tuning.encoded(context) for context in contexts))
     except TypeError as unencoded:
-        _log.debug("%s's derivation is kept by no start: %s", type(op).__name__, unencoded)
+        _log.debug("%s's derivation is kept by no start: %s", type(op).__name__, str(unencoded))
         return None
     return verdict_store.stored_key(_code.op_provenance(op, ba.arguments), *fields)
 

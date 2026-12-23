@@ -184,7 +184,8 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
     token's rows held over every token (a walk's pass, one change of the kernel), exactly on integer
     operands (row 16812), and so are a GPU's of fewer tokens than a launch's tile holds, a decode step's
     (`xla_products.small_product`), which forms no product but for a router stating an algorithm that rounds
-    it, or one an Explicit axis splits as it does the rows."""
+    it, or one an Explicit axis splits as it does the rows: on any GPU issuing a warp's product, whatever
+    kernel its run names for its grouped products."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -212,14 +213,18 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
         np.testing.assert_array_equal(own[chosen == row], held[chosen == row])
         np.testing.assert_array_equal(rowed[by_row == row], held[by_row == row])
 
-    def products(precision) -> int:
-        """The dots a decode step's logits take of a router stating `precision`."""
-        with generation.assumed("sm103"):
+    def products(precision, target="sm103", **named) -> int:
+        """The dots a decode step's logits take of a router stating `precision` on `target`, its run naming
+        the kernels `named` names."""
+        with generation.assumed(target), generation.chosen(**named):
             traced = jax.make_jaxpr(lambda x: router.clone(precision=precision).apply(
                 {"params": params}, x, method=Router.logits))(x[:, :3])
         return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
 
     assert not products(None) and products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+    # A grouped products' kernel named is theirs alone, and an A100's warp product is a B300's height: the
+    # logits stay their reduction (row 19789).
+    assert not products(None, grouped_matmul="mosaic") and not products(None, "sm80")
 
     @jax.jit
     def routed(x, kernel, pass_delta, weights):

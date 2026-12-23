@@ -42,6 +42,7 @@ from jax._src.core import ManualAxisType
 from dew import _cache, _isolated, _pool, _records
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import compiling, kept_lowerings
+from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     import tokamax
@@ -289,7 +290,7 @@ def awaited(shipped: Future | None) -> Iterator[None]:
         try:
             parts = shipped.result().parts
         except NotLowered as unlowered:
-            _log.debug("a shipped launch is lowered here: %s", unlowered)
+            _log.debug("a shipped launch is lowered here: %s", str(unlowered))
     with contextlib.nullcontext() if parts is None else _records.scoped(kept_lowerings.SHIPPED, parts):
         yield
 
@@ -380,7 +381,7 @@ class _Workers:
                     lowered = _sent(held, taken)
                 except _isolated.IsolatedFailure as ended:
                     _told("failed")
-                    _log.warning("a Mosaic GPU lowering worker ended: %s", ended)
+                    _log.warning("a Mosaic GPU lowering worker ended: %s", str(ended))
                     future.set_exception(NotLowered(f"its worker ended: {ended}"))
                     lost, held = held, None
                     lost.__exit__(RuntimeError, None, None)
@@ -393,8 +394,8 @@ class _Workers:
                     continue
                 except Exception as error:  # Its launch lowered here, its error told: the next one sent.
                     _told("failed")
-                    _log.warning("a %s launch is lowered here: shipping it raised", type(taken.op).__name__,
-                                 exc_info=True)
+                    _log.warning("a %s launch is lowered here: shipping it raised\n%s",
+                                 type(taken.op).__name__, traceback_text(error))
                     future.set_exception(NotLowered(f"shipping it raised {error!r}"))
                     continue
                 served += 1
@@ -485,7 +486,7 @@ def _started() -> _isolated.Isolated | None:
     try:
         return _isolated.Isolated(_ON_THE_CPU)
     except OSError as failed:
-        _log.warning("a Mosaic GPU lowering worker cannot start: %s", failed)
+        _log.warning("a Mosaic GPU lowering worker cannot start: %s", str(failed))
         return None
 
 
@@ -588,7 +589,7 @@ def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
         held.append((*named, _pickled(value, named)))
     except _Unpicklable as left:
         _told("left out")
-        _log.debug("a shipped launch's state is left out: %s", left)
+        _log.debug("a shipped launch's state is left out: %s", str(left))
 
 
 _NAMED: dict[contextvars.ContextVar, tuple[str, str]] = {}
