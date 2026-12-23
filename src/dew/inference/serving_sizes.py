@@ -53,6 +53,10 @@ class StepSizes:
     """Whether the prompts prefill on a mesh of their own."""
     group: int
     """The slots of each group."""
+    repeatable: bool = False
+    """Whether a step reads and runs exactly what its rows take, by the requests alone (`Server.from_task`),
+    each size compiled as a step first needs it, none behind the steps: else a step waits on no compile and
+    runs a wider one already compiled, so the same requests run other widths once more has compiled."""
 
     @property
     def whole(self) -> Held:
@@ -131,9 +135,11 @@ class StepSizes:
 
     def _least(self, needed: Held, compiled: Iterable[Iterable[Sequence[int]]]) -> Held:
         """What a step reads and runs: what its rows take, `needed`, where every process has `compiled` that
-        step, else the least one compiled that holds it, the `whole` one last, whose compile chose the layout
-        or stated the step's workspace (`Programs.terms`) before any ran: a row that reaches further, drafts
-        deeper or sits higher waits on no compile."""
+        step or its steps are `repeatable`, else the least one compiled that holds it, the `whole` one last,
+        whose compile chose the layout or stated the step's workspace (`Programs.terms`) before any ran: a row
+        that reaches further, drafts deeper or sits higher waits on no compile."""
+        if self.repeatable:
+            return needed
         ready = held_by_all(compiled) | {self.whole}
         return min((held for held in ready if all(has >= takes for has, takes in zip(
             held, needed, strict=True))), key=lambda held: (math.prod(held), held))

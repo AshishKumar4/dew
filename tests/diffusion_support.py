@@ -44,7 +44,7 @@ class ZeroEndpoint(nn.Module):
 
 class ConditionalSourceOracle(nn.Module):
     """`SourceOracle` offset by its condition, so a guided walk reads back the combination that was
-    applied (`tools/guidance_reference.py` walks APG over it)."""
+    applied."""
 
     @nn.compact
     def __call__(self, x, temb, label):

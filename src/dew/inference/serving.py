@@ -211,7 +211,8 @@ class Server:
                  grammar: Grammar | None, rows: Rows, slots: int, capacity: int, admission: int,
                  default_budget: int | None, max_length: int | None, decode_steps: int,
                  prefix: int | Literal["prompt"] | None = None, precision: Numerics | None = None,
-                 progress: Progress = END, prefill_mesh: Mesh | None = None, n: int = 1) -> None:
+                 progress: Progress = END, prefill_mesh: Mesh | None = None, n: int = 1,
+                 repeatable: bool = False) -> None:
         if type(slots) is not int or slots < 1:
             raise ValueError("slots must be a positive number of resident rows")
         # The continuations a request draws (`TextGeneration.n`), each a row of its own.
@@ -272,7 +273,7 @@ class Server:
         """Rows seated so far, each row's place among them its `Row.seat`."""
         self.sizes = StepSizes(rows, capacity, admission // self.groups, decode_steps,
                                reaches=reads_to_reach(model, rows), apart=prefill_mesh is not None,
-                               group=slots // self.groups)
+                               group=slots // self.groups, repeatable=repeatable)
         """The sizes its steps come in."""
         self.programs = Programs(
             model, variables, self.sizes, slots=slots, pad_id=self.pad_id, head=sampling.head,
@@ -583,7 +584,8 @@ class Server:
     @classmethod
     def from_task(cls, task: TextGeneration, *, slots: int, capacity: int,
                   admission: int | None = None, cache: ServedCache | None = None, chunk: int | None = None,
-                  decode_steps: int = 1, prefill_mesh: Mesh | None = None) -> Server:
+                  decode_steps: int = 1, prefill_mesh: Mesh | None = None,
+                  repeatable: bool = False) -> Server:
         """Build a server over the task's model, weights, processor and policy.
 
         `capacity` is rounded up to whole 64-slot tiles and whole pages, and
@@ -665,6 +667,9 @@ class Server:
         only before its first iteration, so the slots take more iterations
         to fill (docs/performance.md).
 
+        `repeatable` sizes every step by the requests alone, each new size waiting for its compile, so the
+        same requests repeat bit for bit where the device's arithmetic does, on a new server or a used one.
+
         A server draws at the progress its task draws at (`TextGeneration.progress`), the run's end or a
         run's, and `reload` moves it to the version it serves.
         """
@@ -695,7 +700,7 @@ class Server:
                 default_budget=task.max_new_tokens,
                 max_length=task.max_length,
                 decode_steps=decode_steps, prefix=task.prefix, precision=task.precision,
-                progress=task.progress, prefill_mesh=prefill_mesh, n=task.n,
+                progress=task.progress, prefill_mesh=prefill_mesh, n=task.n, repeatable=repeatable,
             )
 
     @functools.cached_property
@@ -1016,7 +1021,7 @@ class Server:
                 group = self.sizes.group
                 with self.programs.context():
                     for sources, targets in by_group(moves, self.groups, group, group, group // 2, 1):
-                        self._resident, self._carried = self.programs.over.movers["moved"](
+                        self._resident, self._carried = self.programs.moved(
                             self._resident, self._carried, sources, targets)
             if part := max(held["part"] for held in said):
                 # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
@@ -1024,7 +1029,8 @@ class Server:
                 continue
             self.programs.agreed_ready = all(held["ready"] for held in said)
             steps = held_by_all(held["decodes"] for held in said)
-            self.programs.narrowest = min((step.rows for step in steps), default=self.sizes.group)
+            self.programs.narrowest = 1 if self.sizes.repeatable else min(
+                (step.rows for step in steps), default=self.sizes.group)
             if not any(held["busy"] for held in said):
                 # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
                 # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
@@ -1389,9 +1395,9 @@ class Server:
         own room from the server's `chunk` on. No step known to pass its devices' room is launched, and no row
         pays for another's piece.
 
-        No row that draws waits on a compile either: beside one, a step takes the prompts a compiled one
-        does, none where there is none, and the size given last is the step to compile behind the others for
-        those left waiting in their slots (`Programs.fitting`, None for none)."""
+        No row that draws waits on a compile either, but in a repeatable server: beside one, a step takes the
+        prompts a compiled one does, none where there is none, and the size given last is the step to compile
+        behind the others for those left waiting in their slots (`Programs.fitting`, None for none)."""
         waiting = {group: [NextPiece(*piece) for piece in pieces] for held in said
                    for group, pieces in held["pieces"]}
         counted, draws = (any(held[name] for held in said) for name in ("counted", "draws"))
@@ -1409,7 +1415,7 @@ class Server:
             return sized(0, groups), groups, None
         candidates = [sized(rows, groups) for rows in admission_counts(
             max(map(len, waiting.values())), self.admission // self.groups)]
-        beside = said if draws else ()
+        beside = said if draws and not self.sizes.repeatable else ()
         if not beside:
             self.programs.awaited(candidates)
         size, known, lacking = self.programs.fitting(candidates, beside)

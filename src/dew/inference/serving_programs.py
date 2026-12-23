@@ -442,10 +442,16 @@ class Programs:
     def _compile_moved(self, over: PoolPrograms) -> None:
         """Compile the program that moves rows down over `over`'s pool (`Server._compacted`), at most half of
         each group's, once: with the first of its steps that runs fewer rows than all (`compiled`), as none
-        moves before."""
+        moves before, or before the first move of a repeatable server's (`moved`)."""
         if "moved" not in over.movers:
             places = jax.ShapeDtypeStruct((self.groups, max(1, self.sizes.group // 2)), jnp.int32)
             over.movers["moved"] = compiled_for(move_program(over.formats), *over.state, places, places)
+
+    def moved(self, resident: Slots, carried: Slots, sources: np.ndarray, targets: np.ndarray
+              ) -> tuple[Slots, Slots]:
+        """The state with each group's rows at `sources` moved to `targets` (`Server._compacted`)."""
+        self._compile_moved(self.over)
+        return self.over.movers["moved"](resident, carried, sources, targets)
 
     def _compiled_over(self, part: int, calls: Iterable[Call],
                        smaller: Mapping[int, PoolPrograms]) -> PoolPrograms:
@@ -638,7 +644,7 @@ class Programs:
         lacks pages the size that holds it, and else the next one once a group's rows hold half its part, a
         size's own lead over the next, as each doubles the one before it."""
         rows = self.rows
-        if (not isinstance(rows, PagedRows) or self.ahead is not None or self.ready
+        if (not isinstance(rows, PagedRows) or self.ahead is not None or self.ready or self.sizes.repeatable
                 or rows.pages[0].count >= rows.most):
             return 0
         if rows.short:
@@ -683,7 +689,7 @@ class Programs:
         where it read or ran more than its rows take. Every process starts it at one step, its agreements a
         stream of their own; one that did not compile is not tried again, its rows read by the steps that hold
         more."""
-        if any(held["calls_behind"] for held in said) or any(held["counted"] for held in said):
+        if self.sizes.repeatable or any(held["calls_behind"] or held["counted"] for held in said):
             return
         if self.behind is not None:
             (chosen, compiled), self.behind = self.behind, None
@@ -780,8 +786,8 @@ class Programs:
     def grows(self) -> bool:
         """Whether the pool may grow with no step waiting on a compile: a larger one's programs ready here, or
         over several processes, which take each step's choices together, on every one as the last step
-        agreed."""
-        return self.agreed_ready if self.pooled else self.larger_ready()
+        agreed; always where the server's steps are repeatable, which wait."""
+        return self.sizes.repeatable or (self.agreed_ready if self.pooled else self.larger_ready())
 
     def larger_ready(self) -> bool:
         """Whether this process holds a larger pool's programs compiled: none where the compile behind its

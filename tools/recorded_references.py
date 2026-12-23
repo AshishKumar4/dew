@@ -760,7 +760,8 @@ def _rows_evidence(label: str, seeds: range, rows) -> dict[str, np.ndarray]:
             f"{label}.shape.{name}": shapes[name],
             f"{label}.dtype.{name}": np.asarray(summaries[0].dtype)})
         if summaries[0].example_mse is not None:
-            # An example of no sized row leaves its leaf's worst rows unread (NaN), as `example_worst` does.
+            # A leaf of no rows holds no worst row on any example (NaN), as an example of no sized row holds
+            # none (`example_worst`).
             unread = np.full(len(summaries[0].example_mse), np.nan)
             evidence[f"{label}.example_mse.{name}"] = np.stack([leaf.example_mse for leaf in summaries])
             evidence[f"{label}.example_worst.{name}"] = np.stack(

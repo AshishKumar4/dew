@@ -733,41 +733,101 @@ def test_a_delayed_nvfp4_chain_on_split_rows_reverses_as_its_projections_apart()
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_current_nvfp4_expert_layer_sorting_its_split_tokens_takes_the_whole_layers_scales():
-    """Row 19404: an expert layer whose tokens a sequence axis splits, each device sorting its own slots
-    (`ExpertMLP(dispatch="global")`, `moe._sorted_locally`) on a sequence and expert mesh, under NVFP4's
-    current scaling, the halves' tokens and cotangents peaking 64 times apart: its slots and its tokens'
-    gradient are the one-device layer's bitwise, each projection's rows and cotangent quantized under the
-    whole layer's scales (`moe._dispatched`'s `projections.rows_split_over`), where each device took its
-    own."""
-    rng = np.random.default_rng(19404)
-    x = rng.standard_normal((2, 256, 128)).astype(np.float32)
-    x[:, 128:] *= 64
-    cotangent = rng.standard_normal((2, 256, 128)).astype(np.float32)
-    cotangent[:, :128] *= 64
-    x, cotangent = jnp.asarray(x, jnp.bfloat16), jnp.asarray(cotangent, jnp.bfloat16)
-    weights = jnp.asarray(rng.uniform(0.2, 0.8, (2, 256, 2)), jnp.float32)
-    indices = jnp.asarray(rng.choice(4, (2, 256, 2), p=[0.55, 0.25, 0.15, 0.05]), jnp.int32)
-    layer = moe.ExpertMLP(4, 128, 128, dispatch="global", dtype=jnp.bfloat16)
-    params = nn.unbox(layer.init(jax.random.key(19404), x, weights, indices))
+@pytest.mark.parametrize(("dispatch", "routing"), [("global", "skewed"), ("exchange", "skewed"),
+                                                   ("global", "guarded"), ("exchange", "guarded")])
+def test_a_current_nvfp4_dispatchs_products_on_split_tokens_hold_check_1_against_one_device(dispatch,
+                                                                                         routing):
+    """Row 19404: a dispatch's projection of two expert products (`moe.expert_dispatch`'s `project`) on a
+    sequence and expert mesh, each device sorting its own slots (`global`) or exchanging them with its
+    experts' shards (`exchange`), under NVFP4's current scaling, the halves' tokens and cotangents peaking 64
+    times apart: each product's tensor scales its own rows' and bank share's as its device sees them, a
+    round's where routing overflows (`skewed`), its slots and its tokens' gradient as exact as the one-device
+    dispatch's, whose products take the whole layer's (check 1). So too where the projection skips its
+    products on a device whose groups hold no rows (`guarded`: one sequence half's slots all to the sentinel
+    under `global`, to one expert shard alone under `exchange`): its branch is its device's own, and no
+    collective runs inside it (a product taking its scales over the rows' axes hung)."""
+    from dew.mesh import DEFAULT_RULES
 
-    def pulled(params, x, weights, indices, cotangent):
-        with generation.run_precision(NVFP4):
-            out, pull = jax.vjp(lambda x: layer.apply(params, x, weights, indices), x)
+    mesh = MeshSpec(sequence=2, expert=2, explicit=("sequence", "expert")).build(jax.devices()[:4])
+    P = jax.sharding.PartitionSpec
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        x = rng.standard_normal((2, 256, 128)).astype(np.float32)
+        x[:, 128:] *= 64
+        cotangent = rng.standard_normal((2, 256, 2, 128)).astype(np.float32)
+        cotangent[:, :128] *= 64
+        banks = rng.standard_normal((2, 4, 128, 128)).astype(np.float32) / 8
+        banks[:, :2] *= 64
+        indices = rng.choice(4, (2, 256, 2), p=[0.55, 0.25, 0.15, 0.05])
+        if routing == "guarded" and dispatch == "global":
+            indices[:, :128] = 4
+        elif routing == "guarded":
+            indices[..., 0] = rng.choice(2, (2, 256))
+            indices[:, :128, 1] = 4
+            indices[:, 128:, 1] = 2 + rng.choice(2, (2, 128))
+        return (jnp.asarray(banks[0]), jnp.asarray(banks[1]), jnp.asarray(x, jnp.bfloat16),
+                jnp.asarray(indices, jnp.int32), jnp.asarray(cotangent, jnp.bfloat16))
+
+    def reference(dtype, *, on=None):
+        # The dispatch's projection at `dtype`, under NVFP4, on one device or `on` the mesh.
+        def project(rows, sizes, _ids, parameters):
+            first, second = parameters
+            product = functools.partial(moe.expert_projection, dtype=dtype, implementation="auto",
+                                        precision=None)
+
+            def both():
+                return product(jax.nn.relu(product(rows, first, sizes)), second, sizes)
+
+            if routing == "guarded":
+                shape = jax.eval_shape(both)
+                return jax.lax.cond(jnp.sum(sizes) > 0, both,
+                                    lambda: jnp.zeros(shape.shape, shape.dtype)), ()
+            return both(), ()
+
+        def pulled(up, down, x, indices, cotangent):
+            def slots(x):
+                out, _ = moe.expert_dispatch(project, x, indices, (up, down), (("exp", "embed", "mlp"),) * 2,
+                                             num_experts=4, dispatch="global" if on is None else on,
+                                             output_dtype=dtype)
+                return out
+
+            with generation.run_precision(NVFP4):
+                out, pull = jax.vjp(slots, x)
+                if on is not None:
+                    cotangent = jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec)
+                return out, *pull(cotangent.astype(out.dtype))
+        return pulled
+
+    @as_given
+    def split(up, down, x, indices, cotangent):
+        def placed(spec, value):
+            return jax.device_put(value, jax.sharding.NamedSharding(mesh, spec))
+
+        with nn.logical_axis_rules(DEFAULT_RULES), jax.set_mesh(mesh):
+            return jax.jit(reference(jnp.bfloat16, on=dispatch))(
+                placed(P("expert", None, None), up), placed(P("expert", None, None), down),
+                placed(P(None, "sequence", None), x), placed(P(None, "sequence", None), indices),
+                placed(P(None, "sequence", None, None), cotangent))
+
+    @as_given
+    def truth(up, down, x, indices, cotangent):
+        # Each slot's expert's projection of its token in float64, a slot past the experts none.
+        with jax.enable_x64(new_val=True):
+            up, down, x, cotangent = widened((up, down, x, cotangent))
+
+            def slots(x):
+                return sum(jnp.where((indices == expert)[..., None],
+                                     (jax.nn.relu(x @ up[expert]) @ down[expert])[..., None, :], 0)
+                           for expert in range(4))
+
+            out, pull = jax.vjp(slots, x)
             return out, *pull(cotangent)
 
-    whole = jax.jit(pulled)(params, x, weights, indices, cotangent)
-    mesh = MeshSpec(sequence=2, expert=2, explicit=("sequence", "expert")).build(jax.devices()[:4])
-    rows_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "sequence", None))
-    banks_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", None, None))
-    # The cotangent laid as the explicit mesh lays the slots.
-    slots_on = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", "sequence", None))
-    with jax.set_mesh(mesh):
-        placed = (jax.device_put(each, rows_on) for each in (x, weights, indices))
-        laid = jax.device_put(cotangent, slots_on)
-        split = jax.jit(pulled)(jax.device_put(params, banks_on), *placed, laid)
-    for mine, theirs in zip(split, whole, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine).view(np.uint16), np.asarray(theirs).view(np.uint16))
+    with nn.logical_axis_rules(DEFAULT_RULES):
+        assert_as_exact(split, jax.jit(reference(jnp.bfloat16)), draw,
+                        f"a current NVFP4 {dispatch} dispatch's products, {routing} routing", seeds=SEEDS,
+                        truth_fn=truth)
 
 
 def test_a_current_nvfp4_general_product_in_a_rows_map_reads_its_stated_axes_as_the_direct_one_does():
