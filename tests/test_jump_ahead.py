@@ -119,11 +119,12 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
 def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
     """A tight start whose whole schedule, or a missed jump's, prices every place of its ladder and reads none
     as fitting at any split asks the place priced nearest clearing its shortfall once, its narrow copies as
-    the start holds them, and refuses where it misses, naming it (`Jump.closest`): one compile past the start
-    and its missed jump, where a refusal on the price alone would refuse whenever the price erred, and the
-    places of least memory, each asked, compiled one after another (row 19633; row 16533: a large MoE step
-    far past its devices' memory compiled every rung of its ladder for hours before it refused). A device
-    holds the decoder's arguments and not one tile of its logits."""
+    the start holds them, then that place at XLA's default options, which no schedule prices, and refuses
+    where both miss, naming them (`Jump.closest`, `Jump.defaults`): two compiles past the start and its
+    missed jump, where a refusal on the price alone would refuse whenever the price erred, and the climb
+    compiled every rung one after another (row 19633; row 16533: a large MoE step far past its devices'
+    memory compiled every rung of its ladder for hours before it refused). A device holds the decoder's
+    arguments and not one tile of its logits."""
     from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
@@ -131,8 +132,11 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
         planned(decoder(2**28), TEXT)
     probes, jump = refused.value.probes, refused.value.jump
     assert jump["closest"] and "missed_by" in jump, jump
-    assert len(probes) == 2 + ("missed" in jump) and not any(probe.fits for probe in probes), (probes, jump)
-    assert probes[-1].rung == jump["rung"] and probes[-1].rung["narrow"] == probes[0].rung["narrow"], probes
+    asked = 2 + ("missed" in jump) + ("defaults" in jump)
+    assert len(probes) == asked and not any(probe.fits for probe in probes), (probes, jump)
+    closest = probes[asked - 1 - ("defaults" in jump)].rung
+    assert closest == jump["rung"] and closest["narrow"] == probes[0].rung["narrow"], (probes, jump)
+    assert "defaults" not in jump or probes[-1].rung == jump["defaults"], (probes, jump)
 
 
 HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
@@ -463,5 +467,7 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     assert probes[1]["narrow"] == probes[0]["narrow"] and probes[1]["split"] == probes[0]["split"], probes
     asked, jump = refused.value.probes, refused.value.jump
     assert jump["closest"] and "missed_by" in jump, jump
-    assert len(asked) == 2 + ("missed" in jump) and not any(probe.fits for probe in asked), (asked, jump)
-    assert asked[-1].rung == jump["rung"] and asked[-1].rung["narrow"] == asked[0].rung["narrow"], asked
+    count = 2 + ("missed" in jump) + ("defaults" in jump)
+    assert len(asked) == count and not any(probe.fits for probe in asked), (asked, jump)
+    closest = asked[count - 1 - ("defaults" in jump)].rung
+    assert closest == jump["rung"] and closest["narrow"] == asked[0].rung["narrow"], (asked, jump)

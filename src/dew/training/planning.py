@@ -684,6 +684,10 @@ class Jump(NamedTuple):
     closest: bool = False
     """Whether no place cleared its shortfall where the schedule priced every one: this the place priced to
     free the most, asked once, a miss of it the search's refusal (row 19633)."""
+    defaults: Rung | None = None
+    """A closest place's own at other options (XLA's defaults or effort, the ladder's first such), which no
+    schedule prices (`kept_at`: a pair of compiles measures what options change), asked where the closest
+    misses, before the search refuses."""
 
 
 class Lower(Protocol):
@@ -1653,9 +1657,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
               parted: Callable[[Rung], int | None]) -> tuple[int | None, list[Rung]]:
         """Ask the start at XLA's default effort where it missed at XLA's effort (`at_default_effort`); then
         price one jump from the starting miss, and on a miss there, one from that new schedule. A jump to the
-        place priced closest where none cleared (`Jump.closest`) that misses refuses (`_NoneFits`): a second
-        compile measured it, where a refusal on the price alone would refuse whenever the price erred (row
-        19633). Where no jump reads a place, the climb asks on (`climbed`)."""
+        place priced closest where none cleared (`Jump.closest`) that misses asks that place at XLA's default
+        options where the ladder holds it, which no schedule prices (`Jump.defaults`), and a miss there too
+        refuses (`_NoneFits`): compiles measured them, where a refusal on the price alone would refuse
+        whenever the price erred (row 19633). Where no jump reads a place, the climb asks on (`climbed`)."""
         jumped: list[Rung] = []
         if (split := self.at_default_effort(start, ask)) is not None:
             return split, jumped
@@ -1667,6 +1672,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if (split := self.asked_jump(jump, candidates, named, ask)
                     or (None if jump.closest else parted(jump.rung))) is not None:
                 return split, jumped
+            if jump.defaults is not None:
+                self.at(jump.defaults)
+                self.jump["defaults"] = self.current()
+                twin = jump._replace(rung=jump.defaults)
+                if (split := self.asked_jump(twin, candidates, named, ask)) is not None:
+                    return split, jumped
             if jump.closest:
                 raise _NoneFits
             jumped.append(jump.rung)
@@ -2180,10 +2191,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # its misses (row 19633).
             margins = self.gather(sorted([at, index, frees - short]
                                          for (at, index), (frees, _, short) in nearest.items()))
-            whole = set(range(len(places)))
-            if not all(whole <= {at for at, *_ in each} for each in margins):
+            priced_by_each = set.intersection(*({at for at, *_ in each} for each in margins))
+            # A place at other options than the start's no schedule prices (`kept_at`); the closest's own at
+            # them is asked after it (`Jump.defaults`).
+            unpriced = sorted(at for at in set(range(len(places))) - priced_by_each
+                              if places[at].options == start.options)
+            if unpriced:
                 why = "a place some process's schedule prices none of"
-                self.jump = {"jumped": False, "why": why, **missed}
+                self.jump = {"jumped": False, "why": why, "unpriced": [self.stated_place(places[at])
+                                                                     for at in unpriced], **missed}
                 _log.warning("the start's schedule prices no place for its next compile: %s", why)
                 return None
             pairs = set.intersection(*({(at, index) for at, index, _ in each} for each in margins))
@@ -2244,7 +2260,20 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "copies, at %d microbatches: %s", "nearest fitting" if closest else "fitting",
                   keeping.stated(jump.modules), jump.tile, "with" if jump.narrow else "without",
                   candidates[index], json.dumps(self.jump, sort_keys=True))
-        return Jump(jump, index, frees, short, coarsest, closest)
+        # The closest place as the ladder holds it first at other options (`ladder`), unasked.
+        defaults = next((place for place in places
+                         if closest and place.options != jump.options and place not in self.asked
+                         and dataclasses.replace(place, xla_defaults=jump.xla_defaults,
+                                                 pipelined=jump.pipelined) == jump), None)
+        return Jump(jump, index, frees, short, coarsest, closest, defaults)
+
+    def stated_place(self, place: Rung) -> dict[str, JSON]:
+        """`place` as a record states a rung (`current`), the search left where it stood."""
+        standing = self.rung_now()
+        self.at(place)
+        stated = self.current()
+        self.at(standing)
+        return stated
 
     def by_shortfall(self, rungs: list[Rung], missed: tuple[int, LiveSet] | None
                      ) -> tuple[list[Rung], Rung | None]:
