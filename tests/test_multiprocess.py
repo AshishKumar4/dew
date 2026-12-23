@@ -2007,7 +2007,9 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
     its own description or one name both copies share, or another count of
     them, where its first read fails, where its
     stream (one Dew does not know endless) runs out a step before its peers',
-    where its batch lacks a field, or where its listing has not yet seen the
+    where its batch lacks a field, where its share fails to open, as a run handed
+    a state inside an update starts reading on or, at its cap already, saves its
+    stream's start (row 19780), or where its listing has not yet seen the
     newest checkpoint a resume reads, every process refuses with the cause,
     rather than one raising alone while its peers enter a step or a restore
     it never joins. Streams that run out at the same step on every process
@@ -2031,11 +2033,16 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         failed = {"type": "PeerFailure", "phase": "training read", "named": 1}
         own = {"type": "ValueError", "phase": None, "named": None}
         assert report["first_read"]["refused"] == (failed if rank == 0 else own), report
+        for case, phase in (("handed", "handed stream start"), ("handed_on", "training stream open")):
+            opening = {"type": "PeerFailure", "phase": phase, "named": 1}
+            assert report[case]["refused"] == (opening if rank == 0 else own), (case, report)
         assert report["layout"]["refused"] == {"type": "PoolDiffers", "phase": "training batch layout",
                                                "named": 1}
         # A stream one process ends refuses where it ends, past the steps both read; a listing older than
         # the pool's newest checkpoint restores nothing.
         assert report["eof"]["refused"] == {"type": "StreamsEnded", "phase": "training read", "named": 1}
+        # A share holding none, which borrowed a peer's first batch to declare its input, ends there alike.
+        assert report["inferred"]["refused"] == report["eof"]["refused"], report
         newest = {"type": "PoolDiffers", "phase": "newest checkpoint", "named": 1}
         assert report["stale"] == {"refused": newest, "restored": None}, report
 
