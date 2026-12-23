@@ -69,6 +69,29 @@ class OutsideTable(ValueError):
                 "it indexes: its tokens come from another vocabulary than the model's")
 
 
+def _inside(checked: jax.Array, media: Mapping[str, jax.Array], *, rows: int,
+            replaced: tuple[int, ...]) -> jax.Array:
+    """Whether `checked`'s ids all read a row of a table of `rows`: an id in `replaced`, or at a slot
+    `media`'s fields fill (`media_slots`), read as any (`Field.within`)."""
+    if media:
+        checked = jnp.where(media_slots(media, checked.shape, xp=jnp), 0, checked)
+    if replaced:
+        checked = jnp.where(jnp.isin(checked, jnp.asarray(replaced, checked.dtype)), 0, checked)
+    return (jnp.min(checked) >= 0) & (jnp.max(checked) < rows)
+
+
+@functools.cache
+def _verdict() -> Callable[..., jax.Array]:
+    """`_inside` as one program of Dew's compile point (`dew.nn.kernels.options.program`), read where a
+    verdict is first asked, never at load (the compile point loads the kernels): a host admission's verdict
+    on device rows runs its executable, compiled once for its rows' shapes and placement, where eager
+    operations each compiled again under every trace context a caller held, and JAX's AutoPGLE profiled
+    and compiled each again after its first runs; within a step's trace it is part of the step's program."""
+    from dew.nn.kernels.options import program
+
+    return program(_inside, static_argnames=("rows", "replaced"))
+
+
 @dataclass(frozen=True)
 class Field:
     """A batch field and its per-example shape, such as `Field("image", (128, 128, 3))`."""
@@ -146,18 +169,13 @@ class Field:
         checked = jnp.asarray(value.tokens if isinstance(value, ModelInputs) else value)
         if table is None or checked.size == 0 or not jnp.issubdtype(checked.dtype, jnp.integer):
             return None
+        placed = {}
         if isinstance(value, ModelInputs) and (media := self._media(value)):
             from dew.nn.sharding import placed_alike
 
             placed = {name: placed_alike((checked, jnp.asarray(v)), broadcast=True)[1]
                       for name, v in media.items()}
-            mask = media_slots(placed, checked.shape, xp=jnp)
-            checked, mask = placed_alike((checked, mask))
-            checked = jnp.where(mask, 0, checked)
-        if table.replaced:
-            replaced = jnp.asarray(tuple(table.replaced), checked.dtype)
-            checked = jnp.where(jnp.isin(checked, replaced), 0, checked)
-        return (jnp.min(checked) >= 0) & (jnp.max(checked) < table.rows)
+        return _verdict()(checked, placed, rows=table.rows, replaced=tuple(sorted(table.replaced)))
 
     def _media(self, value: ModelInputs) -> Mapping[str, object]:
         """The media index fields of `value` whose slots its model fills (`TokenTable.media`), none where it

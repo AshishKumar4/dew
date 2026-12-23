@@ -673,7 +673,7 @@ class Trainer(Generic[Loss, Effects]):
         return Stepping(self._settings(objective), bound(self._step_key, objective, compiler), self.shardings,
                         bound(self._loss_shape, objective=objective, device=device), self._staging,
                         compiler.phase_passes.sampled is not None, device, self._traced_on, self._shape,
-                        self._validation)
+                        self._validation, _cache.carried())
 
     @functools.cached_property
     def _staging(self) -> StageLocal:
@@ -1105,7 +1105,8 @@ class Trainer(Generic[Loss, Effects]):
         returns bound to them (`DrawBindings`)."""
         self._update_known()
         self._handed_ahead()
-        _compiler.admit_batch(self.objective, batch, has_device_steps=bool(self.phase_passes.steps(batch)))
+        _compiler.admit_batch(self.objective, batch, has_device_steps=bool(self.phase_passes.steps(batch)),
+                              under=_cache.carried())
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None
