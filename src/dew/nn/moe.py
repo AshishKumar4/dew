@@ -130,7 +130,6 @@ from .sharding import (
     held_manual,
     on_shards,
     pipeline_stages,
-    placed_back,
     placed_for_map,
     typed_mesh,
     whole_along,
@@ -1650,11 +1649,10 @@ def _dispatched[Parameters](
         return _dispatch_local(project, x, indices, parameters, input_weights, initial, sizes,
                                groups=groups, gathered_project=gathered_project, combined=combined,
                                dropped=capacity is not None, mesh=mesh)
-    rows, positions = x.shape[0], ('activation_batch', 'activation_length')[:x.ndim - 1]
+    positions = ('activation_batch', 'activation_length')[:x.ndim - 1]
     held_rows = exchanged_rows((x, indices, input_weights, initial), positions,
                                (EXPERT_AXIS,) if exchanging else None, groups)
-    (x, indices, input_weights, initial), (placed_tokens, placed_routing) = held_rows[:2]
-    (tokens, routing), spread = held_rows.mapped, held_rows.spread
+    (x, indices, input_weights, initial), (tokens, routing) = held_rows.operands, held_rows.mapped
     split = spec_axes(tokens)
     # A pipeline's vmapped stage dimension must be manual. With one stage
     # there is no pipeline or corresponding cotangent reduction.
@@ -1726,10 +1724,7 @@ def _dispatched[Parameters](
         body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, started, counts),
         out_specs=(tokens if combined else P(*routing, None), P()), check_vma=False)(
             x, indices, parameters, input_weights, initial, counted)
-    if spread:
-        projected = held_rows.back(
-            placed_back(placed_tokens if combined else P(*placed_routing, None), projected))
-    return projected[:rows], observed
+    return held_rows.back(projected, routed=not combined), observed
 
 
 def _sorted_locally[Parameters](

@@ -494,32 +494,40 @@ def test_a_combined_exchange_beside_an_axis_of_one_device_computes_the_global_di
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("batch", [2, 3])
-def test_a_spread_exchange_on_a_mixed_mesh_pads_once_and_lies_as_its_layout_places_its_tokens(batch):
-    """A combined exchange on a mixed mesh (`MeshSpec(expert=2, explicit=("expert",))` on four devices, its
-    Auto data axis two) under a layout placing the batch on the Auto data axis and the length whole: its rows
-    spread over the Explicit expert axis too, padded once to their whole split of four (an odd batch's three
-    rows as an even one's two, `expert_exchange.exchanged_rows`), its loss and gradients the global dispatch's
-    in float64, and its output placed back on the data axis alone as the layout places the tokens (row 19573's
-    review: the Auto axis went into the Explicit reshard, which refuses one; the rows padded to the batch's
-    split, then again)."""
+@pytest.mark.parametrize("explicit", ["expert", "data"])
+@pytest.mark.parametrize(("batch", "rows"), [(2, 4), (3, 4), (5, 8)])
+def test_a_spread_exchange_on_a_mixed_mesh_pads_once_and_lies_as_its_layout_places_its_tokens(
+        explicit, batch, rows):
+    """A combined exchange on a mixed mesh of four devices, its data and expert axes two each and one of them
+    Explicit, the other Auto, under a layout placing the batch on the data axis and the length whole: its
+    rows spread over the expert axis too, laid out at once from the batch's rows to the `rows` both splits
+    take (`expert_exchange.exchanged_rows`: an odd batch of three as an even one of two, five as eight, each
+    shard's four), no extent between; its loss and gradients the global dispatch's in float64, and its output
+    placed as the layout places the unpadded tokens, an odd batch's whole (row 19573's review: the Auto axis
+    went into the Explicit reshard, which refuses one; the rows padded to the batch's split, then again; the
+    output placed on the Explicit data axis as the padded rows were, which three rows do not divide)."""
     from jax.sharding import PartitionSpec as P
 
     from dew.mesh import DEFAULT_RULES
 
     rules = (("activation_batch", "data"), ("activation_length", None),
              *(rule for rule in DEFAULT_RULES if rule[0] not in ("activation_batch", "activation_length")))
-    mesh = MeshSpec(expert=2, explicit=("expert",)).build(jax.devices()[:4])  # Its data axis two.
+    mesh = MeshSpec(expert=2, explicit=(explicit,)).build(jax.devices()[:4])
     with jax.enable_x64(new_val=True):
         pairs, (output, laid), program = _exchanged_beside_global(
-            mesh, P("data", None, None) if batch == 2 else P(), rules, (batch, 16, 8))
+            mesh, P("data", None, None) if batch % 2 == 0 else P(), rules, (batch, 16, 8))
         for found, want, label in pairs:
             assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
     maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"]
     # The tokens', their routes' and their weights' rows, each `[rows, 16, ...]` as the map takes them.
-    rows = {var.aval.shape[0] for equation in maps for var in equation.invars
-            if var.aval.ndim == 3 and var.aval.shape[1] == 16}
-    assert maps and rows == {4}, rows
+    taken = {var.aval.shape[0] for equation in maps for var in equation.invars
+             if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert maps and taken == {rows}, taken
+    # Outside the map, those rows are the batch's or the map's alone: no extent of a padding between.
+    outside = {var.aval.shape[0] for equation in equations(
+        program.jaxpr, skip=lambda equation: equation.primitive.name == "shard_map")
+        for var in equation.outvars if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert outside <= {batch, rows}, outside
     # Its output lies as the global dispatch's on the mesh does, the layout's placement of the tokens.
     assert output.sharding.is_equivalent_to(laid.sharding, 3), (output.sharding, laid.sharding)
 
