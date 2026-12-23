@@ -71,7 +71,8 @@ def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tu
     derivatives differentiate too, each entry's cotangent its slice's."""
     read = []
     for array, axes in zip(arrays, axes_of, strict=True):
-        blocked = [(at, span) for at, span in enumerate(map(side_axes_of.blocks_of, axes)) if span is not None]
+        spans = enumerate(map(side_axes_of.blocks_of, axes))
+        blocked = [(at, span) for at, span in spans if span is not None]
         if blocked:
             at, span = blocked[0]
             read.append(jnp.repeat(array, span, axis=at))

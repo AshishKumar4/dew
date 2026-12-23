@@ -666,7 +666,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
         return functools.partial(plan, tokens, other[0], *sides, output_dtype=out_dtype, b_layout=b_layout,
                                  hook=hook, prologue_a=prologue_a)
-    offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(args[2], jnp.int32))])
+    sizes = jnp.asarray(args[2], jnp.int32)
+    offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes)])
     if plan is _rime_composites.grouped_tgmm:
         # Each group's rows of `tokens` transposed times its rows of the cotangent, those at its table's rows where
         # it has one (`gathered_steps`): `[G, K, N]`.

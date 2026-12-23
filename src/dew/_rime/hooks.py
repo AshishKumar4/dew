@@ -126,7 +126,7 @@ def _walk(builder, jaxpr, env: dict) -> None:
             scope.update({var: _constant(builder, value)
                           for var, value in zip(inner.constvars, inner.consts, strict=True)})
             _walk(builder, inner, scope)
-            for out, var in zip(eqn.outvars, closed.jaxpr.outvars, strict=True):
+            for out, var in zip(eqn.outvars, inner.outvars, strict=True):
                 env[out] = _read(builder, scope, var)
             continue
         env.update(zip(eqn.outvars, _made(builder, eqn, name, args), strict=True))
