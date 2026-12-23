@@ -169,7 +169,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Each stream's ring `stages` deep, or as deep as `depths` names it: a walk turns each at its own
         # depth (`rings.Turn.within`), and its producer loads each at its own turn (`rings.streamed`).
         depth = {name: (depths or {}).get(name, stages) for name in blocks}
-        allocated = {name: gathered_rows.ring(shape, dtype, depth[name], consumers=consumers)
+        # A gathered stream's rows copied at the swizzle the launch states, as a loaded one's (a 64-row
+        # tcgen05 product's halves', `Tcgen05Chunks.streams`): its own widest only where it states none.
+        allocated = {name: gathered_rows.ring(shape, dtype, depth[name], consumers=consumers,
+                                              swizzle=(swizzles or {}).get(name))
                      if name in gathered else
                      ring(shape, dtype, depth[name], consumers=consumers, multicast=name in multicast,
                           swizzle=(swizzles or {}).get(name, None if swizzles else
