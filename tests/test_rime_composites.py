@@ -1128,11 +1128,12 @@ def _laid_step(rows: int, depth: int, width: int):
 
 @NATIVE_RIME
 @pytest.mark.parametrize("rows", [1, 4])
-def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_xlas_product_unless_rimes_gemv_is_named(rows):
     """A draw's rows (`moe.inference_exchanges`) by a dense kernel lying depth-contiguous (a server's
-    `depth_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
-    the kernel where it lies, the compiled step writing no kernel-sized copy (no pad, no transpose), its
-    value the product's (sm103, compile-only; its sums interpreted on a CPU)."""
+    `depth_formats`), its width no whole tile (2080): XLA's product by default, Rime's decode GEMV reading a
+    matrix once a row; named, Rime's decode GEMV (`rime.splitk_gemv`) reads the kernel where it lies, the
+    compiled step writing no kernel-sized copy (no pad, no transpose), its value the product's (sm103,
+    compile-only; its sums interpreted on a CPU)."""
     from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
@@ -1156,6 +1157,11 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
              jax.ShapeDtypeStruct((depth, width), jnp.bfloat16, sharding=on_gpu))
     with compiling_for("sm103", mesh), moe.inference_exchanges(), laid(), generation.routes() as routes:
+        default = jax.jit(step, in_shardings=(on_gpu, Format(Layout((1, 0)), on_gpu))).lower(*specs)
+    assert ("grouped_matmul", "xla") in {(route.choice.value, route.kernel) for route in routes}
+    assert not [call for call in kernel_calls(default) if call.kind == "rime"]
+    with (compiling_for("sm103", mesh), moe.inference_exchanges(), laid(),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         lowered = jax.jit(step, in_shardings=(on_gpu, Format(Layout((1, 0)), on_gpu))).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
@@ -1169,7 +1175,8 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
 
     rng = np.random.default_rng(19102)
     x, kernel = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
-    with generation.assumed("sm103", interpreted=True), moe.inference_exchanges(), laid():
+    with (generation.assumed("sm103", interpreted=True), moe.inference_exchanges(), laid(),
+          generation.chosen(grouped_matmul="rime")):
         got = jax.jit(step)(x, kernel)
     want = jnp.dot(x, kernel, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))

@@ -740,11 +740,11 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     hooks are traced only on automatic selection and only at their actual matrix shape."""
     if _decode_dot(case):
         # A matrix presented with its depth contiguous (`projections.presented`, its program's product
-        # naming that view) is reduced along that depth where it lies: Rime's GEMV where the runtime
-        # lowers it and it takes the call (`_rime_gemv`), else XLA's, its consumers' hooks in XLA's.
+        # naming that view) is reduced along that depth by XLA's product (cuBLASLt): Rime's decode GEMV
+        # (`_rime_gemv`) reads the matrix once a row, 2x to 36x behind cuBLASLt at 1 to 16 rows on a B300,
+        # so it runs only where a call names it, until it shares each matrix load across its rows.
         if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
-            native = _rime_composites.rime_composites_supported() and _rime_gemv(case)
-            return RIME.name if native else XLA.name
+            return XLA.name
         if case.paired:
             return APART.name
         if _vector(case):
