@@ -256,10 +256,11 @@ class Server:
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
-        self._stirred = threading.Event()
-        """Set by whatever a step may find something to run after (`_stir`), cleared as each step begins."""
-        self._stalled = False
-        """Whether the last step had nothing to run while a waiting request read its prefix (`awaiting`)."""
+        self._stirred, self._woken = threading.Event(), threading.Event()
+        """Set by a submission, a withdrawal or a reload (`_stir`): the first cleared as each step begins, the
+        second set as each read ends too, for whoever waits to look again (`wait_for_reads`)."""
+        self._reads: tuple[Row, ...] = ()
+        """The requests a last step with nothing to run left its prefix store at work for (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
         self._pending: tuple[checkify.Error, Draws | None, list[tuple[int, Row, int]]] | None = None
@@ -781,19 +782,28 @@ class Server:
     @property
     def awaiting(self) -> bool:
         """Whether the last step found nothing to run while the store reads a waiting request's prefix, and
-        nothing stirred the server since: a read's end, a submission or a withdrawal does, and calls
-        `arrived`."""
-        return self._stalled and not self._stirred.is_set()
+        another would find nothing more: none of what the store had to do has ended since, and no submission
+        or withdrawal stirred the server. Each calls `arrived`; a read's end that a step has taken already,
+        told late, changes nothing."""
+        return bool(self._reads) and not self._stirred.is_set() and all(row.unread for row in self._reads)
 
     def wait_for_reads(self) -> None:
         """Return once a step may find something to run: at once, but where the server is `awaiting` a read.
         For a loop that steps this server alone; an engine turns to its other kinds."""
-        if self.awaiting:
-            self._stirred.wait()
+        while self.awaiting:
+            self._woken.clear()
+            # Looked at again: what came before the clearing is seen here, what comes after ends the wait.
+            if self.awaiting:
+                self._woken.wait()
 
     def _stir(self) -> None:
         """Say that a step may find something to run."""
         self._stirred.set()
+        self._wake()
+
+    def _wake(self) -> None:
+        """Have whoever waits for the server look whether it is `awaiting` still."""
+        self._woken.set()
         self.arrived()
 
     def reload(self, variables: Variables, progress: Progress | None = None, *,
@@ -1072,7 +1082,7 @@ class Server:
         stepping. The previous call's device results can overlap the current call. It waits for no read of
         the prefix store: where nothing else is left to do it returns, `awaiting` one."""
         self._stirred.clear()
-        self._stalled = False
+        self._reads = ()
         if self.sizes.repeatable and not self._batched and not any(self.programs.agreed(
                 "serving batch", lambda: bool(self._rows or self._pending is not None), bool)[1]):
             self._anew()
@@ -1114,7 +1124,7 @@ class Server:
                 # whose prefix the store is reading) and no slot a step frees: a later step seats it, no call
                 # driving no row (row 17725's review), once something stirs the server (`awaiting`).
                 self._settle()
-                self._stalled = any(row.reading for row in list(self._waiting.queue))
+                self._reads = self.rows.unended
                 return
             # Requests wait, and no row runs anywhere, the slots they would take held only until the last
             # call's draws there are read or a finished row's state is kept: read them, keep those states,
@@ -1912,9 +1922,9 @@ def _counted(n: int) -> int:
 
 
 def _read_ended(server: weakref.ref[Server]) -> None:
-    """Stir `server`, a read of its prefix store ended (`Server._stir`), where it is not gone."""
+    """Wake whoever waits for `server`, a read of its prefix store ended, where it is not gone."""
     if (held := server()) is not None:
-        held._stir()
+        held._wake()
 
 
 def _nothing() -> None:
