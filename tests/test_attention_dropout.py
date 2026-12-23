@@ -2,7 +2,6 @@
 fp16 legality refusals, and overflow/subnormal anchor witnesses."""
 
 import dataclasses
-import functools
 from collections.abc import Callable
 
 import jax
@@ -30,7 +29,6 @@ from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
     attention_portable,
-    attention_route,
     attention_triton,
     mosaic_sm90,
 )
@@ -95,14 +93,6 @@ def _walked(spans, hooks, training: bool, mainloop: str = "portable", **options)
         return out[0] if training else out
 
     return walked
-
-
-def a_dropping_route_call_on_a_gpu_runs_finite():
-    """GPU cell (`test_gpu_attention_kernels.py`): direct dropping route call runs finite on GPU."""
-    query, key, value = (jnp.ones((ROWS, 8, HEADS, WIDTH), jnp.bfloat16) for _ in range(3))
-    call = functools.partial(attention_route.attend, query, key, value, template.spans(8, 8, ROWS),
-                             template.Hooks(drop=_dropout_of(_seed_words(0), ROWS, HEADS)))
-    assert bool(jnp.all(jnp.isfinite(call())))
 
 
 @pytest.mark.parametrize(("name", "dtype"), DROPPED_CASES,

@@ -29,8 +29,6 @@ def _padded():
 
 
 CASES = {"mask": _masked, "padding": _padded}
-CPU = [("reference", "mask"), ("xla", "mask"), ("tpu", "mask"),
-       ("reference", "padding"), ("xla", "padding"), ("tpu", "padding")]
 GPU = [("cudnn", "mask"), ("cudnn", "padding"), ("flash", "padding")]
 
 

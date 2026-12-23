@@ -156,53 +156,6 @@ def test_a_run_from_its_record_trains_as_the_run_composed_in_python(tmp_path, co
         assert any(program.kind == "traced" for program in changed.programs)
 
 
-def resumable(root: Path, agent: str) -> EnvRunConfig:
-    """A run of `agent`'s, PPO or DreamerV3 with its replay in its checkpoints, to its fourth update in the
-    race, checkpointed every update."""
-    replayed = {"batch": 8, "length": 4, "train_ratio": 16.0, "prefill": 4, "capacity": 32,
-                "checkpointed_replay": True}
-    run = (teacher_run(root, 4) if agent == "ppo" else
-           student(
-               root, 4, rollout=RolloutConfig(functools.partial(DreamerRollout, **replayed))))
-    return dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, checkpoint_every=1))
-
-
-REFUSED = {
-    "no environment": {"env": None},
-    "labels imitated without a teacher": {"objective": ObjectiveConfig(functools.partial(
-        registry.objectives[DREAMER_V3], imitation=1.0, imitates=LABEL))},
-    "a teacher that neither labels nor demonstrates": {"teacher": True},
-    "a width the environment states": {"model": ModelConfig(
-        functools.partial(registry.models[WORLD_MODEL], **{**TINY, "reads": "state", "action_size": 4}))},
-    "an auxiliary head's width": {"model": ModelConfig(
-        functools.partial(registry.models[WORLD_MODEL], **{**TINY, "reads": "state",
-                                                                     "auxiliary": [["teacher", 80, 8]]}))},
-    "a proprioceptive entry's width": {"model": ModelConfig(
-        functools.partial(registry.models[WORLD_MODEL], **{**TINY, "reads": "state",
-                                                                          "proprio": [["teacher", 80]]}))},
-    "a simulator batched again": {"env": EnvConfig(
-        functools.partial(GateRace, renderer=None, racing=RACING, views=list(VIEWS),
-                          count=8), count=8)},
-    "episodes the run's own simulator flies": {
-        "env": EnvConfig(functools.partial(GateRace, renderer=None, racing=RACING,
-                                           views=list(VIEWS), count=8)),
-        "episodes": {"episodes": EpisodesConfig(steps=4)}},
-    "an unbatched environment": {"env": EnvConfig(
-        functools.partial(FlightEnv, racing=RACING, views=list(VIEWS)))},
-    "another objective's rollout": {"rollout": RolloutConfig(functools.partial(
-        registry.rollouts["control"]))},
-    "a teacher for a rollout that takes none": {"teacher": "demonstrates",
-                                                "objective": ObjectiveConfig(functools.partial(
-                                                    registry.objectives[CONTROL_PPO], reads=["state"])),
-                                                    "model": ModelConfig(functools.partial(
-                                                        registry.models[ACTOR_CRITIC])),
-        "rollout": RolloutConfig(functools.partial(ControlRollout, unroll_length=4,
-                                                   minibatches=2))},
-    "a model beside the run it starts from": {"pretrained": True},
-}
-"""Each setup an environment run refuses, as the one change to a run that prepares."""
-
-
 @pytest.fixture(scope="module")
 def trained_teacher(tmp_path_factory):
     """A teacher trained as an environment run once for the module's tests, its saved run and its state."""

@@ -62,15 +62,6 @@ def test_a_commit_reading_its_states_finite_flags_brings_each_parameters_moments
     assert len(cut_of(optax.adam(1e-3))) > 1
 
 
-def rated() -> optax.GradientTransformation:
-    """Updates scaled by a rate its state holds as a weakly typed scalar, as `optax.inject_hyperparams`
-    holds a Python float's."""
-    def update(updates, state, params=None):
-        del params
-        return jax.tree.map(lambda leaf: leaf * state["rate"], updates), state
-    return optax.GradientTransformation(lambda params: {"rate": jnp.asarray(0.1)}, update)
-
-
 def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
     """On a GPU, whose pinned host memory is apart from its own: AdamW's commit over eight layers' moments in
     pinned host memory, staged a layer at a time, compiles to temporaries of at most two layers' moments, the

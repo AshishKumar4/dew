@@ -11,7 +11,7 @@ XLA ops, so only summation order separates the two. On the tiny model over
 its fixed rows the logits differ by at most 2.8e-7 (magnitude 0.67), and
 `LOGITS` is about twice that. The objective's loss (5.561) scores the
 captured head input through `chunked_cross_entropy`'s own logsumexp and
-lands one fp32 ulp (4.8e-7) from torch's; `LOSS` is two.
+lands one fp32 ulp (4.8e-7) from torch's.
 """
 
 import contextlib
@@ -54,7 +54,7 @@ ROWS = 8
 TINY = {"num_hidden_layers": 2, "hidden_size": 64, "num_attention_heads": 4,
         "intermediate_size": 256, "vocab_size": 256, "max_position_embeddings": 64}
 LOGITS = 6e-7
-LOSS = 1e-6
+
 HEAD_SEEDS, BF16_SEEDS = 512, 512
 """Each site's check-1 seeds, sized by `seeds_for` on armada: the most any of its cases took (the
 softcap head's and GPT-NeoX's)."""

@@ -6,10 +6,7 @@ import numpy as np
 
 from dew.artifacts import Decisions
 from dew.decision import MacroF1, ScoredQuestions
-from dew.decision.layout import Specials
 from dew.decision.rows import class_id
-
-SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 
 
 def drawn(seed: int, rows: int) -> tuple[Decisions, np.ndarray, np.ndarray]:

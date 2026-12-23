@@ -3,7 +3,6 @@ dynamics' stage over the saved tokenizer, each from its record."""
 
 import dataclasses
 import functools
-import itertools
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +12,6 @@ from dew import registry
 from dew.config import ObjectiveConfig, TrainerConfig
 from dew.config.world_model import TokenizerConfig, WorldModelRunConfig
 from dew.data import Files, Memory
-from dew.data.dataset import Loader
 from dew.data.pipeline import Pipeline
 from dew.data.sinks import export
 from dew.optim import Adam, OptimConfig
@@ -67,13 +65,6 @@ def dynamics_run(root: Path, clips: Pipeline | None, tokenizer: Path, **fields) 
         tokenizer=TokenizerConfig(str(tokenizer)),
         optim=OPTIM, trainer=trainer(root, DYNAMICS_STEPS, 1))
     return dataclasses.replace(run, **fields)
-
-
-def batches(clips: np.ndarray) -> Loader:
-    """The clips as the stored chain reads them: in order, `BATCH` at a time, again from the first."""
-    return Loader(train=lambda partition: ({"video": clips[i:i + BATCH]}
-                                           for i in itertools.cycle(range(0, len(clips), BATCH))),
-                  val=None, records=len(clips), batch=BATCH)
 
 
 def test_a_dynamics_stage_over_labeled_clips_derives_its_action_width_from_them(tmp_path):

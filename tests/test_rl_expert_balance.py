@@ -19,11 +19,11 @@ import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from model_support import initialized
-from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
+from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder
 
 from dew import registry
 from dew.config import ObjectiveConfig
-from dew.data.preferences import MASK_KEY as PAIR_MASK_KEY, pair_windows
+from dew.data.preferences import pair_windows
 from dew.objectives.base import Step
 from dew.objectives.rl import DPOObjective, GRPOObjective, PPOObjective
 from dew.objectives.rl.ppo import OLD_VALUES_KEY, RETURNS_KEY
@@ -43,7 +43,6 @@ VOCAB = BALANCED_VOCAB
 EXPERTS = BALANCED_EXPERTS
 PROMPT = 3
 WIDTH = 9
-PAD = 4
 RATE = 0.05
 KINDS = ("grpo", "dpo", "ppo")
 CHAIN = np.arange(WIDTH) < WIDTH - 1
@@ -72,16 +71,6 @@ class Critic(nn.Module):
 
 def routed(max_seq_len, layers=2):
     return balanced_decoder(max_seq_len, layers=layers)
-
-
-def favoured():
-    """Two-layer routers that favour expert 0 through their biases, with uniform gates.
-
-    Every token then chooses the same experts, so a padding test's counts depend on which
-    slots are real and on nothing else.
-    """
-    initial = nn.unbox(routed(WIDTH).init(jax.random.key(0), jnp.zeros((1, WIDTH - 1), jnp.int32)))
-    return uniform_gates(favour_expert_zero(initial, 1.0))
 
 
 def routed_by_id():
@@ -170,22 +159,6 @@ def load(pattern):
     for token in pattern:
         counts[list(TOKEN_EXPERTS[token])] += 1
     return counts
-
-
-def widened(batch, pad):
-    """`batch` with `pad` padding columns after its last: no segment, response mark or target; a DPO
-    window of two halves `2 * pad`, its documents' parents as they were."""
-    windowed = "fork_parents" in batch
-    columns = 2 * pad if windowed else pad
-    return {name: value if name == "fork_parents" else
-            np.concatenate([value, np.zeros((*value.shape[:-1], columns), value.dtype)], axis=-1)
-            for name, value in batch.items()}
-
-
-def untrained(batch, kind):
-    """`batch` with every response mark cleared, so its loss trains no token."""
-    mark = PAIR_MASK_KEY if kind == "dpo" else RESPONSE_MASK_KEY  # the windows' completion marks
-    return {**batch, mark: np.zeros_like(batch[mark])}
 
 
 @pytest.mark.parametrize("kind", KINDS)
