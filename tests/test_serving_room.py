@@ -822,7 +822,9 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     with compiling_for("sm80", mesh):
         with tuning.seen() as found:
             own = compiled()
-        launch, pick = next((each, held) for each in found for config in each.keyed.autotuning_configs
+        # In one order on every run: a launch's configs are a set.
+        launch, pick = next((each, held) for each in found
+                            for config in sorted(each.keyed.autotuning_configs, key=repr)
                             if config != each.config
                             and (held := tuning_run._usable(timed(config), [each])) is not None)
         with tuning.pinned({type(launch.op): next(iter(pick))}):
@@ -838,6 +840,90 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
             del stored[key]
             _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
     assert read == [pinned, pinned]
+
+
+def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_split_decode(monkeypatch):
+    """A server's first compile (`resident_formats`), of eight rows of 32768 slots on a B200, whose attention
+    runs each head's keys in several launched parts: a config stored for that split launch changes what it
+    launches there and no other kernel of the step (row 18968: the pick was read by a lowering that the
+    compile dropped, and a pick of a launch in parts is keyed apart from a whole one's)."""
+    import itertools
+    import re
+
+    import tokamax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.inference import serving_kernel
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels import generation, options, tuning, tuning_run
+
+    compile_, compiled = jax.stages.Lowered.compile, []
+
+    def kept(lowered, *arguments, **named):
+        compiled.append(compile_(lowered, *arguments, **named))
+        return compiled[-1]
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", kept)
+    slots, capacity = 8, 32768
+    model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=1, num_heads=32, num_kv_heads=8,
+                              head_dim=128, mlp_features=256, max_seq_len=capacity, dtype="bfloat16")
+    small = model.with_cache_capacity(64)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(small))
+    server = Server.from_task(TextGeneration(small, params, sampling=Sampling(temperature=0.0)), slots=slots,
+                              capacity=64, cache=DenseKV())
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm100")), ("data",))
+    held, on_gpu = server.programs, NamedSharding(mesh, PartitionSpec())
+
+    def placed(tree):
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
+
+    variables, placement = placed(server.variables), server.rows.placement
+    shapes = placed(jax.eval_shape(functools.partial(
+        serving_kernel.opened, model, pad_id=server.pad_id, slots=slots, capacity=capacity,
+        plan=placement.plan, impl=server.prng, types=held.types), variables))
+
+    rest = held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
+
+    def laid() -> tuple[serving_kernel.Formats, list[str]]:
+        """The formats the step that chooses them leaves, and the kernels its compile launches, each named by
+        the digest of the config it was made for; none where it compiled nothing."""
+        compiled.clear()
+        formats, _ = serving_kernel.resident_formats(
+            model, variables, server.pad_id, placement, 1, shapes,
+            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+        return formats, sorted({name for each in compiled[-1:]
+                                for name in re.findall(r"\w+__l[0-9a-f]+", each.as_text())})
+
+    with compiling_for("sm100", mesh), generation.chosen(decode="template"):
+        formats, own = laid()
+        program, _ = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        with tuning.seen() as found:
+            program.lower(model, variables, server.pad_id, placement, 1,
+                          *serving_kernel.split_donated(shapes), None, *rest)
+        launch = [each for each in found if getattr(each.op, "splits", 1) > 1][-1]
+        picks = (kept for each in sorted(launch.keyed.autotuning_configs, key=repr) if each != launch.config
+                 if (kept := tuning_run._usable(tuning.Timings({each: tokamax.BenchmarkData(
+                     compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(1.0,), metadata={})}),
+                     [launch])) is not None)
+        stored = launch.op.get_autotuning_cache(tuning_run._mesh_kind(launch.placed))
+        key = launch.keyed.autotuning_cache_key
+
+        def reading(pick: tuning.Timings) -> list[str]:
+            """What the step launches with `pick` stored for the split decode."""
+            stored[key] = pick
+            _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+            try:
+                return laid()[1]
+            finally:
+                del stored[key]
+                _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+
+        # A pick's tile is fitted to the walk before it launches, where it may be the server's own again.
+        read = next((names for pick in itertools.islice(picks, 4) if (names := reading(pick)) != own), own)
+    assert {name.removeprefix("00").partition("__l")[0] for name in {*read} ^ {*own}} == {
+        "attention_forward_split"}, (own, read)
 
 
 def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
