@@ -49,8 +49,7 @@ the provisioned lowering)."""
 STAGES = "every phase"
 """The rule a run of phases on the step clock stages its updates by, which a position this Dew writes records
 (`Global.stages`, `dew.data.dataset.StepPhases`' envelope): every phase begins a stage, where an update
-begins (`dew.data.staging.PhaseStaging`). A position that records none an earlier Dew wrote, which began one
-only at a phase of other batch or device steps (row 15638)."""
+begins (`dew.data.staging.PhaseStaging`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,9 +83,8 @@ class Global:
     shifts: tuple[int, ...] = ()
     """The `origin` each phase of `completed` was opened past, a restart's, so a resume opens each where the
     run read it; empty where every one opened where its phase starts."""
-    stages: str | None = STAGES
-    """The rule the run staged its phases by, this Dew's (`STAGES`); None in a position an earlier Dew wrote
-    (`decode`)."""
+    stages: str = STAGES
+    """The rule the run staged its phases by, this Dew's (`STAGES`)."""
 
     @property
     def shifted(self) -> dict[int, int]:
@@ -137,13 +135,13 @@ def _global(envelope: dict) -> Global:
             f"a saved global data position is missing {sorted(fields - set(envelope))}; "
             f"the checkpoint's position was written by dew and is damaged")
     if "tokens" not in envelope:
-        from dew.data.plan import PLAN_VERSIONS
+        from dew.data.plan import PLAN_VERSION
 
         # Every position of a plan this Dew reads holds them; one whose plan is of another version, or
         # names none (before plans were saved in positions), an earlier Dew wrote.
         plan = envelope.get("plan")
         version = plan.get("version") if isinstance(plan, dict) else None
-        if version in PLAN_VERSIONS:
+        if version == PLAN_VERSION:
             raise ValueError("a saved global data position of this Dew's data plan holds no committed "
                              "tokens its phases ended at; the checkpoint's position was written by dew "
                              "and is damaged")
@@ -153,15 +151,12 @@ def _global(envelope: dict) -> Global:
                                         "again")
     completed = tuple((str(order), int(end)) for order, end in envelope["completed"])
     plan = envelope.get("plan")
-    # A position of plan 13, which knew no restart, holds no origin: its streams opened where their phases
-    # start.
-    # A position written before its run's stages were recorded (row 15638) names none: an earlier Dew's,
-    # which staged a phase only where its batch or device steps changed (`STAGES`).
-    stages = envelope.get("stages")
+    # A position of another plan version may hold less: its plan's check refuses it by its version
+    # (`dew.data.plan.Plan.check`).
     return Global(records=int(envelope["records"]), order=str(envelope["order"]),
                   completed=completed, plan=None if plan is None else record(plan, "data plan"),
                   tokens=tuple(int(end) for end in envelope["tokens"]),
-                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages),
+                  origin=int(envelope.get("origin", 0)),
                   shifts=tuple(int(shift) for shift in envelope.get("shifts", ())))
 
 

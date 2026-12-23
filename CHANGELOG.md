@@ -812,22 +812,22 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   `compile(..., resume=)` takes `"relaxed"` where it took `"non-exact"`, and a plan's refusal is a
   `dew.data.plan.PlanChanged` naming what differs (`differs`).
 
-- Data plan version 15: a plan describes each step by its structure (its class and fields, a callable by
+- Data plan version 19: a plan describes each step by its structure (its class and fields, a callable by
   its own identity, an array by its fingerprint, a mapping in its order) once, in its manifest, its order
   holding each stage by the place of the step that describes it, and records, by name, the rules its read
   takes its next rows by (`identity`, `shuffle`, `mix`, `dealing`, `grain`, `phases`) and the shards a
   stream reads, each one value beside the code that implements it (docs/design/data.md, the rules). A resume
   compares them and refuses a differing one by its name; a Grain upgrade refuses only a position whose
   iterator state its iterators cannot restore. Phases that share a corpus continue it from the draws the run
-  trained. This Dew reads plans of 14, which described each stage of its order again in place, exactly, as
-  its own, and refuses 8 to 13, naming both ways on: resume with the Dew that wrote it, or go on from its
-  weights as a new run that reads its data afresh; a relaxed resume of one starts its data again.
+  trained. This Dew reads plans of its own version alone and refuses the others, naming both ways on: resume
+  with the Dew that wrote it, or go on from its weights as a new run that reads its data afresh; a relaxed
+  resume of one starts its data again.
   `Objective.bind_plan`, `dew.data.pipeline.earlier`, `Pipeline.at` and `ObjectiveData.earlier` are gone,
   `Source.manifest` takes no version, and the data layer reads by this Dew's alone: `compile`, `iterate`,
   `validation`, `publish`, `fitted`, `held` and `text.export_tokens` take no `plan_version`, nor `dew data
   export` and `dew data publish` a `--plan-version`. A run resolves its version once
-  (`RunConfig.data_plan_version`): one it reads it reads as its own and records as this Dew's, the version
-  its positions are saved under; one it reads none of is refused resumed exactly and started again relaxed.
+  (`RunConfig.data_plan_version`), this Dew's, under which its positions are saved; a run saved under another
+  is refused resumed exactly and started again relaxed.
 
 - A schedule's step horizons (its warmup's and decay's lengths in steps) are operands of its solver's state
   (`RateState.horizons`) where a run builds it stated (`OptimConfig.build(stated=True)`), so a rehearsed run
