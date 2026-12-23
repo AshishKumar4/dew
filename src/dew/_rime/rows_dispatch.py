@@ -14,7 +14,7 @@ import rime as _rime
 from jax.typing import DTypeLike
 
 from dew._rime import composites
-from dew._rime.composites.common import _IO_DTYPE_TAGS, AttrInput
+from dew._rime.composites.common import _IO_DTYPE_TAGS
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Requirement
@@ -262,6 +262,26 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
         has_skip=has_skip, has_state_in=True, has_state_out=True)
 
 
+class StagedStepAttrs(TypedDict):
+    decay: str
+    delta_rule: bool
+    conv_width: int
+    conv_order: str
+    key_heads: int
+    has_bias: bool
+    has_silu: bool
+    has_skip: bool
+    has_active: bool
+    qk_l2norm: bool
+    q_scale: float
+    has_gated_rmsnorm: bool
+    gate_first: bool
+    norm_eps: float
+    norm_round_in: bool
+    stochastic_bf16_state: bool
+    accurate: bool
+
+
 @dataclasses.dataclass(frozen=True)
 class StagedStep:
     """`rime.recurrence_step_staged`'s form (`dew.nn.kernels.recurrence._rime_staged_form`): its operands'
@@ -292,7 +312,7 @@ class StagedStep:
     norm_eps: float = 1e-6
     norm_round_in: bool = False
 
-    def attrs(self) -> dict[str, AttrInput]:
+    def attrs(self) -> StagedStepAttrs:
         """Its composite's attributes: each but its operands' dtype tags."""
         return {"decay": self.decay, "delta_rule": self.delta_rule, "conv_width": self.conv_width,
                 "conv_order": self.conv_order, "key_heads": self.key_heads, "has_bias": self.has_bias,
