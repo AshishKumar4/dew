@@ -1974,7 +1974,7 @@ class _Passes:
             self.remember(bank, step)
         return x, bank
 
-    def stepped(self, module, carry, theta=None, *, step=None, view=None, normed=None, exit_stop=False,
+    def stepped(self, module, carry, theta=None, *, step, view=None, normed=None, exit_stop=False,
                 enter_stop=False, operands=None, block=None, exits=True,
                 span_exchange: Literal["capture"] | SpannedRecord | None = None):
         """One later pass from the state and bank `carry` the pass before left, the one step every driver

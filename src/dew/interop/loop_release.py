@@ -248,8 +248,10 @@ def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
         elif own(path):
             names[at + ".".join(path)] = (path, False)
 
+    shapes = jax.tree.map(np.shape, {path: params[path] for path, _ in names.values()})
+
     def spec(path: tuple[str, ...], swapped: bool) -> jax.ShapeDtypeStruct:
-        shape = tuple(np.shape(params[path]))
+        shape = shapes[path]
         held = (shape[0], shape[2], shape[1], *shape[3:]) if swapped else shape
         return jax.ShapeDtypeStruct(held, np.float32)
 
