@@ -364,8 +364,10 @@ class Server:
         """What each token of a speculative block past its first adds to a step, as a share of a step of one
         token a row: `Speculative.price` for a task served as this one is. It times both steps with every row
         of this server drawing over a full cache, compiling the one it has not, so a step's launches count
-        beside its FLOPs and bytes. No request may wait or run while it does, on any process the server spans,
-        and every process prices together. Serialize it with `step`, as `prepare` is."""
+        beside its FLOPs and bytes, each row drafting as many tokens as the step it times is wide. A step
+        whose device checks fail prices nothing and raises, the server released, as its cache may hold what
+        that step computed: `reload` opens another. No request may wait or run while it does, on any process
+        the server spans, and every process prices together. Serialize it with `step`, as `prepare` is."""
         if self.sizes.block == 1:
             raise ValueError("a server whose rows sample a token a step drafts none to price; build it from "
                              "a task whose sampling's strategy is Speculative")
@@ -376,10 +378,13 @@ class Server:
                              "before its first request, or once its requests have ended")
         took = []
         for tokens in (1, self.sizes.block):
-            seconds, self._resident, self._carried = self.programs.seconds(
+            seconds, self._resident, self._carried, failed = self.programs.seconds(
                 self.sizes.whole._replace(tokens=tokens), self.variables, self._resident, self._carried)
+            self._stopped(list(range(self.slots)))
+            if failed.get() is not None:
+                self.release()
+            failed.throw()
             took.append(seconds)
-        self._stopped(list(range(self.slots)))
         one, whole = took
         return max(0.0, whole - one) / ((self.sizes.block - 1) * one)
 
