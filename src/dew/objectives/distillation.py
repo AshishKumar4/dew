@@ -1241,14 +1241,15 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def _validation_pass_scores(self, params, batch: Batch, step: Step):
         """The mixed validation loss and the student's scores (`evaluate`'s) at each of its LM's `val_passes`
         depths, both off one prediction of the student a depth (row 19698: the loss and the metrics each ran
-        the student at every depth, in two programs), as the LM's joint scoring reports them
-        (`LMObjective._validation_scores`)."""
-        from dew.artifacts import TokenScores
+        the student at every depth, in two programs), its scores what its LM reports of that prediction
+        (`LMObjective.prediction_scores`)."""
         from dew.batch import LOOP_PASSES
         from dew.objectives.passes import PassReports, map_val_passes
 
         student_lm = self._student_lm()
         assert student_lm is not None
+        scores_of = student_lm.prediction_scores
+        assert scores_of is not None
         evaluating = replace(step, training=False)
 
         def score_depth(depth: jax.Array):
@@ -1256,8 +1257,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             predicted = self._predictions(params, dated, evaluating, correct=True)
             statistics, _ = self._mixed(params, dated, evaluating, *predicted)
             student = predicted[2]
-            assert student.correct is not None
-            return statistics, TokenScores(student.losses, student.weights, student.correct)
+            return statistics, scores_of(student.losses, student.weights, student.correct)
 
         (main, scores), by_depth, depths = map_val_passes(
             student_lm.val_passes, student_lm.val_primary_pass, score_depth)
@@ -1283,10 +1283,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if loss and student_lm is not None and student_lm.val_passes:
             # Its loss at each of its student's LM's `val_passes` depths, from its own programs: alone, or
             # with the student's scores off the same prediction a depth where those are what the student's
-            # `evaluate` returns (`Objective.joint_scores`); else beside the student's own `evaluate`, its
-            # artifacts matched by depth (rows 19757, 19760).
+            # `evaluate` reports of it (`LMObjective.prediction_scores`); else beside the student's own
+            # `evaluate`, its artifacts matched by depth (rows 19757, 19760, 19813).
             weights = self.evaluation_variables(variables, step)
-            if evaluate and student_lm.joint_scores is not None:
+            if evaluate and student_lm.prediction_scores is not None:
                 return self.program("val_pass_scores", self._validation_pass_scores)(weights, batch, step)
             statistics, losses = self.program("val_pass_losses", self._validation_pass_losses)(weights, batch,
                                                                                                step)
@@ -1299,7 +1299,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         student_lm = self._student_lm()
         if loss and student_lm is not None and student_lm.val_passes:
             # The student's own `evaluate` may read the batch on the host.
-            return not evaluate or student_lm.joint_scores is not None
+            return not evaluate or student_lm.prediction_scores is not None
         return super()._reports_by_program(loss=loss, evaluate=evaluate)
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:

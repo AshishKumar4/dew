@@ -2331,10 +2331,9 @@ class LMObjective(TokenScorer):
         """The batch's token scores, with per-pass `PassReports` for `pass_weights` or `val_passes`."""
         if self.val_passes:
             def score_depth(depth: jax.Array) -> TokenScores:
-                sc = self.token_scores(params, batch[TEXT_KEY], roles=self._batch_roles(batch), predict=True,
-                                       loop_passes=depth)
-                assert sc.correct is not None
-                return TokenScores(sc.losses, sc.weights, sc.correct)
+                scores = self.token_scores(params, batch[TEXT_KEY], roles=self._batch_roles(batch),
+                                           predict=True, loop_passes=depth)
+                return self._reported_depth(scores.losses, scores.weights, scores.correct)
 
             main, by_depth, depths = map_val_passes(self.val_passes, self.val_primary_pass, score_depth)
             return main, PassReports(tuple((None, by_depth[d]) for d in depths), depths=depths)
@@ -2347,6 +2346,26 @@ class LMObjective(TokenScorer):
                                    exits=weighed, loop_passes=depth_arg)
         return reported_exit_passes(scores, batch, pass_weights=self.pass_weights,
                                     row_mean=self.row_mean, token_scores_cls=TokenScores, losses=False)
+
+    def _reported_depth(self, losses: jax.Array, weights: jax.Array, correct: jax.Array | None
+                        ) -> TokenScores:
+        """What `evaluate` reports of one depth's prediction (`val_passes`): its token losses and weights with
+        their accuracy."""
+        assert correct is not None
+        return TokenScores(losses, weights, correct)
+
+    @property
+    def prediction_scores(self) -> Callable[[jax.Array, jax.Array, jax.Array | None], TokenScores] | None:
+        """`_reported_depth` where what `evaluate` reports of a depth is that of its prediction: what a mixed
+        distillation predicting its student a depth for its own loss reports as the student's scores there
+        (`DistillationObjective`, rows 19698, 19813). None where a subclass changes what `evaluate` reports
+        (`evaluate` or `_evaluation_scores` its own, beneath `_reported_depth`), which only its own scoring
+        gives."""
+        mro = type(self).__mro__
+        declared = {name: next(at for at, klass in enumerate(mro) if name in vars(klass))
+                    for name in ("_reported_depth", "evaluate", "_evaluation_scores")}
+        reproduced = declared["_reported_depth"] <= min(declared["evaluate"], declared["_evaluation_scores"])
+        return self._reported_depth if reproduced else None
 
     def _warmup_depth_scores(self, params, batch, depth: jax.Array | None):
         prepared = self._text(batch)
@@ -2366,8 +2385,7 @@ class LMObjective(TokenScorer):
                 else:
                     stats, _, sc, _ = self._scored_loss(params, {**batch, LOOP_PASSES: depth}, step,
                                                         train=False, predict=True)
-                assert sc.correct is not None
-                return stats, TokenScores(sc.losses, sc.weights, sc.correct)
+                return stats, self._reported_depth(sc.losses, sc.weights, sc.correct)
 
             (main_stats, main_scores), by_depth, depths = map_val_passes(
                 self.val_passes, self.val_primary_pass, score_depth)

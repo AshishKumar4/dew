@@ -213,6 +213,12 @@ class PassReports:
         """The pass count each entry reports: `depths`, else `1..len(passes)`."""
         return self.depths if self.depths is not None else tuple(range(1, len(self.passes) + 1))
 
+    @property
+    def by_depth(self) -> dict[int, tuple[Ratio | Weighted | None, Artifacts | None]]:
+        """Each entry by the pass count it reports (`labels`): what a batch's report holds of a depth, which
+        another batch's may not report (row 19814)."""
+        return dict(zip(self.labels, self.passes, strict=True))
+
     def beside(self, produced: Artifacts | None) -> tuple:
         """`produced`, an objective's own artifacts (its model's output, and its passes' where it reports
         them, a `PassReports`), with these passes' loss statistics beside its own passes' artifacts, by pass
@@ -221,8 +227,8 @@ class PassReports:
         distillation's losses a depth beside its student's own scores, rows 19760, 19767)."""
         artifacts = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
         own = next((artifact for artifact in artifacts if isinstance(artifact, PassReports)), None)
-        scored = {} if own is None else dict(zip(own.labels, (read for _, read in own.passes), strict=True))
-        losses = dict(zip(self.labels, (statistics for statistics, _ in self.passes), strict=True))
+        scored = {} if own is None else {label: read for label, (_, read) in own.by_depth.items()}
+        losses = {label: statistics for label, (statistics, _) in self.by_depth.items()}
         labels = tuple(sorted({*losses, *scored}))
         output = tuple(artifact for artifact in artifacts if not isinstance(artifact, PassReports))
         merged = tuple((losses.get(label), scored.get(label)) for label in labels)
