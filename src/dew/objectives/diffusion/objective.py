@@ -1039,6 +1039,9 @@ class DiffusionObjective(Objective[Ratio]):
         return self.end_to_end.tuned(self.autoencoder, variables)
 
     def _sample_impl(self, params, batch, key, *, count: int):
+        # The batch's first `count` rows, cut where the program traces them: a call over shapes (`collecting`,
+        # a preview compiled ahead) compiles the program a call over arrays runs.
+        batch = jax.tree.map(lambda value: value[:count], batch)
         given, unconditional = self._conditions(params, batch, key)
         process, times = sampling_grid(self.process, self.steps, self.grid)
         noise_key, sample_key = jax.random.split(key)
@@ -1059,17 +1062,14 @@ class DiffusionObjective(Objective[Ratio]):
 
         The weights are the EMA copy when the step carries one and it is not
         the objective's reference (`ema_is_reference`), else the live ones.
-        `limit` caps the rows drawn, which is what a preview takes. Returns
-        the samples and the condition tokens behind them.
+        `limit` caps the rows drawn, which is what a preview takes, the sample program cutting them
+        (`_sample_impl`). Returns the samples and the batch's condition tokens, its first rows behind them.
         """
         weights = self.evaluation_variables(params, step)
 
         def setup() -> tuple[int, dict]:
-            count, selected = self._rows(batch), self._sampling_batch(batch)
-            if limit is not None:
-                count = min(limit, count)
-                selected = jax.tree.map(lambda value: value[:count], selected)
-            return count, selected
+            count = self._rows(batch)
+            return count if limit is None else min(limit, count), self._sampling_batch(batch)
 
         count, selected = agreed("diffusion sample setup", setup)
         samples = agreed("diffusion sample generation",
@@ -1099,7 +1099,7 @@ class DiffusionObjective(Objective[Ratio]):
         samples, tokens = hosted
         captions = ()
         for keyword, condition in self.inputs.conditions.items():
-            captions = condition.encoder.captions(tokens[keyword])
+            captions = condition.encoder.captions(tokens[keyword][:len(samples)])
             if captions:
                 break
         return self._grid(samples, captions)
