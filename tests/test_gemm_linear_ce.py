@@ -216,11 +216,14 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
             if not distilled:
                 return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=tile,
                                                      predict=False)[0]
-            ones = jnp.ones(targets.shape, jnp.float32)
+            # Its tokens as two rows of positions, which a distillation reads.
+            rows = (2, tokens // 2)
+            ones = jnp.ones(rows, jnp.float32)
             (losses, _, _), read = chunked.head_distillation(
-                hidden, head(table, bias), targets, ones, reference, head(theirs, None), ones > 0, 1.0,
-                tile=tile, predict=False)
-            return losses + read.divergence
+                hidden.reshape(*rows, features), head(table, bias), targets.reshape(rows), ones,
+                reference.reshape(*rows, features), head(theirs, None), ones > 0, 1.0, tile=tile,
+                predict=False)
+            return (losses + read.divergence).reshape(tokens)
 
         with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
             return with_gradients(loss)(hidden, table, cotangent)
