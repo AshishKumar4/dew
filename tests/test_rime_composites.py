@@ -1279,7 +1279,8 @@ def test_a_grouped_product_through_an_epilogue_takes_rime_only_where_its_groups_
     sized = np.asarray([40, 56], np.int32)
 
     def product(x, bank, sizes):
-        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=Hook(lambda sums: sums + 1.0))
+        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=Hook(lambda sums: sums + 1.0),
+                         precision=jax.lax.Precision.DEFAULT)
 
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
              jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16))
