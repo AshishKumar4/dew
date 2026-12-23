@@ -27,6 +27,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   resume does.
 - `dew.objectives.Summed` is gone: a metric that sums several ratios' means is a `Weighted` of them at
   weight one, which now pools over a step's microbatches as every `Pooled` statistic does.
+- A server over several processes that reads a prefix store waits as one where none of them has a row to run:
+  the first whose request can be seated has them all step. Each waited for its own store's reads, so a
+  request on one waited out another's.
 - Over a paged cache a server's steps run as many rows as are busy, the least power of two that holds them,
   where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
   ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter

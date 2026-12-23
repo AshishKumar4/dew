@@ -336,6 +336,55 @@ def agreeing_apart(stream: str) -> Iterator[None]:
         _stream.name = held
 
 
+def _place() -> str:
+    """The next of this thread's stream's meetings (`agreeing_apart`), as every process names it."""
+    stream = _stream.name
+    return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
+
+
+class PoolWait:
+    """A wait the processes of a pool take together, at one place among their agreements, over on all of them
+    once any one is ready to go on. A process that waited by itself for work of its own would hold one that
+    goes on at their next agreement (row 19762)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._open: tuple[str, Callable[[], bool]] | None = None
+        """The wait this process is in and may still end: its key in the service, and whether it is ready."""
+        self._met: str | None = None
+        """The last wait's key, which every process has read by the time it enters another."""
+
+    def wait(self, ready: Callable[[], bool], phase: str) -> None:
+        """Return once `ready` holds on some process, as patient as an agreement (`agreement_patience`), and
+        told as `phase`'s once it passes the first of `watched_seconds`. What `ready` reads may change on any
+        thread, which then calls `look`. An agreement comes between two."""
+        client, key, told = _client(), f"dew/ready/{_place()}", watched_seconds()[0]
+        if self._met is not None and jax.process_index() == 0:
+            client.key_value_delete(self._met)
+        with self._lock:
+            self._open = key, ready
+        telling = threading.Timer(told, _log.warning, (
+            "every process has waited %g s for %s: none of them is ready to go on", told, phase))
+        telling.daemon = True
+        telling.start()
+        try:
+            self.look()
+            client.blocking_key_value_get(key, int(_patience_seconds * 1000))
+        finally:
+            telling.cancel()
+            with self._lock:
+                self._open = None
+        self._met = key
+
+    def look(self) -> None:
+        """End the wait under way on every process, where there is one and this process is ready."""
+        with self._lock:
+            if self._open is not None and self._open[1]():
+                # A peer may have said so first.
+                _client().key_value_set(self._open[0], "", allow_overwrite=True)
+                self._open = None
+
+
 def agree_process_phase(error: BaseException | None, *, phase: str,
                         available: bool = True) -> int:
     """Propagate host errors, then count ranks declaring availability.
@@ -465,9 +514,8 @@ def _round(word: str, phase: str) -> list[str]:
     stream (`agreeing_apart`), its number and its place in the service the
     stream's own.
     """
-    client, stream = _client(), _stream.name
-    place = f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
-    directory, patience = f"dew/agreement/{place}", int(_patience_seconds * 1000)
+    client = _client()
+    directory, patience = f"dew/agreement/{_place()}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)
     with _watched(directory, phase):
         client.wait_at_barrier(directory, patience)
