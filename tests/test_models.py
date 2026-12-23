@@ -24,8 +24,6 @@ from dew.nn.dit import TextContext
 from dew.nn.norms import GroupNorm, LayerNorm
 from dew.registry import models
 
-RES = 32
-
 
 def text(batch=2, tokens=77, features=768):
     """A fully real text context, the shape CLIP-L/14 gives."""
@@ -253,10 +251,6 @@ def normalized(module):
 OFFSET_LAYER_NORM_SEEDS = 64
 """The offset layer norm's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` on armada
 (cfbb134bf)."""
-
-
-WIDTH = 64
-"""The towers' width: RAE's encoders take a head of 64 (`HEAD_WIDTH`)."""
 
 
 def test_every_production_layer_norm_is_dews_rematerialized_one():

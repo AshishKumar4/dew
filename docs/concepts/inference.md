@@ -311,7 +311,7 @@ Calling the server with a batch submits every prompt, steps until they all finis
 | `PagedKV.store_bytes` | The most bytes `prefix_store` holds; the least recently read pages give way. Servers that share a store hold it to the smallest number any of them names while they run. By default it fills its disk up to 2 GiB of free space. |
 | `decode_steps` | Decode iterations per device call (default 1). |
 
-A server compiles a step the first time it needs one: for each number and width of prompts it admits together, for each power of two its rows' lengths reach, and for each size its page pool grows to. `server.prepare(prompts)` compiles them before serving, `prompts` the token counts to expect or prompts themselves, so no later step of those waits on a compile. A prompt that carries image or block groups compiles a step of its own, so name one of each kind you serve:
+A server compiles a step the first time it needs one: for each number and width of prompts it admits together, for each power of two its rows' lengths reach, and for each size its page pool grows to. Running rows don't wait for it. The step compiles on another thread while the rows use one that is ready, and a prompt whose step isn't ready waits in its slot. `server.prepare(prompts)` compiles them before serving, `prompts` the token counts to expect or prompts themselves, so no later step of those waits on a compile. Over a paged cache, a step runs only as many rows as are busy, rounded up to a power of two. Those narrower steps always compile while serving. A prompt that carries image or block groups compiles a step of its own, so name one of each kind you serve:
 
 ```python
 server.prepare([128, 512, 2048])

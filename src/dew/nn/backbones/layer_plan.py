@@ -167,9 +167,10 @@ class LayerSpec:
     """Whether the layer reads its keys and values from an earlier layer."""
     provider: int | None
     """The layer's own index when a later layer reads what this layer leaves
-    in the kv_store: its keys and values, or a CSA2 layer's publications.
-    Such a layer runs unrolled, because what it stores has to leave the
-    stack's loop. None for the other layers."""
+    in the kv_store: its keys and values, or a CSA2 layer's publications; or
+    when its own later passes do (`pass_selection`). Such a layer runs
+    unrolled, because what it stores has to leave the stack's loop. None for
+    the other layers."""
     residual_site: ResidualSite | None
     """The layer's place among Kimi K3's blocks of attention residuals, or None
     without them. It differs at every block boundary, so a scanned run never
@@ -205,6 +206,10 @@ class LayerSpec:
     """Whether the layer is in a looped block whose later passes difference their attention against the
     stream before their reads (`ResidualReads.differential_attention`): its block holds the strength's
     parameters, which the layers outside hold none of."""
+    pass_selection: str | None = None
+    """The name the layer's first pass publishes its sparse selection under, its later ones reading it there
+    (`Loop.share_selection`, `dew.nn.qsa.pass_selection`), where it is in a looped block sharing it and of a
+    kind that does (`MixerBase.shares_pass_selection`); None for the rest."""
 
 
 def scan_plan(specs: Sequence[Hashable], first: int, end: int, *, limit: int | None = None,

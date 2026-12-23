@@ -505,6 +505,37 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
     assert not trainer._compiler._executables, list(trainer._compiler._executables)
 
 
+def test_a_scope_letting_go_its_steps_keeps_an_equal_step_another_thread_kept_at_their_key():
+    """A scope that kept a step at a key (`keeping_last`) and lets it go as it ends, another thread having
+    kept an equal step at that key since (an equal trainer's compile): the other thread's step stays kept
+    under it, the scope letting go only the lowering it kept there (row 16614: it read the key alone and let
+    the other thread's step go)."""
+    import threading
+
+    from dew.training import _candidates
+    from dew.training.candidate import Candidate
+
+    def step(program: jax.stages.Lowered) -> Candidate:
+        return Candidate(micro={}, shapes=None, copies={}, shardings=None, prepared=None, held=0, built=0,
+                         program=program, kernels=None)
+
+    key = ("test_plan", "an equal step's key")
+    ours, theirs = (jax.jit(function).lower(1.0) for function in (jnp.sin, jnp.cos))
+
+    def made() -> None:
+        _candidates._kept(key, step(ours), None)
+        # Kept from a thread of its own, outside the scope, as another trainer's compile keeps it.
+        other = threading.Thread(target=_candidates._kept, args=(key, step(theirs), None))
+        other.start()
+        other.join()
+
+    try:
+        _candidates.keeping_last(made, lambda _: None)
+        assert _candidates._CANDIDATES[key].candidate.program is theirs
+    finally:
+        _candidates._dropped(key)
+
+
 def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short(monkeypatch):
     """A predicted miss gets a back-check. An allocator unable even to hold the prefetch does not."""
     from jax.sharding import NamedSharding, PartitionSpec

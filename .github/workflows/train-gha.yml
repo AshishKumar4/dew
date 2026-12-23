@@ -728,9 +728,9 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew-programs
-          key: compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-${{ inputs.sha }}
+          key: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}
           restore-keys: |
-            compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-
+            compiled-${{ steps.runner-class.outputs.class }}-
       # A shard with none laid compiles its own, only slower: what a failure half wrote is removed, and it is said.
       - name: Lay the kept programs where the shard's tests read them
         shell: bash
@@ -798,8 +798,7 @@ jobs:
         timeout-minutes: 3
         shell: bash
         run: |
-          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar"
-          ls -l "$RUNNER_TEMP/compiled.tar"
+          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/shard-out"
       - uses: actions/upload-artifact@v4
         if: steps.pack.outcome == 'success'
         continue-on-error: true
@@ -807,6 +806,7 @@ jobs:
         with:
           name: compiled-${{ steps.runner-class.outputs.class }}-${{ matrix.shard_id }}
           path: ${{ runner.temp }}/compiled.tar
+          if-no-files-found: ignore
           compression-level: 1
           retention-days: 1
 

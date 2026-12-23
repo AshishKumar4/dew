@@ -34,7 +34,7 @@ import numpy as np
 import optax
 from flax import linen as nn
 from process_support import serve_mode, worker_parser
-from test_chain_compile import Tokens
+from saved_steps import Tokens
 
 from dew import _position
 from dew._position import STEP_PHASES
@@ -319,8 +319,7 @@ def made_where_entered(loader: Loader, ends: list[int | None], made: list[int]) 
             return loader.phases[index].train(partition)
 
         stated = [functools.partial(phase.stated, partition) for phase in loader.phases if phase.stated]
-        staging = PhaseStaging.of(loader.batches, ends, (True,) * len(ends), window=partition.window,
-                                  one_order=False)
+        staging = PhaseStaging.of(loader.batches, ends, window=partition.window)
         return StepPhases([functools.partial(make, index) for index in range(len(loader.phases))], ends,
                           batches=loader.batches, stated=stated, staging=staging, shares=partition.count)
 

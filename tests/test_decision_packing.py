@@ -562,13 +562,14 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
                     f"packed window: {arm}", seeds=seeds, truth_fn=truth, terms=terms)
 
 
-PACKED_SEEDS = 256
-"""Check 1's declared seeds for the packed charges against each example's alone, a draw a model's
-variables, sized paired by `seeds_for` on armada."""
+def packed_read():
+    """A decision run's rows packed into budgets of two windows."""
+    objective = objective_for("joint")
+    return decision_rows(EXAMPLES * 4, None, objective=objective.data(), tokens=2 * objective.layout.max_len)
 
 
 def test_a_packed_decision_run_main_saved_resumes_exactly():
-    """A packed decision read main saved at ecb9577e7, one budget of windows in, resumes exactly and reads
+    """A packed decision read main saved at 3113005df, one budget of windows in, resumes exactly and reads
     the windows a read of the same chain reads after its first: who lays a window out is the decision's own
     window step's (`dew.data.pipeline.LaysOutWindows`), which changes no recorded plan. A stored field on
     the pack set off its default changed every packed decision run's plan, an exact resume refused and a
@@ -576,9 +577,8 @@ def test_a_packed_decision_run_main_saved_resumes_exactly():
     import dataclasses
     from pathlib import Path
 
-    objective = objective_for("joint")
-    data = decision_rows(EXAMPLES * 4, None, objective=objective.data(), tokens=2 * objective.layout.max_len)
-    saved = (Path(__file__).with_name("fixtures") / "positions" / "main-ecb9577e7"
+    data = packed_read()
+    saved = (Path(__file__).with_name("fixtures") / "positions" / "main-3113005df"
              / "decision_packed.position").read_bytes()
     with contextlib.closing(data.train(DataPartition())) as reader:
         next(reader)

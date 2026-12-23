@@ -1709,7 +1709,7 @@ class Trainer(Generic[Loss, Effects]):
             if saved is not None and isinstance(stream, Checkpointable):
                 run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))
-            # Its stages as its restore left them (`dew.data.staging.PhaseStaging.earlier`).
+            # Its stages as its restore left them.
             run.stages = stages_of(stream)
             began = time.perf_counter()
             batch = next(iter(stream), None)
@@ -1808,7 +1808,7 @@ class Trainer(Generic[Loss, Effects]):
                 if run.train.first_read is not None:
                     run.startup.host_read(*run.train.first_read)
                 # Its stages as its restore, done as it read its first batch, left them, before its fit check
-                # and first compile key on them (`dew.data.staging.PhaseStaging.earlier`).
+                # and first compile key on them.
                 self._shape = staged(self._shape, stages_of(opened))
                 if first is not None:
                     # The phase it was read in, which its fit check and fresh compile read (`PhasePasses.at`).

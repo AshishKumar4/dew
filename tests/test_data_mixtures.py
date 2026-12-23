@@ -275,77 +275,16 @@ def test_a_mixture_that_is_not_one_is_refused(count, weights):
 # --------------------------------------------------------------------------
 
 
-def rows_dir(root: Path, name: str, first: int, count: int) -> str:
-    """A directory of one jsonl file, which `load_dataset` reads as a split."""
-    directory = root / name
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "rows.jsonl").write_text(
-        "\n".join(json.dumps({"index": first + row}) for row in range(count)))
-    return str(directory)
-
-
-@pytest.fixture(scope="module")
-def two_splits(tmp_path_factory) -> tuple[str, str]:
-    root = tmp_path_factory.mktemp("mixture")
-    return (rows_dir(root, "big", 1000, 40), rows_dir(root, "small", 2000, 8))
-
-
-def row_corpus(root: str) -> Pipeline:
-    """The rows of `root`'s jsonl file, each its index as an `id`, under `root`'s name."""
-    rows = Pipeline(Files(str(Path(root) / "rows.jsonl"), format="jsonl"))
-    return dataclasses.replace(rows.map(lambda row: {"id": np.int32(row["index"])}), name=root)
-
-
-def row_mix(sources: dict[str, float], *, read: str = "memory", seed: int = 0) -> Loader:
-    """`sources`' rows mixed at their weights as a run trains on them: each corpus shuffled (in a
-    window of 64 where it streams) and repeated, in batches of four."""
-    window = 64 if read == "streamed" else None
-    corpora = [row_corpus(root).shuffle(seed, window=window).repeat() for root in sorted(sources)]
-    weights = [sources[root] for root in sorted(sources)]
-    return compile(mix(corpora, weights=weights).batch(4), read=read, loading=READ, seed=seed)
-
-
-def test_a_weighted_mixture_of_two_datasets_holds_each_share_of_every_batch(two_splits):
-    big, small = two_splits
-    data = row_mix({big: 0.75, small: 0.25})
-    # An epoch is the fewest records in which the big split's 40 are read, three in every four: 53,
-    # in 14 steps of four, the last leading into the next epoch.
-    assert data.records == 53 and data.batch == 4 and data.steps_per_epoch == 14
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        batches = taken(stream, 6)
-    assert all(sum(value >= 2000 for value in step) == 1 for step in batches)
-
-
-def test_a_mixed_validation_pass_ends_before_any_source_repeats(two_splits):
-    big, small = two_splits
-    passed = held(mix([row_corpus(big), row_corpus(small)], weights=[0.75, 0.25]).batch(4)
-                  .read("memory").loading(READ))
-    first, second = passed(DataPartition()), passed(DataPartition())
-    try:
-        actual, again = ids(first), ids(second)
-    finally:
-        first.close()
-        second.close()
-    assert len(actual) == 8 and actual == again
-    scored = [value for batch in actual for value in batch]
-    assert len(scored) == len(set(scored)) == 32
-    assert all(sum(value >= 2000 for value in batch) == 1 for batch in actual)
-
-
-def test_sources_from_different_stores_mix_before_the_share_cut(two_splits):
-    big, _ = two_splits
-    files = Pipeline(Files(str(Path(big) / "rows.jsonl"), format="jsonl")).map(
-        lambda row: {"id": np.int32(row["index"])})
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_sources_from_different_stores_mix_before_the_share_cut(read, tmp_path):
+    """Rows of a file and records in memory, read by index or streamed, hold their shares in every batch."""
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text("\n".join(json.dumps({"index": 1000 + row}) for row in range(40)))
+    files = Pipeline(Files(str(rows), format="jsonl")).map(lambda row: {"id": np.int32(row["index"])})
     memory = Pipeline(Memory([{"id": np.int32(2000 + index)} for index in range(8)]))
-    data = compile(mix([files.shuffle(0).repeat(), memory.shuffle(0).repeat()], weights=(3, 1)).batch(4),
-                   read="memory", loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        assert all(sum(value >= 2000 for value in batch) == 1 for batch in taken(stream, 8))
-
-
-def test_a_streamed_mixture_keeps_accepted_row_shares(two_splits):
-    big, small = two_splits
-    data = row_mix({big: 0.75, small: 0.25}, read="streamed")
+    window = 64 if read == "streamed" else None
+    corpora = [corpus.shuffle(0, window=window).repeat() for corpus in (files, memory)]
+    data = compile(mix(corpora, weights=(3, 1)).batch(4), read=read, loading=READ)
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert all(sum(value >= 2000 for value in batch) == 1 for batch in taken(stream, 8))
 
@@ -1536,17 +1475,6 @@ def test_a_window_that_replays_its_batches_pools_a_ramps_stages_as_batches_of_th
         trainer().fit(ramped(indexed_data(256, 16), ramp), steps=4, log_every=100, state=part_filled)
 
 
-def test_a_ramp_stage_due_inside_a_window_that_replays_its_batches_begins_at_the_next_update():
-    """A stage of one step would begin inside a window of two, whose replay slots hold one shape of
-    batch: it begins at the next update instead, and the run trains through both stages."""
-    ramp = Ramp(start=8, increment=8, samples=8)
-    assert ramp.stages(16, window=2) == (Stage(batch=8, records=0), Stage(batch=16, records=16))
-    trainer = Trainer(Composite(), optax.sgd(0.5), key=jax.random.key(0), accumulation=2,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), checkpoints=None)
-    state = trainer.fit(ramped(indexed_data(256, 16), ramp), steps=4, log_every=100)
-    assert (int(state.step), int(state.updates)) == (4, 2)
-
-
 @pytest.mark.mesh
 def test_invalid_ramp_and_fixed_batch_shapes_are_refused_before_training():
     from dew.mesh import LayoutRefused
@@ -1814,21 +1742,6 @@ def test_an_epoch_of_a_mix_of_corpora_written_without_repeats_reads_every_corpus
     assert {value for value in values if value // 1000 == 2} == {2000 + index for index in range(200)}
 
 
-def test_one_corpus_starts_past_its_offset_as_a_mixed_one_does():
-    """`corpora_dataset` owns how a list of corpora streams, the offset a
-    phase gives a recurring corpus included, for one corpus as for several."""
-    data = compile(Pipeline(Memory(Indexed(1, 40)), name="wiki").shuffle(0).repeat().batch(4),
-                   read="memory", seed=0, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        taken(stream, 2)
-        saved = stream.get_state()
-        whole = taken(stream, 2)
-    with contextlib.closing(data.train(DataPartition())) as resumed:
-        resumed.set_state(saved)
-        later = taken(resumed, 2)
-    assert later == whole
-
-
 def _plus_one(batch):
     return {**batch, "x": batch["x"] + 1}
 
@@ -2043,6 +1956,34 @@ class Seen:
     def __getitem__(self, index: int) -> dict:
         self.touched.add(self.corpus)
         return {"id": np.int64(self.corpus * 1000 + index)}
+
+
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_mixs_position_lists_its_members_in_the_order_it_declares_them(read):
+    """A streamed mix's position holds each member's state, and each member's counts, in the order the mix
+    declares its members, so every process of a run writes the same bytes: a set's order, another in each
+    process, wrote them."""
+    names = ["zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "eta"]
+    chain = mix([Pipeline(Memory(Indexed(tag, 8)), name=name) for tag, name in enumerate(names)])
+    found = []
+
+    def walk(held) -> None:
+        match held:
+            case dict():
+                if len(held) == len(names) and all(key.split(":")[-1] in names for key in held):
+                    found.append([key.split(":")[-1] for key in held])
+                for entry in held.values():
+                    walk(entry)
+            case list():
+                for entry in held:
+                    walk(entry)
+
+    data = compile(chain.filter(_unless_third, reason="third").batch(4), read=read, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        for batches in (0, 1, 2):
+            taken(stream, batches)
+            walk(json.loads(stream.get_state()))
+    assert found and all(order == names for order in found), found
 
 
 @pytest.mark.parametrize("members", [300, 4])

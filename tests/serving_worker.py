@@ -6,6 +6,10 @@ invariants stay in the test that reads the file back.
 
 from __future__ import annotations
 
+import os
+import threading
+import time
+
 from process_support import serve_mode, worker_parser
 
 PROMPTS = ("12", "5", "1234567", "98", "321", "4444", "70", "123412341234", "12341234", "1234123412")
@@ -23,6 +27,42 @@ def halves() -> tuple[list, list]:
             [device for mine in held for device in mine[len(mine) // 2:]])
 
 
+def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
+    """Reload `server` with `model`'s weights as a trainer lays them over two meshes, neither the server's,
+    one of them the processes' devices in reverse; then with weights the first process alone holds, and return
+    whether each process refused those. One process reloads its own."""
+    import jax
+    import numpy as np
+    from model_support import initialized
+
+    from dew.inference.loading import place
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+
+    fresh = initialized(model, key=5)
+    if jax.process_count() == 1:
+        server.reload(fresh)
+        return False
+    with boxed(decoder_axes(model)):  # `place` takes its tree over, so each its own.
+        laid = [jax.tree.leaves(place(initialized(model, key=5), MeshSpec(fsdp=fsdp_size).build(order),
+                                      Layout(min_shard=1, tolerance=1.0)))
+                for order in (jax.devices(), jax.devices()[::-1])]
+    server.reload(jax.tree.unflatten(jax.tree.structure(fresh), [
+        pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))]))
+    # Every other leaf on its second device, so a packed leaf's parts lie apart.
+    left, own = initialized(model, key=7), jax.devices()[:2]
+    alone = [jax.make_array_from_callback(
+        leaf.shape, jax.sharding.make_single_device_sharding(own[index % 2]),
+        lambda part, leaf=leaf: np.asarray(leaf)[part], dtype=leaf.dtype)
+        for index, leaf in enumerate(jax.tree.leaves(left))]
+    try:
+        server.reload(jax.tree.unflatten(jax.tree.structure(left), alone))
+    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
+        return True
+    return False
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
@@ -31,7 +71,9 @@ def mode_pooled_server(args) -> dict:
     stack, whose rows keep recurrent state beside their pages, over a cache that shares prompt pages and
     the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
     devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
-    store serves the same rounds `again`. One process serves every prompt in both rounds."""
+    store serves the same rounds `again`; with `interleaved` it serves them again `reloaded`, with weights a
+    trainer lays over two meshes, neither its own, one of them the processes' devices in reverse, and once it
+    `refused` weights the first process alone held. One process serves every prompt in both rounds."""
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
@@ -95,6 +137,9 @@ def mode_pooled_server(args) -> dict:
                 for index, generation in drawn}
 
     found = {"drawn": served(server), "shared": server.prefix_hits}
+    if args.interleaved:
+        found["refused"] = reloaded_as_trained(server, bound.model, args.fsdp_size)
+        found["reloaded"] = served(server)
     if args.store:
         assert isinstance(server.rows, PagedRows)
         store = server.rows.pages[0].store
@@ -142,21 +187,51 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories)}
 
 
+def compiled_crosswise(mesh) -> bool:
+    """Whether two programs over `mesh`, which spans both processes, compile on two threads of each, the first
+    process beginning with the one the other begins second, where each may compile one program at a time (one
+    allowed a single CPU, `compile_threads`)."""
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.options import program
+
+    allowed = os.sched_getaffinity(0)
+    given = jax.ShapeDtypeStruct((8,), np.float32, sharding=NamedSharding(mesh, P()))
+    programs = [program(lambda x: x + 1), program(lambda x: x * 3)]
+    os.sched_setaffinity(0, {min(allowed)})
+    try:
+        beside = threading.Thread(target=programs[jax.process_index()].executable, args=(given,), daemon=True)
+        beside.start()
+        time.sleep(1)  # It is in its compile, waiting for the other process.
+        programs[1 - jax.process_index()].executable(given)
+        beside.join()
+    finally:
+        os.sched_setaffinity(0, allowed)
+    return all(each.keeps() for each in programs)
+
+
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
-    (`serving_moves.moved`): by the first process alone those of which each process holds what the move
+    (`regions.moved`): by the first process alone those of which each process holds what the move
     places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
-    axes exchanged. The first process alone lands a host array over the pool too, as a reload and a task's
-    weights do. Records of each whether its shards here lie as asked, in the default layout, and hold their
-    parts."""
+    axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
+    other meshes than the served ones, one of them with the processes' devices exchanged, and a leaf over the
+    served one's own devices in another order, and compile two programs crosswise (`compiled_crosswise`). The
+    first process
+    alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
+    its shards here lie as asked, in the default layout, and hold their parts."""
     import jax
     import numpy as np
     from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+    from dew.distributed.regions import moved
     from dew.inference.engine import reloaded
-    from dew.inference.serving_moves import moved
     from dew.inference.tasks import held
+    from dew.nn.backbones.layer_names import Stacked
+    from dew.nn.projections import Members
 
     source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
                       for devices in halves())
@@ -187,6 +262,24 @@ def mode_moved(args) -> dict:
         found[name] = arrived.sharding == placement and all(
             axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
             for shard in arrived.addressable_shards)
+
+    def laid(mesh, spec, values):
+        return jax.make_array_from_callback(values.shape, NamedSharding(mesh, spec),
+                                            lambda part: values[part])
+
+    trainer = Mesh(source.devices[::-1], source.axis_names)
+    one, other = laid(trainer, rows, values), laid(source, P(), 2 * values)
+    turned = laid(Mesh(target.devices[::-1], target.axis_names), rows, values)
+    found["programs compiled crosswise"] = compiled_crosswise(target)
+    trained = {"leaf": one, "turned leaf": turned, "bank": Stacked([one, other], (2,)),
+               "packed": Members([one, other])}
+    whole = {"leaf": values, "turned leaf": values, "bank": np.stack([values, 2 * values]),
+             "packed": np.concatenate([values, 2 * values], axis=-1)}
+    serving = {"leaf": rows, "turned leaf": rows, "bank": P(None, *rows), "packed": rows}
+    served = {name: laid(target, serving[name], np.zeros_like(value)) for name, value in whole.items()}
+    for name, leaf in reloaded(trained, served).items():
+        found[f"a trainer's {name}"] = leaf.sharding == served[name].sharding and all(
+            np.array_equal(shard.data, whole[name][shard.index]) for shard in leaf.addressable_shards)
     if not jax.process_index():
         split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows),
                                              lambda part: values[part])

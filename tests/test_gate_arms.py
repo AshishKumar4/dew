@@ -37,11 +37,6 @@ def _spd(seed):
     return (a @ a.T + 8 * np.eye(8, dtype=np.float32),)
 
 
-def _dot(rows, matrix):
-    """`rows @ matrix`, XLA's own dot on a CPU."""
-    return jnp.dot(rows, matrix)
-
-
 def test_an_arm_of_the_cpu_lanes_options_is_built_by_where_its_calls_are_placed():
     """`arm_forms.without_ynn` takes XLA:CPU's options (WITHOUT_YNN) where the context places its calls on a
     CPU, and none where it places them on a GPU, whatever the process's default backend: a GPU tier part's
@@ -79,11 +74,6 @@ def test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed
     with jax.default_device("cpu"):
         paired = _compiled(scaled, without_ynn)
         assert isinstance(paired, _Paired) and arm_role("dew", paired.without, "a scaled arm") == expected
-
-
-def _summed(x, w):
-    """A loss whose gradient an arm takes (the library-function arm witness's)."""
-    return jnp.sum(x @ w)
 
 
 def test_the_arms_arithmetic_is_that_of_where_their_calls_are_placed():

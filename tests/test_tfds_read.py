@@ -15,7 +15,6 @@ import tensorflow_datasets as tfds
 from dew.data import TFDS, Loading, images, presets
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
-from dew.data.image_codec import decode_image
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tfds" / "dew_images" / "1.0.0"
 
@@ -44,20 +43,3 @@ def test_prepared_records_reach_grain_batches_without_split_overlap(workers):
         np.testing.assert_array_equal(row["label"], (row["image"][:, 0, 0, 0] - 10) % 2)
         np.testing.assert_array_equal(
             row["image"], np.broadcast_to(row["image"][:, :1, :1, :1], (4, 8, 8, 3)))
-
-
-def _offset(raw, feature, delta=0):
-    """A decoder's function: the image's pixels moved by `delta`."""
-    return (decode_image(raw).astype(np.int32) + delta).astype(np.uint8)
-
-
-_offset.identity = "offset@1"
-offset = tfds.decode.make_decoder()(_offset)
-
-
-def _inverted(raw, feature):
-    """A decoder's function that declares no identity."""
-    return (255 - decode_image(raw)).astype(np.uint8)
-
-
-inverted = tfds.decode.make_decoder()(_inverted)

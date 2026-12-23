@@ -2,37 +2,21 @@
 
 import itertools
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 import optax
 import pytest
-from decision_support import INTENT, TICKETS as EXAMPLES, decision_rows
+from decision_support import TICKETS as EXAMPLES, decision_rows
 from model_support import attending
 
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
-from dew.decision import (
-    Brier,
-    Choice,
-    Decide,
-    DecisionObjective,
-    Example,
-    LogLoss,
-    Noul,
-    RankedProbability,
-    Specials,
-    Spherical,
-)
+from dew.decision import Choice, Decide, DecisionObjective, Example, Noul, Specials
 from dew.decision.layout import SegmentLayout
 from dew.decision.task import usage_of
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.training.trainer import Trainer
-
-FIXTURES = Path(__file__).parent / "fixtures" / "laya"
-RULES = [LogLoss(), Brier(), Spherical(), RankedProbability()]
-
 
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
@@ -56,14 +40,6 @@ def test_a_training_read_of_rows_past_half_a_window_declares_one_document_a_wind
         opened.close()
     assert objective.bounds.segments > 1 and {batch["tokens_bound"].max_segments for batch in read} == {1}
     assert all(int(np.asarray(batch["segments"]).max()) == 1 for batch in read)
-
-
-HELD = [Example(f"{index}" if index % 3 == 0 else f"{index} " + "x" * (12 + index),
-                {"team": INTENT, "urgent": Noul("Is it urgent?")},
-                {"team": ("billing", "technical", "sales")[index // 3 % 3]}
-                | ({"urgent": "true" if index // 4 % 2 else "false"} if index % 4 == 0 else {}))
-        for index in range(18)]
-"""Distinct states and question rows, some requests answering both questions and others just one."""
 
 
 def tiny_backbone() -> CausalTransformer:

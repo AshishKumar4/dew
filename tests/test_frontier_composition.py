@@ -659,7 +659,6 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     _assert_hybrid_looped_sm103_contracts(
         lowered, launched_calls, calls, compiled, bins, batch=batch, seq_len=seq_len, fsdp=8,
         knots=read_at.knots, rank=rule.adapter_rank, width=2048)
-    _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
 
 
 def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *,
@@ -787,10 +786,12 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
         compiled.memory_analysis().temp_size_in_bytes)
 
 
-def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
+@pytest.mark.mesh(devices=2)
+def test_an_offloaded_loop_over_explicit_fsdp_and_manual_experts_steps_as_its_saving_twin():
     """Rows 19027 & 19028: composed `Loop(remat=False) + RematPolicy(offload=(Residual.Q_PROJ,)) + Explicit
     FSDP + all-Manual Mixture + ROUTER_COLLECTION`, plus lazy PJRT host memory defaults and
-    `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`."""
+    `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`: a case of its own, as
+    the sm103 hybrid step's case held it past its group's target (row 16719)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy

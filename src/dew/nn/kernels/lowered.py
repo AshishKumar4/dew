@@ -372,13 +372,18 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
                                signature=(typed(operation.operands), typed(operation.results)))
 
 
-def stated_flops(config: ir.DictAttr) -> float | None:
-    """The FLOPs a GPU Pallas call's backend config states (`cost_estimate_json`: Mosaic GPU's, and Triton's
-    as the fork lowers it), None where it states none; read without copying the GPU module or decoding its
-    launch name."""
+def stated_cost(config: ir.DictAttr) -> dict[str, float]:
+    """The cost a GPU Pallas call's backend config states (`cost_estimate_json`: Mosaic GPU's, and Triton's
+    as the fork lowers it), its `pl.CostEstimate`'s fields by name, empty where it states none; read without
+    copying the GPU module or decoding its launch name."""
     if "cost_estimate_json" not in config:
-        return None
-    return json.loads(ir.StringAttr(config["cost_estimate_json"]).value).get("flops")
+        return {}
+    return json.loads(ir.StringAttr(config["cost_estimate_json"]).value)
+
+
+def stated_flops(config: ir.DictAttr) -> float | None:
+    """The FLOPs a GPU Pallas call's backend config states (`stated_cost`), None where it states none."""
+    return stated_cost(config).get("flops")
 
 
 def _tpu_config(attributes) -> dict:

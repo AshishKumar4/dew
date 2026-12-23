@@ -716,15 +716,13 @@ def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool, core:
     return node
 
 
-@pytest.mark.parametrize("renamed", [True, False], ids=["after the rename", "before the rename"])
-def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path, renamed):
+def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path):
     """A loop passing messages on a clock of five knots, its weights and an optimizer's moments of them saved
-    as an earlier Dew held its tables, a row a knot (`_every_knot`), its memory's under the names it gave them
-    before row 17119 or after, restore through the run's template, each table the rows some count reaches
+    as an earlier Dew held its tables, a row a knot (`_every_knot`), its memory's under the names a Dew gives
+    them since row 17119, restore through the run's template, each table the rows some count reaches
     (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a saved model's read names them so
     (`SavedRun`'s, row 17204's), through the one migration a resume and a load share
-    (`checkpoints._legacy.migration`, row 17181; its review: a step needing both the rename and the knots'
-    selection, five `beta_bias` rows for four `update_rate` ones, was read by neither)."""
+    (`checkpoints._legacy.migration`, row 17181)."""
     import optax
 
     from dew.checkpoints import Checkpoints
@@ -737,7 +735,7 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
     state = {"params": params, "opt_state": moments}
-    earlier = _every_knot(state, spec.clock_rows, 5, renamed=renamed)
+    earlier = _every_knot(state, spec.clock_rows, 5, renamed=True)
     assert holds_legacy(earlier) and not holds_legacy(state)
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
         checkpoints.save(1, earlier)
@@ -752,9 +750,7 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
 
 
 @pytest.mark.mesh(devices=3)
-@pytest.mark.parametrize("tracked", ["every leaf", "the core read's biases", "two groups' every leaf"])
-def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(
-        tmp_path, tracked):
+def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
     before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
     of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
@@ -763,32 +759,30 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     (`SavedRun`) reads its model's variables, live and averaged, on the host and placed over three devices
     by a layout that splits a table of nine rows and none of five, directly and through its placement of a
     host copy, each as its model trained it (rows 17181, 17320: the five rows a table keeps were placed as
-    its nine were); an average of the core read's biases alone,
-    none of its queries, takes the rows its weights keep (row 17320's review: its rows were derived on the
-    average's own leaves, which count none); a DiLoCo run of two groups resumes each group's weights and
-    average, stacked on a first axis, their rows on the next (row 17203's review: its tables were matched
-    on the groups' axis). A run of one group loads as a public text task (`TextGeneration.from_run`),
-    directly and placed over three devices, and draws what its model draws over its trained weights (row
-    17434: the task's read of the step's paths ran a value migration over them, which dropped the leaves
-    it takes rows of); its stored shapes, read off the step's metadata, draw no key on a device (row 17434's
-    review: the model's shapes were drawn from a concrete key)."""
+    its nine were). It loads as a public text task (`TextGeneration.from_run`), directly and placed over
+    three devices, and draws what its model draws over its trained weights (row 17434: the task's read of the
+    step's paths ran a value migration over them, which dropped the leaves it takes rows of); its stored
+    shapes, read off the step's metadata, draw no key on a device (row 17434's review: the model's shapes
+    were drawn from a concrete key). So do a later step of it whose average is the core read's biases alone,
+    none of its queries, which takes the rows its weights keep (row 17320's review: its rows were derived on
+    the average's own leaves, which count none), and one holding two DiLoCo groups, each group's weights and
+    average stacked on a first axis, their rows on the next (row 17203's review: its tables were matched on
+    the groups' axis)."""
     import optax
 
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.inference import TextGeneration
     from dew.inference.tasks import SavedRun
-    from dew.objectives.base import EMASpec
     from dew.objectives.lm import LMObjective
-    from dew.training import DiLoCo, Layout, MeshSpec, Trainer
+    from dew.sampling import Sampling, generate
+    from dew.state import REPLICA_FIELDS, Replicas
+    from dew.training import Layout, MeshSpec, Trainer
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
     model = decoder("attention", steps=9, messages=spec)
     objective = LMObjective(model, seq_len=12, ema_decay=0.5)
-    groups = 2 if tracked == "two groups' every leaf" else 1
-    if tracked == "the core read's biases":
-        objective.ema = EMASpec(optax.constant_schedule(0.5),
-                                select=lambda path: path[-2:] == ("loop_core_read", "bias"))
     rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
     data = compile(Memory(rows).repeat().batch(8), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
@@ -799,39 +793,60 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
 
     directory = str(tmp_path / "run")
-    state = Trainer(objective, optax.sgd(0.1), key=0, checkpoints=Earlier(directory, keep=1),
-                    advanced=TrainerAdvanced(diloco=DiLoCo(every=4) if groups > 1 else None),
-                    mesh=(MeshSpec(diloco=groups) if groups > 1 else MeshSpec(fsdp=1)).build(
-                        jax.devices()[:groups])).fit(
+    trained = Trainer(objective, optax.sgd(0.1), key=0, checkpoints=Earlier(directory, keep=1),
+                      mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(
         data, steps=1, checkpoint_every=1, log_every=100)
-
-    with Checkpoints(directory) as checkpoints:
-        resumed, _ = checkpoints.restore(state)
-    for field in ("variables", "opt_state", "ema", "inner"):
-        assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
-    saved = SavedRun.pinned(directory)
     mesh, layout = MeshSpec(fsdp=3).build(jax.devices()[:3]), Layout(min_shard=1, tolerance=1.0)
-    for ema, want in ((False, state.variables), (True, state.averaged)):
-        host = saved.variables(ema=ema, on_host=True)
-        for read, where in ((host, "host"), (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed"),
-                            (saved.placement(mesh=mesh, layout=layout).place(host), "placed from the host")):
-            assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
-    if groups == 1:
-        from dew.inference import TextGeneration
-        from dew.sampling import Sampling, generate
 
-        # The stored tree's shapes alone: no array moves to or from a device to read them.
-        with jax.transfer_guard("disallow"):
-            SavedRun.pinned(directory).stored(ema=False)
+    def resumes(state) -> None:
+        with Checkpoints(directory) as checkpoints:
+            resumed, _ = checkpoints.restore(state)
+        for field in ("variables", "opt_state", "ema", "inner"):
+            assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
 
-        greedy, prompt = Sampling(temperature=0.0), np.arange(4, dtype=np.int32)[None] % VOCAB
-        drawn = np.asarray(generate(model, jax.device_get(state.variables), jnp.asarray(prompt), 4,
-                                    key=jax.random.key(0), sampling=greedy).tokens)
-        for placed in ({}, {"mesh": mesh, "layout": layout}):
-            task = TextGeneration.from_run(directory, ema=False, **placed)
-            # The request's own row, the task's bucket padding past it.
-            served = np.asarray(task(prompt, 4, key=0, sampling=greedy).tokens)[:prompt.shape[0]]
-            np.testing.assert_array_equal(served, drawn, err_msg=str(placed))
+    def reads(state) -> None:
+        saved = SavedRun.pinned(directory)
+        for ema, want in ((False, state.variables), (True, state.averaged)):
+            host = saved.variables(ema=ema, on_host=True)
+            placement = saved.placement(mesh=mesh, layout=layout)
+            for read, where in ((host, "host"), (placement.place(host), "placed from the host"),
+                                (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed")):
+                assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
+
+    def later(step: int, **fields):
+        state = dataclasses.replace(trained, step=jnp.asarray(step, trained.step.dtype), **fields)
+        with Earlier(directory, keep=1) as checkpoints:
+            checkpoints.save(step, state, artifact=objective.inference_record())
+            checkpoints.wait()
+        return state
+
+    resumes(trained)
+    reads(trained)
+    # The stored tree's shapes alone: no array moves to or from a device to read them.
+    with jax.transfer_guard("disallow"):
+        SavedRun.pinned(directory).stored(ema=False)
+    greedy, prompt = Sampling(temperature=0.0), np.arange(4, dtype=np.int32)[None] % VOCAB
+    drawn = np.asarray(generate(model, jax.device_get(trained.variables), jnp.asarray(prompt), 4,
+                                key=jax.random.key(0), sampling=greedy).tokens)
+    for placed in ({}, {"mesh": mesh, "layout": layout}):
+        task = TextGeneration.from_run(directory, ema=False, **placed)
+        # The request's own row, the task's bucket padding past it.
+        served = np.asarray(task(prompt, 4, key=0, sampling=greedy).tokens)[:prompt.shape[0]]
+        np.testing.assert_array_equal(served, drawn, err_msg=str(placed))
+
+    def biases(tree):
+        """The core read's biases of `tree`, and nothing else of it."""
+        held = {name: ({"bias": below["bias"]} if name == "loop_core_read" else biases(below))
+                for name, below in tree.items() if isinstance(below, Mapping)}
+        return {name: below for name, below in held.items() if below}
+
+    assert trained.ema is not None and biases(trained.ema)
+    alone = later(2, ema=biases(trained.ema))
+    resumes(alone)
+    reads(alone)
+    resumes(later(3, inner=Replicas(**{name: jax.tree.map(
+        lambda leaf: jnp.stack([leaf, leaf + jnp.ones((), leaf.dtype)]), getattr(trained, name))
+        for name in REPLICA_FIELDS})))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

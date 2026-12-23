@@ -91,8 +91,10 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     the second process alone, then one on both with the widest on the second, serves every request what one
     process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
-    ring may, so neither's lie together in it, and where its prompts prefill on a second mesh over the same
-    processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
+    ring may, so neither's lie together in it, and so again once it reloads weights a trainer lays over other
+    meshes, whose parts lie with the other process (row 19632), weights one process alone holds refused on
+    both before either moves one, and where its prompts prefill on a second mesh over the same processes; and
+    an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
     from process_support import run_pools
@@ -103,9 +105,12 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
          {"script": worker, "devices": 4 if prefill else 2, "fsdp_size": 4, "paged": paged or None,
           "interleaved": interleaved or None, "prefill": prefill or None}),
         ("pooled_server", tmp_path / "single", 1,
-         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None,
+          "interleaved": interleaved or None}),
         timeout=300)
-    assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
+    for drawn in ("drawn", *(["reloaded"] if interleaved else [])):
+        assert {**reports[0][drawn], **reports[1][drawn]} == single[drawn], drawn
+    assert all(report.get("refused") for report in reports) == interleaved
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (reports[1]["shared"] > 0) == paged
@@ -136,19 +141,25 @@ def test_a_pools_prefixes_go_to_its_store_and_come_back(tmp_path):
 @pytest.mark.distributed
 def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
     """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
-    (`serving_moves.moved`, a server's weights and rows to its prefill mesh and back): where each process
+    (`regions.moved`, a server's weights and rows to its prefill mesh and back): where each process
     holds what the move places on it, the parts the same, joined or cut, on the devices or in host memory,
     one process makes the move while the other takes no part (each such array was sent to every device and
     every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
     every device to check that they agree); an array whose parts lie with the other process, and one its
-    server laid out for its own steps, arrive with both moving them."""
+    server laid out for its own steps, arrive with both moving them, as do a leaf, a bank's rows and a packed
+    leaf's members a trainer lays over other meshes than the server's (row 19632). Two programs over both
+    processes compile on two threads of each, begun in opposite orders where each compiles one at a time: a
+    server's step compiled behind the others waited for ever for the other process, whose thread held its
+    one compile slot for another program."""
     from pathlib import Path
 
     from process_support import run_pool
 
     first, last = run_pool("moved", tmp_path, 2, timeout=300,
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
-    both = dict.fromkeys(("across processes", "laid by columns"), True)
+    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf",
+                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed",
+                          "programs compiled crosswise"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                                    "in host memory", "reloaded from the host", "held beside a mesh's"),
                                   True) | both
@@ -367,7 +378,7 @@ def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
     def watched(said, *, counted):
         """What the next decoding step reads, kept where a step waits on it."""
         held = read_to(said, counted=counted)
-        if held not in {*server.programs.over.decodes, (server.capacity, 1)}:
+        if held not in {*server.programs.over.decodes, server.sizes.whole}:
             waited.append(held)
         return held
 
@@ -380,6 +391,92 @@ def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
     assert not waited
     reaches = {call.placement.reach for call in server.programs.calls.values() if call.admission is None}
     assert None in reaches and len(reaches) > 1
+
+
+@pytest.mark.parametrize("kind", ["hybrid", pytest.param("grouped", marks=pytest.mark.mesh(devices=2))])
+def test_a_pools_steps_run_the_rows_that_are_busy_and_move_the_last_ones_down(kind):
+    """Four rows over a pool, the first two ending long before the last: those move down to their group's
+    first slots, a call in flight as they do, and the steps then run two rows (`Paged.rows`); prompts that
+    come one at a time later are admitted in steps of one. The stepping thread compiles no move. Every
+    request draws what it draws alone, its key, its recurrent state and its drafter's moved with it; on a mesh
+    of two groups of rows, each group's own. Rows at their own counts of a loop's passes run every row."""
+    from process_support import compiled_on_this_thread
+    from test_serving_drafts import drafting
+
+    lone = drafting("hybrid") if kind == "hybrid" else task(Sampling(), capacity=64)
+    with boxed(decoder_axes(lone.model)):
+        bound = lone if kind != "grouped" else lone.bind(place(
+            lone.variables, MeshSpec().build(jax.devices()[:2]), Layout(min_shard=1, tolerance=1.0)))
+    requests = [([1 + key, 2, 3], 3 if key < 2 else 40) for key in range(4)]
+    later = [([9, 8, 7, 6], 6), ([5, 4], 6), ([3, 1, 2], 6), ([6], 6)]
+    server = Server.from_task(bound, slots=4, capacity=64,
+                              cache=PagedKV(page_size=4, pages=80, prefix_cache=False))
+
+    def ended() -> list[list[int]]:
+        """The slots its rows held after each step to their end, each step's compile behind it waited for."""
+        held = []
+        while server.busy:
+            server.step()
+            held.append(sorted(row.slot for row in server._rows.values()))
+            if server.programs.behind is not None:
+                server.programs.behind[1].result()
+        return held
+
+    tickets = submitted(server, requests)
+    with compiled_on_this_thread() as compiled:
+        pairs = [slots for slots in ended() if len(slots) == 2]
+        assert pairs[-1] == ([0, 2] if kind == "grouped" else [0, 1])
+        for key, request in enumerate(later, len(requests)):
+            tickets += submitted(server, [request], first=key)
+            ended()
+    assert compiled and not [name for name in compiled if "moved" in name]
+    said = [{"reach": 5, "deepest": 1, "rows": 1, "decodes": []}]
+    assert server.sizes.read_to(said, counted=True).rows == server.sizes.group
+    calls = [(call.size, call.placement.rows) for call in server.programs.calls.values()]
+    # Of two groups each holds one of the last two rows.
+    fewer = {1} if kind == "grouped" else {2, 1}
+    assert {rows for size, rows in calls if size is None} >= {None, *fewer}
+    assert 1 in {rows for size, rows in calls if size is not None}
+    assert_drawn_alone(tickets, lone, [*requests, *later])
+
+
+def test_a_row_seated_again_as_it_is_preempted_keeps_none_of_the_draws_in_flight():
+    """Two rows drawing blocks over a pool of one-token pages too few for both, with prompts of several
+    lengths in turn: a step that lacks pages preempts the row seated last, and where a page or two were spare,
+    what it held for its blocks seats it again in the free slot at once, the call in flight having drawn a
+    block for its old seat. The row draws those tokens again, once, and both draw what they draw alone."""
+    from test_serving_drafts import drafting
+
+    lone = drafting("depths")
+    server = Server.from_task(lone, slots=3, capacity=64,
+                              cache=PagedKV(page_size=1, pages=26, prefix_cache=False))
+    for length in range(1, 7):
+        requests = [([1, 2, 3, 4], 14), ([5, 6, 7, 8, 9, 1][:length], 14)]
+        assert_drawn_alone(served(server, requests), lone, requests)
+    assert server.preempted
+
+
+def test_a_prompt_of_a_new_length_waits_for_its_step_while_the_rows_beside_it_draw_on():
+    """A prompt longer than any step has admitted, seated beside a row that draws: the row draws on as the
+    step that takes the prompt compiles behind it (`Programs.call_ahead`), the stepping thread compiling
+    none, and both draw what they draw alone."""
+    from process_support import compiled_on_this_thread
+
+    lone = task(Sampling(temperature=0.0), capacity=256)
+    requests = [("12", 200), ("7" * 100, 8)]
+    server = Server.from_task(lone, slots=2, capacity=256, admission=1)
+    tickets = submitted(server, requests[:1])
+    server.step()
+    server.step()
+    tickets += submitted(server, requests[1:], first=1)
+    ran = server.steps
+    with compiled_on_this_thread() as compiled:
+        server.step()
+        waiting = [row for row in server._rows.values() if row.prefilled < len(row.prompt)]
+        assert server.steps == ran + 1 and len(waiting) == 1
+        server.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_was_to_write():

@@ -1,9 +1,8 @@
 """Every registered architecture, trained through the trainer, on both meshes.
 
-test_models.py proves each architecture has a working forward pass, and
-test_parallelism.py proves the trainer's sharding on one tiny DiT. This file
-puts the other architectures' real parameter trees through `Trainer.fit`,
-where an unshardable or unsharded architecture shows.
+test_models.py proves each architecture has a working forward pass. This file
+puts their real parameter trees through `Trainer.fit`, where an unshardable or
+unsharded architecture shows.
 
 Each case trains two steps on the simulated 8-device CPU mesh, once as pure
 data parallelism (8x1) and once as data x fsdp (2x4), and a model whose stack
@@ -611,8 +610,3 @@ def assert_fits_as_drawn(case, tmp_path, mesh: MeshSpec, devices, state, steps: 
     placed_specs = [leaf.sharding.spec for leaf in jax.tree.leaves(adam.variables["params"])]
     for moment in (adam.opt_state[0].mu, adam.opt_state[0].nu):
         assert placed_specs == [leaf.sharding.spec for leaf in jax.tree.leaves(moment)]
-
-
-# --------------------------------------------------------------------------
-# The declarations as the fsdp axis widens
-# --------------------------------------------------------------------------

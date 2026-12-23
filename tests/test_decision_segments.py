@@ -53,8 +53,8 @@ def test_an_earlier_record_of_a_segmented_question_layout_loads_without_the_budg
     states, which a row of segments now takes (row 2007)."""
     import numpy as np
     import optax
-    from decision_support import decision_rows
-    from test_decision_objective import EXAMPLES, INTENT, tiny_backbone
+    from decision_support import INTENT, decision_rows
+    from test_decision_objective import EXAMPLES, tiny_backbone
 
     from dew.checkpoints import Checkpoints
     from dew.decision import Decide, DecisionObjective

@@ -23,27 +23,25 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
-from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
+from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
+from dew.distributed.regions import in_order, moved, on_every_host, read_by
 from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
 from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
-
-if TYPE_CHECKING:
-    from jaxlib._jax import Device
 
 _log = logging.getLogger(__name__)
 
@@ -125,6 +123,19 @@ def _lying(leaf, own: tuple[int, ...]) -> Iterator[tuple[jax.Array | np.ndarray,
         yield leaf, own
 
 
+def reachable(variables: Variables) -> Variables:
+    """`variables`, once this process's devices are found to hold a part of each array of them, else refused
+    (a trainer's, left on another process's alone, which this one could take no part in moving): a server over
+    several processes asks each of them, and all of them agree, before any moves a leaf (`Server.reload`), as
+    one that went on would wait in the program that joins a packed leaf's parts."""
+    for leaf in jax.tree.leaves(variables):
+        for array, _ in _lying(leaf, np.shape(leaf)):
+            if isinstance(array, jax.Array) and not array.addressable_shards:
+                raise ValueError("every process of a server takes part in its reload, and this one's devices "
+                                 f"hold no part of a weight of {list(array.shape)} it is handed")
+    return variables
+
+
 def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
     """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
     padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
@@ -164,7 +175,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
     already, left where it is. A leaf not made yet (`_formed`) is made in that write where all it is made of
     lies so, else in the served dtype where that lies, on the host where some of it does; where its parts lie
-    so that no one program reads them all (`_read_by`), each comes to the served leaf's devices first
+    so that no one program reads them all (`read_by`), each comes to the served leaf's devices first
     (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
@@ -173,14 +184,14 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         held: list[jax.Array | np.ndarray] = []
         making, dtype = _formed(new, held), jnp.dtype(old.dtype)
         arrays = [leaf for leaf in held if isinstance(leaf, jax.Array)]
-        spread = len({_read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
+        spread = len({read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
         if len(arrays) == len(held) and spread and target is not None:
             # Every part, one on the served leaf's devices already among them: its mesh may be another's.
             row, leading = old.shape[making.leading:], {part.array: part.leading for part in making.parts}
             whole = drop_leading(target, making.leading) if isinstance(target, NamedSharding) else target
             arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
         if len(arrays) < len(held) or (spread and target is None):
-            made = _made_on_host([np.asarray(leaf) for leaf in held], making, dtype)
+            made = _made_on_host(on_every_host(held, phase="reloaded weights"), making, dtype)
             written = _placed(made, old, borrowed=True, form=form)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
             written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, form=form)
@@ -202,12 +213,12 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         landed = put(host, target)
         return landed if placement is target else jax.device_put(landed, placement)
     if _apart(new, target):
-        # Across device sets, or orders of one: the transfer moves the leaf in the served dtype, cast where it
-        # lies, and its layout is taken on its devices. Both may hold a device, where only a forced copy never
-        # shares the caller's buffer.
+        # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies, and
+        # its layout is taken on its devices.
+        assert isinstance(target, jax.sharding.Sharding), "a leaf lies apart from a placement it names"
         cast = new if new.dtype == old.dtype else new.astype(old.dtype)
-        moved = jax.device_put(cast, target, may_alias=None if borrowed or cast is not new else False)
-        return moved if placement is target else jax.device_put(moved, placement)
+        there = moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
+        return there if placement is target else jax.device_put(there, placement)
     if new.dtype == old.dtype:
         return jax.device_put(new, placement, may_alias=None if borrowed else False)
     return _cast_into(jnp.dtype(old.dtype), placement)(new)
@@ -216,7 +227,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
 def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
     """Whether `leaf` is committed to other devices than `target`'s, or to the same ones in another order (a
     trainer's mesh of another shape), which no one program reads and writes."""
-    return target is not None and leaf.committed and _in_order(leaf.sharding) != _in_order(target)
+    return target is not None and leaf.committed and in_order(leaf.sharding) != in_order(target)
 
 
 def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sharding.Sharding,
@@ -231,21 +242,8 @@ def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sha
             axes if size == whole else None
             for axes, size, whole in zip(split, leaf.shape[leading:], row, strict=False))),
             memory_kind=target.memory_kind)
-    return jax.device_put(leaf if leaf.dtype == dtype else leaf.astype(dtype), target)
-
-
-def _read_by(sharding: jax.sharding.Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh | None]:
-    """What one program reads arrays together by: their devices, in the order it runs over them, and the mesh
-    of one with an Explicit axis, beside which JAX takes no array of another mesh."""
-    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
-    explicit = mesh is not None and AxisType.Explicit in mesh.axis_types
-    return tuple(_in_order(sharding)), mesh if explicit else None
-
-
-def _in_order(sharding: jax.sharding.Sharding) -> list[Device]:
-    """`sharding`'s devices in the order a program over them runs in."""
-    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
-    return list(mesh.devices.flat if isinstance(mesh, Mesh) else sharding.device_set)
+    cast = leaf if leaf.dtype == dtype else leaf.astype(dtype)
+    return moved(cast, target, phase="reloaded weights")
 
 
 class _Part(NamedTuple):

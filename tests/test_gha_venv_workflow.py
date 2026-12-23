@@ -144,7 +144,10 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         read = shard / "python3.12/read-cache"
         assert zstandard.decompress(read.read_bytes()) == program
         os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
-        compiled.pack(shard, work / "held.json", work / "compiled.tar")
+        for code in (1, 0):  # A red task's shard leaves nothing.
+            laid(work, {"verdicts/shard.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
+            compiled.pack(shard, work / "held.json", work / "compiled.tar", work / "verdicts")
+            assert (work / "compiled.tar").exists() is (code == 0)
         archives.append(work / "compiled.tar")
     whole = 4 * len(program) + len(b"form")
     assert compiled.join(kept, archives, whole) == whole
@@ -176,18 +179,17 @@ else:
 def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_landings(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A landed commit's programs are taken from the run whose receipt names it whole, never from one that
-    only bears its title: another branch's workflow, another account's, a red one, another commit's of the
-    same first nine digits (row 19604). Once kept they replace their class's caches of earlier landings, under
-    any lock, and never a later landing's, after which an older one's job adds nothing (row 19605)."""
+    only bears its title: another branch's workflow, another account's, a stopped one, another commit's of
+    the same first nine digits (row 19604). Once kept they replace their class's caches of earlier landings
+    and never a later landing's, after which an older one's job adds nothing (row 19605)."""
     compiled, world, deleted = load("compiled", "tools/armada"), tmp_path / "world.json", tmp_path / "deleted"
     landed, first, second, later = "abcdef012" + "3" * 31, "1" * 40, "2" * 40, "4" * 40
-    lock, old_lock, title = "e" * 64, "d" * 64, f"train-gha shards {landed[:9]}-shards-"
+    title = f"train-gha shards {landed[:9]}-shards-"
     ours = {"head_branch": "main", "conclusion": "success", "actor": {"login": "o"}}
     runs = [{**ours, "head_branch": "ci/x"}, {**ours, "actor": {"login": "p"}},
-            {**ours, "conclusion": "failure"}, ours, ours]
-    kept = {1: f"compiled-A-1-{lock}-{second}", 2: f"compiled-A-1-{old_lock}-{first}",
-            3: f"compiled-A-17-{lock}-{first}", 4: f"compiled-B-{lock}-{later}",
-            5: f"compiled-B-{lock}-{first}"}
+            {**ours, "conclusion": "cancelled"}, ours, {**ours, "conclusion": "failure"}]
+    kept = {1: f"compiled-A-1-{second}", 2: f"compiled-A-1-{first}", 3: f"compiled-A-17-{first}",
+            4: f"compiled-B-{later}", 5: f"compiled-B-{first}"}
 
     def told(caches: dict[int, str]) -> None:
         world.write_text(json.dumps({
@@ -217,10 +219,10 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
         ["superseded=false"], ["superseded=true"], ["superseded=false"]]
     said("replace", "A-1")
     assert not deleted.exists()
-    told({**kept, 6: f"compiled-A-1-{lock}-{landed}", 7: f"compiled-B-{lock}-{landed}"})
+    told({**kept, 6: f"compiled-A-1-{landed}", 7: f"compiled-B-{landed}"})
     said("replace", "A-1")
     said("replace", "B")
     assert deleted.read_text().split() == ["1", "2", "5"]
-    runs[4] = {**ours, "conclusion": "failure"}
+    runs[4] = {**ours, "conclusion": "cancelled"}
     told(kept)
     assert said("find") == ["run=", "classes=[]"]

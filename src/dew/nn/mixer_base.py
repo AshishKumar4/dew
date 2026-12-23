@@ -76,6 +76,9 @@ class MixerContext:
     scale_after_cast: bool = False
     kv_shared: bool = False
     kv_store_key: str | None = None
+    pass_selection: str | None = None
+    """The name a looped layer's first pass publishes its sparse selection under and its later ones read it
+    by (`Loop.share_selection`, `dew.nn.qsa.pass_selection`); None where every call chooses its own."""
     sliding_window: int | None = None
     bidirectional_window: bool = False
     """Whether a non-causal layer keeps `sliding_window` on both sides of a
@@ -233,6 +236,9 @@ class MixerBase:
     """Whether the kind shares its sparse selection across a prediction depth's iterations under that
     phase (`CausalTransformer.index_share_for_mtp_iteration`): the k-pool's, or a composed kind's through
     one of its own."""
+    shares_pass_selection = False
+    """Whether the mixer this kind builds reads its sparse selection from the loop's first pass where the
+    context names it (`MixerContext.pass_selection`, `Loop.share_selection`): QSA's."""
 
     draws_init_std = False
     """Whether the mixer this kind builds draws its projections at the context's `init_std` and

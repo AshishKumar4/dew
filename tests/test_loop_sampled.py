@@ -2,7 +2,6 @@
 (`dew.training.phase_passes.SampledPasses`, row 7660)."""
 
 import dataclasses
-import math
 
 import flax
 import jax
@@ -11,14 +10,13 @@ import numpy as np
 import optax
 import pytest
 from reference_error import assert_as_exact, dew_path
-from scipy import integrate, optimize, special, stats
 from test_pass_weights import PASS_SEEDS, looped, phased_trainer
 
 from dew.batch import LOOP_PASSES
 from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.objectives.base import Ratio, Step
+from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
 from dew.training import TrainerAdvanced
 from dew.training.compiler import StepCompiler
@@ -38,51 +36,6 @@ DRAWS = 2_500
 
 SEEDS = 8
 """The keys a law's shares are read over (`sampling_gate.assert_draws_as_declared`)."""
-
-
-SPAN = 40
-"""The standard deviations either side of a count's mode past which its integrand over the log rate,
-log-concave and at least as narrow as the log rate's normal density, is 0 beside its peak in float64."""
-
-
-def probabilities(law: SampledPasses) -> np.ndarray:
-    """The bounded law's probability at each count 1 to its cap, from its statement alone: the Poisson's
-    closed form where it has no dispersion, its log probabilities normalized in log space; else the Poisson's
-    probability integrated over the log-normal rate (scipy's adaptive quadrature in float64), each count's
-    integrand about its own mode (scipy's root of its log's derivative) scaled by its peak, over `SPAN` of
-    the log rate's deviations either side; conditioned on the cap."""
-    mean, dispersion = law.mean, law.dispersion
-    assert mean is not None and dispersion is not None, "a log-normal Poisson law holds both"
-    location = math.log(mean - 1) - dispersion ** 2 / 2
-    if dispersion == 0:
-        logs = stats.poisson.logpmf(np.arange(law.cap), math.exp(location))
-    else:
-        logs = []
-        for n in range(law.cap):
-            # A rate past float64's range is a probability of 0 at every count, as the largest rate's is.
-            def log_integrand(x, n=n):
-                return (n * x - math.exp(min(x, 709.0)) - special.gammaln(n + 1)
-                        - ((x - location) / dispersion) ** 2 / 2)
-
-            def slope(x, n=n):
-                return n - math.exp(min(x, 709.0)) - (x - location) / dispersion ** 2
-
-            reach = SPAN * dispersion
-            mode = optimize.brentq(slope, min(location, math.log(max(n, 1))) - reach,
-                                   max(location, math.log(max(n, 1))) + reach, xtol=1e-15)
-            peak = log_integrand(mode)
-            # Breakpoints a peak's width apart near it, and doubling out to the span below it, so the
-            # quadrature samples a peak far narrower than the span.
-            width = 1 / math.sqrt(math.exp(mode) + dispersion ** -2)
-            points = sorted({mode + step * width for step in range(-60, 61)}
-                            | {mode - 2.0 ** power * width for power in range(6, 64)
-                               if 2.0 ** power * width < reach})
-            logs.append(peak + math.log(integrate.quad(
-                lambda x, f=log_integrand, peak=peak: math.exp(f(x) - peak), mode - reach, mode + reach,
-                points=points, limit=4000)[0]))
-        logs = np.asarray(logs)
-    unbounded = np.exp(logs - logs.max())
-    return unbounded / unbounded.sum()
 
 
 CAP = 3
@@ -108,11 +61,6 @@ def token_batch(seed: int = 2) -> dict:
 def words(key) -> tuple[int, ...]:
     """A key's words, as a draw reads them."""
     return tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
-
-
-WEIGHED = {"last": {}, "mean": {"pass_weights": "mean"}, "gated": {"exit_entropy": 0.1}}
-"""The ways a looped decoder's loss reads its passes: its last pass's output alone, the mean of every pass's
-exit, and its exit gate's distribution over them (`exit_entropy`, the model gating its exits)."""
 
 
 def counted_gradient(objective, batch):
@@ -501,32 +449,6 @@ def test_a_sampled_run_whose_variables_are_on_the_host_is_refused_as_it_is_built
     with assumed_on_cpu("sm90"):
         assert streaming.refusal(fixed, stated=False, ahead=False) is None
         assert streaming.refusal(drawing, stated=False, ahead=False) is not None
-
-
-def unnormed() -> CausalTransformer:
-    """A tiny decoder whose middle layer a loop of `CAP` passes runs, its queries and keys un-normed, whose
-    scale QK-Clip bounds."""
-    return CausalTransformer(vocab_size=256, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                             max_seq_len=128, qk_norm=False,
-                             loop=Loop(CAP, layers=(1, 2)))
-
-
-class Replayed(LMObjective):
-    """The LM objective, its statistics its loss's total and mass as a pair, no `Ratio`: a window replays
-    them (`pooled_by_mean`), whatever the step's pass count."""
-
-    def loss(self, variables, batch, step):
-        stats, aux = super().loss(variables, batch, step)
-        return (stats.total, stats.mass), aux
-
-    def reduce_loss(self, stats):
-        total, mass = stats
-        return super().reduce_loss(Ratio(total, mass))
-
-
-DECIDED = {**WEIGHED, "input-lm": {"input_lm": 0.5}}
-"""A decision loss's readings of its backbone's passes (`WEIGHED`), and its last pass's beside the rows' own
-next-token term (`input_lm`), whose causal read of the rows runs the backbone again."""
 
 
 CONTEXT_CONDITIONING = 8

@@ -49,8 +49,8 @@ from dew.checkpoints import FROZEN_STORE
 pytestmark = pytest.mark.mesh
 
 
-# The simulated mesh the rest of the suite runs on, split among the processes.
-# tests/test_parallelism.py's tolerance for the same step on another topology.
+# The simulated mesh the rest of the suite runs on, split among the processes: the tolerance for the same
+# step on another topology.
 PARITY = {"rtol": 2e-4, "atol": 2e-5}
 
 
@@ -389,12 +389,13 @@ def test_a_decision_release_partitioned_over_a_pool_publishes_its_readout(tmp_pa
 @pytest.mark.distributed
 def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_path):
     """Over two processes, an engine over a scoring server whose weights span both is refused by name on
-    every process before any program compiles (row 4361)."""
+    every process before any program compiles (row 4361); and a reload of weights one process alone holds is
+    refused on both, which score on together."""
     reports = run_pool("served_refusals", tmp_path, 2, timeout=120,
                        script=Path(__file__).with_name("serving_pool_worker.py"))
     for report in reports:
         assert "an engine steps kinds of one process" in report["scoring"], report
-        assert report["compiled"] == 0, report
+        assert report["compiled"] == 0 and report["refused"], report
 
 
 @pytest.mark.distributed
