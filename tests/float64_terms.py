@@ -20,8 +20,14 @@ from store_wire import COMPILED as STORE, running
 
 from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
+from dew.nn.precision import positions_dot_p
 
-SUMS = frozenset({jax.lax.dot_general_p, primitives.ragged_dot_general_p, jax.lax.reduce_sum_p,
+PRODUCTS = frozenset({jax.lax.dot_general_p, positions_dot_p})
+"""The primitives that are `dot_general`: JAX's, and Dew's whose CPU lowering
+sums a kernel gradient's positions in blocks (`dew.nn.precision.positions_dot_p`),
+its parameters and its value `dot_general`'s."""
+
+SUMS = frozenset({*PRODUCTS, primitives.ragged_dot_general_p, jax.lax.reduce_sum_p,
     jax.lax.conv_general_dilated_p, jax.lax.cumsum_p, jax.lax.scatter_add_p})
 """The operations that sum terms: a leaf's terms are those its own sums add,
 taken at their float64 values (`float64_terms`). A ragged dot, an expert

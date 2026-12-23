@@ -39,7 +39,18 @@ from arm_arithmetic import (
     rounds_nothing,
     unrewritten,
 )
-from float64_terms import SPAN_STEPS, SUMS, _target, evaluated_on, lowered, released, static, steps, walked
+from float64_terms import (
+    PRODUCTS,
+    SPAN_STEPS,
+    SUMS,
+    _target,
+    evaluated_on,
+    lowered,
+    released,
+    static,
+    steps,
+    walked,
+)
 from jax.extend.core import jaxpr_as_fun, primitives
 
 from _dew_torch.rounding import DRAWS, ULPS
@@ -555,7 +566,7 @@ def _terms_count(equation, params) -> int:
     times its input features a group, a scatter's updates an element at most, a device sum's devices less
     one."""
     primitive, shape = equation.primitive, equation.invars[0].aval.shape
-    if primitive is jax.lax.dot_general_p:
+    if primitive in PRODUCTS:
         (contracting, _), _ = params["dimension_numbers"]
         return int(np.prod([shape[axis] for axis in contracting]))
     if primitive is primitives.ragged_dot_general_p:
