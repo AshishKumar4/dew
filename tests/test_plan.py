@@ -82,8 +82,8 @@ def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_ba
 
     def short(miss: int) -> bool:
         probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
-        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
-                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", (), "fusion.1"),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", (), "fusion.2")))
         bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
         search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
         return FitSearch.copies_short(search, "start")

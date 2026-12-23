@@ -1956,7 +1956,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             live = self.live.get((rung, probe.split))
             if live is None or probe.headroom is None or probe.fits:
                 return False
-            if sum(size for size, op, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
+            if sum(size for size, op, _, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
                 return False
             seen = True
         return seen
@@ -2283,7 +2283,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if missed is None:
             return
         held: dict[str, int] = {}
-        for size, _, names in () if live is None else live.made:
+        for size, _, names, _ in () if live is None else live.made:
             held[",".join(names) or "-"] = held.get(",".join(names) or "-", 0) + size
         _log.warning("the place priced to free %d of the %d bytes the start missed by missed by %d: XLA "
                      "scheduled its peak otherwise, which holds by name %s", predicted, short, missed,
