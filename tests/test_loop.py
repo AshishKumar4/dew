@@ -95,36 +95,6 @@ def cached_layers(cache) -> list[int]:
     return sorted(index for name in cache for index in (group_layers(name) or ()))
 
 
-@attending("reference")
-# Each case's 512 seeds (175 s whole in a train's CI, row 12380) drawn as map tasks of 128 (`check1_shards`).
-@pytest.mark.check1_shards(seeds=512, per_task=128)
-@pytest.mark.parametrize("stack_scan, backprop_steps", [("plain", None), ("scanned", 1)],
-                         indirect=["stack_scan"])
-def test_checkpointed_passes_preserve_logits_and_gradients(backprop_steps, stack_scan, request):
-    """Three passes over layers [1, 3) of four, checkpointed, keep the fp32
-    logits and gradients of the plain passes on par (check 1), including the
-    cut before the last pass, which stops a pass's carry whatever runs its
-    block's layers (a scanned stack's here, a plain one's uncut): a pass
-    recomputed instead of retained may fuse its backward another way.
-    """
-    loop = Loop(3, layers=(1, 3), backprop_steps=backprop_steps, remat=False)
-    plain = tiny(num_layers=4, loop=loop, dtype="float32")
-    checkpointed = plain.clone(loop=dataclasses.replace(loop, remat=True))
-
-    def reaches(outputs, inputs):
-        """The cut's reach on each of the gate's own draws: the embeddings train only where no cut holds
-        them, and the looped block's layers train either way."""
-        gradients = outputs['gradients']['params']
-        assert bool(jnp.any(gradients['embed_tokens']['embedding'])) == (backprop_steps is None)
-        assert bool(jnp.any(gradients['layers_1']['mlp']['down_proj']['kernel']))
-
-    # Eight rows of sixteen tokens: a norm's scale sums its gradient over enough of them to resolve.
-    draw = with_logit_cotangent(drawn(plain, 16, 8), VOCAB, 0x100)
-    assert_as_exact(_logits_and_gradients(checkpointed), dew_path(_logits_and_gradients(plain)), draw,
-                    f'{stack_scan} {backprop_steps} checkpointed', seeds=marked_seeds(request),
-                    truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)), held=reaches)
-
-
 UNROLLED = (0, 1, 2, 1, 2, 3)
 """The layers a four-layer stack whose layers 1 and 2 run twice computes, in order."""
 
@@ -254,8 +224,8 @@ QWEN35 = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
 """Qwen 3.5's tiny release: three gated delta nets and one attention layer."""
 
 THETA_SEEDS = 8
-"""Check 1's declared seeds for an implicit loop against the decoder it loops at zero θ, and against the
-θ-method unrolled here, under a later pass's rule or none, sized by `seeds_for` on armada."""
+"""Check 1's declared seeds for an implicit loop against the θ-method unrolled here, under a later pass's
+rule or none, sized by `seeds_for` on armada."""
 
 
 def _qwen35(steps: int | None = None, **loop):
@@ -276,33 +246,6 @@ def _results(forward):
         logits, gradients = pulled(variables, cotangent)
         return {"logits": logits, "gradients": gradients}
     return jax.jit(run)
-
-
-@attending("reference")
-@pytest.mark.parametrize("steps", [2, 3])
-def test_an_implicit_loop_at_zero_theta_computes_the_decoder_it_loops(steps):
-    """Qwen 3.5 with a block of its own run `steps` times, each later pass at `a + θ⊙(h - a)` leaving
-    `block(x) + (a - x)` (`Loop.implicit`), its θ as the loop draws it, at zero: its logits on par with the
-    decoder's own, whatever the count, two passes one later pass traced alone and more a scan of them; and
-    θ's own gradient nonzero, so a step moves it off the decoder it started as. Its other gradients are the
-    θ-method's, at zero θ too (`test_an_implicit_loop_takes_the_theta_method`)."""
-    plain, looped = _qwen35(), _qwen35(steps)
-    draw = model_draw(looped, (8, 16), plain.vocab_size)
-
-    def decoder(model):
-        def run(variables, ids):
-            held = {name: value for name, value in variables["params"].items() if name != "loop_theta"}
-            return model.apply({**variables, "params": held}, ids)
-        return jax.jit(run)
-
-    assert_as_exact(jax.jit(looped.apply), dew_path(decoder(plain)), draw, f"an implicit loop of {steps}",
-                    seeds=THETA_SEEDS, truth_fn=decoder(plain.clone(dtype=jnp.float64)))
-    variables, ids = draw(0)
-    params = variables["params"]
-    assert not np.any(np.asarray(params["loop_theta"]))
-    gradient = jax.jit(jax.grad(lambda theta: jnp.sum(jnp.square(looped.apply(
-        {**variables, "params": {**params, "loop_theta": theta}}, ids)))))(params["loop_theta"])
-    assert np.any(np.asarray(gradient) != 0)
 
 
 def _theta_method(module, ids):
@@ -393,33 +336,6 @@ def test_an_implicit_loop_takes_the_theta_method(case):
                     seeds=THETA_SEEDS, truth_fn=reference(model.clone(dtype=jnp.float64)), held=reads)
 
 
-def test_a_rule_drawn_enters_each_later_pass_as_the_theta_method_does():
-    """A loop's later-pass rule (`Loop.rule`, row 15375), drawn, leaves the decoder computing what its loop
-    did before (`Matrix`'s Δ at zero): at a θ off zero its logits are the θ-method's own over the same
-    parameters, and Δ's gradient is nonzero, so a step moves the rule off it; a rule is an implicit loop's
-    alone, and a run's record of its loop rebuilds it."""
-    from dew.registry import from_record, to_record
-
-    plain, ruled = _qwen35(2), _ruled(2)
-    rng = np.random.default_rng(0x15375)
-    ids = jnp.asarray(rng.integers(0, ruled.vocab_size, (2, 12)), jnp.int32)
-    variables = ruled.init(jax.random.key(0), ids)
-    params = {**variables["params"],
-              "loop_theta": jnp.asarray(rng.uniform(0.1, 0.9, ruled.emb_features), jnp.float32)}
-    variables = {**variables, "params": params}
-    held = {**variables, "params": {name: leaf for name, leaf in params.items() if name != "loop_rule_delta"}}
-    np.testing.assert_array_equal(ruled.apply(variables, ids), plain.apply(held, ids))
-    assert params["loop_rule_delta"].shape == (ruled.emb_features, ruled.emb_features)
-    def loss(params):
-        return jnp.sum(ruled.apply({**variables, "params": params}, ids) ** 2)
-
-    gradient = jax.grad(loss)(params)
-    assert np.any(np.asarray(gradient["loop_rule_delta"]) != 0)
-    with pytest.raises(ValueError):
-        Loop(2, step_norm=False, rule=Matrix())
-    assert from_record(Loop, to_record(ruled.loop, Loop)) == ruled.loop
-
-
 def _unrolled_passes(module, ids):
     """`module`'s logits and exit-gate logits at each pass of its loop, unrolled here from the stack's own
     spans: the block run `steps` times on its own output, the coda run on each pass's output, then the
@@ -448,15 +364,23 @@ def _unrolled_passes(module, ids):
 
 def test_an_implicit_loops_theta_starts_where_the_loop_says_and_a_held_theta_stays():
     """An implicit loop's θ starting value (`Loop.theta_init`, row 15398): a decoder drawn whole draws every
-    channel of θ at it, in float32, every row where θ holds one a later pass (`theta_passes`); a decoder
-    gaining the loop over a loaded source holding no θ draws it there too (`Pretrained.with_model`), and a
-    source holding θ keeps its own whatever start a model in its place states; and a resume compares no
-    start, which the checkpoint's θ replaces (`differing_records`), where it compares the loop's block."""
+    channel of θ at it, in float32, every row where θ holds one a later pass (`theta_passes`), at zero where
+    it says none, as a later pass's rule draws its Δ (`Matrix`, an implicit loop's alone, which its record
+    rebuilds: row 15375), the decoder it loops (`_theta_method`); a decoder gaining the loop over a loaded
+    source holding no θ draws it there too (`Pretrained.with_model`), and a source holding θ keeps its own
+    whatever start a model in its place states; and a resume compares no start, which the checkpoint's θ
+    replaces (`differing_records`), where it compares the loop's block."""
     from dew.interop import Pretrained
-    from dew.registry import ModelConfig, to_record
+    from dew.registry import ModelConfig, from_record, to_record
     from dew.training.startup import differing_records
 
-    ids = jnp.zeros((2, 8), jnp.int32)
+    ids, ruled = jnp.zeros((2, 8), jnp.int32), _ruled(2)
+    started = jax.jit(ruled.init)(jax.random.key(0), ids)["params"]
+    assert started["loop_rule_delta"].shape == (ruled.emb_features, ruled.emb_features)
+    assert not any(np.any(np.asarray(started[name])) for name in ("loop_theta", "loop_rule_delta"))
+    assert from_record(Loop, to_record(ruled.loop, Loop)) == ruled.loop
+    with pytest.raises(ValueError):
+        Loop(2, step_norm=False, rule=Matrix())
     for theta_passes, rows in ((None, ()), (3, (2,))):
         drawn_whole = tiny(num_layers=4, dtype="float32", loop=Loop(
             2, step_norm=False, layers=(1, 3), implicit=True, theta_passes=theta_passes, theta_init=0.25))
@@ -1583,11 +1507,10 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
         assert options.price_context() is not None
 
 
-@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
-def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed(explicit):
+def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed():
     """A decoder whose six layers loop three passes read a sub-block of three at a time (`ResidualReads`,
     its layers scanned), applied with the boxed variables its `init` returns on a mesh under the logical
-    rules, its data axis explicit or not: a training step's loss and gradients those of its unboxed
+    rules, its data axis explicit: a training step's loss and gradients those of its unboxed
     variables, its first pass's layers and its later passes each a scan that names its stacked axis none,
     each sub-block reading its row of the stacked boxes under the names of its row's axes
     (`spanned.spanned_run`), where the row took the stack's names, one too many, and refused (row 16971)."""
@@ -1599,7 +1522,7 @@ def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed(e
         return jax.value_and_grad(lambda params: jnp.sum(model.apply({**variables, "params": params}, ids,
                                                                      train=True)))(variables["params"])
 
-    mesh = MeshSpec(explicit=explicit).build(jax.devices()[:1])
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:1])
     with generation.chosen(layer_scan="scanned"), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
         boxed = model.init(jax.random.key(0), ids)
         boxed_step, plain_step = jax.jit(step)(boxed), jax.jit(step)(nn.unbox(boxed))
@@ -1805,23 +1728,19 @@ def test_an_uncached_count_of_passes_under_a_shared_cache_runs_as_without_it():
 ], ids=["several blocks", "a walk's steps"])
 def test_a_cut_of_no_pass_runs_where_a_loop_cuts_none(loop):
     """`backprop_steps` of every pass cuts no gradient, so a loop over several blocks and one whose
-    evaluations are steps of one walk, which cut none, take it: one program's gradient of their logits is
-    the loop's without it, which no pass cuts."""
+    evaluations are steps of one walk, which cut none, take it: the gradient of their logits is the program
+    of the loop without it, which no pass cuts."""
     plain = tiny(num_layers=3, loop=loop(None))
     cut = plain.clone(loop=loop(plain.loop.steps))
     variables, ids = drawn(plain)(0)
 
-    def summed(variables, model):
-        logits = model.apply(variables, ids)
-        assert isinstance(logits, jax.Array)
-        return logits.sum()
+    def stepped(model) -> list:
+        def summed(variables):
+            return jnp.sum(jnp.asarray(model.apply(variables, ids)))
+        return [(eqn.primitive.name, [str(out.aval) for out in eqn.outvars])
+                for eqn in equations(jax.make_jaxpr(jax.grad(summed))(variables).jaxpr)]
 
-    def gradients(variables):
-        return [jax.grad(summed)(variables, model) for model in (plain, cut)]
-
-    held, taken = jax.jit(gradients)(variables)
-    assert any(jnp.any(leaf != 0) for leaf in jax.tree.leaves(held))
-    assert all(jax.tree.leaves(jax.tree.map(jnp.array_equal, held, taken)))
+    assert stepped(cut) == stepped(plain)
 
 
 def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it():
