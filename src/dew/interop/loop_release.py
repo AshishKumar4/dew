@@ -25,15 +25,15 @@ from typing import TYPE_CHECKING, Literal
 
 import jax
 import numpy as np
+from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _records
 from dew.batch import Variables
 from dew.interop.unread import Stored, Unread
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
-from dew.nn.protocols import Looped
+from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder
 
 if TYPE_CHECKING:
     from dew.interop.pretrained import Pretrained, _Translated
@@ -53,9 +53,8 @@ _SAMPLERS: tuple[Literal["fixed", "spread", "exp", "rising", "euler", "heun"], .
     "fixed", "spread", "exp", "rising", "euler", "heun")
 
 
-def _one_of[Chosen: str](value: object, options: tuple[Chosen, ...], key: str) -> Chosen:
-    """The one of `options` a section's `key` names, refused naming the key where it names none."""
-    named = _records.text(value, key)
+def _one_of[Chosen: str](named: str, options: tuple[Chosen, ...], key: str) -> Chosen:
+    """The one of `options` a section's `key` names (`named`), refused naming the key where it names none."""
     for option in options:
         if option == named:
             return option
@@ -72,7 +71,7 @@ def unstated(model) -> tuple[str, ...]:
     if not isinstance(loop.rule.read_at, TimeReads):
         return ("loop.rule.read_at",)
     lanes = ("loop.rule.memory_lanes",) if loop.rule.memory_lanes > 1 else ()
-    return (*lanes, *_differing(looped(_stated(model), model.norm_eps), loop, "loop"))
+    return (*lanes, *_differing(looped(_stated(model), model), loop, "loop"))
 
 
 def section(model) -> Mapping[str, object]:
@@ -98,9 +97,10 @@ def _stated(model) -> Mapping[str, object]:
             "router_deltas": loop.router_deltas, "scaled": reads.scaled, "norm_eps": model.norm_eps}
 
 
-def looped(stated: Mapping[str, object], norm_eps: float) -> Loop:
-    """The loop a config section states (`section`), over a decoder whose norms' epsilon is `norm_eps`, which
-    the section states too and must match."""
+def looped(stated: Mapping[str, object], decoder) -> Loop:
+    """The loop a config section states (`section`), over `decoder`, whose norms' epsilon the section states
+    too and must match."""
+    norm_eps = decoder.norm_eps
     held = _records.record(stated, SECTION)
     if _records.number(held["norm_eps"], "norm_eps") != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
@@ -112,14 +112,15 @@ def looped(stated: Mapping[str, object], norm_eps: float) -> Loop:
         previous_weight=_records.number(held["previous_weight"], "previous_weight"),
         adapter_rank=_records.integer(held["adapter_rank"], "adapter_rank"),
         memory_lanes=_records.integer(held["memory_lanes"], "memory_lanes"),
-        memory_timing=_one_of(held["memory_timing"], _TIMINGS, "memory_timing"),
+        memory_timing=_one_of(_records.text(held["memory_timing"], "memory_timing"), _TIMINGS,
+                              "memory_timing"),
         identity_keys=_records.boolean(held["identity_keys"], "identity_keys"),
         core_read=_records.boolean(held["core_read"], "core_read"),
         scaled=_records.boolean(held["scaled"], "scaled"))
     return Loop(_records.integer(held["num_passes"], "num_passes"), step_norm=False,
                 layers=(_records.integer(held["loop_start"], "loop_start"),
                         _records.integer(held["loop_end"], "loop_end")),
-                rule=reads, sampler=_one_of(held["sampler"], _SAMPLERS, "sampler"),
+                rule=reads, sampler=_one_of(_records.text(held["sampler"], "sampler"), _SAMPLERS, "sampler"),
                 router_deltas=_records.boolean(held["router_deltas"], "router_deltas"))
 
 
@@ -170,14 +171,14 @@ def released_config(config: Mapping[str, object], model) -> Mapping[str, object]
     return {**config, SECTION: stated}
 
 
-def decoder_of(model):
+def decoder_of(model: nn.Module) -> nn.Module:
     """The decoder `model` runs: a media wrapper's language model, else itself."""
-    return model.language_model if isinstance(model, MultimodalTransformer) else model
+    return model.language_model if isinstance(model, MediaWrapper) else model
 
 
-def _with_decoder(model, decoder):
+def _with_decoder(model: nn.Module, decoder: nn.Module) -> nn.Module:
     """`model` running `decoder` (`decoder_of`'s inverse)."""
-    return model.clone(language_model=decoder) if isinstance(model, MultimodalTransformer) else decoder
+    return model.clone(language_model=decoder) if isinstance(model, MediaWrapper) else decoder
 
 
 def held_loop(model) -> bool:
@@ -190,7 +191,7 @@ def held_loop(model) -> bool:
 def _decoder_params(model, variables: Variables) -> Mapping[str, object]:
     """The parameters of `model`'s decoder in its `variables`: a media wrapper's language model's."""
     params = _records.record(variables["params"], "params")
-    if isinstance(model, MultimodalTransformer):
+    if isinstance(model, WrapsDecoder):
         return _records.record(params[model.wraps], model.wraps)
     return params
 
@@ -198,7 +199,7 @@ def _decoder_params(model, variables: Variables) -> Mapping[str, object]:
 def _with_decoder_params(model, variables: Variables, decoder: Mapping[str, object]) -> Variables:
     """`variables` holding `decoder` as `model`'s decoder's parameters (`_decoder_params`' inverse)."""
     params = _records.record(variables["params"], "params")
-    held = {**params, model.wraps: decoder} if isinstance(model, MultimodalTransformer) else decoder
+    held = {**params, model.wraps: decoder} if isinstance(model, WrapsDecoder) else decoder
     return {**variables, "params": held}
 
 
@@ -267,7 +268,7 @@ def looped_translation(translated: _Translated, stated: Mapping[str, object], te
 
 
 def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],
-           release: Mapping[str, object], dtype: str) -> tuple[object, Variables]:
+           release: Mapping[str, object], dtype: str) -> tuple[nn.Module, Variables]:
     """`model` and its `variables`, the decoder a residual-read loop repeats, running the loop its release's
     `stated` section states, the loop's own parameters read from the release's `tensors` (each by the name
     `exported` gives it, `loop_tensors`) in `dtype`; of a load reading no values, their shapes."""
@@ -287,5 +288,5 @@ def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: M
         else:
             held[tuple(parts)] = leaf(tensors[name], swapped=False)
     params = unflatten_dict({**flatten_dict(dict(_decoder_params(model, variables))), **held})
-    return (_with_decoder(model, decoder.clone(loop=looped(stated, decoder.norm_eps))),
+    return (_with_decoder(model, decoder.clone(loop=looped(stated, decoder))),
             _with_decoder_params(model, variables, params))
