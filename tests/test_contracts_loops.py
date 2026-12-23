@@ -849,11 +849,11 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
 @pytest.mark.parametrize("gathered", [False, "sharded"], ids=["its passes sharded", "its passes gathered"])
 def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
     """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
-    batch, its passes reading their block sharded or gathered, each later layer's read in one scan of the
-    block's seven layers: no all-reduce runs more than once a step. Each read's tables are held as one copy a
-    device (`sharding.Replicas`), so each read's map leaves its device's partial gradient in its copy and the
-    copies' broadcast sums them once, where the map's transpose summed the tables whole over the devices at
-    every read, once a layer a pass (row 19614)."""
+    batch and every weight, its passes reading their block sharded or gathered, each later layer's read in
+    one scan of the block's seven layers: no all-reduce runs more than once a step. Each read's tables are
+    held as one copy a device (`sharding.Replicas`), so each read's map leaves its device's partial gradient
+    in its copy and the copies' broadcast sums them once, where the map's transpose summed the tables whole
+    over the devices at every read, once a layer a pass (row 19614)."""
     import optax
     from test_compile_ahead import gpus
     from token_support import token_rows
@@ -863,7 +863,7 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
     from dew.objectives.lm import LMObjective
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
-    from dew.training import MeshSpec, Trainer
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
     from dew.training.ahead import compile_ahead
 
     rule = ResidualReads(block_size=8, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
@@ -872,8 +872,11 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
                 rule=rule)
     model = CausalTransformer(vocab_size=256, num_layers=10, emb_features=128, num_heads=2, num_kv_heads=1,
                               head_dim=64, mlp_features=256, max_seq_len=64, dtype="bfloat16", loop=loop)
+    # Every weight split over the fsdp axis, however small (`Layout.min_shard`): a weight the layout keeps
+    # whole is read whole by its projection's map, whose sum is its own.
     trainer = Trainer(LMObjective(model, 64), optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=2).build(gpus("sm103", 2)), checkpoints=None, tracker=None)
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm103", 2)), checkpoints=None, tracker=None,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
     with generation.chosen(layer_scan="scanned"):
         ahead = compile_ahead(trainer, token_rows(256, 4, 65))
     program = trainer.executable if trainer.executable is not None else ahead.executable

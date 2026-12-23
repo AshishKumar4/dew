@@ -403,11 +403,10 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
     sum reduces them once a step, not once a layer a pass (row 19614)."""
     replicas = _replicates(model, train)
     if gathered is None:
-        if not replicas:
-            return every_pass(model, x, inputs, store, *given)
-        return nn.map_variables(
-            lambda module, x: every_pass(module, x, inputs, store, *given), mapped_collections=True,
-            init=False, mutable=True, trans_in_fn=_read_replicas, trans_out_fn=_without_replicas)(model, x)
+        def passes(module, x):
+            return every_pass(module, x, inputs, store, *given)
+
+        return (_with_replicas(passes) if replicas else passes)(model, x)
     reads = read_dtypes(model, x, inputs, span=gathered.span, train=train, store=store)
     whole = jax.sharding.PartitionSpec()
     mesh = jax.sharding.get_abstract_mesh()
@@ -432,11 +431,10 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
         placed = functools.partial(_gathered_params, gathering=gathered, reads=reads,
                                    axes=gathered_axes(token_axes))
         mapped = nn.map_variables(
-            held, mapped_collections=True, init=False, mutable=True,
-            trans_in_fn=(lambda variables: _read_replicas(placed(variables))) if replicas else placed,
+            _with_replicas(held) if replicas else held, mapped_collections=True, init=False, mutable=True,
+            trans_in_fn=placed,
             trans_out_fn=lambda variables: {
-                name: tree if name == 'params' else typed_on(tree, mesh)
-                for name, tree in _without_replicas(variables).items()})
+                name: tree if name == 'params' else typed_on(tree, mesh) for name, tree in variables.items()})
 
         def run_mapped(module, x):
             return mapped(module, x)
@@ -475,9 +473,13 @@ def _read_replicas(variables: Mapping[str, Mapping]) -> dict:
     return {**variables, REPLICAS: copies}
 
 
-def _without_replicas(variables: Mapping[str, Mapping]) -> dict:
-    """`variables` without the reads' copies (`_read_replicas`), which no caller keeps."""
-    return {name: tree for name, tree in variables.items() if name != REPLICAS}
+def _with_replicas(passes: Callable):
+    """`passes(module, x)` with the copies of the loop's read parameters beside its parameters
+    (`_read_replicas`, of the parameters as the passes read them: a gathered region's, gathered), both
+    read-only: no pass writes them, so no pass scan stacks the copies as a collection a pass sows into
+    (`looping.Passes.pass_stack`)."""
+    return nn.map_variables(passes, ('params', REPLICAS), init=False, mutable=False,
+                            trans_in_fn=_read_replicas)
 
 
 def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,
