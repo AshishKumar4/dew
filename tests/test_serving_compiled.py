@@ -160,6 +160,32 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
 
 
+def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
+    """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its forward's
+    derivation passes over a key tile deeper than a page that two consumers would walk, whose rows mma.sync's
+    gathered walk copies by one consumer's alone (`Family.gathers_for`), and launches one it holds (a paged
+    server's start raised pricing such a candidate)."""
+    decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
+    server = bf16_server(decoder, 1, capacity=1024, admission=1,
+                         cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
+    mesh, _, placed = on_gpus("sm80")
+    variables, model, rest = placed(server.variables), server.model, step_rest(server)
+    shapes = placed(serving_kernel.joined(server._resident, server._carried))
+    with compiling_for("sm80", mesh):
+        formats, _ = serving_kernel.resident_formats(
+            model, variables, server.pad_id, server.rows.placement, 1, shapes,
+            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
+            server.sizes.whole]})[0]
+        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+            model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
+            placed(call.admission), *rest))
+    (module,) = hlo.compiled_modules(compiled)
+    assert any((each.custom_call_target or "").startswith("mosaic_gpu")
+               for each in hlo.instructions(module))
+
+
 @pytest.mark.parametrize("dtype, layout", [
     ("bfloat16", DenseKV()), ("float32", PagedKV(page_size=16, pages=4)),
     ("bfloat16", PagedKV(page_size=16, pages=4))], ids=["bf16", "fp32, paged", "bf16, paged"])

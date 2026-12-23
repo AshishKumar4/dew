@@ -57,9 +57,10 @@ WARPGROUP_WARPS = 4
 """The warps of a consumer role, a warpgroup's."""
 
 
-def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
-    """Whether key tiles of `tile` align with `page` (dividing a page, or gathering whole pages)."""
-    return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
+def _pages_hold(page: int, tile: int, family: mosaic.Family, consumers: int) -> bool:
+    """Whether key tiles of `tile` align with `page`: dividing a page, or whole pages its walk of
+    `consumers` gathers (`Family.gathers_for`)."""
+    return page % tile == 0 or (tile % page == 0 and family.gathers_for(consumers))
 
 
 def _keys(ba: tokamax.BoundArguments) -> int:
