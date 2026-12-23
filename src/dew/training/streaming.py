@@ -197,7 +197,10 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     """Admit the streamed step, its split-prepare companion when active, and any sampled variant before
     placement (row 19022). Include input staging and prefetched batches in the memory estimate, and price
     one microbatch per link transfer plus prepare work once per logical step."""
-    mesh, abstract = trainer.device_mesh, start.abstract
+    # The state's shapes where it places them: a frozen model's banks, which its snapshot reads as the state
+    # holds them (`HostExecution.snapshot`), in bank memory beside the accelerator.
+    mesh = trainer.device_mesh
+    abstract = dataclasses.replace(start.abstract, variables=start.placed_variables)
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
     # parameters again (`StepCompiler._compile_host`).
     split = trainer._shape.split or 1

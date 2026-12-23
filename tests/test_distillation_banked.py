@@ -131,8 +131,8 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
         patched.setattr(StoredRow, "__jax_array__", unread)
         trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared),
                 advanced=HOSTED).validate()
-    def placed(**options) -> Trainer:
-        return Trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=shared),
+    def placed(sharing=shared, **options) -> Trainer:
+        return Trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=sharing),
                        optax.sgd(1.0), key=jax.random.key(7), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
                        **options)
 
@@ -159,10 +159,15 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),
                                  jax.tree.leaves(plain.variables["params"]), strict=True):
         assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
-    # Each bank the held rows' own: the objective holds the state's bank's row where each row was, no copy.
-    for keys, bank in teacher_banks.items():
+    # Each bank the held rows' own: the teacher's objective holds the state's bank's row where each row was,
+    # no copy of it made (a teacher sharing none, whose held tree is its objective's own).
+    whole = placed(()).fit(BATCH, steps=1, log_every=100)
+    banks = {keys: bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
+             if any(len(group_layers(name) or ()) > 1 for name in keys)}
+    assert banks
+    for keys, bank in banks.items():
         (run,) = [index for index, name in enumerate(keys) if len(group_layers(name) or ()) > 1]
-        for offset, layer in enumerate(group_layers(keys[run])):
+        for offset, layer in enumerate(group_layers(keys[run]) or ()):
             row = at_path(teacher.held_variables()["params"],
                           (*keys[:run], f"layers_{layer}", *keys[run + 1:]))
             assert isinstance(row, StoredRow) and row.bank is bank and row.index == (offset,), keys
