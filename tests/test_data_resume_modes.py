@@ -3,6 +3,7 @@ the default, reads on where the saved plan makes the same rows and starts the da
 named in the run's records, its state resuming either way; exact refuses the difference."""
 
 import dataclasses
+import json
 
 import jax.numpy as jnp
 import numpy as np
@@ -928,26 +929,69 @@ def test_legacy_ramp_provenance_handles_malformed_sidecars_direct_save_local_tie
     _check_dual_tier_and_remote_provenance(tmp_path, rows_path, whole, monkeypatch)
 
 
+def fitted(directory, chain: Pipeline, steps: int, data_resume: str, tier: type[Checkpoints] = Checkpoints):
+    """A run of `Pulled` over `chain` to `steps`, saved in `directory` after each, resumed from its last."""
+    from dew.data.compile import compile
+
+    trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=tier(str(directory)),
+                      advanced=TrainerAdvanced(data_resume=data_resume))
+    return trainer.fit(compile(chain, resume=data_resume), steps=steps, log_every=1, checkpoint_every=1)
+
+
 def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_refused(tmp_path):
     """A run over a corpus's global order, checkpointed at its first step, resumed over the same corpus read
     elastically (`Pipeline.elastic`), with no ramp: its position is another lowering's, which a relaxed
     resume starts the data again past, training on to its steps, and an exact one refuses (`PlanChanged`,
     row 17475's review: the elastic read took the global position for a damaged share's)."""
-    from dew.data.compile import compile
     from dew.data.plan import PlanChanged
 
     (x,) = records(0)
-
-    def fit(chain, steps: int, data_resume: str):
-        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
-                          advanced=TrainerAdvanced(data_resume=data_resume))
-        return trainer.fit(compile(chain, resume=data_resume), steps=steps, log_every=1, checkpoint_every=1)
-
-    fit(Pipeline(Memory({"x": x})).repeat().batch(32), 1, "relaxed")
+    fitted(tmp_path, Pipeline(Memory({"x": x})).repeat().batch(32), 1, "relaxed")
     elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
     with pytest.raises(PlanChanged):
-        fit(elastic, 3, "exact")
-    assert int(fit(elastic, 3, "relaxed").step) == 3
+        fitted(tmp_path, elastic, 3, "exact")
+    assert int(fitted(tmp_path, elastic, 3, "relaxed").step) == 3
+
+
+@pytest.mark.parametrize(("earlier", "phased"), [("plan version", False), ("plan version", True),
+                                                 ("staging", True)])
+def test_a_run_an_earlier_dew_saved_restarts_its_data_or_is_refused(tmp_path, earlier, phased):
+    """A run whose position an earlier Dew saved, under the plan version before this Dew's, which may hold
+    less than a position holds now, or of phases it staged by the rule before this Dew's, under this Dew's
+    version too: an exact resume refuses it by what differs, and a relaxed one goes on from its weights and
+    step, its data started again at the phase its progress stands in, past a phase it finished."""
+    from dew import _position
+    from dew.data import Phase, Steps, phases
+    from dew.data.plan import PLAN_VERSION, PlanChanged
+
+    corpora = [Pipeline(Memory({"x": records(key)[0]}), name=f"corpus-{key}").repeat().batch(32)
+               for key in (0, 1)]
+    chain = phases(Phase(corpora[0], Steps(2)), Phase(corpora[1])) if phased else corpora[0]
+
+    class Earlier(Checkpoints):
+        """Checkpoints whose third step holds the position as the earlier Dew wrote it."""
+
+        def position(self, step, share):
+            saved = super().position(step, share)
+            assert saved is not None
+            held = json.loads(saved)
+            place = held[_position.ENVELOPE]
+            if step == 3 and earlier == "staging":
+                place["stages"] = None
+            elif step == 3:
+                del place["stages"]
+                for plan in place["plan"]["phases"] if phased else [place["plan"]]:
+                    plan["version"] = PLAN_VERSION - 1
+            return json.dumps(held).encode()
+
+    trained = fitted(tmp_path, chain, 3, "relaxed")
+    with pytest.raises(PlanChanged) as refused:
+        fitted(tmp_path, chain, 5, "exact", Earlier)
+    assert refused.value.differs == (("stages",) if earlier == "staging" else ("version",))
+    kept = fitted(tmp_path, chain, 3, "relaxed", Earlier)
+    np.testing.assert_array_equal(np.asarray(kept.variables["params"]["w"]),
+                                  np.asarray(trained.variables["params"]["w"]))
+    assert int(fitted(tmp_path, chain, 5, "relaxed", Earlier).step) == 5
 
 
 @pytest.mark.parametrize("saved", ["a ramp over an elastic read", "a per-share read", "arrays handed whole"])

@@ -170,7 +170,6 @@ from dew.data.pipeline import (
     with_stores,
 )
 from dew.data.plan import (
-    ASKED,
     BALANCE_SHARES,
     RAMP_STEPS,
     DataResume,
@@ -178,10 +177,8 @@ from dew.data.plan import (
     StepIdentity,
     described,
     described_fingerprint,
-    earlier_readers,
     fingerprint,
     identified,
-    rule_in_force,
 )
 from dew.data.readers import GRAIN, _CanonicalPass, _Host, _PerShare, _Statistics, statistics_of
 from dew.data.sources.base import (
@@ -543,9 +540,9 @@ def _derived(pipeline: Pipeline, build: _Build) -> Mapping[str, str]:
     for index, (leaf, source, positioned) in enumerate(positioned_leaves(pipeline)):
         if isinstance(source, _Memory):
             arrays.update({f"{index}/{key}": value for key, value in source.derived.items()})
-        # A store's lengths since `ASKED` where a step packs by them, its files opened for nothing else.
+        # A store's lengths where a step packs by them, its files opened for nothing else.
         packs = any(isinstance(stage, Pack) for stage in leaf.stages)
-        lengths = source.lengths() if packs or rule_in_force() < ASKED else None
+        lengths = source.lengths() if packs else None
         if isinstance(source, _OrderFacts):
             arrays.update({f"{index}/{key}": value for key, value in source.order_fingerprints().items()})
         if lengths is not None and f"{index}/lengths" not in arrays:
@@ -1138,33 +1135,23 @@ def _compiled(
 
     member_records = functools.partial(_member_manifests, train, build, host)
 
-    def planned() -> Plan:
-        """The plan, its steps described under the field rule in force (`dew.data.plan.described_under`),
-        which a position saved under an earlier version is compared with (`Plan.under`)."""
-        manifest = _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
-                             (*map(_identity, described), *map(StepIdentity.of, host)))
-        members = {key: described_fingerprint(value) for key, value in member_records().items()}
-        return Plan(
-            "global" if global_order else "per-share",
-            manifest,
-            # A named chain's own key, which its shuffles draw by (`_own_key`, plan version 9), so a position
-            # saved under another name is refused, as another permutation of its records; one that shuffles
-            # nothing reads alike under any name.
-            {"read": read, "seed": seed, **({"named": build.named} if shuffles_named else {}),
-             **build.lowering.order},
-            _derived(train, build),
-            cache=_cache_references(original, read),
-            members=members, member_records=member_records if members else None,
-            rules=build.rules(train),
-            volatile=any(_volatile(stage) for stage in (*_steps(original), *(
-                stage for source in sources for stage in _written(source, ())))),
-            # The steps it describes read a saved plan's earlier descriptions of them (`ReadsEarlier`).
-            earlier=earlier_readers(described, host),
-            # Rebuilt under an earlier rule, it is that rule's plan and builds no other.
-            rebuilt=planned if rule_in_force() >= ASKED else None,
-        )
-
-    plan = planned()
+    members = {key: described_fingerprint(value) for key, value in member_records().items()}
+    plan = Plan(
+        "global" if global_order else "per-share",
+        _manifest({"sources": [source.fingerprint() for source in sources]}, sources,
+                  (*map(_identity, described), *map(StepIdentity.of, host))),
+        # A named chain's own key, which its shuffles draw by (`_own_key`, plan version 9), so a position
+        # saved under another name is refused, as another permutation of its records; one that shuffles
+        # nothing reads alike under any name.
+        {"read": read, "seed": seed, **({"named": build.named} if shuffles_named else {}),
+         **build.lowering.order},
+        _derived(train, build),
+        cache=_cache_references(original, read),
+        members=members, member_records=member_records if members else None,
+        rules=build.rules(train),
+        volatile=any(_volatile(stage) for stage in (*_steps(original), *(
+            stage for source in sources for stage in _written(source, ())))),
+    )
     tuned = build.tuned(train, batches=batches)
     # The training read's workers move before what drops records (`pooled`); validation reads its own.
     build = tuned.pooled(train)
@@ -1641,12 +1628,10 @@ def _compile_phases(
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
     loaders = tuple(loaded for loaded, _ in built)
-    changed = _changed(batches, loaders)
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         # Refused before its first batch where a phase begins inside an update (`PhaseStaging.aligned`).
-        staging = None if tokens else PhaseStaging.of(
-            batches, source.ends, changed, window=partition.window, one_order=not per_share)
+        staging = None if tokens else PhaseStaging.of(batches, source.ends, window=partition.window)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded in loaders]
             stated = [functools.partial(_read_stated, loaded, partition) for loaded in loaders]
@@ -1788,14 +1773,6 @@ def _own_streams(source: Phases, first: _Staged, shared: Sequence[Mapping[str, s
             phase = dataclasses.replace(phase, build=dataclasses.replace(phase.build, grouped=grouped))
         staged.append((phase, until))
     return staged
-
-
-def _changed(batches: Sequence[int], loaders: Sequence[Loader]) -> tuple[bool, ...]:
-    """Whether each phase's batch or device steps (`loaders`' own) differ from the one before's, the first's
-    True: where an earlier Dew began a stage of a read in one global order (`PhaseStaging.earlier`)."""
-    devices = [DeviceStep.identity_of(loader.device) for loader in loaders]
-    return (True, *(batches[index] != batches[index - 1] or devices[index] != devices[index - 1]
-                    for index in range(1, len(loaders))))
 
 
 def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:

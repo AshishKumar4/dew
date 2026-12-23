@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator
 
 from dew._records import JSON
 
@@ -143,44 +143,6 @@ def canonical(root: JSON, graph: Graph) -> JSON:
                 return {SAME: number}
             written[kind] = len(written)
             return write(graph.templates[node])
-        if isinstance(held, list):
-            return [write(each) for each in held]
-        if isinstance(held, dict):
-            return {name: write(each) for name, each in held.items()}
-        return held
-
-    return write(root)
-
-
-type Marker = Callable[[int], JSON]
-"""What a part met again on its own path was written as before `canonical` (`whole`), given how many marked
-parts up the path it stands."""
-
-
-def whole(root: JSON, graph: Graph, markers: Sequence[tuple[Hashable, Marker | None]]) -> JSON:
-    """`root` written whole, as statements and descriptions were before `canonical`: each part wherever it is
-    met; a part with a marker (`markers`, by node: the value it is, a node's key less what its walk read
-    beside it, and its marker) stands on the path of the parts written within it, and the same value met
-    again on that path is its marker, given how many marked parts stand from it up the path; a part with
-    none is written again within itself, down to a marked part met again, the one that walk cut its cycle at
-    (one whose cycle holds no marked part, which that walk never ended, an empty reference)."""
-    path: list[int] = []
-
-    def write(held: JSON) -> JSON:
-        if (node := node_of(held)) is not None:
-            value, marker = markers[node]
-            met = [at for at, above in enumerate(path) if markers[above][0] == value]
-            if met:
-                marked = [above for above in path[met[0]:] if markers[above][1] is not None]
-                if marker is not None:
-                    return marker(len(marked))
-                if not marked:
-                    return ["again", None, 0]
-            path.append(node)
-            try:
-                return write(graph.templates[node])
-            finally:
-                path.pop()
         if isinstance(held, list):
             return [write(each) for each in held]
         if isinstance(held, dict):

@@ -22,9 +22,9 @@ import jax
 import numpy as np
 
 from dew import _checkout, _sources
-from dew._canonical import Graph, Marker, canonical, parts, whole
+from dew._canonical import Graph, canonical, parts
 from dew._hashing import array_header
-from dew._position import PER_SHARE, PlanChanged, unplaced
+from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import (
     ADDED,
     JSON,
@@ -70,34 +70,6 @@ DataResume = Literal["relaxed", "exact"]
 reads on at the saved position where the plan makes the same rows, a source or step of no identity taken as
 unchanged, and starts the data again where it differs, naming what differs (`PlanChanged`); exact refuses
 any difference, and a source or step it cannot check."""
-
-
-@runtime_checkable
-class ReadsEarlier(Protocol):
-    """A step whose class reads the descriptions an earlier Dew saved of steps like it as it describes them
-    now (`dew.decision.rows.ReadsEarlierLayouts`: a decision layout by a class it was before, row 6140),
-    which a plan holding the step applies to a saved plan it compares (`Plan.earlier`)."""
-
-    def earlier_described(self, saved: JSON) -> JSON: ...
-
-
-def earlier_readers(stages: Sequence[Stage],
-                    host: Sequence[HostStep] = ()) -> tuple[Callable[[JSON], JSON], ...]:
-    """The readers of earlier descriptions the live `stages` and `host` steps hold (`ReadsEarlier`): a
-    stage's own and the step it runs (`dew.data.pipeline.runs`, the one analysis of what a stage runs: a
-    map's, a configured step's factory, a batch map's, a native one's), each class's once."""
-    from dew.data.pipeline import runs
-
-    candidates: list[object] = [*host]
-    for stage in stages:
-        ran = runs(stage)
-        candidates += [stage] if ran is None else [stage, ran.step]
-    # Each reader once, however many steps' classes share it.
-    held: dict[Callable[..., JSON], Callable[[JSON], JSON]] = {}
-    for candidate in candidates:
-        if isinstance(candidate, ReadsEarlier):
-            held.setdefault(type(candidate).earlier_described, candidate.earlier_described)
-    return tuple(held.values())
 
 
 def _former_steps(raw: Mapping[str, object], saved: Mapping[str, object]) -> list[tuple[str, str, str]]:
@@ -146,16 +118,12 @@ def _earlier_fields(value: JSON, made: Mapping[int, int] = types.MappingProxyTyp
                                     made=made)
 
 
-def _read_saved(saved: Mapping[str, object], earlier: Sequence[Callable[[JSON], JSON]] = (),
+def _read_saved(saved: Mapping[str, object],
                 made: Mapping[int, int] = types.MappingProxyType({})) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
     (`MOVED_PATHS`, row 5996), their descriptions without the fields their classes lost since
-    (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
-    they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(_earlier_fields(json_value(saved, "saved data plan"), made), "saved data plan")
-    for reader in earlier:
-        read = record(reader(json_value(read, "saved data plan")), "saved data plan")
-    return read
+    (`earlier_described_fields`, row 11938)."""
+    return record(_earlier_fields(json_value(saved, "saved data plan"), made), "saved data plan")
 
 
 class PlanOrderChanged(PlanChanged):
@@ -429,18 +397,6 @@ class StepIdentity:
         return {name: value for name, value in self.record().items() if name != "modules"}
 
 
-def _statement_legacy() -> Literal["whole", "shared"] | None:
-    """How `dew._stated.stated` writes a value under the plan version in force (`rule_in_force`):
-    expanded JSON before `SHARED` (18), legacy `dew._canonical.canonical` JSON under `SHARED`, and
-    Rime's canonical digest under `CANONICAL` (19) and later."""
-    version = rule_in_force()
-    if version < SHARED:
-        return "whole"
-    if version < CANONICAL:
-        return "shared"
-    return None
-
-
 def _code_digest(holder: Callable | type) -> str | Unestablished:
     """The digest of the code `holder`, a function or a class of the user's (`_held`), runs, as the one
     statement of a user's code states it (`dew._stated.stated`, which a traced program's identity reads
@@ -449,9 +405,7 @@ def _code_digest(holder: Callable | type) -> str | Unestablished:
     leaves it as it was (row 5862); where that reaches a value no statement holds, the refusal
     (`Unestablished`)."""
     try:
-        # Match the statement encoding of the plan version in force so earlier positions resume exactly.
-        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}",
-                         legacy=_statement_legacy())
+        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}")
     except Unestablished as refusal:
         return refusal
     return hashlib.sha256(json.dumps(reached, sort_keys=True).encode()).hexdigest()
@@ -584,32 +538,9 @@ def structured(value) -> JSON:
     identity records apart), another configured object by what it computes, a container entry by entry (a
     mapping's in its order), an array by its fingerprint, a callable by its own identity (`StepIdentity`), a
     scalar as JSON holds it, and anything else by its text, without addresses. Each part is described once,
-    and one met again, within itself too, is a reference to the first (`dew._canonical.canonical`); under a
-    rule before `SHARED`, each wherever it is met (`_Described.expanded`)."""
+    and one met again, within itself too, is a reference to the first (`dew._canonical.canonical`)."""
     walk = _Described()
-    root = walk.of(value)
-    return canonical(root, walk.graph) if rule_in_force() >= SHARED else walk.expanded(root)
-
-
-_RULE: contextvars.ContextVar[int] = contextvars.ContextVar("dew.data.plan._RULE")
-"""The plan version whose field rule `structured` describes a generated instance by, where one is set: an
-earlier one's, as a plan rebuilt under it reads a position saved under it (`described_under`); this Dew's
-(`CANONICAL`) otherwise."""
-
-
-@contextlib.contextmanager
-def described_under(version: int):
-    """Describe steps within as a plan of `version` described them (`_stated_fields`)."""
-    token = _RULE.set(version)
-    try:
-        yield
-    finally:
-        _RULE.reset(token)
-
-
-def rule_in_force() -> int:
-    """The plan version whose field rule describes steps now (`_RULE`, `described_under`)."""
-    return _RULE.get(PLAN_VERSIONS[-1])
+    return canonical(walk.of(value), walk.graph)
 
 
 _SHARES_UNSTATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -636,22 +567,13 @@ def shares_unstated_in_force() -> str | None:
 
 
 def _stated_fields(value) -> list[str]:
-    """The fields of `value`, a generated class's instance, its description states, by the rule of the
-    version it is described under (`_RULE`): since `DECIDED`, every field its instances hold
-    (`_sources.instance_fields`, a base's for an undecorated subclass) that decides their equality
+    """The fields of `value`, a generated class's instance, its description states: every field its instances
+    hold (`_sources.instance_fields`, a base's for an undecorated subclass) that decides their equality
     (`_sources.decides`: all but `compare=False`, attrs' `eq=False`), an added one where set
-    (`dew._records.ADDED`); before, a dataclass's fields its repr shows or an added one set apart from its
-    default, an attrs class's own fields its repr shows."""
-    kind = type(value)
-    if rule_in_force() >= DECIDED:
-        return [field.name for field in _sources.instance_fields(kind)
-                if _sources.decides(field) and not (_added(field) and getattr(value, field.name, None)
-                                                    == field.default)]
-    if dataclasses.is_dataclass(value):
-        return [field.name for field in dataclasses.fields(value)
-                if field.repr or (field.metadata.get(ADDED) and getattr(value, field.name) != field.default)]
-    return [field.name for field in _sources.generated_fields(kind)
-            if dict(field.parts).get("repr", True) is not False]
+    (`dew._records.ADDED`)."""
+    return [field.name for field in _sources.instance_fields(type(value))
+            if _sources.decides(field) and not (_added(field) and getattr(value, field.name, None)
+                                                == field.default)]
 
 
 def _added(field: _sources.GeneratedField) -> bool:
@@ -679,9 +601,6 @@ class _Described:
     def __init__(self) -> None:
         self.graph = Graph()
         self.own: list[bool] = []
-        # Each node's value's type, and whether it is a container a walk before `SHARED` held on its path (a
-        # generated instance, a sequence or a mapping: `expanded`).
-        self.kinds: list[tuple[str, bool]] = []
 
     def of(self, value) -> JSON:
         """`value`'s description: a scalar's itself, any other value's its node."""
@@ -691,22 +610,10 @@ class _Described:
         def made() -> JSON:
             number = len(self.own)
             self.own.append(True)
-            held = _sources.generated_instance(value) or isinstance(value, (list, tuple, Mapping))
-            self.kinds.append((f"{type(value).__module__}.{type(value).__qualname__}", held))
             described, self.own[number] = _described(self, value)
             return described
 
         return self.graph.node(id(value), made)
-
-    def expanded(self, root: JSON) -> JSON:
-        """`root` written as plans before `SHARED` described a value, which their positions hold: each part
-        wherever it is met, a container met again on its own path a reference back to it (its type and how
-        many containers up the path it stands, `["again", type, steps]`; `dew._canonical.whole`)."""
-        def again(name: str) -> Marker:
-            return lambda steps: ["again", name, steps]
-
-        return whole(root, self.graph, [(node, again(name) if held else None)
-                                        for node, (name, held) in enumerate(self.kinds)])
 
     def by_content(self, root: JSON) -> bool:
         """Whether `root`'s description is its alone: every node it reaches described by its own content."""
@@ -754,7 +661,7 @@ def _described(walk: _Described, value) -> tuple[JSON, bool]:
             dtype, bits = terms.held_bits(value)
             return {
                 "array": content_fingerprint(bits).hex(),
-                "key": stated(dtype, "a step's key type", legacy=_statement_legacy()),
+                "key": stated(dtype, "a step's key type"),
             }, True
         case np.ndarray() | jax.Array():
             return {"array": content_fingerprint(np.asarray(value)).hex()}, True
@@ -836,26 +743,10 @@ def _semantic(recorded: Mapping[str, object]) -> dict[str, JSON]:
 
 
 
-def _saved_code(saved: Mapping[str, object], steps: Sequence[StepIdentity]) -> list[list[JSON] | None]:
-    """A saved position's undeclared code by step (`Manifest.code`): its own `code`, or, a position of the
-    previous format, its environment's module digests at each of `steps`' code places, where it held as
-    many modules as the step does now (None, nothing to compare, where it did not)."""
-    if "code" in saved:
-        return [list(listed(entry, "saved step code", read=json_value, what="module digests"))
-                for entry in listed(saved["code"], "saved data code", read=json_value,
-                                    what="each step's code")]
-    environment = record(saved.get("environment", {}), "saved data environment")
-    modules = listed(environment.get("modules", []), "saved data modules", read=json_value,
-                     what="each step's module digests")
-    return [[before[place] for place in step.code]
-            if isinstance(before, list) and len(before) == len(step.modules) else None
-            for step, before in zip(steps, modules, strict=False)]
-
-
 def environment_changes(wrote: Mapping[str, object]) -> tuple[str, ...]:
     """The fields of the code and machine that wrote a data position (`running_environment`'s, as a
-    checkpoint step or a position of the previous format records them) that this process does not repeat,
-    warned of once: none decides the rows a run reads on to (row 5862)."""
+    checkpoint step records them) that this process does not repeat, warned of once: none decides the rows a
+    run reads on to (row 5862)."""
     changes = _changed(wrote, running_environment())
     if changes:
         _log.warning("data environment changed under an unchanged plan: %s", ", ".join(changes))
@@ -972,8 +863,7 @@ class Manifest:
 
     def held(self) -> list[list[str]]:
         """The digests of the user's code each step runs beside its own module's (`StepIdentity.held`), the
-        steps a memory read ran, then the plan's, which an exact resume compares where its position holds
-        them (`Plan.check`)."""
+        steps a memory read ran, then the plan's, which an exact resume compares (`Plan.check`)."""
         return [list(step.held) for step in (*self.ran, *self.steps)]
 
     @property
@@ -1000,13 +890,6 @@ def _digests(value: dict[str, JSON] | list[JSON] | str | int | float | bool | No
     if isinstance(value, list):
         return [fingerprint(entry)[:12] for entry in value]
     return fingerprint(value)[:12]
-
-
-def saved_version(plan: Mapping[str, object] | None) -> int | None:
-    """The plan version a saved position's plan records (`Plan.record`), None where it holds no plan or no
-    version."""
-    version = None if plan is None else plan.get("version")
-    return version if isinstance(version, int) else None
 
 
 def same_order(saved: str, current: str) -> bool:
@@ -1037,7 +920,7 @@ def described(order) -> JSON:
 def referenced(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     """`order`, as `described` gives it, with each stage that a step of `steps` describes (a manifest's
     steps, as its record lists them) held by that step's place among them, so a plan records each stage's
-    description once, in its manifest (`REFERENCED`). The stages are found in the order the manifest lists
+    description once, in its manifest. The stages are found in the order the manifest lists
     their steps, a mix's or phases' corpora before the chain that reads them (`dew.data.analysis._steps`),
     each the first step past the one before it whose configuration describes it; a stage no step describes,
     one a memory read ran, which the snapshot of the source it made names, is held as described."""
@@ -1077,8 +960,7 @@ def described_order(plan: Mapping[str, object]) -> JSON:
 
 def _resolved(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     """`order` as a plan's record holds it (`referenced`), each stage held by its step's place described
-    again by that step's configuration: the order `described` gives, which a plan compares. An order of
-    `STRUCTURED` holds every stage described, as it is."""
+    again by that step's configuration: the order `described` gives, which a plan compares."""
     match order:
         case list():
             return [_resolved(entry, steps) for entry in order]
@@ -1184,55 +1066,21 @@ def _differing_steps(saved: Sequence[Mapping[str, JSON]], current: Sequence[Mapp
                      if before != after)
 
 
-STRUCTURED = 14
-"""The plan version before `REFERENCED`, which this Dew reads too: a plan that holds each stage of its order
-described in place (`described`), beside the step of its manifest that describes it again. It is read by
-`REFERENCED`, its order's stages found among its steps (`referenced`) where a resume compares it; earlier
-plans are refused."""
-
-REFERENCED = 15
-"""A plan version this Dew reads too: each step's configuration described once, by its structure
-(`structured`), in its manifest, and each stage of its order held by the place of the step that describes
-it (`referenced`), a generated instance by the fields its repr shows. A plan rebuilt under its rule reads
-it (`Plan.under`)."""
-
-DECIDED = 16
-"""A plan version this Dew reads too: `REFERENCED`'s record, a generated instance described by every field
-that decides its equality, a base's of an undecorated subclass among them (`_stated_fields`), where 15
-omitted those its repr hides (a large table, a reader) and an undecorated subclass's."""
-
-ASKED = 17
-"""A plan version this Dew reads too: `DECIDED`'s record, a store's order of lengths (`Source.lengths`) among
-its derived facts only where a step of its pipeline packs by them (`dew.data.compile._derived`), so a store
-whose lengths only its files' schema states (a raw Parquet store's) opens no file to compile a read that
-packs none (row 9009); 16 recorded every store's that stated them."""
-
-SHARED = 18
-"""A plan version this Dew reads too: `ASKED`'s record, each part of a step's description described once and
-one met again, within itself too, a reference to the first (`structured`, `dew._canonical.canonical`), so a
-description is as long as its distinct parts; 17 described each part wherever it was met
-(`_Described.expanded`), a step's equal parts (a normalizer's equal mean and deviation) twice."""
-
-CANONICAL = 19
-"""The plan version this Dew records: `SHARED`'s record, with external step reached code (`_code_digest`)
-and typed PRNG key implementations (`dew._stated.stated`) stated by Rime's versioned canonical digest
-(`canon:v4:...`), where 18 stated them through `dew._canonical.canonical` JSON and plans before 18
-wrote them whole (`dew._canonical.whole`)."""
-
-PLAN_VERSIONS = (STRUCTURED, REFERENCED, DECIDED, ASKED, SHARED, CANONICAL)
-"""The versions this Dew reads a plan of, the latest the one every plan records and every read reads by
-(`read_by`): the current one and those before it, whose records differ, read by a plan rebuilt under their
-field rule (`Plan.under`). A run saved under an earlier
-version resumes with the Dew that wrote it, or goes on from its weights as a new run that reads its data
-afresh."""
+PLAN_VERSION = 19
+"""The plan version this Dew records and reads: each step's configuration described once, by its structure
+(`structured`), in its manifest, each stage of its order held by the place of the step that describes it
+(`referenced`), a store's order of lengths (`Source.lengths`) among its derived facts only where a step of
+its pipeline packs by them (`dew.data.compile._derived`), and the code of steps outside Dew (`_code_digest`)
+and typed PRNG key implementations stated by Rime's versioned canonical digest (`canon:v4:...`,
+`dew._stated.stated`). A run saved under another version resumes with the Dew that wrote it, or goes on from
+its weights as a new run that reads its data afresh."""
 
 
 def saved_identity(identity: str) -> str:
-    """A plan's identity (`Plan.identity`) a position saved, as this Dew states it: one of 14 held its
-    format's version among its parts, which no version this Dew reads tells rows apart by, so it is read
-    without it; any other as saved (a phases' position's finished phases, `dew.data.dataset.StepPhases`);
-    a class an earlier Dew kept elsewhere, where its order's descriptions name it, by the path it has now
-    (`dew._records.earlier_described_fields`), its parts' digests hashing the path it had (`fingerprint`)."""
+    """A plan's identity (`Plan.identity`) a position saved (a phases' position's finished phases,
+    `dew.data.dataset.StepPhases`), as this Dew states it: a class an earlier Dew kept elsewhere, where its
+    order's descriptions name it, by the path it has now (`dew._records.earlier_described_fields`), its
+    parts' digests hashing the path it had (`fingerprint`)."""
     order, separator, parts = identity.rpartition(" under plan ")
     try:
         held = json.loads(parts) if separator else None
@@ -1243,20 +1091,28 @@ def saved_identity(identity: str) -> str:
     stages = json.loads(order)
     if (moved := earlier_described_fields(stages, spelled=MOVED_PATHS.get)) != stages:
         order = json.dumps(moved, sort_keys=True)
-    if "version" in held:
-        del held["version"]
-        parts = json.dumps(held, sort_keys=True)
     return f"{order}{separator}{parts}"
 
 
-def read_by(version: int) -> int:
-    """The version a run saved under `version` reads by, this Dew's, refused where this Dew reads none of it
-    (`PLAN_VERSIONS`): what a run asks before its data compiles (`dew.config.RunConfig.compiled`), the one
-    place a version is refused."""
-    if version not in PLAN_VERSIONS:
-        raise PlanChanged(("version",), f"this Dew reads data plans by version "
-                                        f"{', '.join(map(str, PLAN_VERSIONS))}, not {version}: {_RESUMED}")
-    return PLAN_VERSIONS[-1]
+def read_by(version: JSON) -> int:
+    """The version a run or a position saved under `version` reads by, this Dew's, refused where it is another
+    (`PLAN_VERSION`): what a run asks before its data compiles (`dew.config.RunConfig.compiled`) and a saved
+    plan's comparison first (`Plan.check`), the one place a version is refused."""
+    if version != PLAN_VERSION:
+        raise PlanChanged(("version",), f"this Dew reads data plans by version {PLAN_VERSION}, not "
+                                        f"{version!r}: {_RESUMED}")
+    return PLAN_VERSION
+
+
+def staged_by(rule: str | None) -> None:
+    """Refuse a position of a run an earlier Dew staged, which names no rule its phases were staged by, or
+    another than this Dew's (`dew._position.STAGES`), in every position it has saved since, whatever its plan
+    version: that Dew began a stage only at a phase of other batch or device steps (row 15638), so the run
+    neither steps nor pools its updates here as it did."""
+    if rule != STAGES:
+        raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only "
+                                       "where their batch or device steps changed, and this Dew begins one "
+                                       f"at every phase: {_RESUMED}")
 
 
 def streams_parquet(source: JSON) -> bool:
@@ -1325,7 +1181,7 @@ def lowered(plan: Mapping[str, object], noted: Mapping[str, str]) -> Mapping[str
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """Order-defining fields checked before a restored iterator opens readers, recorded under this Dew's
-    version (`PLAN_VERSIONS`), a position saved under another it reads none of refused."""
+    version (`PLAN_VERSION`), a position saved under another refused."""
 
     lowering: Literal["global", "per-share"]
     manifest: Manifest
@@ -1345,29 +1201,9 @@ class Plan:
     `dew.data.readers.GRAIN`), compared by name where a position resumes (`check`)."""
     member_records: Callable[[], Mapping[str, Mapping[str, object]]] | None = dataclasses.field(
         default=None, compare=False, repr=False, kw_only=True)
-    earlier: tuple[Callable[[JSON], JSON], ...] = dataclasses.field(default=(), compare=False, repr=False)
-    """The readers of earlier descriptions its live steps hold (`earlier_readers`), which a saved plan it
-    compares is read by (`_read_saved`); no part of what the plan records."""
-    rebuilt: Callable[[], Plan] | None = dataclasses.field(default=None, compare=False, repr=False)
-    """This plan built again from its live steps, which describes them under the field rule in force
-    (`described_under`): what a position saved under an earlier version is compared with (`under`)."""
     ramp_stated: bool = dataclasses.field(default=False, compare=False, repr=False, kw_only=True)
     """Whether this training plan already states its ramp provenance (`RAMP_STEPS` when ramped, known-unramped
     when absent), recorded in `record()` without altering `parts()` or `identity()` (row 17941)."""
-
-    def under(self, version: int) -> Plan:
-        """This plan as a plan of `version` described its steps (`described_under`, `rebuilt`), to be read
-        within that rule: itself where `version` is this Dew's (`CANONICAL`) or it holds no rebuild (one
-        rebuilt under an earlier rule holds none, `rule_in_force`)."""
-        if version >= PLAN_VERSIONS[-1] or self.rebuilt is None:
-            return self
-        with described_under(version):
-            fresh = self.rebuilt()
-        # What the rule describes, its manifest, members' digests and derived facts (a store's lengths, which
-        # a rule before `ASKED` recorded for every store), as it describes them; the rest as this plan holds
-        # it, what its read set on it after it was built (its topology) among it.
-        return dataclasses.replace(self, manifest=fresh.manifest, members=fresh.members,
-                                   derived=fresh.derived, rebuilt=None)
 
     def record(self) -> dict[str, JSON]:
         """The plan as a position holds it, its order's stages held by their steps' places in its manifest
@@ -1375,7 +1211,7 @@ class Plan:
         manifest = self.manifest.semantic()
         return {
             "rules": dict(self.rules),
-            "version": PLAN_VERSIONS[-1],
+            "version": PLAN_VERSION,
             "lowering": self.lowering,
             "manifest": manifest,
             "code": json_value(self.manifest.code(), "code"),
@@ -1408,20 +1244,9 @@ class Plan:
         as its parts' digests (`parts`), so a pool that disagrees is shown
         which part differs. The order's sources are named by the manifest's
         content, not by their descriptions: hosts that mount one dataset at
-        different paths read the same records. Under an earlier field rule (`described_under`), the plan
-        as that rule describes it (`under`)."""
-        earlier = self.under(rule_in_force())
-        if earlier is not self:
-            return earlier.identity()
+        different paths read the same records."""
         order = unplaced(self.spelled_order())
         return f"{json.dumps(order, sort_keys=True)} under plan {json.dumps(self.parts(), sort_keys=True)}"
-
-    def order_under(self, version: int | None) -> str:
-        """The order as a position names it (`spelled_order`, as JSON text), its stages described as the
-        plan `version` described them (`described_under`): what a position saved under it is compared
-        with; this Dew's where `version` is None."""
-        with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return json.dumps(self.spelled_order(), sort_keys=True)
 
     def spelled_order(self) -> JSON:
         """The order as a position names it and a plan compares it (`described`): its stages, each the stage
@@ -1429,10 +1254,9 @@ class Plan:
         return described(self.order)
 
     def parts(self) -> dict[str, JSON]:
-        """A digest of each part of the plan but its order, its environment, its format's version, which
-        reads the same rows at every version this Dew reads (`PLAN_VERSIONS`), and the share this process
-        reads, which only the position it saves keeps: the manifest's parts each apart, and a list's entries,
-        such as each source's content and each step's identity, one by one."""
+        """A digest of each part of the plan but its order, its environment, its format's version and the
+        share this process reads, which only the position it saves keeps: the manifest's parts each apart,
+        and a list's entries, such as each source's content and each step's identity, one by one."""
         topology = {name: value for name, value in self.topology.items() if name != "share"}
         recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
                                      **self._facts(topology)}
@@ -1446,24 +1270,13 @@ class Plan:
     def check(
         self, saved: Mapping[str, object], *, resume: DataResume = "exact"
     ) -> tuple[str, ...]:
-        """Refuse a saved plan whose rows this plan does not make again: a version this Dew reads none of
-        (`PLAN_VERSIONS`), another order, derived order fact, per-share topology or semantic
-        manifest (`Manifest.semantic`), or, resumed exactly, a step outside Dew
-        whose code changed and that declares no identity (`Manifest.code`). The code and machine that wrote
-        a position are the checkpoint step's (`running_environment`), warned of where they changed
-        (`environment_changes`); a position of the previous format, which held them, has its changes
-        returned and warned of (row 5862). A position saved under an earlier version is compared with this
-        plan as that version described its steps (`under`)."""
-        written = saved.get("version")
-        if written not in PLAN_VERSIONS:
-            raise PlanChanged(
-                ("version",),
-                f"the saved data position was written under data plan version {written!r}, and this Dew "
-                f"reads versions {', '.join(map(str, PLAN_VERSIONS))} alone: {_RESUMED}")
-        if written < PLAN_VERSIONS[-1] and self.rebuilt is not None:
-            earlier = self.under(written)
-            with described_under(written):
-                return earlier.check(saved, resume=resume)
+        """Refuse a saved plan whose rows this plan does not make again: another version (`PLAN_VERSION`),
+        another order, derived order fact, per-share topology or semantic manifest (`Manifest.semantic`), or,
+        resumed exactly, a step outside Dew whose code changed and that declares no identity
+        (`Manifest.code`), the changed code and members returned. The code and machine that wrote a position
+        are the checkpoint step's (`running_environment`), warned of where they changed
+        (`environment_changes`)."""
+        read_by(json_value(saved.get("version"), "the saved plan's version"))
         # Its rules first, and what else differs beside them, named together (`PlanChanged.differs`).
         rules = None
         try:
@@ -1477,7 +1290,7 @@ class Plan:
             if not isinstance(other, PlanOrderChanged) and any(
                     name in ("manifest.steps", "cache", "members") or name.startswith("members.")
                     for name in other.differs):
-                detail = _changed_config(_read_saved(saved, self.earlier, self.manifest.made),
+                detail = _changed_config(_read_saved(saved, self.manifest.made),
                                          self.manifest.steps)
                 if detail:
                     differs = (rules.differs if rules else ()) + other.differs
@@ -1491,10 +1304,10 @@ class Plan:
         return changes
 
     def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
-        """`check` of all but the version and the rules, the changed environment and members returned; the
+        """`check` of all but the version and the rules, the changed code and members returned; the
         saved plan's classes by the paths they have now (`MOVED_PATHS`, row 5996)."""
         raw_saved = saved
-        saved = _read_saved(saved, self.earlier, self.manifest.made)
+        saved = _read_saved(saved, self.manifest.made)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
             raise PlanChanged(
                 ("exact",),
@@ -1504,7 +1317,7 @@ class Plan:
         manifest = record(saved.get("manifest"), "saved data manifest")
         semantic = self.manifest.semantic()
         saved_steps = _identities(manifest.get("steps", []))
-        # The saved order described, as this plan's is (`spelled_order`), whichever version recorded it.
+        # The saved order described, as this plan's is (`spelled_order`).
         saved_order = _resolved(json_value(saved.get("order"), "saved order"), saved_steps)
         order = self.spelled_order()
         edited = self._edited_members(saved, saved_order, raw_saved)
@@ -1570,49 +1383,25 @@ class Plan:
                 "are not this run's; resume with the sources, steps and tokenizers that wrote it"
             )
         code = self._changed_code(saved, resume) if edited is None else ()
-        changes: tuple[str, ...] = ()
-        if "environment" in saved:
-            # A position of the previous format holds the environment it ran under, which a run's checkpoint
-            # step holds now (`running_environment`): warned of where it changed, as the step's is.
-            earlier = record(saved["environment"], "saved data environment")
-            changes = environment_changes(
-                {name: value for name, value in earlier.items() if name != "modules"})
         self._volatility_admitted(resume)
         if edited:
             _log.warning("resuming a mixture whose members changed: %s", ", ".join(edited))
-        return changes + code + (edited or ())
+        return code + (edited or ())
 
     def _changed_code(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
-        """Unversioned external steps whose code changed or was never recorded by the writer."""
+        """Unversioned external steps whose code changed: each step's own (`Manifest.code`), or what it
+        reaches (`Manifest.held`)."""
         steps = (*self.manifest.ran, *self.manifest.steps)
-        saved_code = _saved_code(saved, steps)
-        # Older records appended a step's reached code after its own module digests.
-        appended = "held" not in saved and "reached" not in saved
-        rewritten = [step.name for step, before, now in zip(steps, saved_code, self.manifest.code(),
-                                                            strict=False)
-                     if before is not None and before != now and not (appended and before[:len(now)] == now)]
-        held = self.manifest.held()
-        if "reached" in saved:
-            previous = listed(saved["reached"], "saved data reached code", read=json_value,
-                              what="each step's reached code")
-            rewritten += [step.name for step, before, now in zip(steps, previous, held, strict=False)
-                          if before != now and step.name not in rewritten]
-        else:
-            unproven = [step.name for step, code in zip(steps, held, strict=False)
-                        if code and step.name not in rewritten]
-            if unproven and resume != "relaxed":
-                raise PlanChanged(
-                    tuple(f"code.{name}" for name in unproven),
-                    f"the position was saved before Dew saved the code a data step's own code reaches, so "
-                    f"nothing it holds proves the code of {', '.join(unproven)} unchanged; declare the "
-                    "step's identity (identity='name@version') to resume exactly, or resume relaxed "
-                    "(`data_resume='relaxed'`)")
-            rewritten += unproven
-        changed = tuple(f"code.{name}" for name in rewritten)
+        apart: dict[str, None] = {}
+        for name, now in (("code", self.manifest.code()), ("reached", self.manifest.held())):
+            before = listed(saved.get(name), f"saved data {name}", read=json_value, what="each step's code")
+            apart.update(dict.fromkeys(step.name for step, was, held in zip(steps, before, now, strict=False)
+                                       if was != held))
+        changed = tuple(f"code.{name}" for name in apart)
         if changed and resume != "relaxed":
             raise PlanChanged(
                 changed,
-                f"the code of data step {', '.join(rewritten)} changed since the position was saved, "
+                f"the code of data step {', '.join(apart)} changed since the position was saved, "
                 "and it declares no identity saying it computes the same; declare one "
                 "(identity='name@version') to resume exactly, or resume relaxed (`data_resume='relaxed'`)")
         return changed

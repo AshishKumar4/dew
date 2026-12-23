@@ -144,58 +144,36 @@ def phase_stages(batches: Sequence[int], starts: Sequence[int]) -> tuple[Stage, 
 
 @dataclasses.dataclass
 class PhaseStaging:
-    """How a read of phases on the step clock stages its run and refuses a phase that begins inside an update
-    of `window` steps (`aligned`), by the rule its position names (`dew._position.STAGES`): this Dew's, every
-    phase a stage of its own (`phase_stages`), any phase inside an update refused; or, resuming a position an
-    earlier Dew wrote (`earlier`), that Dew's, which refused only a phase of other batch or device steps
-    (`changed`) inside an update and staged a read in one global order only there (a read per share staged
-    every phase), so the run goes on as it trained (row 15638: a translation of a saved run's record,
-    deleted at 1.0). Its phases' batches (`batches`), each phase's first record (`starts`, a phase's steps of
-    its own batch) and the step each but the last ends at (`ends`)."""
+    """How a read of phases on the step clock stages its run, every phase a stage of its own (`phase_stages`),
+    the rule its position records (`dew._position.STAGES`), and refuses a phase that begins inside an update
+    of `window` steps (`aligned`). Its phases' batches (`batches`), each phase's first record (`starts`, a
+    phase's steps of its own batch) and the step each but the last ends at (`ends`)."""
 
     batches: tuple[int, ...]
     starts: tuple[int, ...]
     ends: tuple[int | None, ...]
-    changed: tuple[bool, ...]
-    """Whether each phase's batch or device steps differ from the one before's (the first's: True)."""
     window: int = 1
-    one_order: bool = True
-    """Whether its phases read one global order (`dew.data.dataset.PhasedStream`), not each share its own
-    (`dew.data.dataset.StepPhases`)."""
-    earlier: bool = False
     checked: bool = dataclasses.field(default=False, compare=False)
 
     @classmethod
-    def of(cls, batches: Sequence[int], ends: Sequence[int | None], changed: Sequence[bool], *,
-           window: int = 1, one_order: bool = True) -> PhaseStaging:
+    def of(cls, batches: Sequence[int], ends: Sequence[int | None], *, window: int = 1) -> PhaseStaging:
         """The staging of phases of `batches` ending at the steps `ends` (the last running on)."""
         begins = (0, *(end for end in ends[:-1] if end is not None))
         starts = tuple(itertools.accumulate(((after - before) * batch for before, after, batch in zip(
             begins, begins[1:], batches, strict=False)), initial=0))
-        return cls(tuple(batches), starts, tuple(ends[:-1]), tuple(changed), window, one_order)
-
-    def restored(self, *, earlier: bool) -> None:
-        """Stage by an earlier Dew's rule, or this Dew's, as a restored position names it, its refusal
-        (`aligned`) checked again by that rule at the next batch."""
-        self.earlier, self.checked = earlier, False
-
-    def begins(self, phase: int) -> bool:
-        """Whether phase `phase` begins a stage of its own."""
-        return not (self.earlier and self.one_order) or self.changed[phase]
+        return cls(tuple(batches), starts, tuple(ends[:-1]), window)
 
     @property
     def stages(self) -> tuple[Stage, ...]:
-        """The stages its run steps in (`phase_stages`), by its position's rule."""
-        staged = phase_stages(self.batches[:len(self.starts)], self.starts)
-        return tuple(stage for phase, stage in enumerate(staged) if self.begins(phase))
+        """The stages its run steps in (`phase_stages`)."""
+        return phase_stages(self.batches[:len(self.starts)], self.starts)
 
     def aligned(self) -> None:
-        """Refuse, once, before its first batch, a phase that begins inside an update: any by this Dew's
-        rule, one of other batch or device steps alone by an earlier Dew's (`earlier`)."""
+        """Refuse, once, before its first batch, a phase that begins inside an update."""
         if self.checked:
             return
         for index, until in enumerate(self.ends):
-            if until is not None and until % self.window and (not self.earlier or self.changed[index + 1]):
+            if until is not None and until % self.window:
                 raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of "
                                  f"{self.window} steps (accumulation {self.window}): an update pools one "
                                  f"phase's microbatches, so end phase {index} at a multiple of "

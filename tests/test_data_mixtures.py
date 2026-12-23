@@ -1958,6 +1958,34 @@ class Seen:
         return {"id": np.int64(self.corpus * 1000 + index)}
 
 
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_mixs_position_lists_its_members_in_the_order_it_declares_them(read):
+    """A streamed mix's position holds each member's state, and each member's counts, in the order the mix
+    declares its members, so every process of a run writes the same bytes: a set's order, another in each
+    process, wrote them."""
+    names = ["zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "eta"]
+    chain = mix([Pipeline(Memory(Indexed(tag, 8)), name=name) for tag, name in enumerate(names)])
+    found = []
+
+    def walk(held) -> None:
+        match held:
+            case dict():
+                if len(held) == len(names) and all(key.split(":")[-1] in names for key in held):
+                    found.append([key.split(":")[-1] for key in held])
+                for entry in held.values():
+                    walk(entry)
+            case list():
+                for entry in held:
+                    walk(entry)
+
+    data = compile(chain.filter(_unless_third, reason="third").batch(4), read=read, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        for batches in (0, 1, 2):
+            taken(stream, batches)
+            walk(json.loads(stream.get_state()))
+    assert found and all(order == names for order in found), found
+
+
 @pytest.mark.parametrize("members", [300, 4])
 def test_a_mix_of_hundreds_of_corpora_reads_with_one_read_budget_and_only_the_corpora_it_draws(members):
     """A mix of 300 corpora, or of 4 each with threads of its own, each shuffled, repeated and filtered
