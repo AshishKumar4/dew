@@ -67,7 +67,7 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
         # This is evaluated lazily by the store only when the installation is sealed.
         return verdict_store.sealed_key(stated)
     except _Unstated as rejected:
-        _log.debug("fusion price not keyed: %s", rejected)
+        _log.debug("fusion price not keyed: %s", str(rejected))
         return None
 
 
@@ -152,7 +152,7 @@ def stated_context(context: tuple) -> str | None:
     try:
         return _data((abstract, _target(priced_for), numerics, placed))
     except _Unstated as unstated:
-        _log.debug("a kernel choice's context is held by identity: %s", unstated)
+        _log.debug("a kernel choice's context is held by identity: %s", str(unstated))
         return None
 
 
@@ -218,7 +218,7 @@ def _storable(reads: _facts.Facts) -> tuple | None:
                         continue
             return None
     except _Unstated as rejected:
-        _log.debug("fusion price facts not kept: %s", rejected)
+        _log.debug("fusion price facts not kept: %s", str(rejected))
         return None
     return tuple(sorted(stored))
 
@@ -248,7 +248,7 @@ def _restored(found: tuning.Rebuilt, region: Region) -> RegionDecision | None:
                             continue
                 return None
         except (_Unstated, TypeError, ValueError) as rejected:
-            _log.debug("stored fusion facts unreadable: %s", rejected)
+            _log.debug("stored fusion facts unreadable: %s", str(rejected))
             return None
     _facts.replay(checked)
     return RegionDecision(taken, launchable, launched, analysis, candidate)

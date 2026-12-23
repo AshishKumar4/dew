@@ -111,7 +111,7 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
                              examples],
                             "the step a rung record names"))
     except Unestablished as unstated:
-        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
+        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", str(unstated))
         return None
     allocator = [(name, value) for name, value in os.environ.items()
                  if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR'))]
@@ -120,7 +120,7 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
     try:
         code = _code(settings, [*modules, *device], step)
     except Unestablished as unstated:
-        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
+        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", str(unstated))
         return None
     mesh_shape = [(axis, int(size)) for axis, size in mesh.shape.items()]
     runtime_versions = [("jax", jax.__version__), ("jaxlib", importlib.metadata.version("jaxlib"))]

@@ -149,7 +149,7 @@ def _located(modelname: str, revision: str, params) -> tuple[Path, dict, str] | 
                 hf_hub_download(modelname, weights, revision=candidate_revision, subfolder=subfolder)
         except (EntryNotFoundError, RevisionNotFoundError) as missing:
             _log.debug("%s has no VAE at %s (%s)", modelname, (weights, candidate_revision, subfolder),
-                       missing)
+                       str(missing))
             continue
         return Path(config_path).parent, config, weights
     return None

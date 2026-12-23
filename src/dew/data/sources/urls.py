@@ -189,7 +189,7 @@ class Fetch:
         except ValueError:
             return Rejected("invalid_url")
         except (OSError, aiohttp.ClientError) as error:
-            _log.debug("fetch %s failed: %s", url, error)
+            _log.debug("fetch %s failed: %s", url, str(error))
             return Rejected("transient", permanent=False)
         if status in (404, 410):
             return Rejected(f"http_{status}")

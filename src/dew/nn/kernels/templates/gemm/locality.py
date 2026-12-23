@@ -174,7 +174,7 @@ class RowProgram[Function: Callable](FieldHook):
                 return None
             return self._checked(tiled, ins, flat, rows, columns)
         except (NotImplementedError, ValueError, TypeError) as error:
-            _log.debug("Cannot pull grouped hook to %s x %s: %s", rows, columns, error)
+            _log.debug("Cannot pull grouped hook to %s x %s: %s", rows, columns, str(error))
             return None
 
     def _checked(self, tiled, ins, flat, rows, columns):
@@ -254,7 +254,7 @@ class DenseProgram(FieldHook):
             try:
                 outputs = jax.eval_shape(self._row_block, *inputs)
             except (TypeError, ValueError) as error:
-                _log.debug("Dense hook cannot run at %s: %s", shape, error)
+                _log.debug("Dense hook cannot run at %s: %s", shape, str(error))
                 return False
             return all(out.shape == shape for out in jax.tree.leaves(outputs))
         from jax._src import config

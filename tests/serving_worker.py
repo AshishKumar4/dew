@@ -289,6 +289,10 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
                 end()
 
     submitting, failed = threading.Thread(target=beside, daemon=True), None
+    # A pool that neither refuses nor hears waits for the held read, which ends then too.
+    late = threading.Timer(180, end)
+    late.daemon = True
+    late.start()
     state.client = service
     submitting.start()
     try:
@@ -298,6 +302,7 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     finally:
         state.client = service.client
     submitting.join()
+    late.cancel()
     end()
     return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
 

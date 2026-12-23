@@ -53,11 +53,11 @@ def worker_start() -> tuple[float, int]:
                               check=True, capture_output=True, text=True)
         return time.perf_counter() - began, int(done.stdout.split()[-1])
     except PermissionError as refused:
-        _log.info("no loading worker may start here (%s): the run reads in its process", refused)
+        _log.info("no loading worker may start here (%s): the run reads in its process", str(refused))
         return math.inf, WORKER_PROCESS_BYTES
     except (subprocess.CalledProcessError, ValueError, IndexError) as error:
         _log.warning("a loading worker's start, its main module run again, failed (%s); measured importing "
-                     "alone, at %d MiB", error, WORKER_PROCESS_BYTES // 2**20)
+                     "alone, at %d MiB", str(error), WORKER_PROCESS_BYTES // 2**20)
         return worker_floor(), WORKER_PROCESS_BYTES
 
 
@@ -75,6 +75,6 @@ def worker_floor() -> float:
         subprocess.run([spawn.get_executable(), "-c", "import grain.python, dew.data.lowering"], check=True,
                        capture_output=True)
     except PermissionError as refused:
-        _log.info("no loading worker may start here (%s): the run reads in its process", refused)
+        _log.info("no loading worker may start here (%s): the run reads in its process", str(refused))
         return math.inf
     return time.perf_counter() - began

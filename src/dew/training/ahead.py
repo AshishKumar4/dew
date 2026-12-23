@@ -1535,7 +1535,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         except compiling.Untuned as refused:
             # Named as every untuned program is (`program_name`), a host step's VJP results stating no
             # form.
-            _log.warning("a host step is not preparable here: %s", refused)
+            _log.warning("a host step is not preparable here: %s", str(refused))
             return CompiledAhead(None, None, (program_name(refused.lowered),))
     topology = None if target.topology is None else Path(target.topology).read_bytes()
     if target.path is not None and not target.phases:
@@ -1588,7 +1588,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         except compiling.Untuned as refused:
             # Its run compiles it on the device, which tunes it (and the next prepare finds it), or makes
             # the choice a compile without it cannot (`compiling.CompiledOnDevice`).
-            _log.warning("a step is not preparable here: %s", refused)
+            _log.warning("a step is not preparable here: %s", str(refused))
             untuned.append(program_name(refused.lowered))
             continue
         _log.info("a step compiled ahead into the cache in %.1f s", ahead.planned_seconds)
@@ -1907,7 +1907,7 @@ class LaterPlans:
             if (made := future.result()) is None:
                 continue
             if isinstance(failed := made[1], BaseException):
-                _log.warning("planning data phase %d's step off the loop failed: %r", phase, failed)
+                _log.warning("planning data phase %d's step off the loop failed: %s", phase, repr(failed))
             else:
                 failed(None)
         self.futures.clear()
@@ -1951,7 +1951,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
         compiler._plan(stepping, state, batch, None, provisional=True)
     except PlanRefused as refused:
         _log.info("the step of data phase %d fits no plan off the loop; its boundary plans it: %s", phase,
-                  refused)
+                  str(refused))
     except BaseException:
         # Its search's programs dropped where it raised otherwise, its error the boundary's to plan past.
         if (settle := compiler._provisional()) is not None:

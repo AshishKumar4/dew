@@ -451,7 +451,7 @@ def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | N
     try:
         return compiled.entry_arguments()
     except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
-        _log.debug("a program's entry parameters map to none of its arguments: %s", unmapped)
+        _log.debug("a program's entry parameters map to none of its arguments: %s", str(unmapped))
         return None
 
 

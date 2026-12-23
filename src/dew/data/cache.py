@@ -169,7 +169,7 @@ class Cache:
         `optional`, and logs that it does."""
         if not self.optional:
             return False
-        _log.warning("cache %s %s: %s; the run reads on uncached", self.url, doing, error)
+        _log.warning("cache %s %s: %s; the run reads on uncached", self.url, doing, str(error))
         return True
 
     def __post_init__(self) -> None:
@@ -681,7 +681,7 @@ class _Writer:
             # A root that refused room refuses the next shard too: the fill stops once (row 4296).
             with self.lock:
                 self._halt()
-            _log.warning("cache %s stops filling after upload failure: %s", self.root.url, error)
+            _log.warning("cache %s stops filling after upload failure: %s", self.root.url, str(error))
         except sqlite3.Error as error:
             if not self.cache.read_on(error, "remains filling"):
                 raise

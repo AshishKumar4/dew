@@ -844,7 +844,7 @@ class _TangentCase:
             # JAX's refusals to transpose, the ones generation meets: a primitive of no transpose rule
             # (NotImplementedError), and its backward pass's assertion on a value read nonlinearly in the
             # directions (an undefined primal it cannot accumulate).
-            _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
+            _log.debug("%s: a candidate does not transpose: %s", label, repr(untransposed))
             return False
         return True
 
@@ -1358,7 +1358,7 @@ def _inputs() -> list | None:
     try:
         digest = _code.scoped_digest(__name__, *DECLARING)
     except _code.Unscoped as unscoped:
-        _log.info("generation's inputs hold no closure, its texts kept for none: %s", unscoped)
+        _log.info("generation's inputs hold no closure, its texts kept for none: %s", str(unscoped))
         return None
     releases = [*((name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")),
                 ("rime", _rime.RIME_CORE_VERSION),

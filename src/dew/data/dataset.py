@@ -695,7 +695,7 @@ class Loading:
         try:
             timer.start()
         except RuntimeError as refused:
-            _log.warning("stopping %s grain workers without a progress line: %s", self.workers, refused)
+            _log.warning("stopping %s grain workers without a progress line: %s", self.workers, str(refused))
             return None
         return timer
 
