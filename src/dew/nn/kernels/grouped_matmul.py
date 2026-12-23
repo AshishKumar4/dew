@@ -503,20 +503,24 @@ _RIME_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 def _rime_product(case: GroupedCase) -> bool:
     """A product `_rime_launch` hands Rime's GEMMs, before Rime's own planner judges it (`_rime_plan`): on a GPU,
     every operand whole, no pair, gathered or scattered rows, side matrix, table, hook, FP8 scales or promoted
-    sum, not a kernel gradient, and no tile a caller pinned for the template's launch (`tuning.pinned`). Its
+    sum, a dense kernel gradient, and no tile a caller pinned for the template's launch (`tuning.pinned`). Its
     dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the planner's to
-    judge: Rime zero-fills the rows past its groups."""
+    judge: Rime zero-fills the rows past its groups. A grouped kernel gradient is `rime.grouped_tgmm`'s, its
+    rows' groups summed apart."""
+    gradient = case.kind.made is Made.KERNEL_GRADIENT
     if (not case.placed or not case.whole or case.product.refusal is not None or case.paired or case.gathered
             or case.scattered or case.kind.fp8 or case.kind.promoted or targets.tpu(case.call.target)
-            or case.kind.made is Made.KERNEL_GRADIENT):
+            or (gradient and case.kind.dense)):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
     if binding is not None and binding[0].pinned(binding[1]) is not None:
         return False
     args, options = case.stated
     hooks = options['hooks']
-    return (hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes and not any(args[3])
-            and not any(args[4]) and len(args) == 5)
+    plain = hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes and not any(args[3])
+    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`), a product's its
+    # side matrices beside (`gmm_call`).
+    return plain and (len(args) == 4 if gradient else len(args) == 5 and not any(args[4]))
 
 
 def _rime_plan(case: GroupedCase) -> Callable | None:
@@ -528,7 +532,8 @@ def _rime_plan(case: GroupedCase) -> Callable | None:
         return _rime_composites.splitk_gemv
     if not _rime_product(case) or (sm := rows_dispatch.target_sm()) is None:
         return None
-    plan = _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm
+    plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
+            else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     with _rime_composites.planned(sm) as verdicts:
         jax.eval_shape(_rime_launch(case, plan))
     return plan if verdicts and all(reason is None for _, reason in verdicts) else None
@@ -537,18 +542,21 @@ def _rime_plan(case: GroupedCase) -> Callable | None:
 def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     """`plan`'s launch at `case`'s operands, ready to call: its matrix where it lies (`[N, K]` read transposed,
     `trans_rhs`, else `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running offsets, on the
-    device (`[G, N, K]` or `[G, K, N]` matrices), every other's at its one matrix."""
+    device (`[G, N, K]` or `[G, K, N]` matrices), a kernel gradient's each group's rows of `tokens` transposed
+    times its rows of the cotangent (`[G, K, N]`), every other's at its one matrix."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
-    b_layout = 'nk' if options['trans_rhs'] else 'kn'
-    if plan is _rime_composites.grouped_gmm:
-        sizes = jnp.asarray(args[2], jnp.int32)
-        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes)])
-        return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype, b_layout=b_layout)
     if plan is _rime_composites.splitk_gemv:
         return functools.partial(plan, tokens, other[0], output_dtype=out_dtype)
-    return functools.partial(plan, tokens, other[0], output_dtype=out_dtype, b_layout=b_layout)
+    if plan is _rime_composites.gemm:
+        b_layout = 'nk' if options['trans_rhs'] else 'kn'
+        return functools.partial(plan, tokens, other[0], output_dtype=out_dtype, b_layout=b_layout)
+    offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(args[2], jnp.int32))])
+    if plan is _rime_composites.grouped_tgmm:
+        return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
+    b_layout = 'nk' if options['trans_rhs'] else 'kn'
+    return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype, b_layout=b_layout)
 
 
 def _rime_direction(case: GroupedCase) -> bool:
