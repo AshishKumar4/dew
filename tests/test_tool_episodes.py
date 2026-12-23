@@ -43,12 +43,15 @@ def run(directory, steps, records, accumulation=1):
 
 @pytest.mark.parametrize("accumulation", [1, 2])
 def test_trainer_update_and_checkpoint_continue_without_replaying_committed_episodes(tmp_path, accumulation):
+    """Two updates of sampled episodes, stopped after the first (a step into the second, where an update takes
+    two) and resumed: the run lands where one never stopped does, its first update's episodes drawn once and
+    the step its stop dropped drawn again alike."""
     complete, resumed = [], []
-    continuous = run(tmp_path / "continuous", 2, complete, accumulation)
-    first = run(tmp_path / "interrupted", 1, resumed, accumulation)
-    assert int(first.step) == 1 and int(first.updates) == 1 // accumulation
-    second = run(tmp_path / "interrupted", 2, resumed, accumulation)
-    assert int(second.step) == 2 and int(second.updates) == 2 // accumulation
+    continuous = run(tmp_path / "continuous", 2 * accumulation, complete, accumulation)
+    first = run(tmp_path / "interrupted", 2 * accumulation - 1, resumed, accumulation)
+    assert int(first.step) == accumulation and int(first.updates) == 1
+    second = run(tmp_path / "interrupted", 2 * accumulation, resumed, accumulation)
+    assert int(second.step) == 2 * accumulation and int(second.updates) == 2
     # The policy's mass on the right answers, trained and as it started, read by one program: an update
     # that moved nothing reads the same bits.
     def answered(variables):
@@ -60,11 +63,12 @@ def test_trainer_update_and_checkpoint_continue_without_replaying_committed_epis
         if jnp.issubdtype(expected.dtype, jax.dtypes.prng_key):
             expected, actual = jax.random.key_data(expected), jax.random.key_data(actual)
         np.testing.assert_array_equal(np.asarray(expected), np.asarray(actual))
-    assert [episode.identity for episode in resumed] == [episode.identity for episode in complete]
-    assert len({episode.identity for episode in resumed}) == len(resumed)
-    assert {episode.policy_step for episode in resumed} == set(range(2 // accumulation))
-    for uninterrupted, restored in zip(complete, resumed, strict=True):
-        assert uninterrupted == restored
+    kept = {}
+    for episode in resumed:
+        assert kept.setdefault(episode.identity, episode) == episode
+    assert list(kept.values()) == complete and len(kept) == len(complete)
+    assert len(resumed) - len(complete) == (accumulation - 1) * len(complete) // (2 * accumulation)
+    assert {episode.policy_step for episode in resumed} == {0, 1}
 
 
 @pytest.mark.parametrize("failure", ["tool", "cancel"])

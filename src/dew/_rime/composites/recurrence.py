@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 
-from .common import CompositeOut, _emit, _silu_f32, _take_optional
+from .common import AttrInput, CompositeOut, _emit, _silu_f32, _take_optional
 
 
 def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
@@ -73,6 +74,19 @@ def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
     if has_active:
         attrs["has_active"] = True
     return _emit("rime.recurrence_step", _recurrence_step_decomp, q, k, v, *extra, **attrs)
+
+
+def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
+                           **attrs: AttrInput) -> tuple[jax.Array, ...]:
+    """Emit `rime.recurrence_step_staged`, a call's `S` decode tokens stepped in one launch, the state and a
+    conv's history held on chip across them: its operands in Rime's order (a conv's token `[B, S, C]`,
+    history `[B, K - 1, C]`, taps `[C, K]` and bias, or the queries and keys `[B, S, Hk, Dk]` and values;
+    the state `[B, Hv, Dk, Dv]`, the base-2 log decay, the write gate, the skip's `D`, the tokens' activity
+    `[B, S]` int32, the gated norm's gate `[B, S, Hv, Dv]` and weight `[Dv]`, each where `attrs` state
+    one), its results the output `[B, S, Hv, Dv]`, each token's state `[S, B, Hv, Dk, Dv]` and, with a
+    conv, history `[S, B, K - 1, C]`. Its decomposition is its caller's `meaning`, the decode step's own
+    arithmetic (`dew.nn.kernels.recurrence.steps`)."""
+    return _emit("rime.recurrence_step_staged", meaning, *operands, **attrs)
 
 
 def _recurrence_step_pool_decomp(*operands: jax.Array, decay: str, delta_rule: bool,

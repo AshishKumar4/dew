@@ -3,11 +3,13 @@ bundles key it: a tool, not Dew's library, which keys nothing by its host."""
 
 import functools
 import hashlib
+import importlib
 import importlib.util
 import os
 import platform
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 _X86 = ("vendor_id", "cpu family", "model")
@@ -16,6 +18,10 @@ CPUINFO = Path("/proc/cpuinfo")
 """Linux's description of the host's processors."""
 _FLOATS = re.compile("sse|avx|amx|fma|f16c")
 """The x86 instruction sets floats are computed with, among `CPUINFO`'s flags."""
+L1D = Path("/sys/devices/system/cpu/cpu0/cache/index0/size")
+"""The size of the first processor's first data cache, as Linux names it."""
+_TARGET = ("xla_cpu_max_isa", "xla_cpu_prefer_vector_width")
+"""The XLA flags that say what machine XLA:CPU compiles for, of its host's."""
 
 
 @functools.cache
@@ -90,15 +96,31 @@ def described(cpuinfo: str | None) -> dict[str, str]:
     return fields
 
 
+@functools.cache
+def lane_environment():
+    """tests/lane_environment.py, which the suite's own processes set their environment by, its directory last
+    on the path, so it answers for no other module."""
+    sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
+    return importlib.import_module("lane_environment")
+
+
 def arithmetic(cpuinfo: str | None = None) -> str:
-    """What one commit's float results depend on here: this host's `cpu_class` and a digest of the
-    instruction sets its kernel offers for floats (on Arm all it lists). A virtual machine may mask some of
-    its model's, and XLA:CPU then tunes the same program for another CPU: of GitHub's runners of
-    AuthenticAMD-25-17, one computed other digits than the rest."""
-    fields = described(cpuinfo)
+    """The machine a test's float results are computed on here: this host's `cpu_class`, and a digest of the
+    instruction sets its kernel offers for floats (on Arm all it lists), its first data cache's size, and
+    the machine XLA:CPU compiles for in a pytest given this environment (`_TARGET`), as its conftest sets it
+    before JAX starts. Two machines of one model may differ in the first two, which a virtual machine may
+    mask: XLA:CPU then tunes one program for another CPU, and Eigen, whose kernel and blocks follow them,
+    sums one product in another order (GitHub's runners and the fleet's sum 320 products in three orders
+    between them). What else its tests compute under is their rows' key's to hold and names no machine, so
+    two commits' runs on one machine name it alike whatever they set (2026-12-23: named by those settings
+    too, main's runs and a train's had no name in common, and no red between them could be settled)."""
+    fields, lane = described(cpuinfo), lane_environment()
     offered = [name for name in fields.get("flags", "").split() if _FLOATS.search(name)]
-    sets = " ".join(sorted({*offered, *fields.get("Features", "").split()}))
-    return f"{cpu_class(cpuinfo)}-{hashlib.sha256(sets.encode()).hexdigest()[:8]}"
+    flags = lane.configured(os.environ)["XLA_FLAGS"]
+    told = [*sorted({*offered, *fields.get("Features", "").split()}),
+            L1D.read_text() if L1D.is_file() else "",
+            *(lane.xla_flags.flag(flags, name) for name in _TARGET)]
+    return f"{cpu_class(cpuinfo)}-{hashlib.sha256(repr(told).encode()).hexdigest()[:8]}"
 
 
 def cpu_class(cpuinfo: str | None = None) -> str:

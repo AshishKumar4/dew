@@ -9,7 +9,6 @@ import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Protocol
 
 import grain.python as pygrain
 import numpy as np
@@ -99,11 +98,6 @@ class _Host(_CheckpointableMapping):
         if self._global is None:
             raise TypeError("host-stage parent has no global order")
         return self._global.order
-
-    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
-        if self._global is None:
-            raise TypeError("host-stage parent has no global plan")
-        return self._global.reads_alike(plan, records)
 
 
 class _CanonicalPass(Iterator[Batch]):
@@ -220,11 +214,6 @@ class _PublishedCounts:
         self.published = _Published(state, retired=retired)
 
 
-
-class _OpenShare(Protocol):
-    def __call__(self, *, balance_dealing: str = ...) -> Lowered: ...
-
-
 class _PerShare(Forwarding, Iterator[Batch]):
     """Lazy Grain reader with owner-published positions and counters."""
 
@@ -249,7 +238,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
 
     def __init__(
         self,
-        open_reader: _OpenShare,
+        open_reader: Callable[[], Lowered],
         plan: Plan,
         resume: DataResume,
         *,
@@ -257,7 +246,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         endless: bool = True,
         replicated: bool = False,
     ):
-        self._open, self._base_plan, self._plan = open_reader, plan, plan
+        self._open, self._plan = open_reader, plan
         self._resume: DataResume = resume
         self._stop_seconds = stop_seconds
         self._endless = endless
@@ -268,10 +257,10 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._saved: Mapping[str, object] | None = None
         self._state: Mapping[str, object] | None = None
         self._statistics = _PublishedCounts()
-        # Its resolved plan's record, written once per resolved plan, and its positions' text, each member's
-        # written once while its positions hold it (`PositionText`).
+        # Its plan's record, written once, and its positions' text, each member's written once while its
+        # positions hold it (`PositionText`).
         self._plan_record = SharedMapping.of(plan.record())
-        # The record its positions name: its resolved plan's, naming the rules the read it reads took as its
+        # The record its positions name: its plan's, naming the rules the read it reads took as its
         # lowering made it (`dew.data.plan.lowered`), which a restore compares before it restores the read.
         self._named_record: Mapping[str, object] = self._plan_record
         self._position_text = PositionText()
@@ -298,9 +287,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            from dew.data.balance import resolved_dealing
-
-            made = self._open(balance_dealing=resolved_dealing(self._plan.rules))
+            made = self._open()
             self._name(made.rules)
             self._read = iter(made.read)
             self._started = False
@@ -339,17 +326,6 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._named_record = self._plan_record if not rules else SharedMapping.of(
             dict(lowered(dict(self._plan_record), rules)))
 
-    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
-        """Whether this share's read makes again the rows a saved `plan` made (`plan_alike`), lowered under
-        its dealing to name its rules, none of it started or restored; a share's read lowers alike at any
-        record (`records`)."""
-        from dew.data.balance import plan_dealing
-        from dew.data.plan import plan_alike
-
-        del records
-        made = self._open(balance_dealing=plan_dealing(plan))
-        return plan_alike(self._base_plan, plan, self._resume, made.rules)
-
     def set_state(self, state: bytes) -> None:
         # Read whole before its kind is compared with this read's: a damaged position is damage, never the
         # lowering's change a relaxed resume starts the data again past (row 17475).
@@ -367,22 +343,16 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 "chain that saved it (without .elastic())" if self._replicated else
                 "the saved position is an elastic read's, and this read is per share; resume it with "
                 ".elastic() on the chain")
-        self._base_plan.check(written, resume=self._resume)
+        self._plan.check(written, resume=self._resume)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        from dew.data.balance import resolved_dealing
-
-        dealing = resolved_dealing(rules)
-        resolved_plan = self._base_plan.with_balance_dealing(dealing)
-        made = self._open(balance_dealing=dealing)
+        made = self._open()
         # The rules its read takes as it is made, compared before the read restores anything; refused, the
         # reader reads on as it stood.
         lowered_alike(written, made.rules)
         read = self._grain_restores(made.read, saved, json_value(rules.get("grain"), "saved grain rule"))
-        # Every check passed: the read, the resolved plan its positions name and its position taken together.
+        # Every check passed: the read and its position taken together.
         self.close()
         self._statistics.publish(None)
-        self._plan = resolved_plan
-        self._plan_record = SharedMapping.of(resolved_plan.record())
         self._name(made.rules)
         self._read, self._started, self._saved = read, False, saved
 

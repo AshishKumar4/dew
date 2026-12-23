@@ -17,6 +17,7 @@ cotangents' too, first.
 """
 
 import contextlib
+import itertools
 from functools import partial
 
 import jax
@@ -961,14 +962,16 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
 
 
 def _check_sm103_chunked_qsa_compile():
-    """Verify `sm103` `decode_slots` and long-budget `B=1, Q=16, budget=2048, T=16384` `piece_bits` emit
-    chunk-bounded `indexer_scores` (`< total` windows) and multi-CTA word-block `packed_slot_bits`
-    (honoring `selected_bits='triton'`, 64 word-block CTAs over 512 words) with zero spills and zero frame."""
+    """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
+    predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
+    emits chunk-bounded `indexer_scores` (`< total` windows) and multi-CTA word-block `packed_slot_bits`
+    (honoring `selected_bits='triton'`, 64 word-block CTAs over 512 words), and each has zero spills and zero
+    frame."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, operations
     from dew.nn.kernels.templates import assembled, attention as attn_template, compiling
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots, piece_bits
@@ -984,17 +987,17 @@ def _check_sm103_chunked_qsa_compile():
     s_f = PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), s_tab, 4, 64)
     s_p = jax.ShapeDtypeStruct((2, 2), jnp.int32)
 
-    # Representative long-budget QSA verify: B=1, Q=16, budget=2048 (512 windows * 4), T=16384 (4096 windows).
+    # Representative long-budget QSA piece: B=1, Q=32, budget=2048 (512 windows * 4), T=16384 (4096 windows).
     v_spec = QSA(4, 32, 2048, 4)
     v_idx = QSAIndexer(v_spec, dtype=jnp.bfloat16)
     v_vars = jax.eval_shape(
         lambda: v_idx.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
                            method=lambda m, x: m.pooled(m(x)[1])))
-    vq = jax.ShapeDtypeStruct((1, 16, 4, 32), jnp.bfloat16)
+    vq = jax.ShapeDtypeStruct((1, 32, 4, 32), jnp.bfloat16)
     vtab = jax.ShapeDtypeStruct((1, 256), jnp.int32)
     vb = PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), vtab, 4, 64)
     vf = PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), vtab, 4, 64)
-    vp = jax.ShapeDtypeStruct((1, 16), jnp.int32)
+    vp = jax.ShapeDtypeStruct((1, 32), jnp.int32)
     vst = jax.ShapeDtypeStruct((1, 16384), jnp.int32)
     vhd = jax.ShapeDtypeStruct((1, 16384), jnp.bool_)
 
@@ -1009,16 +1012,17 @@ def _check_sm103_chunked_qsa_compile():
         lowered = lowered_for(jax.jit(compiled_decode), (big_vars, s_q, s_b, s_f, s_p, s_p), "sm103")
         lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
         piece_traced = jax.make_jaxpr(compiled_piece)(v_vars, vq, vb, vf, vp, vst, vhd)
+    assert not {"stablehlo.while", "stablehlo.case", "stablehlo.if"} & set(operations(lowered))
     score_calls = [c for c in kernel_calls(lowered, unrun=True) if c.name.startswith("indexer_scores")]
     assert score_calls, [c.name for c in kernel_calls(lowered, unrun=True)]
-    assert all(out_shape[-1] == 128 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
+    assert all(out_shape[-1] == 2048 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
     assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
     v_pack = [c for c in v_calls if c.name.startswith("packed_slot_bits")]
     assert v_pack, [c.name for c in v_calls]
     expected_words = attn_template.bits_words(16384)
-    assert all(out_shape == (1, expected_words, 16)
+    assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
     pack_grids = [e.params["grid_mapping"].grid for e in programs.equations(piece_traced.jaxpr)
                   if e.params.get("name") == "packed_slot_bits"]
@@ -1085,13 +1089,13 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
     with jax.enable_x64(new_val=True):
         idx_f64 = QSAIndexer(spec, dtype=jnp.float64)
         vars_f64 = jax.tree.map(lambda a: a.astype(jnp.float64), vars_idx)
-        q_f64 = q_arr.astype(jnp.float64)
+        q_f64 = _asked(q_arr, 6).astype(jnp.float64)
         assert q_f64.dtype == jnp.dtype(jnp.float64)
         b_f64 = blocks_paged.replace(pool=blocks_paged.pool.astype(jnp.float64))
-        sl_f64, ct_f64 = idx_f64.apply(vars_f64, q_f64, b_f64, firsts_paged, start, place,
-                                       method=lambda m, *a: decode_slots(spec, *a, m))
+        sl_f64, ct_f64 = idx_f64.apply(vars_f64, q_f64, b_f64, firsts_paged, _asked(start, 6),
+                                       _asked(place, 6), method=lambda m, *a: decode_slots(spec, *a, m))
         assert isinstance(sl_f64, jax.Array) and isinstance(ct_f64, jax.Array)
-        assert sl_f64.shape == ref_sl.shape and ct_f64.shape == ref_ct.shape
+        assert sl_f64.shape == _asked(ref_sl, 6).shape and ct_f64.shape == _asked(ref_ct, 6).shape
 
     # Row-sharded multi-document decode & piece_bits with rank-2 scalar INDEX_FIRSTS pool (Auto + Explicit,
     # both ungrouped replicated pool and 2-group sharded pool).
@@ -1230,11 +1234,15 @@ def _check_observed_live_chunks_and_explicit_slots(
 
     qsa._scores = traced_scores
     try:
-        for live_hi, expected_offs in ((40, [0]), (150, [0, 128])):
+        # Nine queries read the chunks their rows fill, and six, whose two heads' agreements are written here;
+        # three, a decode step's few, the table in one pass.
+        for times, live_hi, expected_offs in ((3, 40, [0]), (3, 150, [0, 128]), (2, 150, [0, 128]),
+                                              (1, 150, [0])):
             seen_offsets.clear()
             p_cur = jnp.asarray([[20 * per, 18 * per, -1], [live_hi * per, 25 * per, 10 * per]], jnp.int32)
             out_sl, _ = jax.jit(lambda q_, p_: indexer.apply(
-                vars_idx, q_, blocks_paged, None, jnp.zeros_like(p_), p_, method=run_decode))(q_arr, p_cur)
+                vars_idx, q_, blocks_paged, None, jnp.zeros_like(p_), p_, method=run_decode))(
+                    _asked(q_arr, times), _asked(p_cur, times))
             jax.block_until_ready(out_sl)
             jax.effects_barrier()
             assert collections.Counter(seen_offsets) == collections.Counter(expected_offs), (
@@ -1242,6 +1250,11 @@ def _check_observed_live_chunks_and_explicit_slots(
     finally:
         qsa._scores = orig_scores
     _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity, held_row)
+
+
+def _asked(rows, times: int) -> jax.Array:
+    """`rows` `[B, Q, ...]` of the queries' asked `times` over."""
+    return jnp.concatenate([rows] * times, axis=1)
 
 
 def _expand_chosen_ref(chosen, firsts, start, place, *, per: int, kept: int, total: int):
@@ -1332,10 +1345,12 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
         method=ref_full_table, mutable=[SELECTIONS])
     ref_sl, ref_ct = _expand_chosen_ref(ref_chosen, owned_dense, start, place, per=per, kept=kept,
                                         total=total)
-    for f_arg in (firsts_paged, owned_dense):
-        got_sl, got_ct = indexer.apply(vars_idx, q_arr, blocks_paged, f_arg, start, place, method=run_decode)
-        np.testing.assert_array_equal(np.asarray(got_ct), np.asarray(ref_ct))
-        np.testing.assert_array_equal(np.asarray(got_sl), np.asarray(ref_sl))
+    # Three queries' windows are ranked in one pass, nine queries' a chunk at a time.
+    for f_arg, times in itertools.product((firsts_paged, owned_dense), (1, 3)):
+        got_sl, got_ct = indexer.apply(vars_idx, _asked(q_arr, times), blocks_paged, f_arg,
+                                       _asked(start, times), _asked(place, times), method=run_decode)
+        np.testing.assert_array_equal(np.asarray(got_ct), np.asarray(_asked(ref_ct, times)))
+        np.testing.assert_array_equal(np.asarray(got_sl), np.asarray(_asked(ref_sl, times)))
 
     single_dense = jnp.broadcast_to(jnp.arange(total, dtype=jnp.int32) * per, (rows_n, total))
     short_place = jnp.asarray([[8 * per + 1, 5 * per, -1], [12 * per + 2, 10 * per, 3 * per]], jnp.int32)

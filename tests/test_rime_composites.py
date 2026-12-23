@@ -31,11 +31,17 @@ x86_64), its fallback's own witnesses runnable everywhere."""
 
 
 def _assert_emits_rime(fn, *args, expected_names: set[str]):
+    """`fn` lowers each of Rime's `expected_names` composites, and so does its forward-mode derivative: a
+    composite's value stays its launch under `jax.jvp`, its tangent its decomposition's (`common._emit`)."""
+    tangents = tuple(np.ones(np.shape(each), np.float32).astype(np.asarray(each).dtype)
+                     if jnp.issubdtype(np.asarray(each).dtype, jnp.floating)
+                     else np.zeros(np.shape(each), jax.dtypes.float0) for each in args)
     lowered = jax.jit(fn).lower(*args)
-    calls = kernel_calls(lowered)
-    emitted = {call.name for call in calls if call.kind == "rime"}
-    missing = expected_names - emitted
-    assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
+    differentiated = jax.jit(lambda *each: jax.jvp(fn, each, tangents)).lower(*args)
+    for program in (lowered, differentiated):
+        emitted = {call.name for call in kernel_calls(program) if call.kind == "rime"}
+        missing = expected_names - emitted
+        assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
     return lowered.compile()(*args)
 
 
@@ -1107,7 +1113,7 @@ def _laid_step(rows: int, depth: int, width: int):
 @pytest.mark.parametrize("rows", [1, 4])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
     """A draw's rows (`moe.inference_exchanges`) by a dense kernel lying depth-contiguous (a server's
-    `parameter_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
+    `depth_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
     the kernel where it lies, the compiled step writing no kernel-sized copy (no pad, no transpose), its
     value the product's (sm103, compile-only; its sums interpreted on a CPU)."""
     from jax.experimental.layout import Format, Layout
@@ -1337,6 +1343,31 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=64)
 
 
+def _fused_decode_operands(tokens: int | None) -> tuple:
+    """A gated delta net's fused decode form (`linear.GatedDeltaNet._fused_hooks`': its conv and silu, the
+    queries' and keys' l2 norm, the gates from their pre-activations, the delta rule and the silu-gated
+    norm read back in bf16) over two rows of a key head's two value heads 128 wide, and its operands'
+    shapes, a decode token's or, with `tokens`, a staged call's of that many."""
+    from dew.nn.kernels import recurrence
+    from dew.nn.norms import OutputNorm
+
+    rows, heads, width, taps = 2, 2, 128, 4
+    channels = 2 * width + heads * width
+    lead = (rows,) if tokens is None else (rows, tokens)
+
+    def shaped(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    hooks = recurrence.Hooks(conv=recurrence.Conv("silu"), l2norm=True, decay="scalar",
+                             gates=recurrence.Gates(), output=OutputNorm(1e-6, "silu", read_in="bfloat16"))
+    return hooks, recurrence.Step(
+        shaped((rows, heads, width, width), jnp.float32), token=shaped((*lead, channels)),
+        held=shaped((rows, taps - 1, channels)), taps=shaped((channels, taps), jnp.float32),
+        gate=shaped((*lead, heads)), beta=shaped((*lead, heads)), log_a=shaped((heads,), jnp.float32),
+        bias=shaped((heads,), jnp.float32), z=shaped((*lead, heads, width)),
+        weight=shaped((width,), jnp.float32))
+
+
 @NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
@@ -1399,3 +1430,84 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
             jnp.asarray(g if decay != "none" else np.zeros((bh, nchunks, chunk))), jnp.asarray(beta),
             stage="intra_chunk_solve", decay=decay, delta_rule=True, chunk_size=chunk)
         assert_computes_the_oracle(np.asarray(found), want, "(I + A)^-1", roundings=64)
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
+    """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
+    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, as a staged
+    call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to Rime's
+    native kernel, unspilled; a staged call keeping its last state alone (a verify's and a commit's,
+    `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's staged step writes
+    the state after each token where that call writes it once (row 19341)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import recurrence
+    from dew.nn.kernels.templates import assembled
+
+    def staged(calls) -> list:
+        return [call.signature for call in calls
+                if call.kind == "rime" and call.name == "recurrence_step_staged"]
+
+    hooks, token = _fused_decode_operands(None)
+    _, call = _fused_decode_operands(3)
+    rows, channels = token.token.shape
+    for stepped, operands, count in (
+            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1),
+            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3)):
+        lowered = lowered_for(stepped, (operands,), "sm103")
+        calls = kernel_calls(lowered)
+        ((reads, writes),) = staged(calls)
+        assert ((rows, count, channels), "bf16") in reads, reads
+        assert (count, *token.state.shape) in {shape for shape, _ in writes}, writes
+        assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
+        native = [each for each in assembled.binaries(lowered.compile())
+                  if each.kind == "rime" and "rec_staged" in each.kernel]
+        assert native and all(each.spills == 0 for each in native), native
+
+    kept = kernel_calls(lowered_for(lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True),
+                                    (call,), "sm103"))
+    assert not staged(kept), kept
+    templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
+    assert "recurrence_steps" in templated, kept
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
+    """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
+    lowered for an sm103 over two rows of two value heads 128 wide: an fp32 state's in
+    `rime.recurrence_step`, a bf16 state's, which that step does not hold, in Rime's staged step of the one
+    token (`recurrence.rime_token_plan`), compiled to its native kernel; neither in the template's step
+    (`templates.recurrence.step`). Mixed streams step in the value's and state's working dtype, fp32, the
+    output in the value's dtype: bf16 queries and keys beside fp32 values, which the selector priced from the
+    values alone and the staged step then refused, and fp32 queries and keys beside bf16 values."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.linear import STEP, decode_step
+
+    rows, heads, width = 2, 2, 128
+
+    def shaped(shape, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    f32, bf16 = jnp.float32, jnp.bfloat16
+    for held, keyed, valued, name in ((f32, f32, f32, "recurrence_step"),
+                                      (bf16, f32, f32, "recurrence_step_staged"),
+                                      (bf16, bf16, f32, "recurrence_step_staged"),
+                                      (bf16, f32, bf16, "recurrence_step_staged")):
+        def token(state, query, key, value, g, beta):
+            return decode_step(STEP, state, query, key, value, g, beta, None)
+
+        vectors = [shaped((rows, heads, width), dtype) for dtype in (keyed, keyed, valued)]
+        gates = [shaped((rows, heads)) for _ in range(2)]
+        operands = (shaped((rows, heads, width, width), held), *vectors, *gates)
+        lowered = lowered_for(token, operands, "sm103")
+        assert lowered.out_info[0].dtype == valued, lowered.out_info
+        calls = kernel_calls(lowered)
+        assert [each.name for each in calls if each.kind == "rime"] == [name], calls
+        assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
+        native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+        assert native and all(each.spills == 0 for each in native), native

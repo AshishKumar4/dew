@@ -111,27 +111,12 @@ class Field:
         held = value.tokens if isinstance(value, ModelInputs) else value
         if isinstance(held, jax.Array) and (held.size == 0 or not np.issubdtype(held.dtype, np.integer)):
             return
-        raw_media = ({name: v for name in MEDIA_INDEX_FIELDS
-                      if (v := value.token_fields.get(name)) is not None and not isinstance(v, Coordinates)}
-                     if table.media and isinstance(value, ModelInputs) else {})
-        # On normal device batches (outside `executable_only`), check bounds via a 2-scalar device
-        # reduction so valid batches transfer 8 bytes instead of full token arrays (rows 19088, 19191).
-        if isinstance(held, jax.Array) and not _cache.in_executable_only():
-            checked = held
-            if raw_media:
-                from dew.nn.sharding import placed_alike
-
-                placed_media = {name: placed_alike((held, jnp.asarray(v)), broadcast=True)[1]
-                                for name, v in raw_media.items()}
-                mask = media_slots(placed_media, held.shape, xp=jnp)
-                checked, mask = placed_alike((held, mask))
-                checked = jnp.where(mask, 0, checked)
-            if table.replaced:
-                replaced_arr = jnp.asarray(tuple(table.replaced), checked.dtype)
-                checked = jnp.where(jnp.isin(checked, replaced_arr), 0, checked)
-            low_d, high_d = jax.device_get((jnp.min(checked), jnp.max(checked)))
-            if int(low_d) >= 0 and int(high_d) < table.rows:
-                return
+        raw_media = self._media(value) if isinstance(value, ModelInputs) else {}
+        # On normal device batches (outside `executable_only`), check bounds via one device verdict
+        # (`within`) so valid batches transfer a byte instead of full token arrays (rows 19088, 19191).
+        if (isinstance(held, jax.Array) and not _cache.in_executable_only()
+                and bool(jax.device_get(self.within(value if isinstance(value, ModelInputs) else held)))):
+            return
         ref_array = held if isinstance(held, jax.Array | np.ndarray) else np.asarray(held)
         for _, chunk in aligned_local_chunks({"tokens": ref_array, **raw_media}):
             ids = chunk["tokens"]
@@ -150,6 +135,38 @@ class Field:
             token = int(outside[0] if outside[0] < 0 else outside[-1])
             raise OutsideTable(f"field {self.key!r}", token, table.rows,
                                None if spelling is None or token < 0 else spelling(token))
+
+    def within(self, value: ModelInputs | jax.Array | np.ndarray) -> jax.Array | None:
+        """Whether `value`, this field's device rows (a `ModelInputs`, or bare token rows), holds only ids its
+        model reads from its table (`bounded`'s check), a traced verdict: an id it replaces, or at a slot a
+        `ModelInputs`'s media fill, read as any. None where it indexes no table or holds no integer ids. A
+        step's `DeviceStep`s' rows are checked so inside the step, whose host admission they pass by
+        (`Objective.admit_device`, row 19675)."""
+        table = self.table
+        checked = jnp.asarray(value.tokens if isinstance(value, ModelInputs) else value)
+        if table is None or checked.size == 0 or not jnp.issubdtype(checked.dtype, jnp.integer):
+            return None
+        if isinstance(value, ModelInputs) and (media := self._media(value)):
+            from dew.nn.sharding import placed_alike
+
+            placed = {name: placed_alike((checked, jnp.asarray(v)), broadcast=True)[1]
+                      for name, v in media.items()}
+            mask = media_slots(placed, checked.shape, xp=jnp)
+            checked, mask = placed_alike((checked, mask))
+            checked = jnp.where(mask, 0, checked)
+        if table.replaced:
+            replaced = jnp.asarray(tuple(table.replaced), checked.dtype)
+            checked = jnp.where(jnp.isin(checked, replaced), 0, checked)
+        return (jnp.min(checked) >= 0) & (jnp.max(checked) < table.rows)
+
+    def _media(self, value: ModelInputs) -> Mapping[str, object]:
+        """The media index fields of `value` whose slots its model fills (`TokenTable.media`), none where it
+        fills none."""
+        table = self.table
+        if table is None or not table.media:
+            return {}
+        return {name: held for name in MEDIA_INDEX_FIELDS
+                if (held := value.token_fields.get(name)) is not None and not isinstance(held, Coordinates)}
 
     def admits(self, token: int) -> bool:
         """Whether `token` reads a row of the table this field indexes, or is an id its model replaces
@@ -319,6 +336,15 @@ class InputSpec:
         for declared in (self.sample, self.mask):
             if declared is not None and declared.key in batch:
                 declared.bounded(batch[declared.key], spelling)
+
+    def within(self, batch: Batch) -> jax.Array | None:
+        """Whether every field this spec names of `batch`, traced, holds only ids its table's model reads
+        (`Field.within`): the step's own verdict on rows its `DeviceStep`s made (`Objective.admit_device`);
+        None where no field indexes a table."""
+        verdicts = [verdict for declared in (self.sample, self.mask)
+                    if declared is not None and declared.key in batch
+                    and (verdict := declared.within(batch[declared.key])) is not None]
+        return functools.reduce(jnp.logical_and, verdicts) if verdicts else None
 
     @staticmethod
     def bound(record: Mapping[str, object], *, params: Mapping[str, Variables] | None = None) -> InputSpec:

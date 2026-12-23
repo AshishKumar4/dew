@@ -12,7 +12,6 @@ import functools
 from concurrent.futures import Future
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import optax
 from rl_support import TinyHead, completion_length
@@ -36,16 +35,6 @@ def composed(name, model, seq_len, *, max_new_tokens=8, overlong_cache=None, **f
         functools.partial(GRPOObjective, **fields)).build(model=model, seq_len=seq_len,
                                                        **rollout.objective_settings())
     return objective, rollout.scheduler_settings()
-
-
-def clipped(ratio, advantage, low, high):
-    return jnp.minimum(ratio * advantage, jnp.clip(ratio, 1 - low, 1 + high) * advantage)
-
-
-def dapo(sessions):
-    # arXiv:2503.14476 equation 10: one over every token of the group, clip-higher (0.2, 0.28).
-    total = sum(jnp.sum(clipped(jnp.exp(p - o), a, 0.2, 0.28)) for p, o, _, a in sessions)
-    return -total / sum(len(p) for p, _, _, _ in sessions)
 
 
 VOCAB = 24

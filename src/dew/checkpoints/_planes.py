@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -532,12 +533,33 @@ async def write_plane_arrays(
 
 OpenedPlanes = tuple[tuple[int, ...], np.dtype, tuple[str, ...], dict[str, ts.TensorStore]]
 
+OPENED: contextvars.ContextVar[dict[tuple[str, str], OpenedPlanes] | None] = contextvars.ContextVar(
+    "dew_opened_planes", default=None)
+"""The plane-coded items the reads of one stored generation of a step opened and validated, by item directory
+and name (`reading`): one descriptor each, which the step's metadata and its restore's reads take
+(`open_validated_plane_stores`), where `Checkpoints._step_metadata` keeps one (row 19692)."""
+
+
+@contextlib.contextmanager
+def reading(opened: dict[tuple[str, str], OpenedPlanes] | None):
+    """Within the block, each plane item opened once into `opened` and read from it after (`OPENED`)."""
+    token = OPENED.set(opened)
+    try:
+        yield
+    finally:
+        OPENED.reset(token)
+
 
 async def open_validated_plane_stores(
     param: ocp.type_handlers.ParamInfo, desc: Mapping[str, object],
 ) -> OpenedPlanes:
     """Open every TensorStore plane for `param` and verify all sibling planes exist, match their expected
-    plane dtype, share one authoritative Zarr domain shape, and match `desc['shape']`."""
+    plane dtype, share one authoritative Zarr domain shape, and match `desc['shape']`: once for the reads in
+    context (`reading`), which take the one descriptor after."""
+    held = OPENED.get()
+    key = (str(param.parent_dir), param.name)
+    if held is not None and key in held:
+        return held[key]
     dtype, manifest_shape, pnames = _parse_plane_desc(param.name, desc)
     ocdbt = bool(param.is_ocdbt_checkpoint)
 
@@ -570,6 +592,8 @@ async def open_validated_plane_stores(
         raise CorruptPlanesManifest(
             f"_planes manifest shape {manifest_shape} for {param.name!r} disagrees with stored "
             f"plane domain {domain_shape}")
+    if held is not None:
+        held[key] = (domain_shape, dtype, pnames, stores)
     return domain_shape, dtype, pnames, stores
 
 
@@ -712,9 +736,10 @@ async def place_plane_slice(
 
 def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> None:
     """Check every `_planes` manifest under the step directory `root` against its item's stored plane domains
-    (`open_validated_plane_stores`), raising `CorruptPlanesManifest` where one disagrees, as a read of the
-    step's metadata takes it (`Checkpoints.stored`) before any template or restore trusts its shapes (row
-    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's)."""
+    (`open_validated_plane_stores`), raising `CorruptPlanesManifest` where one disagrees: each surviving
+    holder's copy of a local step, under one agreement before any restores from its own (row 19321); a read
+    of one copy validates its items as its metadata opens them (row 19176). Dew's items are OCDBT stores,
+    Zarr 3 where `use_zarr3` (the local tier's)."""
     directories = _manifested(root)
     if directories:
         run_sync(_validated_directories(directories, use_zarr3))

@@ -612,8 +612,7 @@ class LabelReadout(_TypedHead):
         def drawn(values: jax.Array) -> jax.Array:
             return values.astype(_wide(values.dtype, self.dtype))
 
-        rows = self.param("rows", lambda key: drawn(jnp.take(table.rows(), ids.reshape(-1), axis=0)).reshape(
-            *ids.shape, -1))
+        rows = self.param("rows", lambda key: drawn(table.rows(ids.reshape(-1))).reshape(*ids.shape, -1))
         bias = self.param("bias", lambda key: (
             jnp.zeros(ids.shape, _wide(table.dtype, self.dtype)) if table.bias is None
             else drawn(jnp.take(table.bias, ids.reshape(-1)).reshape(ids.shape))))

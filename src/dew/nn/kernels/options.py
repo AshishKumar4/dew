@@ -471,7 +471,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
-    attempt: Future = Future()
+    attempt: Future = compiling.Behind()
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -488,8 +488,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         try:
             with enter():
                 def _run():
-                    with _facts.detached():
-                        return compiling.attempted(lowered, None, background=True)
+                    with _facts.detached(), compiling.behind(attempt):
+                        return compiling.attempted(lowered, None)
 
                 attempt.set_result(context.run(_run))
         except BaseException as error:
@@ -601,6 +601,12 @@ def collecting() -> Iterator[_Collection]:
     collected = _Collection()
     with _records.scoped(_COLLECTED, collected):
         yield collected
+
+
+def collected() -> bool:
+    """Whether a program called through Dew's compile point answers with its results' shapes, running nothing
+    (`collecting`): what a caller reading a program's results on the host reads none of then."""
+    return _COLLECTED.get() is not None
 
 
 _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.stages.Lowered]]] | None] = (
@@ -1132,11 +1138,21 @@ class OuterProgram:
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         snapshot = refusals._snapshot()
         if (collected := _COLLECTED.get()) is not None:
+            from dew.nn.kernels.templates import compiling
+
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
-            kept = (_holding(self._kept.get(shapes, ()), snapshot)
-                    or self._kept_for(shapes, args, kwargs, snapshot))
+            try:
+                kept = (_holding(self._kept.get(shapes, ()), snapshot)
+                        or self._kept_for(shapes, args, kwargs, snapshot))
+            except compiling.Untuned as untuned:
+                if (deferred := compiling.deferred_picks()) is None:
+                    raise
+                # A choice no compile measured yet, which a compile reading the run's picks alone may not make
+                # (`compiling.picks_read`): the program compiles where it first runs, which measures it.
+                deferred.append(self.called)
+                return shapes_of(_visible_outputs(untuned.lowered))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
             return shapes_of(_visible_outputs(kept.executable))

@@ -955,7 +955,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
-    known = _known(tables, at_least_fp32(leaf.dtype))
+    known = _known(tables, at_least_fp32(leaf.dtype), math.prod(leaf.shape[:-1]))
     return mixed_sources.whole_mixed_sources(
         values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
         bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
@@ -1005,12 +1005,9 @@ def _under_a_tile(values) -> bool:
     grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
     and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
     departure in the reduction its adapters' product is (`_formed_departure`)."""
-    from .kernels import generation, selection
-    from .kernels.templates.mosaic_sm80 import MmaIssuer
+    from .kernels.grouped_matmul import under_a_tile
 
-    named = selection.forced(generation.Choice.GROUPED_MATMUL)
-    return (generation.backend() == "gpu" and named in (None, "xla")
-            and math.prod(_leaf(values[0]).shape[:-1]) < MmaIssuer.rows)
+    return under_a_tile(math.prod(_leaf(values[0]).shape[:-1]))
 
 
 def _shift_launches(values) -> bool:
@@ -1176,7 +1173,8 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
     return adapted_read.adapted_shift_bound(
-        values, at, state, starts, tables.queries, tables.bias, _known(tables, wide), valid,
+        values, at, state, starts, tables.queries, tables.bias,
+        _known(tables, wide, math.prod(leaf.shape[:-1])), valid,
         tables.adapter_a, tables.adapter_b, fixed_scores, norm_eps=norm_eps, scaled=scaled,
         shifted_partial=shifted_partial, use_shifted=use_shifted, active_rows=active_rows,
         axes=residual_axes(leaf), interpret=interpret)
@@ -1188,20 +1186,23 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
     (`mixed_sources.portable_departure`, rows 17746 and 17781), rank-preserving on Explicit-sharded leading
     axes, plus the adapters' products over its normalized stream."""
     from .kernels import mixed_sources
+    from .kernels.xla_products import small_product
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
     at_over = over_streams(at, values[0].ndim)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed, normed = mixed_sources.portable_departure(
-        values, starts, at_over, tables.queries, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, stream=adapted, normalize_stream=adapted,
-        fixed_scores=fixed_scores, stream_dtype=values[0].dtype)
+        values, starts, at_over, tables.queries, bias=tables.bias,
+        known=_known(tables, wide, math.prod(values[0].shape[:-1])), valid=valid, norm_eps=norm_eps,
+        scaled=scaled, stream=adapted, normalize_stream=adapted, fixed_scores=fixed_scores,
+        stream_dtype=values[0].dtype)
     if normed is not None:
+        assert tables.adapter_b is not None  # an adapted read's (`adapted`)
         # Each product the sources' compute dtype's (`computed_einsum`: a bf16 run's Tensor Cores), summed in
         # float32.
         low = _adapted_low(normed, at, tables, values[0])
-        departed += computed_einsum('...rk,rkd->...d', low, tables.adapter_b, dtype=values[0].dtype)
+        departed += small_product('...rk,rkd->...d', low, tables.adapter_b, dtype=values[0].dtype)
     return departed
 
 
@@ -1211,17 +1212,21 @@ def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
     its time rows `at` (the low-rank maps' results interpolated: their factors interpolated instead would
     cross neighbouring rows' terms), in at least float32: the one product both finishes read
     (`_formed_departure`'s, `_adapted_shift`'s)."""
+    from .kernels.xla_products import small_product
     from .pass_rules import over_streams
 
     assert tables.adapter_a is not None  # an adapted read's (its callers')
-    low = computed_einsum('...d,rdk->...rk', normed, tables.adapter_a, dtype=source.dtype)
+    low = small_product('...d,rdk->...rk', normed, tables.adapter_a, dtype=source.dtype)
     return low * over_streams(at, source.ndim).astype(at_least_fp32(source.dtype))[..., None]
 
 
-def _known(tables: ReadTables, wide) -> jax.Array | None:
-    """Each row's identity query against each source's key, `[rows, n]` (a token's rows weighing them), where
-    the read holds identity queries; None, none."""
+def _known(tables: ReadTables, wide, tokens: int) -> jax.Array | None:
+    """Each row's identity query against each source's key, `[rows, n]` (the rows of each of `tokens` tokens
+    weighing them), where the read holds identity queries; None, none."""
+    from .kernels.xla_products import small_product
+
     if tables.identities is None:
         return None
     assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
-    return jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    return small_product('...d,nd->...n', tables.identities.astype(wide), tables.keys.astype(wide),
+                         tokens=tokens)

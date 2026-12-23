@@ -36,14 +36,14 @@ from dew.interop import Pretrained
 from dew.nn.kernels import generation
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
-from dew.state import without_empty_window
+from dew.state import without_window
 from dew.telemetry.instrumentation import compilation_cache_counts
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.runtime import prepare_process
 from dew.training.tracker import LocalTracker
 
 STEPS = 24
-CHECKPOINT_STEP = 5
+CHECKPOINT_STEP = 6
 INTERRUPT_STEP = 7
 SEQUENCE = 32
 BATCH = 8
@@ -73,7 +73,7 @@ def state_arrays(state, restored) -> dict[str, np.ndarray]:
     checkpoint restores every one it holds bit for bit in its own dtype: all
     but an accumulation window that holds no microbatch, which a step saved
     between updates leaves out and a resume allocates again (row 4309)."""
-    state = without_empty_window(state)
+    state = without_window(state)
     arrays = {}
     for (path, left), right in zip(jax.tree_util.tree_leaves_with_path(state),
                                    jax.tree.leaves(restored), strict=True):
@@ -141,10 +141,7 @@ def run(directory: Path, mode: str) -> None:
         fit()
         raise AssertionError("the run ended before interruption")
     before, _, before_position = trainer.place()
-    # A save inside an update holds the state, no window (no gradient sum), and the update's start beside it,
-    # from which its resume replays the update (`dew.training._written.window_started`).
-    assert mode != "resumed" or (before.window is None and before.began is not None), \
-        "the save inside the update held its window, or not its start"
+    assert mode != "resumed" or before.window is None, "the save held a window"
     stream = data.train(DataPartition.of(trainer.device_mesh))
     assert isinstance(stream, GlobalStream), "the token loader has no global-position stream"
     try:

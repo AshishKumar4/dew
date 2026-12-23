@@ -528,16 +528,8 @@ class Interval:
             self.resumable = step
         self.counted_afresh()
 
-    def replayed(self, step: int, loss: jax.Array, aux: Mapping[str, jax.Array], accepted: jax.Array,
-                 copies: tuple[jax.Array | None, jax.Array | None]) -> None:
-        """Let the interval a resume's replay ran to `step` go (`dew.training._fit.FitRun.replaying`): its
-        log, which the run wrote before it stopped, taken and dropped, the next checkpoint's counts begun
-        here."""
-        self.take(step, loss, aux, accepted, copies, {}, {})
-        self.counted_afresh()
-
     def counted_afresh(self) -> None:
-        """Count the next checkpoint's steps and loss from here (`saved`, and a replay's end)."""
+        """Count the next checkpoint's steps and loss from here (`saved`)."""
         self.steps = 0
         if self.book is not None and self.fresh is not None:
             self.book = self.book._replace(loss=self.fresh.loss)

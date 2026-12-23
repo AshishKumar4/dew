@@ -9,7 +9,6 @@ import math
 from collections.abc import Callable, Iterator
 
 import jax
-import jax.core
 import jax.numpy as jnp
 from jax import lax
 
@@ -51,6 +50,7 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.recurrence",
     "rime.recurrence_step",
     "rime.recurrence_step_pool",
+    "rime.recurrence_step_staged",
     "rime.recurrence_bwd",
     "rime.recurrence_chunk_bwd_dq_dh",
     "rime.recurrence_chunk_bwd_wy_key",
@@ -78,9 +78,6 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     if isinstance(value, (tuple, list)):
         return tuple(int(v) for v in value)
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
-
-
-_FALLBACK_TRACERS: frozenset[str] = frozenset({"JVPTracer", "LinearizeTracer"})
 
 
 _PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = contextvars.ContextVar(
@@ -113,8 +110,14 @@ def _verdict(target_sm: str, name: str, args: tuple, results, attrs: dict) -> st
 
 
 def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
-    """Emit a version-1 `stablehlo.composite` op with normalized attributes; within `planned`, its decomposition
-    and the planner's verdict on it instead."""
+    """Emit a version-1 `stablehlo.composite` op with normalized attributes, its value the composite's (Rime's
+    launch where the lowering takes it) and its tangent its decomposition's (`declared_tangent`): every
+    transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
+    remat's), and reverse mode transposes that tangent. Within `planned`, its decomposition and the planner's
+    verdict on it instead."""
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import contracted, declared_tangent
+
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
     if planning is not None:
@@ -122,9 +125,22 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
         target_sm, verdicts = planning
         verdicts.append((name, _verdict(target_sm, name, args, out, clean)))
         return out
-    if any(isinstance(a, jax.core.Tracer) and type(a).__name__ in _FALLBACK_TRACERS for a in args):
-        return decomposition(*args, **clean)
-    return lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)(*args, **clean)
+    composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
+
+    # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
+    def meaning(*operands: jax.Array) -> T:
+        return decomposition(*operands, **clean)
+
+    def launched(*operands: jax.Array) -> T:
+        return composite(*operands, **clean)
+
+    def tangent(primals, tangents):
+        # The value the declared function's own, so a derivative of this rule meets the rule again.
+        return declared(*primals), jax.jvp(meaning, primals, tangents)[1]
+
+    declared = contracted("test_silu_holds_every_order")(
+        declared_tangent(KernelGlue(), launched, tangent))
+    return declared(*args)
 
 
 def _take_optional(

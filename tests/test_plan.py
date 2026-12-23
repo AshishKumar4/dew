@@ -82,8 +82,8 @@ def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_ba
 
     def short(miss: int) -> bool:
         probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
-        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
-                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", (), "fusion.1"),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", (), "fusion.2")))
         bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
         search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
         return FitSearch.copies_short(search, "start")
@@ -96,7 +96,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
     keeping them, where one priced from the release charged that place their whole bank and took it without
-    them (an H100 MoE step's expert casts, about 6.5 ms a step)."""
+    them (an H100 MoE step's expert casts, about 6.5 ms a step). A jump to the place priced closest where none
+    cleared asks the start's Newton-Schulz stacks parted first, where its miss reads parting as clearing it,
+    before that place (row 19659: the closest place's miss refused a Muon run its parting cleared)."""
     from types import SimpleNamespace
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
@@ -111,9 +113,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     def jumped(source, narrow, group, candidates, begun):
         # Priced from a source holding the copies: their release first, then the remat place keeping them.
         # Priced from the release, the place keeping them is charged their bank: the one without them clears.
-        if not source.narrow:
-            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False))
-        return SimpleNamespace(rung=release if release not in fake.asked else recomputing)
+        rung = (dataclasses.replace(recomputing, narrow=False) if not source.narrow
+                else release if release not in fake.asked else recomputing)
+        return SimpleNamespace(rung=rung, closest=False, defaults=(), first=0)
 
     def asked_jump(jump, candidates, named, ask):
         fake.asked.append(jump.rung)
@@ -121,12 +123,17 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
-    # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
-    fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
-    fake.at_default_effort = lambda start, ask: None
-    split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
-                               ask=None, parted=lambda rung: None)
+    # A single device's search: its start asks no other effort.
+    fake.at, fake.at_default_effort = (lambda rung: None), (lambda place, ask: None)
+    fake.asked_closest = lambda *asked: FitSearch.asked_closest(fake, *asked)
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung, first=0, *, once=False: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
+    parted, fake.asked = [], [start]
+    fake.jumped = lambda *_: SimpleNamespace(rung=recomputing, closest=True, defaults=(), first=0)
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung, first=0, *, once=False: parted.append(rung) or 1)
+    assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
@@ -252,7 +259,8 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     last forward read to its end in its place, so its price frees the projection less the value; where it
     saves none, the value is recomputed too (row 15547). At a finer split the value is held at its share
     where the rows scale it by its own provenance, and whole where they do not (a batch reduction's), however
-    the projection it is made from shrinks."""
+    the projection it is made from shrinks. Either rung's backward replays the projection, its one layer's
+    recomputed buffer, at its share (`ladder._replayed`, row 19633), charged against what the rung frees."""
     from dew.nn.protocols import RUNG_SCOPE
     from dew.training.live_buffers import Fused
     from dew.training.memory import Held, LiveProfile, MemoryMiss
@@ -274,14 +282,21 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
 
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
-    # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), None) == 600
+    # the projection's last forward read (position 1) and held to its end: 1900; the projection replayed.
+    assert priced(keeping, start, profile(scaled=True), None) == 2500 - 1900 - 1000
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 2500 - 1500 - 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
-    # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
+    # scale it, whole where they do not; the projection replayed at its share.
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700 - 500
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900 - 500
+
+    # Beside a frozen module stating no remat (a distillation's teacher, whose forward keeps no residual),
+    # each place is priced by the trained module's statement, as alone (row 19703: none was priced).
+    def beside(rung):
+        return dataclasses.replace(rung, modules=(*rung.modules, model), frozen=frozenset({1}))
+
+    assert priced(beside(keeping), beside(start), profile(scaled=True), None) == 2500 - 1900 - 1000
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)

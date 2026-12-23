@@ -55,6 +55,7 @@ from dew.nn.backbones.decoder_block import Mixture, layer_scalar_mode
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers import AttentionMixer, MixerBase
+from dew.nn.protocols import prediction_depths
 from dew.nn.rope import RopeScaling, YarnScaling
 from dew.nn.sharding import boxed_axes, drawn_axes
 from dew.registry import from_record, to_record
@@ -2458,14 +2459,14 @@ def check_decoder_tree(variables: Mapping[str, object],
     """`check_tree` against a decoder or its media wrapper, whose `init` reads one row of token ids
     (a wrapper's conditioners then build the smallest media their towers take), and the axes that one
     draw declares each parameter in (`decoder_axes`'s table, without a second trace)."""
-    return boxed_axes(check_tree(variables, model, np.zeros((1, 2), np.int32)))
+    return boxed_axes(check_tree(variables, model, np.zeros((1, 2 + prediction_depths(model)), np.int32)))
 
 
 def decoder_axes(model) -> dict[tuple[str, ...], tuple[str | None, ...]]:
     """The axes a decoder or its media wrapper draws each parameter in, read off its init traced for
     shapes alone over one row of token ids (`boxed_axes`): the table a loaded tree of it is placed by,
     as a run's objective holds its own (`Objective.parameter_axes`)."""
-    return drawn_axes(model.init, np.zeros((1, 2), np.int32))
+    return drawn_axes(model.init, np.zeros((1, 2 + prediction_depths(model)), np.int32))
 
 
 def _at_path(node: Mapping[str, object] | None, path: Sequence[str]) -> Mapping[str, object] | None:

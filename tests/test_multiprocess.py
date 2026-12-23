@@ -389,13 +389,15 @@ def test_a_decision_release_partitioned_over_a_pool_publishes_its_readout(tmp_pa
 @pytest.mark.distributed
 def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_path):
     """Over two processes, an engine over a scoring server whose weights span both is refused by name on
-    every process before any program compiles (row 4361); and a reload of weights one process alone holds is
-    refused on both, which score on together."""
+    every process before any program compiles (row 4361); and a reload of weights one process alone holds, of
+    a leaf misshapen on one, or of each one's own in dtypes that differ, is refused on both before either
+    moves a leaf (row 19677: the other waited in a move for the one that had stopped), and they score on
+    together."""
     reports = run_pool("served_refusals", tmp_path, 2, timeout=120,
                        script=Path(__file__).with_name("serving_pool_worker.py"))
     for report in reports:
         assert "an engine steps kinds of one process" in report["scoring"], report
-        assert report["compiled"] == 0 and report["refused"], report
+        assert report["compiled"] == 0 and report["refused"] == [True] * 3, report
 
 
 @pytest.mark.distributed
@@ -1444,6 +1446,8 @@ def test_a_pool_scores_a_diffusion_validation_pass(tmp_path):
 
     assert [report["process_count"] for report in reports] == [2, 2]
     assert [report["step"] for report in reports] == [1, 1]
+    # The run went on past no failed evaluation (a preview's failure leaves its grid undrawn).
+    assert reports[0]["failed"] == [], reports[0]["failed"]
     # The tracker draws on process zero only, and what it drew is the whole
     # grid, not this rank's quarter of it.
     drawn, rest = reports[0]["drawn"], reports[1]["drawn"]
@@ -1861,7 +1865,7 @@ def test_ranks_whose_clocks_differ_evaluate_at_roots(tmp_path):
 
 
 @pytest.mark.distributed
-def test_composite_rejection_and_partial_restart_agree_across_processes(tmp_path):
+def test_a_composite_rejection_and_a_restart_past_it_agree_across_processes(tmp_path):
     pool = run_pool("training_contract", tmp_path / "pool", 2, devices=1,
                     run_dir=str(tmp_path / "pool-state"))
     single = run_worker("training_contract", tmp_path / "single.json", devices=2,

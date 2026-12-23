@@ -2,7 +2,7 @@
 
 `dew.Checkpoints(directory)` manages the checkpoints of one run. When you pass it to a `Trainer`, `fit` saves the training state and the data iterator's position every `checkpoint_every` steps and at the end of the run. A later `fit` with the same directory resumes from the newest step.
 
-A training checkpoint holds the model variables, the optimizer state and three step counters: attempted batches, accepted microbatches and optimizer updates. It also holds the root key, the EMA copy when the objective keeps one, the loss scaler's history, and any half-filled gradient accumulation window.
+A training checkpoint holds the model variables, the optimizer state and three step counters: attempted batches, accepted microbatches and optimizer updates. It also holds the root key, the EMA copy when the objective keeps one, and the loss scaler's history. It never holds a half-filled gradient accumulation window. With `accumulation=n`, a save, an evaluation or a cooldown that falls inside an update happens at the step that commits the update, `n - 1` steps later at most: an update always spans `n` steps, a rejected microbatch's among them. An optimizer that holds updates back itself, such as `optax.MultiSteps`, keeps what it has taken in its own state, which a checkpoint saves whole. When a run with checkpoints runs out of steps or data inside an update, it ends at the last step that committed: with `steps=3` and `accumulation=2`, the state it returns and its final checkpoint are step 2's, and a longer run reads the batches after that step again. A run bounded in examples commits a shorter last update instead.
 
 ## Example
 
