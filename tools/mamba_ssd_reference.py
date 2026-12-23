@@ -2,14 +2,14 @@
 """The fixture tests/test_mamba_ssd.py holds the SSD port to: mamba_ssm 2.3.2.post1's own
 `mamba_chunk_scan_combined` on a CUDA GPU, forward and every gradient, at IEEE products.
 
-    python tools/mamba_ssd_reference.py <mamba_ssm source checkout>
+    PYTHONPATH=src:tests:tools JAX_PLATFORMS=cpu python tools/mamba_ssd_reference.py <mamba_ssm checkout>
 
 in an environment with torch, Triton and einops on a GPU. What lands is
-tests/fixtures/mamba2/ssd_mamba_ssm.npz, each case's arrays under its name (`CASES`): fixed-seed operands
-as Mamba-2 hands them over (`x`, `B` and `C` in the case's dtype, the step through softplus and `A`,
-`D` and an initial state in fp32), each token's document (`seq_idx`), the cotangents of the output and
-of the final state, and mamba_ssm's output, final state and gradients of `x`, `dt`, `A`, `B`, `C`, `D`
-and the initial state.
+tests/fixtures/mamba2/ssd_mamba_ssm_seeded.npz, each case's draws under its name (`SEEDED_CASES`): operands
+as Mamba-2 hands them over (`operands`: `x`, `B` and `C` in the case's dtype, the step through softplus and
+`A`, `D` and an initial state in fp32, each token's document, the cotangents of the output and of the final
+state), which the test draws again, and mamba_ssm's output, final state and gradients of `x`, `dt`, `A`,
+`B`, `C`, `D` and the initial state beside their float64 truths.
 
 mamba_ssm's bf16 path multiplies bf16 operands, exact in its fp32 sums. Its fp32 path takes Triton's
 default fp32 products, TF32, unless `TRITON_F32_DEFAULT` says otherwise; this sets it to 'ieee' before
@@ -23,37 +23,24 @@ import sys
 from pathlib import Path
 
 import numpy as np
-
 COHORT = "mamba-ssm"
 """The reference releases this tool runs against (tools/reference_releases.py), and the environment
 tools/check_tool_types.py checks it in."""
 
-FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "mamba2" / "ssd_mamba_ssm.npz"
-SEED = 2026
-CASES = {
-    # name: (batch, tokens, heads, head width, groups, state, chunk, dtype, packed documents)
-    # Three heads a group, a ragged last chunk, one row starting on a document, one carrying its
-    # initial state into its first: in bf16, and in fp32 at a smaller state.
-    "bf16": (2, 200, 6, 16, 2, 32, 64, "bfloat16", True),
-    "ragged-documents": (2, 100, 6, 16, 2, 16, 32, "float32", True),
-    # Whole chunks, one group, no documents.
-    "whole-chunks": (1, 128, 4, 32, 1, 32, 64, "float32", False),
-    # A state wider than one 128-wide product, as Falcon-H1's 256.
-    "wide-state-documents": (1, 48, 2, 16, 2, 256, 16, "float32", True),
-}
-
+FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "mamba2" / "ssd_mamba_ssm_seeded.npz"
 SEEDED_CASES = {
+    # name: (batch, tokens, heads, head width, groups, state, chunk, dtype, packed documents)
     "bf16": (2, 200, 24, 16, 8, 32, 64, "bfloat16", True),
     "ragged-documents": (2, 100, 24, 16, 8, 16, 32, "float32", True),
     "whole-chunks": (1, 128, 64, 32, 1, 32, 64, "float32", False),
     "wide-state-documents": (2, 48, 16, 16, 2, 256, 16, "float32", True),
 }
-"""The seeded recording's cases (`write_seeded`): `CASES`' with more heads (three a group where
-`CASES` has three, one group where it has one) and the wide state over two rows, where `CASES`' own
-did not resolve: `D`'s gradient is a head's one sum, and a few heads' per-head decays are each
-draw's shared factors, so the reference compared with itself needed 512 seeds or more on Dew's
-XLA path (`seeds_for`), mamba_ssm's own more than 512 for ragged-documents; these take 64 to 128 on that
-path (2026-10-21, on armada)."""
+"""The recording's cases (`write_seeded`): three heads a group over a ragged last chunk, one row starting on a
+document and one carrying its initial state into its first, in bf16 and, at a smaller state, in fp32; whole
+chunks of one group and no documents; and a state wider than one 128-wide product, as Falcon-H1's 256. Many
+heads each: `D`'s gradient is a head's one sum, and a few heads' per-head decays are each draw's shared
+factors, so with six heads the reference compared with itself needed 512 seeds or more (`seeds_for`), where
+these take 64 to 128."""
 
 
 def operands(rng, batch, tokens, heads, width, groups, state, cast, documents) -> dict[str, np.ndarray]:
@@ -119,10 +106,7 @@ def minimal_truth(minimal, arrays, chunk):
 
 
 def write_seeded(scan, minimal, version, revision):
-    """Indexed fresh-input/head/P/N draws with native mamba_ssm outputs and independent float64 truth.
-
-    PYTHONPATH=src:tests:tools JAX_PLATFORMS=cpu python tools/mamba_ssd_reference.py <checkout> --seeded
-    """
+    """Indexed fresh-input/head/P/N draws with native mamba_ssm outputs and independent float64 truth."""
     import jax
     import jax.numpy as jnp
     import torch
@@ -175,12 +159,11 @@ def write_seeded(scan, minimal, version, revision):
     stored["provenance"] = provenance(
         f"mamba_ssm {version}", revision, torch.cuda.get_device_name(),
         "PYTHONPATH=src:tests:tools JAX_PLATFORMS=cpu "
-        "python tools/mamba_ssd_reference.py <checkout> --seeded",
+        "python tools/mamba_ssd_reference.py <checkout>",
         truth="mamba_ssm.modules.ssd_minimal.ssd_minimal_discrete in torch float64, per padded document",
         cross_check="Dew XLA float64; assert_computes_the_oracle with its traced chain_roundings")
-    destination = FIXTURE.with_name("ssd_mamba_ssm_seeded.npz")
-    written = save(destination, stored, reference=f"mamba_ssm {version}", license="Apache-2.0")
-    print(f"wrote {destination.name}: {written} ({written.stat().st_size:,} bytes)", flush=True)
+    written = save(FIXTURE, stored, reference=f"mamba_ssm {version}", license="Apache-2.0")
+    print(f"wrote {FIXTURE.name}: {written} ({written.stat().st_size:,} bytes)", flush=True)
 
 
 def main() -> None:
@@ -190,39 +173,11 @@ def main() -> None:
 
     sys.path.insert(0, sys.argv[1])
     from mamba_ssm import __version__
+    from mamba_ssm.modules.ssd_minimal import ssd_minimal_discrete
     from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+    from reference_source import git_head
 
-    if sys.argv[2:] == ["--seeded"]:
-        from mamba_ssm.modules.ssd_minimal import ssd_minimal_discrete
-        from reference_source import git_head
-
-        write_seeded(mamba_chunk_scan_combined, ssd_minimal_discrete, __version__, git_head(sys.argv[1]))
-        return
-
-    rng = np.random.default_rng(SEED)
-    stored = {}
-    for name, (batch, tokens, heads, width, groups, state, chunk, dtype, documents) in CASES.items():
-        shape = (batch, tokens, heads, width, groups, state)
-        dtype = getattr(torch, dtype)
-        arrays = operands(rng, batch, tokens, heads, width, groups, state,
-                           lambda value, dtype=dtype: torch.tensor(value, dtype=dtype).float().numpy(),
-                           documents)
-        cuda = {key: torch.tensor(value, device="cuda") for key, value in arrays.items()}
-        narrow = {key: cuda[key].to(dtype).requires_grad_() for key in ("x", "B", "C")}
-        wide = {key: cuda[key].clone().requires_grad_() for key in ("dt", "A", "D", "h0")}
-        y, final = mamba_chunk_scan_combined(narrow["x"], wide["dt"], wide["A"], narrow["B"], narrow["C"],
-                                             chunk, D=wide["D"], initial_states=wide["h0"],
-                                             seq_idx=cuda.get("seq"), return_final_states=True)
-        inputs = (narrow["x"], wide["dt"], wide["A"], narrow["B"], narrow["C"], wide["D"], wide["h0"])
-        grads = torch.autograd.grad((y, final), inputs, (cuda["dy"].to(dtype), cuda["dfinal"]))
-        names = ("y", "final", "x", "dt", "A", "B", "C", "D", "h0")
-        found = dict(zip(names, (y, final, *grads), strict=True))
-        arrays.update({f"mamba.{key}": value.detach().float().cpu().numpy() for key, value in found.items()})
-        arrays.update(chunk=np.asarray(chunk, np.int32), dtype=np.asarray(str(dtype).removeprefix("torch.")))
-        stored.update({f"{name}.{key}": value for key, value in arrays.items()})
-    np.savez_compressed(FIXTURE, precision=np.asarray("ieee"), version=np.asarray(__version__),
-             device=np.asarray(torch.cuda.get_device_name()), **stored)
-    print(f"wrote {FIXTURE} from mamba_ssm {__version__} on {torch.cuda.get_device_name()}")
+    write_seeded(mamba_chunk_scan_combined, ssd_minimal_discrete, __version__, git_head(sys.argv[1]))
 
 
 if __name__ == "__main__":

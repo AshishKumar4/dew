@@ -148,7 +148,8 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
     layout = replace(default_layout(causal=True, one_question=True), labels=Labels(), max_len=256)
     objective = DecisionObjective(source, tokenizer=tokenizer, specials=Specials.of(tokenizer), layout=layout,
                                   head=LabelReadout(features=width, label_ids=(), dtype=dtype, count=3))
-    built = Decide(objective.model, objective.init(jax.random.key(0)), objective.stated, objective.tokenizer,
+    given = replace(objective.layout, shared_state=None)
+    built = Decide(objective.model, objective.init(jax.random.key(0)), given, objective.tokenizer,
                    objective.specials)
     questions = {name: Choice(f"Which {name}?", ["billing", "technical", "sales"])
                  for name in ("team", "queue", "owner")}
@@ -164,8 +165,8 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
         np.testing.assert_array_equal(answers[name].probabilities, stated[name].probabilities)
     served.save_pretrained(tmp_path / "release")
     reloaded = Decide.from_pretrained(tmp_path / "release")
-    assert reloaded.declared == objective.stated and reloaded.rows(request) == built.rows(request)
-    apart = Decide.of(replace(unstated, layout=replace(objective.stated, shared_state=1)))
+    assert reloaded.declared == given and reloaded.rows(request) == built.rows(request)
+    apart = Decide.of(replace(unstated, layout=replace(given, shared_state=1)))
     assert [len(row.questions) for row in apart.rows(request)[0]] == [1] * len(questions)
 
 
