@@ -80,8 +80,10 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, kind
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (pool[1]["shared"] > 0) == paged
     assert not apart or all(report["shared_again"] > report["shared"] for report in pool)
-    # A request of the first process's was drawn while the last's waited for its store's read (row 19762).
-    assert not apart or (pool[0]["beside"], pool[1]["held"]) == ([True], pool[1]["drawn"]["7"]["tokens"])
+    # While the last process waits for its store's read (rows 19762, 19768): the first's work.
+    assert not apart or [{name: report[name] for name in ("taken", "meanwhile", "refused", "heard")
+                          if name in report} for report in pool] == [
+        {"taken": True, "meanwhile": True, "refused": True}, {"heard": True}]
 
 
 @pytest.mark.distributed

@@ -600,6 +600,97 @@ def _is_spec(spec) -> bool:
     return spec is None or isinstance(spec, jax.sharding.PartitionSpec)
 
 
+REPLICAS = "replicas"
+"""The collection a caller of a loop's passes places its reads' parameters in as copies (`Replicas`,
+`dew.nn.backbones.loop_gathering`), beside the parameters, at their paths: what a read's tables are made of
+where it holds them (`dew.nn.attention_residuals.DepthAttention.read_parameters`)."""
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Replicas:
+    """A table a map over the rows' axes (`manual_map`) reads whole on every device, held as one copy a
+    device (`stack`, `[devices, *shape]`, its leading axis split over every automatic axis, `as_replicas`)
+    beside the table itself (`whole`), which a read outside a map takes (`whole_tables`). Each device's map
+    reads its own copy (`replica_operand`), so the map's transpose leaves each device's partial gradient in
+    that copy, no collective: a replicated operand's cotangent is summed over the map's axes at every map
+    (`jax.shard_map`'s transpose), a loop's read of it once a layer a pass (row 19614). The copies' sum,
+    the transpose of their broadcast where they were made (outside the loop, `device_copies`), reduces them
+    once."""
+
+    stack: jax.Array
+    whole: jax.Array
+
+
+def _replicas(leaf) -> bool:
+    return isinstance(leaf, Replicas)
+
+
+def as_replicas(x: jax.Array) -> jax.Array | Replicas:
+    """`x`, a table every device holds whole, as one copy a device of every automatic axis (`Replicas`,
+    `device_copies`); `x` itself where no automatic axis splits a map's rows (one device, or a map's own
+    body)."""
+    return Replicas(device_copies(x), x) if automatic_axes() else x
+
+
+def device_copies(x: jax.Array) -> jax.Array:
+    """`x`, a table every device holds whole, broadcast into a leading axis split over every automatic axis
+    (`Replicas.stack`): each device's copy made where it lies, no collective, and its transpose the sum of
+    the copies' partial gradients over those axes, taken once."""
+    axes = automatic_axes()
+    mesh = jax.sharding.get_abstract_mesh()
+    spec = jax.sharding.PartitionSpec(axes)
+    shape = (math.prod(mesh.shape[axis] for axis in axes), *x.shape)
+    explicit = frozenset(mesh.explicit_axes)
+    placed = (jax.sharding.NamedSharding(mesh, kept_axes(spec, explicit.__contains__))
+              if explicit & set(axes) else None)
+    stack = jax.lax.broadcast_in_dim(x, shape, tuple(range(1, len(shape))), out_sharding=placed)
+    return constrained(stack, spec)
+
+
+def over_replicas(fn: Callable[..., jax.Array], *tables) -> jax.Array | Replicas:
+    """`fn(*tables)`, where any of `tables` is held as copies (`Replicas`): `fn` of each device's copies
+    (their stacks' leading axis, `jax.vmap`, a table held whole read alike by each) beside `fn` of the tables
+    whole, so a table derived from a loop's replicated parameters (a read's stacked queries, its padded
+    bias, its keys' slots) is held as copies alike."""
+    held = tuple(map(_replicas, tables))
+    if not any(held):
+        return fn(*tables)
+    copies = jax.vmap(fn, in_axes=tuple(0 if each else None for each in held))(
+        *(table.stack if each else table for table, each in zip(tables, held, strict=True)))
+    return Replicas(copies, fn(*whole_tables(tables)))
+
+
+def held_as_copies(tree) -> bool:
+    """Whether any table of `tree` is held as one copy a device (`Replicas`): a read of it then runs on each
+    device's own rows with that device's copy (`replica_operand`), XLA's arithmetic among them."""
+    return any(map(_replicas, jax.tree.leaves(tree, is_leaf=_replicas)))
+
+
+def whole_tables[T](tree: T) -> T:
+    """`tree` with each table held as copies (`Replicas`) its whole table: what a read outside a map takes."""
+    return jax.tree.map(lambda leaf: leaf.whole if _replicas(leaf) else leaf, tree, is_leaf=_replicas)
+
+
+type SpecTree = jax.sharding.PartitionSpec | None | tuple[SpecTree, ...]
+"""A map's specs of one operand (`manual_map`): its spec, or each of its leaves' (a read's `ReadTables`)."""
+
+
+def replica_operand[T](operand: T) -> tuple[T, SpecTree, Callable[[T], T]]:
+    """A map's operand `operand` as the map takes it (`manual_map` over every automatic axis): each table
+    held as copies (`Replicas`) its stack, split over those axes, every other leaf whole; its specs; and
+    what the map's body reads of its shard of it, each device's own copy (its stack's one row there)."""
+    spec, whole = jax.sharding.PartitionSpec(automatic_axes()), jax.sharding.PartitionSpec()
+    taken = jax.tree.map(lambda leaf: leaf.stack if _replicas(leaf) else leaf, operand, is_leaf=_replicas)
+    specs = jax.tree.map(lambda leaf: spec if _replicas(leaf) else whole, operand, is_leaf=_replicas)
+
+    def own(local):
+        return jax.tree.map(lambda held, leaf: leaf[0] if _replicas(held) else leaf, operand, local,
+                            is_leaf=_replicas)
+
+    return taken, specs, own
+
+
 def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.sharding.PartitionSpec:
     """`spec` as a map holding `axes` manual takes the operand it places: its partitions over those axes
     (`kept_axes`) and its sums still to take over them alone (`reduced`, `unreduced`), as JAX's partially

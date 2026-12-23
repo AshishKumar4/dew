@@ -104,6 +104,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, with_rngs
+from ..sharding import over_replicas
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
@@ -492,9 +493,19 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
         # Every slot's key, as every source's bias below is padded to every slot.
         tables = site.read_parameters(loop_keys(module, reads))
         slots = list(reads.source_slots(span, layer, mid=mid))
-        if (bias := tables.bias) is not None:
-            tables = tables._replace(
-                bias=jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias))
+        if tables.bias is not None:
+            # Each slot's bias its source's, zeros at the slots this layer reads none of: a gather of its
+            # rows, placed as the bias is, its copies' stack's split among them (`sharding.over_replicas`),
+            # which a scatter into unplaced zeros could not take on an Explicit mesh.
+            held = np.zeros(count, bool)
+            held[slots] = True
+            source = np.zeros(count, np.int32)
+            source[slots] = np.arange(len(slots))
+
+            def padded(bias):
+                return jnp.where(held[None, :, None], bias[:, source], jnp.zeros((), bias.dtype))
+
+            tables = tables._replace(bias=over_replicas(padded, tables.bias))
         starts = np.zeros(count, np.float64)
         starts[slots] = site.anchored
         partial = jnp.asarray(float(mid or (layer - first) % reads.block_size > 0), wide)
