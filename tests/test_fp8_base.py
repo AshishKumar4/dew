@@ -12,12 +12,10 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from model_support import TINY_DECODER, stacked
 from process_support import fresh, keeping_picks
-from reference_error import as_given
 from test_stage_local import LORA_OPTIMIZER, assert_trains_as_unstaged, lora
 
 from dew.batch import FROZEN
 from dew.data.dataset import Loader
-from dew.interop.codecs import quantize_fp8_blocks
 from dew.lora import LoRA, unadapted
 from dew.nn.kernels.generation import device_generation, fp8_tensor_cores
 from dew.objectives.lm import LMObjective
@@ -124,29 +122,6 @@ def calls(model, variables, inputs):
     with nn.intercept_methods(capture), stacked(scanned=False):
         model.apply(variables, inputs)
     return seen
-
-
-def exactly(codes, scales) -> np.ndarray:
-    """What FP8 rows `codes` scaled a row by `scales` `[rows, 1]` stand for, in float64: each code times
-    its row's scale, unrounded."""
-    return np.asarray(codes).astype(np.float64) * np.asarray(scales).astype(np.float64)
-
-
-@as_given
-def exact_products(x, forward, forward_scale, dgrad, dgrad_scale, cotangent):
-    """The float64 products of the FP8 block cast's rows and the packed rows, each code times its scale
-    in float64, as the codes stand for them."""
-    def product(values, rows, row_scales):
-        codes, scales = quantize_fp8_blocks(np.asarray(values, np.float32), (1, values.shape[1]))
-        return exactly(codes, scales) @ exactly(rows, row_scales).T
-
-    return product(x, forward, forward_scale), product(cotangent, dgrad, dgrad_scale)
-
-
-def tangents(x, forward, forward_scale, dgrad, dgrad_scale, direction):
-    """Dew's frozen product in forward mode (`jax.jvp`): its value and its tangent along `direction`."""
-    return jax.jvp(lambda x: frozen_fp8_product(x, forward, forward_scale, dgrad, dgrad_scale), (x,),
-                   (direction,))
 
 
 @pytest.mark.parametrize("measured_on", [None, ELSEWHERE], ids=["here", "elsewhere"])

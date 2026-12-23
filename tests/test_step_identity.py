@@ -30,13 +30,6 @@ ROWS = Memory(tuple({"id": np.int32(index)} for index in range(8)))
 """Eight records a resumed function step reads."""
 
 
-@dataclasses.dataclass(frozen=True)
-class Scaled:
-    """A step as a run saved it, before it had `shift`."""
-
-    scale: int
-
-
 SHIFT = """import dataclasses
 
 

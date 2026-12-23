@@ -11,7 +11,6 @@ import numpy as np
 import optax
 import pytest
 from affine_run import dataset
-from block_support import model as kinded, wrapped
 from model_support import attending
 from reference_error import assert_as_exact, dew_path
 from test_chunk_adaptation import LENGTH, LEVEL, VOCAB, _replayed, decoder, drawn_variables
@@ -19,9 +18,7 @@ from test_chunk_adaptation import LENGTH, LEVEL, VOCAB, _replayed, decoder, draw
 from dew.batch import BLOCKS_FIELD, VALIDITY_FIELD
 from dew.inference.tasks import TextGeneration
 from dew.interop import Pretrained
-from dew.lora import LoRA
 from dew.nn.inputs import ModelInputs
-from dew.nn.mixers import AttentionMixer
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation, InContextDecoder
 from dew.sampling import Sampling
@@ -30,65 +27,11 @@ from dew.training import Checkpoints, Trainer
 
 ROWS = 2
 PROMPT = 5
-PAD = 7
-"""The padding id the padded case's objective names, which its draws hold among their real tokens."""
-PREFIX = 3
-MASK = np.ones((ROWS, LENGTH), bool)
-MASK[0, 3] = False
-MASK[1, :2] = False
-"""Every draw's real slots: a hole inside the first row's prompt, which no target crosses, and the second
-row's first two slots padding, as a padded prompt's are."""
-
-
-def plain(dtype):
-    """The test decoder (`test_chunk_adaptation.decoder`), one level on its final states."""
-    return decoder(LEVEL, dtype=dtype)
 
 
 def chained(dtype):
     """The test decoder with a chain of two levels."""
     return decoder((LEVEL, LEVEL), dtype=dtype)
-
-
-def adapted(dtype):
-    """The test decoder under a LoRA adapter on its queries, which its trunk computes under the adapter's
-    interceptor (`dew.lora`), its factors drawn with every other leaf."""
-    base = plain(jnp.float32)
-    model = LoRA(rank=2, modules=("q_proj",)).apply(
-        base, base.init(jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32)), key=0).model
-    return model.clone(dtype=dtype)
-
-
-def prefixed(dtype):
-    """A decoder whose attention reads a prefix run's blocks whole, its level on its final states, under a
-    multimodal wrapper, which holds it as a field under its own name (`block_support.wrapped`)."""
-    text = kinded(full_attention={"mixer": AttentionMixer(bidirectional_blocks=True)})
-    return wrapped(text.clone(continuum=LEVEL, dtype=dtype))
-
-
-CASES = {"one level": (plain, 3, None, None), "a chain": (chained, (2, 4), None, None),
-         "padding ids": (plain, 3, PAD, None), "an adapter": (adapted, 3, None, None),
-         "a prefix under a wrapper": (prefixed, 3, None, PREFIX)}
-"""Each decode case: its model at a dtype, its adaptation's window, its objective's padding id, and its
-prefix run."""
-
-
-def objective_of(case: str, dtype=jnp.float32) -> LMObjective:
-    """The case's objective over its model at `dtype`, its level stepped at rate 0.1."""
-    build, window, pad_id, prefix = CASES[case]
-    return LMObjective(build(dtype), LENGTH - 1, adaptation=ChunkAdaptation(window=window, rate=0.1),
-                       pad_id=pad_id, prefix=prefix)
-
-
-def drawn(seed: int, case: str):
-    """A seed's variables (`drawn_variables`) and token rows, real where `MASK` holds; the padded case's
-    rows hold its padding id among their real tokens, in the prompt and past it."""
-    model = objective_of(case).model
-    rng = np.random.default_rng([9066, seed])
-    tokens = rng.integers(0, VOCAB, (ROWS, LENGTH)).astype(np.int32)
-    if CASES[case][2] is not None:
-        tokens[:, [2, 8]] = PAD
-    return drawn_variables(seed, model, scale=0.5), tokens, MASK.copy()
 
 
 PHI3 = Path(__file__).parent / "fixtures" / "hf" / "phi3-tiny"

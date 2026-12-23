@@ -15,39 +15,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from interop_support import fixture_arrays
 from model_support import attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
-from dew.nn.gemma3n import AltUp, AltUpLayer
+from dew.nn.gemma3n import AltUp
 from dew.nn.mlp import GatedMLP
-
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "gemma3n"
-HIDDEN, COPIES = 32, 4
-ALTUP_SEEDS, PADDED_SEEDS = 128, 256
-
-
-def fixture() -> dict:
-    return fixture_arrays(FIXTURES / "blocks.npz")
-
-
-class Steps(nn.Module):
-    """Both AltUp steps in one call, so one init holds every leaf."""
-    spec: AltUp
-
-    def setup(self):
-        self.altup = AltUpLayer(spec=self.spec, emb_features=HIDDEN, name="altup")
-
-    def __call__(self, stream, activated, train: bool = False):
-        predictions = self.altup.predict(stream, train=train)
-        corrected = self.altup.correct(predictions, activated, train=train)
-        return predictions, corrected, self.altup.scale_corrected_output(
-            corrected[self.spec.active_idx])
-
-
-def steps(spec: AltUp, variables: dict, stream, activated, train: bool = False) -> tuple:
-    outputs = Steps(spec).apply(variables, stream, activated, train=train)
-    return tuple(np.asarray(output) for output in outputs)
 
 
 STEP_ROWS, STEP_LENGTH = 4, 32

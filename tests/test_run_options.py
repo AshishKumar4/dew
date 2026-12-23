@@ -260,5 +260,3 @@ def assert_every_option_witnessed(settings: type, witnessed: list[tuple[list[str
     saved_task = objectives[TASK_RUNS[settings.__name__][0][1]].saved_task
     assert not (saved_task is not None and issubclass(saved_task, ReleasedTask)) or any(
         exports for _, _, exports in witnessed), f"no run of {settings.__name__}'s exports"
-
-

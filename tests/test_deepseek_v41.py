@@ -34,7 +34,6 @@ from dew.nn.visibility import visible
 from dew.sampling import Sampling, Speculative, generate
 from tools.deepseek_v41_numerics import next_token_loss
 
-TRUTH = np.load(TINY / "reference_f64.npz")
 source = pytest.fixture(scope="module")(deepseek_v41_support.source)
 
 
@@ -406,5 +405,3 @@ def test_a_quantized_drafting_cache_drafts_what_dequantizing_in_the_own_basis_co
         module, variables, context, block, quantized))
     np.testing.assert_array_equal(np.asarray(decoded(variables, context, block)),
                                   np.asarray(own(variables, context, block)))
-
-

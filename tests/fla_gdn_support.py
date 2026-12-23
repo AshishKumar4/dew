@@ -221,13 +221,6 @@ def solve_inverse(kc, bc, gc):
     return jnp.linalg.inv(jnp.eye(kc.shape[-2], dtype=kc.dtype) + lower)
 
 
-def wy(kc, vc, bc, gc):
-    """The WY representation `(w, u, inverse)` of chunked keys, values, beta and cumulated decay
-    (`solve_inverse`'s), in whatever dtype they are given."""
-    inverse = solve_inverse(kc, bc, gc)
-    return inverse @ (kc * (bc * jnp.exp2(gc))[..., None]), inverse @ (vc * bc[..., None]), inverse
-
-
 def reference_o(q, k, v, h, g, *, scale: float, chunk: int = 64):
     """`fla_gdn.chunk_fwd_o`'s math in XLA, per chunk, for the tests: the same dtypes and casts, at fp32
     (`computed_at`)."""
