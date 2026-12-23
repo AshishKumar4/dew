@@ -615,7 +615,7 @@ class LabelReadout(_TypedHead):
         rows = self.param("rows", lambda key: drawn(jnp.take(table.rows(), ids.reshape(-1), axis=0)).reshape(
             *ids.shape, -1))
         bias = self.param("bias", lambda key: (
-            jnp.zeros(ids.shape, _wide(table.scored_matrix().dtype, self.dtype)) if table.bias is None
+            jnp.zeros(ids.shape, _wide(table.matrix.dtype, self.dtype)) if table.bias is None
             else drawn(jnp.take(table.bias, ids.reshape(-1)).reshape(ids.shape))))
         answers = table.states(answer_states(states, inputs))
         # In at least fp32 at the precision the tied table's reader takes its columns (`OutputTable.columns`'

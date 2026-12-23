@@ -28,7 +28,6 @@ from ..precision import (
     float32_dot_general,
     head_dot_general,
     head_product,
-    read_codes,
     rounds_to_bf16,
     scaled_logits,
 )
@@ -140,18 +139,14 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
     # fp32 logits whose product follows the compute dtype
     # (`dew.nn.precision.head_product`, the chunked loss's arithmetic).
     width = decoder.logits_width
-    scales = None
     if decoder.tie_embeddings:
-        # The table as the product contracts it: a table held as its rows' codes, the codes, widened where
-        # the product reads them (`read_codes`), each row's scale past it (`TokenEmbedding.contracted`,
-        # `_gains`).
-        table, scales = decoder.embed_tokens.contracted()
+        # The table as the product reads it: a table held as its rows' codes decoded there
+        # (`TokenEmbedding.contracted`).
+        table = decoder.embed_tokens.contracted()
         # The product's operands the model's compute dtype's, whatever the states arrive in (a loop's wide
         # final states), as the untied head's and the output table's (`head_table`) take them.
         compute = x.dtype if decoder.dtype is None else decoder.dtype
-        if scales is not None:
-            table = read_codes(table)
-        elif rounds_to_bf16(compute, decoder.precision):
+        if rounds_to_bf16(compute, decoder.precision):
             # The product's bf16 operand, through the step's copy where it holds one (`copies.read_narrow`).
             table = read_narrow(decoder.embed_tokens, 'embedding', table, jnp.bfloat16)
         logits = head_product('...d,vd->...v', x, table[:width], decoder.precision, compute=compute)
@@ -171,15 +166,8 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
                                   precision=head.precision)
     # The head's own dtype stands for the compute's where the model states none (a float64 truth's).
     computed, logits = logits.dtype, logits.astype(at_least_fp32(logits.dtype))
-    return scaled_logits(logits, _scored(_gains(decoder, scales), width),
+    return scaled_logits(logits, _scored(token_gains(decoder), width),
                          _scored(decoder.head_bias_value if decoder.head_bias else None, width)), computed
-
-
-def _gains(decoder: CausalTransformer, scales: jax.Array | None) -> jax.Array | None:
-    """Each token's factor on its logit past the head's product: nGPT's gain (`token_gains`), times, where a
-    tied table is held as its rows' codes, its row's scale (`scales`, `TokenEmbedding.contracted`)."""
-    gains = token_gains(decoder)
-    return gains if scales is None else scales if gains is None else gains * scales
 
 
 def _scored_alone(decoder: CausalTransformer) -> bool:
@@ -284,23 +272,23 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
     `logits_from_hidden`'s scale, bias, softcap, precision and compute dtype, a checkpoint's quantizer of its
     input, and `project_out` before it past an embedding's own width (`Projection`)."""
     width = decoder.logits_width
-    matrix, scales = (decoder.embed_tokens.contracted() if decoder.tie_embeddings
-                      else (decoder.applied_kernel("lm_head"), None))
+    matrix = (decoder.embed_tokens.contracted() if decoder.tie_embeddings
+              else decoder.applied_kernel("lm_head"))
     stored = matrix.shape[0 if decoder.tie_embeddings else 1]
     projection = None if decoder.embedding_features is None else Projection(
         decoder.applied_kernel("project_out"), decoder.precision, compute=decoder.dtype,
         input_quantizer=quantizer(decoder, decoder.project_out),
         path=projections.kernel_path(decoder.project_out))
-    narrowed = _narrowed(decoder) if scales is None else None
-    copy = None if narrowed is None or decoder.dtype is None else copied(*narrowed, matrix, decoder.dtype)
+    held = _narrowed(decoder)
+    copy = None if held is None or decoder.dtype is None else copied(*held, matrix, decoder.dtype)
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
                        decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
                        input_quantizer=(None if decoder.tie_embeddings
                                         else quantizer(decoder, decoder.lm_head)),
-                       scale=_scored(_gains(decoder, scales), width), projection=projection,
+                       scale=_scored(token_gains(decoder), width), projection=projection,
                        scored=None if width == stored else width, copy=copy,
-                       stored=narrowed is not None and is_stored(*narrowed, matrix))
+                       stored=held is not None and is_stored(*held, matrix))
 
 
 def _narrowed(decoder: CausalTransformer) -> tuple[nn.Module, str] | None:
