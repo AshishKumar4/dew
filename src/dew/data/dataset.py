@@ -51,7 +51,7 @@ from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws,
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
 from dew.data.tokens import column_dtype, concatenate_columns
-from dew.data.workers import WORKER_PROCESS_BYTES, worker_floor, worker_start
+from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
 
@@ -418,12 +418,6 @@ class Host:
         return worker_start()[0] if self.worker_start is None else self.worker_start
 
     @property
-    def floor(self) -> float:
-        """A loading worker's start here at the least: the start stated, else a fresh interpreter's import of
-        what a worker imports, which runs no main module (`worker_floor`)."""
-        return worker_floor() if self.worker_start is None else self.worker_start
-
-    @property
     def worker_held(self) -> int:
         """A loading worker's own bytes here, as stated or as this process's host measures them."""
         return worker_start()[1] if self.worker_bytes is None else self.worker_bytes
@@ -550,8 +544,7 @@ class Loading:
         the read, times the `batches` the run reads (its planned steps), over a worker's start there
         (`Host.started`), at most as many as the CPUs and the memory hold. A short run, one whose batches
         take no Python to speak of, or one whose length nothing states (None), which no measure shows they
-        pay for, reads in the process, weighed first against a worker's start at its least (`Host.floor`),
-        which runs no main module again as a worker's whole start does.
+        pay for, reads in the process. No sizing runs the main module again (`worker_start`).
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget
@@ -592,13 +585,9 @@ class Loading:
         budget = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
         read_buffer = min(self.read_buffer, budget // read)
         ahead = WORKER_BUFFER if self.worker_buffer is None else self.worker_buffer
-        # A run whose batches' Python no worker's start could pay for, at its least (`Host.floor`), reads in
-        # its process: its main module is never run again to time a worker's whole start (`Host.started`),
-        # which a script of no main guard runs as itself (the quickstart's script trained twice in it).
-        priced = batches is not None and bool(cpus) and python * batches >= host.floor
-        process = host.worker_held if priced else WORKER_PROCESS_BYTES
+        process = host.worker_held if batches is not None and cpus else WORKER_PROCESS_BYTES
         held = process + ahead * batch + read_buffer * read
-        workers = 0 if not priced else max(0, min(cpus, budget // held))
+        workers = 0 if batches is None else max(0, min(cpus, budget // held))
         if workers and batches is not None and (started := host.started) > 0:
             # W workers started one after another, then reading P seconds of Python a batch over B batches,
             # cost W + R / W starts where the run waits on them, R = B * P / start: least at the integer
