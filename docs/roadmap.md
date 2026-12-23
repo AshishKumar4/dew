@@ -31,7 +31,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
-- P2 findings. [17163, 17164]
+- P2 findings. [17163, 17164, 19665]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15464]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
@@ -99,3 +99,4 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545]
+- Other findings. [19664]
