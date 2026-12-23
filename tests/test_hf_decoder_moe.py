@@ -257,7 +257,7 @@ def test_an_mxfp4_gpt_oss_scanned_packed_is_its_unscanned_packed_load():
     import tempfile
 
     source = _mxfp4_gpt_oss(Path(tempfile.mkdtemp()))
-    scanned = plain = Pretrained.load(str(source), dtype="float32", packed_weights=True)
+    scanned = plain = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
     tokens = jax.random.randint(jax.random.key(0), (2, 8), 0, PACKED_CONFIG["vocab_size"])
 
     def loss(loaded):
@@ -283,7 +283,7 @@ def _packed_run(source: Path, directory: Path, steps: int):
     from dew.objectives.lm import LMObjective
     from dew.training import Trainer
 
-    loaded = Pretrained.load(str(source), dtype="float32", packed_weights=True)
+    loaded = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
     objective = LMObjective(loaded.model, seq_len=8, ema_decay=None, variables=loaded.variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}
             for index in range(16)]
