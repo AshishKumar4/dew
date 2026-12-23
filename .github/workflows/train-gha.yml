@@ -775,9 +775,9 @@ jobs:
       - name: Lay the kept programs where the shard's tests read them
         shell: bash
         run: |
-          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/held.json"; then
+          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/laid.json"; then
             rm -rf ~/.cache/dew/xla
-            echo '[]' > "$RUNNER_TEMP/held.json"
+            echo '[]' > "$RUNNER_TEMP/laid.json"
             echo "::warning::the programs kept for this CPU class could not be laid: the shard compiles its own"
           fi
       # As many bundles as end by the train's time, one a step: past the last a step takes none.

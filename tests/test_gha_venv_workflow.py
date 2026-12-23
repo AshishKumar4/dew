@@ -224,7 +224,8 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
     """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
     each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
-    not a red one's between them, a host's own readings nor a program a killed test left cut short; past
+    each bundle's own archive: not a red one's between them, though the packing before it was cut short (row
+    19754), a host's own readings nor a program a killed test left cut short; past
     their size they lose first what no shard has read or written for longest: a program an older train
     compiled and this one read outlives a later one nobody read."""
     compiled = load("compiled", "tools/armada")
@@ -233,9 +234,10 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
     as_jax_writes = zstandard.compress(program)
     leaving = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
     keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
-    red = {"red_cache": as_jax_writes}
-    [packing] = [step["run"] for step in leaving if step.get("id") == "pack"]
-    [uploaded] = [step["with"]["path"] for step in leaving if step.get("with", {}).get("overwrite")]
+    holding, packing = (step["run"] for step in leaving if step.get("id") in ("hold", "pack"))
+    [uploaded] = [step["with"] for step in leaving
+                  if step.get("with", {}).get("name", "").startswith("compiled-")]
+    assert "steps.pick.outputs.bundle" in uploaded["name"] and "overwrite" not in uploaded
     [joining] = [step["run"] for step in keeping["steps"] if " join " in step.get("run", "")]
 
     def ran(script: str, home: Path, **given: str) -> None:
@@ -264,16 +266,24 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         laid(work, {".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
                     "workflow-tools/compiled.py": (ROOT / "tools/armada/compiled.py").read_text()})
         (work / ".venv/bin/python").chmod(0o755)
-        compiled.lay(kept, shard, work / "held.json")
+        compiled.lay(kept, shard, work / "laid.json")
         read = shard / "python3.12/read-cache"
         assert zstandard.decompress(read.read_bytes()) == program
         os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
-        for bundle, (code, programs) in enumerate(((0, added[0]), (1, red), (0, added[1]))):
+        cut, red = ({f"{name}_cache": as_jax_writes} for name in ("cut", "red"))
+        for bundle, (code, programs) in enumerate(((0, added[0]), (None, cut), (1, red), (0, added[1]))):
+            ran(holding, work, BUNDLE=str(bundle))
             written(shard, **programs)
-            laid(work, {f"bundle-{bundle}/task.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
-            ran(packing, work, BUNDLE=str(bundle))
-        (tmp_path / f"left/{number}").mkdir(parents=True)
-        shutil.copy(uploaded.replace("${{ runner.temp }}", str(work)), tmp_path / f"left/{number}")
+            archive = Path(uploaded["path"].replace("${{ runner.temp }}", str(work)).replace(
+                "${{ steps.pick.outputs.bundle }}", str(bundle)))
+            if code is None:  # Green, and killed as it packs.
+                laid(work, {f"{archive.relative_to(work).with_suffix('.partial')}": "cut short"})
+            else:
+                laid(work, {f"bundle-{bundle}/task.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
+                ran(packing, work, BUNDLE=str(bundle))
+            assert archive.is_file() == (code == 0)
+            if code == 0:
+                shutil.copytree(archive.parent, tmp_path / f"left/{number}-{bundle}")
     whole = 4 * len(program) + len(b"form")
     ran(joining, tmp_path, KEPT_BYTES=str(whole))
     assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}

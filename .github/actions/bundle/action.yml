@@ -41,6 +41,14 @@ runs:
         BUNDLE: ${{ steps.pick.outputs.bundle }}
         GH_TOKEN: ${{ github.token }}
         NONCE: ${{ inputs.nonce }}
+    # What the runner's cache holds before the bundle's tests: what they add to it is the bundle's.
+    - id: hold
+      if: steps.take.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      run: python3 "$RUNNER_TEMP/workflow-tools/compiled.py" hold ~/.cache/dew/xla "$RUNNER_TEMP/held-$BUNDLE.json"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
     - if: steps.take.outcome == 'success'
       shell: bash
       run: python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" run "$BUNDLE" "$CLASS"
@@ -48,24 +56,25 @@ runs:
         BUNDLE: ${{ steps.pick.outputs.bundle }}
         CLASS: ${{ inputs.class }}
     # Before its verdicts, which may end the run (row 19713), in the seconds this takes: a bundle that cannot leave
-    # its programs costs the next train their compiling again, never this one its tests. One archive a runner, of
-    # all its green bundles so far, which gha-compiled.yml fetches.
+    # its programs costs the next train their compiling again, never this one its tests. One archive a green bundle,
+    # written once and never replaced, all of which gha-compiled.yml fetches and joins.
     - id: pack
-      if: steps.take.outcome == 'success'
+      if: steps.hold.outcome == 'success'
       continue-on-error: true
       shell: bash
       run: |
+        mkdir "$RUNNER_TEMP/programs-$BUNDLE"
         timeout 60 .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla \
-          "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/bundle-$BUNDLE"
+          "$RUNNER_TEMP/laid.json" "$RUNNER_TEMP/held-$BUNDLE.json" "$RUNNER_TEMP/programs-$BUNDLE/compiled.tar" \
+          "$RUNNER_TEMP/bundle-$BUNDLE"
       env:
         BUNDLE: ${{ steps.pick.outputs.bundle }}
     - if: steps.pack.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
-        name: compiled-${{ inputs.class }}-${{ inputs.sha }}-${{ inputs.runner }}
-        path: ${{ runner.temp }}/compiled.tar
-        overwrite: true
+        name: compiled-${{ inputs.class }}-${{ inputs.sha }}-${{ steps.pick.outputs.bundle }}
+        path: ${{ runner.temp }}/programs-${{ steps.pick.outputs.bundle }}/compiled.tar
         if-no-files-found: ignore
         compression-level: 1
         retention-days: 1
