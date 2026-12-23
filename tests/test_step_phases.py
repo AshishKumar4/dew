@@ -638,6 +638,7 @@ def test_phases_an_earlier_dew_staged_are_refused_before_their_read_moves(read_a
     from dew.data.plan import PlanChanged
 
     stream = unaligned(read_as, 1).train(DataPartition())
+    assert isinstance(stream, Checkpointable) and isinstance(stream, Closeable)
     expected = [_ids(batch) for batch in itertools.islice(unaligned(read_as, 1).train(DataPartition()), 3)]
     assert _ids(next(stream)) == expected[0]
     held = json.loads(stream.get_state())
@@ -668,6 +669,7 @@ def test_phases_an_earlier_plan_version_saved_are_refused_by_that_version():
     phase["position"] = base64.b64encode(json.dumps(own).encode()).decode()
     phase["identities"][0] += " as that version wrote it"
     stream = SAVED["step_phases_later"][0]().train(DataPartition())
+    assert isinstance(stream, Checkpointable) and isinstance(stream, Closeable)
     with contextlib.closing(stream), pytest.raises(PlanChanged) as refused:
         stream.set_state(json.dumps(saved).encode())
     assert refused.value.differs == ("version",)

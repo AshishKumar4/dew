@@ -3,7 +3,6 @@ first batch."""
 
 from pathlib import Path
 
-
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition

@@ -318,6 +318,8 @@ class Phased:
     steps: int
     tokens: tuple[int, ...]
     shares: int | None = None
+    stages: str | None = None
+    """The rule the run staged its phases by, None of a run an earlier Dew staged (`Global.stages`)."""
 
 
 def phased(held: Mapping[str, object]) -> Phased:
@@ -353,9 +355,10 @@ def phased(held: Mapping[str, object]) -> Phased:
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    shares = held.get("shares")
+    shares, stages = held.get("shares"), held.get("stages")
     return Phased(phase, ends, identities, own, encoded, steps, tokens,
-                  None if shares is None else integer(shares, "the saved count of shares"))
+                  None if shares is None else integer(shares, "the saved count of shares"),
+                  None if stages is None else text(stages, "the saved staging rule"))
 
 
 def shares_proven(position: bytes, count: int) -> bytes:

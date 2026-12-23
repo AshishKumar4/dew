@@ -40,6 +40,7 @@ def positions(name: str, loader: Callable[[], Loader], steps: int) -> dict[str, 
             with contextlib.closing(stream):
                 list(itertools.islice(stream, steps))
                 state = stream.get_state()
+                assert isinstance(state, bytes)
         if state not in held.values():
             held[f"{name}{ending}"] = state
     return held

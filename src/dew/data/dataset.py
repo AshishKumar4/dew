@@ -1601,15 +1601,6 @@ def phase_at(ends: Sequence[int | None], at: int) -> int:
     return next((index for index, end in enumerate(ends) if end is None or at < end), len(ends))
 
 
-def _left_behind(saved: bytes | None) -> _position.Global | None:
-    """The place `saved` states, the position a restart leaves behind; None where there is none, or where it
-    is of another plan version and holds less than this Dew reads (`_position.decode`)."""
-    try:
-        return None if saved is None else _position.decode(saved)
-    except _position.PlanChanged:
-        return None
-
-
 class PhasedStream(Cursored):
     """Reads one global order per phase (`GlobalReader`), switching at step or committed-token boundaries.
 
@@ -1926,7 +1917,7 @@ class PhasedStream(Cursored):
                 if not steps:
                     break
             return self.placed(records, saved)
-        place = _left_behind(saved)
+        place = None if saved is None else _position.decode(saved)
         if place is None:
             return self.get_state()
         phase, records = min(len(place.completed), len(self._ends)), place.records
@@ -1979,7 +1970,7 @@ class PhasedStream(Cursored):
         start; each phase before it past the shift an earlier restart opened it past, as the run's position
         `saved` states it, else as this run holds it, so each later phase continues what it trained."""
         phase = phase_at(self._ends, records)
-        place = _left_behind(saved)
+        place = None if saved is None else _position.decode(saved)
         held = self._shifts if place is None else place.shifted
         shifts = tuple(held.get(index, 0) for index in range(phase))
         opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
@@ -2289,8 +2280,8 @@ class StepPhases(Forwarding):
         own = place.position
         own_plan = None if own is None else _position.saved_plan(own)
         if own_plan is not None:  # Its version first, which its phases' identities are written under.
-            read_by(own_plan.get("version"))
-        staged_by(saved.get("stages"))
+            read_by(json_value(own_plan.get("version"), "the saved phase's plan version"))
+        staged_by(place.stages)
         identities = [saved_identity(held) for held in place.identities]
         held = self._held_ends(ends, steps, tokens)
         matched = (None if phase >= len(self._make) or ends != held[:phase]

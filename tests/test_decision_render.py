@@ -8,7 +8,6 @@ answer at its last token, and its state cut only where its segments say."""
 import json
 from pathlib import Path
 
-
 from dew.data.text import HFTokenizer, least_tokens
 
 _BLOCK = "\u2580"

@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import optax
 import pytest
-from decision_support import INTENT, TICKETS as EXAMPLES, decision_rows
+from decision_support import TICKETS as EXAMPLES, decision_rows
 from model_support import attending
 
 from dew.checkpoints import Checkpoints

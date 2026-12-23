@@ -1094,7 +1094,7 @@ def saved_identity(identity: str) -> str:
     return f"{order}{separator}{parts}"
 
 
-def read_by(version: object) -> int:
+def read_by(version: JSON) -> int:
     """The version a run or a position saved under `version` reads by, this Dew's, refused where it is another
     (`PLAN_VERSION`): what a run asks before its data compiles (`dew.config.RunConfig.compiled`) and a saved
     plan's comparison first (`Plan.check`), the one place a version is refused."""
@@ -1104,15 +1104,15 @@ def read_by(version: object) -> int:
     return PLAN_VERSION
 
 
-def staged_by(rule: object) -> None:
+def staged_by(rule: str | None) -> None:
     """Refuse a position of a run an earlier Dew staged, which names no rule its phases were staged by, or
     another than this Dew's (`dew._position.STAGES`), in every position it has saved since, whatever its plan
     version: that Dew began a stage only at a phase of other batch or device steps (row 15638), so the run
     neither steps nor pools its updates here as it did."""
     if rule != STAGES:
         raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only where "
-                                       "their batch or device steps changed, and this Dew begins one at every "
-                                       f"phase: {_RESUMED}")
+                                       "their batch or device steps changed, and this Dew begins one at "
+                                       f"every phase: {_RESUMED}")
 
 
 def streams_parquet(source: JSON) -> bool:
@@ -1276,7 +1276,7 @@ class Plan:
         (`Manifest.code`), the changed code and members returned. The code and machine that wrote a position
         are the checkpoint step's (`running_environment`), warned of where they changed
         (`environment_changes`)."""
-        read_by(saved.get("version"))
+        read_by(json_value(saved.get("version"), "the saved plan's version"))
         # Its rules first, and what else differs beside them, named together (`PlanChanged.differs`).
         rules = None
         try:
