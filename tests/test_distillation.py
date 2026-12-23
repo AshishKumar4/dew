@@ -1131,8 +1131,9 @@ def warming_student() -> LMObjective:
 def test_a_validation_scores_each_depth_it_names_and_reads_its_primary_one(scoring):
     """A validation reports the loss and perplexity of each pass count `val_passes` names and no other, each
     what a batch of that count (`LOOP_PASSES`) scores, and its own at `val_primary_pass`, with metrics or
-    without; a distillation scored as its student reads the student's; and the pass ahead that compiles it
-    reads the shapes alone."""
+    without, both off one forward of the student a depth, which its program traces once (row 19698: a
+    distillation scored whole ran the student in its loss's program and its metrics' each); a distillation
+    scored as its student reads the student's; and the pass ahead that compiles it reads the shapes alone."""
     objective, batch = scoring(), assistant_batch()
     distills = isinstance(objective, DistillationObjective)
     student = objective.student if distills else objective
@@ -1150,8 +1151,19 @@ def test_a_validation_scores_each_depth_it_names_and_reads_its_primary_one(scori
         given = {**batch, LOOP_PASSES: jnp.int32(passes)}
         return float(scoring.reduce_loss(scoring.validation_loss(variables, given, step)[0])[0])
 
-    alone, joint = scores(), scores(Perplexity())
+    traced, forward = [], LMObjective.token_scores
+
+    def counted(self, *args, **kwargs):
+        if self is student:
+            traced.append(self)
+        return forward(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(LMObjective, "token_scores", counted)
+        joint = scores(Perplexity())
+    alone = scores()
     named = {f"val/pass_{passes}/": passes for passes in student.val_passes}
+    assert len(traced) == 1 or not named, len(traced)
     assert {name for name in joint if "pass_" in name} == {
         f"{prefix}{metric}" for prefix in named for metric in ("loss", "perplexity")}
     for prefix, passes in {**named, "val/": student.val_primary_pass}.items():
