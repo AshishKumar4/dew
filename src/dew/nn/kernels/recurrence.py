@@ -913,7 +913,8 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
     return stepped(*_parted(operands))
 
 
-def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bool):
+def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool,
+                    outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
     (`_rime_staged`) or a program's shared memory holds its block of the state (`_held_whole`), else a
     launch a token (`_in_turn`)."""
@@ -1068,7 +1069,7 @@ def _rime_tag(operand: _Shaped | None) -> str | None:
 
 
 def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
-                      outputs: bool) -> StagedStep | None:
+                      outputs: bool) -> "StagedStep | None":
     """`rime.recurrence_step_staged`'s form of a `call` under `hooks`, the output in `dtype` (the tokens'
     where None): its operands' dtype tags and its attributes (`rows_dispatch.StagedStep`), which its emission
     and its planner's admission read alike. None where those state none of the call: several tokens of which
@@ -1118,7 +1119,7 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
 
 
 def _rime_staged(hooks: Hooks, call: _StagedCall | None, dtype, *, last: bool,
-                 outputs: bool) -> StagedStep | None:
+                 outputs: bool) -> "StagedStep | None":
     """`rime.recurrence_step_staged`'s form (`_rime_staged_form`) of a `call` where Rime's emitter admits it
     on the target GPU, else None: their one launch (`steps`), a decode token's with its conv or its gated
     norm (`step`)."""
@@ -1135,7 +1136,7 @@ def _rime_staged(hooks: Hooks, call: _StagedCall | None, dtype, *, last: bool,
     return form if planned else None
 
 
-def _rime_staged_local(hooks: Hooks, form: StagedStep, operands: Step, *, dtype, last: bool,
+def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype, last: bool,
                        outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launch of one shard's tokens through `rime.recurrence_step_staged` in its `form`
     (`_rime_staged`): the gates formed first in fp32 (`log_gates`), the decay base 2, then the conv, the l2
@@ -1202,7 +1203,7 @@ def _tokened(operands: Step) -> Step:
         and (operand := getattr(operands, field.name)) is not None})
 
 
-def _rime_staged_one(hooks: Hooks, form: StagedStep, operands: Step, *, dtype,
+def _rime_staged_one(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype,
                      outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`step`'s launch of one shard's token through `rime.recurrence_step_staged`, a call of that token alone
     (`_rime_staged_local`)."""
