@@ -562,6 +562,13 @@ def streaming_decoder(layout: Layout | None = None, checkpoints: Checkpoints | N
                    split=split, remat=remat)
 
 
+def one_planned(layout: Layout | None = None, checkpoints: Checkpoints | None = None) -> Trainer:
+    """`streaming_decoder` under one Adam (`STREAMING_ADAM`), its batch read whole and nothing recomputed, as
+    stated: a fit on devices short of its step refuses the one plan it holds, where one free to split and to
+    recompute searches its whole ladder at every layout it tries (tests/test_plan.py's to hold)."""
+    return streaming_decoder(layout, checkpoints, optimizer=STREAMING_ADAM, split=1, remat="none")
+
+
 def assumed_on_cpu(generation_name: str):
     """A block choosing as on `generation_name`'s devices (`generation.assumed`), its facts that part's, every
     kernel XLA's: the CPU running the run runs none of that part's own."""
@@ -587,7 +594,7 @@ def state_need() -> int:
     from dew.training.ahead import stand_in_gpus
 
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
-        roomy = streaming_decoder(optimizer=STREAMING_ADAM)
+        roomy = one_planned()
         roomy.place()
     return max(roomy.validation.device_bytes.values())
 
@@ -607,7 +614,7 @@ def refused_choice(limit: int):
     from dew.training.planning import PlanRefused
 
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(limit)):
-        refused = streaming_decoder(optimizer=STREAMING_ADAM)
+        refused = one_planned()
         with pytest.raises((PlanRefused, LayoutRefused)):
             refused.fit(streaming_data(), steps=1, log_every=100)
     choice = refused.layout_choice
@@ -630,7 +637,7 @@ def streaming_needs() -> tuple[int, int, int]:
     roomy_memory = 80 * 2 ** 30
     limit = allocator_limit(roomy_memory, DEW_SHARE)
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), roomy_memory):
-        roomy = streaming_decoder(optimizer=STREAMING_ADAM)
+        roomy = one_planned()
         roomy.fit(streaming_data(), steps=1, log_every=100)
     assert roomy.validation is not None
     (fitted,) = [probe for probe in roomy.plan["probes"] if probe["fits"]]
@@ -668,29 +675,28 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(streamed_only())):
         # The chosen run reads the steps the needs' fits traced; the given run, compared with it bit for
         # bit, traces its own.
-        chosen = streaming_decoder(optimizer=STREAMING_ADAM)
+        chosen = one_planned()
         trained = chosen.fit(streaming_data(), steps=3, log_every=100)
-        given = streaming_decoder(Layout(host=("variables",)))
+        given = streaming_decoder(Layout(host=("variables",)), split=1, remat="none")
         expected = given.fit(streaming_data(), steps=3, log_every=100)
         # A run that states the device layout, `Layout()` written out, keeps it, refused where its devices
         # do not hold it, never streamed in its place (row 9016: equal to the default, it was read as none
         # stated and streamed).
-        stated = streaming_decoder(Layout(), optimizer=STREAMING_ADAM)
+        stated = one_planned(Layout())
         with pytest.raises(PlanRefused):
             stated.fit(streaming_data(), steps=1, log_every=100)
         # Saved by a run stating the layout the chosen one took, which a resume reads off its checkpoint as it
         # reads a chosen one's (`streaming.resumed_layout`), without a second search of the devices' plans.
         path = str(tmp_path / "run")
-        streaming_decoder(Layout(host=("variables",)), checkpoints=Checkpoints(path),
-                          optimizer=STREAMING_ADAM).fit(streaming_data(), steps=1, checkpoint_every=1,
-                                                        log_every=100)
+        one_planned(Layout(host=("variables",)), Checkpoints(path)).fit(
+            streaming_data(), steps=1, checkpoint_every=1, log_every=100)
     # The one plan its devices hold: laid out as the streamed layout states, through its construction.
     assert chosen.layout_choice is not None and chosen.layout_choice.streams, chosen.layout_choice
     assert chosen.host_master and chosen.layout == given.layout, chosen.layout_choice
     assert not stated.host_master
     equal(trained.variables, expected.variables)
     # A restart on a roomy device still uses the saved layout and reads on from the saved batch.
-    resumed = streaming_decoder(checkpoints=Checkpoints(path), optimizer=STREAMING_ADAM)
+    resumed = one_planned(checkpoints=Checkpoints(path))
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
         continued = resumed.fit(streaming_data(), steps=3, log_every=100)
     assert resumed.host_master and resumed.layout_choice.resumed
