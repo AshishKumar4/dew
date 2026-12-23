@@ -1,6 +1,5 @@
 """The convolutional and embedding pieces the UNets and the DiT sandwich share."""
 
-import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection
@@ -23,7 +22,7 @@ from dew.nn.kernels.formats import CodedRows
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
-from .host_memory import fetched, host_added, on_host, rows_at
+from .host_memory import decoded_whole, fetched, host_added, on_host, rows_at
 from .norms import GroupNorm, RMSNorm
 from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
@@ -462,20 +461,25 @@ class TokenEmbedding(nn.Embed):
         """The table as a product over all its rows reads it (a tied head's, a soft lookup's), on the device:
         its parameter itself; or, a frozen table held as its rows' codes (`CodedRows`, row 19592: a tied head
         sliced the codes' holder as a table), its rows decoded where the product reads them
-        (`CodedRows.decoded`), so the product's operands, and the roundings of the logits and their
+        (`host_memory.decoded_whole`), so the product's operands, and the roundings of the logits and their
         cotangents, are the decoded table's (row 19623: its rows' scales applied past a bf16 product's
         rounding rounded them otherwise). One in host memory is brought to the device whole, as such a
         product reads every row."""
-        def read(held: jax.Array | np.ndarray) -> jax.Array:
-            # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
-            if not isinstance(held, jax.Array):
-                return jnp.asarray(held)
-            return fetched(held) if on_host(held) else held
-
         table = self.embedding
         if isinstance(table, CodedRows):
-            return dataclasses.replace(table, codes=read(table.codes), scales=read(table.scales)).decoded()
-        return read(table)
+            return decoded_whole(table)
+        # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
+        if not isinstance(table, jax.Array):
+            return jnp.asarray(table)
+        return fetched(table) if on_host(table) else table
+
+    def held(self) -> jax.Array | CodedRows:
+        """The table as a vocabulary head holds it (`decoder_head.head_table`): `contracted`'s, but a frozen
+        table held as its rows' codes kept so where it lies, which the head's reader decodes at the rows it
+        reads (`protocols.OutputTable`): a few labels' columns those rows alone, a host table's crossing
+        alone (`host_memory.rows_at`), a product over every row the whole table once (row 19631)."""
+        table = self.embedding
+        return table if isinstance(table, CodedRows) else self.contracted()
 
     @property
     def rows_dtype(self) -> jnp.dtype:

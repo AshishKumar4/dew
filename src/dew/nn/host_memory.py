@@ -132,6 +132,14 @@ def fetched_at(tree, index: Index | tuple[Index, ...], axis: int | tuple[int, ..
     return jax.tree.map(entry, tree)
 
 
+def decoded_whole(table: CodedRows) -> jax.Array:
+    """A table held as its rows' codes (`formats.CodedRows`) decoded whole in float32 on the device, as a
+    product over every row reads it (a tied head's, a soft lookup's): its codes and scales brought from host
+    memory where they lie there (`fetched`). A reader of some rows decodes those alone (`rows_at`)."""
+    return CodedRows(*(fetched(part) if on_host(part) else part for part in (table.codes, table.scales))
+                     ).decoded()
+
+
 def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
     table in device memory by a gather there; one in host memory by the host's own gather of those rows
