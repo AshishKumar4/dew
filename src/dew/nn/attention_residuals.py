@@ -1060,16 +1060,27 @@ def _shift_launches(values) -> bool:
             and all(jnp.dtype(leaf.dtype) != wide for leaf in jax.tree.leaves(values)))
 
 
-def _score_per_token_fixed(source: jax.Array, queries: jax.Array, at_over: jax.Array, *,
+def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_over: jax.Array, *,
                            eps: float, factor: jax.Array | None, wide) -> jax.Array:
     """Compute `[L, *lead]` fixed-source scores for one source `[*lead, D]` under per-token weights `at_over`
     using target-L2-derived token tiling (1x HBM read per fixed source, bounded `[tile, L, r]` intermediates,
-    ordinary matmul precision, no static `L * r` cap)."""
+    ordinary matmul precision, no static `L * r` cap). Its row map reads each device's own copy of `queries`
+    where the loop's passes hold them so (`sharding.Replicas`, `replica_operand`): the map's transpose leaves
+    each device's partial gradient in its copy, summed once a program, not at each fixed source's map (row
+    19779); every other read takes them whole."""
     from .kernels import mixed_sources
     from .precision import rms_statistics
-    from .sharding import automatic_axes, explicit_spec, manual_map, spec_partitions, typed_mesh
+    from .sharding import (
+        automatic_axes,
+        explicit_spec,
+        manual_map,
+        replica_operand,
+        spec_partitions,
+        typed_mesh,
+    )
 
-    sites, knots, width = queries.shape
+    whole = whole_tables(queries)
+    sites, knots, width = whole.shape
 
     def local_tiled(src_local: jax.Array, at_local: jax.Array, qs: jax.Array) -> jax.Array:
         lead = src_local.shape[:-1]
@@ -1103,7 +1114,7 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array, at_over: jax.A
 
     src_spec = explicit_spec(source)
     if src_spec is None:
-        return local_tiled(source, at_over, queries)
+        return local_tiled(source, at_over, whole)
     parts = spec_partitions(src_spec.spec, source.ndim)
     lead_parts, feat_part = parts[:-1], parts[-1]
     if feat_part is None:
@@ -1114,12 +1125,14 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array, at_over: jax.A
                       for axis, (entry, ext) in enumerate(zip(lead_parts, at_over.shape[:-1], strict=True))),
                     None)
                 out_spec = jax.sharding.PartitionSpec(None, *lead_parts)
+                taken, held, own = replica_operand(queries)
                 return manual_map(
-                    local_tiled,
-                    (src_spec.spec, at_spec, jax.sharding.PartitionSpec()),
+                    lambda src_local, at_local, copy: local_tiled(src_local, at_local, own(copy)),
+                    (src_spec.spec, at_spec, held),
                     out_spec,
-                )(source, at_over, queries)
-        return local_tiled(source, at_over, queries)
+                )(source, at_over, taken)
+        return local_tiled(source, at_over, whole)
+    queries = whole
     # Feature-sharded Explicit array: keep rank-preserving and tile along `L` so `dots_r` stays bounded.
     wide_src = source.astype(wide)
     inv = rms_statistics(wide_src, eps)[1][..., 0]
@@ -1154,7 +1167,10 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 
     if not fixed or tables.adapter_a is None or tables.adapter_b is None:
         return None
-    # Its tables whole (`sharding.whole_tables`): a precompute over every site's layer stack, no read's map.
+    # Its tables whole (`sharding.whole_tables`): a precompute over every site's layer stack, no read's map;
+    # its queries as the passes hold them beside, for its per-token weights' row maps
+    # (`_score_per_token_fixed`).
+    held = tables.queries
     tables = whole_tables(tables)
     leaf = _leaf(fixed[0])
     wide = at_least_fp32(leaf.dtype)
@@ -1185,9 +1201,10 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
         from .pass_rules import over_streams
 
         at_over = over_streams(at_w, leaf.ndim)
+        copies = over_replicas(lambda table: table.astype(wide), held)
 
         def score_of(source: jax.Array) -> jax.Array:
-            return _score_per_token_fixed(source, queries, at_over, eps=eps, factor=factor, wide=wide)
+            return _score_per_token_fixed(source, copies, at_over, eps=eps, factor=factor, wide=wide)
 
     return jnp.stack([score_of(source) for source in fixed], axis=-1)
 

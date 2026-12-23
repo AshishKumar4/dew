@@ -85,7 +85,7 @@ from dew.rl.env import (
 )
 from dew.rl.evaluation import episodes
 from dew.rl.replay import ReplayBuffer, Steps
-from dew.rl.simulator import DrivenSimulator, Simulator, simulator_rollout, simulator_start
+from dew.rl.simulator import DrivenSimulator, Simulator, branched, simulator_rollout, simulator_start
 
 if TYPE_CHECKING:
     from dew.state import TrainState
@@ -1348,12 +1348,12 @@ class DreamerRollout:
         """A cooldown branch's calls (`Rollout`'s `branch`), on copies of the rollout's environments and
         replay, after which the rollout stands as the run left it: its live state is donated to the steps
         that advance it, so the run's is copied aside first, at the replay's size again for the branch; a
-        begun `Simulator` keeps its own environments (`DrivenSimulator.branch`)."""
+        begun `Simulator` keeps its own environments (`dew.rl.simulator.branched`)."""
         kept = (None if self._live is None else jax.tree.map(jnp.copy, self._live), self._taken,
                 self._prefilled, self._restored, self._paced, self._recorded, self._ended)
         driven = self._driven if self._live is not None else None
         try:
-            with contextlib.nullcontext() if driven is None else driven.branch():
+            with contextlib.nullcontext() if driven is None else branched(driven):
                 yield
         finally:
             (self._live, self._taken, self._prefilled, self._restored, self._paced, self._recorded,

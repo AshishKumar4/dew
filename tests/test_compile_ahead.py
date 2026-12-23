@@ -142,6 +142,27 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
 
 
 
+def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for():
+    """A fit compiled ahead asking for a preview (`previewing_fit`) compiles its previews' sampling with its
+    evaluations' programs though the trainer compiling it holds no tracker, as a run's configuration compiles
+    one ahead (`RunConfig.compiled_ahead`), whose tracked run then draws them: more programs than the same
+    fit asking for none (row 19793: they compiled on the GPU at the run's first evaluation)."""
+    from dew.data.sources.memory import Memory
+    from dew.training.ahead import compile_ahead
+
+    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
+    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+
+    def programs(*, preview: bool) -> set[str]:
+        trainer = fine_tune(MeshSpec().build(gpus("sm80")), samples=PREVIEW)
+        assert trainer.tracker is None
+        fit = {**previewing_fit(validation), "preview": preview}
+        return set(compile_ahead(trainer, batch, fit=fit).starts)
+
+    previewed, plain = programs(preview=True), programs(preview=False)
+    assert previewed > plain, (sorted(previewed - plain), sorted(plain - previewed))
+
+
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
     """A custom VJP in the bf16 decoder must not prevent recognition during lowering.
 

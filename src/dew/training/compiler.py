@@ -18,7 +18,7 @@ import jax
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew._cache import untraced
+from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
 from dew.algebra.fusion import fit_analysis
@@ -162,9 +162,13 @@ def host_admitted() -> Iterator[None]:
         _HOST_ADMITTED.reset(token)
 
 
-def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool) -> None:
+def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool,
+                      under: Carried) -> None:
     """Share concrete batch admission between `Trainer.fit`, `Trainer.compile`, and returned compiled steps
-    without adding host reads to abstract compilation or duplicating host syncs inside `fit` (row 17832)."""
+    without adding host reads to abstract compilation or duplicating host syncs inside `fit` (row 17832).
+    Made under the trace states `under` holds (the compile's, `Stepping.admitting`), not the caller's: a
+    verdict on device rows is a program, which a caller's other layout rules, mesh or placing would
+    compile again."""
     from jax._src import core as jax_core
 
     if _HOST_ADMITTED.get() or has_device_steps:
@@ -172,7 +176,8 @@ def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_st
     if any(isinstance(leaf, (jax.ShapeDtypeStruct, jax_core.Tracer)) for leaf in jax.tree.leaves(batch)):
         objective.admit_shapes(batch)
         return
-    agreed("batch admission", lambda: objective.admit(batch))
+    with under():
+        agreed("batch admission", lambda: objective.admit(batch))
 
 
 def freshly_held(state: TrainState) -> TrainState:
@@ -454,7 +459,8 @@ class HostRun:
     def __call__(self, current, batch, sampled: bool = False):
         from dew.distributed.host import transfer
 
-        admit_batch(self.stepping.settings.objective, batch, has_device_steps=bool(self.stepping.device))
+        admit_batch(self.stepping.settings.objective, batch, has_device_steps=bool(self.stepping.device),
+                    under=self.stepping.admitting)
         cpu = self.stepping.settings.state_mesh
         with self.stepping.traced_on(cpu):
             batch = transfer(batch, batch_shardings(cpu, batch))
@@ -1536,7 +1542,8 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         def run(current, batch, sampled: bool = False):
             nonlocal returned
-            admit_batch(stepping.settings.objective, batch, has_device_steps=bool(stepping.device))
+            admit_batch(stepping.settings.objective, batch, has_device_steps=bool(stepping.device),
+                        under=stepping.admitting)
             # A restored window or one from another program may need a different layout.
             donor = None
             if current.inner is None and current.window_size is not returned:

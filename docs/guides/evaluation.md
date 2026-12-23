@@ -69,7 +69,7 @@ The built-in metrics reduce their batches as follows:
 - Paired image metrics and CLIP need as many generated rows as reference or prompt rows.
 - FID pools float64 counts, means and centered second moments for the generated and the real population, then computes one distance with unbiased covariances. It needs at least two rows in each population. Its state takes O(D²) memory however many batches it is fed, plus bounded workspace for batch features and the matrix square root. FID over a small population is not FID-50k.
 
-  With the default weights, the features and the distance reproduce pytorch-fid 0.3.0 on the weights it publishes. That includes its resize, which is bilinear to 299x299 without antialiasing, as its `F.interpolate(align_corners=False)` does. `tests/test_fid.py` checks the features to within 1e-4 absolute and the distance to within 1e-5 relative. So the values are comparable with pytorch-fid's. They are not comparable with clean-fid's, which resizes with antialiased bicubic, or with the TF1 TTUR code's.
+  With the default weights, the features and the distance reproduce pytorch-fid 0.3.0 on the weights it publishes. That includes its resize, which is bilinear to 299x299 without antialiasing, as its `F.interpolate(align_corners=False)` does. The features agree to 1e-4 absolute and the distance to 1e-5 relative, so the values are comparable with pytorch-fid's. They are not comparable with clean-fid's, which resizes with antialiased bicubic, or with the TF1 TTUR code's.
 
   On TPU the feature extractor puts an optimization barrier before each strided 2D convolution, because XLA's space-to-batch rewrite miscompiles that convolution at small per-device batches. The barrier adds no images to the batch, and CPU and GPU compile it away.
 
@@ -122,7 +122,23 @@ The trainer calls `Objective.preview` once per evaluation event, and only if you
 
 ## Inspecting parameters, gradients and updates
 
-`TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))` summarizes, at every hundredth window of the run's accumulation steps (the update that commits in it: every hundredth update, unless a rejected, non-finite step shifts the windows, after which a sampled window that commits nothing skips its sample), each parameter whose path a glob selects: the parameters the update applies to, the gradient the optimizer is handed (unscaled, before its own transforms such as clipping), the optimizer's update and the parameters' actual change, each by its mean, root mean square, largest magnitude, non-finite count and zero fraction, beside each tree's L2 norm and the update-to-weight ratio. The summaries are reduced inside the step, over the global arrays, and logged under `inspect/` with the next log, off the step loop. A run that inspects nothing compiles its step unchanged; one that does compiles a second, sampled step beside it, held to the same memory check. `Inspection(modules=("*Attention*", "*MLP*"))` also summarizes each call's output of the modules a glob of their class name or of their path as the log names it (`layers_3/*`, a layer by its place in the decoder, scanned or pipelined) selects, a language model's at its real tokens alone, one summary a layer in a scanned stack and one a microbatch in a pipelined one, logged as `inspect/activations/<module path>/<statistic>`, from the forward the loss trains, and `histogram=True` adds each summary's share of magnitudes in each decade. A recorded run names it with `--trainer.inspection.paths` and `--trainer.inspection.every`, or in its record (`TrainerConfig.inspection`); `dew inspect run.json` with that setting prints one sampled update of a saved run, from its latest checkpoint or its start, over the batch its first step takes, and writes nothing; and `dew.training.inspected(trainer, batch)` gives the same view of a loaded run on one batch. With `cotangents=True` (`Inspection(modules=("*MLP",), cotangents=True)`) the sampled step also logs the loss's cotangent at each watched output over the same positions, `inspect/cotangents/<module path>/<statistic>`: its mean, standard deviation, root mean square and non-finite and zero shares, summed over every call of the module in the step (each transition of a Flow-GRPO rollout), taken from a probe whose gradient is the cotangent's sufficient statistics, so no tensor of the output's size is kept and the update is the unwatched step's. A pipelined stack's layer reports one summary over its microbatches; an objective whose model calls drop the variables' extra collections is refused as the step traces.
+To see what a run does to its weights, pass an `Inspection`. This one looks at every parameter whose path matches `*attn*`, once every 100 updates:
+
+```python
+from dew.training import Inspection, TrainerAdvanced
+
+advanced = TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))
+```
+
+For each parameter it logs the weight, the gradient before clipping, the optimizer's update and the actual change, under `inspect/`. Each gets its mean, root mean square, largest magnitude, share of zeros and count of non-finite values, and the log also has each tree's L2 norm and the ratio of update to weight. The numbers are computed inside a second compiled step that runs only on the sampled updates, so the other steps run as before.
+
+| `Inspection` option | What it adds |
+|---|---|
+| `modules=("*Attention*", "layers_3/*")` | The same numbers for the outputs of modules matched by class name or path, under `inspect/activations/`. A language model's padding is left out. |
+| `cotangents=True` | The loss's gradient at each of those outputs, under `inspect/cotangents/`. An objective whose model calls drop extra variable collections refuses it. |
+| `histogram=True` | The share of magnitudes in each power of ten. |
+
+A recorded run sets `--trainer.inspection.paths` and `--trainer.inspection.every`. `dew inspect run.json` prints one sampled update of a saved run without changing it, and `dew.training.inspected(trainer, batch)` does the same for a run you have loaded.
 
 ## Trackers
 
@@ -157,7 +173,7 @@ The local JSON writes non-finite metric values as the strings `"NaN"`, `"+Inf"` 
 
 `TensorBoardTracker` writes scalars as scalar summaries and records as text summaries under `reporting/<type>`. Images become image summaries under `val/samples/<index>`, and a video clip becomes an animated GIF, which the image plugin shows. Representations become a histogram of their per-dimension spread. `TokenScores` has no summary form, so the tracker raises an error on it, as the W&B tracker does.
 
-Reporting has no background queue and never drops a report, so its I/O adds time to every log step. On an i9-12900K I measured one report of six scalars at 0.005 ms into a local journal, 0.033 ms into an event file and 0.26 ms into an MLflow file store, so a thousand reports cost 5 ms, 33 ms and 0.26 s. Over 10,000 steps of a small regression at `log_every=10`, the local and TensorBoard trackers stayed within the run-to-run spread of an untracked run. MLflow's run creation, batch logging and termination added 0.5 s to 6.2 s.
+Reporting has no background queue and never drops a report, so its I/O adds time to every log step. On an i9-12900K, a report of six scalars takes 0.005 ms into a local journal, 0.033 ms into an event file and 0.26 ms into an MLflow file store.
 
 ## Run records
 
@@ -225,12 +241,12 @@ print(min(trials, key=lambda trial: trial.value).overrides)
 
 ```text
 Experiment_Name: lm-rate/trial-0
-Local tracking: /tmp/dew-docs/docs_guides_evaluation.md/runs/sweep/lm-rate/trial-0/tracking
+Local tracking: /tmp/dew-evaluation/runs/sweep/lm-rate/trial-0/tracking
 Training CausalTransformer from step 0 to 10: 2,688 parameters, on 1 × cpu, batch 8, float32
 Trained 10 steps in 0:00:01: first step after 0.66 s, then 2072.9 step/s
 0.6% of the wall time in steps, final loss 0.2373
 Experiment_Name: lm-rate/trial-1
-Local tracking: /tmp/dew-docs/docs_guides_evaluation.md/runs/sweep/lm-rate/trial-1/tracking
+Local tracking: /tmp/dew-evaluation/runs/sweep/lm-rate/trial-1/tracking
 Training CausalTransformer from step 0 to 10: 2,688 parameters, on 1 × cpu, batch 8, float32
 Trained 10 steps in 0:00:01: first step after 0.68 s, then 2683.2 step/s
 0.4% of the wall time in steps, final loss 0.6440

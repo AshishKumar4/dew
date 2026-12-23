@@ -438,10 +438,14 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
                         str(tmp_path / "step.dew-aot")], env=environment, check=True)
         arms[arm] = json.loads((tmp_path / f"{arm}.json").read_text())
     ahead, resumed, plain = arms["ahead"], arms["resumed"], arms["plain"]
-    assert not ahead["compiled"], ahead["compiled"]
+    # The run handed its programs compiled ahead, and the one resuming it from its sixth step's save, compile
+    # nothing on the GPU, its previews' sampling none (row 19810).
+    assert not ahead["compiled"] and not resumed["compiled"], (ahead["compiled"], resumed["compiled"])
+    for run, drawn in ((ahead, [3, 6, 8]), (plain, [3, 6, 8]), (resumed, [8])):
+        # Each evaluation drew its preview and none failed.
+        assert run["failed"] == [] and run["drawn"] == drawn, (run["failed"], run["drawn"])
     for run in (ahead, plain):
-        # Each evaluation drew its preview, none failed, and the warm-up began past the first step's result.
-        assert run["failed"] == [] and run["drawn"] == [3, 6, 8], (run["failed"], run["drawn"])
+        # The warm-up began past the first step's result.
         assert run["timed"]["warm/begin_s"] >= run["timed"]["startup/result_seconds"], run["timed"]
     assert resumed["digest"] == ahead["digest"] and resumed["plan"] == ahead["plan"], (resumed, ahead)
     main = [threads.count("MainThread") for _, threads in plain["heard"]]

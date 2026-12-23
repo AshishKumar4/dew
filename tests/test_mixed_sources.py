@@ -205,6 +205,54 @@ def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_
                    copies=copies, axes=None if explicit else RESIDUAL)
 
 
+@pytest.mark.mesh(devices=2)
+def test_per_token_fixed_scores_sum_their_queries_copies_gradients_once_a_program():
+    """A read's fixed sources scored ahead under per-token weights (`batched_fixed_scores`), three of them,
+    their rows split over an Explicit data axis and its queries held as one copy a device
+    (`sharding.as_replicas`, as a loop's passes hold a read's tables): each source's row map reads its
+    device's own copy, so its gradient, the copies' sum, holds to the whole queries' within a float32 sum's
+    rounding and the program sums it over the devices once, where each source's map had summed the queries
+    whole (row 19779)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import between_devices
+
+    from dew.nn import attention_residuals
+    from dew.nn.sharding import as_replicas
+    from dew.telemetry.trace import collective
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    rng = np.random.default_rng(19779)
+    sites, rows, width, rank = 4, 3, 64, 2
+    queries = rng.normal(size=(sites, rows, width)).astype(np.float32) * 0.2
+    adapters = (rng.normal(size=(sites, rows, width, rank)).astype(np.float32) * 0.1,
+                rng.normal(size=(sites, rows, rank, width)).astype(np.float32) * 0.1)
+    sources = tuple(rng.normal(size=(2, 6, width)).astype(np.float32) for _ in range(3))
+    weights = rng.uniform(size=(2, 6, rows)).astype(np.float32)
+
+    def loss(held, sources, weights, *, copies: bool):
+        tables = attention_residuals.ReadTables(as_replicas(held) if copies else held, None, *map(
+            jnp.asarray, adapters))
+        scores = attention_residuals.batched_fixed_scores(tables, sources, weights, eps=1e-6, scaled=True)
+        return jnp.sum(jnp.sin(scores))
+
+    def rowed(x):
+        return jax.device_put(x, NamedSharding(mesh, PartitionSpec("data")))
+
+    with jax.set_mesh(mesh):
+        arguments = (jnp.asarray(queries), tuple(map(rowed, sources)), rowed(weights))
+        pulled = jax.jit(jax.grad(functools.partial(loss, copies=True)))
+        compiled = pulled.lower(*arguments).compile()
+        got = compiled(*arguments)
+        whole = jax.jit(jax.grad(functools.partial(loss, copies=False)))(*arguments)
+    assert_rows_near(np.asarray(got).reshape(-1, width), np.asarray(whole).reshape(-1, width),
+                     "the queries' copies' gradient", scaled=2e-5)
+    # Each moved operand of the queries' shape, an all-reduce combining several counted at each.
+    summed = [op.op for op in between_devices(compiled) if not op.op.endswith("-done")
+              and {collective(op.op), *map(collective, op.fused)} & {"all-reduce", "reduce-scatter"}
+              for shape in op.shapes if tuple(shape) == queries.shape]
+    assert len(summed) == 1, summed
+
+
 WEIGHED = {
     "every row's weights, one row walk": {"kind": "anchored", "shared": True, "lead": (9,), "valid": True},
     "every row's weights, a partial offset shifting its stream": {

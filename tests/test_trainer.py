@@ -100,6 +100,29 @@ class Warming(Features):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
+def test_a_preview_reading_its_batch_on_the_host_is_handed_each_evaluations_live_batch_alone():
+    """An objective whose `preview` reads its batch's values on the host is called on each evaluation's live
+    first batch alone: the evaluation's warm-up, which compiles its programs beside training over the
+    batches' shapes, asks the shape-only hook (`Objective.preview_programs`), never the public `preview`,
+    which crashed reading a shape's values and failed the warm (row 19796)."""
+    read = []
+
+    class HostPreview(Regression):
+        def preview(self, params, batch, step, *, scored=None):
+            values = np.asarray(batch["x"], np.float32)
+            read.append(values.shape)
+            return values
+
+    tracker = RecordingTracker()
+    trainer = make_trainer(objective=HostPreview(), tracker=tracker)
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, preview=True)
+    assert not tracker.failed(), tracker.failed()
+    first = np.asarray(next(Counting())["x"], np.float32)
+    drawn = [(step, value) for step, value in tracker.artifacts if isinstance(value, np.ndarray)]
+    assert {step for step, _ in drawn} == {2, 4} and read == [first.shape] * len(drawn), (drawn, read)
+    assert all(np.array_equal(value, first) for _, value in drawn)
+
+
 @pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
                          ids=["tuned", "tuned landing short", "warmed"])
 def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):

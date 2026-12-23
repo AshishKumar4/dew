@@ -674,18 +674,17 @@ class SavedRun:
         """How `step_held`, the step's stored leaves (`Checkpoints.stored`), holds the model's leaves an
         earlier Dew wrote otherwise (`checkpoints._legacy.migration`) and, for each leaf it holds more rows
         of, its path in the step and the model's shape of it: the model drawn as shapes
-        (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
+        (`interop.drawn.declared`) only for a step holding such a leaf (`holds_legacy`); none else."""
         from dew.checkpoints._legacy import Migration, holds_legacy, migrated_paths, migration
         from dew.checkpoints._packed import _names
-        from dew.interop.drawn import initialized
+        from dew.interop.drawn import declared
 
         stored = step_held["variables"]
         held = self.objective.model_tree(stored)
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
         model = saved_model(self.record, None).build()
-        # Its key drawn inside the shapes' trace: a load reading metadata runs nothing on a device.
-        shapes = jax.eval_shape(lambda: initialized(model, jax.random.key(0)))
+        shapes = declared(model)
         found = migration(shapes, held)
         if not found.rows:
             # Renames and drops alone: no leaf it holds more rows of to find in the step.

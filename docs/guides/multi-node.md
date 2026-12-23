@@ -199,7 +199,7 @@ A call runs the all-to-all when `tensor` times `sequence` divides its number of 
 
 A call with no mask does the same work either way, so it uses the exchange that sends fewer bytes. Count bytes per device in units of sequence length times head width times (N-1)/N. With H query heads and K key heads per tensor shard, the all-to-all sends 2(H + K')/N, where K' is K repeated as far as the split needs, and the gather sends 2K. At H=32, K=8, N=2 that is 40 against 16, so unmasked grouped-query attention uses the gather. Joint text-and-image attention over an odd length, cross attention to a 77-token context, and head counts the split does not divide all use the gather too. The rule is in `dew.nn.attention_parallel.sequence_parallel_attention`.
 
-The table gives the time, in milliseconds, of the forward and backward pass of one attention call with 16 query heads, 8 key heads and head width 128, in bf16, split two ways. I measured it on one host with 4x RTX 3090 (NV4 pair + PHB pair, cross-socket). Each pair's columns come from one run, and its one-GPU column ran on the pair's first GPU.
+This table gives the milliseconds of one attention call's forward and backward pass, with 16 query heads, 8 key heads and head width 128, in bf16, split over two RTX 3090s. Each pair's one-GPU column ran on the pair's first GPU.
 
 | Causal, tokens | NVLink pair: one GPU | NVLink pair: all-to-all | PCIe pair: one GPU | PCIe pair: all-to-all | PCIe pair: gather |
 |---|---|---|---|---|---|
@@ -208,20 +208,9 @@ The table gives the time, in milliseconds, of the forward and backward pass of o
 | 32,768 | 245.9 | 130.4 | 244.3 | 150.1 | 350.1 |
 | 65,536 | | 503.0 | | 541.8 | 1302.4 |
 
-With Rigel's attention (4 key heads of width 64), the gather took 2.4 to 3.9 times as long as the all-to-all on the PCIe pair over the same lengths. Without a mask, the two exchanges came within 17% of each other at 4,096 to 32,768 tokens on the NVLink pair. The byte count picked the faster one in ten of twelve shapes, and where it picked the slower one, that one was at most 6% slower.
+Without a mask the two exchanges came within 17% of each other at 4,096 to 32,768 tokens. A ring exchange, which passes key and value blocks around the devices, was slower than the all-to-all at every length on both pairs, so Dew does not have one.
 
-I also timed two other designs against the all-to-all on the same pairs, and Dew ships neither. A zigzag ring passes key and value blocks around the devices while each device attends its queries to the block it holds; I timed it on cuDNN with the kernels an exact ring would run. Two head groups cut the all-to-all in two, so that one group's exchange can run while the other group's kernel computes. Each time below is relative to the all-to-all's, for the causal call in the table above.
-
-| Tokens | Ring, NVLink pair | Ring, PCIe pair | Two head groups, NVLink pair | Two head groups, PCIe pair |
-|---|---|---|---|---|
-| 8,192 | 1.46 | 1.79 | 0.95 | 0.84 |
-| 16,384 | 1.20 | 1.45 | 0.98 | 0.90 |
-| 32,768 | 1.11 | 1.32 | 1.09 | 0.97 |
-| 65,536 | 1.04 | 1.17 | 1.00 | 0.98 |
-
-With Rigel's attention, the ring took 1.02 to 1.79 times as long, and two head groups 0.91 to 1.10 times; four head groups did no better than two. So the ring was slower at every length. The head groups saved up to 16% on the PCIe pair at lengths that one GPU can also train, and at 32,768 and 65,536 tokens they ranged from 3% faster to 9% slower.
-
-Keep the sequence axis on the fastest links, because both exchanges run once per attention layer in the forward and the backward pass, and again when the layer is recomputed. On the 3090s, an all-to-all of 64 MiB per device moved 19.5 GB/s per device over the NVLink pair and 6.3 GB/s across the sockets, and NCCL runs the PCIe pair through host memory, the same way it runs the sockets. On the PCIe pair, a 32,768-token Qwen3-0.6B-shaped training step split two ways took 7.6 s, and 1.25 s of that was all-to-all that no computation overlapped. `MeshSpec.build` puts the `sequence` axis last, on neighbouring devices, and `replicas` keeps it inside a granule.
+Keep the sequence axis on the fastest links, because both exchanges run once per attention layer in the forward and the backward pass, and again when the layer is recomputed. On the 3090s, an all-to-all of 64 MiB per device moved 19.5 GB/s per device over NVLink and 6.3 GB/s across the sockets. `MeshSpec.build` puts the `sequence` axis last, on neighbouring devices, and `replicas` keeps it inside a granule.
 
 ## Single-machine rehearsal
 
@@ -262,14 +251,8 @@ On a GPU run, the tests marked `mesh(devices=2)` take one GPU per process.
 
 `tools/layout_parity.py` runs every layout of every model family against one device, in one process or under `dew launch`. It holds the first step's loss and each gradient leaf to the one-device reference by check 1 over the model's `--seeds N` draws of its batch (`--seeds 0` runs each layout once), the step computed in float64 the truth, every arm drawing and starting from the reference's own values, and it compares the devices' FLOPs with one device's FLOPs split evenly. A layout that Dew refuses by design, such as a stage axis over a DiT, raises `dew.mesh.LayoutRefused` with the reason and a layout that does run. The tool lists those rows separately, and it exits nonzero on a mismatch, an inconclusive judgment, repeated work or another error. With `--seeds N`, `--prepare` computes each model's one-device reference and float64 anchor on every draw into a `--references` directory in a one-device job, so a later check-1 run of the layouts on every device does not compute them itself.
 
-## Tested configurations
+## What has been tested
 
-These checks passed:
+`dew launch` has run pools of four processes on one host with four RTX 3090s, one GPU each, with NCCL on its socket transport and separate working directories, home directories and caches. In those pools every layout of the dense, MoE, Mamba-2 hybrid and DiT models matched one device, or was refused with the reason. CPU pools cover hybrid sharding and sequences split across processes on every change, and the splash kernel's exchange has run on one TPU v6e chip.
 
-- On one host with four RTX 3090 GPUs (PCIe 3.0), `dew launch` ran pools of four processes with one GPU each, NCCL on its socket transport, and a working directory, `HOME`, `HF_HOME` and compilation cache per process. In those pools `tools/layout_parity.py` ran every layout of the dense, MoE (8 and 128 experts), Mamba-2 hybrid and DiT models, and each layout came within its floor or was refused with its reason. The pool tests of `tests/test_distribution.py` passed as well.
-- Real process pools launched by `dew launch`: four processes of two CPU devices for `MeshSpec(fsdp=2, replicas=2)`, and two of four for `MeshSpec(fsdp=2, sequence=2, replicas=2)`, each matching one process of plain fsdp over eight devices.
-- `hybrid_devices` against stand-in devices for topologies this machine lacks: hosts as granules, and two slices of two hosts each.
-- Both exchanges against whole-sequence attention, forward and backward, on the simulated eight-device mesh. The compiled trainer step showed which exchange each mesh ran. The cases included heads split over tensor and sequence at once, four sequence shards over two key heads, packed masks, biases, sinks and the pipeline's stage axis.
-- On one TPU v6e chip, [`tools/qualify_sequence_exchange.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/qualify_sequence_exchange.py) ran the all-to-all exchange's `shard_map` around the Mosaic splash kernel, forward and backward, in fp32 and bf16, and its output and gradients equal whole-sequence splash exactly. One chip has only one sequence shard, so this proves the lowering but not the exchange across chips.
-
-Dew has not been run on two physical nodes. To measure throughput and memory for the sequence exchanges, you need at least one host with eight accelerators (a TPU v5e-8 or v6e-8 slice, or eight GPUs on NVLink); for hybrid sharding with `replicas`, you need two such hosts or a two-slice TPU run. Network failures, NCCL or DCN collective tuning, shared checkpoint storage across nodes and cluster preemption are untested. So on your first multi-node run, compare the losses with a single-node run of the same global batch for a few hundred steps before you train for real.
+Dew has not run on two physical nodes, so network failures, shared checkpoint storage across nodes and preemption are untested there. On your first multi-node run, compare the losses with a single-node run of the same global batch for a few hundred steps before you train for real.

@@ -381,6 +381,16 @@ class Transport[Allocated, Opened](abc.ABC):
     of one row: `gathered.Ring`, its threads' cp.async copies; a ring family's producer, or a consumer that
     feeds its rings; mma.sync's one warpgroup beside its pipeline, `mosaic_sm80._Gathered`)."""
 
+    gathering_consumers: int | None = None
+    """The most consumers a gathered walk's copies take a step's rows by (`gathers_for`): mma.sync's one, its
+    warpgroup's cp.async copies a consumer's rows (`mosaic_sm80._Gathered`); None where any count's do."""
+
+    def gathers_for(self, consumers: int) -> bool:
+        """Whether a walk of `consumers` gathers a step's rows from a table (`gathers_rows`, within
+        `gathering_consumers`): the one statement `streams`' `gathered` and a derivation's pages read."""
+        most = self.gathering_consumers
+        return self.gathers_rows and (most is None or consumers <= most)
+
     bounds_entries: bool = False
     """Whether its gathered rings read a step's table entries within the table (`rings.Rows.window`, an entry
     past it read at its last, each entry's run its quotient by its slots, `rings.Rows.slots`): tcgen05's load

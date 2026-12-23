@@ -380,7 +380,7 @@ def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None
     once, where the served leaf lies, compiled through Dew's compile point."""
     from dew.nn.kernels import options
 
-    return options.program(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
+    return options.answering(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
 
 
 def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:

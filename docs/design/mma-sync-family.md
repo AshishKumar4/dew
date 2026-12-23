@@ -85,7 +85,7 @@ fork.
    - This round measures, at one head and one JAX, the wgmma fixed-depth forward on
      `emit_pipeline_warp_specialized` in START/STEADY/STOP mode against `RingFamily.persist`. Arms: H100,
      route rows, time and peak.
-   - Measured (M-FS-94b, GH200, 128x256x64 at four stages, two consumers, three alternating rounds): the two
+   - Measured (GH200, 128x256x64 at four stages, two consumers, three alternating rounds): the two
      forms tie wherever both ran (2048x4096x4096 0.998, 8192x4096x4096 and 16384x2048x2048 1.000). The
      comparison arm (`WgmmaPipelined`, toolkit/theme-k01-16) pipelined one tile axis by its own construction
      (its `persist` refused `len(tiles) != 1`), so the two-axis launch (4096x4096x14336) ran on the ring
@@ -94,7 +94,7 @@ fork.
 4. **mma.sync streaming across tiles.** Each mma.sync tile's walk drains. The alternative was one
    flattened `emit_pipeline` over (tile, step), carrying the accumulator in `init_carry`,
    storing and resetting it at tile boundaries while JAX prefetches across them (:320-323, :416-427,
-   :502-529). Measured, the per-tile form leaves it nothing to recover against Triton (M-FS-95, an A100):
+   :502-529). Measured, the per-tile form leaves it nothing to recover against Triton (an A100):
    every grouped GEMM row within 1.05x of it (the slowest, a 128-group MoE forward, about 1.05x), five
    of eight ahead (input gradients 0.83-0.86x, an 8-group MoE forward 0.46x). A recurrence walk over two
    and four packed documents took 1.846 and 1.890 ms against 2.032 whole: workload timings, each its own
@@ -199,19 +199,19 @@ miss is corrected as a rule from facts (kernel-templates.md §7).
 
 ### Native evidence by device
 
-**A100 (sm80).** M-FS-95 timed the Mosaic and Triton routes on an A100-SXM4-40GB at `65a20edcf`: dense
+**A100 (sm80).** The Mosaic and Triton routes were timed on an A100-SXM4-40GB at `65a20edcf`: dense
 4096×4096×4096 and 8192×2048×6144, and grouped 4096×2048×768 (8 groups) and 16384×2048×768
 (128 groups). Each ran forward and input gradient, three alternating timing rounds. Ratios in §3.4
 are device times; this job ran neither a kernel-gradient comparison nor an accuracy check. The fork's
-collective cp.async pipeline passed 56/56 native cells in M-FS-71b. Separately, the A100 main tier
-at `84005303e` passed the GEMM GPU tests (`MAINGPU-84005303e-PART9of14@a100`). Neither a timing nor a
+collective cp.async pipeline passed 56/56 native cells. Separately, the A100 main tier
+at `84005303e` passed the GEMM GPU tests. Neither a timing nor a
 peak measurement substitutes for those numerical gates.
 
-Only M-FS-103 (`419fd4c6cc`) measured **per-arm peak device bytes** for these four shapes and two
+One run (`419fd4c6cc`) measured **per-arm peak device bytes** for these four shapes and two
 directions. Its 16 readings make eight Mosaic/Triton pairs. Seven pairs tied. For the 8-group
 forward, Mosaic used 81,789,184 B and Triton 75,497,472 B: exactly 6 MiB more. The allocator peak
-does not identify the allocation responsible. Discard the `peak_bytes` field in M-FS-95: the
-high-water mark includes earlier arms. M-FS-103 used `tools/peak_memory.measured` with the same
+does not identify the allocation responsible. The timing run's `peak_bytes` are not
+comparable, as its high-water mark includes earlier arms. The peak run used `tools/peak_memory.measured` with the same
 allocator settings on both arms: one fresh process warms the compilation cache for each row, another
 loads and executes only that row. If the measured process compiled, the runner refuses its peak.
 

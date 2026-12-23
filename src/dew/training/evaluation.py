@@ -417,7 +417,7 @@ class _LossSums:
         if self._total is None:
             return None
         with jax.set_mesh(mesh):
-            return objective._validation_reduction(self._total)
+            return objective.program('reduction', objective.reduce_loss)(self._total)
 
 
 @program
@@ -440,8 +440,15 @@ class _Accumulators:
         held = self._held.get(metric.name)
         self._held[metric.name] = contribution if held is None else metric.merge(held, contribution)
 
-    def finalize[S](self, metric: Metric[S]) -> float:
-        return float(metric.finalize(self._held[metric.name]))
+    def finalize[S](self, metric: Metric[S]) -> float | None:
+        """`metric`'s value over what it accumulated; None where it accumulated nothing, a pass reported
+        without artifacts (its loss alone, `dew.objectives.passes.PassReports`)."""
+        held = self._held.get(metric.name)
+        return None if held is None else float(metric.finalize(held))
+
+
+type _PassTotals = dict[int, tuple[_Accumulators, _LossSums]]
+"""A split's metrics and loss sums of each pass by its depth (`PassReports.by_depth`)."""
 
 
 def _agree_configuration(
@@ -552,8 +559,8 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     new signature before first dispatch."""
     summaries = _Accumulators()
     loss_sums = _LossSums()
-    # Each pass's explicit depth, metrics and loss where the objective reports its passes.
-    passes: list[tuple[int, _Accumulators, _LossSums]] = []
+    # Each pass's metrics and loss by its depth, where the objective reports its passes.
+    passes: _PassTotals = {}
     scores: dict[str, float] = {}
     previews: tuple[Artifact, ...] = ()
     last = None
@@ -614,9 +621,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                                              passes=passes)
                     if evaluating:
                         produced = _merged(produced, batch, held, scored, mesh=mesh, metrics=metrics,
-                                           written=written,
-                                           summaries=summaries, root=root,
-                                           passes=tuple(held for _, held, _ in passes))
+                                           written=written, summaries=summaries, root=root, passes=passes)
             if scored == 0 and preview_enabled:
                 previews = _previewed(objective, variables, batch, context, preview_key=preview_key,
                                       scored=produced, root=root)
@@ -635,15 +640,15 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             sum(counts[1] for counts in pooled), sum(counts[2] for counts in pooled)]
         if scored and warm:
             # The reduction compiles here; a part of the split's loss is no score to check.
-            for sums in (loss_sums, *(sums for _, _, sums in passes)):
+            for sums in (loss_sums, *(sums for _, sums in passes.values())):
                 sums.reduced(objective, mesh)
         elif scored:
             scores = _finalized(metrics, summaries, split=split, root=root)
             loss_value = loss_sums.value(objective, mesh)
             if loss_value is not None and f'{split}/loss' not in scores:
                 scores[f'{split}/loss'] = loss_value
-            for depth, held, sums in passes:
-                named = f"{split}/pass_{depth}"
+            for depth in sorted(passes):
+                (held, sums), named = passes[depth], f"{split}/pass_{depth}"
                 scores.update(_finalized(metrics, held, split=named, root=root))
                 pass_loss = sums.value(objective, mesh)
                 if pass_loss is not None:
@@ -740,9 +745,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass: each
     a training microbatch at a time (`microbatch`, `_Microbatches`), its admitted shapes cut alike
     (`_microbatch_shapes`); with `preview`, the programs the first batch's preview runs (a text preview's
-    sampling, `Objective.preview` run over the shapes, `collecting`), as the first evaluation calls it beside
-    that batch's scores (`_previewed`). Episodic and host-read objectives run only when their inputs are
-    available."""
+    sampling, `Objective.preview_programs` over the shapes, `collecting`), as the first evaluation runs
+    them beside that batch's scores (`_previewed`). Episodic and host-read objectives run only when their
+    inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
     scoring = (evaluating or loss) and objective._reports_by_program(loss=loss, evaluate=evaluating)
@@ -757,8 +762,10 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                             _folded(context.key, _SCORE))
         if preview and shapes:
             # Outside the mesh, as `_previewed` asks it: a preview decodes, which no split of the mesh does.
-            objective.preview(variables, shapes[0], replace(context, key=_folded(context.key, _PREVIEW)),
-                              scored=() if evaluating or loss else None)
+            # Its programs over the shapes alone (`Objective.preview_programs`), never the public `preview`,
+            # which a live batch's values reach (row 19796).
+            previewing = replace(context, key=_folded(context.key, _PREVIEW))
+            objective.preview_programs(variables, shapes[0], previewing, scored=evaluating or loss)
 
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
@@ -893,13 +900,13 @@ def _answering(mesh: Mesh) -> None:
 def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *,
                     prior=None, start=0):
     """Extend the shape-only warm pass, including the sum only when a second batch exists."""
-    totals, passes = (_LossSums(), []) if prior is None else prior
+    totals, passes = (_LossSums(), {}) if prior is None else prior
     with jax.set_mesh(mesh):
         for index, batch in enumerate(batches, start=start):
             _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
                           score_key=key, loss_sums=totals, passes=passes)
         if start < WARM_BATCHES:
-            for sums in (totals, *(held for _, _, held in passes)):
+            for sums in (totals, *(held for _, held in passes.values())):
                 sums.reduction(objective, mesh)
     return totals, passes
 
@@ -1031,20 +1038,17 @@ def _real_batch(batch: Batch, keep: np.ndarray) -> Batch:
 
 def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                   index: int, *, loss: bool, evaluate: bool, score_key: jax.Array, loss_sums: _LossSums,
-                  passes: list[tuple[int, _Accumulators, _LossSums]]):
+                  passes: _PassTotals):
     """What the objective produces of one placed batch, its scoring dispatched under one agreement
-    (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that pass's
-    (`passes`, grown to as many as its report holds): `_score_split`'s batch before its metrics merge it,
-    and a pool's compiled alike before it runs (`_compile_scores`)."""
+    (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that depth's
+    (`passes`, a depth's made at the first batch that reports it, whose reports may name depths another's
+    does not, row 19814): `_score_split`'s batch before its metrics merge it, and a pool's compiled alike
+    before it runs (`_compile_scores`)."""
     statistics, produced = agreed(f"scoring batch {index}", lambda: _dispatched(
         objective, variables, batch, context, index, loss=loss, evaluate=evaluate, score_key=score_key))
     loss_sums.add(statistics)
-    reported, depths = _pass_reports_with_depths(produced)
-    if len(reported) > len(passes):
-        labels = tuple(range(1, len(reported) + 1)) if depths is None else depths
-        passes.extend((labels[i], _Accumulators(), _LossSums()) for i in range(len(passes), len(reported)))
-    for (pass_statistics, _), (_, _, sums) in zip(reported, passes, strict=True):
-        sums.add(pass_statistics)
+    for depth, (pass_statistics, _) in _pass_reports(produced).items():
+        passes.setdefault(depth, (_Accumulators(), _LossSums()))[1].add(pass_statistics)
     return produced
 
 
@@ -1073,22 +1077,16 @@ def _as_placed(leaf) -> np.ndarray:
     return host.astype(jax.dtypes.canonicalize_dtype(host.dtype), copy=False)
 
 
-def _pass_reports_with_depths(produced) -> tuple[
-        tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...], tuple[int, ...] | None]:
-    """Each pass's `(loss statistics, artifacts)` and optional explicit depths from `PassReports`."""
+def _pass_reports(produced) -> dict[int, tuple[Ratio | Weighted | None, Artifacts | None]]:
+    """Each pass's `(loss statistics, artifacts)` an objective's report holds by its depth
+    (`PassReports.by_depth`), none where it reports its model's output alone."""
     found = next((artifact for artifact in _artifacts(produced) if isinstance(artifact, PassReports)), None)
-    return ((), None) if found is None else (found.passes, found.depths)
-
-
-def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]:
-    """Each pass's `(loss statistics, artifacts)` an objective's report holds (`PassReports`), none where
-    it reports its model's output alone."""
-    return _pass_reports_with_depths(produced)[0]
+    return {} if found is None else found.by_depth
 
 
 def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metrics: Sequence[Metric],
             summaries: _Accumulators, root: bool, written: Path | None = None,
-            passes: Sequence[_Accumulators] = ()):
+            passes: _PassTotals):
     """Gather real scores and metric fields on rank zero, optionally persist the artifacts,
     then add this batch to the overall totals and each pass's own totals."""
     if all(leaf.is_fully_addressable for leaf in jax.tree.leaves(batch) if isinstance(leaf, jax.Array)):
@@ -1118,12 +1116,12 @@ def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metr
         real = _real_batch(home, keep)
         for metric in metrics:
             summaries.add(metric, metric(_pick(artifacts, metric.reads), real))
-        for (_, pass_artifacts), held_pass in zip(reported, passes, strict=True):
+        for depth, (_, pass_artifacts) in reported.items():
             if pass_artifacts is None:
                 continue
             cut = tuple(_real_artifact(artifact, keep) for artifact in _artifacts(pass_artifacts))
             for metric in metrics:
-                held_pass.add(metric, metric(_pick(cut, metric.reads), real))
+                passes[depth][0].add(metric, metric(_pick(cut, metric.reads), real))
         if written is not None:
             # Every batch's scoring artifacts, its real rows alone, for pooling a pass offline.
             written.parent.mkdir(parents=True, exist_ok=True)
@@ -1159,8 +1157,8 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
     scores: dict[str, float] = {}
     for metric in metrics:
         def finalize(metric=metric) -> None:
-            if root:
-                scores[f"{split}/{metric.name}"] = summaries.finalize(metric)
+            if root and (value := summaries.finalize(metric)) is not None:
+                scores[f"{split}/{metric.name}"] = value
 
         agreed(f"finalizing metric {metric.name}", finalize)
     return scores
@@ -1549,7 +1547,7 @@ class Evaluator[L, E]:
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
                              metrics=suite.metrics, loss=loss, kept=kept,
                              admitted=None if batches is None else batches[name], microbatch=self.microbatch,
-                             preview=plan.preview)
+                             preview=plan.preview_programs)
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores

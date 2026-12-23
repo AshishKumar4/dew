@@ -31,6 +31,7 @@ import importlib
 import inspect
 import json
 import logging
+import secrets
 import threading
 import types
 import weakref
@@ -46,7 +47,7 @@ from jax._src import config as jax_config, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_default_device
 
-from dew import _cache, _coordination, _records
+from dew import _cache, _coordination, _facts, _records
 from dew._facts import Held
 from dew._files import Publisher, is_uri, publisher
 from dew._records import JSON
@@ -430,6 +431,52 @@ settled them (`dew._coordination.agreement_stream`): a thread tuning beside anot
 agreed on this rank and not yet on its peers."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
+_DIGESTS: dict[str, tuple[int, str | None]] = {}
+"""The digest of each GPU model's picks held (`picks_held`), by how often they had changed as it was made
+(`dew._cache.KERNEL_TUNES`)."""
+
+
+def _loaded_picks(kind: str) -> None:
+    """Read the store of picks for GPUs of `kind` in, once a process."""
+    from dew.nn.kernels.pick_store import _stored_picks
+
+    with _LOADING:
+        if kind not in _LOADED:
+            for key, picks in _stored_picks(kind).items():
+                _PICKS.setdefault(key, _Picks()).update(picks)
+                _TIMINGS.setdefault(key, _Picks()).update(picks)
+            _LOADED.add(kind)
+
+
+@_facts.traced_fact
+def picks_held(kind: str) -> str | None:
+    """The timings this process's picks for launches on a GPU of `kind` are chosen from, by their digest, None
+    where it holds none: a program that took a pick (`KernelOp.chosen`) is the one a later process holding
+    the same timings traces. Read again where a pick changed (`KERNEL_TUNES`) and not as each is measured,
+    which would trace the run's own programs again for picks that stand."""
+    _loaded_picks(kind)
+    changed = _cache.KERNEL_TUNES.get_global()
+    if (held := _DIGESTS.get(kind)) is None or held[0] != changed:
+        with _LOADING:
+            held = _DIGESTS[kind] = changed, _picks_digest(kind)
+    return held[1]
+
+
+def _picks_digest(kind: str) -> str | None:
+    """`picks_held`'s, of each launch's configs timed (`_TIMINGS`, which a settlement prunes none of), fastest
+    first, with the program each was timed as (what `_pick` reads of them); of one a store cannot write
+    (`encoded`), one no other process has."""
+    written = []
+    for (op, held_on), picks in _TIMINGS.items():
+        for key, timings in list(picks.items()) if held_on == kind else ():
+            ran = sorted(timings._ran(), key=lambda timed: timed[1].median_evaluation_time_ms)
+            try:
+                written.append(json.dumps([
+                    encoded(op), [[name, encoded(spec)] for name, spec in key.items()],
+                    [[encoded(config), timing.metadata.get("program")] for config, timing in ran]]))
+            except TypeError:
+                written.append(secrets.token_hex())
+    return hashlib.sha256("\n".join(sorted(written)).encode()).hexdigest() if written else None
 
 
 @contextlib.contextmanager
@@ -726,6 +773,7 @@ class KernelOp(tokamax.Op):
             return self._checked(ba, pin)
         if not reads_picks():
             return None
+        picks_held(Placement.current().device_kind())
         return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed, admission))
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
@@ -900,17 +948,11 @@ class KernelOp(tokamax.Op):
         """Dew's picks for this op on GPUs of `device_kind` (the default
         device's for None), the cache tokamax reads a launch's pick from; the
         store is read in at the first lookup of each GPU model."""
-        from dew.nn.kernels.pick_store import _stored_picks
-
         kind = device_kind or Placement.current().device_kind()
         if isinstance(reads := _cache.TUNING_READS.value, _Settled):
             return settled_picks(_identity(self), kind, reads.stream)
+        _loaded_picks(kind)
         with _LOADING:
-            if kind not in _LOADED:
-                for key, picks in _stored_picks(kind).items():
-                    _PICKS.setdefault(key, _Picks()).update(picks)
-                    _TIMINGS.setdefault(key, _Picks()).update(picks)
-                _LOADED.add(kind)
             return _PICKS.setdefault((_identity(self), kind), _Picks())
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:

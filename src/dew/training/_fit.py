@@ -199,9 +199,14 @@ class FitPlan:
     local_every: Cadence
     metrics: Sequence[Metric]
     preview: bool
+    """Whether its evaluations draw a preview: `fit`'s ask, where rank zero's tracker receives it."""
     scored_to: str | None = None
     keep_scores: bool = False
     """Rank zero's decision to write artifacts. Only the writer needs the output path."""
+    preview_programs: bool = False
+    """Whether its evaluations' programs are compiled with the preview's (`warmed_ahead`): `fit`'s ask alone,
+    which a tracker only receives, so a run compiled ahead, which holds none, compiles the preview its
+    tracked run draws (row 19793)."""
     best: tuple[Best, ...] = ()
     stop: Plateau | None = None
     pause: tuple[int | None, int | None, int | None] = (None, None, None)

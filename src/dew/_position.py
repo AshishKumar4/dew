@@ -443,6 +443,34 @@ def unplaced(order: dict[str, JSON] | list[JSON] | str | int | float | bool | No
     return order
 
 
+@dataclasses.dataclass(frozen=True)
+class _Enveloped:
+    """A position decoded once through every envelope a Dew read writes (row 19809: `place` and `plans` each
+    walked them apart): a read of phases' own reader's (`phases`, its reader's position decoded in `inner`), a
+    global position's (`globally`, `decode`), a ramp's read's (`ramp`, its source decoded in `inner`), else
+    the bytes as written (`written`: an elastic or per-share read's, or another reader's)."""
+
+    written: bytes
+    phases: Mapping[str, object] | None = None
+    globally: Global | None = None
+    ramp: Ramped | None = None
+    inner: _Enveloped | None = None
+
+
+def _decoded(position: bytes) -> _Enveloped:
+    """`position`'s envelopes, each read once (`_Enveloped`), its phase reader's and ramp source's in turn."""
+    if (held := _enveloped(position, STEP_PHASES)) is not None:
+        # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
+        # position table on another process count refuses a damaged one as the read would (row 17501).
+        own = phased(held).position
+        return _Enveloped(position, phases=held, inner=None if own is None else _decoded(own))
+    if (globally := decode(position)) is not None:
+        return _Enveloped(position, globally=globally)
+    if (read := ramped(position)) is not None:
+        return _Enveloped(position, ramp=read, inner=_decoded(read.source))
+    return _Enveloped(position)
+
+
 def place(position: bytes) -> Mapping[str, object]:
     """The place a position any process count reads (`translates`) names, as every process that wrote it
     holds it: every field its read restores by, each order in it, a global position's, its finished phases'
@@ -450,32 +478,34 @@ def place(position: bytes) -> Mapping[str, object]:
     that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
     place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
     reader's position are read the same way."""
-    if (held := _enveloped(position, STEP_PHASES)) is not None:
-        # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
-        # position table on another process count refuses a damaged one as the read would (row 17501).
-        own = phased(held).position
-        return {STEP_PHASES: {**held, "position": None if own is None else place(own)}}
-    if (globally := decode(position)) is not None:
-        return _global_place(globally)
-    if (read := ramped(position)) is not None:
-        return {RAMPED: {**dataclasses.asdict(read), "source": place(read.source)}}
-    return _shared_place(position)
+    return _placed(_decoded(position))
+
+
+def _placed(read: _Enveloped) -> Mapping[str, object]:
+    if read.phases is not None:
+        return {STEP_PHASES: {**read.phases, "position": None if read.inner is None else _placed(read.inner)}}
+    if read.globally is not None:
+        return _global_place(read.globally)
+    if read.ramp is not None:
+        assert read.inner is not None  # a ramp's source, decoded with it (`_decoded`)
+        return {RAMPED: {**dataclasses.asdict(read.ramp), "source": _placed(read.inner)}}
+    return _shared_place(read.written)
 
 
 def plans(position: bytes) -> Iterator[Mapping[str, object]]:
     """Each data plan's record (`dew.data.plan.Plan.record`) `position` holds, through every envelope a Dew
-    read writes: a read of phases' own reader's (`phased`), a global position's (`decode`, each of its
-    phases'), a ramp's read's (`ramped`), an elastic or per-share read's (`PLAN`); none where another reader
-    wrote it."""
-    if (held := _enveloped(position, STEP_PHASES)) is not None:
-        own = phased(held).position
-        yield from () if own is None else plans(own)
-    elif (globally := decode(position)) is not None:
-        if globally.plan is not None:
-            yield from _each_plan(globally.plan)
-    elif (read := ramped(position)) is not None:
-        yield from plans(read.source)
-    elif _dew_read(position) and (shared := per_share_read(position)) is not None and PLAN in shared[1]:
+    read writes (`_decoded`): a read of phases' own reader's, a global position's (each of its phases'), a
+    ramp's read's, an elastic or per-share read's (`PLAN`); none where another reader wrote it."""
+    read: _Enveloped | None = _decoded(position)
+    while read is not None and (read.phases is not None or read.ramp is not None):
+        read = read.inner
+    if read is None:
+        return
+    if read.globally is not None:
+        if read.globally.plan is not None:
+            yield from _each_plan(read.globally.plan)
+    elif (_dew_read(read.written) and (shared := per_share_read(read.written)) is not None
+          and PLAN in shared[1]):
         yield record(shared[1][PLAN], "saved data plan")
 
 
