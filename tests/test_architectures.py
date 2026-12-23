@@ -176,6 +176,7 @@ def run_case(case: Case, tmp_path, mesh: MeshSpec, devices=None, state=None, ste
                    batch=BATCH, records=None)
     state = trainer.fit(data, steps=steps, log_every=1, eval_every=1,
                         metrics=(Spread(seen, artifact),), preview=True, state=state)
+    assert not tracker.failed(), tracker.failed()
 
     assert dict(trainer.device_mesh.shape) == {
         "diloco": 1, "data": (devices or jax.device_count()) // (mesh.fsdp * mesh.stage), "expert": 1,

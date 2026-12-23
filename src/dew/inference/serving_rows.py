@@ -290,6 +290,14 @@ class Row:
         """Whether the store still looks for the waiting row's pages, or reads them."""
         return self.looking is not None if self.fetch is None else not self.fetch.ready
 
+    @property
+    def unread(self) -> bool:
+        """Whether what the store does for the waiting row, its look or the reads after it, has still to end:
+        what has ended is a step's to take."""
+        if self.fetch is not None:
+            return not self.fetch.ready
+        return self.looking is not None and not self.looking.done()
+
     def named(self) -> bool:
         """Whether the row's prefix pages have their names. Where its request's key names them too, `salt`
         takes the key's bits once they are there; while a program is still computing them the pages have none,
@@ -336,6 +344,8 @@ class DenseRows:
 
     width = 0
     """Pages in a row's table: a dense row has none."""
+    unended: tuple[Row, ...] = ()
+    """No store reads for a dense row."""
 
     def __init__(self, groups: int = 1, chunk: int | None = None) -> None:
         self.chunk = chunk
@@ -442,6 +452,9 @@ class PagedRows:
                                           or any(part.prefix_cache for part in pages))
         self.short = 0
         """The pages the last seating lacked for a request a free slot waited for (`seat`)."""
+        self.unended: tuple[Row, ...] = ()
+        """The waiting requests whose look or reads the last `fetch_ahead` found unended (`Row.unread`), whose
+        end alone gives a later one more to take."""
         self.apart = False
         """Whether the rows prefill on a mesh of their own, each over its own pages there (`served_rows`)."""
 
@@ -511,17 +524,23 @@ class PagedRows:
         """Look in the prefix store for the pages of the next `rows` requests' prompts, and start reading
         those found past what a group holds, ahead of their seats: no more at once than fill a row's table in
         each group, one that several prompts share read and counted once, so the host holds that much of the
-        store in memory, whatever waits. A request it does not come to waits for its turn (`seat`)."""
+        store in memory, whatever waits. A request it does not come to waits for its turn (`seat`). Those it
+        leaves the store at work for are `unended`, none while another waits for its key alone."""
         store = self.pages[0].store
         if store is None:
             return
         reading: set[Entry] = set()
-        for row in list(queue)[:rows]:
+        waiting, looking, unnamed = list(queue), list[Row](), False
+        for row in waiting[:rows]:
             if row.fetch is None:
                 if len(reading) >= self.width * len(self.pages):
-                    return
-                if not row.named() or (row.looking is not None and not row.looking.done()):
-                    # Its key may be there by its turn (`seat`), or what the store holds of it.
+                    break
+                if not row.named():
+                    # Its key may be there by its turn (`seat`).
+                    unnamed = True
+                    continue
+                if row.looking is not None and not row.looking.done():
+                    looking.append(row)
                     continue
                 part = self.pages[0]
                 digests = part.names(row.prompt, part.whole(len(row.prompt) - 1), row.salt)
@@ -532,10 +551,13 @@ class PagedRows:
                 if row.looking is None:
                     row.looking = store.find(digests, holds, stateful=self.stateful)
                 if not row.looking.done():
+                    looking.append(row)
                     continue
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
                 row.fetch = store.fetch(digests, shared, holds, row.looking.result(), stateful=self.stateful)
             reading.update(row.fetch.entries)
+        self.unended = () if unnamed else (
+            *looking, *(row for row in waiting if row.fetch is not None and not row.fetch.ready))
 
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:

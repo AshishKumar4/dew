@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from flax import linen as nn
 
 from dew._records import JSON
+from dew.nn.backbones.layer_names import group_layers
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
@@ -31,7 +32,8 @@ class Rung:
     once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one its ladder
     names (`FitSearch.gathered_beside`, `FitSearch.jumped`); and whether its own options compile at XLA's
     effort (`pipelined`, `memory.EFFORT`), which a step over several GPUs reads first and without it next, at
-    each place before XLA's defaults (`FitSearch.own_defaults`)."""
+    each place before XLA's defaults (`FitSearch.own_defaults`); and which of its modules no backward reads
+    (`frozen`, a teacher's)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
@@ -41,6 +43,17 @@ class Rung:
     gathered: bool = False
     loop_gathered: bool = False
     pipelined: bool = True
+    frozen: frozenset[int] = frozenset()
+    """The places among `modules` of those whose parameters the step moves not (`ProgramModule.trained`: a
+    frozen teacher's or reference's), whose forward keeps no residual for a backward, so their remat says
+    nothing of what the step holds (`trained`)."""
+
+    @property
+    def trained(self) -> tuple[nn.Module, ...]:
+        """Its modules a backward reads (`frozen`'s others): those whose remat statement prices its places
+        (`keeping.stated`; row 19703: a distillation's frozen teacher, stating none, left every place
+        unpriced beside the student's rung)."""
+        return tuple(module for at, module in enumerate(self.modules) if at not in self.frozen)
 
     @staticmethod
     def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
@@ -48,9 +61,10 @@ class Rung:
         """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining its
         Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not,
         reading its looped block gathered or not, and its options at XLA's effort or not."""
-        return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
+        entries = objective.program_key()
+        return Rung(tuple(entry.module for entry in entries), head_tile_of(objective),
                     head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered,
-                    pipelined)
+                    pipelined, frozenset(at for at, entry in enumerate(entries) if not entry.trained))
 
     @property
     def options(self) -> tuple[bool, bool]:
@@ -99,7 +113,7 @@ def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[
     none (`COPIES_SCOPE`; the copies themselves are arguments, `priced`'s bank). None where `rung` changes
     what no buffer's name tells: a remat no statement names, another tile or fusion of a tiled head, XLA's
     other options or another stacks' group."""
-    said = None if rung.modules == start.modules else keeping.stated(rung.modules)
+    said = None if rung.modules == start.modules else keeping.stated(rung.trained)
     tiles = start.tile is None and rung.tile is not None
     if ((said is None and rung.modules != start.modules) or rung.options != start.options
             or rung.ns_group != start.ns_group or (rung.narrow and not start.narrow)
@@ -135,14 +149,16 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
     readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution fused
     into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own) holds
     that value in its place, made at the buffer's forward's last read and held to the buffer's end, at its
-    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). None
-    where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or
-    `tiled` does not price."""
+    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). Its
+    backward replays a layer at a time what it recomputes, held while that layer's backward reads it: the most
+    one layer's recomputed buffers hold is charged against what it frees (`_replayed`, rows 15547 and 19633).
+    None where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of
+    (`HEAD_SCOPE`) or `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
     keeps, recomputed = kept
-    said = keeping.stated(rung.modules)
+    said = keeping.stated(rung.trained)
     # Each value once, however many recomputed buffers its maker reads: made where its forward last reads the
     # first of them, held as long as that buffer was.
     made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
@@ -167,7 +183,25 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
                 return None
             added.append(Held(held, call.op_name, (), scaled=False, residual=False, trace=call.trace,
                               start=call.start, end=call.end, buffer=-1, storage=-1 - len(added)))
-    return profile.most - profile.peak(keeps, ratio, added, recomputed)
+    replayed = _replayed(profile, recomputed, ratio)
+    return profile.most - profile.peak(keeps, ratio, added, recomputed) - replayed
+
+
+def _replayed(profile: LiveProfile, recomputed: Callable[[Held], bool], ratio: int) -> int:
+    """The most bytes one layer's buffers a rung recomputes (`recomputed`) hold in the backward that replays
+    them, at `ratio` times the profile's microbatches where a microbatch's rows scale a buffer: each buffer
+    its layer's (its op's scope naming a layer or a scanned run of them, `group_layers`, a run's stacked
+    buffer a layer's share of it each), summed by layer, the largest layer's."""
+    held: dict[int, int] = {}
+    for buffer in profile.held:
+        scopes = (group_layers(scope) for scope in buffer.op_name.split("/"))
+        layers = next((run for run in scopes if run is not None), None)
+        if layers is None or not recomputed(buffer):
+            continue
+        size = -(-buffer.bytes // ratio) if buffer.scaled else buffer.bytes
+        for layer in layers:
+            held[layer] = held.get(layer, 0) + -(-size // len(layers))
+    return max(held.values(), default=0)
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:

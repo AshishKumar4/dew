@@ -1446,6 +1446,8 @@ def test_a_pool_scores_a_diffusion_validation_pass(tmp_path):
 
     assert [report["process_count"] for report in reports] == [2, 2]
     assert [report["step"] for report in reports] == [1, 1]
+    # The run went on past no failed evaluation (a preview's failure leaves its grid undrawn).
+    assert reports[0]["failed"] == [], reports[0]["failed"]
     # The tracker draws on process zero only, and what it drew is the whole
     # grid, not this rank's quarter of it.
     drawn, rest = reports[0]["drawn"], reports[1]["drawn"]
@@ -1863,7 +1865,7 @@ def test_ranks_whose_clocks_differ_evaluate_at_roots(tmp_path):
 
 
 @pytest.mark.distributed
-def test_composite_rejection_and_partial_restart_agree_across_processes(tmp_path):
+def test_a_composite_rejection_and_a_restart_past_it_agree_across_processes(tmp_path):
     pool = run_pool("training_contract", tmp_path / "pool", 2, devices=1,
                     run_dir=str(tmp_path / "pool-state"))
     single = run_worker("training_contract", tmp_path / "single.json", devices=2,

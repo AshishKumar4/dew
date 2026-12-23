@@ -89,6 +89,7 @@ from dew.nn.cross_attention import crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, pad_token_rows, rotate_rows
 from dew.nn.inspection import INDEXER_COLLECTION, current_positions, watched_positions
+from dew.nn.kernels.options import collected
 from dew.nn.mla import INDEXER
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
@@ -270,101 +271,9 @@ def _streamed_depths(model: nn.Module) -> bool:
 
 
 ADAPTATION_WEIGHTED = "adaptation_token_weights"
-"""Training-record key versioning probability-weighted inner `ChunkAdaptation` steps (rows 18771, 18849):
-explicitly recorded as a boolean on new checkpoints; for markerless pre-version checkpoints, resolved from
-explicitly bound migration provenance, saved `artifact["adaptation"]` (`InContext.token_weights`), or saved
-checkpoint `environment["revision"]` ancestry, and refused only when none identifies the arithmetic."""
+"""A training record's key for whether a level's inner steps (`ChunkAdaptation`) weigh their targets as its
+loss does (`token_weights`)."""
 
-def _needs_adaptation_entry(entry: JSON) -> bool:
-    return (isinstance(entry, dict) and entry.get("token_weights") is not None
-            and ADAPTATION_WEIGHTED not in entry)
-
-
-def needs_adaptation_provenance(training: JSON) -> bool:
-    """Whether a saved `training` record has `token_weights` without `ADAPTATION_WEIGHTED`."""
-    return isinstance(training, dict) and (
-        _needs_adaptation_entry(training) or _needs_adaptation_entry(training.get("student"))
-    )
-
-
-_CLEAN_ADAPTATION_REVISIONS: Mapping[str, bool] = MappingProxyType({
-    # Clean published `main` commits with weighted markerless inner `ChunkAdaptation`.
-    "1cab4e936271c6d5a0cbc4a10dbe5a0437fe04a7": True,
-    "ef38cf5613dc1c973d6c77fe8269670b7746611e": True,
-    "c6edd9628db3deb8659f9e37f4a1a22e3b662c0c": True,
-    "6360f0bc5367076cd91901f2a8989d3780c0586e": True,
-    "6286a2a27c5cfe3a99430f534331929ad36273f8": True,
-    "44441ff3e8e83aaa4cae58fdb04848061fd3ebae": True,
-    # Clean published `main` commits with `ProbabilityWeights` before inner `ChunkAdaptation` weighting.
-    "155e95badca45e8922a2e47de73a6941f62341ba": False,
-    "637e14ef558983325562f01986dfa53053fbd7b9": False,
-    "7ec6c5f61200bf5a3f00bb8294892039d6accbf6": False,
-    "715f348e0e8fdd0db98ef4e546f3b7c1bbf670eb": False,
-    "395869f74ad271e117398a883abc65723040fa07": False,
-    "edaf169a24cff4149694134b3f7644928511e264": False,
-    "e4bdb401dcb03d85037412fe8c2f79739aeb4b2b": False,
-    "dda2d07c682b679f90c8c3e179ba508215dcdb8a": False,
-    "fd1e25618feca44c6927f4990b688b8fd76da107": False,
-    "9cd0865edc5592ea7205d73eccfa553b3373c0aa": False,
-    "364bc026fafb3ceb5803e2486f1bcb82267f1087": False,
-    "c73e05f1fc586c6b77565bed7483f135db0df4f1": False,
-    "7b4d6c33c8130499e1bd56c0167df51533881b20": False,
-    "4fd70027f2f7e33171d8283d34fed3160539799f": False,
-    "201198ffeba66a4097ff8d0e9638bb713112d308": False,
-    "8e97ace5a7985760ff8353394cfc74bf839b1aa5": False,
-    "a3976003263adbc2bda70d1be9ccac7a51d743de": False,
-    "20cc44bc1b7beee10b8848acb08043af7672e71e": False,
-    "a65015736d00cfbdb588f45d67b30c788ed9e80a": False,
-    "f50ed6cd12ca5ce64dbfde45ed56119041f04031": False,
-    "a96e48b1fd54d56ca556450d54599d8953de902c": False,
-    "520589e9283c066552656834dde4db6075246a7c": False,
-    "13a72165c267f7bf4d6514424c8564faca215b0d": False,
-})
-"""Known clean published revisions spanning markerless `ProbabilityWeights` + `ChunkAdaptation` saves,
-resolved without shelling out to Git so wheel installs and checkouts behave identically (row 18947)."""
-
-
-def with_adaptation_provenance(training: JSON, artifact: JSON, *,
-                               weighted: bool | None = None,
-                               clean_revision: str | None = None) -> JSON:
-    """Populate missing `ADAPTATION_WEIGHTED` on a markerless saved `training` record strictly from
-    save-owned evidence: (1) a generation-bound explicit provenance declaration (`weighted`,
-    `bind_adaptation_weighted`), (2) saved `artifact["adaptation"]` (`InContext.token_weights`), or
-    (3) a verified clean saved writer revision (`clean_revision` in `_CLEAN_ADAPTATION_REVISIONS`); leave
-    absent for dirty, unknown, or unversioned writers so exact resume refuses until explicitly bound
-    (rows 18771, 18849, 18947)."""
-    if not needs_adaptation_provenance(training):
-        return training
-    authoritative: bool | None = None
-    if (isinstance(artifact, dict) and "unrecorded" not in artifact
-            and isinstance(artifact.get("adaptation"), dict)):
-        from dew.registry import from_record
-
-        from .adaptation import InContext
-
-        authoritative = from_record(InContext, artifact["adaptation"]).token_weights is not None
-    if authoritative is None and clean_revision is not None:
-        authoritative = _CLEAN_ADAPTATION_REVISIONS.get(clean_revision)
-    if authoritative is not None:
-        if isinstance(weighted, bool) and weighted != authoritative:
-            raise ValueError(
-                f"explicit adaptation_weighted binding ({weighted}) conflicts with save-owned "
-                f"adaptation provenance ({authoritative})"
-            )
-        resolved: bool | None = authoritative
-    else:
-        resolved = weighted if isinstance(weighted, bool) else None
-    if resolved is None:
-        return training
-    assert isinstance(training, dict)
-    out: dict[str, JSON] = dict(training)
-    if _needs_adaptation_entry(out):
-        out[ADAPTATION_WEIGHTED] = resolved
-    if _needs_adaptation_entry(out.get("student")):
-        student = out["student"]
-        assert isinstance(student, dict)
-        out["student"] = {**student, ADAPTATION_WEIGHTED: resolved}
-    return out
 
 RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({
     "token_weights": None, "ce_gate": "none", "additive": False, "shared_frozen": []})
@@ -601,15 +510,16 @@ def prefixed_fields(fields: Mapping[str, jax.Array | np.ndarray | Coordinates], 
 
 
 def text_preview[S](phase: str, setup: Callable[[], S | None],
-                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None]],
+                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None] | None],
                      decode: Callable[[list[int]], str] | None) -> TextSamples | None:
     """A text preview, on every process: agree on `setup`, generate from what
     it returns the rows, which of their slots are real (None for all), and the
     ids of the prompt they continue (None for none), gather them to process
     zero's host (`collective_host`, held by the first), and decode each row's
     real ids into `TextSamples` there. The other processes return None, as
-    every process does when `setup` returns None, which draws no preview.
-    Without `decode`, the artifact holds the ids alone."""
+    every process does when `setup` returns None, which draws no preview, or
+    `generate` (its programs compiled ahead, `options.collected`). Without
+    `decode`, the artifact holds the ids alone."""
     prepared = agreed(f"{phase} setup", setup)
     drawn = agreed(f"{phase} generation", lambda: None if prepared is None else generate(prepared))
     drawn = collective_host(drawn, phase=phase, held_by="first")
@@ -1039,11 +949,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
         return (self._head_training_flops(model, lengths) if training
                 else self._head_forward_flops(model, lengths))
-
-    @staticmethod
-    def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:
-        return (model.training_flops(lengths)
-                if isinstance(model, CountedLogitsTraining) else 3.0 * counted_flops(model, lengths))
 
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
@@ -1674,9 +1579,12 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens
 
         def generate(prepared: tuple[TextGeneration, ModelInputs, int]
-                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
             policy, prompt, max_new_tokens = prepared
-            tokens = np.asarray(policy(prompt, max_new_tokens, key=step.key).host().tokens)
+            generated = policy(prompt, max_new_tokens, key=step.key)
+            if collected():  # its programs compiled ahead of the evaluation that draws it, nothing drawn
+                return None
+            tokens = np.asarray(generated.host().tokens)
             ids = np.asarray(prompt.tokens)
             asked = real_slots(prompt.token_fields, ids.shape, xp=np)
             # The prompt's padding is no text; every drawn column is shown, as it was drawn.
@@ -1844,9 +1752,7 @@ class LMObjective(TokenScorer):
         return record
 
     def resumed(self, training: JSON) -> Self:
-        """Apply explicit `ADAPTATION_WEIGHTED` checkpoint provenance (either written directly or inferred
-        from saved `InContext` artifact provenance via `with_adaptation_provenance`); never silently flip
-        markerless checkpoints whose provenance is absent (row 18771)."""
+        """The objective weighing its inner steps as `training`'s run did (`ADAPTATION_WEIGHTED`)."""
         if self.adaptation is None or self.token_weights is None:
             return self
         if not isinstance(training, dict):
@@ -2126,7 +2032,7 @@ class LMObjective(TokenScorer):
 
     def predict(self, params, batch, step: Step, *, train: bool, layers: Sequence[int] = (),
                 logits: bool = True, terms: HeadRead | None = None,
-                ce_gate: TokenGate = "none",
+                ce_gate: TokenGate = "none", correct: bool = False,
                 ) -> tuple[Ratio | RoutedStatistics, Aux[Variables], Prediction]:
         """Return the loss with the logits, target weights and `layers` outputs behind it.
 
@@ -2137,18 +2043,19 @@ class LMObjective(TokenScorer):
         distillation reading the sampled ids' likelihoods alone). The balance loss's and the router
         z-loss's terms normalize per router, so they come beside the token statistics (`RoutedStatistics`),
         which a distillation keeps apart from its own mass (row 9071: refused). The indexer warm-up scores
-        no tokens, so it has nothing to distill.
+        no tokens, so it has nothing to distill. With `correct`, its targets' top-1 correctness too.
         """
         self._refuse_unpredicted()
         statistics, aux, scores, _ = self._scored_loss(params, batch, step, train=train, layers=layers,
-                                                       logits=logits, terms=terms, ce_gate=ce_gate)
+                                                       logits=logits, terms=terms, ce_gate=ce_gate,
+                                                       predict=correct or None)
         assert scores.logits is not None or not logits
         whole = None if scores.logits is None else constrain(scores.logits, LOGITS)
         # Its final states and their head where its scores are the model's head's alone; an adaptation scores
         # through more than that head (`ChunkAdaptation`), which a caller reading the states would leave out.
         return statistics, aux, Prediction(whole, scores.losses, scores.weights, scores.layers,
                                            final=scores.hidden if self.predicts_by_head else None,
-                                           distilled=scores.distilled)
+                                           distilled=scores.distilled, correct=scores.correct)
 
     def final_states(self, params, batch, step: Step, *, layers: Sequence[int] = ()
                      ) -> tuple[jax.Array, tuple[jax.Array, ...]]:

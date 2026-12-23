@@ -504,12 +504,6 @@ def _dependencies(step) -> Mapping[str, object]:
     return dependencies
 
 
-BALANCE_SHARES = "balance_shares"
-"""The derived fact a read balancing among microbatches (`WorkBalance.split`) states the count of shares it
-was read over by, as its order deals a step's rows by share (`dew.data.compile._training_plan`; row 17560):
-a plan states it since; a position a Dew saved before states it where the checkpoint holding it does
-(`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
-
 RAMP_STEPS = "ramp_steps"
 """The derived fact a training read whose balance deals by no rule states the steps its batch ramp takes by,
 each its batch from a record (`dew.data.compile._training_plan`; row 17581); a read of no ramp states none. A
@@ -517,12 +511,6 @@ position saved under no ramp resumes under one only as the plan's change, and on
 stated it, whose ramp nothing it holds states, alike: its steps unproven, a relaxed resume starts the data
 again and an exact one is refused (`Plan.check`; row 17581's review: an 8-to-32 ramp's position at record 8
 resumed under 8, 16, 24 and 32)."""
-
-RAMP_STATED = "ramp_stated"
-"""Marker written on a current training plan record (`Plan.record`, `dew.data.compile._training_plan`) to
-distinguish a known-unramped cursor (absent `RAMP_STEPS` because `batch_ramp=None`) from a legacy
-pre-`RAMP_STEPS` cursor with unknown ramp provenance, without affecting `Plan.parts()` or `Plan.identity()`
-(row 17941)."""
 
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
@@ -540,29 +528,6 @@ def structured(value) -> JSON:
     and one met again, within itself too, is a reference to the first (`dew._canonical.canonical`)."""
     walk = _Described()
     return canonical(walk.of(value), walk.graph)
-
-
-_SHARES_UNSTATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "dew.data.plan._SHARES_UNSTATED", default=None)
-"""The count of shares a plan describes itself without (`shares_unstated`), None for none."""
-
-
-@contextlib.contextmanager
-def shares_unstated(count: int | None):
-    """Within, a plan states its identity (`Plan.identity`) as a Dew before plans stated a balance's count of
-    shares stated it: its derived facts without `BALANCE_SHARES` where that count is `count`, the count a
-    checkpoint proves its position was read over (`dew.data.balance.shares_held`), and with it where it is
-    another, so only that count reads alike (row 17627); None, as this Dew states it."""
-    token = _SHARES_UNSTATED.set(None if count is None else str(count))
-    try:
-        yield
-    finally:
-        _SHARES_UNSTATED.reset(token)
-
-
-def shares_unstated_in_force() -> str | None:
-    """The count of shares plans describe themselves without now (`shares_unstated`), None for none."""
-    return _SHARES_UNSTATED.get()
 
 
 def _stated_fields(value) -> list[str]:
@@ -950,13 +915,6 @@ def referenced(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     return placed(order)
 
 
-def described_order(plan: Mapping[str, object]) -> JSON:
-    """A saved plan's record's (`Plan.record`) order, each stage described by its step's configuration as its
-    manifest holds it (`_resolved`): what a reader of a position's stages reads (`dew.data.balance`)."""
-    manifest = record(plan.get("manifest", {}), "saved data manifest")
-    return _resolved(json_value(plan.get("order"), "saved order"), _identities(manifest.get("steps", [])))
-
-
 def _resolved(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     """`order` as a plan's record holds it (`referenced`), each stage held by its step's place described
     again by that step's configuration: the order `described` gives, which a plan compares."""
@@ -1139,29 +1097,11 @@ holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A
 positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
 
 
-def plan_alike(plan: Plan, saved: Mapping[str, object], resume: DataResume, noted: Mapping[str, str]) -> bool:
-    """Whether `plan` makes again the rows a saved plan `saved` made (`Plan.check`), the rules its lowering
-    takes (`noted`, `LOWERED`) among them, without restoring a reader: a restart's carry of the phases it
-    finished (row 19276), which its position's admission then reads once."""
-    try:
-        plan.check(saved, resume=resume)
-    except PlanChanged:
-        return False
-    return not lowered_differing(saved, noted)
-
-
-def lowered_differing(saved: Mapping[str, object], noted: Mapping[str, str]) -> list[str]:
-    """The rules a read's lowering takes (`LOWERED`) a saved plan states otherwise than the read's own
-    (`noted`)."""
-    held = record(saved.get("rules", {}), "saved data plan rules")
-    return [name for name in LOWERED if held.get(name) != noted.get(name)]
-
-
 def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
     """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
     datasets took (`noted`), naming each: its rows come next otherwise."""
     held = record(saved.get("rules", {}), "saved data plan rules")
-    differ = lowered_differing(saved, noted)
+    differ = [name for name in LOWERED if held.get(name) != noted.get(name)]
     if differ:
         read = "; ".join(f"{name} {held.get(name)!r} where this read takes {noted.get(name)!r}"
                          for name in differ)
@@ -1200,9 +1140,6 @@ class Plan:
     `dew.data.readers.GRAIN`), compared by name where a position resumes (`check`)."""
     member_records: Callable[[], Mapping[str, Mapping[str, object]]] | None = dataclasses.field(
         default=None, compare=False, repr=False, kw_only=True)
-    ramp_stated: bool = dataclasses.field(default=False, compare=False, repr=False, kw_only=True)
-    """Whether this training plan already states its ramp provenance (`RAMP_STEPS` when ramped, known-unramped
-    when absent), recorded in `record()` without altering `parts()` or `identity()` (row 17941)."""
 
     def record(self) -> dict[str, JSON]:
         """The plan as a position holds it, its order's stages held by their steps' places in its manifest
@@ -1216,26 +1153,13 @@ class Plan:
             "code": json_value(self.manifest.code(), "code"),
             "reached": json_value(self.manifest.held(), "reached"),
             "order": referenced(self.spelled_order(), _identities(manifest["steps"])),
-            **({RAMP_STATED: True} if self.ramp_stated else {}),
             **self._facts(self.topology),
         }
 
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
-        unstated = shares_unstated_in_force()
-        derived = {name: value for name, value in self.derived.items()
-                   if not (name == BALANCE_SHARES and value == unstated)}
-        return {"derived": json_value(derived, "derived"), "topology": json_value(topology, "topology"),
+        return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
-
-    def with_balance_dealing(self, dealing: str) -> Plan:
-        """This plan recording `dealing` under `rules['balance']` when it balances rows (row 19267)."""
-        from dew.data.pipeline import WorkBalance
-
-        current = self.rules.get("balance")
-        if current not in (WorkBalance.DEALING, WorkBalance.LEGACY_DEALING) or current == dealing:
-            return self
-        return dataclasses.replace(self, rules={**self.rules, "balance": dealing})
 
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
@@ -1338,17 +1262,7 @@ class Plan:
             raise PlanOrderChanged.between(record(saved_order, "saved order"), record(order, "order"))
         previous = record(saved.get("derived", {}), "saved derived order")
         for name in sorted(set(previous) | set(self.derived)) if edited is None else ():
-            if name == BALANCE_SHARES and name not in previous:
-                # Saved before plans stated it: a share's own topology states the count, which its
-                # comparison holds; else the checkpoint holding it does (`dew.data.balance.shares_held`), or
-                # nothing does, and the rows it dealt are unknown (row 17627).
-                if "shares" not in record(saved.get("topology", {}), "saved data plan topology"):
-                    raise PlanChanged((f"derived.{name}",), (
-                        "the saved data position states no count of shares its balance dealt a step's rows "
-                        "among microbatches over (WorkBalance.split), and nothing it was read from states "
-                        "one: resume it from the checkpoint holding it, or relaxed, which starts the data "
-                        "again"))
-            elif previous.get(name) != self.derived.get(name):
+            if previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":
             topology = record(json_value(self.topology, "data plan topology"), "data plan topology")
@@ -1421,20 +1335,9 @@ class Plan:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
         compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
-        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here.
-        Saved `WorkBalance.LEGACY_DEALING` (`'row-shard-strata'`) plans are admitted so readers replay them
-        in their original dealing order (row 19267)."""
-        from dew.data.pipeline import WorkBalance
-
-        def differs(name: str) -> bool:
-            s_val, c_val = saved.get(name), self.rules.get(name)
-            if s_val == c_val:
-                return False
-            return not (name == "balance" and c_val == WorkBalance.DEALING
-                        and s_val == WorkBalance.LEGACY_DEALING)
-
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
         differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
-                  if differs(name)]
+                  if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).
             read = "; ".join(f"{name} {saved.get(name)!r} where this Dew reads by {self.rules.get(name)!r}"

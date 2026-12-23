@@ -41,7 +41,7 @@ from dew.nn.moe import (
 )
 from dew.nn.precision import at_least_fp32
 from dew.nn.scatter import slice_sequence, sum_sequence
-from dew.objectives.base import Objective, Pooled, Ratio, Summed
+from dew.objectives.base import Objective, Pooled, Ratio, Weighted
 
 __all__ = ["ExpertBalance", "RoutedStatistics", "UntrainedRouter", "apply_routed",
            "reduce_routed", "refuse_fixed_routers", "router_counts", "router_moments", "router_scores",
@@ -143,7 +143,7 @@ class ExpertBalance:
                     "(dew.nn.moe.Router); this model's routers sow none")
             statistics = (RoutedStatistics(prediction, (), (), router_z) if isinstance(statistics, Ratio)
                           else dataclasses.replace(statistics, router_z=router_z))
-            reported["router_z_loss"] = Summed(router_z)
+            reported["router_z_loss"] = Weighted(router_z, (1.0,) * len(router_z))
         return statistics, reported
 
     def compose(self, params: Variables, prediction: Ratio, routing: Variables, batch: Batch,

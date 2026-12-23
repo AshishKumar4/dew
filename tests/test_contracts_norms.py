@@ -14,9 +14,11 @@ from contract_support import (
     REVERSE_ONLY,
     SCALES,
     assert_contract,
+    assert_drawn_contract,
     normal_draw,
     on_a_tpu,
 )
+from reference_error import assert_rows_near
 
 from dew.nn import activations, ngpt, precision
 from dew.nn.activations import exact_gelu, gated_product
@@ -72,12 +74,44 @@ def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
 def test_silu_holds_every_order():
     """`activations.silu` (`x / (1 + e^-x)`, Dew's one logistic: its exp accurate and a true division, its
     tangent declared, row 7062): every order finite wherever float64 is a normal float32 and JAX's silu
-    is."""
+    is. So does Rime's SwiGLU composite (`composites.swiglu`, silu(gate) times up), its value the
+    composite's own and its tangent its decomposition's (`composites.common._emit`), against the plain
+    formula."""
+    from dew._rime import composites
+
     (x,) = normal_draw(2671, (4, 7))
     (direction,) = normal_draw(2672, x.shape)
     (cotangent,) = normal_draw(2673, x.shape)
     assert_contract(activations.silu, (x,), (direction,), cotangent, "silu",
                     truth_fn=jax.nn.silu, plain_fn=jax.nn.silu)
+
+    def gated(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def drawn(seed: int, scale: float):
+        # Its operands, nonzero directions and a nonzero cotangent; at the normal scale check 1's draw too.
+        shape = (4, 64)
+        return (normal_draw([2674, seed], shape, shape, scale=scale), normal_draw([2675, seed], shape, shape),
+                normal_draw([2676, seed], shape)[0])
+
+    assert_drawn_contract(composites.swiglu, drawn, SCALES["normal"], "rime.swiglu", truth_fn=gated,
+                          plain_fn=gated)
+    # Its derivatives the formula's, not merely finite: its tangent, a remat's gradient and that gradient's
+    # tangent (a nested order), at nonzero directions and cotangents.
+    (gate, up), directions, pulled = drawn(0, SCALES["normal"])
+
+    def orders(f):
+        def pulled_back(*operands):
+            def loss(*each):
+                return jnp.sum(jax.checkpoint(f)(*each) * pulled)
+
+            return jax.grad(loss, argnums=(0, 1))(*operands)
+
+        return (jax.jvp(f, (gate, up), directions)[1], *pulled_back(gate, up),
+                *jax.jvp(pulled_back, (gate, up), directions)[1])
+
+    for at, (got, want) in enumerate(zip(orders(composites.swiglu), orders(gated), strict=True)):
+        assert_rows_near(got, want, f"rime.swiglu's derivative {at}", scaled=1e-5)
 
 
 def test_accurate_exp_holds_every_order():

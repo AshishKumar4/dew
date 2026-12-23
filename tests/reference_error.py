@@ -130,7 +130,7 @@ from check1_judge import (
     stages_log,
 )
 from check1_wire import QUALIFY
-from float64_terms import evaluated_on, float64_terms, lowered, scan_groups
+from float64_terms import PRODUCTS, evaluated_on, float64_terms, lowered, scan_groups
 from map_judge import drawing, host_class, judging, record_units
 from store_wire import COMPILED, judged, reading, running
 from truth_sketch import SKETCH_DEVIATIONS, sketch_rounding, truth_sketch
@@ -2293,7 +2293,7 @@ def chain_roundings(closed_jaxpr) -> int:
     def length(equation) -> int:
         primitive, params = equation.primitive, equation.params
         shape = equation.invars[0].aval.shape if equation.invars else ()
-        if primitive is jax.lax.dot_general_p:
+        if primitive in PRODUCTS:
             (contracting, _), _ = params["dimension_numbers"]
             return int(np.prod([shape[axis] for axis in contracting], dtype=np.int64))
         if primitive is jax.lax.conv_general_dilated_p:

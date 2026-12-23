@@ -793,6 +793,71 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
                     plain_fn=lambda lhs, rhs: jnp.matmul(lhs, rhs))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placement", ["no positions", "columns", "features", "positions", "stated output",
+                                       "named precision", "configured precision"])
+def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
+    """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
+    context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
+    kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
+    where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with the kernel's rows and the input's
+    features it contracts split over the tensor axis alike, whose product lands where it says it does, the
+    same (row 19758: the stated placement kept the host's sum); with its positions split over an
+    Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
+    gradient, its output stated whole too (row 19758: its cotangent, whole, met half the positions); its
+    tangent (forward over reverse) at a precision the layer names (`highest`); and the gradient
+    at the precision the run configured where it was traced (F16_F16_F32, its operands rounded to fp16),
+    lowered past the setting, where the CPU's blocks read the setting as they lowered."""
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    positions = 0 if placement == "no positions" else 80
+    lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
+    named = "highest" if placement == "named precision" else None
+
+    def kernel_gradient(lhs, rhs, cotangent, **stated):
+        _, pulled = jax.vjp(lambda lhs, rhs: precision.float32_dot_general(
+            lhs, rhs, (((2,), (0,)), ((), ())), precision=named, **stated), lhs, rhs)
+        return pulled(cotangent)[1]
+
+    whole = jax.jit(kernel_gradient)
+    if placement == "no positions":
+        np.testing.assert_array_equal(np.asarray(whole(lhs, rhs, cotangent)), np.zeros((16, 6), np.float32))
+        return
+    if placement == "named precision":
+        # The gradient is bilinear in the input and the cotangent: along themselves, its tangent is twice it.
+        _, tangent = jax.jit(lambda *operands: jax.jvp(kernel_gradient, operands, operands))(
+            lhs, rhs, cotangent)
+        exact = 2 * np.einsum("btk,btn->kn", np.asarray(lhs, np.float64), np.asarray(cotangent, np.float64))
+        assert_rows_near(tangent, exact, placement, scaled=1e-5)
+        return
+    if placement == "configured precision":
+        # Traced under F16_F16_F32, which rounds every operand to fp16, and lowered past the setting (ahead of
+        # time), so only the precision the trace read reaches the CPU's blocks.
+        with jax.default_matmul_precision("F16_F16_F32"):
+            traced = jax.jit(kernel_gradient).trace(lhs, rhs, cotangent)
+        found = traced.lower().compile()(lhs, rhs, cotangent)
+        rounded = (np.asarray(x, np.float16).astype(np.float64) for x in (lhs, cotangent))
+        exact = np.einsum("btk,btn->kn", *rounded)
+        assert_rows_near(found, exact, placement, scaled=1e-5)
+        return
+    split_positions = placement in ("positions", "stated output")
+    axis = "data" if split_positions else "tensor"
+    mesh = jax.make_mesh((2,), (axis,), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    spec = jax.sharding.PartitionSpec
+    specs = {"columns": (spec(), spec(None, axis), spec(None, None, axis)),
+             "features": (spec(None, None, axis), spec(axis), spec()),
+             "positions": (spec(axis), spec(), spec(axis)),
+             "stated output": (spec(axis), spec(), spec())}[placement]
+    stated = {"out_sharding": spec()} if placement == "stated output" else {}
+    with jax.set_mesh(mesh):
+        split = jax.jit(functools.partial(kernel_gradient, **stated))(
+            *(jax.device_put(x, jax.sharding.NamedSharding(mesh, placed))
+              for x, placed in zip((lhs, rhs, cotangent), specs, strict=True)))
+    assert split.sharding.is_equivalent_to(jax.sharding.NamedSharding(mesh, specs[1]), split.ndim)
+    expected = (whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:])
+                if split_positions else whole(lhs, rhs, cotangent))
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(expected))
+
+
 def test_a_once_rounded_biased_layer_holds_every_order():
     """The widened product rounds once with its bias. A mapped product rounds before adding its bias."""
     from gemm_matrix import _projection_scope

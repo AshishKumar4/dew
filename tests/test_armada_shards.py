@@ -7,7 +7,10 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 from armada_support import TASK, cached, graded_exit, interpreter, loaded, task_argv, written
@@ -330,883 +333,408 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     assert [weighed[name] for name in names] == [100.0, 200.0, 200.0]
 
 
-def _assert_cold_setup_and_census_cuts(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Warm, cold, mixed, and census-borrowed prior cuts all derive the same per-group setup on each
-    row's own warm/cold basis before adding cold test weights."""
-    written(tmp_path, {
-        "test_setup_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(8)),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {f"tests/test_setup_cold.py::test_{index}": [15.0, 80.0, 0] for index in range(8)}))
-    setup_warm = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0,
-                                          "3.12:tests/test_setup_cold.py#2/2": 710.0}})
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert len(setup_warm) == 3 and max(weight for _, weight in setup_warm) <= ci.session.WALL_CAP
-    setup_cold = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
-            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
-        })
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert setup_cold == setup_warm
-    setup_mixed = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
-            "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
-        })
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert setup_mixed == setup_warm
-    interpreter(tmp_path, "3.14")
-    census_314 = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
-            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
-        }, census=True)
-        if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert census_314 == setup_warm
-    # A warm whole-file `files` timing stays on the warm basis even when `cold_rows` holds a cold whole row,
-    # while a `cold_files` tag keeps the whole-file timing on the cold basis across census borrowing too.
-    whole_cold = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {
-            "files": {"3.12:tests/test_setup_cold.py": 1290.0},
-            "cold_files": ["3.12:tests/test_setup_cold.py"],
-        }, census=True)
-        if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert len(whole_cold) == 2 and all(weight == 645.0 for _, weight in whole_cold)
-    # When timings holds BOTH a warm whole-file `files` timing (150 s vs 120 s warm tests -> 30 s setup)
-    # and historical cold split rows, `files` wins in `ci.weights` so its own warm basis (not cold_rows)
-    # applies: 640 + 30 = 670 s > 650 s target must split instead of being kept whole at 640 s.
-    warm_file_with_cold_split = [
-        (e["split"], e["weight"])
-        for e in ci.plan(650.0, {
-            "files": {"3.12:tests/test_setup_cold.py": 150.0},
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
-            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
-        })
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert len(warm_file_with_cold_split) == 3
-    assert all(weight <= ci.session.WALL_CAP for _, weight in warm_file_with_cold_split)
-    _assert_one_setup_and_emulated_pricing(ci, tmp_path, monkeypatch, capsys)
+CUT = "tests/test_cut.py"
 
 
-def _assert_one_setup_and_emulated_pricing(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Verify one-setup whole-file projection (mixed and warm-only splits) and partial emulated timings."""
-    emu_f = "tests/test_setup_cold.py"
-
-    def _plan_cold(t: float, m: dict) -> list[tuple[str, float]]:
-        return [
-            (e["split"], e["weight"]) for e in ci.plan(t, m)
-            if e["python"] == "3.12" and e["tests"] == emu_f
-        ]
-
-    mixed_timings = {
-        "rows": {f"3.12:{emu_f}#1/2": 90.0, f"3.12:{emu_f}#2/2": 350.0},
-        "cold_rows": [f"3.12:{emu_f}#2/2"],
-    }
-    assert _plan_cold(650.0, mixed_timings) == [("1/2", 350.0), ("2/2", 350.0)]
-    assert _plan_cold(680.0, mixed_timings) == [("", 670.0)]
-    (tmp_path / "tests/test_durations.json").write_text(
-        json.dumps({f"{emu_f}::test_{i}": [15.0, 50.0, 0] for i in range(8)})
-    )
-    one_setup_timings = {
-        "rows": {f"3.12:{emu_f}#1/2": 260.0, f"3.12:{emu_f}#2/2": 400.0},
-        "cold_rows": [f"3.12:{emu_f}#2/2"],
-    }
-    assert _plan_cold(650.0, one_setup_timings) == [("", 600.0)]
-    assert _plan_cold(550.0, one_setup_timings) == [("1/2", 400.0), ("2/2", 400.0)]
-    (tmp_path / "tests/test_durations.json").write_text(
-        json.dumps({f"{emu_f}::test_{i}": [50.0, None, 0] for i in range(8)})
-    )
-    warm_only = {"rows": {f"3.12:{emu_f}#1/2": 400.0, f"3.12:{emu_f}#2/2": 400.0}}
-    assert _plan_cold(650.0, warm_only) == [("", 600.0)]
-    with monkeypatch.context() as mp:
-        obs_calls: list[str] = []
-        orig_obs = ci.packing.row_observations
-        mp.setattr(
-            ci.packing, "row_observations",
-            lambda t, py, f=None: (obs_calls.append(py), orig_obs(t, py, f))[1],
-        )
-        ci.plan(650.0, {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}})
-        assert obs_calls == list(ci.PYTHONS)
-        scoped_obs = orig_obs(
-            {"rows": {f"3.12:{emu_f}": 200.0, "3.12:tests/test_other_ignored.py": 90.0}},
-            "3.12", [emu_f],
-        )
-        assert list(scoped_obs.samples) == [("3.12", emu_f)]
-    _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys)
+def taking(warm: float | None, cold: float | None = None, tests: Iterable[int] = range(8)) -> dict:
+    """`CUT`'s `tests`, each recorded at its `warm` and `cold` seconds; unrecorded at None."""
+    return {at: None if warm is None else [warm, cold, 0] for at in tests}
 
 
-def _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys):
-    """Heaviest observed shard floors both whole-file projection and single-task recuts; scoped plans ignore
-    unrelated malformed siblings even when previously timed."""
-    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
-    deadline_rows = {
-        "rows": {
-            "3.12:tests/test_setup_cold.py#1/3": 50.0,
-            "3.12:tests/test_setup_cold.py#2/3": 900.0,
-            "3.12:tests/test_setup_cold.py#3/3": 50.0,
-        },
-        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
-    }
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)
-    }))
-    deadline_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(480.0, deadline_rows)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    # Unattributed 900 s shard #2/3 retains the known 3-way cut with the exact 900 s weight ONCE on #2/3
-    # (never retaining it at ~340 s, never cloning 900 s into 3x additive work, and never letting rolling
-    # historical green `pytest_work` discharge an unattributed timeout; rows 19033, 19053, 19058).
-    assert len(deadline_cut) == 3 and deadline_cut[1][1] >= 900.0
-    assert sum(weight for _, weight in deadline_cut) < 1700.0
-    green_work_timings = {
-        **deadline_rows,
-        "pytest_work": {f"3.12:0:tests/test_setup_cold.py::test_{idx}": 200.0 for idx in range(3, 6)},
-    }
-    green_work_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(480.0, green_work_timings)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert green_work_cut == deadline_cut
-    # Inclusive `pytest_work` (225 s/node) beside two measured 450 s shards over four 80 s recorded cases
-    # must never double-count setup and force four singletons (row 19054).
-    written(tmp_path, {
-        "test_four_balanced.py": "".join(f"def test_{index}():\n    pass\n" for index in range(4)),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)},
-        **{f"tests/test_four_balanced.py::test_{index}": [80.0, None, 0] for index in range(4)},
-    }))
-    try:
-        balanced_two = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_four_balanced.py#1/2": 450.0,
-                        "3.12:tests/test_four_balanced.py#2/2": 450.0,
-                    },
-                    "pytest_work": {
-                        f"3.12:0:tests/test_four_balanced.py::test_{index}": 225.0 for index in range(4)
-                    },
-                },
-                selected=("3.12", ["tests/test_four_balanced.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_four_balanced.py"
-        ]
-        assert balanced_two == [("1/2", 450.0), ("2/2", 450.0)]
-    finally:
-        (tmp_path / "tests/test_four_balanced.py").unlink(missing_ok=True)
-    _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys)
+def groups(*seconds: float | None) -> dict[str, float]:
+    """A whole cut's groups by their splits, each what it ran; one of None went unmeasured."""
+    return {f"{at}/{len(seconds)}": ran for at, ran in enumerate(seconds, start=1) if ran is not None}
 
 
-def _planned_file(ci, target: float, timings: dict, file: str = "tests/test_setup_cold.py",
-                  *, python: str = "3.12", selected: bool = True) -> list[dict]:
-    kw = {"selected": (python, [file])} if selected else {}
-    return [e for e in ci.plan(target, timings, **kw) if e["python"] == python and e["tests"] == file]
+def timed(rows: dict[str, float] | None = None, whole: float | None = None,
+          members: dict[str, tuple[int | str, ...]] | None = None, work: dict[int, float] | None = None,
+          **tagged: str) -> dict:
+    """armada's timings of `CUT` on 3.12: its `rows` by their splits ("" its whole file's), its file's
+    `whole`, the tests a group held (`members`) and each took (`work`), and the splits `tagged` cold, deadline
+    or unproven ("file" its file's, "row" its whole row's)."""
+    def key(split: str) -> str:
+        return f"3.12:{CUT}#{split}" if split not in ("", "file", "row") else f"3.12:{CUT}"
+
+    held: dict[str, dict | list] = {"rows": {key(split): seconds for split, seconds in (rows or {}).items()}}
+    if whole is not None:
+        held["files"] = {key(""): whole}
+    for tag, splits in tagged.items():
+        for kind in ("files", "rows"):
+            held[f"{tag}_{kind}"] = [key(split) for split in splits.split()
+                                     if (split == "file") == (kind == "files")]
+    if members is not None:
+        held["row_members"] = {key(split): [f"{CUT}::test_{at}" for at in tests]
+                               for split, tests in members.items()}
+    if work is not None:
+        held["pytest_work"] = {f"3.12:0:{CUT}::test_{at}": seconds for at, seconds in work.items()}
+    return held
 
 
-def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Partial, all-partial, and cross-cut deadline histories keep the 900 s bound without inflating
-    siblings from any timeout pace."""
-    f = "tests/test_setup_cold.py"
-    mid_3 = [f"{f}::test_{index}" for index in (3, 4, 5)]
-    mid_4 = [f"{f}::test_{index}" for index in (2, 3)]
-    partial_deadline = {
-        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 900.0},
-        "row_members": {f"3.12:{f}#2/3": mid_3},
-    }
-    complete_plus_partial = {
-        "rows": {f"3.12:{f}#1/2": 300.0, f"3.12:{f}#2/2": 300.0, f"3.12:{f}#2/3": 900.0},
-        "row_members": {f"3.12:{f}#2/3": mid_3},
-    }
-    for timing_case in (
-        partial_deadline,
-        {**partial_deadline, "files": {f"3.12:{f}": 450.0}},
-        complete_plus_partial,
-    ):
-        partial_cut = [
-            (e["split"], e["weight"])
-            for e in _planned_file(ci, 480.0, timing_case, selected=False)
-        ]
-        assert len(partial_cut) == 3 and partial_cut[1][1] >= 900.0
-        assert partial_cut[0][1] < 350.0 and partial_cut[2][1] < 350.0
-    all_partial = {
-        "rows": {f"3.12:{f}#1/3": 150.0, f"3.12:{f}#2/3": 150.0, f"3.12:{f}#2/4": 900.0},
-        "row_members": {f"3.12:{f}#2/4": mid_4},
-    }
-    all_partial_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, all_partial)]
-    assert len(all_partial_cut) == 4 and all_partial_cut[1][1] >= 900.0
-    assert max(all_partial_cut[idx][1] for idx in (0, 2, 3)) < 250.0
-    cross_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 800.0, f"3.12:{f}#2/4": 900.0},
-        "row_members": {f"3.12:{f}#2/4": mid_4},
-    })]
-    assert len(cross_cut) == 4 and cross_cut[1][1] >= 900.0
-    assert max(cross_cut[idx][1] for idx in (0, 2, 3)) < 60.0
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [18.75, 25.0, 0] for index in range(8)
-    }))
-    mixed_cross = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-        "rows": {
-            f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 800.0,
-            f"3.12:{f}#3/3": 50.0, f"3.12:{f}#2/4": 900.0,
-        },
-        "cold_rows": [f"3.12:{f}#2/3"],
-        "row_members": {f"3.12:{f}#2/4": mid_4},
-    })]
-    assert len(mixed_cross) == 4 and mixed_cross[1][1] >= 900.0
-    assert max(mixed_cross[idx][1] for idx in (0, 2, 3)) < 70.0
-    _assert_all_over_budget_setup(ci, tmp_path)
-    _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys)
+class Late(NamedTuple):
+    """A task whose tests an earlier run timed out at `by`: its own `weight`, the open deadline beside it."""
+
+    weight: float | tuple[float, float]
+    by: float = 900.0
 
 
-def _assert_all_over_budget_setup(ci, tmp_path) -> None:
-    """All-over-budget, deadline, and unproven observations (split and whole-file) never supply reusable
-    setup or pace to siblings or finer cuts (row 19083, 19099)."""
-    f = "tests/test_setup_cold.py"
-    mid_3 = [f"{f}::test_{index}" for index in (3, 4, 5)]
-    all_over_cut = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-        "rows": {f"3.12:{f}#1/2": 800.0, f"3.12:{f}#2/2": 800.0, f"3.12:{f}#2/3": 900.0},
-        "cold_rows": [f"3.12:{f}#1/2"],
-        "row_members": {f"3.12:{f}#2/3": mid_3},
-    })]
-    assert len(all_over_cut) == 3 and all_over_cut[1][1] >= 900.0
-    assert max(all_over_cut[0][1], all_over_cut[2][1]) < 100.0
-    # Complete-cut all-deadline & unproven (row 19099): eight 100 s warm cases with two 900 s deadline or
-    # unproven rows never fabricate 500 s setup per child (4x700=2800 s); forced finer cut ([100, 200])
-    # emits four exact 400 s groups carrying unresolved_deadline=900 s.
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
-    }))
-    two_900 = {f"3.12:{f}#1/2": 900.0, f"3.12:{f}#2/2": 900.0}
-    two_keys = [f"3.12:{f}#1/2", f"3.12:{f}#2/2"]
-    two_members = {
-        f"3.12:{f}#1/2": [f"{f}::test_{i}" for i in range(4)],
-        f"3.12:{f}#2/2": [f"{f}::test_{i}" for i in range(4, 8)],
-    }
-    dl_retained = _planned_file(
-        ci, 480.0, {"rows": two_900, "deadline_rows": two_keys, "row_members": two_members},
-    )
-    assert len(dl_retained) == 2 and [e["weight"] for e in dl_retained] == [900.0, 900.0]
-    unp_retained = _planned_file(ci, 480.0, {"rows": two_900, "unproven_rows": two_keys})
-    assert len(unp_retained) == 2
-    assert all(e["weight"] == 400.0 and e.get("unresolved_deadline") == 900.0 for e in unp_retained)
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [100.0, 200.0, 0] for index in range(8)
-    }))
-    for extra in ({"deadline_rows": two_keys, "row_members": two_members}, {"unproven_rows": two_keys}):
-        refined = _planned_file(ci, 480.0, {"rows": two_900, **extra})
-        assert len(refined) == 4
-        assert all(e["weight"] == 400.0 and e.get("unresolved_deadline") == 900.0 for e in refined)
-    # Below-cap unproven shards never supply setup (mixed cut, entirely below-cap unproven cut, or partial
-    # pace imputation) and unproven whole-file measurements (both `rows` fallback and `files`) never scale
-    # tests up or supply `trusted_setup` to newer splits.
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [25.0, None, 0] for index in range(8)
-    }))
-    mid_members = {f"3.12:{f}#2/3": mid_3}
-    for case in (
-        {
-            "rows": {f"3.12:{f}#1/2": 900.0, f"3.12:{f}#2/2": 400.0, f"3.12:{f}#2/3": 900.0},
-            "deadline_rows": [f"3.12:{f}#1/2", f"3.12:{f}#2/3"],
-            "unproven_rows": [f"3.12:{f}#2/2"],
-            "row_members": mid_members,
-        },
-        {
-            "rows": {f"3.12:{f}#1/2": 400.0, f"3.12:{f}#2/2": 400.0, f"3.12:{f}#2/3": 900.0},
-            "unproven_rows": two_keys,
-            "deadline_rows": [f"3.12:{f}#2/3"],
-            "row_members": mid_members,
-        },
-        {
-            "rows": {f"3.12:{f}#1/3": 400.0, f"3.12:{f}#2/3": 900.0},
-            "unproven_rows": [f"3.12:{f}#1/3"],
-            "deadline_rows": [f"3.12:{f}#2/3"],
-            "row_members": mid_members,
-        },
-        {
-            "rows": {f"3.12:{f}": 450.0, f"3.12:{f}#2/3": 900.0},
-            "unproven_rows": [f"3.12:{f}"],
-            "row_members": mid_members,
-        },
-        {
-            "files": {f"3.12:{f}": 450.0},
-            "unproven_files": [f"3.12:{f}"],
-            "rows": {f"3.12:{f}#2/3": 900.0},
-            "row_members": mid_members,
-        },
-    ):
-        sib = _planned_file(ci, 480.0, case)
-        assert len(sib) == 3 and sib[1]["weight"] >= 900.0
-        assert max(sib[0]["weight"], sib[2]["weight"]) < 100.0
-    _assert_whole_and_alternate_deadlines(ci, tmp_path)
+class Planned(NamedTuple):
+    """`CUT`, its tests recorded at `record`, planned for `target` seconds by `timings`: each task's weight,
+    or the bounds of it."""
+
+    record: dict
+    target: float
+    timings: dict
+    expected: list
+    source: str = "def test_{}():\n    pass\n"
+    census: bool = False
 
 
-def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
-    """Whole-file recuts, split overlays, effective-target risk, and localized alternate deadlines."""
-    f = "tests/test_setup_cold.py"
-    for whole_case in (
-        {"files": {f"3.12:{f}": 900.0}, "deadline_files": [f"3.12:{f}"]},
-        {"files": {f"3.12:{f}": 900.0}, "unproven_files": [f"3.12:{f}"]},
-        {"rows": {f"3.12:{f}": 900.0}, "unproven_rows": [f"3.12:{f}"]},
-    ):
-        recut = _planned_file(ci, 480.0, whole_case)
-        assert len(recut) == 2
-        assert all(e["weight"] == 100.0 and e.get("unresolved_deadline") == 900.0 for e in recut)
-    # Whole-file deadline coexisting with an older complete green split preserves `unresolved_deadline=900`
-    # on BOTH `files` and `rows` fallback without hiding the timeout behind the split.
-    for split_overlay in (
-        {
-            "files": {f"3.12:{f}": 900.0},
-            "deadline_files": [f"3.12:{f}"],
-            "rows": {f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
-        },
-        {
-            "rows": {f"3.12:{f}": 900.0, f"3.12:{f}#1/2": 200.0, f"3.12:{f}#2/2": 200.0},
-            "deadline_rows": [f"3.12:{f}"],
-        },
-    ):
-        whole_plus_split = _planned_file(ci, 480.0, split_overlay)
-        assert len(whole_plus_split) == 2
-        assert all(e["weight"] == 200.0 and e.get("unresolved_deadline") == 900.0 for e in whole_plus_split)
-    # Short unproven whole-file fragment below target never blocks a recut required by recorded work,
-    # and effective-target risk (`keep_limit(300)=450`) triggers recut on 500 s unproven whole or
-    # sub-limit tagged shard deadline.
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [100.0, None, 0] for index in range(8)
-    }))
-    short_unp = _planned_file(ci, 480.0, {"rows": {f"3.12:{f}": 200.0}, "unproven_rows": [f"3.12:{f}"]})
-    assert len(short_unp) == 2 and all(e["weight"] == 400.0 for e in short_unp)
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        f"{f}::test_{index}": [12.5, None, 0] for index in range(8)
-    }))
-    t300_unp = _planned_file(ci, 300.0, {"rows": {f"3.12:{f}": 500.0}, "unproven_rows": [f"3.12:{f}"]})
-    assert len(t300_unp) == 2
-    assert all(e["weight"] == 50.0 and e.get("unresolved_deadline") == 500.0 for e in t300_unp)
-    sub_dl = _planned_file(ci, 480.0, {
-        "rows": {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 400.0, f"3.12:{f}#3/3": 50.0},
-        "deadline_rows": [f"3.12:{f}#2/3"],
-    })
-    assert len(sub_dl) == 3 and all(e.get("unresolved_deadline") == 400.0 for e in sub_dl)
-    # Finer partial tagged 400 s deadline survives both beside an older 500 s completed 2-way cut AND
-    # beside a third 550 s partial cut: unverified members stay file-wide, verified members localize.
-    for extra_rows, want_len in (({}, 3), ({f"3.12:{f}#1/4": 550.0}, 4)):
-        finer_sub_dl = _planned_file(ci, 480.0, {
-            "rows": {f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0, f"3.12:{f}#2/3": 400.0, **extra_rows},
-            "deadline_rows": [f"3.12:{f}#2/3"],
-        })
-        assert len(finer_sub_dl) == want_len
-        assert all(e.get("unresolved_deadline") == 400.0 for e in finer_sub_dl)
-    localized_alt = _planned_file(ci, 480.0, {
-        "rows": {
-            f"3.12:{f}#1/2": 500.0, f"3.12:{f}#2/2": 500.0,
-            f"3.12:{f}#2/3": 900.0, f"3.12:{f}#1/4": 950.0,
-        },
-        "deadline_rows": [f"3.12:{f}#2/3"],
-        "row_members": {
-            f"3.12:{f}#2/3": [f"{f}::test_3", f"{f}::test_4"],
-            f"3.12:{f}#1/4": [f"{f}::test_0", f"{f}::test_1"],
-        },
-    })
-    assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
-    assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
-    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes,
-    # while process-variant deadlines (`#@prepare-sm90`, `#1/2@prepare-sm90`) never taint ordinary planning.
-    active_dl = _planned_file(ci, 480.0, {
-        "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
-        "row_members": {f"3.12:{f}#2/4": [f"{f}::test_2", f"{f}::test_3"]},
-        "active_deadlines": {
-            f"3.12:{f}#2/4": {
-                "seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"],
-                "graded": {"seconds": 850.0, "members": [f"{f}::test_6", f"{f}::test_7"]},
-            },
-            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0}, f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
-        },
-    })
-    assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
-    assert active_dl[3]["weight"] >= 850.0 and active_dl[0]["weight"] < 100.0
-    borrowed_dl = ci.borrowed({
-        "files": {f"3.12:{f}": 400.0},
-        "active_deadlines": {f"3.12:{f}": {"seconds": 700.0}, f"3.14:{f}": {"seconds": 950.0}},
-    }, "3.14")
-    assert borrowed_dl["active_deadlines"][f"3.14:{f}"]["seconds"] == 950.0
+def under(seconds: float) -> tuple[float, float]:
+    return 0.0, seconds
 
 
-def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
-    """Six equal cases cut into 3 shards (`#2/3 = 900`), then deleting `test_0` leaves 5 cases across 3
-    nonempty shards: without `row_members` or with an untimed new test all 3 shards carry file-scope
-    `unresolved_deadline=900`; with verified timed `row_members`, only overlapping shards carry risk."""
-    f = "tests/test_six_shift.py"
-    written(
-        tmp_path,
-        {"test_six_shift.py": "".join(f"def test_{index}():\n    pass\n" for index in range(1, 6))},
-    )
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"{f}::test_{index}": [50.0, None, 0] for index in range(1, 6)},
-        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
-    }))
-    six_rows = {f"3.12:{f}#1/3": 50.0, f"3.12:{f}#2/3": 900.0, f"3.12:{f}#3/3": 50.0}
-    try:
-        unverified = _planned_file(ci, 480.0, {"rows": six_rows}, file=f)
-        assert len(unverified) == 3 and all(e.get("unresolved_deadline") == 900.0 for e in unverified)
-        verified = _planned_file(ci, 480.0, {
-            "rows": six_rows,
-            "row_members": {f"3.12:{f}#2/3": [f"{f}::test_2", f"{f}::test_3"]},
-        }, file=f)
-        assert [e.get("unresolved_deadline") for e in verified] == [900.0, 900.0, None]
-        # Newly added untimed test in `row_members` keeps file-scope unresolved deadline (row 19097).
-        untimed = _planned_file(ci, 480.0, {
-            "rows": six_rows,
-            "row_members": {f"3.12:{f}#2/3": [f"{f}::test_new_timeout"]},
-        }, file=f)
-        assert len(untimed) == 3 and all(e.get("unresolved_deadline") == 900.0 for e in untimed)
-    finally:
-        (tmp_path / f).unlink(missing_ok=True)
+OVER = (900.0, 1000.0)
+"""The one task that carries a 900 s timeout nothing has attributed, once."""
+
+COLD_SETUP = [Late(890.0, 970.0), Late(890.0, 970.0), Late(810.0, 970.0)]
+"""Eight tests of 15 s warm and 80 s cold cut in three past a setup of 650 s, whose halves ran 970 s cold."""
+
+MIDDLE = {"2/3": (3, 4, 5)}
+"""What the second of three groups of eight tests held."""
+
+TIMED_OUT = groups(50.0, 900.0, 50.0)
+SIXTEEN = {f"{at}/16": 5.0 for at in range(1, 17)}
+SHARED = "@pytest.mark.shared_setup('one')\ndef test_{}():\n    pass\n"
+
+CUTS = {
+    # A cut more than twice as fine as its seconds need is cut afresh into the fewest groups, one within twice
+    # kept; what went unmeasured is imputed at the measured pace; a file no run measured is cut by its record,
+    # one measured whole at its pace, its excess no group's setup.
+    "too fine": Planned(taking(10, tests=range(12)), 100, timed(groups(*[20.0] * 12)), [60.0] * 4),
+    "fine enough": Planned(taking(10, tests=range(12)), 100, timed(groups(*[40.0] * 12)), [under(100)] * 12),
+    "kept": Planned(taking(10, tests=range(12)), 100, timed(groups(*[60.0] * 4)), [60.0] * 4),
+    "one group unmeasured": Planned(taking(10, tests=range(12)), 100, timed(groups(60, 60, 60, None)),
+                                    [60.0] * 4),
+    "unmeasured": Planned(taking(10, tests=range(12)), 100, timed(), [60.0] * 2),
+    "measured whole": Planned(taking(10, tests=range(12)), 100, timed({"": 480.0}), [80.0] * 6),
+    # Recorded cold seconds floor a warm measure, whole or cut, also at the wall budget.
+    "warm whole, cold tests": Planned(taking(5, 30, range(12)), 100, timed(whole=60.0), [90.0] * 4),
+    "warm halves, cold tests": Planned(taking(5, 30, range(12)), 100, timed(groups(30, 30)), [90.0] * 4),
+    "warm thirds, cold tests": Planned(taking(5, 30, range(12)), 100, timed(groups(20, 20, 20)), [120.0] * 3),
+    "past the wall when cold": Planned(taking(10, 80, range(24)), 675, timed(groups(120, 120)), [640.0] * 3),
+    # A group's setup is told on its own row's basis, warm or cold, before cold tests are added, on another
+    # interpreter's census too; a warm whole run wins over older cold groups.
+    "a warm setup": Planned(taking(15, 80), 675, timed(groups(710, 710)),
+                            [Late(890.0, 710.0)] * 2 + [Late(810.0, 710.0)]),
+    "a cold setup": Planned(taking(15, 80), 675, timed(groups(970, 970), cold="1/2 2/2"), COLD_SETUP),
+    "a setup of each": Planned(taking(15, 80), 675, timed(groups(710, 970), cold="2/2"), COLD_SETUP),
+    "a borrowed setup": Planned(taking(15, 80), 675, timed(groups(970, 970), cold="1/2 2/2"),
+                                COLD_SETUP, census=True),
+    "a borrowed cold whole": Planned(taking(15, 80), 675, timed(whole=1290.0, cold="file"), [645.0] * 2,
+                                     census=True),
+    "a warm whole over cold halves": Planned(taking(15, 80), 650,
+                                             timed(groups(970, 970), 150.0, cold="1/2 2/2"),
+                                             COLD_SETUP),
+    # One setup joins groups into a whole within the target.
+    "halves of 670 s past 650": Planned(taking(15, 80), 650, timed(groups(90, 350), cold="2/2"), [350.0] * 2),
+    "halves of 670 s within 680": Planned(taking(15, 80), 680, timed(groups(90, 350), cold="2/2"), [670.0]),
+    "one setup within 650": Planned(taking(15, 50), 650, timed(groups(260, 400), cold="2/2"), [600.0]),
+    "one setup past 550": Planned(taking(15, 50), 550, timed(groups(260, 400), cold="2/2"), [400.0] * 2),
+    "warm halves joined": Planned(taking(50), 650, timed(groups(400, 400)), [600.0]),
+    # Seconds a test's work includes never count its group's setup again (row 19054).
+    "work beside its groups": Planned(taking(80, tests=range(4)), 480, timed(
+        groups(450, 450), work=dict.fromkeys(range(4), 225.0)), [450.0] * 2),
+    # A timeout keeps its 900 s once, on the group that held its tests, and paces no other (rows 19033, 19053,
+    # 19058): over a whole cut, a partial one, one beside an older cut, and one across another cut's groups.
+    "a timeout": Planned(taking(18.75), 480, timed(TIMED_OUT, members=MIDDLE),
+                         [under(350), OVER, under(350)]),
+    "a timeout, its tests since green": Planned(taking(18.75), 480, timed(
+        TIMED_OUT, members=MIDDLE, work=dict.fromkeys((3, 4, 5), 200.0)), [under(350), OVER, under(350)]),
+    "a timeout in a partial cut": Planned(taking(18.75), 480, timed(groups(50, 900, None), members=MIDDLE),
+                                          [under(350), OVER, under(350)]),
+    "a timeout beside a whole run": Planned(taking(18.75), 480, timed(
+        groups(50, 900, None), 450.0, members=MIDDLE), [under(350), OVER, under(350)]),
+    "a timeout beside older halves": Planned(taking(18.75), 480, timed(
+        groups(300, 300) | {"2/3": 900.0}, members=MIDDLE), [under(350), OVER, under(350)]),
+    "a timeout across partial cuts": Planned(taking(18.75), 480, timed(
+        groups(150, 150, None) | {"2/4": 900.0}, members={"2/4": (2, 3)}),
+        [under(250), OVER, under(250), under(250)]),
+    "a timeout across a slow cut": Planned(taking(18.75), 480, timed(
+        groups(50, 800, None) | {"2/4": 900.0}, members={"2/4": (2, 3)}),
+                                           [under(60), OVER, under(60), under(60)]),
+    "a timeout across a slow cold group": Planned(taking(18.75, 25), 480, timed(
+        groups(50, 800, 50) | {"2/4": 900.0}, members={"2/4": (2, 3)}, cold="2/3"),
+        [under(70), OVER, under(70), under(70)]),
+    # Runs past the budget, timed out or unproven supply no setup and no pace to other groups or finer cuts
+    # (rows 19083, 19099): the work stays the record's, the deadline stands beside it.
+    "every older half past the budget": Planned(taking(18.75, 25), 480, timed(
+        groups(800, 800) | {"2/3": 900.0}, members=MIDDLE, cold="1/2"), [under(100), OVER, under(100)]),
+    "both halves timed out": Planned(taking(100), 480, timed(
+        groups(900, 900), members={"1/2": (0, 1, 2, 3), "2/2": (4, 5, 6, 7)}, deadline="1/2 2/2"),
+                                     [900.0] * 2),
+    "both halves unproven": Planned(taking(100), 480, timed(groups(900, 900), unproven="1/2 2/2"),
+                                    [Late(400.0)] * 2),
+    "both halves timed out, cut finer": Planned(taking(100, 200), 480, timed(
+        groups(900, 900), members={"1/2": (0, 1, 2, 3), "2/2": (4, 5, 6, 7)}, deadline="1/2 2/2"),
+        [Late(400.0)] * 4),
+    "both halves unproven, cut finer": Planned(taking(100, 200), 480, timed(
+        groups(900, 900), unproven="1/2 2/2"), [Late(400.0)] * 4),
+    "a timed-out and an unproven half beside a timeout": Planned(taking(25), 480, timed(
+        groups(900, 400) | {"2/3": 900.0}, members=MIDDLE, deadline="1/2 2/3", unproven="2/2"),
+        [Late(under(100)), Late(OVER), Late(under(100))]),
+    **{f"{name} beside a timeout": Planned(taking(25), 480,
+                                           timed(rows | {"2/3": 900.0}, whole, MIDDLE, **tagged),
+                                           [under(100), OVER, under(100)])
+       for name, rows, whole, tagged in (
+           ("two unproven halves", groups(400, 400), None, {"deadline": "2/3", "unproven": "1/2 2/2"}),
+           ("an unproven third", groups(400, None, None), None, {"deadline": "2/3", "unproven": "1/3"}),
+           ("an unproven whole row", {"": 450.0}, None, {"unproven": "row"}),
+           ("an unproven whole file", {}, 450.0, {"unproven": "file"}))},
+    # A whole file's timeout is cut by its record, beside older green halves too.
+    "a whole file timed out": Planned(taking(25), 480, timed(whole=900.0, deadline="file"),
+                                      [Late(100.0)] * 2),
+    "a whole file unproven": Planned(taking(25), 480, timed(whole=900.0, unproven="file"), [Late(100.0)] * 2),
+    "a whole row unproven": Planned(taking(25), 480, timed({"": 900.0}, unproven="row"), [Late(100.0)] * 2),
+    "a whole file timed out over green halves": Planned(taking(25), 480, timed(
+        groups(200, 200), 900.0, deadline="file"), [Late(200.0)] * 2),
+    "a whole row timed out over green halves": Planned(taking(25), 480, timed(
+        {"": 900.0} | groups(200, 200), deadline="row"), [Late(200.0)] * 2),
+    "a short unproven whole": Planned(taking(100), 480, timed({"": 200.0}, unproven="row"), [400.0] * 2),
+    "an unproven whole past the target's bound": Planned(taking(12.5), 300,
+                                                         timed({"": 500.0}, unproven="row"),
+                                                         [Late(50.0, 500.0)] * 2),
+    # A deadline whose tests are known stays with them; one whose are not is every task's.
+    "a short deadline": Planned(taking(12.5), 480, timed(groups(50, 400, 50), deadline="2/3"),
+                                [Late(under(500), 400.0)] * 3),
+    "a short deadline over older halves": Planned(taking(12.5), 480, timed(
+        groups(500, 500) | {"2/3": 400.0}, deadline="2/3"), [Late(under(500), 400.0)] * 3),
+    "a short deadline over older halves and a quarter": Planned(taking(12.5), 480, timed(
+        groups(500, 500) | {"2/3": 400.0, "1/4": 550.0}, deadline="2/3"), [Late(under(600), 400.0)] * 4),
+    "a deadline of known tests over a slow quarter": Planned(taking(12.5), 480, timed(
+        groups(500, 500) | {"2/3": 900.0, "1/4": 950.0}, members={"2/3": (3, 4), "1/4": (0, 1)},
+        deadline="2/3"),
+        [(950.0, 1000.0), Late(under(500)), Late(under(500)), under(500)]),
+    "a timeout, its first test since deleted": Planned(taking(50, tests=range(1, 6)), 480, timed(TIMED_OUT),
+                                                       [Late(under(500))] * 3),
+    "a timeout of known tests, its first test since deleted": Planned(
+        taking(50, tests=range(1, 6)), 480, timed(TIMED_OUT, members={"2/3": (2, 3)}),
+        [Late(under(500)), Late(under(500)), under(500)]),
+    "a timeout of a test since added": Planned(  # Row 19097.
+        taking(50, tests=range(1, 6)), 480, timed(TIMED_OUT, members={"2/3": ("new",)}),
+                                               [Late(under(500))] * 3),
+    "a timeout over two tests left": Planned(taking(50, tests=(1, 2)), 480, timed(TIMED_OUT),
+                                             [Late(under(500))] * 2),
+    "a timeout of the first of two tests left": Planned(
+        taking(50, tests=(1, 2)), 480, timed(TIMED_OUT, members={"2/3": (1,)}), [OVER, under(100)]),
+    "a timeout no finer cut divides": Planned(taking(50, tests=range(3)), 480, timed(
+        TIMED_OUT, members={"2/3": (1,)}), [under(100), OVER, under(100)]),
+    "a timeout in a sixteenth": Planned(taking(10, tests=range(16)), 480, timed(
+        SIXTEEN | {"1/16": 900.0}, members={"1/16": (0,)}), [OVER, *[under(50)] * 15]),
+    "a timeout in a sixteenth, one test deleted": Planned(taking(10, tests=range(15)), 480, timed(
+        SIXTEEN | {"1/16": 900.0}), [Late(under(50))] * 15),
+    "a timeout in the last sixteenth, one test deleted": Planned(taking(10, tests=range(15)), 480, timed(
+        SIXTEEN | {"16/16": 900.0}), [Late(under(50))] * 15),
+    "sixteen unproven": Planned(taking(10, tests=range(15)), 480, timed(
+        dict.fromkeys(SIXTEEN, 40.0), unproven=" ".join(SIXTEEN)), [150.0]),
+    "sixteen unproven past the target": Planned(taking(10, tests=range(15)), 100, timed(
+        dict.fromkeys(SIXTEEN, 40.0), unproven=" ".join(SIXTEEN)), [50.0] * 3),
+    # Tests of one setup are one task.
+    "a timeout of one shared setup": Planned(taking(18.75), 480, timed(TIMED_OUT), [OVER], SHARED),
+    "a deadline of one shared setup": Planned(  # Row 19109.
+        taking(18.75), 480, timed(TIMED_OUT, deadline="2/3"), [Late(150.0)], SHARED),
+    # Tests no run recorded keep their cut.
+    "unrecorded": Planned(taking(None, tests=range(2)), 480, timed(TIMED_OUT), [50.0, 900.0, 50.0]),
+    "unrecorded, a deadline": Planned(taking(None, tests=range(2)), 480, timed(TIMED_OUT, deadline="2/3"),
+                                      [Late(50.0)] * 3),
+    "unrecorded, a deadline in a partial cut": Planned(taking(None, tests=range(2)), 480, timed(
+        groups(50, 900, None), deadline="2/3"), [Late(50.0)] * 3),
+    "unrecorded, an unproven group": Planned(taking(None, tests=range(2)), 480, timed(
+        groups(200, 400, None), unproven="2/3"), [200.0] * 3),
+    "unrecorded, one group beside a whole run": Planned(taking(None, tests=range(2)), 480, timed(
+        groups(80, None, None), 900.0), [80.0, 410.0, 410.0]),
+    "unrecorded, an unproven whole": Planned(taking(None, tests=range(2)), 480,
+                                             timed({"": 120.0}, unproven="row"),
+                                             [480.0]),
+    "unrecorded, unproven halves": Planned(taking(None, tests=range(2)), 480, timed(
+        groups(45, 45), unproven="1/2 2/2"), [480.0]),
+    "unrecorded, a whole row timed out": Planned(taking(None, tests=range(2)), 480, timed(
+        {"": 900.0}, deadline="row"), [Late(480.0)]),
+    "unrecorded, a whole file timed out": Planned(taking(None, tests=range(2)), 480, timed(
+        whole=900.0, deadline="file"), [Late(480.0)]),
+}
+"""How a file is cut and weighed, by what its tests are recorded at and what its last runs measured."""
 
 
-def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
-    """Deleting `test_0` from 3 one-test shards shifts `test_1` from `#2/3` into `#1/2`: without
-    `row_members`, both surviving shards carry file-scope `unresolved_deadline=900`; with `row_members`,
-    the 900 s floor follows surviving `test_1` directly onto `#1/2` while `#2/2` stays 50 s."""
-    written(tmp_path, {
-        "test_three_units.py": "def test_1():\n    pass\ndef test_2():\n    pass\n",
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        "tests/test_three_units.py::test_1": [50.0, None, 0],
-        "tests/test_three_units.py::test_2": [50.0, None, 0],
-        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
-    }))
-    f3 = "tests/test_three_units.py"
-    three_rows = {f"3.12:{f3}#1/3": 50.0, f"3.12:{f3}#2/3": 900.0, f"3.12:{f3}#3/3": 50.0}
-    shifted_unverified = _planned_file(ci, 480.0, {"rows": three_rows}, file=f3)
-    assert len(shifted_unverified) == 2
-    assert all(e.get("unresolved_deadline") == 900.0 for e in shifted_unverified)
-    shifted_matched = _planned_file(ci, 480.0, {
-        "rows": three_rows, "row_members": {f"3.12:{f3}#2/3": [f"{f3}::test_1"]},
-    }, file=f3)
-    assert shifted_matched[0]["weight"] >= 900.0 and shifted_matched[1]["weight"] < 100.0
-    assert shifted_matched[1].get("unresolved_deadline") is None
-    _assert_nonempty_shifted_members(ci, tmp_path)
+def cut_of(ci, root: Path, case: Planned) -> list[dict]:
+    """`CUT`'s tasks under `case`."""
+    written(root, {"test_cut.py": "import pytest\n" + "".join(case.source.format(at) for at in case.record)})
+    (root / "tests/test_durations.json").write_text(json.dumps(
+        {f"{CUT}::test_{at}": held for at, held in case.record.items() if held is not None}))
+    python = "3.14" if case.census else "3.12"
+    return [entry for entry in ci.plan(case.target, case.timings, census=case.census)
+            if (entry["python"], entry["tests"]) == (python, CUT)]
 
 
-def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
-    """Verify unrecorded node-duration deadline bounds, unproven fills, and whole-file fallbacks."""
-    uf = "tests/test_unrecorded_deadline.py"
-    written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
-    try:
-        u_rows = {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0, f"3.12:{uf}#3/3": 50.0}
-        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)] == [
-            ("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
-        for rows_in in (u_rows, {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0}):
-            res = _planned_file(ci, 480.0, {"rows": rows_in, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
-            assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in res] == [
-                ("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
-        unrec_unp = _planned_file(ci, 480.0, {
-            "rows": {f"3.12:{uf}#1/3": 200.0, f"3.12:{uf}#2/3": 400.0},
-            "unproven_rows": [f"3.12:{uf}#2/3"]}, file=uf)
-        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_unp] == [
-            ("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
-        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-            "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0}}, file=uf)] == [
-            ("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
-        for unp_in in (
-            {"rows": {f"3.12:{uf}": 120.0}, "unproven_rows": [f"3.12:{uf}"]},
-            {"rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
-             "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"]},
-        ):
-            got = [(e["split"], e["weight"], e.get("unresolved_deadline"))
-                   for e in _planned_file(ci, 480.0, unp_in, file=uf)]
-            assert got == [("", 480.0, None)]
-        for dl_whole in (
-            {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]},
-            {"files": {f"3.12:{uf}": 900.0}, "deadline_files": [f"3.12:{uf}"]},
-        ):
-            got = [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
-                   for e in _planned_file(ci, 480.0, dl_whole, file=uf)]
-            assert got == [("", 480.0, 900.0, None)]
-    finally:
-        (tmp_path / uf).unlink(missing_ok=True)
-    # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.
-    of = "tests/test_one_unit_dl.py"
-    written(tmp_path, {"test_one_unit_dl.py": "def test_only(): pass\n"})
-    dur_path = tmp_path / "tests/test_durations.json"
-    old_dur = dur_path.read_text()
-    try:
-        dur_path.write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
-        for work_in, want_work in (({}, None), ({f"3.12:0:{of}::test_only": 140.0}, 140.0)):
-            got = _planned_file(ci, 480.0, {
-                "files": {f"3.12:{of}": 900.0}, "deadline_files": [f"3.12:{of}"],
-                **({"pytest_work": work_in} if work_in else {})}, file=of)
-            assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
-                    for e in got] == [("", 150.0, 900.0, want_work)]
-    finally:
-        dur_path.write_text(old_dur)
-        (tmp_path / of).unlink(missing_ok=True)
+def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
+    """Every case of `CUTS`: a file's tasks, each its weight, and beside it the deadline an earlier run of its
+    tests passed, where one is still open. The whole plan and one of the file alone cut it alike."""
+    for python in ("3.12", "3.14"):
+        interpreter(tmp_path, python)
+    wrong = []
+    for name, case in CUTS.items():
+        found = cut_of(ci, tmp_path, case)
+        splits = [f"{at}/{len(case.expected)}" for at in range(1, len(case.expected) + 1)]
+        agrees = [entry["split"] for entry in found] == (splits if len(splits) > 1 else [""])
+        for entry, expected in zip(found, case.expected, strict=False):
+            weight, by = expected if isinstance(expected, Late) else (expected, None)
+            low, high = weight if isinstance(weight, tuple) else (weight, weight)
+            agrees &= low <= entry["weight"] <= high and entry.get("unresolved_deadline") == by
+        if not agrees:
+            wrong.append(f"{name}: " + str([(entry["split"], entry["weight"],
+                                             entry.get("unresolved_deadline"))
+                                             for entry in found]))
+        elif not case.census:
+            assert [entry for entry in ci.plan(case.target, case.timings, selected=("3.12", [CUT]))
+                    if entry["tests"] == CUT] == found, name
+    if wrong:
+        pytest.fail("\n".join(wrong), pytrace=False)
 
 
-def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Verify unrecorded node durations, indivisible cuts, and fine-cut deadline coarsening."""
-    _assert_unrecorded_deadlines(ci, tmp_path)
-    # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
-    written(tmp_path, {
-        "test_three_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(3)),
-        "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(16)),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"tests/test_three_units.py::test_{index}": [50.0, None, 0] for index in range(3)},
-        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
-    }))
-    try:
-        unsplit = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-            "rows": {
-                "3.12:tests/test_three_units.py#1/3": 50.0,
-                "3.12:tests/test_three_units.py#2/3": 900.0,
-                "3.12:tests/test_three_units.py#3/3": 50.0,
-            },
-            "row_members": {"3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"]},
-        }, file="tests/test_three_units.py")]
-        assert len(unsplit) == 3 and unsplit[1][1] >= 900.0
-        _assert_shifted_member_deadlines(ci, tmp_path)
-        coarse_rows = {
-            f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 1 else 5.0)
-            for idx in range(1, 17)
-        }
-        kept_fine = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-            "rows": coarse_rows,
-            "row_members": {"3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"]},
-        }, file="tests/test_sixteen_units.py")]
-        assert len(kept_fine) == 16 and kept_fine[0][1] >= 900.0
-        written(tmp_path, {
-            "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
-        })
-        sixteen_f = "tests/test_sixteen_units.py"
-        kept_after_delete = _planned_file(ci, 480.0, {"rows": coarse_rows}, file=sixteen_f)
-        assert len(kept_after_delete) == 15
-        assert all(e.get("unresolved_deadline") == 900.0 for e in kept_after_delete)
-        tail_rows = {
-            f"3.12:{sixteen_f}#{idx}/16": (900.0 if idx == 16 else 5.0)
-            for idx in range(1, 17)
-        }
-        kept_tail = _planned_file(ci, 480.0, {"rows": tail_rows}, file=sixteen_f)
-        assert len(kept_tail) == 15 and all(e.get("unresolved_deadline") == 900.0 for e in kept_tail)
-        assert all(e["weight"] < 50.0 for e in kept_tail)
-        # Sixteen unproven 40 s shards over 150 s recorded work never inflate coarsening to 2x320 s.
-        unp_16 = {
-            "rows": {f"3.12:{sixteen_f}#{idx}/16": 40.0 for idx in range(1, 17)},
-            "unproven_rows": [f"3.12:{sixteen_f}#{idx}/16" for idx in range(1, 17)],
-        }
-        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, unp_16, file=sixteen_f)] == [
-            ("", 150.0),
-        ]
-        coarse_100 = _planned_file(ci, 100.0, unp_16, file=sixteen_f)
-        assert sum(e["weight"] for e in coarse_100) == 150.0
-        assert all(e["weight"] <= 100.0 for e in coarse_100)
-    finally:
-        (tmp_path / "tests/test_three_units.py").unlink(missing_ok=True)
-        (tmp_path / "tests/test_sixteen_units.py").unlink(missing_ok=True)
-    _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys)
-
-
-def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys) -> None:
-    """Shared-setup collapse preserves heaviest shard floor and scoped plans ignore broken siblings."""
-    written(tmp_path, {
-        "test_grouped_deadline.py": (
-            "import pytest\n"
-            + "".join(
-                f"@pytest.mark.shared_setup('one')\ndef test_{index}():\n    pass\n"
-                for index in range(8)
-            )
-        ),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)},
-        **{f"tests/test_grouped_deadline.py::test_{index}": [18.75, None, 0] for index in range(8)},
-        "tests/test_broken_setup.py::test_x": [10.0, None, 0],
-    }))
-    written(tmp_path, {
-        "test_broken_setup.py": (
-            "import pytest\npytestmark = pytest.mark.shared_setup(123)\ndef test_x(): pass\n"
-        ),
-    })
-    try:
-        gf = "tests/test_grouped_deadline.py"
-        g_rows = {f"3.12:{gf}#1/3": 50.0, f"3.12:{gf}#2/3": 900.0, f"3.12:{gf}#3/3": 50.0}
-        collapsed = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": g_rows}, file=gf)]
-        # Orphaned tagged 900 s split deadline on one-group file keeps additive weight separate (19109).
-        orphaned_one = _planned_file(
-            ci, 480.0, {"rows": g_rows, "deadline_rows": [f"3.12:{gf}#2/3"]}, file=gf,
-        )
-        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in orphaned_one] == [
-            ("", 150.0, 900.0),
-        ]
-        assert len(collapsed) == 1 and collapsed[0][0] == "" and collapsed[0][1] >= 900.0
-        scoped = ci.plan(650.0, {}, selected=("3.12", ["tests/test_setup_cold.py"]))
-        assert [e["tests"] for e in scoped] == ["tests/test_setup_cold.py"]
-        # Finer recut driven by cold records across a timed-out shard (`150/900/150` over eight 50 s warm /
-        # 240 s cold tests, middle cold) emits 8 singletons without cloning 900 s into additive work, attaches
-        # `unresolved_deadline=900` strictly to the split `#2/3` members (`4/8..6/8`), and surfaces them in
-        # `told_over_cap` stderr output.
-        (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-            f"tests/test_setup_cold.py::test_{index}": [50.0, 240.0, 0] for index in range(8)
-        }))
-        capsys.readouterr()
-        finer = [
-            e for e in ci.plan(
-                480.0,
-                {
-                    "rows": {
-                        "3.12:tests/test_setup_cold.py#1/3": 150.0,
-                        "3.12:tests/test_setup_cold.py#2/3": 900.0,
-                        "3.12:tests/test_setup_cold.py#3/3": 150.0,
-                    },
-                    "cold_rows": ["3.12:tests/test_setup_cold.py#2/3"],
-                    "row_members": {
-                        "3.12:tests/test_setup_cold.py#2/3": [
-                            f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)
-                        ],
-                    },
-                },
-                selected=("3.12", ["tests/test_setup_cold.py"]),
-            )
-            if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-        ]
-        finer_err = capsys.readouterr().err
-        assert len(finer) == 8 and all(e["weight"] < 400.0 for e in finer)
-        flagged = [e["split"] for e in finer if e.get("unresolved_deadline") == 900.0]
-        assert flagged == ["4/8", "5/8", "6/8"]
-        over_lines = [
-            line for line in finer_err.splitlines()
-            if line.startswith("plan: ") and line.endswith("]")
-        ]
-        assert len(over_lines) == 1
-        assert json.loads(over_lines[0].rsplit(": ", 1)[1]) == [
-            [900, e["name"]] for e in finer if e["split"] in {"4/8", "5/8", "6/8"}
-        ]
-        _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch)
-    finally:
-        (tmp_path / "tests/test_broken_setup.py").unlink(missing_ok=True)
-        (tmp_path / "tests/test_grouped_deadline.py").unlink(missing_ok=True)
-
-
-def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> None:
-    """Green cold jitter within deadband does not churn durations, aggregate cold drift, stale cold
-    cuts, and first/real changes do (idempotently), only task-scoped uncached rows update peaks, legacy
-    un-scoped >LARGE_FROM peaks are purged, and shared-cgroup samplers omit peak everywhere."""
-    f = "tests/test_setup_cold.py"
-    record = {
-        f"{f}::test_0": [10.0, 20.0, 600_000_000, "task"],
-        f"{f}::test_1": [10.0, 20.0, 4_800_000_000],
-        f"{f}::test_2": [10.0, 150.0, 15_548_448_768],
-        f"{f}::test_3": [10.0, None, 6_000_000_000, "task"],
-        **{f"tests/test_drift.py::test_{i}": [2.0, 2.0, 400_000_000] for i in range(20)},
-        **{f"tests/test_redist.py::test_{i}": [10.0, 140.0, 400_000_000] for i in range(8)},
-        **{f"tests/test_mixed_cold.py::test_{i}": [100.0, 140.0, 4_800_000_000] for i in range(8)},
-    }
-    kept = {node: ci.session.warm_cold(val)[0] for node, val in record.items()}
-    rows = {
-        f: [
-            {
-                "name": f"3.12:{f}", "exitCode": 0,
-                "tests": {f"{f}::test_0": 26.0, f"{f}::test_1": 70.0, f"{f}::test_2": 40.0,
-                          f"{f}::test_3": 12.0},
-                "cold": [f"{f}::test_0", f"{f}::test_1", f"{f}::test_2", f"{f}::test_3"],
-                "peak": 15_800_000_000, "peak_scope": "task", "cached": "stale-gha-key",
-            },
-            {
-                "name": f"3.12:{f}#1/2", "exitCode": 0,
-                "tests": {f"{f}::test_0": 26.0, f"{f}::test_1": 70.0, f"{f}::test_2": 40.0,
-                          f"{f}::test_3": 12.0},
-                "cold": [f"{f}::test_0", f"{f}::test_1", f"{f}::test_2", f"{f}::test_3"],
-                "peak": 15_548_448_768,
-            },
-        ],
-        "tests/test_drift.py": [{
-            "name": "3.12:tests/test_drift.py", "exitCode": 0,
-            "tests": {f"tests/test_drift.py::test_{i}": 15.0 for i in range(20)},
-            "cold": [f"tests/test_drift.py::test_{i}" for i in range(20)],
-        }],
-        "tests/test_redist.py": [
-            {
-                "name": "3.12:tests/test_redist.py#1/2", "exitCode": 0, "seconds": 720.0,
-                "tests": {f"tests/test_redist.py::test_{i}": 180.0 for i in range(4)},
-                "cold": [f"tests/test_redist.py::test_{i}" for i in range(4)],
-                "peak": 800_000_000, "peak_scope": "task",
-            },
-            {
-                "name": "3.12:tests/test_redist.py#2/2", "exitCode": 0, "seconds": 400.0,
-                "tests": {f"tests/test_redist.py::test_{i}": 100.0 for i in range(4, 8)},
-                "cold": [f"tests/test_redist.py::test_{i}" for i in range(4, 8)],
-                "peak": 800_000_000, "peak_scope": "task",
-            },
-        ],
-        "tests/test_mixed_cold.py": [
-            {
-                "name": "3.12:tests/test_mixed_cold.py#1/2", "exitCode": 0, "seconds": 700.0,
-                "tests": {f"tests/test_mixed_cold.py::test_{i}": 162.5 for i in range(4)},
-                "cold": [f"tests/test_mixed_cold.py::test_{i}" for i in range(4)],
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-            {
-                "name": "3.12:tests/test_mixed_cold.py#2/2", "exitCode": 0, "seconds": 450.0,
-                "tests": {f"tests/test_mixed_cold.py::test_{i}": 100.0 for i in range(4, 8)},
-                "peak": 4_000_000_000, "peak_scope": "task",
-            },
-        ],
-    }
-    folded = ci.fold.entries(ci.session, record, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
-    assert ci.session.warm_cold(folded[f"{f}::test_0"])[1] == 20.0
-    assert ci.session.warm_cold(folded[f"{f}::test_1"])[1] == 70.0
-    assert ci.session.warm_cold(folded[f"{f}::test_2"])[1] == 40.0
-    assert ci.session.warm_cold(folded[f"{f}::test_3"])[1] == 12.0
-    # Un-scoped legacy >5 GiB peak purged, task-scoped >5 GiB peak kept, un-scoped verdict peak ignored.
-    assert ci.session.peak(folded[f"{f}::test_0"]) == 600_000_000
-    assert ci.session.peak(folded[f"{f}::test_2"]) is None
-    assert ci.session.peak(folded[f"{f}::test_3"]) == 6_000_000_000
-    assert ci.session.peak(folded["tests/test_redist.py::test_0"]) == 800_000_000
-    assert ci.session.peak_scoped(folded["tests/test_redist.py::test_0"]) is True
-    assert ci.session.peak(folded["tests/test_mixed_cold.py::test_0"]) == 4_000_000_000
-    assert ci.session.peak_scoped(folded["tests/test_mixed_cold.py::test_0"]) is True
-    assert [ci.session.warm_cold(folded[f"tests/test_mixed_cold.py::test_{i}"])[1] for i in range(4)] == (
-        [162.5] * 4
-    )
-    assert all(ci.session.warm_cold(folded[f"tests/test_drift.py::test_{i}"])[1] == 15.0 for i in range(20))
-    # Equal-total cold redistribution (`140*8` -> `180*4 + 100*4`) refreshes stale 2-way cut idempotently.
-    assert [ci.session.warm_cold(folded[f"tests/test_redist.py::test_{i}"])[1] for i in range(8)] == (
-        [180.0] * 4 + [100.0] * 4
-    )
-    assert ci.fold.entries(
-        ci.session, folded, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts,
-    ) == folded
-    _assert_task_peak_attestation(ci, tmp_path, monkeypatch)
-
-
-def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
-    """Affirmative worker attestation (`DEW_TASK_CGROUP=1`) is required for `task_peak` and
-    `peak_scope='task'`; unset omits peak everywhere."""
-    from types import SimpleNamespace
-
-    fake_cg = SimpleNamespace(own=lambda _root: "cg", memory_peak=lambda _cg: 15_800_000_000)
-    written(tmp_path, {"test_shared_peak.py": "def test_ok():\n    pass\n"})
-    try:
-        out_unattested = tmp_path / "unattested.json"
-        out_fleet = tmp_path / "fleet.json"
-        with monkeypatch.context() as mp:
-            mp.setattr(ci.host, "cgroups", lambda: fake_cg)
-            mp.delenv("DEW_TASK_CGROUP", raising=False)
-            assert ci.peaks.task_peak(ci.host) is None
-            ci.task("3.12", ["tests/test_shared_peak.py"], "", out_unattested, 120.0, cache="off")
-            mp.setenv("DEW_TASK_CGROUP", "1")
-            assert ci.peaks.task_peak(ci.host) == 15_800_000_000
-            ci.task("3.12", ["tests/test_shared_peak.py"], "", out_fleet, 120.0, cache="off")
-        unattested_row = json.loads(out_unattested.read_text())["rows"][0]
-        fleet_row = json.loads(out_fleet.read_text())["rows"][0]
-        assert "peak" not in unattested_row and "peak_scope" not in unattested_row
-        assert fleet_row["peak"] == 15_800_000_000 and fleet_row["peak_scope"] == "task"
-    finally:
-        (tmp_path / "tests/test_shared_peak.py").unlink(missing_ok=True)
-
-
-def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
-        ci, tmp_path, monkeypatch, capsys):
-    """A file of twelve 10 s tests at a 100 s target: a cut more than twice as fine as its seconds need is cut
-    afresh into the fewest groups (`cuts.split`; 3,401 groups ran a median 26 to 70 s against 240 s), one
-    within twice is kept (test_step_memory recut to fewer groups ran past the cap); a cut some groups of which
-    went unmeasured keeps its cut, the rest imputed at the measured pace (`cuts.imputed_cut`); a file no run
-    measured is cut by its record; one measured whole is cut at its pace, its excess no group's setup."""
-    written(tmp_path, {"test_heavy.py": "".join(f"def test_{index}():\n    pass\n" for index in range(12))})
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {f"tests/test_heavy.py::test_{index}": [10.0, None, 0] for index in range(12)}))
+def test_a_deadline_is_told_beside_the_work_it_left_and_borrowed_by_another_interpreter(ci, tmp_path, capsys):
+    """The seconds a one-test file's work is known at stay its own beside its open deadline. A newer timeout
+    of other tests than an older cut's stands with them, one of a dry prepare's never with the file's own
+    tasks. A cut a cold record makes finer than a timed-out group leaves the deadline with that group's tests,
+    no task's work, and says them on stderr. An interpreter's census borrows another's deadline only for one
+    of its own that is shorter."""
     interpreter(tmp_path, "3.12")
+    for work, told in ((None, None), ({0: 140.0}, 140.0)):
+        [alone] = cut_of(ci, tmp_path, Planned(taking(150, tests=range(1)), 480, timed(
+            whole=900.0, work=work, deadline="file"), []))
+        assert (alone["split"], alone["weight"], alone["unresolved_deadline"], alone.get("work_seconds")) == (
+            "", 150.0, 900.0, told)
 
-    def cut(rows: dict[str, float]) -> list[tuple[str, float]]:
-        return [(entry["split"], entry["weight"]) for entry in ci.plan(100.0, {"rows": rows})
-                if entry["python"] == "3.12" and entry["tests"] == "tests/test_heavy.py"]
+    def tests(*held: int) -> list[str]:
+        return [f"{CUT}::test_{at}" for at in held]
 
-    def groups(count: int, each: float) -> list[float]:
-        return [weight for _, weight in cut({f"3.12:tests/test_heavy.py#{group}/{count}": each
-                                             for group in range(1, count + 1)})]
+    newer = {**timed(groups(50, 950, 50, 50), members={"2/4": (2, 3)}), "active_deadlines": {
+        f"3.12:{CUT}#2/4": {"seconds": 900.0, "members": tests(3, 4),
+                            "graded": {"seconds": 850.0, "members": tests(6, 7)}},
+        f"3.12:{CUT}#@prepare-sm90": {"seconds": 900.0}, f"3.12:{CUT}#1/2@prepare-sm90": {"seconds": 900.0}}}
+    found = cut_of(ci, tmp_path, Planned(taking(12.5), 480, newer, []))
+    assert [entry.get("unresolved_deadline") for entry in found] == [None, 900.0, 900.0, None]
+    assert found[3]["weight"] >= 850.0 and found[0]["weight"] < 100.0
 
-    assert groups(12, 20.0) == [60.0] * 4
-    assert len(groups(12, 40.0)) == 12
-    assert len(groups(4, 60.0)) == 4
-    assert cut({f"3.12:tests/test_heavy.py#{group}/4": 60.0 for group in range(1, 4)}) == [
-        (f"{group}/4", 60.0) for group in range(1, 5)]
-    assert cut({}) == [("1/2", 60.0), ("2/2", 60.0)]
-    assert [weight for _, weight in cut({"3.12:tests/test_heavy.py": 480.0})] == [80.0] * 6
+    capsys.readouterr()
+    finer = cut_of(ci, tmp_path, Planned(taking(50, 240), 480, timed(
+        groups(150, 900, 150), members=MIDDLE, cold="2/3"), []))
+    assert len(finer) == 8 and all(entry["weight"] < 400.0 for entry in finer)
+    late = [entry for entry in finer if entry.get("unresolved_deadline") == 900.0]
+    assert [entry["split"] for entry in late] == ["4/8", "5/8", "6/8"]
+    [line] = [line for line in capsys.readouterr().err.splitlines()
+              if line.startswith("plan: ") and line.endswith("]")]
+    assert json.loads(line.rsplit(": ", 1)[1]) == [[900, entry["name"]] for entry in late]
 
-    # Recorded cold durations floor warm fleet measures so a file that ran warm within the target is still
-    # split and weighed for cold runs (both whole-file and warm-cut timings), light cold files do not
-    # over-pack together, and a sharded check-1 site's cold entry never inflates its file's own row.
-    written(tmp_path, {
-        "test_light_cold_a.py": "def test_a():\n    pass\n",
-        "test_light_cold_b.py": "def test_b():\n    pass\n",
-        "test_site_only.py": SITE,
-    })
+    borrowed = ci.borrowed({"files": {f"3.12:{CUT}": 400.0}, "active_deadlines": {
+        f"3.12:{CUT}": {"seconds": 700.0}, f"3.14:{CUT}": {"seconds": 950.0}}}, "3.14")
+    assert borrowed["active_deadlines"][f"3.14:{CUT}"]["seconds"] == 950.0
+
+
+def test_a_plan_of_one_file_reads_no_other_and_light_files_pack_by_their_cold_seconds(ci, tmp_path):
+    """A plan of one file ignores another the planner refuses. Light files whose cold runs would not fit one
+    task are not packed into one, and a sharded site's cold seconds never weigh on its file's own row."""
+    interpreter(tmp_path, "3.12")
+    light = {f"test_light_{name}.py": f"def test_{name}():\n    pass\n" for name in "ab"}
+    written(tmp_path, {**light, "test_site_only.py": SITE})
     (tmp_path / "tests/test_durations.json").write_text(json.dumps({
-        **{f"tests/test_heavy.py::test_{index}": [5.0, 30.0, 0] for index in range(12)},
-        "tests/test_light_cold_a.py::test_a": [20.0, 80.0, 0],
-        "tests/test_light_cold_b.py::test_b": [20.0, 80.0, 0],
+        **{f"tests/test_light_{name}.py::test_{name}": [20.0, 80.0, 0] for name in "ab"},
         "tests/test_site_only.py::test_light": [1.0, None, 0],
-        "tests/test_site_only.py::test_site": [10.0, 400.0, 0],
-    }))
-    warm_whole = {
-        "files": {
-            "3.12:tests/test_heavy.py": 60.0,
-            "3.12:tests/test_light_cold_a.py": 20.0,
-            "3.12:tests/test_light_cold_b.py": 20.0,
-            "3.12:tests/test_site_only.py": 1.0,
-        },
-    }
-    plan_whole = [entry for entry in ci.plan(100.0, warm_whole) if entry["python"] == "3.12"]
-    heavy_whole = [(e["split"], e["weight"]) for e in plan_whole if e["tests"] == "tests/test_heavy.py"]
-    assert heavy_whole == [(f"{group}/4", 90.0) for group in range(1, 5)]
-    light_bins = [
-        e for e in plan_whole
-        if "3.12:tests/test_light_cold_a.py" in e.get("rows", ())
-        or "3.12:tests/test_light_cold_b.py" in e.get("rows", ())
-    ]
-    assert len(light_bins) == 2 and all(e["weight"] >= 80.0 for e in light_bins)
-    site_own = next(e for e in plan_whole if "3.12:tests/test_site_only.py" in e.get("rows", ()))
-    assert site_own["split"] == "" and site_own["weight"] < 100.0
-    assert cut({"3.12:tests/test_heavy.py#1/2": 30.0, "3.12:tests/test_heavy.py#2/2": 30.0}) == [
-        (f"{group}/4", 90.0) for group in range(1, 5)
-    ]
-    assert cut({f"3.12:tests/test_heavy.py#{group}/3": 20.0 for group in range(1, 4)}) == [
-        (f"{group}/3", 120.0) for group in range(1, 4)
-    ]
+        "tests/test_site_only.py::test_site": [10.0, 400.0, 0]}))
+    files = {**{f"3.12:tests/{name}": 20.0 for name in light}, "3.12:tests/test_site_only.py": 1.0}
+    plan = [entry for entry in ci.plan(100.0, {"files": files}) if entry["python"] == "3.12"]
+    packed = [entry["weight"] for entry in plan
+              if {f"3.12:tests/{name}" for name in light} & set(entry.get("rows", ()))]
+    assert len(packed) == 2 and min(packed) >= 80.0
+    own = next(entry for entry in plan if "3.12:tests/test_site_only.py" in entry.get("rows", ()))
+    assert own["split"] == "" and own["weight"] < 100.0
+    written(tmp_path, {"test_broken.py": "import pytest\npytestmark = pytest.mark.shared_setup(123)\n"
+                                         "def test_x(): pass\n"})
+    with pytest.raises(ci.session.Unplannable):
+        ci.plan(650.0, {})
+    scoped = ci.plan(650.0, {}, selected=("3.12", ["tests/test_light_a.py"]))
+    assert [entry["tests"] for entry in scoped] == ["tests/test_light_a.py"]
 
-    # Even at the 675 s wall budget (where KEPT * target = 1,012.5 s > 900 s WALL_CAP), an old 2-group warm
-    # cut whose cold groups would weigh 960 s each must recut within the wall budget.
-    written(tmp_path, {
-        "test_wide_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(24)),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {f"tests/test_wide_cold.py::test_{index}": [10.0, 80.0, 0] for index in range(24)}))
-    wide_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_wide_cold.py#1/2": 120.0,
-                                          "3.12:tests/test_wide_cold.py#2/2": 120.0}})
-        if e["python"] == "3.12" and e["tests"] == "tests/test_wide_cold.py"
-    ]
-    assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
-    _assert_cold_setup_and_census_cuts(ci, tmp_path, monkeypatch, capsys)
+
+def test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_and_were_its_own(ci):
+    """What a green run folds into the recorded durations (`fold.entries`): cold seconds within the deadband
+    stay, those drifted over a file, first told, changed, or moved between a cut's groups are written, and a
+    second fold of the same run changes nothing. A peak is written only where the task's own cgroup told it,
+    and a large one recorded before peaks said so is dropped."""
+    def recorded(name: str, warm: float, cold: float | None, *peak, count: int = 8) -> dict:
+        return {f"tests/test_{name}.py::test_{at}": [warm, cold, *peak] for at in range(count)}
+
+    def ran(name: str, tests: dict[int, float], split: str = "", *, cold: bool = True, **said) -> dict:
+        nodes = {f"tests/test_{name}.py::test_{at}": seconds for at, seconds in tests.items()}
+        return {"name": f"3.12:tests/test_{name}.py{split}", "exitCode": 0, "tests": nodes,
+                **({"cold": list(nodes)} if cold else {}), **said}
+
+    def task(peak: int) -> dict:
+        return {"peak": peak, "peak_scope": "task"}
+
+    first, second = range(4), range(4, 8)
+    record = {"tests/test_own.py::test_0": [10.0, 20.0, 600_000_000, "task"],
+              "tests/test_own.py::test_1": [10.0, 20.0, 4_800_000_000],
+              "tests/test_own.py::test_2": [10.0, 150.0, 15_548_448_768],
+              "tests/test_own.py::test_3": [10.0, None, 6_000_000_000, "task"],
+              **recorded("drift", 2.0, 2.0, 400_000_000, count=20),
+              **recorded("moved", 10.0, 140.0, 400_000_000),
+              **recorded("mixed", 100.0, 140.0, 4_800_000_000)}
+    own = {0: 26.0, 1: 70.0, 2: 40.0, 3: 12.0}
+    rows = {
+        "tests/test_own.py": [ran("own", own, **task(15_800_000_000), cached="stale-key"),
+                              ran("own", own, "#1/2", peak=15_548_448_768)],
+        "tests/test_drift.py": [ran("drift", dict.fromkeys(range(20), 15.0))],
+        "tests/test_moved.py": [
+            ran("moved", dict.fromkeys(first, 180.0), "#1/2", seconds=720.0, **task(800_000_000)),
+            ran("moved", dict.fromkeys(second, 100.0), "#2/2", seconds=400.0, **task(800_000_000))],
+        "tests/test_mixed.py": [
+            ran("mixed", dict.fromkeys(first, 162.5), "#1/2", seconds=700.0, **task(4_000_000_000)),
+            ran("mixed", dict.fromkeys(second, 100.0), "#2/2", cold=False, seconds=450.0,
+                **task(4_000_000_000))]}
+    kept = {node: ci.session.warm_cold(held)[0] for node, held in record.items()}
+
+    def folded(held: dict) -> dict:
+        return ci.fold.entries(ci.session, held, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
+
+    found = folded(record)
+
+    def cold(name: str, tests: Iterable[int]) -> list[float]:
+        return [ci.session.warm_cold(found[f"tests/test_{name}.py::test_{at}"])[1] for at in tests]
+
+    assert cold("own", range(4)) == [20.0, 70.0, 40.0, 12.0] and cold("drift", range(20)) == [15.0] * 20
+    assert cold("moved", range(8)) == [180.0] * 4 + [100.0] * 4 and cold("mixed", first) == [162.5] * 4
+    peaks = {node: (ci.session.peak(found[node]), ci.session.peak_scoped(found[node])) for node in found}
+    assert [peaks[f"tests/test_own.py::test_{at}"][0] for at in (0, 2, 3)] == [600_000_000, None,
+                                                                               6_000_000_000]
+    assert peaks["tests/test_moved.py::test_0"] == (800_000_000, True)
+    assert peaks["tests/test_mixed.py::test_0"] == (4_000_000_000, True)
+    assert folded(found) == found
+
+
+def test_a_tasks_peak_is_its_own_only_where_its_worker_says_its_cgroup_is(ci, tmp_path, monkeypatch):
+    """A row states the peak of its task's cgroup where the worker attests the cgroup is the task's alone
+    (`DEW_TASK_CGROUP=1`), and none where it does not."""
+    interpreter(tmp_path, "3.12")
+    written(tmp_path, {"test_peak.py": "def test_ok():\n    pass\n"})
+    (tmp_path / "tests/test_durations.json").write_text("{}")
+    monkeypatch.setattr(ci.host, "cgroups", lambda: SimpleNamespace(
+        own=lambda root: "cg", memory_peak=lambda cgroup: 15_800_000_000))
+    rows = {}
+    for attested in ("", "1"):
+        monkeypatch.setenv("DEW_TASK_CGROUP", attested)
+        ci.task("3.12", ["tests/test_peak.py"], "", tmp_path / "peak.json", 120.0, cache="off")
+        rows[attested] = row_of(tmp_path / "peak.json")
+    assert "peak" not in rows[""] and "peak_scope" not in rows[""]
+    assert (rows["1"]["peak"], rows["1"]["peak_scope"]) == (15_800_000_000, "task")
 
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):

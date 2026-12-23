@@ -36,7 +36,7 @@ from dew.nn.autoencoders import AutoEncoder, LatentAffine
 from dew.nn.autoencoders.kl import posterior_moments
 from dew.nn.conv import Conv
 from dew.nn.precision import at_least_fp32
-from dew.objectives.base import Objective, Pooled, Ratio, Summed
+from dew.objectives.base import Objective, Pooled, Ratio, Weighted
 
 AUTOENCODER = "autoencoder"
 """Where the trained autoencoder's parameters sit in `params`."""
@@ -347,8 +347,8 @@ class EndToEnd:
             charged_real, charged_fake = hinge_charges(real, fake)
             charged = tuple(mean_of(charge) for charge in (charged_real, charged_fake))
             # Half of each side's mean, from the discriminator's start: the two ratios' means summed.
-            terms["discriminator"] = Summed(tuple(Ratio(started * 0.5 * side.total, side.mass)
-                                                  for side in charged))
+            terms["discriminator"] = Weighted(tuple(Ratio(started * 0.5 * side.total, side.mass)
+                                                    for side in charged), (1.0, 1.0))
             hinge = terms["discriminator"].mean()[0]
         return total, hinge, terms
 

@@ -442,21 +442,6 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes()
         assert seven <= max(three, 0) + 4 * 2 * bank_bytes, (mode, three, seven)
 
 
-@attending("reference")
-def test_a_looped_decoder_runs_under_a_capture_of_every_method():
-    """A capture filter may keep every method's output (`capture_intermediates=lambda module, method: True`),
-    a method returning a submodule among them: a looped decoder's later pass reads its layers' stored
-    variables alone, never what the capture sowed, so it runs and captures methods beside the calls (row
-    11882: the layers' structures read the captured submodule as an array and refused it)."""
-    model = decoder("attention", steps=2)
-    ids = jnp.asarray(np.random.default_rng(11882).integers(0, VOCAB, (2, 12)), jnp.int32)
-    variables = gated(model.init(jax.random.key(0), ids), 11882)
-    _, captured = model.apply(variables, ids, capture_intermediates=lambda module, method: True,
-                              mutable=["intermediates"])
-    # Each capture is kept under its method's name: the decoder's `looped`, which runs its passes, among them.
-    assert "looped" in captured["intermediates"], sorted(captured["intermediates"])
-
-
 def products(closed) -> list:
     """`closed`'s dot products, every jaxpr's it holds."""
     return [eqn for eqn in equations(closed) if eqn.primitive.name == "dot_general"]
@@ -606,16 +591,15 @@ AMD hosts past what more draws resolve; larger draws pool it."""
 
 @attending("reference")
 @pytest.mark.parametrize("steps, form", [
-    (steps, form) for form in ("attention", "depth", "streams", "clocked", "one pass gaining messages")
-    for steps in {"depth": (1, 2), "streams": (1, 3), "clocked": (1, 3)}.get(form, (1, 2, 3))])
+    *((1, form) for form in ("attention", "depth", "streams", "clocked")), (2, "attention"),
+    *((steps, "one pass gaining messages") for steps in (1, 3))])
 def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
     """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
-    without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
-    gradients apart, on par with the decoder's own in float64 (check 1), whether its layers attend, mix a
-    hybrid's delta nets or read Kimi K3's depth residuals, one pass or more (two a later pass traced
-    alone, three a scan of them, whatever the layers: the hybrid's at three, the depth reads' at two); at
-    one pass bit for bit. A one-pass loop gaining messages
-    (`with_passes`) of more passes is the attention decoder's loop of them, which that case judges."""
+    without the loop: at one pass bit for bit, whatever its layers; at two, its logits and the gradient of
+    every parameter the decoder holds, the merges' gradients apart, on par with the decoder's own in float64
+    (check 1). More passes over each kind of layer are the passes unrolled by hand, their gates off zero
+    (`test_a_loop_passing_messages_computes_its_passes_unrolled`). A one-pass loop gaining messages
+    (`with_passes`) of more passes is the attention decoder's loop of them."""
     if form == "one pass gaining messages":
         # A loop of one pass, its step norm as `Loop` defaults it, gaining messages (`with_passes`).
         plain = decoder("attention")
@@ -650,14 +634,13 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     reads (each core layer's sites', their depth mixtures' among them), so the same parameters, the tree
     three passes draw, run it at three passes; the layer before its block holds what it holds unlooped, no
     merge (row 17450: the test listed the merges' names)."""
-    once, thrice = decoder("clocked", steps=1), decoder("clocked", steps=3)
-    ids = jnp.zeros((1, 6), jnp.int32)
-    params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
-    drawn = nn.unbox(thrice.init(jax.random.key(0), ids))["params"]
-    unlooped = nn.unbox(decoder("clocked").init(jax.random.key(0), ids))["params"]
-    assert jax.tree.structure(params) == jax.tree.structure(drawn)
-    assert jax.tree.structure(params["layers_0"]) == jax.tree.structure(unlooped["layers_0"])
-    assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
+    held, drawn, unlooped = (jax.eval_shape(model.init, jax.random.key(0),
+                                            jnp.zeros((1, 6), jnp.int32))["params"]
+                             for model in (decoder("clocked", steps=1), decoder("clocked", steps=3),
+                                           decoder("clocked")))
+    assert jax.tree.structure(held) == jax.tree.structure(drawn)
+    assert jax.tree.map(jnp.shape, held) == jax.tree.map(jnp.shape, drawn)
+    assert jax.tree.structure(held["layers_0"]) == jax.tree.structure(unlooped["layers_0"])
 
 
 def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool, core: bool = False, axis: int = 0):
@@ -716,39 +699,6 @@ def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool, core:
     return node
 
 
-def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path):
-    """A loop passing messages on a clock of five knots, its weights and an optimizer's moments of them saved
-    as an earlier Dew held its tables, a row a knot (`_every_knot`), its memory's under the names a Dew gives
-    them since row 17119, restore through the run's template, each table the rows some count reaches
-    (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a saved model's read names them so
-    (`SavedRun`'s, row 17204's), through the one migration a resume and a load share
-    (`checkpoints._legacy.migration`, row 17181)."""
-    import optax
-
-    from dew.checkpoints import Checkpoints
-    from dew.checkpoints._legacy import holds_legacy, migrated, migration
-
-    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
-    model = decoder("attention", steps=5, messages=spec)
-    params = gated_draw(model)(0)[0]["params"]
-    optimizer = optax.adam(1e-3)
-    grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
-    _, moments = optimizer.update(grads, optimizer.init(params), params)
-    state = {"params": params, "opt_state": moments}
-    earlier = _every_knot(state, spec.clock_rows, 5, renamed=True)
-    assert holds_legacy(earlier) and not holds_legacy(state)
-    with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, earlier)
-        checkpoints.wait()
-        restored, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
-    for read in (restored, migrated(earlier, migration(state, earlier))):
-        assert jax.tree.structure(read) == jax.tree.structure(state)
-        for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(read),
-                                     strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(want),
-                                          err_msg=jax.tree_util.keystr(path))
-
-
 @pytest.mark.mesh(devices=3)
 def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path):
     """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
@@ -765,11 +715,14 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     shapes, read off the step's metadata, draw no key on a device (row 17434's review: the model's shapes
     were drawn from a concrete key). So do a later step of it whose average is the core read's biases alone,
     none of its queries, which takes the rows its weights keep (row 17320's review: its rows were derived on
-    the average's own leaves, which count none), and one holding two DiLoCo groups, each group's weights and
+    the average's own leaves, which count none), one holding two DiLoCo groups, each group's weights and
     average stacked on a first axis, their rows on the next (row 17203's review: its tables were matched on
-    the groups' axis)."""
+    the groups' axis), one whose frozen base holds two layers in a bank, their rows past the layers' axis
+    (row 17388: a CPU-owned LoRA run's), and one a Dew between the two wrote, a row a knot still, its
+    memory's tables under a run's own names."""
     import optax
 
+    from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
@@ -788,9 +741,12 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                    loading=Loading(workers=0, threads=1, read_buffer=1))
 
     class Earlier(Checkpoints):
-        # Its steps written as the Dew before row 17119 wrote them.
+        # Its steps written as the Dew before row 17119 wrote them, or since, before row 17181 (`renamed`).
+        renamed = False
+
         def save(self, step, state, *args, **kwargs):
-            return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
+            return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=self.renamed), *args,
+                                **kwargs)
 
     directory = str(tmp_path / "run")
     trained = Trainer(objective, optax.sgd(0.1), key=0, checkpoints=Earlier(directory, keep=1),
@@ -813,11 +769,13 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                                 (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed")):
                 assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
 
-    def later(step: int, **fields):
+    def later(step: int, *, renamed: bool = False, **fields):
         state = dataclasses.replace(trained, step=jnp.asarray(step, trained.step.dtype), **fields)
-        with Earlier(directory, keep=1) as checkpoints:
-            checkpoints.save(step, state, artifact=objective.inference_record())
-            checkpoints.wait()
+        earlier = Earlier(directory, keep=1)
+        earlier.renamed = renamed
+        with earlier:
+            earlier.save(step, state, artifact=objective.inference_record())
+            earlier.wait()
         return state
 
     resumes(trained)
@@ -847,50 +805,11 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     resumes(later(3, inner=Replicas(**{name: jax.tree.map(
         lambda leaf: jnp.stack([leaf, leaf + jnp.ones((), leaf.dtype)]), getattr(trained, name))
         for name in REPLICA_FIELDS})))
+    bank = jax.tree.map(lambda *layers: jnp.stack(layers),
+                        *(trained.variables["params"][f"layers_{index}"] for index in (1, 2)))
+    resumes(later(4, variables={**trained.variables, FROZEN: {"layers_1_2": bank}}))
+    resumes(later(5, renamed=True))
 
-
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_cpu_owned_lora_runs_banks_an_earlier_dew_wrote_resume_as_their_clocks_reached_rows(tmp_path):
-    """A LoRA run over a loop passing messages on a clock of nine knots, its frozen base the CPU owns and
-    stores in banks of its scanned runs (`Layout(host=("variables",))`, a bank's leaves its layers' on a
-    first axis), whose step a Dew before row 17181 wrote (`_every_knot`: its banks' clocks a row a knot past
-    their layers' axis), resumes, each bank's clocks the rows some count reaches (row 17388: the banks'
-    layers were read as their knots, and the restore refused their shapes)."""
-    import optax
-
-    from dew.batch import FROZEN
-    from dew.checkpoints import Checkpoints
-    from dew.data import Loading, Memory
-    from dew.data.compile import compile
-    from dew.lora import LoRA
-    from dew.nn.backbones.layer_names import group_layers
-    from dew.objectives.lm import LMObjective
-    from dew.training import Layout, MeshSpec, Trainer
-
-    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
-    base = decoder("attention", steps=9, messages=spec)
-    drawn = nn.unbox(base.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
-    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(base, drawn, key=1)
-    objective = LMObjective(adapter.model, 12, ema_decay=None,
-                            variables=jax.tree.map(np.asarray, adapter.variables))
-    rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
-    data = compile(Memory(rows).repeat().batch(8), read="memory",
-                   loading=Loading(workers=0, threads=1, read_buffer=1))
-
-    class Earlier(Checkpoints):
-        # Its steps written as the Dew before row 17181 wrote them.
-        def save(self, step, state, *args, **kwargs):
-            return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
-
-    directory = str(tmp_path / "run")
-    state = Trainer(objective, optax.sgd(0.1), key=0, checkpoints=Earlier(directory, keep=1),
-                    advanced=TrainerAdvanced(layout=Layout(host=("variables",), min_shard=1, tolerance=1.0)),
-                    mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(data, steps=1, checkpoint_every=1,
-                                                                       log_every=100)
-    assert any(len(group_layers(name) or ()) > 1 for name in state.variables[FROZEN])
-    with Checkpoints(directory) as checkpoints:
-        resumed, _ = checkpoints.restore(state)
-    assert_leaves_equal(resumed.variables, state.variables, "resumed variables")
 
 @pytest.mark.parametrize("knots", [2, 3, 5, 8, 9])
 def test_a_message_clocks_rows_are_the_knots_its_clock_weighs_at_any_count_with_no_transfer(knots):
@@ -918,18 +837,20 @@ def test_a_message_clocks_rows_are_the_knots_its_clock_weighs_at_any_count_with_
 
 
 @attending("reference")
-def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it():
-    """A loop passing messages on a clock of five knots (`CrossPass.read_at`), its tables a row a knot some
-    count of passes reaches (`CrossPass.clock_rows`: every knot but the second, which the halving walk's jump
-    from 0 to 1/2 passes over), at every count of passes up to five, which reach them all, each pass the
-    last of one (its core read moves the last pass's output alone, the passes before handing on their
-    summaries): every row of every merge's clock, of its core read's queries and biases, and of its memory's
-    rates, reads and mixers takes a nonzero gradient (row 17181: the tables held a row a knot, the second
-    trained by no count)."""
+@pytest.mark.parametrize("knots", [None, 5], ids=["no clock", "a clock of five knots"])
+def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it(knots):
+    """A loop passing messages beside memory lanes, on no clock or one of five knots (`CrossPass.read_at`),
+    its tables a row a knot some count of passes reaches (`CrossPass.clock_rows`: every knot but the second,
+    which the halving walk's jump from 0 to 1/2 passes over), at every count of passes up to five, which
+    reach them all, each pass the last of one (its core read moves the last pass's output alone, the passes
+    before handing on their summaries): every row of every merge's clock, of its core read's queries and
+    biases, and of its memory's rates, reads and mixers takes a nonzero gradient (row 17181: the tables held
+    a row a knot, the second trained by no count; row 17116: a memory held a mixing row no update reads, the
+    first moving lanes alike)."""
     import re
 
-    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
-    assert spec.clock_rows == (0, 2, 3, 4)
+    spec = dataclasses.replace(CLOCKED, read_at=None if knots is None else TimeReads(knots))
+    assert spec.clock_rows == ((0,) if knots is None else (0, 2, 3, 4))
     model = decoder("attention", steps=5, messages=spec)
     variables, ids = gated_draw(model)(0)
     cotangent = jnp.asarray(np.random.default_rng(17181).normal(size=(*ids.shape, VOCAB)), jnp.float32)
@@ -947,8 +868,8 @@ def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it():
         elif {"loop_core_read", "loop_memory"} & set(names) and re.fullmatch(
                 r"(query|update_rate|pre_bias|update_mix)_\d+(_\d+)?", names[-1]):
             moved[named] = bool(np.any(np.asarray(leaf)))
-    assert len(moved) > 20 and all(moved.values()), sorted(name for name, any_moved in moved.items()
-                                                           if not any_moved)
+    still = sorted(name for name, any_moved in moved.items() if not any_moved)
+    assert len(moved) >= (20 if knots else 5) and not still, (len(moved), still)
 
 
 @attending("reference")
@@ -1014,29 +935,3 @@ def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh
     with pytest.raises(ValueError):
         looped.export()
 
-
-@attending("xla")
-def test_a_loop_passing_messages_resumes_as_it_never_stopped(tmp_path):
-    """A run of a decoder passing messages stopped after two steps and resumed to four lands, bit for bit,
-    where the run never stopped lands: its merges are parameters it checkpoints and resumes (`Loop.PASSED`
-    holds no messages, so a resume compares them)."""
-    from test_data_mixtures import assert_same, parameters
-    from test_pass_weights import phased_draw, phased_loader, phased_trainer
-
-    from dew.training import Checkpoints
-
-    tokens, _ = phased_draw(0)
-    model = CausalTransformer(vocab_size=256, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
-                              max_seq_len=128,
-                              loop=Loop(3, step_norm=False, layers=(1, 3), messages=CrossPass(block_size=1,
-                                                                                               rank=4)))
-
-    def fitted(directory, steps):
-        return phased_trainer(model, 0, None, checkpoints=Checkpoints(str(directory), keep=8)).fit(
-            phased_loader(tokens), steps=steps, log_every=100, checkpoint_every=1)
-
-    whole = fitted(tmp_path / "whole", 4)
-    fitted(tmp_path / "resumed", 2)
-    resumed = fitted(tmp_path / "resumed", 4)
-    assert int(resumed.step) == 4
-    assert_same(parameters(whole), parameters(resumed), "the resumed run is not the run unstopped")

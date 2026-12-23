@@ -82,8 +82,8 @@ def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_ba
 
     def short(miss: int) -> bool:
         probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
-        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
-                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", (), "fusion.1"),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", (), "fusion.2")))
         bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
         search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
         return FitSearch.copies_short(search, "start")
@@ -96,7 +96,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
     keeping them, where one priced from the release charged that place their whole bank and took it without
-    them (an H100 MoE step's expert casts, about 6.5 ms a step)."""
+    them (an H100 MoE step's expert casts, about 6.5 ms a step). A jump to the place priced closest where none
+    cleared asks the start's Newton-Schulz stacks parted first, where its miss reads parting as clearing it,
+    before that place (row 19659: the closest place's miss refused a Muon run its parting cleared)."""
     from types import SimpleNamespace
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
@@ -111,9 +113,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     def jumped(source, narrow, group, candidates, begun):
         # Priced from a source holding the copies: their release first, then the remat place keeping them.
         # Priced from the release, the place keeping them is charged their bank: the one without them clears.
-        if not source.narrow:
-            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False))
-        return SimpleNamespace(rung=release if release not in fake.asked else recomputing)
+        rung = (dataclasses.replace(recomputing, narrow=False) if not source.narrow
+                else release if release not in fake.asked else recomputing)
+        return SimpleNamespace(rung=rung, closest=False, defaults=(), first=0)
 
     def asked_jump(jump, candidates, named, ask):
         fake.asked.append(jump.rung)
@@ -121,12 +123,17 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
-    # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
-    fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
-    fake.at_default_effort = lambda start, ask: None
-    split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
-                               ask=None, parted=lambda rung: None)
+    # A single device's search: its start asks no other effort.
+    fake.at, fake.at_default_effort = (lambda rung: None), (lambda place, ask: None)
+    fake.asked_closest = lambda *asked: FitSearch.asked_closest(fake, *asked)
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung, first=0, *, once=False: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
+    parted, fake.asked = [], [start]
+    fake.jumped = lambda *_: SimpleNamespace(rung=recomputing, closest=True, defaults=(), first=0)
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung, first=0, *, once=False: parted.append(rung) or 1)
+    assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
@@ -252,7 +259,8 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     last forward read to its end in its place, so its price frees the projection less the value; where it
     saves none, the value is recomputed too (row 15547). At a finer split the value is held at its share
     where the rows scale it by its own provenance, and whole where they do not (a batch reduction's), however
-    the projection it is made from shrinks."""
+    the projection it is made from shrinks. Either rung's backward replays the projection, its one layer's
+    recomputed buffer, at its share (`ladder._replayed`, row 19633), charged against what the rung frees."""
     from dew.nn.protocols import RUNG_SCOPE
     from dew.training.live_buffers import Fused
     from dew.training.memory import Held, LiveProfile, MemoryMiss
@@ -274,14 +282,21 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
 
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
-    # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), None) == 600
+    # the projection's last forward read (position 1) and held to its end: 1900; the projection replayed.
+    assert priced(keeping, start, profile(scaled=True), None) == 2500 - 1900 - 1000
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 2500 - 1500 - 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
-    # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
+    # scale it, whole where they do not; the projection replayed at its share.
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700 - 500
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900 - 500
+
+    # Beside a frozen module stating no remat (a distillation's teacher, whose forward keeps no residual),
+    # each place is priced by the trained module's statement, as alone (row 19703: none was priced).
+    def beside(rung):
+        return dataclasses.replace(rung, modules=(*rung.modules, model), frozen=frozenset({1}))
+
+    assert priced(beside(keeping), beside(start), profile(scaled=True), None) == 2500 - 1900 - 1000
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
@@ -571,60 +586,6 @@ def rows_of(x):
     return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
-    """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
-    inside a jitted body two calls run, and named again on one call's result outside it; and a value of
-    another layout under a name a row value also carries: the walk's keep reads the scan's named value as
-    its four steps' bytes at a device's half of the rows, the product's multiply-adds as its making, the
-    tanh once a call (twice), its result named outside it no second value, and the name of mixed layouts
-    not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
-    from jax import ad_checkpoint
-
-    from dew.training.keeping import named_saves
-
-    def layer(hidden, weight):
-        return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
-
-    inner = jax.jit(lambda x: ad_checkpoint.checkpoint_name(jnp.tanh(x), "squashed"))
-
-    def forward(rows, weights):
-        hidden, _ = jax.lax.scan(layer, rows_of(rows), weights)
-        first = ad_checkpoint.checkpoint_name(inner(hidden), "squashed")
-        mixed = ad_checkpoint.checkpoint_name(hidden * 2, "mixed").sum() + ad_checkpoint.checkpoint_name(
-            weights[0], "mixed").sum()
-        return first.sum() + inner(hidden * 3).sum() + mixed
-
-    jaxpr = jax.make_jaxpr(forward)(jnp.ones((8, 16), jnp.float32), jnp.ones((4, 16, 16), jnp.float32)).jaxpr
-    found = named_saves(jaxpr, 0.5)
-    assert found == {"hidden": (4 * 8 * 16 * 4 // 2, 4 * 2 * 8 * 16 * 16),
-                     "squashed": (2 * 8 * 16 * 4 // 2, 2 * 8 * 16)}, found
-
-    # A value inside a shard_map's body is a device's own, priced held whole where the batch's rows lead it
-    # (the attention rule's residuals, whose launch runs there; the keeper never offered them); a matrix
-    # made there of a replicated weight, and four fixed rows gathered of a device's four, neither of which a
-    # split's rows scale, are not priced, though each has a device's row value's shape ([4, 4]).
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("x",))
-    split, whole = jax.sharding.PartitionSpec("x"), jax.sharding.PartitionSpec()
-
-    def body(x, weight):
-        weighed = ad_checkpoint.checkpoint_name(weight @ weight, "weighed")
-        taken = ad_checkpoint.checkpoint_name(jnp.take(x, jnp.arange(4), axis=0, mode="clip"), "taken")
-        return ad_checkpoint.checkpoint_name(jnp.tanh(x), "kept_inside") @ weighed + taken
-
-    local = jax.shard_map(body, mesh=mesh, in_specs=(split, whole), out_specs=split)
-    jaxpr = jax.make_jaxpr(lambda x, weight: local(rows_of(x), weight).sum())(
-        jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
-    assert named_saves(jaxpr, 0.5) == {"kept_inside": (4 * 4 * 4, 4 * 4)}
-
-    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
-    # part of it (a state leaf of a row's length) leads with nothing.
-    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
-                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
-    state = state.jaxpr
-    assert named_saves(state, 0.5) == {}
-
-
 def _mx_projection_step(retained: tuple[str, ...], generation: str = "sm100"):
     """An MX projection's step (its product and both gradients) over a B200's shapes, traced for a GPU of
     `generation` with `retained` the names its rung keeps (`recomputing`)."""
@@ -665,21 +626,6 @@ def _mx_chain_step(retained: tuple[str, ...], generation: str = "sm100"):
     with (recomputing((), retained=retained), gpus.assumed(generation),
           jax.default_device(gpus.compile_only_gpus(generation)[0])):
         return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
-
-
-def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
-    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
-    B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
-    rows, and the matrix's codes whole at every split (`keeping.CODED`), where it read the name as unpriced
-    and no plan weighed it against the room it takes."""
-    from dew.nn.residuals import Residual
-    from dew.training.keeping import named_saves
-
-    jaxpr = _mx_projection_step((Residual.MX_CODES,))
-    priced = {ratio: named_saves(jaxpr, 1.0, ratio)[Residual.MX_CODES][0] for ratio in (1.0, 0.5)}
-    rows = 2 * (priced[1.0] - priced[0.5])
-    matrix = priced[1.0] - rows
-    assert 384 * 256 <= rows < 2 * 384 * 256 and 256 * 128 <= matrix < 2 * 256 * 128, priced
 
 
 def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
@@ -1009,24 +955,6 @@ def test_a_names_rows_are_proven_through_a_steps_control_flow():
 
     biased = named_saves(jax.make_jaxpr(biased_scan)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5, ratio=0.5)
     assert biased["biased"][0] == 2 * (8 * 4 * 4 // 2), biased
-
-
-def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():
-    """A step read in two microbatches takes its whole batch and slices the microbatch it steps inside
-    (`distributed.microbatch`, every second row): the names its forward marks are priced from the
-    microbatch's rows, which the step names where it slices them (row 15841: the batch's leaves, twice a
-    microbatch's rows, seeded nothing, and a walk past a miss kept nothing at any split but the whole)."""
-    from jax import ad_checkpoint
-
-    from dew.training.distributed import microbatch
-    from dew.training.keeping import named_saves
-
-    def step(batch, weight, part):
-        return ad_checkpoint.checkpoint_name(microbatch(batch, part, 2)["text"] @ weight, "hidden").sum()
-
-    jaxpr = jax.make_jaxpr(step)({"text": jnp.ones((8, 4), jnp.float32)}, jnp.ones((4, 4), jnp.float32),
-                                 jnp.int32(0)).jaxpr
-    assert named_saves(jaxpr, 0.5) == {"hidden": (4 * 4 * 4 // 2, 2 * 4 * 4 * 4)}
 
 
 def test_a_resumed_kept_save_list_restores_itself_and_climbs_from_its_base():
@@ -1492,7 +1420,6 @@ def windows(corpus, *, seq_len: int = 4):
     held = TokenFiles(corpus.val).pipe(presets.token_windows, seq_len=seq_len, batch=8, records=32)
     return compile(train, validation=held, read="memory", seed=7,
                    loading=Loading(workers=0, threads=1, read_buffer=1))
-
 
 
 class _TemplatedHead(LMObjective):

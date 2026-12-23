@@ -17,7 +17,6 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
         Ratio,
         Shown,
         Step,
-        Summed,
         Weighted,
     )
     from dew.objectives.distillation import DistillationObjective
@@ -34,7 +33,6 @@ _EXPORTS = {
     "Ratio": "dew.objectives.base",
     "Shown": "dew.objectives.base",
     "Step": "dew.objectives.base",
-    "Summed": "dew.objectives.base",
     "Weighted": "dew.objectives.base",
     "DistillationObjective": "dew.objectives.distillation",
     "RefinementLoss": "dew.objectives.refinement",
@@ -54,6 +52,5 @@ __all__ = [
     "RefinementLoss",
     "Shown",
     "Step",
-    "Summed",
     "Weighted",
 ]

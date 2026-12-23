@@ -834,11 +834,12 @@ class LiveSet:
 
     scaled: int
     unknown: int
-    made: tuple[tuple[int, str, tuple[str, ...]], ...] = ()
+    made: tuple[tuple[int, str, tuple[str, ...], str], ...] = ()
     """Each buffer not an argument's and no library call's scratch (`LiveBuffer.role`'s `workspace`, which a
     recomputation frees none of): its bytes, the `op_name` of the op that made it and the `checkpoint_name`
-    names it carries, which a search reads what a remat rung or a release frees by (`forward_bytes`). A
-    workspace is held in `scaled` and `unknown` all the same: it is live at the peak."""
+    names it carries, which a search reads what a remat rung or a release frees by (`forward_bytes`), and the
+    HLO instruction defining it, which a miss names where no op name does (`heaviest`). A workspace is held in
+    `scaled` and `unknown` all the same: it is live at the peak."""
     profile: LiveProfile | None = None
     """Its compile's whole schedule (`LiveProfile`), where it was read (`of`'s `profiled`) and its backend
     states one: what a rung frees of its peak wherever that peak moves (`frees`)."""
@@ -862,7 +863,7 @@ class LiveSet:
             if buffer.kind == "parameter":
                 continue
             if buffer.role != "workspace":
-                made.append((buffer.bytes, buffer.op_name, tuple(buffer.names)))
+                made.append((buffer.bytes, buffer.op_name, tuple(buffer.names), buffer.instruction))
             scales = buffer.scales(rows)
             if scales is None:
                 category = "unknown"
@@ -884,15 +885,16 @@ class LiveSet:
         among them, row 12884) that `dropped` (an op name and the names its value carries) says a rung would
         not keep: those a backward reads, never the backward's own temporaries, which recomputation does not
         free."""
-        return sum(size for size, op_name, names in self.made
+        return sum(size for size, op_name, names, _ in self.made
                    if forward_made(op_name) and dropped(op_name, names))
 
     def heaviest(self, count: int) -> list[tuple[int, int, str, tuple[str, ...]]]:
         """Its peak's buffers (`made`) grouped by the op that made them and the names they carry, heaviest
-        first, the first `count`: each group's bytes, its buffers, the op and the names."""
+        first, the first `count`: each group's bytes, its buffers, the op (where none states one, the kind of
+        HLO instruction defining it, `<copy>`, `<fusion>`: its maker) and the names."""
         groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
-        for size, op_name, names in self.made:
-            group = groups.setdefault((op_name, names), [0, 0])
+        for size, op_name, names, instruction in self.made:
+            group = groups.setdefault((op_name or f"<{instruction.split('.')[0]}>", names), [0, 0])
             group[0] += size
             group[1] += 1
         ranked = sorted(groups.items(), key=lambda grouped: grouped[1][0], reverse=True)[:count]
@@ -903,7 +905,7 @@ class LiveSet:
         where its working values (a Newton-Schulz iteration's joined stacks) lie: none of a peak within the
         forward or the backward, and none of a value no op states (an unknown phase's, never counted as the
         update's)."""
-        return sum(size for size, op_name, _ in self.made if UPDATE_SCOPE in op_name)
+        return sum(size for size, op_name, _, _ in self.made if UPDATE_SCOPE in op_name)
 
     def frees(self, dropped: Callable[[str, tuple[str, ...]], bool]) -> int:
         """What a rung that does not keep the forward's values `dropped` says it does not keep frees of the

@@ -53,7 +53,7 @@ from dew.layout import (
 )
 from dew.nn.block_draft import VISITS_SKIPPED, CheckedPasses
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import collected, program
 from dew.nn.kv_cache import (
     STAGED,
     RegroupedCall,
@@ -1397,16 +1397,25 @@ def generate(model: nn.Module, params: Variables,
     compiled = program(_checked, static_argnames=("model", "trips", "pad_id", "n", "packing", "head"),
                        in_shardings=(None, plan.sharding, plan.sharding, None, None, None, None, None, None),
                        out_shardings=(None, plan.sharding))
+    # A call compiled ahead of its run (`collecting`: a preview's, beside its run's training or before it)
+    # places its rows as shapes and reads nothing back: the program it compiles is the one a call runs.
+    ahead = collected()
+
+    def held(tree):
+        return tree if not ahead else jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), tree)
+
     # A tree a loader owns arrives packed; one borrowed from a live objective packs in the call. The rows
     # are placed before the program runs on their mesh (`RowPlan.running`).
     storage, packing = decoding_storage(model, params), pending(model, params)
-    rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
+    rows, keys, budget = plan.place(held(request.padded())), plan.keys(request.key), np.int32(max_new_tokens)
     with plan.running():
         # A count of a looped model's passes a row's own, traced: one program for every count, this process's
         # rows' checked counts padded and placed as their prompts are (`RowPlan`).
-        passes = None if counts is None else plan.place(plan.pad(counts))
+        passes = None if counts is None else plan.place(held(plan.pad(counts)))
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
                                    progress, passes, packing, sampling.head)
-    # The error's flags are the one read a request waits on.
-    jax.device_get(failure).throw()
+    if not ahead:
+        # The error's flags are the one read a request waits on.
+        jax.device_get(failure).throw()
     return replace(output, rows=plan.rows * n)

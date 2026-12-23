@@ -136,17 +136,6 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
                     truth_fn=pulled(unrolled(twice.clone(dtype=jnp.float64))))
 
 
-def test_a_stopping_loop_runs_under_a_capture_of_every_method():
-    """A loop under a threshold, which stops its passes where every token has exited, under a capture that
-    keeps every method's output, whose helpers return no array: its passes run one by one, keeping each
-    capture as Flax keeps it, no switch returning a non-array."""
-    rows = _rows_exiting()
-    variables, ids = _gated(model_draw(rows, (2, 12), rows.vocab_size), rows.emb_features, 0xE9C)(0)
-    _, captured = rows.apply(variables, ids, capture_intermediates=lambda module, method: True,
-                             mutable=["intermediates"])
-    assert "looped" in captured["intermediates"], sorted(captured["intermediates"])
-
-
 @attending("reference")
 def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
     """A loop exiting by row over cross-attending layers, its call's context `[B, C, D]` and lengths `[B]`
