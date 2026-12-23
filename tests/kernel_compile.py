@@ -77,16 +77,17 @@ def ptxas_read(evidence: compile_evidence.Evidence) -> Assembled:
                            if code in LOSSES))
 
 
-def shared_exceeded(error: BaseException) -> int | None:
-    """The shared memory bytes a kernel asked for where `error` is, or was raised from, Mosaic GPU's refusal
-    as it lowers of a kernel whose shared memory a block of the GPU does not hold (`SharedMemoryExceeded`);
-    None where it is no such refusal."""
+def lowering_asked(error: BaseException) -> dict[str, int]:
+    """What a kernel asked of each resource past a block of its GPU where Mosaic GPU refused it as it lowers,
+    `error` or one it was raised from (`SharedMemoryExceeded`): its shared bytes, by the resource's name as
+    XLA's refusal of a compiled program names it (`compiling.resources_asked`, `assembled.BlockNeed`); empty
+    where it is no such refusal."""
     seen: BaseException | None = error
     while seen is not None:
         if isinstance(seen, SharedMemoryExceeded):
-            return seen.requested
+            return {"SHARED_MEMORY_BYTES": seen.requested}
         seen = seen.__cause__ or seen.__context__
-    return None
+    return {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -327,16 +328,25 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
 
 
 def refused(record: dict) -> bool:
-    """Whether a compiled record failed as a program: its error, or shared bytes past its block's limit
-    (a Triton kernel's, or XLA's refusal of a block, which a Mosaic GPU program states only then)."""
-    return "error" in record or ("shared" in record and record["shared"] > record["limit"])
+    """Whether a compiled record failed as a program: its error, a block's resources its refusal asked past
+    its GPU's (`asked`), or its Triton kernels' shared bytes past its block's limit (a GPU's record's alone,
+    a TPU's stating none)."""
+    return "error" in record or "asked" in record or (
+        "shared" in record and record["shared"] > record["limit"])
 
 
 def failures(found: list[dict]) -> list[str]:
-    """Each compiled record's failure, if any: its error, or its shared bytes past its block's limit."""
-    return [f"{record['name']}: {record['error']}" if "error" in record else
-            f"{record['name']}: {record['shared']} shared bytes, limit {record['limit']}"
-            for record in found if refused(record)]
+    """Each compiled record's failure, if any: its error, what its refusal asked of a block, or its shared
+    bytes past its block's limit."""
+    def why(record: dict) -> str:
+        if "error" in record:
+            return record["error"]
+        if "asked" in record:
+            return "asks " + ", ".join(str(assembled.BlockNeed(resource, figure))
+                                       for resource, figure in sorted(record["asked"].items()))
+        return f"{record['shared']} shared bytes, limit {record['limit']}"
+
+    return [f"{record['name']}: {why(record)}" for record in found if refused(record)]
 
 
 def compile_kernels(cases, generation: str) -> list[dict]:
@@ -406,9 +416,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     share compilation and judge their own binaries against the same modules and caller list."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
-    lowering, compiling = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
-                           else (None, None))
-    for dumped in (lowering, compiling):
+    lowering, compile_dump = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
+                              else (None, None))
+    for dumped in (lowering, compile_dump):
         if dumped is not None:
             dumped.mkdir()
     dumping = _dumped(str(lowering)) if lowering is not None else contextlib.nullcontext()
@@ -420,12 +430,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             kept = [] if evidence is not None else None
             lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
-        # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
-        refused = shared_exceeded(error)
-        if refused is None:
-            record["error"] = f"it does not lower: {str(error)[-800:]}"
+        # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a compiled one does.
+        if asked := lowering_asked(error):
+            record["asked"] = asked
         else:
-            record["shared"] = refused
+            record["error"] = f"it does not lower: {str(error)[-800:]}"
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
         record["exhausted"] = isinstance(error, refusals.Exhausted)
@@ -454,13 +463,13 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         named = {kernel_names.launch_name(call.name, call.launch): bodies[call.ir] for call in calls}
         record["scratch"] = {name: [launch.scratch, launch.columns] for name, launch in named.items()}
         record["allocated"] = {name: launch.allocated for name, launch in named.items()}
-    printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
+    printing = _dumped(str(compile_dump)) if compile_dump is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
     def compiled() -> compile_records.Compile:
         executable = lowered.compile()
-        if compiling is not None:
-            _held_printed(compiling, modules)
+        if compile_dump is not None:
+            _held_printed(compile_dump, modules)
         proto = None
         if mesh is not None:
             (module,) = executable.runtime_executable().hlo_modules()
@@ -470,21 +479,22 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     try:
         with printing:
             key = record["lowered"] = _record_key(lowered, generation, mesh)
-            if (same := (earlier or {}).get(key)) is not None:
+            # A refused program's verdict is no build's but its own: another build compiles it afresh.
+            if (same := (earlier or {}).get(key)) is not None and not refused(same):
                 record.update({k: same[k] for k in ("binaries", "route", "thunks") if k in same},
                               same=same["name"])
                 return None
             made = compile_records.kept(key, compiled, program=True, routed=mesh is not None)
     except jax.errors.JaxRuntimeError as error:
-        asked = report.shared_asked(error.payloads)
-        if asked is None:
-            record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
+        # Every resource its refusal names, a Blackwell kernel's tensor memory columns among them.
+        if asked := compiling.resources_asked(error.payloads):
+            record["asked"] = asked
         else:
-            record["shared"] = asked
+            record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         return None
     finally:
-        if compiling is not None:
-            _read_printed(compiling.glob("*.ptx"), modules)
+        if compile_dump is not None:
+            _read_printed(compile_dump.glob("*.ptx"), modules)
     if mesh is not None and made.module is not None:
         record["route"] = _route(lowered, made.module, mesh)
     record["thunks"] = [name for name, _ in made.thunks]
@@ -1016,7 +1026,8 @@ def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: l
 
 def _stepped_by(run: dict) -> tuple:
     """Every input a gate uses to step past a build's refusal."""
-    return refused(run), run.get("error"), run.get("shared"), spill_roles([run]), bool(_run_failures(run))
+    return (refused(run), run.get("error"), run.get("shared"), tuple(sorted(run.get("asked", {}).items())),
+            spill_roles([run]), bool(_run_failures(run)))
 
 
 def _refusals(certification: report.Certification) -> dict:
@@ -1029,7 +1040,7 @@ def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | No
     A cache hit has no independent compile to judge. Missing PTX and assembly errors also require
     the second build's own trace.
     """
-    if any(field in first for field in ("error", "shared")) or "lowered" not in first:
+    if any(field in first for field in ("error", "asked", "shared")) or "lowered" not in first:
         return None
     alike = []
     for found in certified:

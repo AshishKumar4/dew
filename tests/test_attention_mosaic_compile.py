@@ -349,7 +349,8 @@ def _backward_rows() -> list[Row]:
             def beyond(record: dict) -> None:
                 every = runs([record])
                 assert every and all(
-                    r.get("shared", 0) > r["limit"] or r["name"] in spills([r]) for r in every)
+                    r.get("asked", {}).get("SHARED_MEMORY_BYTES", 0) > r["limit"] or r["name"] in spills([r])
+                    for r in every)
 
             return KernelCase(f"beyond-{label}", lambda: op.lowering(ba, least)), beyond
 
