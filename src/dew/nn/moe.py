@@ -1432,18 +1432,8 @@ def expert_dispatch[Parameters](
     them in the projection; differentiated calls and `wire=None` elsewhere move raw rows."""
     _checked_dispatch(x, indices, input_weights, initial, dispatch=dispatch, combined=combined, wire=wire)
     with typed_mesh(x):
-        mesh = jax.sharding.get_abstract_mesh()
-        # The axes its rows exchange over, none for the global dispatch: of those the rules split the experts
-        # over (`expert_axes`: the expert axis, fsdp, or both), the ones their parameters are placed over
-        # (`banks_placed_over`: a bank the layout keeps whole splits over none), as the stated dispatch
-        # resolves there (`exchange_axes`, the one decision a run's memory and placement read for its banks).
-        axes = exchange_axes(dispatch, num_experts, banks_placed_over(
-            parameters, parameter_axes, expert_axes(num_experts, mesh), mesh), mesh)
-        shards = math.prod(mesh.shape[axis] for axis in axes)
-        if dispatch == 'exchange' and not initializing and not exchanges(num_experts, shards):
-            raise LayoutRefused("exchange dispatch needs mesh axes greater than one that the rules split "
-                                "num_experts over (`expert_axes`: the expert axis, fsdp, or both) and the "
-                                "experts' parameters are placed over (`banks_placed_over`)")
+        axes = _exchanged_over(parameters, parameter_axes, num_experts=num_experts, dispatch=dispatch,
+                               initializing=initializing)
         dispatch = 'exchange' if axes else 'global'
         if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
                 and parameter_axes and expert_bank(parameter_axes[0])
@@ -1482,6 +1472,24 @@ def expert_dispatch[Parameters](
         at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value,
                                     reader=reader, dropped=capacity is not None)
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
+
+
+def _exchanged_over(parameters, parameter_axes: Sequence[LogicalAxes], *, num_experts: int, dispatch: str,
+                    initializing: bool) -> tuple[str, ...]:
+    """The mesh axes an `expert_dispatch` exchanges its rows over, none for the global dispatch: of those the
+    rules split its experts over (`expert_axes`: the expert axis, fsdp, or both), the ones their parameters
+    are placed over (`banks_placed_over`: a bank the layout keeps whole splits over none), as its stated
+    `dispatch` resolves there (`exchange_axes`, the one decision a run's memory and placement read for its
+    banks). An exchange stated where no such axes divide the experts is refused."""
+    mesh = jax.sharding.get_abstract_mesh()
+    axes = exchange_axes(dispatch, num_experts, banks_placed_over(
+        parameters, parameter_axes, expert_axes(num_experts, mesh), mesh), mesh)
+    if dispatch == 'exchange' and not initializing and not exchanges(
+            num_experts, math.prod(mesh.shape[axis] for axis in axes)):
+        raise LayoutRefused("exchange dispatch needs mesh axes greater than one that the rules split "
+                            "num_experts over (`expert_axes`: the expert axis, fsdp, or both) and the "
+                            "experts' parameters are placed over (`banks_placed_over`)")
+    return axes
 
 
 def _checked_dispatch(x: jax.Array, indices: jax.Array, input_weights: jax.Array | None,

@@ -295,9 +295,8 @@ Effects = TypeVar("Effects", default=None)
 @dataclass(eq=False)
 class Recorder:
     """What a loss's `Step.sample` and `Step.boundary` calls produced, by name, each with the examples
-    (`Step.example_index`) its rows are: what one run records for others to replay (`Step.tape`). It
-    records concrete values, a loss run outside `jax.jit`; a jitted step records through the trainer's
-    `record`."""
+    (`Step.example_index`) its rows are: what one run records for others to replay (`Step.tape`). It records
+    concrete values, a loss run outside `jax.jit`; a jitted step records through the trainer's `record`."""
     values: dict[str, list[tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)
 
@@ -825,8 +824,7 @@ def projected_draw(owner: nn.Module, variables: Variables) -> Variables:
 
 
 def joined(parts: Mapping[str, Variables]) -> Variables:
-    """Nest each module's tree under its name in every collection it holds;
-    the inverse of `part`."""
+    """Nest each module's tree under its name in every collection it holds; the inverse of `part`."""
     collections = {collection for tree in parts.values() for collection in tree}
     return {collection: {name: tree[collection] for name, tree in parts.items() if collection in tree}
             for collection in sorted(collections)}
@@ -1196,12 +1194,11 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def scored_units(self, variables: Variables, batch: Batch, step: Step) -> tuple[Loss, jax.Array] | None:
         """The statistics `loss` returns for `batch`, without its `Aux`, by the loss's own path (its
-        configured terms, its mode and its model's draws under `step`), with each unit's share of their
-        first leaf (a `Ratio`'s total, a routed decoder's prediction total): `[B]` for an example's,
-        `[B, T]` for a token's, the shares summing to that leaf. A method that credits each unit by its
-        own loss reads them (`dew.objectives.perturbation`). None, the default, where the objective states
-        no units, whose whole statistics credit every unit; the model's other collections are left as they
-        are."""
+        configured terms, its mode and its model's draws under `step`), with each unit's share of their first
+        leaf (a `Ratio`'s total, a routed decoder's prediction total): `[B]` for an example's, `[B, T]` for a
+        token's, the shares summing to that leaf. A method that credits each unit by its own loss reads them
+        (`dew.objectives.perturbation`). None, the default, where the objective states no units, whose whole
+        statistics credit every unit; the model's other collections are left as they are."""
         return None
 
     def row_tokens(self, batch: Batch) -> int | None:
@@ -1526,16 +1523,13 @@ class Objective(ABC, Generic[Loss, Effects]):
         self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(drawn))
         return {**self.tower_axes(), **boxed_axes(drawn)}
 
-    @property
-    def expert_dispatches(self) -> Mapping[tuple[str, ...], str]:
-        """The dispatch each expert bank's mixture states (`sharding.ExpertBox`) by its path, off the one draw
-        `parameter_axes` reads (row 4260), which decides with its placement whether a step exchanges its rows
-        (`expert_routes.exchange_axes`, row 19577); none for an objective that draws none."""
-        return self.__dict__.get("_drawn_dispatches", {}) if self.parameter_axes else {}
-
     def boxes(self) -> contextlib.AbstractContextManager[None]:
-        """Its modules' boxes bound while the block runs (`sharding.boxed`): axes and expert dispatches."""
-        return boxed(self.parameter_axes, self.expert_dispatches)
+        """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes, and the dispatch each
+        expert bank's mixture states (`sharding.ExpertBox`) off the draw `parameter_axes` reads (row 4260),
+        which decides with its placement whether a step exchanges its rows (`expert_routes.exchange_axes`, row
+        19577)."""
+        axes = self.parameter_axes  # Its draw records the banks' dispatches (`_drawn_dispatches`) beside.
+        return boxed(axes, self.__dict__.get("_drawn_dispatches", {}))
 
     def tower_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the frozen towers this objective holds beside its draw were drawn in, by their paths in

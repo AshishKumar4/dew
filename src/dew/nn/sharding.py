@@ -1950,7 +1950,7 @@ draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` hol
 _DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = contextvars.ContextVar(
     "dispatched", default=types.MappingProxyType({}))
 """The dispatch each expert bank's mixture states where it makes it (`boxed_dispatches` of the objective's
-draw, `Objective.expert_dispatches`), which `declared_dispatch` reads while `boxed` holds them."""
+draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them."""
 
 
 class ExpertBox(nn.LogicallyPartitioned):
