@@ -404,6 +404,57 @@ def mode_reads(args) -> dict:
             "sum": float(compiled(jnp.zeros(()), jnp.zeros(()), placed))}
 
 
+POOL_PLACED_ROWS = {
+    "the bank's mesh": ("every", "every"), "its devices reversed": ("every", "reversed"),
+    "its devices, another shape": ("every", "rows of four"),
+    "other devices, one shape": ("first a host", "second a host"),
+    "two a host onto four a host": ("two a host", "every"),
+    "four a host onto two a host": ("every", "last two"),
+    "two a host onto the other host's": ("two a host", "the other host's last two")}
+"""Where a pool's fit placed a frozen model's rows and where the bank a start holds them in lies, by the
+meshes `mode_placed_bank` names over two processes of four devices each: on one mesh, on the same devices in
+another order or shape, on other devices of one shape, and of others (the new fit's four a host reading the
+old fit's two, the reverse, and rows whose region another host holds)."""
+
+
+def mode_placed_bank(args) -> dict:
+    """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
+    stacked into the bank a run's start holds them in (`execution.host_bank`), wherever the two lie
+    (`POOL_PLACED_ROWS`): every process's shards of the bank its layers' rows, in order, at the bank's
+    placement (rows 19755, 19761, 19766)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.training.execution import host_bank
+
+    held = [[device for device in jax.devices() if device.process_index == index]
+            for index in range(jax.process_count())]
+    every = [device for devices in held for device in devices]
+    meshes = {
+        "every": Mesh(np.asarray(every), ("fsdp",)), "reversed": Mesh(np.asarray(every[::-1]), ("fsdp",)),
+        "rows of four": Mesh(np.asarray(every).reshape(4, -1), ("fsdp", "r")),
+        "first a host": Mesh(np.asarray([devices[0] for devices in held]), ("fsdp",)),
+        "second a host": Mesh(np.asarray([devices[1] for devices in held]), ("fsdp",)),
+        "two a host": Mesh(np.asarray([device for devices in held for device in devices[:2]]), ("fsdp",)),
+        "last two": Mesh(np.asarray([device for devices in held for device in devices[2:]]), ("fsdp",)),
+        "the other host's last two": Mesh(np.asarray([device for devices in held[::-1]
+                                                      for device in devices[2:]]), ("fsdp",))}
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    whole = np.stack(layers)
+    report = {}
+    for name, (rows_on, bank_on) in POOL_PLACED_ROWS.items():
+        placed = NamedSharding(meshes[rows_on], PartitionSpec("fsdp"))
+        rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
+                for layer in layers]
+        target = NamedSharding(meshes[bank_on], PartitionSpec(None, "fsdp"))
+        stacked: set[int] = set()
+        bank = host_bank(rows, target, stacked)
+        report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+                        "stacked": id(bank) in stacked,
+                        "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                                   for shard in bank.addressable_shards]}
+    return report
+
+
 def mode_packed_fit(args) -> dict:
     """Record packed windows beside the weights they trained. Their cursor is a global count."""
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
@@ -2128,7 +2179,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
-         "packed_fit": mode_packed_fit, "reads": mode_reads,
+         "packed_fit": mode_packed_fit, "reads": mode_reads, "placed_bank": mode_placed_bank,
          "inference_pipeline": mode_inference_pipeline,
          "continuations": mode_continuations,
          "decoding_components": mode_decoding_components,

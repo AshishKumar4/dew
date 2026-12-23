@@ -144,14 +144,28 @@ def _teacher_numerics(*, in_recipe: bool) -> Iterator[None]:
     low-precision recipe (`Numerics.low_precision`), the teacher, which trains nothing, computing its targets
     at its own stated precision and the recipe the student's alone (row 17561: a run's FP8 recipe quantized
     the teacher's projections and moved the KL's targets); the run's own where the teacher is `in_recipe`, as
-    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612)."""
+    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612). Its stacks run as
+    they are stored (`_teacher_scanned`)."""
     from dew.nn.kernels.generation import numerics, run_precision
 
-    if in_recipe:
-        yield
-        return
-    with run_precision(replace(numerics(), low_precision=None)):
-        yield
+    with _teacher_scanned():
+        if in_recipe:
+            yield
+            return
+        with run_precision(replace(numerics(), low_precision=None)):
+            yield
+
+
+def _teacher_scanned() -> contextlib.AbstractContextManager:
+    """Within the block, the teacher's stacks scanned where the run names no `layer_scan`: the teacher trains
+    nothing, so the run stores each scanned run of its layers as one bank (`DecoderBank.root`,
+    `dew.training.execution.held_banks`), which its scan reads a layer an iteration, each layer's gather
+    behind the one before (row 19635), and plans its runs as it reads them (`_teacher_sites`). A
+    `layer_scan` the run names is honoured: under 'plain' the teacher's layers stay its own."""
+    from dew.nn.kernels.generation import Choice, chosen, kernel_named
+
+    return (contextlib.nullcontext() if kernel_named(Choice.LAYER_SCAN) is not None
+            else chosen(layer_scan="scanned"))
 
 
 def _schedule(value: Weight) -> optax.Schedule:
@@ -795,7 +809,8 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         of its tree and for its step's join of them (`_teacher_variables`)."""
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shared,
                               is_leaf=bank_row)
-        return self.teacher.bank_sites(_beside(teacher, shapes))
+        with _teacher_scanned():
+            return self.teacher.bank_sites(_beside(teacher, shapes))
 
     def _teacher_variables(self, params: Variables) -> Variables:
         """The teacher's variables as its step's model reads them, its `shared_frozen` leaves the student's
@@ -804,11 +819,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         holds of that run (`_joined_run`): stacked from the layers' paths, the run would be a second bank of
         them (row 19304). Read as values: a frozen row a host step's snapshot stacks beside its run's moving
         rows lies in a bank its pullback differentiates, which the teacher trains none of."""
+        from dew.inference.banks import holds_banks
+
         teacher = params[TEACHER]
         if not self.shared_frozen:
             return teacher
         shared = self._shared_leaves(jax.lax.stop_gradient(self.student_variables(params)))
-        if not on_host((teacher, shared)):
+        if not (on_host((teacher, shared)) or holds_banks(teacher.get("params"))):
             return _beside(teacher, held_read(shared))
         sites = self._teacher_sites(teacher, shared)
         runs: dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], dict[int, dict]] = {}
@@ -893,13 +910,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
 
     def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
         """The student's stacks over its own tree, and the frozen teacher's below its collection
-        (`DecoderBank.root`), which a host layout banks where they lie, so the teacher's layers reach the
-        device one at a time as the student's do."""
-        teacher = store[TEACHER]
+        (`DecoderBank.root`), which a run banks where they lie (`dew.training.execution.banked_frozen`), so
+        the teacher's layers reach the device one at a time as its scan reads them; none of a model whose
+        tree `store` holds none of (a held tree's, `Objective.held_variables`, of a model drawn afresh)."""
+        teacher, student = store.get(TEACHER, {}), self.student_variables(store)
         teacher_sites = () if "params" not in teacher else tuple(
             replace(site, root=(TEACHER, *site.root))
             for site in self._teacher_sites(teacher, self._shared_leaves(store)))
-        return (*self.student.bank_sites(self.student_variables(store)), *teacher_sites)
+        return (*(self.student.bank_sites(student) if student else ()), *teacher_sites)
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """The student's runs a pipeline over `stages` stacks (`Objective.stage_sites`), which its tree,
