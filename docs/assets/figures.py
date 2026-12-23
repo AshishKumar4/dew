@@ -1356,7 +1356,7 @@ def architecture_pass_figure():
     """The compile-time algebra pass, from a traced jaxpr to the program XLA compiles."""
     label = ("The compile-time algebra pass. The traced jaxpr's arithmetic becomes terms, the rest opaque "
              "leaves; windows form around each head a rule can cheapen, and each cluster of them saturates "
-             "under facts and the identities, linear and joined rule sets within a budget; egglog's greedy "
+             "under facts and the identities, linear and joined rule sets within a budget; Rime's greedy "
              "DAG extraction picks each form by its price in seconds; a region's forms go in only where "
              "it costs less, and the outer jit lowers the result for XLA.")
     parts = [
