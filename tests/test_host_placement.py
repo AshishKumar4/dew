@@ -1039,43 +1039,6 @@ def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_mem
     assert on_device < held // 100, (stats, compiled.as_text())
 
 
-def test_a_host_table_reads_every_id_as_a_device_table_does():
-    """`host_memory.rows_at` over a table in host memory and over the same one on the device: a negative id
-    counts from the table's end, and one past either end reads NaN, no other row."""
-    from dew.nn.host_memory import rows_at
-
-    table = jax.device_put(np.random.default_rng(19339).standard_normal((3, 4, 2)).astype(np.float32))
-    hosted = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
-    ids = jnp.asarray([[0, 11, -1], [-12, 12, -13]])
-    mine, theirs = (np.asarray(jax.jit(rows_at)(held, ids)) for held in (hosted, table))
-    np.testing.assert_array_equal(mine, theirs)
-    assert np.isnan(mine[1, 1:]).all() and np.isfinite(mine[0]).all() and np.isfinite(mine[1, 0]).all()
-
-
-def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
-    """A lookup of a table in host memory whose rows a mesh's tensor axis splits (`blocks.host_rows`), its ids
-    split over the data axis beside it: each device's rows are the whole table's, a negative id counted from
-    its end, whether its rows are one axis of the table or two."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.blocks import host_rows
-    from dew.training import MeshSpec
-
-    mesh = MeshSpec(tensor=2).build(jax.devices()[:4])
-    rng = np.random.default_rng(19339)
-    whole = rng.standard_normal((24, 4)).astype(np.float32)
-    ids = rng.integers(-24, 24, (2, 6)).astype(np.int32)
-    for shape, axes in (((24, 4), ("vocab", None)), ((4, 6, 4), ("vocab", None, "embed"))):
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            split = NamedSharding(mesh, PartitionSpec("tensor"), memory_kind="pinned_host")
-            table = jax.device_put(whole.reshape(shape), split)
-            placed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data")))
-            lookup = functools.partial(host_rows, dtype=jnp.float32, axes=axes)
-            looked = jax.jit(lookup)(table, placed)
-        np.testing.assert_array_equal(np.asarray(looked), whole[ids])
-
-
 def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device_and_a_mesh():
     """A table held as its rows' codes (`quantization.coded_tables`, `formats.CodedRows`), read by `rows_at`
     on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row
