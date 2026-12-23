@@ -196,6 +196,61 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
             np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
 
 
+def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte():
+    """Inkling 2's NVFP4 expert banks loaded packed (`packed_weights=True`, `codecs._inkling2_as_nvfp4`),
+    no float32 decode of their bytes: the fused `w13_weight` bound to its two kernels along strided output
+    columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
+    holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
+    release exported byte for byte; its logits the dense load's against float64 truth; scales of other
+    blocks than its codes refused."""
+    import ml_dtypes
+    from flax.traverse_util import flatten_dict
+
+    from dew.interop.codecs import _inkling2_as_nvfp4
+    from dew.interop.sources import load_shards
+    from dew.nn.kernels import formats
+    from dew.quantization import QUANTIZATION, packed_values
+
+    directory = FIXTURES / 'inkling2-tiny-nvfp4'
+    abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
+    dense = Pretrained.load(directory, dtype='bfloat16', packed_weights=False)
+    packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+
+    def banks(loaded):
+        flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
+                            is_leaf=lambda _, leaf: isinstance(leaf, formats.NvFp4))
+        return {path: leaf for path, leaf in flat.items() if isinstance(leaf, formats.NvFp4)}
+
+    held, shapes = banks(packed), banks(abstract)
+    assert held and set(shapes) == set(held)
+    assert not set(held) & set(flatten_dict(dict(packed.variables['params'])))
+    dense_params = flatten_dict(dict(dense.variables['params']))
+    for path, bank in held.items():
+        assert tuple(shapes[path].shape) == tuple(bank.shape)
+        np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
+                                      np.asarray(dense_params[path], np.float32).view(np.uint32))
+    exported = packed.export()
+    for name, stored in load_shards(directory).items():
+        np.testing.assert_array_equal(np.asarray(exported[name]).view(np.uint8),
+                                      np.asarray(stored).view(np.uint8), err_msg=name)
+    wrong_blocks = {'k': np.zeros((8, 64, 32), np.uint8),
+                    'k_scale': np.ones((1, 64, 4), ml_dtypes.float8_e4m3fn),
+                    'k_amax': np.ones((8,), np.float32),
+                    'k_outer_scale_denominator': np.ones((8,), np.float32)}
+    with pytest.raises(ValueError):
+        _inkling2_as_nvfp4(wrong_blocks, 'k')
+    wide = dense.model.clone(dtype=jnp.float64)
+    widened_variables = widened(dense.variables)
+
+    def tokens(seed):
+        return (jnp.asarray(np.random.default_rng(seed).integers(0, 64, (2, 8)), jnp.int32),)
+
+    assert_as_exact(jax.jit(lambda ids: packed.model.apply(packed.variables, ids, train=False)),
+                    jax.jit(lambda ids: dense.model.apply(dense.variables, ids, train=False)), tokens,
+                    'packed NVFP4 Inkling 2', seeds=8,
+                    truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
+
+
 def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):
     """A release stating fields its reference reads nowhere (TML-d24-varloop-research's
     `tool_call_author_name_mode`, and `loop_config.is_varloop`, a pass count chosen at inference) loads as

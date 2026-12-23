@@ -2229,6 +2229,7 @@ class DecoderFamily:
     before this, by `Pretrained.load`, which records what it undid for the
     export."""
     unprepare: WeightPreparer | None = None
+    restacked: Restacked | None = None
     """`prepare`'s exact inverse, where a family declares one, both a `Restacked`'s, one declaration: the
     release's tensors, under its own names, from the tensors `prepare` made of them (Inkling 2's restacked,
     split and reversed ones). A source of the

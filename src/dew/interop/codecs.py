@@ -2142,15 +2142,47 @@ def _encode_inkling2(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored
     return {name: codes.view(ml_dtypes.float8_e4m3fn), name + "_scale": np.asarray(exponents)}
 
 
+def _inkling2_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts | str:
+    """An Inkling 2 NVFP4 expert bank's NVFP4 parts (`SourceQuantization.as_nvfp4`): `[experts, out, in / 2]`
+    packed E2M1 byte pairs, `[experts, out, in / 16]` float8_e4m3fn block scales, and per-expert float32
+    factor `amax / outer_scale_denominator`, transposed to `[experts, in, out]` without float32 dequant."""
+    if name + "_amax" not in tensors:
+        return "it is stored as MXFP8, not NVFP4"
+    stored, scales = unread.held(tensors[name]), unread.held(tensors[name + "_scale"])
+    amax = unread.held(tensors[name + "_amax"], np.float32)
+    denom = unread.held(tensors[name + "_outer_scale_denominator"], np.float32)
+    codes = _bytes(stored, _CODE_DTYPES)
+    if (codes.ndim != 3 or codes.shape[2] % 8 != 0 or scales.dtype != ml_dtypes.float8_e4m3fn
+            or scales.shape != (codes.shape[0], codes.shape[1], codes.shape[2] // 8)):
+        raise ValueError(f"{name} is NVFP4, packed E2M1 pairs under an F8_E4M3 scale per 16, got "
+                         f"{codes.shape} under {scales.dtype} {scales.shape}")
+    experts, outputs, inputs = codes.shape[0], codes.shape[1], codes.shape[2] * 2
+    if amax.size not in (1, experts) or denom.size not in (1, experts):
+        raise ValueError(f"{name} NVFP4 outer scale expects 1 or {experts} entries, "
+                         f"got amax {amax.shape} and denominator {denom.shape}")
+    if not (unread.valued(codes) and unread.valued(scales) and unread.valued(amax) and unread.valued(denom)):
+        return ((jax.ShapeDtypeStruct((experts, inputs, outputs), np.uint8),
+                 jax.ShapeDtypeStruct((experts, inputs // 16, outputs), ml_dtypes.float8_e4m3fn),
+                 jax.ShapeDtypeStruct((experts,), np.float32)), (experts, outputs, inputs))
+    factor = np.broadcast_to((np.asarray(amax, np.float32) / np.asarray(denom, np.float32)).reshape(-1),
+                             (experts,)).copy()
+    nibbles = np.stack([codes & 15, codes >> 4], axis=-1).reshape(experts, outputs, inputs)
+    return ((np.ascontiguousarray(np.swapaxes(nibbles, -1, -2)),
+             np.ascontiguousarray(np.swapaxes(np.asarray(scales, ml_dtypes.float8_e4m3fn), -1, -2)),
+             factor), (experts, outputs, inputs))
+
+
 def inkling2_experts(grid: Mapping[str, Stored] | None = None,
                      loaded: Mapping[str, str | None] | None = None) -> SourceQuantization:
     """Inkling 2's NVFP4 and MXFP8 expert banks (the section above), read as transformers dequantizes them
     and written back against the scales the source shipped (`grid`), each bank's values told apart from
-    its load's in the dtype the load decoded it into (`loaded`, `_encode_inkling2`)."""
+    its load's in the dtype the load decoded it into (`loaded`, `_encode_inkling2`), and served packed via
+    `_inkling2_as_nvfp4` under `packed_weights=True`."""
     return SourceQuantization(
         _inkling2_names, lambda name: tuple(name + part for part in _INKLING2_PARTS), _decode_inkling2,
         partial(_encode_inkling2, grid=grid, loaded={} if loaded is None else loaded),
-        grid=lambda name: (name, *(name + part for part in _INKLING2_PARTS)))
+        grid=lambda name: (name, *(name + part for part in _INKLING2_PARTS)),
+        as_nvfp4=_inkling2_as_nvfp4)
 
 
 def quantization_record(config: Mapping[str, object]) -> Mapping[str, object] | None:

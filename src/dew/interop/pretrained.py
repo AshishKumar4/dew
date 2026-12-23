@@ -1886,6 +1886,8 @@ class _Built(NamedTuple):
     # The axes `model` draws each parameter in (`decoder_parts.decoder_axes`), read off the draw its tree
     # was checked against where one was: the table its bundle is placed by.
     axes: Mapping[tuple[str, ...], tuple[str | None, ...]] | None = None
+    # Packed release-tensor stacking declarations from the resolved family's `restacked` (`with_banks`).
+    stacks: Mapping[str, decoder_parts.Stacked] | None = None
 
 
 def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperFields,
@@ -1922,7 +1924,10 @@ def _wrapper_source(config: Mapping[str, object], record: decoder_parts.WrapperF
             _records.text(_records.record(tower, "tower")["class"], "tower class"))
         export_adapter = partial(unprepared_export, entry.unprepare, wrapper["text"], layouts, retained,
                                  local, spelled, None if layout is None else layout.written_back, None)
-    return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes)
+    stacks = (None if entry.restacked is None else
+              {stack.name: stack for stack in entry.restacked.stacks(wrapper["text"])})
+    return _Built(model, variables, record, wrapper, layouts, retained, export_adapter, axes=axes,
+                  stacks=stacks)
 
 
 def _spelled_source_weights(spelling: Mapping[str, str], model: CausalTransformer,
@@ -2005,7 +2010,9 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
         elif not layouts:
             export_adapter = partial(_spelled_source_weights, {
                 entry.spelling(name): name for name in tensors if entry.spelling(name) != name})
-    return _Built(model, variables, record, built, layouts, retained, export_adapter, axes)
+    stacks = (None if entry.restacked is None else
+              {stack.name: stack for stack in entry.restacked.stacks(record)})
+    return _Built(model, variables, record, built, layouts, retained, export_adapter, axes, stacks)
 
 
 def _extended[Loaded: Pretrained](loaded: Loaded, options: _Options) -> Loaded:
@@ -2268,7 +2275,7 @@ def _translated(config: Mapping[str, object],
                                     quantized=codec is not None)
     model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
                                                           grid)
-    variables = quantized_loads.with_banks(variables, built.layouts, banks)
+    variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         from dew.interop.streaming import SourceLeaf
 
@@ -2417,7 +2424,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
             read = sources.load_shards(directory)
         tensors = _routed_tensors(read, stated, chosen, configured, root, options, weights=options.weights)
     translated = _translated(config, route, tensors, directory, options)
-    model, variables, record, built, layouts, retained, export_adapter, drawn = translated.built
+    model, variables, record, built, layouts, retained, export_adapter, drawn, _ = translated.built
     quantized, scale_dtype = translated[1:]
     resolved_commit = commit
     if component is None and commit is not None:

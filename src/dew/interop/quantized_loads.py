@@ -6,7 +6,7 @@ source's expert banks and a ModelOpt source's W4A16_NVFP4 Linears."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +15,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.typing import DTypeLike
 
-from dew.interop import unread
+from dew.interop import decoder_parts, unread
 from dew.interop.codecs import SourceQuantization
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import NvFp4
@@ -174,8 +174,74 @@ def _kernel_of(layout: WeightLayout, bank: NvFp4) -> bool:
             and layout.paths[0][-1] == "kernel")
 
 
-def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, NvFp4]
-                ) -> Variables:
+def _strided_columns(bank: NvFp4, start: int, step: int) -> NvFp4:
+    """Slice strided output columns `start::step` along `bank`'s width axis (`-2` of `words`/`scales`),
+    using `jax.eval_shape` for abstract `ShapeDtypeStruct` banks (`weights=False`)."""
+    def slice_concrete(words, scales, scale):
+        w_out, s_out = words[..., start::step, :], scales[..., start::step, :]
+        if isinstance(w_out, np.ndarray):
+            w_out = np.ascontiguousarray(w_out)
+        if isinstance(s_out, np.ndarray):
+            s_out = np.ascontiguousarray(s_out)
+        sc_out = scale[..., start::step] if bank.columned else scale
+        return NvFp4(w_out, s_out, sc_out, form=bank.form, depth=bank.depth)
+
+    if isinstance(bank.words, jax.ShapeDtypeStruct):
+        return jax.eval_shape(slice_concrete, bank.words, bank.scales, bank.scale)
+    return slice_concrete(bank.words, bank.scales, bank.scale)
+
+
+def _stacked_target(parts: Sequence[str], bound: Mapping[str, WeightLayout],
+                    experts: int, depth: int, width: int) -> tuple[str, ...] | None:
+    """Single `params` kernel path bound by `experts` unstacked expert layouts `(width, depth)` transposed
+    `(1, 0)` with `expert_index == 0..experts-1`, else None."""
+    if len(parts) != experts:
+        return None
+    target: tuple[str, ...] | None = None
+    for expert, part in enumerate(parts):
+        layout = bound.get(part)
+        if (layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params"
+                or layout.expert_index != expert or layout.transpose != (1, 0)
+                or layout.concatenate is not None or layout.padded or layout.chunks
+                or tuple(layout.shape) != (width, depth) or layout.paths[0][-1] != "kernel"):
+            return None
+        path = layout.paths[0][1:]
+        if target is None:
+            target = path
+        elif target != path:
+            return None
+    return target
+
+
+def _bind_stacked_bank(name: str, bank: NvFp4, stack: decoder_parts.Stacked,
+                       bound: Mapping[str, WeightLayout], params: dict, held: dict) -> bool:
+    """Bind a packed `[experts, in, out]` `NvFp4` bank whose release tensor was unstacked by `Restacked`
+    into per-expert `WeightLayout`s (either plain `[E, D, I]` -> one path, or interleaved `[E, 2I, D]` ->
+    two paths split along output columns without dequantizing)."""
+    experts, depth, width = bank.shape
+    if not stack.view:
+        path = _stacked_target(stack.parts, bound, experts, depth, width)
+        if path is None or path not in params:
+            return False
+        del params[path]
+        held[path] = bank
+        return True
+    interleaved = (decoder_parts.Split(1, 2), decoder_parts.Transposed((0, 2, 1, 3)))
+    if stack.view == interleaved and stack.grid == (experts, 2) and width % 2 == 0:
+        half = width // 2
+        first = _stacked_target(stack.parts[0::2], bound, experts, depth, half)
+        second = _stacked_target(stack.parts[1::2], bound, experts, depth, half)
+        if first is None or second is None or first == second or first not in params or second not in params:
+            return False
+        del params[first], params[second]
+        held[first] = _strided_columns(bank, 0, 2)
+        held[second] = _strided_columns(bank, 1, 2)
+        return True
+    return False
+
+
+def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, NvFp4], *,
+                stacks: Mapping[str, decoder_parts.Stacked] | None = None) -> Variables:
     """`variables` with each packed bank (`packed_banks`) in `QUANTIZATION` under the path its source name's
     layout binds, the unread leaf there taken out of `params`: one path, uncut, whole, and a bank its
     layout reads as it stands (gpt-oss's experts, `[experts, in, out]`, which the expert layers read so,
@@ -212,6 +278,9 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
             raise ValueError(f"{name} is a packed matrix of shape {bank.shape}: a Linear's kernel [in, out] "
                              "or a bank [experts, in, out]; load it without packed_weights")
         dense = len(bank.shape) == 2
+        if (layout is None and not dense and stacks is not None and name in stacks
+                and _bind_stacked_bank(name, bank, stacks[name], bound, params, held)):
+            continue
         if layout is None or len(layout.paths) != 1 or layout.paths[0][0] != "params" or (
                 layout.concatenate is not None or layout.expert_index is not None or layout.padded
                 or layout.chunks) or (
