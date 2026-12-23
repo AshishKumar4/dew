@@ -218,13 +218,12 @@ class PassReports:
         them, a `PassReports`), with each of these passes' loss statistics beside that pass's own artifacts,
         matched by pass count: its model's output as it is, a pass it reports no artifacts of holding its
         loss alone (a mixed distillation's losses a depth beside its student's own scores, row 19760)."""
-        items = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
-        own = next((item for item in items if isinstance(item, PassReports)), None)
-        held = {} if own is None else dict(zip(own.labels, (artifacts for _, artifacts in own.passes),
-                                               strict=True))
+        artifacts = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
+        own = next((artifact for artifact in artifacts if isinstance(artifact, PassReports)), None)
+        held = {} if own is None else dict(zip(own.labels, (scored for _, scored in own.passes), strict=True))
         passes = tuple((statistics, held.get(label))
                        for label, (statistics, _) in zip(self.labels, self.passes, strict=True))
-        output = tuple(item for item in items if not isinstance(item, PassReports))
+        output = tuple(artifact for artifact in artifacts if not isinstance(artifact, PassReports))
         return (*output, PassReports(passes, self.depths))
 
 
