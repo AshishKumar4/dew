@@ -81,7 +81,7 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
     keep their layers' shapes, are checked reading none of the rows their placed banks hold, and draw and
     seed another run the rows those banks hold: on two devices, where it names no layer scan, its teacher's
     runs banked as the hosted run banked them, each bank its start made taken over, no copy of it; stepping
-    as a run naming plain layers, whose teacher keeps its layers; its loss over its banks bit for bit its
+    as a run naming plain layers, whose teacher keeps its layers; its loss over its banks to rounding its
     loss over their layers; and a run resuming the plain run's checkpoint, its teacher stored on its layers,
     reads them into its banks (row 19635)."""
     trainable, model = SHARING[sharing]
@@ -162,7 +162,8 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
     for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),
                                  jax.tree.leaves(plain.variables["params"]), strict=True):
         assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
-    # Its loss over its banks bit for bit its loss over their layers, each scanned.
+    # Its loss over its banks its loss over their layers, each scanned, to two programs' rounding (a looped
+    # teacher's passes fuse apart).
     layered = {**seeded.variables, TEACHER: {**seeded.variables[TEACHER], "params": spread(
         seeded.variables[TEACHER]["params"], read_rows)}}
     step = Step(jnp.zeros((), jnp.int32), jax.random.key(6), None)
@@ -170,7 +171,7 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
         (banked_loss, _), (layered_loss, _) = (jax.jit(again.objective.loss)(variables, BATCH, step)
                                                for variables in (seeded.variables, layered))
     for got, want in zip(jax.tree.leaves(banked_loss), jax.tree.leaves(layered_loss), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        assert_rows_near(np.atleast_2d(got), np.atleast_2d(want), "loss", scaled=STEP_ROUNDING)
     # Each bank its start stacked on the host taken over by the state, no copy of it made: every one donated
     # (a teacher sharing none, whose runs bank whole); one its held rows are the rows of, placed perhaps on
     # its own buffers, copied, the teacher's to read again (each run above).
