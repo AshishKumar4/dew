@@ -190,18 +190,6 @@ def joined_moments[M: (jax.Array, np.ndarray, float)](count: M, center: M, later
 
 
 @struct.dataclass
-class Summed(Pooled):
-    """A metric that is the sum of several ratios' means, each over its own mass (a router z-loss, a term
-    a router), each part pooled as its ratio is (`Pooled.joined`'s sum of their numerators and masses)."""
-
-    parts: tuple[Ratio, ...]
-
-    def mean(self) -> tuple[jax.Array, jax.Array]:
-        values, active = zip(*(part.mean() for part in self.parts), strict=True)
-        return functools.reduce(jnp.add, values), functools.reduce(jnp.logical_or, active)
-
-
-@struct.dataclass
 class Moments(Pooled):
     """A batch's first and second moments over its rows, by feature: their `count`, `center` (the mean),
     `squares` (the summed squared deviations from it) and `products` (their summed outer products, None
@@ -268,12 +256,13 @@ class Moments(Pooled):
 
 
 @struct.dataclass
-class Weighted:
-    """A loss of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
+class Weighted(Pooled):
+    """A loss or a metric of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
     `sum_i weight_i * term_i.mean()`, which has mass where any term of nonzero weight has.
 
     Each term sums across microbatches and devices as a `Ratio` does, so every term is its mean over the
-    whole update before the weights combine them (`Objective.reduce_loss`).
+    whole update before the weights combine them (`Objective.reduce_loss`), and a metric of them pools so
+    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one.
     """
 
     terms: tuple[Ratio, ...]
@@ -2489,7 +2478,6 @@ __all__ = [
     "Shown",
     "Source",
     "Step",
-    "Summed",
     "TrainingScalar",
     "TrainingScalars",
     "joined",
