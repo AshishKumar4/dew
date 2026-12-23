@@ -642,16 +642,17 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     states, histories = ({leaf.shape for leaf in cache if leaf.ndim == ndim} for ndim in (4, 3))
     # The conv's taps `[width, taps]`, which a lone token's conv reads in a launch of its own beside its step.
     filters = {(width, held + 1) for _, held, width in histories}
-    # A stage's one launch reads the state, the conv's history and its taps together; a one-tap conv's holds
-    # no history, its tokens scaled first (`recurrence._one_tap`).
-    stage_reads = (states, histories, filters) if taps > 1 else (states,)
+    # A four-tap stage's one launch reads the conv's history and its taps beside the state, and the whole
+    # call's tokens `[rows, block, width]`; a one-tap conv's holds no history, its tokens scaled first
+    # (`recurrence._one_tap`), its launch reading their queries, keys and values.
+    convolved = (histories, filters) if taps > 1 else ()
+    streams = {(rows, block, width) for _, _, width in histories}
 
     def reading(calls, shapes) -> list:
         return [call for call in calls.elements() if any(shape in shapes for shape, _ in call[2][0])]
 
     def stepping(calls) -> list:
-        return [call for call in calls.elements()
-                if all(any(shape in shapes for shape, _ in call[2][0]) for shapes in stage_reads)]
+        return reading(calls, states)
 
     def convolving(calls) -> list:
         # A conv of its own: its taps read apart from the state.
@@ -661,9 +662,12 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     layers = model.num_layers
     assert [len(stepping(calls)) for calls in (staged, folded)] == [layers] * 2, listed
     assert not convolving(staged) and not convolving(folded), listed
+    for _, _, (reads, _) in stepping(staged) + stepping(folded):
+        assert all({shape for shape, _ in reads} & shapes for shapes in convolved), listed
     assert named is None or len(stepping(token)) == layers, listed
     for _, _, (reads, writes) in stepping(staged):
-        assert any(shape[:2] == (rows, block) for shape, _ in reads), listed
+        read = {shape for shape, _ in reads}
+        assert read & streams if taps > 1 else any(shape[:2] == (rows, block) for shape in read), listed
         assert not any(shape[:1] == (block,) and shape[1:] in states | histories
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
