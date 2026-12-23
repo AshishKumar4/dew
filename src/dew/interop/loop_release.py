@@ -8,7 +8,7 @@ each in float32, under the decoder's prefix (`prefix`): every leaf of the scopes
 declares (`dew.nn.pass_rules.read_scope`: each layer's read site, the reads' keys, the anchor shift, the
 cross-pass memory and the core read) by its own path, `.`-joined, and each routed layer's per-pass router
 change beside its router (`layers.<i>.mlp.gate.pass_delta`, its rows `[rows, experts, width]`).
-`Pretrained.export` and `save` write it (`exported`, `released_config`), so a weight push
+`Pretrained.export` and `save` write it (`unlooped`, `loop_split`, `released_config`), so a weight push
 (`dew.inference.nccl.NCCLPush`) sends the loop with the decoder, and `Pretrained.load` reads it back into the
 looped decoder (`loaded`).
 
@@ -30,13 +30,15 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _records
 from dew.batch import Variables
+from dew.collective import read_home
+from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, Unread
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
 from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder
 
 if TYPE_CHECKING:
-    from dew.interop.pretrained import Pretrained, _Translated
+    from dew.interop.pretrained import _Translated
 
 SECTION = "loopres_config"
 """The key of the loop's statement in its decoder's config section (`section`)."""
@@ -63,15 +65,18 @@ def _one_of[Chosen: str](named: str, options: tuple[Chosen, ...], key: str) -> C
 
 def unstated(model) -> tuple[str, ...]:
     """The fields of `model`'s loop its section cannot state (`section`), by path: its rule where it reads no
-    residuals, its reads' times where they read by pass, more than the one memory lane its reader holds, and
-    every field reading the section back (`looped`) restates otherwise."""
+    residuals, its reads' times where they read by pass, more than the one memory lane its reader holds, a
+    horizon other than the passes it serves, and every field reading the section back (`looped`) restates
+    otherwise."""
     loop = model.loop
     if not isinstance(loop.rule, ResidualReads):
         return ("loop.rule",)
     if not isinstance(loop.rule.read_at, TimeReads):
         return ("loop.rule.read_at",)
     lanes = ("loop.rule.memory_lanes",) if loop.rule.memory_lanes > 1 else ()
-    return (*lanes, *_differing(looped(_stated(model), model), loop, "loop"))
+    # Its reader spreads a sampler's read times over the passes it serves; a horizon of others moves them.
+    horizon = ("loop.horizon",) if loop.horizon not in (None, loop.steps) else ()
+    return (*lanes, *horizon, *_differing(looped(_stated(model), model), loop, "loop"))
 
 
 def section(model) -> Mapping[str, object]:
@@ -215,34 +220,51 @@ def own(path: tuple[str, ...]) -> bool:
     return read_scope(path[0]) or _routed_delta(path) is not None
 
 
-def exported(bundle: Pretrained, variables: Variables | None) -> Mapping[str, np.ndarray]:
-    """`bundle`'s release tensors (`Pretrained.export`), its model running a residual-read loop: the decoder
-    the loop repeats as its family writes it, and the loop's own parameters beside its weights in float32
-    under the decoder's prefix, refused before a weight converts where the section states the loop
-    otherwise (`section`)."""
-    held = bundle.variables if variables is None else variables
-    model = bundle.model
-    section(decoder_of(model))
-    at = prefix(bundle.config)
-    params = flatten_dict(dict(_decoder_params(model, held)))
-    tensors: dict[str, np.ndarray] = {}
-    for path, leaf in params.items():
-        if not own(path):
-            continue
-        value = np.asarray(leaf, np.float32)
+def unlooped(model: nn.Module, config: Mapping[str, object]) -> tuple[nn.Module, Mapping[str, object]]:
+    """The model and config a release of `model` from a source of `config` writes its family's tensors by:
+    where it runs a residual-read loop, the decoder the loop repeats and its family's own config, the loop
+    refused where its section states it otherwise (`section`); else themselves."""
+    if not held_loop(model):
+        return model, config
+    decoder = decoder_of(model)
+    section(decoder)
+    return _with_decoder(model, decoder.clone(loop=None)), without_section(config)
+
+
+def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
+               ) -> tuple[Variables, Mapping[str, np.ndarray]]:
+    """`model`'s export tree `values` (`Pretrained.export`'s, every weight as it writes them: merged,
+    thawed, folded) without its loop's own parameters, and those as the release writes them (module
+    docstring), float32 under its decoder's prefix in a release of `config`, each read home as it is read
+    (`dew.collective.read_home`): none where it runs no residual-read loop."""
+    if not held_loop(model):
+        return values, {}
+    at = prefix(config)
+    params = flatten_dict(dict(_decoder_params(model, values)))
+    names: dict[str, tuple[tuple[str, ...], bool]] = {}
+    for path in params:
         if (layer := _routed_delta(path)) is not None:
-            tensors[f"{at}layers.{layer}.mlp.gate.{ROUTER_DELTA}"] = np.ascontiguousarray(
-                np.swapaxes(value, 1, 2))
-        else:
-            tensors[at + ".".join(path)] = value
+            names[f"{at}layers.{layer}.mlp.gate.{ROUTER_DELTA}"] = (path, True)
+        elif own(path):
+            names[at + ".".join(path)] = (path, False)
+
+    def spec(path: tuple[str, ...], swapped: bool) -> jax.ShapeDtypeStruct:
+        shape = tuple(np.shape(params[path]))
+        held = (shape[0], shape[2], shape[1], *shape[3:]) if swapped else shape
+        return jax.ShapeDtypeStruct(held, np.float32)
+
+    def build(name: str) -> np.ndarray:
+        path, swapped = names[name]
+        value = read_home(params[path]).astype(np.float32)
+        return np.ascontiguousarray(np.swapaxes(value, 1, 2)) if swapped else value
+
     kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
-    unlooped = dataclasses.replace(bundle, model=_with_decoder(model, decoder_of(model).clone(loop=None)),
-                                   config=without_section(bundle.config))
-    return {**unlooped.export(_with_decoder_params(model, held, kept)), **tensors}
+    tensors = LazyTensors({name: spec(*held) for name, held in names.items()}, build)
+    return _with_decoder_params(model, values, kept), tensors
 
 
 def loop_tensors(names, at: str) -> frozenset[str]:
-    """Those of a release's tensor `names` its loop's own (`exported`), under its decoder's prefix `at`."""
+    """Those of a release's tensor `names` its loop's own (`loop_split`), under its decoder's prefix `at`."""
     def loop_name(name: str) -> bool:
         if not name.startswith(at):
             return False
@@ -251,27 +273,33 @@ def loop_tensors(names, at: str) -> frozenset[str]:
     return frozenset(name for name in names if loop_name(name))
 
 
-def apart(tensors: Mapping[str, Stored], release: Mapping[str, object]) -> Mapping[str, Stored]:
+def apart(tensors: Mapping[str, Stored], release: Mapping[str, object]
+          ) -> tuple[Mapping[str, Stored], Mapping[str, Stored]]:
     """A release's `tensors` (its config `release`) but its loop's own (`loop_tensors`), which its decoder's
-    family reads none of: the decoder the loop repeats."""
+    family reads none of, each read as it is read (`LazyTensors`), and the loop's own by their names."""
     own = loop_tensors(tensors, prefix(release))
-    return {name: held for name, held in tensors.items() if name not in own}
+    specs = {name: spec for name, spec in tensor_specs(tensors).items() if name not in own}
+    return LazyTensors(specs, tensors.__getitem__), {name: tensors[name] for name in own}
 
 
 def looped_translation(translated: _Translated, stated: Mapping[str, object], tensors: Mapping[str, Stored],
                        release: Mapping[str, object], dtype: str) -> _Translated:
     """A load's `translated` source, the decoder a residual-read loop repeats, running the loop its release
     states (`loaded`), its axes the looped model's own."""
+    from dew.interop.decoder_parts import check_decoder_tree
+
     built = translated.built
     model, variables = loaded(built.model, built.variables, stated, tensors, release, dtype)
-    return translated._replace(built=built._replace(model=model, variables=variables, axes=None))
+    # Every leaf the looped model computes with held at its shape, or refused by path before any is read.
+    return translated._replace(built=built._replace(model=model, variables=variables,
+                                                    axes=check_decoder_tree(variables, model)))
 
 
 def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],
            release: Mapping[str, object], dtype: str) -> tuple[nn.Module, Variables]:
     """`model` and its `variables`, the decoder a residual-read loop repeats, running the loop its release's
     `stated` section states, the loop's own parameters read from the release's `tensors` (each by the name
-    `exported` gives it, `loop_tensors`) in `dtype`; of a load reading no values, their shapes."""
+    `loop_split` gives it, `loop_tensors`) in `dtype`; of a load reading no values, their shapes."""
     decoder = decoder_of(model)
     at = prefix(release)
 

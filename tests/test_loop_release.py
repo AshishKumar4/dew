@@ -77,7 +77,9 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     ("loop.rule.memory_lanes", dataclasses.replace(READS, memory_lanes=2), {}),
     ("loop.rule.read_at", dataclasses.replace(READS, read_at=PassReads(2)), {}),
     ("loop.exit_gate", READS, {"exit_gate": True}),
-], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate"])
+    ("loop.horizon", READS, {"sampler": "spread", "horizon": 5}),
+], ids=["step_gate", "sublayers", "differential_attention", "memory_lanes", "by_pass", "exit_gate",
+        "horizon"])
 def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(lost, reads, loop):
     """A residual-read loop the extension's section cannot state (a step gate, sublayer or differential
     reads, more than the one memory lane its reader holds, reads by pass, or any other field its later
