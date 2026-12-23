@@ -34,10 +34,6 @@ TINY = FIXTURES / "tiny"
 REAL = FIXTURES / "large-patch14"
 
 
-def reference(directory):
-    return np.load(directory / "reference.npz")
-
-
 def prompts(directory):
     return json.loads((directory / "prompts.json").read_text())["prompts"]
 

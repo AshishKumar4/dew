@@ -34,32 +34,6 @@ class Walk:
         return x, TimeStep(x[None], -jnp.square(x), jnp.abs(x) > self.limit, jnp.zeros((), bool))
 
 
-@struct.dataclass
-class Counter:
-    """A count raised by one each step and paid as its value, its episode ended by the environment
-    itself: terminated at `stop`, truncated at `cut`."""
-
-    stop: int = struct.field(pytree_node=False)
-    cut: int = struct.field(pytree_node=False)
-    action_size: int = struct.field(pytree_node=False, default=1)
-
-    def reset(self, key):
-        return jnp.zeros(()), TimeStep(jnp.zeros(1), jnp.zeros(()), jnp.zeros((), bool), jnp.zeros((), bool))
-
-    def step(self, x, action):
-        x = x + 1
-        return x, TimeStep(x[None], x, x == self.stop, x == self.cut)
-
-
-def aligned(shape: tuple[int, ...]) -> np.ndarray:
-    """A float32 buffer of `shape` on a 64-byte boundary, which XLA:CPU reads in place through DLPack
-    (an unaligned one it copies)."""
-    size = int(np.prod(shape))
-    held = np.zeros(size + 16, np.float32)
-    start = (-held.ctypes.data % 64) // held.itemsize
-    return held[start:start + size].reshape(shape)
-
-
 @pytest.mark.parametrize("where", ["persistent", "local"])
 def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped(tmp_path, where):
     """A PPO run on walks, checkpointed every update to its run's directory or to its local one, stopped at
@@ -111,42 +85,6 @@ def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_st
     afresh = resumed(tmp_path / "forgot", forgetting)
     assert not all(np.array_equal(one, other)
                    for one, other in zip(bits(whole), bits(afresh), strict=True))
-
-
-class Counted(ControlRollout):
-    """`ControlRollout`, keeping each collection it makes and each batch it serves."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        object.__setattr__(self, "made", [])
-        object.__setattr__(self, "served", [])
-
-    def __call__(self, state, batch, key, *, objective):
-        before = self._collected
-        out = super().__call__(state, batch, key, objective=objective)
-        if self._collected is not before:
-            self.made.append(self._collected)
-        self.served.append(out)
-        return out
-
-
-@struct.dataclass
-class Seen(Walk):
-    """`Walk` observed through named views: its `position`, its `distance` from the origin, and the `push`
-    it was last given (none at its start), which a policy's weights move continuously."""
-
-    def reset(self, key):
-        x, _ = super().reset(key)
-        unended = jnp.zeros((), bool)
-        return x, TimeStep(self.seen(x, jnp.zeros(1)), jnp.zeros(()), unended, unended)
-
-    def step(self, x, action):
-        x, stepped = super().step(x, action)
-        return x, TimeStep(self.seen(x, action), stepped.reward, stepped.terminated, stepped.truncated)
-
-    @staticmethod
-    def seen(x, push):
-        return {"position": x[None], "distance": jnp.abs(x)[None], "push": push}
 
 
 def test_a_pool_is_refused_a_rollout_that_checkpoints_its_state_as_its_run_starts(tmp_path):

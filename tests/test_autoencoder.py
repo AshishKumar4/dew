@@ -13,18 +13,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import jax
-import pytest
-
-IMAGE_SIZE = 8
-
-
-@pytest.fixture(scope="module")
-def image():
-    return jax.random.uniform(
-        jax.random.PRNGKey(1), (2, IMAGE_SIZE, IMAGE_SIZE, 3), minval=-1.0, maxval=1.0
-    )
-
 
 _PINNED_LOCATION = """
 import json, sys
@@ -63,5 +51,3 @@ def test_a_pinned_vae_loads_its_own_revisions_weights_not_the_flax_branchs(tmp_p
     snapshots = tmp_path / "hub" / "models--dew--tiny-vae" / "snapshots"
     assert located(commit) == {"directory": str(snapshots / commit), "weights": TORCH_WEIGHTS}
     assert located("flax") == {"directory": str(snapshots / ("2" * 40) / "vae"), "weights": FLAX_WEIGHTS}
-
-

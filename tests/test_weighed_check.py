@@ -74,15 +74,6 @@ def biased(a, b, big):
                            axis=-1)
 
 
-def failed(dew, label: str, against=reference) -> GateFailure:
-    """The failure check 1 decides `dew` against `against` with conditioning, never an Inconclusive."""
-    with pytest.raises(GateFailure) as raised:
-        assert_as_exact(jax.jit(dew), jax.jit(against), draw, label, seeds=WEIGHED_SEEDS,
-                        conditioning=CONDITIONED_SEEDS)
-    assert not isinstance(raised.value, Inconclusive) and raised.value.findings
-    return raised.value
-
-
 
 def test_the_weighed_check_passes_the_reference_against_its_reformulation():
     """The null control, judged as a weighed site is (paired, as the corner sites run): the reference

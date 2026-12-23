@@ -24,41 +24,6 @@ from dew.objectives.rl.grpo import GRPOObjective
 from dew.objectives.rl.sessions import Call, Session, Status
 from dew.training import Trainer, TrainerAdvanced
 
-LENGTHS = ((3, 5), (4, 2), (6, 4), (2, 7)) * 8
-"""Each row's two sessions' trained token counts: enough sessions that a loss's rounding is a sum of many
-terms', which check 1 resolves over its seeds."""
-WIDTH = 12
-
-
-def draw(seed, dtype=np.float32):
-    """A row grid of two sessions a row, their current, old and reference log-probabilities, each
-    session's advantage on its tokens and its session weight (one over its token count), in `dtype`:
-    a float64 batch's weights are one over the count exactly, as a float64 pack would write them."""
-    rng = np.random.default_rng([858, seed])
-    rows = len(LENGTHS)
-    segments = np.zeros((rows, WIDTH), np.int32)
-    mask = np.zeros((rows, WIDTH), dtype)
-    advantage = np.zeros((rows, WIDTH), np.float32)
-    weights = np.zeros((rows, WIDTH), dtype)
-    for row, lengths in enumerate(LENGTHS):
-        start = 0
-        for session, length in enumerate(lengths, start=1):
-            span = slice(start, start + length)
-            segments[row, span], mask[row, span] = session, 1
-            advantage[row, span] = rng.normal()
-            weights[row, span] = 1 / length
-            start += length
-    old = -rng.uniform(0.5, 3.0, (rows, WIDTH)).astype(np.float32)
-    policy = (old + rng.normal(0, 0.25, (rows, WIDTH))).astype(np.float32)
-    reference = (old + rng.normal(0, 0.25, (rows, WIDTH))).astype(np.float32)
-    return (*(value.astype(dtype) for value in (policy, old, reference, advantage)), mask, segments,
-            weights)
-
-
-SPANS = [(row, slice(start, start + length)) for row, lengths in enumerate(LENGTHS)
-         for start, length in zip(np.cumsum((0, *lengths[:-1])).tolist(), lengths, strict=True)]
-"""Each session's token positions, `(row, columns)`, the same in every draw."""
-
 
 def composed(name, model, seq_len, *, max_new_tokens=8, overlong_cache=None, **fields):
     """The method's objective over `model` and its scheduler's settings as a run composes them: a rollout
@@ -71,18 +36,6 @@ def composed(name, model, seq_len, *, max_new_tokens=8, overlong_cache=None, **f
         functools.partial(GRPOObjective, **fields)).build(model=model, seq_len=seq_len,
                                                        **rollout.objective_settings())
     return objective, rollout.scheduler_settings()
-
-
-def paper(objective):
-    """A paper's objective `objective(per-session arrays) -> loss` and its gradient, by autodiff of the
-    formula written over each session's tokens alone (`SPANS`), in its inputs' precision: float32 the
-    reference, float64 the truth."""
-    def term(policy, old, reference, advantage, mask, segments, weights):
-        def value(current):
-            return objective([(current[row, columns], old[row, columns], reference[row, columns],
-                               advantage[row, columns.start]) for row, columns in SPANS])
-        return value(policy), jax.grad(value)(policy)
-    return term
 
 
 def clipped(ratio, advantage, low, high):

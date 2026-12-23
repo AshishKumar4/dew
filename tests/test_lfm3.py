@@ -12,18 +12,12 @@ import pytest
 from flax import linen as nn
 from model_support import attending
 from run_kinds import stated
-from safetensors.numpy import load_file
 
 from dew.interop import Pretrained
 from dew.interop.families.lfm3 import LFM3
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'lfm3-tiny'
-VL = FIXTURES / 'lfm3-vl-tiny'
-
-
-def fixture(name: str) -> np.ndarray:
-    return np.load(TINY / f'{name}.npy')
 
 
 RELEASED = {'configuration_lfm3.py': 'from transformers import PretrainedConfig\n',
@@ -101,23 +95,3 @@ def test_plain_and_looped_lfm3_train_through_a_decision_run(tmp_path, release_ca
         assert moved, kind
     recorded = DecisionRunConfig.load(str(tmp_path / "runs" / arm))
     assert recorded.loop == loop
-
-
-def wrapped(directory: Path, **wrapper: object) -> Path:
-    """The tiny LFM3 as an LFM3-VL wrapper holds it: its decoder's tensors under `model.language_model.`,
-    lfm3-vl-tiny's vision tower and projector beside them, under lfm3-vl-tiny's config with `wrapper`'s
-    fields."""
-    from safetensors.numpy import save_file
-
-    config = json.loads((TINY / 'config.json').read_text())
-    tensors = {f"model.language_model.{name.removeprefix('model.')}": tensor
-               for name, tensor in load_file(TINY / 'model.safetensors').items()}
-    tensors.update({name: tensor for name, tensor in load_file(VL / 'model.safetensors').items()
-                    if name.startswith(('model.vision_tower.', 'model.multi_modal_projector.'))})
-    directory.mkdir()
-    (directory / 'config.json').write_text(json.dumps({
-        **json.loads((VL / 'config.json').read_text()), 'text_config': config, **wrapper}))
-    save_file(tensors, directory / 'model.safetensors')
-    return directory
-
-
