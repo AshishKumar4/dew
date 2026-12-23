@@ -1256,7 +1256,8 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             dated = {**batch, LOOP_PASSES: depth}
             predicted = self._predictions(params, dated, evaluating, correct=True)
             statistics, _ = self._mixed(params, dated, evaluating, *predicted)
-            return statistics, scores_of(predicted[2])
+            student = predicted[2]
+            return statistics, scores_of(student.losses, student.weights, student.correct)
 
         (main, scores), by_depth, depths = map_val_passes(
             student_lm.val_passes, student_lm.val_primary_pass, score_depth)
