@@ -151,9 +151,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
 
     The pieces are named `conv` for a remat policy to keep.
 
-    On a GPU that runs Dew's Triton kernels all of it is one kernel forward
-    and one backward (`short_conv`), which save only `x`; elsewhere, and for
-    a conv they turn down (`short_conv.CONV`), `xla_conv1d`. On a mesh whose
+    On a GPU that runs Rime's kernels all of it is one kernel forward and
+    one backward (`short_conv`), which save only `x`; elsewhere, and for a
+    conv Rime's planner turns down (`short_conv.CONV`), `xla_conv1d`. On a mesh whose
     axes split only the rows of the conv's operands, as data and fsdp axes
     do, each shard convolves its own rows (`on_shards`), so the kernels
     take an fsdp run's convs too; a mesh splitting the time or channel axis
@@ -167,16 +167,14 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        rime_fits = short_conv._rime_conv_eligible(x, valid, segments, pieces, dtype)
-        case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
-                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1],
-                                   parts=pieces, rime_fits=rime_fits)
-        chosen = select(short_conv.CONV, case).kernel
-        if chosen in ('rime', 'mosaic_gpu'):
-            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int8),
+        case = short_conv.ConvCase(whole=not automatic_axes(), shape=x.shape, dtype=jnp.dtype(x.dtype),
+                                   out=dtype, taps=kernel.shape[-1], parts=pieces, bias=bias is not None,
+                                   activation=activation, valid=valid is not None,
+                                   documents=segments is not None)
+        if select(short_conv.CONV, case).kernel == 'rime':
+            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
                                   None if segments is None else jnp.asarray(segments, jnp.int32),
-                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype,
-                                  interpret=generation.backend() != 'gpu', kernel=chosen)
+                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
             out = out[0] if parts is None else out
         else:
             out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,

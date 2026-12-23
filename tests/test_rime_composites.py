@@ -423,7 +423,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router, short_conv
+    from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router
 
     assert issubclass(gated_read.GatedReadRows, norm_swiglu._Blends)
     if sys.platform == "linux" and platform.machine() == "x86_64":
@@ -481,12 +481,11 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
         with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
-                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
+                               memory_blend="pallas", router="fused"):
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
             assert routed.routed_kernel(x, tbl) == "pallas"
-            assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
     # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
     with monkeypatch.context() as mp:
