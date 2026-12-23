@@ -26,6 +26,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -342,47 +343,56 @@ def _place() -> str:
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
-class PoolWait:
-    """A wait the processes of a pool take together, at one place among their agreements, over on all of them
-    once any one is ready to go on. A process that waited by itself for work of its own would hold one that
-    goes on at their next agreement (row 19762)."""
+_waited: dict[str | None, str] = {}
+"""The key each stream's last wait ended by (`first_ready`), read by every process before another begins."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._open: tuple[str, Callable[[], bool]] | None = None
-        """The wait this process is in and may still end: its key in the service, and whether it is ready."""
-        self._met: str | None = None
-        """The last wait's key, which every process has read by the time it enters another."""
 
-    def wait(self, ready: Callable[[], bool], phase: str) -> None:
-        """Return once `ready` holds on some process, as patient as an agreement (`agreement_patience`), and
-        told as `phase`'s once it passes the first of `watched_seconds`. What `ready` reads may change on any
-        thread, which then calls `look`. An agreement comes between two."""
-        client, key, told = _client(), f"dew/ready/{_place()}", watched_seconds()[0]
-        if self._met is not None and jax.process_index() == 0:
-            client.key_value_delete(self._met)
-        with self._lock:
-            self._open = key, ready
-        telling = threading.Timer(told, _log.warning, (
-            "every process has waited %g s for %s: none of them is ready to go on", told, phase))
-        telling.daemon = True
-        telling.start()
+def first_ready(ready: Callable[[], bool], changed: threading.Event, *, phase: str) -> None:
+    """Return on every process of a pool once `ready` holds on one of them, all waiting here together, at one
+    place among their agreements, one of which comes between two such waits. A process that waited by itself
+    for work of its own would hold one that goes on at their next agreement (row 19762).
+
+    Whoever changes what `ready` reads sets `changed` and no more: this thread alone tells the pool, so what
+    the service takes or refuses is the wait's, and no caller's who gave the work (row 19768). A process that
+    fails here ends the others' wait, who hear of it at their next agreement. As patient as an agreement
+    (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
+    client, stream, key = _client(), _stream.name, f"dew/ready/{_place()}"
+    heard: Future[str] = Future()
+
+    def listen() -> None:
         try:
-            self.look()
-            client.blocking_key_value_get(key, int(_patience_seconds * 1000))
-        finally:
-            telling.cancel()
-            with self._lock:
-                self._open = None
-        self._met = key
+            heard.set_result(client.blocking_key_value_get(key, int(_patience_seconds * 1000)))
+        except BaseException as failure:
+            heard.set_exception(failure)
+        changed.set()
 
-    def look(self) -> None:
-        """End the wait under way on every process, where there is one and this process is ready."""
-        with self._lock:
-            if self._open is not None and self._open[1]():
+    told = watched_seconds()[0]
+    telling = threading.Timer(told, _log.warning, (
+        "every process has waited %g s for %s: none of them is ready to go on", told, phase))
+    telling.daemon = True
+    try:
+        if (last := _waited.pop(stream, None)) is not None and jax.process_index() == 0:
+            client.key_value_delete(last)
+        threading.Thread(target=listen, name="dew-first-ready", daemon=True).start()
+        telling.start()
+        while True:
+            # Cleared before the look, so what comes after it ends the wait below.
+            changed.clear()
+            if heard.done():
+                break
+            if ready():
                 # A peer may have said so first.
-                _client().key_value_set(self._open[0], "", allow_overwrite=True)
-                self._open = None
+                client.key_value_set(key, "", allow_overwrite=True)
+                break
+            changed.wait()
+        heard.result()
+    except BaseException:
+        with contextlib.suppress(RuntimeError):  # The service itself may be what failed.
+            client.key_value_set(key, "", allow_overwrite=True)
+        raise
+    finally:
+        telling.cancel()
+    _waited[stream] = key
 
 
 def agree_process_phase(error: BaseException | None, *, phase: str,

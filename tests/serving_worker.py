@@ -10,7 +10,9 @@ import contextlib
 import os
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
+from typing import Any
 
 from process_support import serve_mode, worker_parser
 
@@ -174,12 +176,45 @@ def mode_pooled_server(args) -> dict:
     return {"engine": engine, **found}
 
 
+class SlowService:
+    """The pool's coordination client, a process's word that it is ready to go on held until `free` is set, at
+    most a minute, or refused once; `waiting` while this process waits for any one's."""
+
+    def __init__(self, client) -> None:
+        self.client, self.free = client, threading.Event()
+        self.waiting, self.late, self.refuses = 0, False, False
+
+    def __getattr__(self, name: str):
+        return getattr(self.client, name)
+
+    def blocking_key_value_get(self, key: str, *rest) -> str:
+        waits = key.startswith("dew/ready/")
+        self.waiting += waits
+        try:
+            return self.client.blocking_key_value_get(key, *rest)
+        finally:
+            self.waiting -= waits
+
+    def key_value_set(self, key: str, *rest, **named) -> None:
+        if key.startswith("dew/ready/"):
+            self.late |= not self.free.wait(60)
+            if self.refuses:
+                self.refuses = False
+                raise RuntimeError("the service refuses")
+        self.client.key_value_set(key, *rest, **named)
+
+
 def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
-    """The last process's request, whose prefix `server`'s store reads from pipes nobody writes, and one of
-    the first's, which its store finds nothing of once that read is under way and the pool has nothing to
-    run: what the last's drew, and whether the first's was drawn before the read ended."""
+    """The last process's request waits for a prefix `server`'s store reads from pipes nobody writes, the
+    first's work submitted from a thread beside its server's run once the pool has nothing to run: whether a
+    request is taken while the coordination service is slow (`taken`), and drawn before that read ends
+    (`meanwhile`); and whether the service's refusal is the run's failure, and through it the next request's,
+    taken as well (`refused`), and heard by the last process, its read held still (`heard`)."""
     import jax
+    from jax._src import distributed
     from jax.experimental.multihost_utils import sync_global_devices
+
+    from dew._coordination import PeerFailure, agree_process_phase
 
     rank, last = jax.process_index(), jax.process_count() - 1
     server.reload(variables)  # Its pages forgotten, and in the store still.
@@ -191,49 +226,69 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
             os.mkfifo(page)
     sync_global_devices("each page a pipe")
     if rank == last:
-        ticket = server.submit(PROMPTS[7], BUDGETS[7], key=7)
-        server.run()
-        return {"held": ticket.result().host().tokens[0].tolist()}
-    if rank:
-        server.run()
-        return {}
-    ended, stat = threading.Event(), os.stat
-    writers: list[int] = []
+        server.submit(PROMPTS[7], BUDGETS[7], key=7)
+        try:
+            server.run()
+        except PeerFailure:
+            return {"heard": True}
+        return {"heard": False}
+    state: Any = distributed.global_state
+    service, writers = SlowService(state.client), list[int]()
+    found: dict[str, bool] = {}
+    tickets: list[Future] = []
 
-    def read() -> bool:
-        """Whether a read waits at a pipe, which waits on for the writer opened here to close it."""
-        for page in pages if not writers else ():
-            with contextlib.suppress(OSError):  # It has no reader.
-                writers.append(os.open(page, os.O_WRONLY | os.O_NONBLOCK))
-        return bool(writers)
+    def halted() -> bool:
+        """Whether a read waits at a pipe, which waits on for the writer opened here to close it, and the pool
+        with it, within a minute."""
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            for page in pages if not writers else ():
+                with contextlib.suppress(OSError):  # It has no reader.
+                    writers.append(os.open(page, os.O_WRONLY | os.O_NONBLOCK))
+            if writers and service.waiting:
+                return True
+            time.sleep(1e-3)
+        return False
 
     def end() -> None:
-        if not ended.is_set():
-            ended.set()
-            for page in pages:
+        for page in pages:
+            # Also one whose reader comes after `halted` looked: it reads the end of the pipe, or finds none.
+            with contextlib.suppress(FileNotFoundError):
                 writers.append(os.open(page, os.O_RDWR | os.O_NONBLOCK))
                 page.unlink()
-            for writer in writers:
-                os.close(writer)
+        while writers:
+            os.close(writers.pop())
 
-    def looked(path, *args, **kwargs):
-        while str(path).startswith(str(prefixes)) and not ended.is_set() and not (read() and server.awaiting):
-            time.sleep(1e-3)
-        return stat(path, *args, **kwargs)
+    def beside() -> None:
+        try:
+            halted()
+            taken = server.submit("43214321", 4, key=0)
+            found["taken"] = not service.late
+            service.free.set()
+            taken.result(timeout=60)
+            found["meanwhile"] = halted()
+            service.refuses = True
+            tickets.append(server.submit("43214321", 4, key=1))
+        finally:
+            service.free.set()
+            if not tickets:
+                end()
 
-    beside: list[bool] = []
-    # A pool that waits for the held read ends too, late.
-    late = threading.Timer(60, end)
-    late.start()
-    os.stat = looked
+    submitting, failed = threading.Thread(target=beside, daemon=True), None
+    state.client = service
+    submitting.start()
     try:
-        server.submit("43214321", 4, key=0).add_done_callback(
-            lambda _: (beside.append(not ended.is_set()), end()))
         server.run()
+    except RuntimeError as failure:
+        failed = failure
     finally:
-        os.stat = stat
-        late.cancel()
-    return {"beside": beside}
+        state.client = service.client
+    submitting.join()
+    if failed is not None:
+        with contextlib.suppress(RuntimeError):
+            agree_process_phase(failed, phase="a service that refuses")
+    end()
+    return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
 
 
 def mode_lone_store(args) -> dict:

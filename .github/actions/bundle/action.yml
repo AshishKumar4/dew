@@ -4,8 +4,9 @@ description: >
   runner that starts early takes several, and one that starts late takes none. A bundle is the runner's whose claim, an
   artifact that names it, was made first. GitHub takes several artifacts of a name, so a runner looks once its own is
   up. No verdict rests on that: two claims made within the listing's lag both run the bundle, which costs one runner
-  some 100 s, and the land queue takes either's verdicts. A claim only one can make needs a token that writes, which no
-  runner of unlanded code is given. What no runner takes the land queue gives the fleet.
+  some 100 s, and the land queue reads a bundle's verdicts and their files off one runner's artifact, by its id. A claim
+  only one can make needs a token that writes, which no runner of unlanded code is given. What no runner takes the land
+  queue gives the fleet.
 inputs:
   nonce:
     required: true
