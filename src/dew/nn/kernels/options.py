@@ -771,18 +771,20 @@ def _batched(publishing: Callable) -> Iterator[None]:
         for call in staged_calls():
             call.program._released(call.key, call.pending, failure)
         raise
+    settled = []
     for call, executable in zip(held, executables, strict=True):
         with call.enter():
-            settled = _accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads)
-            call.program._settle(call.key, call.pending, executable, settled, call.args, call.kwargs)
+            settled.append(_accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads))
+            call.program._settle(call.key, call.pending, executable, settled[-1], call.args, call.kwargs)
+    # Heard and kept once every compile is settled, so a listener that raises, or a cache that fails, leaves
+    # no call waiting.
+    for call, executable, accepted in zip(held, executables, settled, strict=True):
+        lowered = call.kept_from[-1] if call.kept_from else call.lowered
+        with call.enter():
+            if call.ahead is None:
+                _heard(call.program, lowered, executable)
             if call.restart is not None:
-                call.restart.keep(call.kept_from[-1] if call.kept_from else call.lowered, settled.refused,
-                                  settled.reads)
-    # Heard once every compile is settled, so a listener that raises leaves no call waiting.
-    for call, executable in zip(held, executables, strict=True):
-        if call.ahead is None:
-            with call.enter():
-                _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
+                call.restart.keep(lowered, accepted.refused, accepted.reads)
 
 
 def compiling_together() -> bool:
