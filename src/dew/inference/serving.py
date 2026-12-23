@@ -1498,17 +1498,17 @@ class Server:
             return sized(0, groups), groups, None
         counts = admission_counts(max(map(len, waiting.values())), self.admission // self.groups)
         candidates = [sized(rows, groups) for rows in counts]
-        beside = said if draws and not self.sizes.repeatable else ()
+        beside = draws and not self.sizes.repeatable
         if not beside:
             # A piece that ends its prompt is its row's last here, so no step past the shortest row's draws.
             shortest = min(len(row) for rows in left.values() for row in rows)
             self.programs.readied([candidates, *([sized(rows, groups, step) for rows in counts]
                                                  for step in range(1, shortest))], said)
-        size, known, lacking = self.programs.fitting(candidates, beside)
+        size, known, lacking = self.programs.fitting(candidates, said, beside=beside)
         first = min(groups, key=lambda group: (waiting[group][0].seat, group))
         if size is None and lacking is None and len(groups) > 1:
             groups, candidates = (first,), [sized(1, (first,))]
-            size, known, lacking = self.programs.fitting(candidates, beside)
+            size, known, lacking = self.programs.fitting(candidates, said, beside=beside)
         if size is None and lacking is not None:
             return sized(0, ()), (), lacking
         if size is None:

@@ -75,16 +75,7 @@ from dew.inference.serving_moves import (
     local_groups,
     row_groups,
 )
-from dew.inference.serving_room import (
-    Fit,
-    Terms,
-    agreed_fits,
-    fits_now,
-    least_times,
-    next_size,
-    passes_room,
-    placed_after,
-)
+from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_times, next_size, placed_after
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
 from dew.inference.serving_sizes import StepSizes
 from dew.mesh import batch_axes
@@ -313,7 +304,7 @@ class Programs:
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
         return PoolPrograms(model, shapes_of(weights), formats, state, chosen, step, admitting, {}, {}, set(),
-                            {}, {}, None if self.apart is None else lending_program(formats),
+                            {}, {}, set(), None if self.apart is None else lending_program(formats),
                             compiled_for(halt_program(formats), state[1], state[1].active))
 
     def open(self, model: nn.Module, shapes: Slots, variables: Variables) -> None:
@@ -371,8 +362,11 @@ class Programs:
         one after another, a server prepared for one prompt waited out every step's compile. The movers
         compile apart from the steps, a few small programs, some alike over every pool (`entry_programs`): a
         step that runs one as a larger pool compiles behind it waits for those alone, and no step's failure
-        is theirs."""
-        calls, rows = list(calls), set[int]()
+        is theirs. Where one of several is refused for the devices' memory each compiles in turn, which says
+        which (`_refusals_kept`)."""
+        from dew.nn.kernels.templates.compiling import out_of_device_memory
+
+        calls, rows = [call for call in calls if call.size not in over.refused], set[int]()
         if movers:
             moving = self._moving(over)
             with compiled_together():
@@ -380,18 +374,41 @@ class Programs:
                     program(*arguments)
             for name, (program, arguments) in moving.items():
                 over.movers[name] = compiled_for(program, *arguments)
-        with compiled_together():
-            for call in calls:
-                step = over.taken(call.placement, call.admission)
-                if isinstance(step, Dispatched):
-                    step.lowered(*self._arguments(over, call))
+        try:
+            with compiled_together():
+                for call in calls if len(calls) > 1 else ():
+                    step = over.taken(call.placement, call.admission)
+                    if isinstance(step, Dispatched):
+                        step.lowered(*self._arguments(over, call))
+        except jax.errors.JaxRuntimeError as refused:
+            if not out_of_device_memory(refused.error_code_string, refused.payloads):
+                raise
+            _log.info("a server's steps compile one at a time: %s", str(refused))
         for call in calls:
-            self.compiled(over, call)
+            with self._refusals_kept(over, call.size):
+                self.compiled(over, call)
             if call.admission is not None:
                 rows.add(call.admission.slots.shape[0] // self.groups * len(self.local))
         for count in sorted(rows):
             with self.context(), jax.set_mesh(None):
                 compile_row_keys(count, self.prng, len(self.local), self._keyed_on)
+
+    @contextlib.contextmanager
+    def _refusals_kept(self, over: PoolPrograms, size: AdmittedSize | None) -> Iterator[None]:
+        """Within it, the first compile of `over`'s admitting step of `size` that is refused for the devices'
+        memory says that they have no room for it (`PoolPrograms.refused`), as one compiled that does not fit
+        does, so a step takes fewer rows; any other failure raises, as a decoding step's (`size` None)
+        does."""
+        from dew.nn.kernels.templates.compiling import out_of_device_memory
+
+        try:
+            yield
+        except jax.errors.JaxRuntimeError as refused:
+            if (size is None or self.sizes.whole in over.admits.get(size, ())
+                    or not out_of_device_memory(refused.error_code_string, refused.payloads)):
+                raise
+            _log.info("a server admits no %s: %s", size, str(refused))
+            over.refused.add(size)
 
     def compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -522,6 +539,8 @@ class Programs:
             self.over.model.kv_cache, pages=laid(part) * self.groups))
         weights = self.over.weights
         over = self.made(model, self.shapes(model, weights), weights)
+        # What no device had room for over a smaller pool, none has over this one.
+        over.refused.update(*(held.refused for held in smaller.values()))
         self.compile(over, calls, movers=True)
         for count, held in smaller.items():
             over.grown[count] = self._move_onto(over, held)
@@ -595,16 +614,16 @@ class Programs:
         """Where an admission's rows lie on the decoding mesh, or the default device where there is none."""
         return self._keyed_on if self._admitted is None else self._admitted
 
-    def terms(self, size: AdmittedSize) -> tuple[Terms, ...]:
+    def terms(self, size: AdmittedSize) -> tuple[Terms, ...] | None:
         """What the programs that admit `size` place on each mesh they run on, as their compiles state it, the
         ones a step runs, compiled where they are not yet: the prefill's on a mesh of its own, where there is
         one, then the step's on the server's devices, each with what the mesh is sent for it, which lands
         after the room is read (the admission; the rows a prefill mesh is lent, and those it hands back).
-        Read once a size of the pool."""
+        None where a compile refused one for the devices' memory. Read once a size of the pool."""
         over = self.over
-        if size not in over.placed:
+        if size not in over.placed and size not in over.refused:
             terms: list[Terms] = []
-            with self.context():
+            with self.context(), self._refusals_kept(over, size):
                 admission = self.blank(size.rows, size.piece.width, size.fields)
                 if self.apart is not None:
                     admission, executable, sent = self._shaped_apart(admission, size)
@@ -612,44 +631,70 @@ class Programs:
                 executable = self.compiled(over, Call(self.sizes.admitting(size), admission, size))
                 terms.append(placed_after(executable, placed_bytes(
                     admission, jax.tree.map(lambda _: self.landing, admission))))
-            over.placed[size] = tuple(terms)
-        return over.placed[size]
+                over.placed[size] = tuple(terms)
+        return over.placed.get(size)
 
-    def fitting(self, candidates: Sequence[AdmittedSize], beside: Sequence[Mapping] = ()
+    def fitting(self, candidates: Sequence[AdmittedSize], said: Sequence[Mapping] = (), *,
+                beside: bool = False
                 ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]], AdmittedSize | None]:
         """The most rows of `candidates`, one step's admission at each count it could take, the most first,
         that the devices have room for now, compiling those worth it (`next_size`), None where they have
         none for one row; and what is known of the sizes like them (`_fits`), nothing where some process's
         devices state no memory, which takes every row.
 
-        Beside rows that draw, by what every process said of its steps (`beside`), it compiles none: the most
-        rows a compiled one takes, None where there is none, and last the one worth compiling, for
-        `call_ahead` to compile behind the steps, None where none is. One that did not compile there, or whose
-        rows run at their own counts of a loop's passes, compiles here."""
+        Where the one worth compiling for a step to run now, by what every process `said` of its steps, is not
+        compiled, a compiled one of its pieces with more rows takes them meanwhile (`_wider`), and it is given
+        last, for `call_ahead` to compile behind the steps. `beside` rows that draw none is compiled here:
+        else the most rows a compiled one takes run, None where there is none. One that did not compile behind
+        the steps, or whose rows run at their own counts of a loop's passes, compiles here; and a repeatable
+        server's always, whose steps are its batch's alone, as does one judged ahead of any step, of which
+        nothing is `said` (`Server.prepare`)."""
         whole = self.sizes.whole
         while True:
             known = self._known(candidates)
             size = candidates[0] if known is None else next_size(candidates, known)
-            if known is None:
-                compiled = [each for each in candidates if whole in held_by_all(
-                    held["admits"].get(repr(each), ()) for held in beside)] if beside else [size]
-            else:
-                compiled = [each for each in candidates if each in known and least_times(known[each]) >= 1]
+            compiled = ([each for each in candidates if self._by_all(each, said)] if known is None else
+                        [each for each in candidates if each in known and least_times(known[each]) >= 1])
             if size is None or size in (known or compiled):
                 return size, known or {}, None
-            if beside and not size.counted and (size, whole) not in self._uncompiled:
-                return next(iter(compiled), None), known or {}, size
+            if not size.counted:
+                if (wider := self._wider(size, known, said)) is not None:
+                    return wider, known or {}, size
+                if beside and (size, whole) not in self._uncompiled:
+                    return next(iter(compiled), None), known or {}, size
             if known is None:
                 return size, {}, None
             self.terms(size)
 
+    def _by_all(self, size: AdmittedSize, said: Sequence[Mapping]) -> bool:
+        """Whether every process `said` it has compiled the whole admitting step of `size`."""
+        return bool(said) and self.sizes.whole in held_by_all(
+            held["admits"].get(repr(size), ()) for held in said)
+
+    def _wider(self, size: AdmittedSize, known: Mapping[AdmittedSize, Sequence[Fit]] | None,
+               said: Sequence[Mapping]) -> AdmittedSize | None:
+        """The least compiled admission of `size`'s pieces with more rows than its own, which holds them, that
+        the devices have room for (`known`), or where they state no memory that every process `said` it has
+        compiled; None where there is none, the server is repeatable, or nothing is `said`, no step waiting.
+        It pads rows alone, never a piece: a step prefills no more than one that seats as many prompts of that
+        width does."""
+        if self.sizes.repeatable or not said:
+            return None
+        if known is not None:
+            compiled = [held for held, fits in known.items() if least_times(fits) >= 1]
+        else:
+            compiled = [held for held in list(self.over.admits) if self._by_all(held, said)]
+        return min((held for held in compiled if held[1:] == size[1:] and held.rows > size.rows),
+                   default=None)
+
     def _known(self, candidates: Iterable[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
-        """What room the devices have now for the admissions compiled that are like one of `candidates`
-        (`_fits`)."""
+        """What room the devices have now for the admissions compiled that are like one of `candidates`, or
+        refused as they compiled (`_fits`)."""
         alike, over = {size[2:] for size in candidates}, self.over
-        # The thread that compiles behind the steps adds to `admits` as they are read.
+        # The thread that compiles behind the steps adds to both as they are read.
         compiled = (size for size, held in list(over.admits.items()) if self.sizes.whole in held)
-        return self._fits({size for size in (*over.placed, *compiled) if size[2:] in alike})
+        return self._fits({size for size in (*over.placed, *list(over.refused), *compiled)
+                           if size[2:] in alike})
 
     def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for each admission of `sizes` that every process has compiled, on
@@ -770,7 +815,8 @@ class Programs:
                    if held not in ready]
         if admitted is not None and self.sizes.admits_to(said, admitted) != self.sizes.needed(said, admitted):
             wanted.append((admitted, self.sizes.needed(said, admitted)))
-        chosen = next((step for step in wanted if step not in self._uncompiled), None)
+        chosen = next((step for step in wanted
+                       if step not in self._uncompiled and step[0] not in self.over.refused), None)
         if chosen is None:
             return
         over, (size, held) = self.over, chosen
@@ -794,22 +840,20 @@ class Programs:
     def readied(self, steps: Sequence[Sequence[AdmittedSize]], said: Sequence[Mapping]) -> None:
         """Compile at once the admitting steps `steps` come to first, run one after another while no row
         draws, each given as the sizes it could take, the most rows first (`fitting`): the most rows', or
-        where devices state their memory what `next_size` compiles, one row's with two's. Every process, as
-        each `said` what it has compiled, compiles the same, once none compiles behind the steps
-        (`awaited`)."""
-        self.awaited({size for step in steps for size in step})
-        lacking = {size for step in steps for size in step if self.sizes.whole not in held_by_all(
-            held["admits"].get(repr(size), ()) for held in said)}
+        where devices state their memory what `next_size` compiles, but where a compiled one with more rows
+        takes them (`_wider`). Every process, as each `said` what it has compiled, compiles the same, once
+        none of them compiles behind the steps (`awaited`)."""
+        lacking = {size for step in steps for size in step if not self._by_all(size, said)}
         if not lacking:
             return
         known, first = self._known(size for step in steps for size in step), list[AdmittedSize]()
+        self.awaited({size for size in lacking if self._wider(size, known, said) is None})
         for step in steps:
-            if known is None:
-                # A repeatable server's step reads its rows' own reach, not the whole (`StepSizes.admits_to`).
-                first += [step[0]] if step[0] in lacking and not self.sizes.repeatable else []
-            elif (size := next_size(step, known)) is not None and size not in known:
-                first += [size] if size.rows > 2 else [each for each in step if each.rows <= 2
-                                                       and each not in known and not passes_room(each, known)]
+            size = step[0] if known is None else next_size(step, known)
+            # A repeatable server's step reads its rows' own reach, not the whole (`StepSizes.admits_to`).
+            if (size is not None and size in lacking and not (known is None and self.sizes.repeatable)
+                    and size not in (known or ()) and self._wider(size, known, said) is None):
+                first.append(size)
         if len(first) > 1:
             self._ready(first)
 
