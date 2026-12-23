@@ -424,8 +424,8 @@ rest; with experts, the decoder's feed-forward a mixture."""
 
 @pytest.mark.parametrize("mesh", list(EVALUATED))
 def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh):
-    """A run's evaluation, its scoring and loss programs and the gather of what they return and of its batch
-    to the host (`dew.collective.collective_host`), as XLA's GPU compiler compiles them for two nodes of
+    """A run's evaluation, its scoring and loss programs and the gather of what they return to the host
+    (`dew.collective.collective_host`), as XLA's GPU compiler compiles them for two nodes of
     eight GPUs, makes no communicator its training step does not (`communicators.collectives_of`): its first
     collective, hours into a run, brings up no NCCL connection across the nodes for XLA's first-run
     rendezvous to wait out (row 16109)."""
@@ -459,15 +459,15 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
         plan = trainer._fit_plan(data, steps=2, eval_every=1, log_every=1, metrics=[Perplexity()])
         trainer._reading(data, steps=2)
         start = trainer._started()
-        batch = ahead.step_batch(trainer, rows)
-        planned = trainer._compiled_plan(start.abstract, batch, None, placed=start.placed_variables)
+        planned = trainer._compiled_plan(start.abstract, ahead.step_batch(trainer, rows), None,
+                                         placed=start.placed_variables)
         trained = ahead.started(trainer, start, planned, None)
         scoring = ahead.started(trainer, start, planned, plan)
         evaluated = [compiled for digest, (compiled, _) in scoring.items() if digest not in trained]
-        # What each scoring program returns, and the batch, sharded over the mesh: gathered whole to every
-        # host by one replicating program each (`dew.collective._gathered`).
-        for returned in [*(compiled.out_info for compiled in evaluated), batch]:
-            sharded = [leaf for leaf in jax.tree.leaves(returned)
+        # What each scoring program returns sharded over the mesh, its scores laid out as its batch rows
+        # are: gathered whole to every host by one replicating program each (`dew.collective._gathered`).
+        for compiled in list(evaluated):
+            sharded = [leaf for leaf in jax.tree.leaves(compiled.out_info)
                        if isinstance(leaf.sharding, NamedSharding) and leaf.sharding.spec != PartitionSpec()]
             if sharded:
                 whole = NamedSharding(sharded[0].sharding.mesh, PartitionSpec())

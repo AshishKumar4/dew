@@ -48,6 +48,13 @@ import zstandard as zstd
 from flax.linen import meta
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+import dew  # noqa: F401  (Dew's numerical policy, set before JAX's backend opens)
+from dew.checkpoints import Checkpoints
+from dew.checkpoints._handlers import codec_for
+from dew.checkpoints._planes import split_planes
+from dew.checkpoints._state_trees import _delta_planes
+from dew.nn.backbones.causal_transformer import CausalTransformer
+
 PRESETS = {
     "tiny": {"num_layers": 2, "emb_features": 64, "num_heads": 2, "head_dim": 32, "mlp_features": 128,
              "vocab_size": 256},
@@ -83,8 +90,6 @@ class Measured:
 def built(preset: str, steps: int, tokens: int, seed: int, analysed: int):
     """The state after `steps` AdamW updates (`ADAMW`, optax's arithmetic leaf by leaf, so no more than one
     array is held twice), and the analysed arrays as the update before the last left them."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
     shape = PRESETS[preset]
     model = CausalTransformer(**shape, max_seq_len=tokens, dtype="float32")
     key = jax.random.key(seed)
@@ -160,9 +165,6 @@ _SAME = jax.jit(lambda left, right: jnp.all(
 def written(state, codec_name: str, directory: Path) -> dict:
     """`state` saved and read back in `codec_name`, the seconds and bytes each took, and whether every array
     read back bit for bit; its files deleted after."""
-    from dew.checkpoints import Checkpoints
-    from dew.checkpoints._handlers import codec_for
-
     root = directory / codec_name
     shutil.rmtree(root, ignore_errors=True)
     checkpoints = Checkpoints(str(root), codec=codec_for(codec_name))
@@ -232,16 +234,15 @@ def _chunks(plane: np.ndarray, shards: int, size: int | None) -> list[bytes]:
 def candidates(arrays: Mapping[str, np.ndarray], before: Mapping[str, np.ndarray], shards: int) -> dict:
     """Each candidate's stored bytes over the arrays' exponent planes, as shares of their raw bytes (the
     module's docstring)."""
-    from dew.checkpoints._planes import split_planes
-    from dew.checkpoints._state_trees import _delta_planes
-
     compressor = zstd.ZstdCompressor(level=1)
     exponents = {name: dict(split_planes(array))["exp"] for name, array in arrays.items()}
     names = sorted(exponents)
     trained_on, measured_on = names[::2], names[1::2]
     report: dict = {"arrays": {name: list(arrays[name].shape) for name in names}}
     samples = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, 16384)]
-    dictionary = zstd.train_dictionary(DICTIONARY_BYTES, samples[::max(1, len(samples) // 1000)])
+    samples = samples[::max(1, len(samples) // 1000)]
+    # Zstd's guidance for its trainer (zdict.h): samples about a hundred times the dictionary's size.
+    dictionary = zstd.train_dictionary(min(DICTIONARY_BYTES, sum(map(len, samples)) // 100), samples)
     with_dictionary = zstd.ZstdCompressor(level=1, dict_data=dictionary)
     pooled = sum(np.bincount(exponents[name].reshape(-1), minlength=256) for name in names)
     for label, size in (("chunks", None), ("small_chunks", SMALL_CHUNK)):
