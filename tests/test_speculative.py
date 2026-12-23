@@ -817,13 +817,15 @@ def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch(
 
 
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
-    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
-    decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in its one
-    launch a layer (`recurrence.steps`), not a launch a token: lowered for an sm103, the verify reaches as
-    many Mosaic launches that read the layer's state, its conv's history and taps as a decode token does,
-    each over the whole call's tokens, and every other Mosaic launch the token reaches, the same kernel (its
-    name and its module) over the same typed operands and results; the fused step named for both
-    (`delta_decode`, whose preference is the step alone) (row
+    """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the fused
+    step a decode token takes on a GPU (`held_scan`'s `token`, `decode_kernel`), every token of the call in
+    its one launch a layer (`recurrence.steps`), not a launch a token: lowered for an sm103, the verify
+    reaches as many launches that read the layer's state, its conv's history and taps as a decode token
+    does (the token's Rime's staged step of it where Rime takes it, `recurrence._rime_staged`; the verify's,
+    keeping its last state alone, the template's, which writes it once), each over the whole call's tokens,
+    and every other launch the token reaches, the same kernel (its name and its module) over the same typed
+    operands and results; the fused step named for both (`delta_decode`, whose preference is the step
+    alone) (row
     17289's review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's
     fused kernel switched off by the staging; row 17420: a launch's target and shapes alone matched another
     kernel's of them, and a launch no run reaches counted; row 17467: the selector's step, which reads the
@@ -853,10 +855,11 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
             given = (jnp.zeros((rows, *width), jnp.int32),
                      *((jnp.ones(rows, jnp.int32),) if step is committing else ()))
             lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
-            # Each Mosaic launch some run reaches (every arm of a conditional, none behind a loop of no
-            # trips) by its kernel's name and module and the typed arrays it reads and returns.
+            # Each Mosaic or Rime launch some run reaches (every arm of a conditional, none behind a loop of
+            # no trips) by its kernel's name and module and the typed arrays it reads and returns.
             calls.append(collections.Counter((call.name, call.ir, call.signature)
-                                             for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
+                                             for call in reached_calls(lowered)
+                                             if call.kind in ("mosaic_gpu", "rime")))
     token, staged, commit = calls
     # The layer's state `[B, Hv, Dk, Dv]`, its conv's history `[B, taps - 1, width]` and its taps `[width,
     # taps]`, which the fused step reads beside the token's gates and norm, the step alone the state.
