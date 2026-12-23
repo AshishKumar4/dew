@@ -290,6 +290,13 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     # scale it, whole where they do not; the projection replayed at its share.
     assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700 - 500
     assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900 - 500
+
+    # Beside a frozen module stating no remat (a distillation's teacher, whose forward keeps no residual),
+    # each place is priced by the trained module's statement, as alone (row 19703: none was priced).
+    def beside(rung):
+        return dataclasses.replace(rung, modules=(*rung.modules, model), frozen=frozenset({1}))
+
+    assert priced(beside(keeping), beside(start), profile(scaled=True), None) == 2500 - 1900 - 1000
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
