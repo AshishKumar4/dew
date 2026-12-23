@@ -1240,13 +1240,15 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     if kernels:
         from dew.algebra import gated_read, shards
 
+        read = gated_read.rewritten(read, _base=base)
         outer_settled = frozenset(read.invars[i] for i in _settled if i < len(read.invars))
         settled = shards.settled_vars(read, outer_settled)
-        read = gated_read.rewritten(read, _base=base)
         # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
         # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
-        read = fusion.opened_launches(read, _base=base, settled=settled)
-        settled = shards.settled_vars(read, settled)
+        opened_read = fusion.opened_launches(read, _base=base, settled=settled)
+        if opened_read is not read:
+            read = opened_read
+            settled = shards.settled_vars(read, settled)
     made = _within(read, accurate, saturation, kernels, _scope=_scope, _settled=settled)
     if _saturating(accurate):
         spans: list[_Span] = []
@@ -1255,7 +1257,11 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
         windowed = _windowed(opened, accurate, saturation, spliced,
                              _deriving_key=None if _scope is None else _scope.deriving)
         made = made if windowed is opened else _reclosed(windowed, spans, spliced)
-    made = fusion.fused_program(made, _base=base, settled=settled) if kernels else made
+    if kernels:
+        from dew.algebra import shards
+
+        fused_settled = shards.settled_vars(made, settled) if (made is not read and settled) else settled
+        made = fusion.fused_program(made, _base=base, settled=fused_settled)
     return closed if made is read else made
 
 

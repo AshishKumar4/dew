@@ -376,7 +376,7 @@ def _merge_axis_split(
 ) -> tuple[str, ...] | None:
     """Combine two operand splits along one shared dimension: equal splits keep their order, a replicated
     operand adopts the sharded operand's split (local slice, zero collective), and conflicting splits
-    decline."""
+    decline: packed planes and banks keep the splits they are stored at."""
     if not primary:
         return secondary
     if not secondary or primary == secondary:
@@ -384,17 +384,31 @@ def _merge_axis_split(
     return None
 
 
+def _activation_split(banks: tuple[str, ...], activation: tuple[str, ...], units: int,
+                      mesh: jax.sharding.AbstractMesh, reserved: frozenset[str]) -> tuple[str, ...]:
+    """The split of a dimension of `units` (`MX_GROUP` depth blocks or width entries) that the packed banks
+    split `banks` and an activation (or bias) splits `activation` runs at: the banks' split whole as its
+    prefix, every packed plane a local slice of it, then the activation's axes, in its order, that neither
+    the banks' split nor the axes `reserved` for the banks' other dimension take and that divide the units
+    the banks leave (`_fitting_axes`). Whatever the two splits' order and overlap, only the activation is
+    resharded (`manual_map`), never a packed plane, and an axis whose cut would split an MX block, or that the
+    banks own on their other dimension, is left out rather than the call declined to XLA."""
+    left = units // math.prod(mesh.shape[axis] for axis in banks)
+    return (*banks, *_fitting_axes(activation, left, frozenset((*banks, *reserved)), mesh))
+
+
 def _axes_spec(axes: tuple[str, ...]) -> str | tuple[str, ...] | None:
     return None if not axes else axes[0] if len(axes) == 1 else axes
 
 
-def _fitting_auto(
+def _fitting_axes(
     candidates: tuple[str, ...], remaining: int, taken: frozenset[str],
     mesh: jax.sharding.AbstractMesh,
 ) -> tuple[str, ...]:
-    """Keep logical Auto axes whose shard counts divide the remaining `remaining` units (width entries or
-    `MX_GROUP` depth blocks) left by Explicit placement; axes that do not fit are omitted so `manual_map`
-    replicates over them instead of declining an otherwise valid packed launch."""
+    """Keep the `candidates` axes, in order, whose shard counts divide the `remaining` units (width entries
+    or `MX_GROUP` depth blocks) left by the axes `taken`: an activation's Explicit axes past the banks'
+    (`_activation_split`), logical Auto axes past Explicit placement; axes that do not fit are omitted so
+    `manual_map` replicates over them instead of declining an otherwise valid packed launch."""
     kept: list[str] = []
     used = set(taken)
     for axis in candidates:
@@ -443,19 +457,17 @@ def _shard_plan(
     x_parts = _explicit_parts(x, explicit_active)
     if x_parts is None or x_parts[0]:
         return None, False
-    merged_depth = _merge_axis_split(exp_depth, x_parts[1])
-    if merged_depth is None:
-        return None, False
-    exp_depth = merged_depth
+    # A paired launch (gated: gate and up banks) splits no depth, its epilogue joining their whole sums, so
+    # the rows' depth axes are resharded away as the Auto fit leaves them (`auto_depth`).
+    paired = len(banks) > 1
+    exp_depth = _activation_split(exp_depth, () if paired else x_parts[1], depth // MX_GROUP, mesh,
+                                  frozenset(exp_width))
     if bias is not None:
         bias_parts = _explicit_parts(bias, explicit_active)
         if bias_parts is None or bias_parts[0]:
             return None, False
-        merged_width = _merge_axis_split(exp_width, bias_parts[1])
-        if merged_width is None:
-            return None, False
-        exp_width = merged_width
-    if (set(exp_width) & set(exp_depth)) or (len(banks) > 1 and exp_depth):
+        exp_width = _activation_split(exp_width, bias_parts[1], width, mesh, frozenset(exp_depth))
+    if (set(exp_width) & set(exp_depth)) or (paired and exp_depth):
         return None, False
     exp_w_shards = math.prod(mesh.shape[a] for a in exp_width)
     exp_d_shards = math.prod(mesh.shape[a] for a in exp_depth)
@@ -467,10 +479,10 @@ def _shard_plan(
         auto_d_spec, auto_w_spec = (*logical_spec(weight_axes[-2:], (depth, width)), None, None)[:2]
         logical_depth = mesh_axes(auto_d_spec)
         logical_width = mesh_axes(auto_w_spec)
-    auto_width = _fitting_auto(
+    auto_width = _fitting_axes(
         tuple(a for a in logical_width if a in auto_active),
         width // exp_w_shards, frozenset(exp_depth), mesh)
-    auto_depth = (() if len(banks) > 1 else _fitting_auto(
+    auto_depth = (() if paired else _fitting_axes(
         tuple(a for a in logical_depth if a in auto_active),
         (depth // MX_GROUP) // exp_d_shards, frozenset((*exp_width, *auto_width)), mesh))
     depth_axes = ordered_axes(exp_depth, logical_depth, auto_depth)

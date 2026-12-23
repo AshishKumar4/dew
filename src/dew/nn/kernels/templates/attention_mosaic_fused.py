@@ -81,6 +81,23 @@ class FusedStaging:
     lent: bool = False
 
 
+def fused_dq_geometry(family: mosaic.Family, config: BackwardTiles, width: int, dtype, *,
+                      head: int | None, keys: int | None) -> tuple[bool, int]:
+    """`(shared, dq_chunk)` for `_fused_launch` and `fused_dq_spans`: whether consumers split dQ columns
+    across `config.consumers`, and the per-strip column count each consumer adds whole."""
+    shared = dq_shared(family, config, width, dtype, head=head, keys=keys)
+    dq_chunk = width if shared else dq_strip_width(family, width, dtype)
+    return shared, dq_chunk
+
+
+def fused_dq_spans(family: mosaic.Family, config: BackwardTiles, width: int, dtype, *,
+                   head: int | None, keys: int | None) -> tuple[tuple[int, int], ...]:
+    """Logical `(first_col, count)` channel strips `_fused_launch` adds whole per query step."""
+    shared, dq_chunk = fused_dq_geometry(family, config, width, dtype, head=head, keys=keys)
+    tile_w = width // config.consumers if shared else min(width, dq_chunk)
+    return tuple((col, tile_w) for col in range(0, width, tile_w))
+
+
 def dq_summed(family: mosaic.Family, consumers: int) -> bool:
     """Whether paired consumers sum dQ before one atomic add (element-wise add families without shared
     staging)."""
@@ -168,10 +185,9 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     active = streamed_statistics_order(anchored=anchored, folded=folded) if family.copies_vectors else ()
     held = family.adds_through_shared
     stage_width = stores.staged_columns(width, (jnp.float32,)) if held and width <= 128 else width
-    # A consumer's add takes its share of dQ's columns where its program shares them (`dq_shared`).
-    shared = dq_shared(family, config, width, dtype, head=head, keys=keys)
+    # A consumer's add takes its share of dQ's columns where its program shares them (`fused_dq_geometry`).
+    shared, dq_chunk = fused_dq_geometry(family, config, width, dtype, head=head, keys=keys)
     added = width // config.consumers if shared else width
-    dq_chunk = width if shared else dq_strip_width(family, width, dtype)
 
     def allocate(count: int, *, depth: int = stages, buffers: int = 1, chunk: int = stage_width,
                  add: int | None = None, typed: bool = False, lent: bool = False):
@@ -264,8 +280,10 @@ def add_dq_strips(k_smem, columns: int, dq_chunk: int, compute: Callable, add_dq
     if dq_chunk < columns:
         for col in range(0, columns, dq_chunk):
             span = pl.ds(col, dq_chunk) if whole is None else pl.ds(whole.start + col, dq_chunk)
-            strip = span if whole is not None else (span, columns)
-            add_dq(q_first, compute(k_smem.at[:, span], dq_chunk), strip)
+            if whole is not None:
+                add_dq(q_first, compute(k_smem.at[:, span], dq_chunk), span, col)
+            else:
+                add_dq(q_first, compute(k_smem.at[:, span], dq_chunk), (span, columns))
     else:
         rhs = k_smem if whole is None else k_smem.at[:, whole]
         add_dq(q_first, compute(rhs, columns))
@@ -520,7 +538,8 @@ class _FusedProgram(NamedTuple):
 
 
 def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout | None, *, walk: _Backward,
-                   rounded: bool, key_rotary: tuple | None = None) -> _FusedProgram:
+                   rounded: bool, query_rotary: tuple | None = None,
+                   key_rotary: tuple | None = None) -> _FusedProgram:
     """The queries-first fused backward's launch at `walk` (`_fused_launch`): `rounded`, dK/dV typed where
     they fit."""
     batch, queries, heads, width = query.shape
@@ -544,7 +563,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
     walk = dataclasses.replace(walk, overlapped=not plan.shared)
     columns = width // consumers if plan.shared else width
-    leaves, treedef = jax.tree.flatten((spans, drop, key_rotary))
+    leaves, treedef = jax.tree.flatten((spans, drop, query_rotary, key_rotary))
     kv_shape = ((batch, kv_heads, keys_padded, width) if head_first(family, jnp.float32)
                 else (batch, keys_padded, kv_heads, width))
     shapes = [kv_shape] * 2
@@ -554,7 +573,8 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
         working_bytes=k_working_bytes(queries, width, value.shape[-1], query.dtype, dout.dtype, fused=True))
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
-        (spans_of, drop_of, k_rotary_refs), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        (spans_of, drop_of, q_rotary_refs, k_rotary_refs), refs = (
+            treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):])
         if grouped:
             dq_ref, dkv_ref, *refs = refs
             dk_ref, dv_ref = stacked.views([dkv_ref], groups)
@@ -592,10 +612,12 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
             summing = held.summing
             lent = None if held.lent is None else held.lent.at[index, 0]
             adds = ((lambda q_first, dq, cols=cols: _dq_added(walk, dq_ref, held.out, (row, head), index,
-                                                              q_first, dq, columns=cols, lent=lent))
+                                                              q_first, dq, columns=cols, lent=lent,
+                                                              q_rotary_refs=q_rotary_refs))
                     if summing is None else
                     (lambda q_first, dq, cols=cols, s=summing: _dq_summed(walk, dq_ref, held.out, (row, head),
-                                                                          s, q_first, dq, columns=cols)))
+                                                                          s, q_first, dq, columns=cols,
+                                                                          q_rotary_refs=q_rotary_refs)))
             release_names = refill_names(family, stages, plan.streamed, anchored=anchored, folded=walk.folded)
             step = functools.partial(_fused_step, walk, resident, rows_of, held.staged.at[index], share,
                                      coords_of, whole, adds, plan.dq_chunk, release_names, lent=plan.lent)
@@ -633,7 +655,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                   drop: Dropout | None, folded: tuple | None = None, *, walk: _Backward,
-                  key_rotary: tuple | None = None
+                  query_rotary: tuple | None = None, key_rotary: tuple | None = None
                   ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Queries-first fused backward launch returning fp32 dQ and dK/dV (typed when ungrouped and fitting):
     with `folded` (`(normalizer, centre)`, `attention_backward_algebra.folded_rows`) the folded fast form's
@@ -644,9 +666,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     rows = (peak, total, anchor, delta) if folded is None else (folded[0], folded[0], folded[1], folded[1])
     program = _fused_program(query, key, value, dout, spans, drop, rounded=walk.rounded,
                              walk=walk if folded is None else dataclasses.replace(walk, folded=True),
-                             key_rotary=key_rotary)
+                             query_rotary=query_rotary, key_rotary=key_rotary)
     laid = tuple(head_layout(family, arr) for arr in (query, key, value, dout))
-    operands = (*laid, *rows, key_index, *jax.tree.leaves((spans, drop, key_rotary)))
+    operands = (*laid, *rows, key_index, *jax.tree.leaves((spans, drop, query_rotary, key_rotary)))
     dq, dk, dv = fused_called(program.launch, operands, (program.shapes, program.groups),
                               copies=walk.consumers if walk.interpret else 1, grouped=heads != kv_heads,
                               dq_shape=program.dq_shape)
@@ -769,13 +791,18 @@ def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):
 
 
 def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q_first, dq, *,
-               columns: tuple[pl.Slice, int] | None = None) -> None:
+               columns: tuple[pl.Slice, int] | None = None,
+               q_rotary_refs: tuple | None = None) -> None:
     """Sum consumer `dq` tiles across warpgroups and emit one atomic add into `dq_ref`."""
     family = walk.program.family
     if "staging" in summing and isinstance(family, mosaic_sm80.CpAsync):
         row, head = place
         rows = dq.shape[0]
         share, width = (None, dq.shape[1]) if columns is None else columns
+        share_first = 0 if share is None else share.start
+        assert isinstance(share_first, int)
+        dq = rotary_stored(family, dq, walk.query_rotary, q_rotary_refs, row, q_first,
+                           share_first=share_first)
         view = dq_ref.at[0, *head_slice(family, row, head, pl.ds(q_first, rows), dq_ref.dtype, width=width)]
         if share is not None:
             view = view.at[:, share]
@@ -783,7 +810,7 @@ def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q
         return
     across.summed_across(dq, summing, lax.axis_index("wg"), walk.consumers,
                          lambda total: _dq_added(walk, dq_ref, out_smem, place, 0, q_first, total,
-                                                 columns=columns))
+                                                 columns=columns, q_rotary_refs=q_rotary_refs))
 
 
 def fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int | None, grouped: bool,

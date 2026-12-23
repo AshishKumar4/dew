@@ -146,13 +146,16 @@ CONV_SHAPES = [
     # Qwen4's per-layer embedding's dilated conv, ten taps, over documents shorter than its window.
     ((2, 37), ((256, None),), 10, False, False, True),
 ]
-CONV_CELLS = [(*dtypes, *shape, route) for route in ROUTES
-              for dtypes in ([(jnp.bfloat16, jnp.bfloat16), (jnp.bfloat16, jnp.float32), (jnp.float32,
-                                                                                         jnp.float32)]
-                             if route is None else [(jnp.bfloat16, jnp.bfloat16)])
-              for shape in (CONV_SHAPES if route is None else (CONV_SHAPES[4], CONV_SHAPES[6]))]
-"""Every case and dtype on the interpreter's route; on another (`ROUTES`: its bundle's copies, its facts'
-spans) a model's bf16 over packed documents, one piece long and three normalised."""
+PACKED_SHAPES = CONV_SHAPES[4], CONV_SHAPES[6]
+"""Packed documents over one long piece, and over three, two of them normalised."""
+CONV_CELLS = [(*dtypes, *shape, route) for route, dtypes, shapes in (
+    (None, (jnp.bfloat16, jnp.bfloat16), CONV_SHAPES), (None, (jnp.float32, jnp.float32), CONV_SHAPES),
+    (None, (jnp.bfloat16, jnp.float32), PACKED_SHAPES),
+    *((route, (jnp.bfloat16, jnp.bfloat16), PACKED_SHAPES) for route in ROUTES if route is not None))
+    for shape in shapes]
+"""Every shape at each input dtype on the interpreter's route. A bf16 input's pieces rounded to fp32 take its
+bf16 pieces' walk but for that rounding, and another route (`ROUTES`: its bundle's copies, its facts' spans)
+a model's bf16: each over packed documents."""
 
 
 @pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, route", CONV_CELLS)

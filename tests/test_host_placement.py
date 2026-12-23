@@ -196,7 +196,7 @@ def pair(**overrides):
     scanned = models.build("causal_transformer", **fields)
     tokens = jnp.asarray(
         np.random.default_rng(0).integers(1, VOCAB, size=(2, PROMPT)), jnp.int32)
-    return plain, scanned, nn.unbox(plain.init(jax.random.key(0), tokens)), tokens
+    return plain, scanned, nn.unbox(jax.jit(plain.init)(jax.random.key(0), tokens)), tokens
 
 
 def stores(scanned, variables, **kwargs):
@@ -236,14 +236,12 @@ def test_a_host_resident_bank_scores_what_a_resident_bank_scores(shape):
     check).
     """
     plain, scanned, variables, tokens = pair(**SHAPES[shape])
-    before = np.asarray(plain.apply(variables, tokens))
     resident, on_host = stores(scanned, variables)
     banks = [name for name in on_host["params"] if name.startswith("layers_")]
     assert memory_kinds({name: on_host["params"][name] for name in banks}) == {"pinned_host"}
     assert memory_kinds(resident["params"]) == {"device"}
+    # The caller's weights are its own still, which the plain loop reads below.
     assert all(not leaf.is_deleted() for leaf in jax.tree.leaves(variables))
-    after = np.asarray(plain.apply(variables, tokens))
-    np.testing.assert_array_equal(after, before)
     with jax.enable_x64(new_val=True):
         wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
         truth = jax.jit(float64_twin(plain).apply)
@@ -1107,12 +1105,15 @@ def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device
     np.testing.assert_array_equal(np.asarray(looked), decoded[real])
 
 
-def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_rows():
+@pytest.mark.parametrize("dtype", [None, "bfloat16"], ids=["float32", "bfloat16"])
+def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_rows(dtype):
     """A tied decoder whose token table is held as its rows' codes (`quantization.coded_tables` over
-    `embed_tokens`), on the device and in host memory: its logits and its output table's over its final
-    states (`head_table`, which the chunked loss scores) on par from float64 (check 1) with the decoder's
-    over the decoded table, the codes contracted as held and each row's scale applied past the product
-    (`TokenEmbedding.contracted`; row 19592: the tied head sliced the codes' holder as a table)."""
+    `embed_tokens`), on the device and in host memory, computing in float32 or bfloat16: its logits, its
+    output table's over its final states (`head_table`, which the chunked loss scores) and those logits'
+    pullback to the states on par from float64 (check 1) with the decoder's over the decoded table, the rows
+    decoded where the product reads them (`TokenEmbedding.contracted`; row 19592: the tied head sliced the
+    codes' holder as a table); a bf16 head's logits its product's rounding to bf16, as the decoded table's
+    are (`precision.bf16_product`; row 19623: its rows' scales multiplied that rounding, off bf16's grid)."""
     from arm_arithmetic import widened
     from arm_forms import dew_path
     from flax.traverse_util import flatten_dict, unflatten_dict
@@ -1121,7 +1122,7 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     from dew.quantization import coded_tables
 
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                         mlp_features=32, max_seq_len=16)
+                         mlp_features=32, max_seq_len=16, dtype=dtype)
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     coded = coded_tables(variables, sites=("embed_tokens",))
     held = coded["quantization"]["embed_tokens"]["embedding"]
@@ -1131,16 +1132,27 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
         lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
         coded["quantization"])}
 
-    def scores(model, variables, tokens) -> tuple[jax.Array, jax.Array]:
+    def scores(model, variables, tokens, cotangent) -> tuple[jax.Array, jax.Array, jax.Array]:
         hidden = model.apply(variables, tokens, method="hidden_states")
-        return model.apply(variables, tokens), head_table(model, variables).logits(hidden)
+        logits, pullback = jax.vjp(head_table(model, variables).logits, hidden)
+        (states,) = pullback(cotangent.astype(logits.dtype))
+        return model.apply(variables, tokens), logits, states
 
     def draw(seed):
-        return (np.random.default_rng(seed).integers(0, VOCAB, (2, 6)).astype(np.int32),)
+        rng = np.random.default_rng(seed)
+        return (rng.integers(0, VOCAB, (2, 6)).astype(np.int32),
+                rng.standard_normal((2, 6, VOCAB)).astype(np.float32))
+
+    def on_grid(scored, _drawn):
+        # A bf16 head's logits are its product's rounding to bf16, nothing scaling them past it.
+        for logits in scored[:2]:
+            held = np.asarray(logits, np.float32)
+            np.testing.assert_array_equal(held, held.astype(jnp.bfloat16).astype(np.float32))
 
     run = jax.jit(functools.partial(scores, model))
     truth = jax.jit(functools.partial(scores, float64_twin(model), widened(decoded)))
     for where, placed in (("device", coded), ("pinned_host", hosted)):
-        assert_as_exact(lambda tokens, placed=placed: run(placed, tokens),
-                        dew_path(lambda tokens: run(decoded, tokens)), draw,
-                        f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth)
+        assert_as_exact(lambda *drawn, placed=placed: run(placed, *drawn),
+                        dew_path(lambda *drawn: run(decoded, *drawn)), draw,
+                        f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
+                        held=None if dtype is None else on_grid)

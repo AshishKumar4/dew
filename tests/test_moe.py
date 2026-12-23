@@ -949,6 +949,88 @@ def _check_mxfp8_explicit_sm103(x_tp, sz_tp, b3_real, b_tp) -> None:
     assert any(c.name.startswith("mxfp8_grouped_gemm") and (4, 32, 64) in [s for s, _ in c.signature[0]]
                for c in out_calls), out_calls
     _check_mxfp8_hybrid_sm103(x_tp, sz_tp, b3_real)
+    _check_mxfp8_joint_depth_sm103()
+
+
+def _check_mxfp8_joint_depth_sm103() -> None:
+    """An activation's depth split and its banks' on `sm103` Explicit meshes run packed on the banks' split
+    refined by the activation's fitting axes (row 19618): on another axis, each device takes a quarter of the
+    depth, the activation alone moved; refining the bank's, nothing moves but the partial sums; in the other
+    order, the bank's first and the activation moved; where the activation's axis would cut an MX block
+    (depth 128, the bank on 2 tensor shards, the rows on 4 data shards), or is the one the bank's width owns,
+    the bank's split alone, the activation resharded to it; a gated pair, whose launch splits no depth, its
+    banks' width split and the rows' depth gathered. No packed plane (`[experts, ...]`) ever crosses devices
+    (the compiled program's collectives), where every case declined to decoded XLA."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from sharded import MOVES, collectives
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import formats, generation, mxfp8_grouped
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def single(x_, banks, sz_):
+        return mxfp8_grouped.mxfp8_grouped_gemm(x_, *banks, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16)
+
+    def gated(x_, banks, sz_):
+        return mxfp8_grouped.mxfp8_grouped_gated(x_, *banks, sz_, activation="swiglu", compute=jnp.bfloat16,
+                                                 out_dtype=jnp.bfloat16)
+
+    width = 64
+    for call, shape, depth, bank_spec, x_depth, local, activation_moves in (
+        (single, (2, 2), 256, (None, "tensor"), "data", (width, 64), True),
+        (single, (2, 2), 256, (None, "tensor"), ("tensor", "data"), (width, 64), False),
+        (single, (2, 2), 256, (None, "tensor"), ("data", "tensor"), (width, 64), True),
+        (single, (4, 2), 128, (None, "tensor"), "data", (width, 64), True),
+        (single, (2, 2), 256, ("tensor", "data"), "tensor", (width // 2, 128), True),
+        (gated, (2, 2), 256, ("tensor", None), "data", (width // 2, 256), True),
+    ):
+        gpus = generation.compile_only_gpus("sm103", int(np.prod(shape)))
+        mesh = Mesh(np.array(gpus).reshape(shape), ("data", "tensor"),
+                    axis_types=(AxisType.Explicit, AxisType.Explicit))
+        bank = formats.MxFp8Bank.of(jnp.zeros((4, depth, width), jnp.bfloat16))
+        planes = NamedSharding(mesh, P(None, *bank_spec))
+        banked = jax.tree.map(lambda a, s=planes: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s), bank)
+        banks = (banked, banked) if call is gated else (banked,)
+        x_s = jax.ShapeDtypeStruct((8, depth), jnp.bfloat16, sharding=NamedSharding(mesh, P(None, x_depth)))
+        sz_s = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=NamedSharding(mesh, P()))
+        with generation.assumed("sm103"), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            lowered = jax.jit(call).trace(x_s, banks, sz_s).lower(lowering_platforms=("cuda",))
+            moved = collectives(lowered.compile())
+        calls = kernel_calls(lowered, unrun=True)
+        case = (call.__name__, shape, depth, bank_spec, x_depth)
+        assert any(c.name.startswith("mxfp8_grouped")
+                   and (4, *local) in [s for s, _ in c.signature[0]] for c in calls), (case, calls)
+        # A depth split's partial sums reduced; a gated pair's whole.
+        assert any(kind == "all-reduce" for kind, _ in moved) == (local[1] < depth), (case, moved)
+        assert not any(kind in MOVES and len(s) == 3 and s[0] == 4
+                       for kind, shapes in moved for s in shapes), (case, moved)
+        assert any(kind in MOVES for kind, _ in moved) == activation_moves, (case, moved)
+    # Auto fsdp beside Explicit tensor, the bank resident as its layout lays it (`weight_axes`' width on
+    # `("fsdp", "tensor")`, which its type shows as tensor alone): the plan keeps the layout's order, each
+    # device's quarter of the width the one it holds, and no packed plane moves.
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 4)).reshape(2, 2), ("fsdp", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    laid = NamedSharding(mesh, P(None, ("fsdp", "tensor"), None))
+    bank = formats.MxFp8Bank.of(jnp.zeros((4, 256, width), jnp.bfloat16))
+    banked = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=laid), bank)
+    x_s = jax.ShapeDtypeStruct((8, 256), jnp.bfloat16, sharding=NamedSharding(mesh, P()))
+    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=NamedSharding(mesh, P()))
+    with (generation.assumed("sm103"), jax.set_mesh(mesh),
+          nn.logical_axis_rules((("mlp", ("fsdp", "tensor")), ("embed", None)))):
+        lowered = jax.jit(lambda x_, b_, sz_: mxfp8_grouped.mxfp8_grouped_gemm(
+            x_, b_, sz_, compute=jnp.bfloat16, out_dtype=jnp.bfloat16, weight_axes=("exp", "embed", "mlp"))
+        ).trace(x_s, banked, sz_s).lower(lowering_platforms=("cuda",))
+        compiled = lowered.compile()
+        moved = collectives(compiled)
+    # The executable takes the bank at that residency: none negotiated at its entry.
+    entry = jax.tree.leaves(compiled.input_shardings[0][1])
+    assert entry and all(s.is_equivalent_to(laid, 3) for s in entry), entry
+    assert any(c.name.startswith("mxfp8_grouped_gemm")
+               and (4, width // 4, 256) in [s for s, _ in c.signature[0]]
+               for c in kernel_calls(lowered, unrun=True))
+    assert not any(kind in MOVES and len(s) == 3 and s[0] == 4
+                   for kind, shapes in moved for s in shapes), moved
 
 
 def _check_mxfp8_hybrid_sm103(x_tp, sz_tp, b3_real) -> None:

@@ -82,13 +82,6 @@ if TYPE_CHECKING:
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.tuning import KernelOp
 
-def shared_asked(payloads: Mapping[str, bytes]) -> int | None:
-    """The shared bytes a Triton kernel of a program XLA refused asked past a block, read from its error's
-    `payloads` (`JaxRuntimeError.payloads`, `compiling.resource_asked`), or None where they state no such
-    refusal; never its message's text (`kept`, `tuning`'s fitting, the compile-only harness)."""
-    return compiling.resource_asked(payloads, "SHARED_MEMORY_BYTES")
-
-
 _log = logging.getLogger("dew.kernels")
 
 

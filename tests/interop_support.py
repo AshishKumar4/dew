@@ -319,25 +319,22 @@ def assert_same_stored_tensors(written: dict, original: dict) -> None:
                                       value.reshape(-1).view(np.uint8), err_msg=name)
 
 
-def assert_reloads(loaded, saved: Path, ids: np.ndarray) -> None:
-    """The checkpoint `loaded` wrote to `saved` loads back to the model, tree and logits over `ids`
-    it was saved from."""
+def assert_reloads(loaded, saved: Path) -> None:
+    """The checkpoint `loaded` wrote to `saved` loads back to the model and variables it was saved from."""
     from dew.interop import Pretrained
 
-    assert_restores(loaded.model, loaded.variables,
-                    Pretrained.load(saved, dtype='float32'), ids)
+    assert_restores(loaded.model, loaded.variables, Pretrained.load(saved, dtype='float32'))
 
 
-def assert_restores(model, variables, restored, ids: np.ndarray) -> None:
-    """`restored`, a checkpoint read back, is `model` with `variables` bit for bit, so it computes
-    the same logits over `ids`: the model's forward compiled once, the checkpoint's model being equal
-    to it, where run op by op the two forwards took 38 s of a GLM-5 Next round trip's test (train 521)."""
+def assert_restores(model, variables, restored) -> None:
+    """`restored`, a checkpoint read back, is `model` with `variables`, every leaf's dtype, shape and values:
+    the same program over the same weights, so it computes what the model does."""
     assert restored.model == model, "the checkpoint rebuilds a different model"
     assert jax.tree.structure(restored.variables) == jax.tree.structure(variables)
-    for original, again in zip(jax.tree.leaves(variables), jax.tree.leaves(restored.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(again), np.asarray(original))
-    forward = jax.jit(model.apply)
-    np.testing.assert_array_equal(forward(restored.variables, ids), forward(variables, ids))
+    for (path, original), again in zip(jax.tree_util.tree_leaves_with_path(variables),
+                                       jax.tree.leaves(restored.variables), strict=True):
+        np.testing.assert_array_equal(np.asarray(again), np.asarray(original), strict=True,
+                                      err_msg=jax.tree_util.keystr(path))
 
 
 def assert_layout_tensors(layouts, variables, tensors, prefix: str) -> None:

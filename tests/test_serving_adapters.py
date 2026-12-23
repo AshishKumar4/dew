@@ -260,20 +260,24 @@ def test_an_adapter_set_over_expert_banks_runs_each_rows_own_factors_and_experts
     def draw(seed):
         return (jax.random.randint(jax.random.key(seed), (3, 6), 1, 30),)
 
+    together = jax.jit(lambda ids: adapters.model.apply(
+        adapters.variables, ids, adapters=jnp.asarray([0, 1, -1], jnp.int32)))
+
     @as_given
     def served(tokens):
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh):
-            return np.asarray(jax.jit(lambda ids: adapters.model.apply(
-                adapters.variables, ids, adapters=jnp.asarray([0, 1, -1], jnp.int32)))(jnp.asarray(tokens)))
+            return np.asarray(together(jnp.asarray(tokens)))
 
     def rows(wide: bool):
+        forwards = [jax.jit((model.clone(dtype=jnp.float64) if wide else model).apply) for model, _ in alone]
+
         @as_given
         def logits(tokens):
             with jax.enable_x64(new_val=wide):
-                return np.stack([np.asarray(
-                    (model.clone(dtype=jnp.float64) if wide else model).apply(
-                        widened(variables) if wide else variables, jnp.asarray(tokens)))[row]
-                    for row, (model, variables) in enumerate(alone)])
+                return np.stack([np.asarray(forward(widened(variables) if wide else variables,
+                                                    jnp.asarray(tokens)))[row]
+                                 for row, (forward, (_, variables)) in enumerate(
+                                     zip(forwards, alone, strict=True))])
         return logits
 
     assert_as_exact(served, rows(wide=False), draw, f"an adapter set over expert banks, {expert} device(s)",
