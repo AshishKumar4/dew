@@ -468,8 +468,8 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
 
 
 def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) -> TreeT:
-    """Move each leaf to its placement, retaining its global shape: on its own devices by JAX's own reshard,
-    onto others by its shards' regions (`relaid`), whatever devices and meshes the two hold.
+    """Move each leaf to its placement, retaining its global shape: within one process by JAX, onto other
+    devices over several processes by its parts (`dew.distributed.regions.moved`).
 
     `placement` is the tree's own placement, or the single sharding that is
     one array's whole placement.
@@ -495,136 +495,11 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
             if not target.is_fully_addressable:
                 return jax.make_array_from_process_local_data(target, value, global_shape=value.shape)
             return jax.device_put(value, target)
-        alike = source.device_set == target.device_set
-        if alike or (value.is_fully_addressable and target.is_fully_addressable):
+        if value.is_fully_addressable and target.is_fully_addressable:
             return jax.device_put(value, target)
-        return relaid(value, target)
+        # Onto other devices over several processes, by its parts: each process's shards made of the parts
+        # its devices hold, the rest sent device to device, whatever the two meshes (row 19766).
+        from dew.distributed.regions import moved
+
+        return moved(value, target, phase=f"placing {jax.tree_util.keystr(path)}")
     return jax.tree_util.tree_map_with_path(leaf, tree, placement)
-
-
-type Box = tuple[tuple[int, int], ...]
-"""A shard's index region of an array, its `[start, stop)` along each axis."""
-
-
-def _box(index: tuple[slice, ...], shape: tuple[int, ...]) -> Box:
-    return tuple((0 if part.start is None else part.start, extent if part.stop is None else part.stop)
-                 for part, extent in zip(index, shape, strict=True))
-
-
-def _within(box: Box, inner: Box) -> tuple[slice, ...]:
-    """`inner`'s region of `box`, a shard's, as slices of that shard."""
-    return tuple(slice(start - at, stop - at) for (start, stop), (at, _) in zip(inner, box, strict=True))
-
-
-def relaid(value: jax.Array, target: NamedSharding) -> jax.Array:
-    """`value`, an array placed on other devices than `target`'s, placed as `target` places it, whatever its
-    devices, the processes holding them and both meshes' shapes (a frozen model a pool's fit placed on two
-    devices a host, read by a fit on four, row 19766): each of this process's target shards made of the
-    source shards its region covers, read where they lie where this process holds them, any other moved
-    device to device over the devices of both (`_exchanged`), no array fetched whole. A source this process
-    holds whole (fully addressable) gives every region its process's target shards cover, so its pieces stay
-    on it. A key array moves as its data (`jax.random.key_data`)."""
-    if not value.is_fully_addressable and target.is_fully_addressable:
-        raise ValueError("a placement on one process's devices alone holds no other process's shards: each "
-                         "process names its own, which no process reads of another")
-    if jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-        data = jax.random.key_data(value)
-        spec = P(*target.spec, *(None,) * (data.ndim - len(target.spec)))
-        placed = relaid(data, NamedSharding(target.mesh, spec, memory_kind=target.memory_kind))
-        return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
-    shape = value.shape
-    sources = value.sharding.devices_indices_map(shape)
-    held = {device: _box(index, shape) for device, index in sources.items()}
-    lying = {shard.device: shard.data for shard in value.addressable_shards}
-    holders: dict[Box, list] = defaultdict(list)
-    for device, box in held.items():
-        holders[box].append(device)
-    wanted = {device: _box(index, shape) for device, index in target.devices_indices_map(shape).items()}
-    if value.is_fully_addressable:
-        wanted = {device: box for device, box in wanted.items()
-                  if device.process_index == jax.process_index()}
-    pieces: dict = defaultdict(list)
-    moved = []
-    for device, box in wanted.items():
-        for source, holding in holders.items():
-            inner = tuple((max(start, at), min(stop, end))
-                          for (start, stop), (at, end) in zip(box, source, strict=True))
-            if any(start >= stop for start, stop in inner):
-                continue
-            here = [holder for holder in holding if holder.process_index == device.process_index]
-            holder = device if device in holding else (here or holding)[0]
-            if holder.process_index == device.process_index:
-                if device.process_index == jax.process_index():
-                    pieces[device].append((inner, lying[holder][_within(source, inner)]))
-            else:
-                moved.append((holder, device, source, inner))
-    devices = sorted({*held, *wanted}, key=lambda device: device.id)
-    for device, inner, piece in _exchanged(moved, lying, devices, value.dtype):
-        pieces[device].append((inner, piece))
-    shards = {}
-    for device, box in wanted.items():
-        if device.process_index != jax.process_index():
-            continue
-        put = make_single_device_sharding(device, memory_kind=target.memory_kind)
-        made = pieces[device]
-        if len(made) == 1 and made[0][0] == box:
-            shards[device] = jax.device_put(made[0][1], put)
-            continue
-        whole = jax.device_put(jnp.zeros(tuple(stop - start for start, stop in box), value.dtype), device)
-        for inner, piece in made:
-            whole = whole.at[_within(box, inner)].set(jax.device_put(piece, device))
-        shards[device] = jax.device_put(whole, put)
-    return jax.make_array_from_single_device_arrays(
-        shape, target, [shards[device] for device in target.addressable_devices_indices_map(shape)])
-
-
-def _exchanged(moved: list, lying: Mapping, devices: list, dtype) -> list:
-    """The pieces `moved` names (each a source device, the device that wants it, the source shard's region
-    and the piece's), sent device to device in rounds over `devices`, every process's in one order: in each
-    round a device sends at most one piece and takes at most one, each padded to the round's largest, by one
-    `ppermute` of every device's one block (`_permuted`). The pieces this process's devices took, each with
-    the device and its region."""
-    order = {device: at for at, device in enumerate(devices)}
-    mesh = Mesh(np.asarray(devices), ("moved",))
-    taken = []
-    while moved:
-        sending, taking, rounds, rest = set(), set(), [], []
-        for move in moved:
-            if move[0] in sending or move[1] in taking:
-                rest.append(move)
-            else:
-                sending.add(move[0])
-                taking.add(move[1])
-                rounds.append(move)
-        moved = rest
-        extent = tuple(max(stop - start for start, stop in sizes)
-                       for sizes in zip(*(inner for *_, inner in rounds), strict=True))
-        blocks = []
-        by_source = {move[0]: move for move in rounds}
-        for device in mesh.local_devices:
-            move = by_source.get(device)
-            block = jnp.zeros(extent, dtype)
-            if move is not None:
-                _, _, source, inner = move
-                piece = lying[device][_within(source, inner)]
-                block = block.at[tuple(slice(0, size) for size in piece.shape)].set(piece)
-            blocks.append(jax.device_put(block[None], device))
-        stacked = jax.make_array_from_single_device_arrays(
-            (len(devices), *extent), NamedSharding(mesh, P("moved")), blocks)
-        perm = tuple((order[holder], order[device]) for holder, device, *_ in rounds)
-        received = {shard.device: shard.data
-                    for shard in _permuted(stacked, perm=perm, mesh=mesh).addressable_shards}
-        for _, device, _, inner in rounds:
-            if device in received:
-                taken.append((device, inner, received[device][0][tuple(slice(0, stop - start)
-                                                                         for start, stop in inner)]))
-    return taken
-
-
-def _permute(blocks: jax.Array, *, perm: tuple[tuple[int, int], ...], mesh: Mesh) -> jax.Array:
-    """`blocks`, one a device of `mesh`, each sent along `perm`'s pairs of their positions."""
-    return jax.shard_map(lambda block: jax.lax.ppermute(block, "moved", perm), mesh=mesh, in_specs=P("moved"),
-                         out_specs=P("moved"))(blocks)
-
-
-_permuted = program(_permute, static_argnames=("perm", "mesh"))
