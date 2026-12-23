@@ -47,6 +47,7 @@ from dew.objectives.distillation import PROJECTIONS, TEACHER
 from dew.objectives.lm import IndexerTraining, LMObjective, Perplexity, ProbabilityWeights, chunked
 from dew.objectives.lm.objective import ChunkAdaptation
 from dew.optim import Muon, OptimConfig
+from dew.telemetry.instrumentation import hlo_instructions
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.ahead import AheadOfTime, compile_ahead
 from dew.training.evaluation import Evaluation, warmed_ahead
@@ -815,6 +816,40 @@ def test_a_distilling_head_split_over_two_devices_reads_as_one(axis, rows, posit
     trees_near(got[0], held[0], "a split distilling head's loss", scaled=1e-4)
     trees_near(got[1], held[1], "a split distilling head's gradient and tangent", scaled=scaled)
     jax.tree.map(np.testing.assert_array_equal, got[2], held[2])
+
+
+@pytest.mark.parametrize(("axis", "rows"), [("fsdp", 32), ("expert", 4)],
+                         ids=["its tables gathered a tile at a time", "its vocabulary split"])
+def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(axis, rows):
+    """A bf16 tiled distillation's step compiled for two B300s, its tables split over them: every product and
+    gather of its two heads takes a tile of the vocabulary's columns, the student's product a fused kernel's,
+    whether the tokens outweigh the tables, whose tiles are gathered, or not, the vocabulary then split."""
+    vocab = 80
+    objective = distilled(*(decoder(vocab_size=vocab, emb_features=width, num_layers=2, num_heads=2,
+                                    mlp_features=2 * width, tie_embeddings=False, dtype=jnp.bfloat16)
+                            for width in (32, 48)))
+    assert objective.tile_head((4, 20)) is not None
+    mesh = MeshSpec(**{axis: 2}).build(generation.compile_only_gpus("sm103", 2))
+
+    def shaped(leaf):
+        spec = (P(None, axis) if leaf.ndim == 2 and leaf.shape[1] == vocab else
+                P(axis) if leaf.ndim >= 2 and leaf.shape[0] % 2 == 0 else P())
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(mesh, spec))
+
+    params = nn.unbox(jax.eval_shape(objective.init, jax.random.key(0)))
+    given = jax.tree.map(shaped, (params, token_batch(rows, vocab)))
+    with jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh):
+        compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
+    heads = [each for each in hlo_instructions(compiled).values()
+             if any("distill_tiled" in traced for traced in each.traced)]
+    kernels = [each for each in heads if each.op == "custom-call" and each.flops]
+    products = kernels + [each for each in heads if each.op == "dot" or "dot" in each.fused]
+    assert kernels and not [(each.op, each.dims) for each in products if vocab in each.dims], products
+    # A gather bundled with the embedding's, which reads its fp32 table whole, holds that one's array too.
+    gathered = [(element, shape) for each in heads if each.op in ("all-gather", "all-gather-done")
+                for element, shape in zip(each.arrays, each.shapes, strict=True)]
+    assert not [shape for element, shape in gathered if element == "bf16" and vocab in shape], gathered
+    assert axis == "expert" or {("bf16", (20, width)) for width in (32, 48)} <= set(gathered), gathered
 
 
 # --------------------------------------------------------------------------

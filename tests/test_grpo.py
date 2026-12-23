@@ -648,9 +648,10 @@ def selected_loss(kind: str, *, tied: bool, softcap=None, whole: bool = False):
     ("centering", False, {"fsdp": 2, "tensor": 2}, P("fsdp", "tensor"), "fsdp", P(None, "fsdp")),
     ("replaying", True, {"fsdp": 4}, P("fsdp", None), "fsdp", P("fsdp")),
     ("distilling", True, {"data": 2, "tensor": 2}, P("tensor", None), "data", P("data", None, "tensor")),
+    ("centering", True, {"fsdp": 4}, P(None, None), None, P()),
 ], ids=["tied", "untied, its ids whole", "tied over two axes",
         "untied over two axes, its ids split otherwise",
-        "a support's replay", "a support split where the states are not"])
+        "a support's replay", "a support split where the states are not", "nothing split"])
 def test_a_head_read_at_selected_columns_over_a_mesh_scores_as_on_one_device(kind, tied, axes, table, rows,
                                                                              given):
     """A head's selected columns scored off a table split over Explicit axes (row 17804): the loss, its
