@@ -204,14 +204,14 @@ In code, you build a model from its class (`from dew.nn.backbones import SimpleD
 
 | Area | What Dew provides |
 |---|---|
-| Language modeling | Autoregressive pretraining, packed documents, assistant-only SFT, DPO, and GRPO with callable rewards |
+| Language modeling | Autoregressive pretraining, packed documents, assistant-only SFT, DPO, GRPO with callable rewards, and PPO over tool-using episodes |
 | Diffusion | Image and video denoising, rectified flow, latent diffusion, masked-token diffusion, classifier-free guidance, and interchangeable schedules and solvers |
 | Representation learning | I-JEPA and V-JEPA with context and target encoders, predictors, block masking, and linear and kNN probes |
 | Training systems | Data, FSDP, expert, tensor and sequence parallelism, layer scans, gradient accumulation, mixed precision, asynchronous checkpoints, and configurable EMA |
 | Interoperability | Hugging Face configuration and weight translation for the supported families, safetensors export, CLIP and T5 conditioning, and VAE components |
 | Evaluation | Perplexity, FID, CLIP score, PSNR, SSIM, representation diagnostics, generated previews, and Weights & Biases tracking |
 
-DPO and GRPO train with the same `Trainer` as pretraining. `dew.rl` has PPO's advantage estimators and loss terms as separate functions, so you can build your own policy loop from them.
+DPO, GRPO and PPO train with the same `Trainer` as pretraining, and `FlowGRPOObjective` trains a rectified-flow model on a reward the same way. For a policy loop of your own, `dew.rl` has their advantage estimators and loss terms as plain functions.
 
 Dew picks the attention kernel for each call it traces, in the order `AttentionImpl` states in [`dew/nn/attention.py`](https://github.com/AshishKumar4/dew/blob/main/src/dew/nn/attention.py). You can [name one yourself](#kernels-and-the-algebra-engine).
 
