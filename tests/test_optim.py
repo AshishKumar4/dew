@@ -23,12 +23,25 @@ from dew.optim import (
     stepped,
 )
 from dew.optim_schedules import learning_rate, rates_of
-from tools.muonclip_reference import clip_scale
 
 GATED_CLIP_SEEDS = 128
 """Check 1's declared seeds for the gated query's clip against the paper's, sized paired (`seeds_for` with
 Dew's clip as `dew_fn`) on armada at base 7853cfdf6 (job 20261109062353-1a4d7ce5): its two maxima a draw
 left 8 Inconclusive at the verdict's 40 (the pooled ratio 1.238's interval [0.962, 1.674])."""
+
+
+def clip_scale(s_max: jax.Array, tau: float, guard: float = 1e-6) -> jax.Array:
+    """Per-head rescale `gamma`: `min(1, tau / (s + guard))` where the head
+    exceeded the threshold, 1.0 elsewhere, including heads whose every logit
+    is non-positive. The guard is MaxText's 1e-6 by default (its latent clip
+    reads `minimum(1, tau / (s + 1e-6))`, which goes negative for such a
+    head; Dew clips nothing there instead, since logits below zero need no
+    bounding), and 0 for the paper's and Megatron Core's grouped clip,
+    `min(1, tau / s)`."""
+    s_max = jnp.asarray(s_max)
+    # At least float32, as the clip computes it; a float64 truth's maxima stay float64.
+    s_max = s_max.astype(jnp.promote_types(s_max.dtype, jnp.float32))
+    return jnp.where(s_max > 0, jnp.minimum(1.0, tau / (s_max + guard)), 1.0)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=64)

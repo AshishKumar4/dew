@@ -33,20 +33,12 @@ What lands in tests/fixtures/hf:
   The llada and dream tinies carry no transformers class (both ship remote
   code); tools/remote_code_reference.py writes their logits with the
   released modeling files at a pinned commit.
-  siglip-tiny/ and llama4-vision-tiny/ hold a tiny trunk with its projector:
-  model.safetensors and projector.safetensors under the reference tensor
-  names, config.json with the tower config, projector.json with the knobs the
-  tower config leaves out, fixed pixels, and the fp32 trunk and projector
-  outputs. The SigLIP tower is two layers of width 32 over a 2x2 grid pooled
-  to one soft token of width 16; the Llama 4 trunk is two layers of width 32
-  shuffled to one token of width 64 and mapped to width 32.
-  gemma4-vision-tiny/ holds the Gemma 4 trunk with its embedder: the same
-  file layout, patches and (x, y) position ids as the processor emits them
-  for a 4x4 grid, pooled to four soft tokens of width 32. qwen35-vision-tiny/
-  holds the Qwen 3.5 trunk with its merger split off under the released
-  merger.* names: the same layout, a 32-pixel square image patchifying into
-  a 4x4 grid over the 8x8 learned position table, merged to four soft tokens
-  of width 64.
+  qwen35-vision-tiny/ holds the Qwen 3.5 trunk with its merger split off
+  under the released merger.* names: model.safetensors and
+  projector.safetensors, config.json with the tower config, projector.json
+  with the knobs the tower config leaves out, a 32-pixel square image
+  patchifying into a 4x4 grid over the 8x8 learned position table, and the
+  fp32 trunk and projector outputs, merged to four soft tokens of width 64.
   gemma3-tiny-mm/, llama4-tiny-mm/, gemma4-tiny-mm/ and qwen35-tiny-mm/ hold
   a wrapper fixture each: the vision and projector halves under the released
   model.* nesting beside a tiny decoder half, the wrapper config, fixed
@@ -54,17 +46,11 @@ What lands in tests/fixtures/hf:
   wrapper logits. The Gemma 4 pixels are patches with positions; the Qwen
   wrapper reference runs on pre-merged embeddings, since its image-grid
   positions are outside what Dew models.
-- qwen3-0.6b/: no weights. tensors.json is the tensor table of the real
-  checkpoint straight from the hub metadata API, so a test can check the
-  parameter tree without downloading 1.5 GB. prompt.json holds a 48 token
-  prompt and reference.npz the top 32 logits per position of the real
-  weights in fp32, which the network test compares against.
-- One directory per released config the translation is tested on
-  (gemma3-1b, gemma-2b, gemma-2-2b, mistral-7b-v0.3, mixtral-8x7b,
-  qwen2-0.5b, qwen3-30b-a3b, olmo-3-7b, llama-3.1-8b, llada-8b, dream-7b,
-  and kimi-k3-dspark, the speculative drafter the qwen3 family refuses):
-  config.json and the repo it came from in source.json, no weights. Google's
-  and Meta's gated repos come from unsloth's mirrors, minus the mirror's marker keys.
+- One directory per released config a test or a benchmark reads
+  (qwen3-30b-a3b, diffusiongemma-26b, dream-7b, diffucoder-7b and the two
+  Nemotron-H's): config.json and the repo it came from in source.json, no
+  weights. Google's and Meta's gated repos come from unsloth's mirrors, minus
+  the mirror's marker keys.
 """
 
 import argparse
@@ -75,10 +61,8 @@ from typing import Any, Dict
 
 import numpy as np
 import torch
-from huggingface_hub import get_safetensors_metadata, hf_hub_download
+from huggingface_hub import hf_hub_download
 from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
     BloomConfig,
     BloomForCausalLM,
     DeepseekV3Config,
@@ -158,7 +142,6 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 
 from dew.interop.probe import BATCH, probe_ids
 from dew.interop.verify import reference_logits, scatter_weights
-
 COHORT = "minimax-m2"
 """The reference releases this tool runs against (tools/reference_releases.py), and the environment
 tools/check_tool_types.py checks it in."""
@@ -166,23 +149,11 @@ tools/check_tool_types.py checks it in."""
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "hf"
 REAL_MODEL = "Qwen/Qwen3-0.6B"
 # google/gemma-3-1b-pt is gated; this mirror carries the identical config
-GEMMA_MIRROR = "unsloth/gemma-3-1b-pt"
-PROMPT = (
-    "The Cascade Range runs from northern California through Oregon and "
-    "Washington into British Columbia, and its volcanoes include Mount Rainier, "
-    "Mount Hood and Mount St. Helens, which erupted in 1980. The tallest of "
-    "them is the"
-)
-PROMPT_TOKENS = 48
 TOP_K = 32
 NEMOTRON_H_CONFIGS = (
     ("nemotron-h-4b", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16", "dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f"),
     ("nemotron-h-30b-a3b", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "bf77c3174f68ad409e1c2aa60daeb46e32d1c606"),
 )
-BLOOM_CONFIG = ('bloom-560m', 'bigscience/bloom-560m', 'ac2ae5fab2ce3f9f40dc79b5ca9f637430d24971')
-BLOOMZ_CONFIG = ('bloomz-560m', 'bigscience/bloomz-560m', 'a2845d7e13dd12efae154a9f1c63fcc2e0cc4b05')
-
-
 TRANSFORMERS_REVISIONS = {"5.16.1": "93c8b7b485963a10800c91f55304db6be211c2bd",
                           "5.17.0": "856157a2f3e9594954310df18fdccc31ffddebe9"}
 """Each transformers release fixtures here are recorded against, by its tag's commit."""
@@ -227,9 +198,6 @@ def tiny_bloom() -> BloomForCausalLM:
         bos_token_id=1, eos_token_id=None, pad_token_id=0))
 
 
-GPT_NEO_CONFIG = ('gpt-neo-125m', 'EleutherAI/gpt-neo-125m', '21def0189f5705e2521767faed922f1f15e7d7db')
-
-
 def tiny_gpt_neo() -> GPTNeoForCausalLM:
     """Local/global attention without a logit scale, learned positions and an output bias."""
     torch.manual_seed(0)
@@ -238,9 +206,6 @@ def tiny_gpt_neo() -> GPTNeoForCausalLM:
         attention_types=[[['global', 'local'], 1]], window_size=4, max_position_embeddings=48,
         layer_norm_epsilon=3e-5, resid_dropout=0., embed_dropout=0., attention_dropout=0.,
         bos_token_id=1, eos_token_id=None, pad_token_id=0))
-
-
-PHI_CONFIG = ('phi-2', 'microsoft/phi-2', '810d367871c1d460086d9f82db8696f2e0a0fcd0')
 
 
 def tiny_phi() -> PhiForCausalLM:
@@ -254,9 +219,6 @@ def tiny_phi() -> PhiForCausalLM:
         bos_token_id=1, eos_token_id=None, pad_token_id=0))
 
 
-FALCON_CONFIG = ('falcon-7b', 'tiiuae/falcon-7b', 'ec89142b67d748a1865ea4451372db8313ada0d8')
-
-
 def tiny_falcon(multi_query: bool = True) -> FalconForCausalLM:
     """A biased one-norm parallel block, with contiguous MQA or head-interleaved MHA."""
     torch.manual_seed(0)
@@ -266,12 +228,6 @@ def tiny_falcon(multi_query: bool = True) -> FalconForCausalLM:
         max_position_embeddings=48, layer_norm_epsilon=3e-5,
         hidden_dropout=0., attention_dropout=0.,
         bos_token_id=1, eos_token_id=None, pad_token_id=0))
-
-
-GPTJ_CONFIG = ('gpt-j-6b', 'EleutherAI/gpt-j-6b', '47e169305d2e8376be1d31e765533382721b2cc1')
-GPT_BIGCODE_CONFIG = ('gpt-bigcode-santacoder', 'bigcode/gpt_bigcode-santacoder',
-                      '291931872cae83498cf984b16319f47f5e9e7a07')
-STARCODER2_CONFIG = ('starcoder2-3b', 'bigcode/starcoder2-3b', '733247c55e3f73af49ce8e9c7949bf14af205928')
 
 
 def tiny_gpt_bigcode(multi_query: bool = True) -> GPTBigCodeForCausalLM:
@@ -293,12 +249,6 @@ def tiny_starcoder2() -> Starcoder2ForCausalLM:
         num_key_value_heads=2, max_position_embeddings=48, sliding_window=5, norm_epsilon=3e-5, use_bias=True,
         rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0}, residual_dropout=0.,
         embedding_dropout=0., attention_dropout=0., bos_token_id=1, eos_token_id=None, pad_token_id=0))
-
-
-MIMO_V2_FLASH_CONFIGS = (
-    ('mimo-v2-flash', 'XiaomiMiMo/MiMo-V2-Flash', '1afd314a2406c282e0956375c34a676501c78649'),
-    ('mimo-v2-flash-base', 'XiaomiMiMo/MiMo-V2-Flash-Base', 'e4187012dd10281638071e417a56164dd7805fbd'),
-)
 
 
 def tiny_mimo_v2_flash() -> MiMoV2FlashForCausalLM:
@@ -327,12 +277,6 @@ def tiny_gptj() -> GPTJForCausalLM:
         vocab_size=64, n_embd=32, n_inner=48, n_layer=2, n_head=4, rotary_dim=4, n_positions=48,
         layer_norm_epsilon=3e-5, resid_pdrop=0., embd_pdrop=0., attn_pdrop=0.,
         bos_token_id=1, eos_token_id=None, pad_token_id=0))
-
-
-PHI3_CONFIGS = (
-    ('phi3-mini-4k', 'microsoft/Phi-3-mini-4k-instruct', 'f39ac1d28e925b323eae81227eaba4464caced4e'),
-    ('phi4-mini', 'microsoft/Phi-4-mini-instruct', 'cfbefacb99257ffa30c83adab238a50856ac3083'),
-)
 
 
 def tiny_phi3() -> Phi3ForCausalLM:
@@ -373,13 +317,6 @@ def write_classic_tiny(name: str, model: PreTrainedModel) -> None:
     np.save(directory / 'generated.npy', generated)
 
 
-MINIMAX_M2_CONFIGS = (
-    ('minimax-m2', 'MiniMaxAI/MiniMax-M2', '757303d492a50514c312788b5247a4f696a4c6a3'),
-    ('minimax-m2.5', 'MiniMaxAI/MiniMax-M2.5', 'f710177d938eff80b684d42c5aa84b382612f21f'),
-    ('minimax-m2.7', 'MiniMaxAI/MiniMax-M2.7', 'd494266a4affc0d2995ba1fa35c8481cbd84294b'),
-)
-
-
 def write_minimax_m2() -> None:
     """The fixed MiniMax rotary port, saved under the released per-expert names."""
     from reference_releases import require
@@ -414,8 +351,6 @@ def write_minimax_m2() -> None:
     (directory / 'model.safetensors').chmod(0o644)
     write_minimax_m2_fp8(model.config.to_dict(), weights,
                          torch.from_numpy(np.load(directory / 'input_ids.npy')).long())
-    for name, repo, revision in MINIMAX_M2_CONFIGS:
-        write_released_config(name, repo, revision)
 
 
 def write_minimax_m2_fp8(config: dict, weights: dict, ids: torch.Tensor) -> None:
@@ -499,8 +434,6 @@ def write_qwen2_moe() -> None:
     write_tiny('qwen2-moe-tiny', model, padded=True)
     directory = FIXTURES / 'qwen2-moe-tiny'
     (directory / 'model.safetensors').chmod(0o644)
-    write_released_config('qwen1.5-moe-a2.7b', 'Qwen/Qwen1.5-MoE-A2.7B',
-                          '1a758c50ecb6350748b9ce0a99d2352fd9fc11c9')
 
 
 def write_granitemoe() -> None:
@@ -528,16 +461,6 @@ def write_granitemoe() -> None:
             weights[name] = value.contiguous()
     save_file(weights, str(directory / 'model.safetensors'))
     (directory / 'model.safetensors').chmod(0o644)
-    write_released_config('powermoe-3b', 'ibm-research/PowerMoE-3b',
-                          '13fcb5a98001438bed01cf1ac4b423751dc4c2ea')
-
-
-MODERNBERT_CONFIGS = (
-    ('modernbert-base', 'answerdotai/ModernBERT-base', '8949b909ec900327062f0ebf497f51aef5e6f0c8',
-     'config.json'),
-    ('laya-encoder', 'convaiinnovations/laya', '7b928d828b7b0e022f929d9bd2e44165aa270148',
-     'encoder/config.json'),
-)
 
 
 def write_modernbert_tiny(name: str = 'modernbert-tiny') -> None:
@@ -916,20 +839,6 @@ def write_vision_tiny(name: str, system: dict, tower: dict[str, torch.Tensor],
     print(f"{directory}: {size / 1e3:.0f} kB, {sorted(p.name for p in directory.iterdir())}")
 
 
-def write_siglip_tiny() -> None:
-    """The SigLIP trunk and Gemma projector, with the projector's two knobs."""
-    system = siglip_tiny_system()
-    write_vision_tiny("siglip-tiny", system, system["tower"].state_dict(), system["projector"].state_dict(),
-                      {"text_width": system["text_width"], "mm_tokens_per_image": system["mm_tokens"]})
-
-
-def write_llama4_vision_tiny() -> None:
-    """The Llama 4 trunk and outer projector, with the projector's width."""
-    system = llama4_vision_tiny_system()
-    write_vision_tiny("llama4-vision-tiny", system, system["tower"].state_dict(),
-                      system["projector"].state_dict(), {"text_width": system["text_width"]})
-
-
 def wrapper_tensors(vision: dict[str, torch.nn.Module], text: dict[str, torch.Tensor],
                     text_prefix: str = "model.language_model",
                     tied_head: bool = True) -> dict[str, torch.Tensor]:
@@ -1099,16 +1008,6 @@ def gemma4_vision_tiny_system(seed: int = 1234, *, head_dim: int = 8, device: st
             "soft": soft}
 
 
-def write_gemma4_vision_tiny(*, head_dim: int = 8, device: str = 'cpu',
-                           name: str = 'gemma4-vision-tiny') -> None:
-    """The Gemma 4 trunk and embedder as Dew reads them: bare tensor names,
-    the tower config, the text width, fixed patches and positions, and both
-    fp32 reference outputs."""
-    system = gemma4_vision_tiny_system(head_dim=head_dim, device=device)
-    write_vision_tiny(name, system, system["tower"].state_dict(), system["projector"].state_dict(),
-                      {"text_width": G4V_TEXT_WIDTH}, positions=system["positions"])
-
-
 QWEN_VISION_TEXT_WIDTH = 64
 QWEN_VISION_IMAGE = 200
 
@@ -1261,37 +1160,6 @@ def write_qwen35_mm_tiny() -> None:
         "text_config": text_config,
         "vision_config": system["vconf"].to_dict(),
         **tokens}, ids, logits)
-
-
-def write_diffusion_sc_tiny() -> None:
-    """The self-conditioning MLP alone: its weights, narrow config, fixed
-    inputs and the fp32 reference output."""
-    from safetensors.torch import save_file
-    from transformers.models.diffusion_gemma.configuration_diffusion_gemma import DiffusionGemmaTextConfig
-    from transformers.models.diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaSelfConditioning
-
-    # The narrow config the fixture records and the module is built from, one declaration.
-    fields = {"hidden_size": 32, "intermediate_size": 64, "hidden_activation": "gelu_pytorch_tanh",
-              "rms_norm_eps": 1e-6}
-    config = DiffusionGemmaTextConfig(**fields)
-    module = DiffusionGemmaSelfConditioning(config)
-    scatter_weights(module, seed=4321)
-    module = module.float().eval()
-    rng = np.random.RandomState(11)
-    embeds = rng.rand(BATCH, 4, config.hidden_size).astype(np.float32)
-    signal = rng.rand(BATCH, 4, config.hidden_size).astype(np.float32)
-    with torch.no_grad():
-        ref = module(torch.from_numpy(embeds),
-                     torch.from_numpy(signal)).to(torch.float32).numpy()
-    directory = FIXTURES / "diffusion-gemma-sc-tiny"
-    directory.mkdir(parents=True, exist_ok=True)
-    save_file(module.state_dict(), directory / "model.safetensors")
-    (directory / "config.json").write_text(json.dumps(fields, indent=1) + "\n")
-    np.save(directory / "inputs.npy", embeds)
-    np.save(directory / "signal.npy", signal)
-    np.save(directory / "ref.npy", ref)
-    size = sum(path.stat().st_size for path in directory.iterdir())
-    print(f"{directory}: {size / 1e3:.0f} kB, {sorted(p.name for p in directory.iterdir())}")
 
 
 DIFFUSION_DENOISER_TEXT = {
@@ -1448,49 +1316,6 @@ def write_device_tiny(name: str, model: PreTrainedModel, device: str, command: s
     }, indent=2) + "\n")
 
 
-def write_tensor_table(directory: Path) -> None:
-    """The real checkpoint's config, tensor names, shapes and dtypes.
-
-    No weights: the hub serves this table without them, so a test can hold
-    the parameter tree of a 1.5 GB checkpoint to account.
-    """
-    metadata = get_safetensors_metadata(REAL_MODEL)
-    tensors = {}
-    for file_metadata in metadata.files_metadata.values():
-        for tensor_name, info in file_metadata.tensors.items():
-            tensors[tensor_name] = {"shape": list(info.shape), "dtype": info.dtype}
-    payload = {"repo": REAL_MODEL, "tensors": dict(sorted(tensors.items()))}
-    (directory / "tensors.json").write_text(json.dumps(payload, indent=1) + "\n")
-
-    config = hf_hub_download(REAL_MODEL, "config.json")
-    (directory / "config.json").write_text(Path(config).read_text())
-    print(f"{directory / 'tensors.json'}: {len(tensors)} tensors, with config.json")
-
-
-def write_real_reference(directory: Path) -> None:
-    """A prompt, and what the real weights predict for every position of it."""
-    tokenizer = AutoTokenizer.from_pretrained(REAL_MODEL)
-    ids = tokenizer(PROMPT, return_tensors="np")["input_ids"][:, :PROMPT_TOKENS]
-    if ids.shape[1] != PROMPT_TOKENS:
-        raise SystemExit(
-            f"the prompt tokenizes to {ids.shape[1]} ids, not {PROMPT_TOKENS}")
-    (directory / "prompt.json").write_text(json.dumps({
-        "repo": REAL_MODEL, "prompt": PROMPT,
-        "input_ids": ids[0].tolist(),
-    }, indent=1) + "\n")
-
-    model = AutoModelForCausalLM.from_pretrained(REAL_MODEL, dtype=torch.float32)
-    logits = reference_logits(model, ids.astype(np.int64))[0]
-    order = np.argsort(-logits, axis=-1)[:, :TOP_K]
-    np.savez(
-        directory / "reference.npz",
-        top_ids=order.astype(np.int32),
-        top_logits=np.take_along_axis(logits, order, axis=-1).astype(np.float32),
-        argmax=np.argmax(logits, axis=-1).astype(np.int32))
-    print(f"{directory / 'reference.npz'}: {logits.shape[0]} positions, "
-          f"top {TOP_K}, argmax[:8]={np.argmax(logits, axis=-1)[:8].tolist()}")
-
-
 def write_released_config(name: str, repo: str, revision: str | None = None,
                           filename: str = "config.json") -> None:
     """The real config.json of a released checkpoint, and the repo it came
@@ -1521,54 +1346,40 @@ def write_classic_family(family: str) -> None:
     """One classic decoder's tiny fixtures and its pinned released configs."""
     if family == 'bloom':
         write_classic_tiny('bloom-tiny', tiny_bloom())
-        write_released_config(*BLOOM_CONFIG)
-        write_released_config(*BLOOMZ_CONFIG)
         return
     if family == 'gpt_neo':
         write_classic_tiny('gpt-neo-tiny', tiny_gpt_neo())
-        write_released_config(*GPT_NEO_CONFIG)
         return
     if family == 'phi':
         write_classic_tiny('phi-tiny', tiny_phi())
-        write_released_config(*PHI_CONFIG)
         return
     if family == 'falcon':
         write_classic_tiny('falcon-tiny', tiny_falcon())
         write_classic_tiny('falcon-mha-tiny', tiny_falcon(multi_query=False))
-        write_released_config(*FALCON_CONFIG)
         return
     if family == 'gptj':
         write_classic_tiny('gptj-tiny', tiny_gptj())
-        write_released_config(*GPTJ_CONFIG)
         return
     if family == 'gpt_bigcode':
         write_classic_tiny('gpt-bigcode-tiny', tiny_gpt_bigcode())
         write_classic_tiny('gpt-bigcode-mha-tiny', tiny_gpt_bigcode(multi_query=False))
-        write_released_config(*GPT_BIGCODE_CONFIG)
         return
     if family == 'starcoder2':
         write_classic_tiny('starcoder2-tiny', tiny_starcoder2())
-        write_released_config(*STARCODER2_CONFIG)
         return
     if family == 'mimo_v2_flash':
         model = tiny_mimo_v2_flash()
         # The eager experts, since torch's grouped_mm takes no float64.
         model.set_experts_implementation('eager')
         write_classic_tiny('mimo-v2-flash-tiny', model)
-        for config in MIMO_V2_FLASH_CONFIGS:
-            write_released_config(*config)
         return
     if family == 'phi3':
         write_classic_tiny('phi3-tiny', tiny_phi3())
-        for config in PHI3_CONFIGS:
-            write_released_config(*config)
         return
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skip-real", action="store_true",
-                        help="only the tiny fixtures, no 1.5 GB download")
     parser.add_argument("--nemotron-h-only", action="store_true",
                         help="only the Nemotron-H tiny fixture and two pinned released configs")
     parser.add_argument('--classic-family', choices=('bloom', 'gpt_neo', 'phi', 'phi3', 'falcon', 'gptj',
@@ -1604,8 +1415,6 @@ def main() -> None:
         return
     if args.encoder_family == 'modernbert':
         write_modernbert_tiny()
-        for config in MODERNBERT_CONFIGS:
-            write_released_config(*config)
         return
     write_nemotron_h()
     write_nemotron_h(moe=True)
@@ -1620,50 +1429,27 @@ def main() -> None:
     write_tiny("gemma2-tiny", tiny_gemma2())
     write_tiny("llama-tiny", tiny_llama())
     write_tiny("llama31-tiny", tiny_llama31())
-    write_released_config("llama-3.1-8b", "unsloth/Llama-3.1-8B")
-    write_released_config("minicpm5-2b", "openbmb/MiniCPM5-2B", "f97400052a43d642bbc6e9975e2397e3ae6a6b52")
     write_tiny("mistral-tiny", tiny_mistral())
     write_tiny("mixtral-tiny", tiny_mixtral())
     write_tiny("qwen2-tiny", tiny_qwen2())
     write_tiny("qwen3-moe-tiny", tiny_qwen3_moe())
     write_tiny("olmo3-tiny", tiny_olmo3())
     write_tiny("olmo3-yarn-tiny", tiny_olmo3_yarn())
-    write_released_config("olmo-3-7b", "allenai/Olmo-3-1025-7B")
     write_released_config("qwen3-30b-a3b", "Qwen/Qwen3-30B-A3B")
-    write_released_config("kimi-k3-dspark", "RadixArk/Kimi-K3-DSpark")
-    write_released_config("qwen2-0.5b", "Qwen/Qwen2-0.5B")
-    write_released_config("mixtral-8x7b", "mistralai/Mixtral-8x7B-v0.1")
-    write_released_config("mistral-7b-v0.3", "mistralai/Mistral-7B-v0.3")
     write_tiny("deepseek-v3-tiny", tiny_deepseek_v3())
     write_tiny("deepseek-v32-tiny", tiny_deepseek_v32(), seed=DEEPSEEK_V32_SEED)
-    write_siglip_tiny()
-    write_llama4_vision_tiny()
-    write_gemma4_vision_tiny()
-    write_gemma4_vision_tiny(head_dim=16, name="gemma4-vision-wide-tiny")
     write_qwen35_vision_tiny()
     write_gemma3_mm_tiny()
     write_llama4_mm_tiny()
     write_gemma4_mm_tiny()
     write_qwen35_mm_tiny()
-    write_diffusion_sc_tiny()
     write_diffusion_denoiser_tiny()
     write_diffusion_window_tiny()
     write_released_config("diffusiongemma-26b", "google/diffusiongemma-26B-A4B-it")
-    write_released_config("llada-8b", "GSAI-ML/LLaDA-8B-Base")
     write_released_config("dream-7b", "Dream-org/Dream-v0-Base-7B")
     # Its configuration_dream.py and modeling_dream.py are Dream-v0's at 6572adb5 byte for byte.
     write_released_config("diffucoder-7b", "apple/DiffuCoder-7B-Base",
                           "a2c33054cbe99b9ab7af074f09b1d13943157ff1")
-
-    real = FIXTURES / "qwen3-0.6b"
-    real.mkdir(parents=True, exist_ok=True)
-    write_tensor_table(real)
-    if not args.skip_real:
-        write_real_reference(real)
-
-    write_released_config("gemma3-1b", GEMMA_MIRROR)
-    write_released_config("gemma-2b", "unsloth/gemma-2b")
-    write_released_config("gemma-2-2b", "unsloth/gemma-2-2b")
 
 
 if __name__ == "__main__":

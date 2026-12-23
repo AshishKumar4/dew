@@ -26,12 +26,6 @@ What lands, beside each fixture's own files:
   measured from, with every float32 pin of the model widened
   (`_dew_torch.precision.float64`). tests/test_bf16_reference.py runs the
   denoiser's bfloat16 reference in the test.
-- tests/fixtures/attention_bf16.npz: one head of 512 queries over 512 keys
-  of width 64, logits of standard deviation 0.5, through transformers'
-  `eager_attention_forward` (the fp32 softmax every decoder's eager path
-  runs) in bfloat16 and in float64. Inputs and the bf16 output are stored
-  as bfloat16 bit patterns (uint16), the float64 output as float32, which
-  is exact far below any bf16 difference.
 - generate.npz in llama-tiny, qwen3-tiny, gemma3-tiny, mixtral-tiny and
   deepseek-v3-tiny: three left-padded prompts of different lengths, then
   `GenerationMixin.generate` from them in fp32 with a cache, once greedy
@@ -234,30 +228,6 @@ def bits(values: torch.Tensor) -> np.ndarray:
     return values.to(torch.bfloat16).contiguous().view(torch.int16).numpy().view(np.uint16)
 
 
-def write_attention() -> None:
-
-    from transformers.models.llama.modeling_llama import eager_attention_forward
-
-    rng = np.random.RandomState(0)
-    width = 64
-    # [batch, heads, length, width]; q.k / sqrt(width) has standard deviation 0.5
-    q, k, v = (torch.from_numpy(rng.randn(1, 1, 512, width)).to(torch.bfloat16) for _ in range(3))
-    k = (k.to(torch.float64) * 0.5).to(torch.bfloat16)
-    class Attending(torch.nn.Module):
-        num_key_value_groups = 1
-
-    module = Attending().eval()
-
-    def attend(dtype):
-        out, _ = eager_attention_forward(module, q.to(dtype), k.to(dtype), v.to(dtype), None,
-                                         scaling=width ** -0.5)
-        return out
-    with float64():
-        exact = attend(torch.float64)
-    np.savez(FIXTURES.parent / "attention_bf16.npz", q=bits(q), k=bits(k), v=bits(v),
-             bf16=bits(attend(torch.bfloat16)), f64=exact.to(torch.float32).numpy())
-
-
 def main() -> None:
     from reference_releases import require
 
@@ -265,7 +235,6 @@ def main() -> None:
     write_workflow()
     for name in GENERATORS:
         write_generation(name)
-    write_attention()
 
 
 if __name__ == "__main__":

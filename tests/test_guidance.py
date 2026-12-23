@@ -1,7 +1,5 @@
-"""The guidance rules against their references: APG against Diffusers'
-`AdaptiveProjectedGuidance` guider, autoguidance against NVlabs/edm2's
-sampler, interval-limited CFG against Kynkaanniemi et al.'s own sampler
-(`tools/guidance_reference.py`), and CFG++ against its paper's update."""
+"""Adaptive projected guidance held to its definition in float64, a check the flow and GPU tests run
+(`apg_holds_its_projection`)."""
 
 import functools
 
