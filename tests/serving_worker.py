@@ -178,7 +178,7 @@ def mode_pooled_server(args) -> dict:
 
 class SlowService:
     """The pool's coordination client, a process's word that it is ready to go on held until `free` is set, at
-    most a minute, or refused once; `waiting` while this process waits for any one's."""
+    most a minute, or refused once, and never deleted; `waiting` while this process waits for any one's."""
 
     def __init__(self, client) -> None:
         self.client, self.free = client, threading.Event()
@@ -203,6 +203,13 @@ class SlowService:
                 raise RuntimeError("the service refuses")
         self.client.key_value_set(key, *rest, **named)
 
+    def key_value_delete(self, key: str) -> None:
+        import jax
+
+        if key.startswith("dew/ready/"):
+            raise jax.errors.JaxRuntimeError("the service keeps it")
+        self.client.key_value_delete(key)
+
 
 def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     """The last process's request waits for a prefix `server`'s store reads from pipes nobody writes, the
@@ -214,7 +221,7 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     from jax._src import distributed
     from jax.experimental.multihost_utils import sync_global_devices
 
-    from dew._coordination import PeerFailure, agree_process_phase
+    from dew._coordination import PeerFailure
 
     rank, last = jax.process_index(), jax.process_count() - 1
     server.reload(variables)  # Its pages forgotten, and in the store still.
@@ -284,9 +291,6 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     finally:
         state.client = service.client
     submitting.join()
-    if failed is not None:
-        with contextlib.suppress(RuntimeError):
-            agree_process_phase(failed, phase="a service that refuses")
     end()
     return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
 
