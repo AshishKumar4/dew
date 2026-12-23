@@ -93,6 +93,7 @@ family it does not build states its tolerance and the difference observed, fp32 
 """
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
@@ -115,7 +116,7 @@ from interop_support import (
     transformers_arms,
     transformers_model,
 )
-from model_support import attending, flat_tree, llada_draw, llada_fields, prediction_logits
+from model_support import attending, compiled_apply, flat_tree, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
 from dew.interop import Pretrained, PretrainedDecoder
@@ -429,7 +430,7 @@ def test_fp32_logits_match_the_reference_implementation(name):
     assert_as_exact(lambda ids: model.apply(variables, ids), theirs, draw, f"{name} logits",
                     seeds=FP32_SEEDS, truth_fn=truth)
     (ids,) = draw(0)
-    logits = np.asarray(model.apply(variables, jnp.asarray(ids, jnp.int32)))
+    logits = np.asarray(compiled_apply(model, variables, jnp.asarray(ids, jnp.int32)))
     assert np.array_equal(np.argmax(logits, axis=-1), np.argmax(theirs(ids), axis=-1))
 
 
@@ -565,23 +566,26 @@ def test_llada22_block_routing_is_each_requests_own():
 def test_llada_moe_trained_exports_reload_and_run(llada_moe_source, tmp_path, derived):
     name, source, ids, fields, _ = llada_moe_source
     model, variables = source.model, source.variables
-    loss, gradients = jax.value_and_grad(lambda params: jnp.mean(model.apply(
-        {**variables, 'params': params}, ids, **fields) ** 2))(variables['params'])
+
+    def forward(model):
+        return jax.jit(lambda variables, tokens: model.apply(variables, tokens, **fields))
+
+    logits = forward(model)
+    loss, gradients = jax.jit(jax.value_and_grad(lambda params: jnp.mean(logits(
+        {**variables, 'params': params}, ids) ** 2)))(variables['params'])
     assert np.isfinite(loss) and all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradients))
     trained = {**variables, 'params': jax.tree.map(lambda p, g: p - 0.01 * g,
                                                  variables['params'], gradients)}
-    before = model.apply(variables, ids, **fields)
-    after = model.apply(trained, ids, **fields)
     # The update moves the logits, so the reload below, the trained model's bit for bit, could not pass
     # holding the source's values.
-    assert not np.array_equal(np.asarray(after), np.asarray(before))
+    assert not np.array_equal(np.asarray(logits(trained, ids)), np.asarray(logits(variables, ids)))
     if derived:
         PretrainedDecoder.from_model(model, trained).save(tmp_path)
     else:
         source.save(tmp_path, variables=trained, max_shard_size='30KB')
     reloaded = Pretrained.load(tmp_path, dtype='float32')
-    actual = jax.jit(lambda tokens: reloaded.model.apply(reloaded.variables, tokens, **fields))
-    expected = jax.jit(lambda tokens: model.apply(trained, tokens, **fields))
+    actual = functools.partial(forward(reloaded.model), reloaded.variables)
+    expected = functools.partial(logits, trained)
     # Saving and loading is an identity, so the reference is exact at every draw: each its seed's own
     # (`llada_draw`), so a sizing's seeds draw too.
     def drawn(seed):

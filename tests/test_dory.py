@@ -220,21 +220,20 @@ def test_a_cached_greedy_continuation_reads_each_cache_as_vllm_keeps_it(mode, lo
     tag = mode if loops is None else f'{mode}_{loops}'
     expected = REFERENCE[f'generated_{tag}']
     variables = loaded.variables
+    # Each step's program compiled once for every walk (`decoding`), its logits unscored.
+    programs = (*decoding(model)[:3], lambda logits: logits)
+    opened, step, *_ = programs
     with ahead_on_the_host():
-        prompt = jnp.asarray(expected[None, :6])
-        cache = model.apply(variables, 1, method=CausalTransformer.init_cache, mutable=['cache'])[1]['cache']
-        logits, mutated = model.apply({**variables, 'cache': cache}, prompt, decode=True, mutable=['cache'])
+        logits, written = step(variables, opened(variables), jnp.asarray(expected[None, :6]))
         steps = [np.asarray(logits[0, -1])]
         for token in expected[6:-1]:
-            logits, mutated = model.apply({**variables, 'cache': mutated['cache']}, jnp.asarray([[token]]),
-                                          decode=True, mutable=['cache'])
+            logits, written = step(variables, written['cache'], jnp.asarray([[token]]))
             steps.append(np.asarray(logits[0, -1]))
     steps = np.stack(steps)
     np.testing.assert_array_equal(steps.argmax(-1), expected[6:])
 
     # The prompt's last row, then a row for each drawn token but the last, fed a step at a time through
-    # the cache, each step's program compiled once for every draw (`decoding`), its logits unscored.
-    programs = (*decoding(model)[:3], lambda logits: logits)
+    # the cache.
     decoded = as_given(lambda prompt, tokens: forced(programs, variables, prompt, tokens, prompt_rows=False))
     forward = jax.jit(lambda ids: model.apply(variables, ids))
 
