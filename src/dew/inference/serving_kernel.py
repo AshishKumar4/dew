@@ -261,6 +261,11 @@ class Told:
         return Told(jnp.concatenate([jnp.broadcast_to(_words(failed), (count, 1)), *words], axis=1), tuple(
             (name, value.shape[1:], value.dtype.name) for name, value in rows.items()))
 
+    @property
+    def iterations(self) -> int:
+        """The iterations whose draws it holds."""
+        return max((shape[0] for _, shape, _ in self.fields), default=0)
+
     def read(self, words: np.ndarray) -> tuple[bool, Drawn | None]:
         """Whether a check failed, and the draws, of `words` as the host holds them."""
         held, start = {}, 1
@@ -1205,14 +1210,18 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
     own without a compile of its own.
 
-    The first iteration takes the admission, the draws come back stacked
-    `[steps, slots, emitted]` (a token, or a speculative block's slots, an
-    iteration) in one array (`Told`), and the host throws the error when it
-    reads them, one call later. The state comes back split as it went in.
+    A step that takes an admission runs one; a decoding step's are one loop on
+    the device, its count the program's own (`StepSizes.iterations`), so no
+    iteration waits for the host and the model is compiled once. The draws come
+    back stacked `[steps, slots, emitted]` (a token, or a speculative block's
+    slots, an iteration) in one array (`Told`), and the host throws the error
+    when it reads them, one call later. The state comes back split as it went
+    in.
 
     Each iteration checks its own draws; the iterations' errors come out of
-    the loop as values and meet in one after it, the first iteration's ahead
-    of the rest, so the host reads the earliest failure.
+    the loop as values and meet in one after it, the last iteration's first,
+    as JAX raises the last of several (`checkify.check_error`), so the host
+    reads the earliest failure.
 
     With `settled` the step states its weights settled (`bodies.settled`): no launch of it or of the
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
@@ -1247,21 +1256,20 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
         if admission is not None and placement.rows is not None:
             # An unused row of the admission names a slot past the rows its group runs, as past them all.
             admission = dataclasses.replace(admission, slots=jnp.minimum(admission.slots, placement.rows))
-        error, (state, draws) = advanced(_running(whole, placement.rows, placement.groups), admission)
-        draws = jax.tree.map(lambda leaf: leaf[None], draws)
-        if steps > 1:
+        state = _running(whole, placement.rows, placement.groups)
+        if steps == 1:
+            error, (state, draws) = advanced(state, admission)
+            draws = jax.tree.map(lambda leaf: leaf[None], draws)
+        else:
+            assert admission is None, "a step that admits prompts runs one iteration"
+
             def following(state: Slots, _: None) -> tuple[Slots, tuple[checkify.Error, Draws]]:
                 error, (state, draws) = advanced(state, None)
                 return state, (error, draws)
 
-            state, (later, more) = jax.lax.scan(following, state, length=steps - 1)
-            draws = jax.tree.map(lambda first, rest: jnp.concatenate([first, rest]), draws, more)
-
-            def raised(first: checkify.Error, later: checkify.Error) -> None:
-                checkify.check_error(first)
-                checkify.check_error(later)
-
-            error, _ = checkify.checkify(raised, errors=checkify.user_checks)(error, later)
+            state, (errors, draws) = jax.lax.scan(following, state, length=steps)
+            error, _ = checkify.checkify(checkify.check_error, errors=checkify.user_checks)(
+                jax.tree.map(lambda leaf: leaf[::-1], errors))
         state = _put_back(whole, state, placement.rows, placement.groups)
         return error, (*split_donated(state), Told.of(draws, error))
 

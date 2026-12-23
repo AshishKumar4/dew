@@ -265,7 +265,7 @@ def assert_flows(flow: Flow) -> Server:
                             if step == 0:
                                 met.clear()
                         server.step()
-                    assert server.steps == server.decode_steps
+                    assert server.steps == 1
                     # A server's first step compiles what every piece of its first prompt runs.
                     assert not met, met
                 # A step that runs draws a token at least, some again after a preemption.

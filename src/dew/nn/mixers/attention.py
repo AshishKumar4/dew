@@ -77,6 +77,7 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
+    DRAFT_SELECTION,
     INDEX_FIRSTS,
     INDEX_KEYS,
     INDEX_PLACES,
@@ -1629,7 +1630,7 @@ class CausalSelfAttention(nn.Module):
         # A cache whose queries see every window reads them densely, observed or not.
         if store is not None and starts is not None and not all_visible:
             if gathers and self._gathers_each(masking, S):
-                return self._kept(query, starts, append.positions, self._windows_read(store, turn, traced))
+                return self._draft_kept(query, starts, append.positions, store, turn, traced)
             if S > 1 and self._ordinary(masking):
                 return self._bits_kept(query, store, append, self._windows_read(store, turn, traced))
             if self._hides_keys(masking, S):
@@ -1835,6 +1836,28 @@ class CausalSelfAttention(nn.Module):
         blocks, firsts = windows
         return Kept(*decode_slots(self.qsa, query, blocks, firsts, jnp.where(place >= 0, start, 0), place,
                                   self.indexer))
+
+    def _draft_kept(self, query, start, place, store: KVStore, turn, traced: bool) -> Kept:
+        """A cached call's queries' kept keys, chosen over the windows `store` holds (`_kept`,
+        `_windows_read`), but in a draft whose steps share the choice (`Speculative.share_selection`, the
+        `DRAFT_SELECTION` its caller holds mutable): the first step of the draft this layer runs chooses, and
+        each after it reads what that one kept and, past it, the slots the draft has fed since, its own at
+        `place` `[B, 1]` the last (-1 for a row that drafts no more, which reads nothing further). So a draft
+        of any length ranks a layer's windows once, and none of its own tokens is hidden from it."""
+        # A draft's step feeds each row one candidate.
+        shares = (not self.is_initializing() and place.shape[1] == 1
+                  and self.is_mutable_collection(DRAFT_SELECTION))
+        if shares and self.has_variable(DRAFT_SELECTION, "kept"):
+            slots, count, *_ = self.get_variable(DRAFT_SELECTION, "kept")
+            at, fed = jnp.arange(slots.shape[-1] + 1, dtype=jnp.int32), place >= 0
+            slots = jnp.where(fed[..., None] & (at == count[..., None]), place[..., None],
+                              jnp.pad(slots, ((0, 0), (0, 0), (0, 1))))
+            kept = Kept(slots, count + fed)
+        else:
+            kept = self._kept(query, start, place, self._windows_read(store, turn, traced))
+        if shares:
+            self.put_variable(DRAFT_SELECTION, "kept", kept)
+        return kept
 
     @staticmethod
     def _kept_alone(masking: _Masking, slots, count) -> _Masking:

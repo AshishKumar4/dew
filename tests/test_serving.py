@@ -215,6 +215,50 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     assert alone == {server.sizes.whole}
 
 
+def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leave():
+    """A server whose blocks feed four tokens to a row alone, two to each of two or three and one to each of
+    more (`Speculative.schedule`): a row draws alone, three join it, and it draws on alone once they end, each
+    decoding step as wide as that many rows are scheduled, and every request draws the greedy tokens the lone
+    call draws, whose one row takes the longest blocks. Pairs that name no order of counts, or a block past
+    the plan's, are refused."""
+    lone = flow_task("depths")
+    lone = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
+    requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
+    server = Server.from_task(lone, slots=4, capacity=128, cache=DenseKV())
+    server.prepare([3])
+
+    def widths() -> set[int]:
+        return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
+
+    tickets = submitted(server, requests[:1])
+    for _ in range(3):
+        server.step()
+    assert widths() == {4}
+    tickets += submitted(server, requests[1:], first=1)
+    server.run()
+    assert widths() == {4, 2, 1}
+    assert_drawn_alone(tickets, lone, requests)
+    for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
+        with pytest.raises(ValueError):
+            Speculative(block=4, schedule=schedule)
+
+
+@pytest.mark.parametrize("decode_steps, read", [(4, [1, 5, 9, 10]), (1, list(range(1, 11)))],
+                         ids=["four", "one"])
+def test_a_requests_first_draw_is_read_alone_and_a_calls_together(decode_steps, read):
+    """The tokens a request has as its caller hears of them (`Ticket.add_tokens_callback`): its first as the
+    call that prefilled it ends, whatever a decoding call runs, then a call's at once, the last call's only as
+    many as its budget had left; and they are what it draws alone."""
+    server = Server.from_task(flow_task("sampled"), slots=2, capacity=64, decode_steps=decode_steps)
+    heard = []
+    ticket = server.submit((1, 2, 3, 4, 5, 6, 7), 10, key=0)
+    ticket.add_tokens_callback(lambda held: heard.append(len(held.tokens)))
+    server.run()
+    assert heard == read
+    assert_drawn_alone([ticket], flow_task("sampled"), [((1, 2, 3, 4, 5, 6, 7), 10)])
+
+
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_it_draws_alone():
     """Rows of a looped stack of recurrent and attention layers, some ended by a stop their verify accepted
     among a block's candidates, others by one drawn after them: a finished row's state is kept as its history

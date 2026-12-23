@@ -209,7 +209,7 @@ def test_a_place_spilled_and_read_back_in_one_step_comes_back_as_it_was():
 
     for spilled, back in ((3, 5), (4, 6)):
         kept = pool[spilled].copy()
-        places.move(*places.owed({0: Transfers(spills=[(spilled, 0)], uploads=[(0, back)])}),
+        places.move(*places.owed({0: Transfers(spills={0: spilled}, uploads=[(0, back)])}),
                     read=lambda at: {"keys": jnp.asarray(pool[np.minimum(at, len(pool) - 1)])},
                     home=list, write=written, placed=list)
         np.testing.assert_array_equal(pool[back], kept)

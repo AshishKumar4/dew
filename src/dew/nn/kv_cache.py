@@ -301,6 +301,9 @@ def reached_entries(held: jax.Array, per: int = 1) -> jax.Array:
 STAGED = "staged_cache"
 """The collection a staged call (`staged`) keeps each cache leaf it overwrites in, after every token it
 feeds: the leaf's own path, the call's tokens an axis before the leaf's rows (`row_axis`)."""
+DRAFT_SELECTION = "draft_selection"
+"""The collection the steps of one draft share a sparse layer's kept slots in, which no row keeps past its
+block (`dew.sampling.strategies.Speculative.share_selection`)."""
 
 
 @contextlib.contextmanager

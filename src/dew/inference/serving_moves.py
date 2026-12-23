@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -181,7 +181,7 @@ class Places:
         `[group, place]` of each place copied out, then of each written back."""
         self._owed = dict(transfers)
         out = [[group, place] for group, moves in transfers.items()
-               for place in dict.fromkeys(place for place, _ in (*moves.spills, *moves.stores))]
+               for place in dict.fromkeys((*moves.spills.values(), *(place for place, _ in moves.stores)))]
         back = [[group, place] for group, moves in transfers.items()
                 for place in dict.fromkeys(place for _, place in moves.uploads)]
         return [out, back]
@@ -198,7 +198,7 @@ class Places:
         slots: dict[tuple[int, int], list[int]] = defaultdict(list)
         digests: dict[tuple[int, int], bytes] = {}
         for group, moves in self._owed.items():
-            for place, slot in moves.spills:
+            for slot, place in moves.spills.items():
                 slots[group, place].append(slot)
             digests.update(((group, place), digest) for place, digest in moves.stores)
         share = jax.tree.leaves(self.shapes)[0].shape[0]
@@ -218,10 +218,11 @@ class Places:
                 (group, index, slots.get((group, place), []), digests.get((group, place)))
                 for group in self.local for index, place in enumerate(taken[group])]))
         # The tier names a place's slot as its copy out is booked, so a copy back may read one an earlier
-        # step's copy fills, or this step's: all land first. No copy out of this step's takes a slot a copy
+        # step's copy fills, or this step's: those land first. No copy out of this step's takes a slot a copy
         # back already reads (`HostTier.read`).
-        if back:
-            self.land()
+        if reading := {(group, source) for group, moves in self._owed.items() for source, _ in moves.uploads
+                       if not isinstance(source, Entry)}:
+            self.land(reading)
         sources: dict[tuple[int, int], list[np.ndarray]] = {}
         for group, moves in self._owed.items():
             for source, place in moves.uploads:
@@ -238,11 +239,16 @@ class Places:
             write(indices, jax.tree.unflatten(jax.tree.structure(self.shapes), placed(rows)))
         self._owed = {}
 
-    def land(self, *, wait: bool = True) -> None:
+    def land(self, reading: Collection[tuple[int, int]] | None = None) -> None:
         """Put the places copied out that have come home in their host slots, and hand the prefix store its
-        own; every one, waiting for those still on their way, unless `wait` is False."""
-        while self._leaving and (wait or all(isinstance(leaf, Settled) and leaf.is_ready()
-                                             for leaf in self._leaving[0].leaves)):
+        own, waiting for those still on their way: every one, or up to the last that fills one of the slots
+        `reading`, `(group, slot)` each."""
+        waited = len(self._leaving) if reading is None else max(
+            (count for count, (_, kept) in enumerate(self._leaving, 1)
+             if any((group, slot) in reading for group, _, slots, _ in kept for slot in slots)), default=0)
+        while self._leaving and (waited > 0 or all(isinstance(leaf, Settled) and leaf.is_ready()
+                                                   for leaf in self._leaving[0].leaves)):
+            waited -= 1
             leaves, kept = self._leaving.popleft()
             arrays = [held_here(leaf) for leaf in leaves]
             for group, index, slots, digest in kept:

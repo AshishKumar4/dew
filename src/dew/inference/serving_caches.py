@@ -20,7 +20,7 @@ from dew._files import is_uri
 from dew.batch import Variables
 from dew.inference.pages import Pages
 from dew.inference.prefix_store import PrefixStore
-from dew.inference.serving_rows import DenseRows, PagedRows, Rows, call_writes
+from dew.inference.serving_rows import DenseRows, PagedRows, Rows, admitted_writes
 from dew.inference.tasks import TextGeneration, cache_sized
 from dew.lora import adapter_names
 from dew.nn.kv_cache import KVCache, is_paged, unpaged
@@ -102,8 +102,9 @@ class PagedKV:
     prefix_state_every: int | None = None
     """The pages between the states kept below a prompt's deepest shareable page boundary."""
     host_pages: int = 0
-    """The prefix pages a host tier holds beside the device's, split over the groups
-    (`dew.inference.pages`)."""
+    """The prefix pages a host tier holds, split over the groups (`dew.inference.pages`): copied there behind
+    the steps as the pool reclaims them, the next to be reclaimed along with one that is, and back ahead of
+    the seat of a waiting request that shares them."""
     prefix_store: str | os.PathLike[str] | None = None
     """A local directory the prefix cache keeps pages in past the host's memory and the server's life
     (`dew.inference.prefix_store.PrefixStore`): each one a second request reads, or the device reclaims, is
@@ -112,6 +113,10 @@ class PagedKV:
     store_bytes: int | None = None
     """The bytes `prefix_store` holds at most, over every server that shares it, the least recently read
     giving way: the least that any of the servers sharing it at the time names; None, what its disk holds."""
+    session_ttl: float | None = None
+    """The seconds a session (`Server.submit`'s `session_id`) goes with no request running or waiting before
+    the server closes it as `Server.close_session` does, so one its caller never closes holds its pages no
+    longer; a request that comes after opens it anew. None, until it is closed."""
     shared: bool = False
     """Pages only where they pay (`_pages_pay`): where a server over them keeps a prefix cache, its caller's
     requests repeating prompts (a group's samples of one, a session's turns), the model's longest cache
@@ -133,6 +138,8 @@ class PagedKV:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
         if type(self.host_pages) is not int or self.host_pages < 0:
             raise ValueError(f"host_pages must be a non-negative integer, got {self.host_pages!r}")
+        if self.session_ttl is not None and not 0 < self.session_ttl < math.inf:
+            raise ValueError(f"session_ttl must be a positive number of seconds, got {self.session_ttl!r}")
         if self.store_bytes is not None:
             if type(self.store_bytes) is not int or self.store_bytes < 1:
                 raise ValueError(f"store_bytes must be a positive integer, got {self.store_bytes!r}")
@@ -354,7 +361,7 @@ def _rounded(capacity: int, ceiling: int, page_size: int | None) -> int:
 
 
 def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strategy, chunk: int | None,
-                slots: int, capacity: int, groups: int, decode_steps: int, *, apart: bool = False,
+                slots: int, capacity: int, groups: int, *, apart: bool = False,
                 repeatable: bool = False) -> tuple[nn.Module, Rows, int]:
     """The task's model sized to the cache `Server.from_task` serves it over (`_laid`), the host side of
     its rows (`_cache_rows`) and the capacity rounded to whole tiles and pages: a paged cache's prefix cache
@@ -369,6 +376,9 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
     prefix_cache = (_reuses_prefixes(task.model, layout, strategy)
                     if kept.prefix_cache is None else kept.prefix_cache)
+    if kept.session_ttl is not None and not prefix_cache:
+        raise ValueError("session_ttl bounds how long a session holds a prefix cache's pages, and this "
+                         "server keeps none; serve with cache=PagedKV(prefix_cache=True)")
     plan = _served_plan(strategy)
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("chunk must be a positive number of prompt tokens per piece")
@@ -376,10 +386,10 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
                               kept.prefix_store, kept.store_bytes,
-                              ahead=call_writes(decode_steps, plan, admitting=True),
+                              ahead=admitted_writes(plan),
                               lookahead=chained_depths(model, plan))
     if isinstance(rows, PagedRows):
-        rows.apart = apart
+        rows.apart, rows.sessions.ttl = apart, kept.session_ttl
     if plan is not None:
         # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
         # which its next block writes again (`staged_steps.committed`).
@@ -393,11 +403,11 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
                 *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
     where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
-    prompt the call seating a row writes, `call_writes`, `lookahead` the tokens past a page its keys depend
-    on, `Pages.lookahead`). A pool its layout names no pages of starts at every row's `SHARED_PAGES_FROM`
-    slots, what whole rows short of the crossover hold, and grows with the pages its rows take
-    (`Server._grow_pool`) to every row's whole capacity, which it never needs past; a pool of named pages
-    holds those."""
+    prompt the call seating a row writes, `admitted_writes`, `lookahead` the tokens past a page its keys
+    depend on, `Pages.lookahead`). A pool its layout names no pages of starts at every row's
+    `SHARED_PAGES_FROM` slots, what whole rows short of the crossover hold, and grows with the pages its rows
+    take (`Server._grow_pool`) to every row's whole capacity, which it never needs past; a pool of named
+    pages holds those."""
     if (host or stored is not None) and not prefix_cache:
         raise ValueError(f"a {'host tier' if host else 'prefix store'} keeps a prefix cache's pages; serve "
                          "with cache=PagedKV(prefix_cache=True)")

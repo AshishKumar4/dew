@@ -1982,9 +1982,10 @@ runs, with vLLM from the table above:
 | 64 | 7614 | 7216 | 7271 | 6975 | 6573 |
 | 128 | 9047 | 8527 | 8357 | 7861 | 7231 |
 
-There is little left for more iterations to gain. A call seats requests only
-before its first iteration, so filling 64 slots at 8 rows a call takes 8
-calls of k iterations, and a run takes 265, 274, 292 and 328 iterations.
+There is little left for more iterations to gain. In these runs a call that
+seated requests ran k iterations too (it runs one now), so filling 64 slots
+at 8 rows a call took 8 calls of k iterations, and a run took 265, 274, 292
+and 328 iterations.
 Seating at every iteration could at most win back the idle time, and a
 traced 64-slot run at one iteration a call keeps the device busy 2228 ms of
 2242, idle 20 ms (0.9%), because the decoding step already replays as CUDA

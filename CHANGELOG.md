@@ -7,6 +7,18 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A served request names the conversation or agent it goes on (`Server.submit(session_id=...)`): the prefix
+  pages its requests read and wrote stay, on the device and in the host tier, after every other's, until
+  `Server.close_session`, or `PagedKV(session_ttl=...)` seconds with no request. `Server.sleep_session` moves
+  them to the host tier meanwhile.
+- `PagedKV(host_pages=...)` keeps the copy of a page it reads back, so the page leaves the device again
+  without another, copies the pages next to be reclaimed along with one that is, and reads a waiting
+  request's pages back before its seat.
+- A server's call that admits prompts runs one decode iteration at any `decode_steps`, so slots fill and first
+  tokens come as early as at one, and a decoding call's iterations are one loop, the model compiled once a
+  step where it was compiled twice.
+- `Speculative(schedule=((rows, block), ...))` shortens a server's speculative blocks as more rows draw, and
+  `Speculative(share_selection=True)` has a sparse-attention prediction depth choose its keys once a block.
 - A server draws on while it compiles behind its steps: the thread that serves is given Python's lock within a
   tenth of a millisecond, where each of a step's reads of the device could wait the interpreter's 5 ms for it.
   A step's draws come home in one copy, where they took eight.

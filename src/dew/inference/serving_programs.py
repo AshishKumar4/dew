@@ -329,7 +329,7 @@ class Programs:
                    ) -> tuple:
         """What `over`'s step takes for `call`: the weights and the state as `held`, or as shapes."""
         weights, *state = held or (over.weights, *over.state)
-        return (over.model, weights, self.pad_id, call.placement, self.sizes.decode_steps, *state,
+        return (over.model, weights, self.pad_id, call.placement, self.sizes.iterations(call.size), *state,
                 call.admission, self.transforms, self.stopping, self.grammar, self.progress, self.head)
 
     def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots) -> tuple:

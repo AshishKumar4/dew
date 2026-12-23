@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -24,6 +25,7 @@ from dew.inference.pages import Pages, States
 from dew.inference.prefix_store import Entry, Fetch, Found
 from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_states
 from dew.inference.serving_keys import KeyData
+from dew.inference.serving_sessions import Sessions
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
 from dew.nn.kv_cache import is_paged, pooled_in, row_axis
 from dew.sampling.strategies import written_slots
@@ -59,15 +61,19 @@ def admission_share(waiting: int, share: int) -> int:
     return min(share, 1 << max(waiting - 1, 0).bit_length())
 
 
-def call_writes(decode_steps: int, plan: Speculative | None, *, admitting: bool = False,
-                mixed: bool = False) -> int:
-    """The slots past its held ones a row's call of `decode_steps` iterations writes at most (`Row.due`): a
-    token an iteration, a speculative block's `block` (its first token and the candidates after it); a call
-    that admits it one iteration's fewer where it feeds the row nothing beside its prompt: a sampled row's
-    first draw is its prompt's, and a prompt prefilled in the other rows' forward (`mixed`, `Dense.mixed`)
-    draws its first block an iteration later."""
-    iterations = decode_steps - (admitting and (plan is None or mixed))
+def call_writes(iterations: int, plan: Speculative | None) -> int:
+    """The slots past its held ones a drawing row's call of `iterations` iterations writes at most
+    (`Row.due`): a token an iteration, or a speculative block's `block` (its first token and the candidates
+    after it)."""
     return iterations * (1 if plan is None else plan.block)
+
+
+def admitted_writes(plan: Speculative | None, *, mixed: bool = False) -> int:
+    """The slots past its prompt the call that admits a row writes at most, its one iteration's: none where
+    that feeds the row nothing beside its prompt, a sampled row's first draw being its prompt's and a prompt
+    prefilled in the other rows' forward (`mixed`, `Dense.mixed`) drawing its first block an iteration
+    later."""
+    return 0 if plan is None or mixed else call_writes(1, plan)
 
 
 class Ticket(Timed):
@@ -294,6 +300,11 @@ class Row:
     fetch: Fetch | None = None
     """What the row reads from the store then (`PagedRows.fetch_ahead`), None before the look ended and once
     it is seated."""
+    session: str | None = None
+    """The session its request goes on (`Server.submit`'s `session_id`), which owns the pages it reads and
+    writes (`dew.inference.pages.Owners`); None for one of no session, or of one closed since."""
+    prefetched: bool = False
+    """Whether the host's copies of its prefix were asked back while it waited (`PagedRows.prefetch`)."""
 
     @property
     def unread(self) -> bool:
@@ -385,6 +396,10 @@ class DenseRows:
         """No store keeps a dense row's prefix."""
         del queue, rows
 
+    def prefetch(self, queue: deque[Row], rows: int) -> None:
+        """No host tier keeps a dense row's prefix."""
+        del queue, rows
+
     def table(self, row: Row) -> list[int]:
         return []
 
@@ -425,8 +440,8 @@ def _nbytes(leaf) -> int:
 class PagedRows:
     """The host side of a paged cache: one `Pages` ledger per group hands out its part of the pool.
 
-    A request is seated once a group's part holds its prompt and the draws of
-    the call that seats it, `ahead` iterations, counting the prefix pages it
+    A request is seated once a group's part holds its prompt and the `ahead`
+    slots the call that seats it writes past it, counting the prefix pages it
     shares; a drawing row takes its next pages as its calls reach them
     (`grow`), as vLLM's blocks are taken, so short requests hold short rows.
     Of the groups with a free slot it takes the one holding the longest
@@ -443,7 +458,7 @@ class PagedRows:
         self.width = width
         """Pages in a row's table, capacity over the page size."""
         self.ahead = ahead
-        """The slots past its prompt the call that seats a row writes (`call_writes`), which its pages
+        """The slots past its prompt the call that seats a row writes (`admitted_writes`), which its pages
         hold."""
         self.opened = pages[0].count
         """The pages a group's part holds as the server opens."""
@@ -462,6 +477,8 @@ class PagedRows:
         end alone gives a later one more to take."""
         self.apart = False
         """Whether the rows prefill on a mesh of their own, each over its own pages there (`served_rows`)."""
+        self.sessions = Sessions(pages)
+        """The sessions its rows' requests go on, which own the pages those read and write."""
 
     def check(self, decoder: DecoderState) -> None:
         """The pool holds paged attention's keys and values, and every other
@@ -487,7 +504,7 @@ class PagedRows:
             for part in self.pages:
                 # A state of no bytes (a one-tap convolution's empty tail) fits wherever a page does.
                 part.states = States(self.states, host=part.host * page // state if state else part.host,
-                                     store=part.store)
+                                     store=part.store, owners=part.owners)
 
     @property
     def stateful(self) -> bool:
@@ -565,6 +582,19 @@ class PagedRows:
         self.unended = () if unnamed else (
             *looking, *(row for row in waiting if row.fetch is not None and not row.fetch.ready))
 
+    def prefetch(self, queue: deque[Row], rows: int) -> None:
+        """Ask back the host's copies of the pages the next `rows` requests left waiting share
+        (`Pages.prefetch`), each request's once, in the group that holds most of its prefix, where `seat`
+        would seat it: they cross while the rows draw, and the step that seats the request copies none."""
+        if not self.pages[0].host:
+            return
+        # The next to be seated last, so its pages are the last of these to give way.
+        for row in reversed(list(queue)[:rows]):
+            if not row.prefetched and row.named():
+                row.prefetched = True
+                max(self.pages, key=lambda part: len(part.shared(row.prompt, row.salt))).prefetch(
+                    row.prompt, row.salt)
+
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
              claimed: Callable[[Row], bool]) -> list[tuple[int, Row]]:
         """Seat queued requests in order while some group's part of the pool covers the next one. A row
@@ -609,7 +639,7 @@ class PagedRows:
                 held = len(part.shared(row.prompt, salt)) * part.size
                 whole = (not self.apart and taken[group] < room[group]
                          and (self.chunk is None or len(row.prompt) - held <= self.chunk))
-                reserved = part.reserve(row.prompt, total, salt, whole=whole)
+                reserved = part.reserve(row.prompt, total, salt, whole=whole, session=row.session)
                 if reserved is not None:
                     row.salt, row.unkeyed = salt, False
                     row.pages, row.prefilled, entry, row.writing = reserved
@@ -642,7 +672,7 @@ class PagedRows:
 
     def prefilled(self, row: Row) -> None:
         """The row's prompt keys are written by the step this admission joins: its pages are shared."""
-        self.pages[row.group].publish(row.prompt, row.pages, row.salt)
+        self.pages[row.group].publish(row.prompt, row.pages, row.salt, session=row.session)
         self.pages[row.group].written(row.writing)
         row.writing = ()
 
@@ -653,10 +683,11 @@ class PagedRows:
         where rows hold state beside pages and the history ends at a page's end (`kept`'s), a page's prefix
         hash naming it; None where none does. A history
         gives way to every prompt's prefix (`Pages.publish`'s and `States.take`'s `transient`): it takes room
-        no prefix holds, so a pool that serves no conversation keeps the prefixes it kept."""
+        no prefix holds, so a pool that serves no conversation keeps the prefixes it kept. A live session's
+        next request goes on from it, so its pages are the session's own, as its prompt's are."""
         part = self.pages[row.group]
         # Named to give way first: a history keeps no page or state any prompt's prefix would.
-        part.publish(history, row.pages, row.salt, transient=True)
+        part.publish(history, row.pages, row.salt, transient=row.session is None, session=row.session)
         pages = part.whole(len(history))
         if part.states is None or not pages or pages * part.size != len(history):
             return None
@@ -679,10 +710,13 @@ class PagedRows:
         return {(row.group, page) for page in row.pages[row.prefilled // self.pages[row.group].size:]}
 
     def release(self, row: Row) -> None:
+        """Take back the pages of `row`, which ended, was withdrawn or is to be seated again: its session had
+        a request running until now."""
         part = self.pages[row.group]
         part.written(row.writing)
         row.writing = ()
         part.release(row.pages)
+        self.sessions.seen(row.session, time.perf_counter())
 
     def kept(self, row: Row) -> int | None:
         """The `States` entry, global over the groups, that keeps the row's state after its prompt's first
