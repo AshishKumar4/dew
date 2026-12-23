@@ -353,37 +353,48 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    def case(taps):
+    def case(taps, *, packed: bool):
         bf16 = jnp.dtype(jnp.bfloat16)
         return short_conv.ConvCase(placed=True, whole=True, shape=(1, 4096, 8192), dtype=bf16, out=bf16,
-                                   taps=taps, parts=((8192, None),))
+                                   taps=taps, parts=((8192, None),), packed=packed)
 
     kernel = short_conv.CONV.kernel("mosaic_gpu")
     with generation.assumed("sm103", interpreted=True):
-        assert kernel.refused(case(10)) is None
-        assert kernel.refused(case(20)) is None
-        refusal = kernel.refused(case(64))
+        assert kernel.refused(case(10, packed=True)) is None
+        assert kernel.refused(case(20, packed=True)) is None
+        assert kernel.refused(case(40, packed=False)) is None
+        packed_refusal = kernel.refused(case(40, packed=True))
+        refusal = kernel.refused(case(64, packed=False))
+    assert packed_refusal is not None and packed_refusal.code == "taps", packed_refusal
     assert refusal is not None and refusal.code == "taps", refusal
 
-    def call():
-        def step(x, taps, dy):
-            def conv(x, taps):
-                return short_conv.conv(x, taps, None, None, None, ((8192, None),), activation=True, eps=1e-6,
-                                       dtype=jnp.bfloat16, interpret=False)
+    def call(*, packed: bool):
+        def _run():
+            def step(x, taps, documents, dy):
+                def conv(x, taps):
+                    return short_conv.conv(x, taps, None, None, documents, ((8192, None),), activation=True,
+                                           eps=1e-6, dtype=jnp.bfloat16, interpret=False)
 
-            out, pullback = jax.vjp(conv, x, taps)
-            return out, pullback(dy)
+                out, pullback = jax.vjp(conv, x, taps)
+                return out, pullback(dy)
 
-        return step, (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),
-                      jax.ShapeDtypeStruct((8192, 10), jnp.bfloat16),
-                      (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),))
+            docs = jax.ShapeDtypeStruct((1, 1536), jnp.int32) if packed else None
+            return step, (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((8192, 10), jnp.bfloat16),
+                          docs,
+                          (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),))
 
-    found = compile_mosaic_kernels([KernelCase("a ten-tap conv on a B300", call)], "sm103")
+        return _run
+
+    found = compile_mosaic_kernels([
+        KernelCase("a ten-tap conv on a B300", call(packed=False)),
+        KernelCase("a packed ten-tap conv on a B300", call(packed=True)),
+    ], "sm103")
     assert not mosaic_failures(found), mosaic_failures(found)
-    (record,) = found
-    launched = [k["kernel"] for k in record["kernels"]]
-    backward = [kernel for kernel in launched if "short_conv_backward" in kernel]
-    assert backward and any("short_conv" in kernel for kernel in set(launched) - set(backward)), launched
+    for record in found:
+        launched = [k["kernel"] for k in record["kernels"]]
+        backward = [kernel for kernel in launched if "short_conv_backward" in kernel]
+        assert backward and any("short_conv" in kernel for kernel in set(launched) - set(backward)), launched
 
 
 @pytest.mark.parametrize("walk", ["diagonal scan", "rwkv4"])
