@@ -45,90 +45,156 @@ finally:
 
 ## Rollout servers
 
-`dew.inference.RolloutServer` is the interface for a server that samples continuations of token prompts under a versioned policy. `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw` with the sampled IDs, their behavior log-probabilities, the raw-policy log-probabilities when the backend has them, its `finish_reason` (`stop` where it terminated, `length` where its budget cut it), and the policy `version` the request was submitted under. A draw terminates on one of the `Sampling`'s EOS IDs or on the ID that completes one of its `stop` strings, and keeps that ID; otherwise its budget, or a criterion that truncates it such as `MaxNewTokens`, cut it. vLLM and SGLang match the stop strings on the text they decode and return the IDs through the completing one, as Dew's own `Server` does; vLLM also keeps a speculative block's IDs past it, so `OpenAIRolloutServer` takes the policy's tokenizer (`decode=`) and cuts the draw at the first ID whose text completes the string. `load(variables, version)` pushes new weights. Generation continues across a push, so a draw's version is that of the oldest weights that may have produced any of its tokens.
+A rollout server samples completions of token prompts and tracks which version of the policy it serves. All of them share one interface, `dew.inference.RolloutServer`:
 
-- `NativeRolloutServer(Server.from_task(objective.policy(params, sampling, Progress(version)), slots=..., capacity=...), version=version)` drives Dew's continuous-batching `Server` on a background thread. `load` copies the trainer's tree onto the served device in place (`Server.reload`) between two steps, casting floating leaves to the served precision, so you can train in float32 and serve in bfloat16; each version draws at the run's progress at its updates (`dew.nn.progress`), as the trainer's loss reads it. A server built from a task at the run's end (`Progress` left at `END`) is refused for a model that reads the run's progress, which would draw from another policy than the one it trains. Draws carry both raw and behavior likelihoods.
-- `OpenAIRolloutServer(OpenAICompletion(name, client, provider="vllm" or "sglang"), sampling, weights)` posts token-ID prompts to a vLLM or SGLang completions endpoint. Each request has the `Sampling` controls, a seed, `logprobs=0` and the field that makes the engine return the sampled IDs: `return_tokens_as_token_ids` for vLLM, which puts them in the logprob tokens, and `return_token_ids` for SGLang, which lists them on the choice. So the draw holds the IDs the engine sampled, and no text has to be retokenized.
+- `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`.
+- `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens.
 
-  The two engines report different distributions. vLLM reports raw model log-probabilities unless it runs with `--logprobs-mode processed_logprobs`, so for vLLM the server refuses a transforming `Sampling` (temperature other than one, top-k, top-p or min-p) unless you pass `processed_logprobs=True`. A filtering `Sampling` (top-k, top-p or min-p) also needs each draw's kept IDs, which only vLLM's token route returns, so `OpenAIRolloutServer` refuses one for vLLM.
+| Server | Runs on | Sampling it accepts | Raw log-probabilities |
+|---|---|---|---|
+| `NativeRolloutServer` | Dew's `Server`, in the training process | Any `Sampling` | Yes |
+| `OpenAIRolloutServer` with vLLM | The completions endpoint | Temperature 1 without filters. With `processed_logprobs=True`, any temperature without filters | No |
+| `OpenAIRolloutServer` with SGLang | The completions endpoint | Any temperature without filters | No |
+| `VLLMGenerateServer` | vLLM's token route | A top-k, with any temperature, top-p or min-p. No penalties or stop strings | No |
 
-  SGLang's `/v1/completions` reports `log_softmax(logits / temperature)` before its top-k, top-p and min-p filters and has no field for the filtered likelihood. So for SGLang the server accepts any temperature and refuses every filter. SGLang's native `/generate` does report the filtered likelihood under `return_sampling_mask` for a finite top-k, and a filtered policy would need that route. Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset, because it switches SGLang to raw log-probabilities. SGLang honors the seed only under `--enable-deterministic-inference`.
+"Filters" are top-k, top-p and min-p. A server refuses a `Sampling` whose likelihoods it could not report correctly. The engine servers also refuse a temperature of zero, which would give every sample in a group the same answer.
 
-  `routing=True` reads vLLM's per-choice `routed_experts` into each draw for routing replay; start vLLM with `--enable-return-routed-experts`. Remote draws have no raw likelihood.
-- `VLLMGenerateServer(base_url, sampling, weights, routing=False)` posts to vLLM's token route, `/inference/v1/generate`, which returns the ids the sampler kept for every drawn token (`sampling_mask`) beside the filtered likelihoods, so a top-k or top-p policy trains on its recorded support. Start vLLM with `--enable-scale-out` (or `--tokens-only`), `--return-sampling-mask`, `--logprobs-mode processed_logprobs`, and `--enable-return-routed-experts` for `routing=True`. vLLM builds the mask only under a finite top-k, so the server refuses a `Sampling` without one.
-- `SafetensorsReload(pretrained, directory, engines, engine)` publishes a policy version to every replica in `engines`, given as their root URLs. It writes the policy once with `Pretrained.save` in bfloat16, stages the files beside `directory` and moves each one in with `os.replace`, then runs the reload sequence on all replicas at once. Launch every replica on the same directory, written the first time by `SafetensorsReload.write`.
+### Dew's own server
 
-  For `engine="vllm"` (checked against v0.30.0) it calls `POST /pause?mode=wait`, which lets in-flight requests finish and schedules no new ones. Then it calls `POST /collective_rpc {"method": "reload_weights"}`, `POST /reset_prefix_cache`, `POST /update_weight_version {"new_version": "v"}` and `POST /resume`. These are vLLM development endpoints, enabled by `VLLM_SERVER_DEV_MODE=1`, so expose them only on a trusted network. vLLM reports a reset that did not happen as HTTP 200 with `{"success": false}`, so the push fails unless the reset answers `{"success": true}`. A push that fails after the pause leaves vLLM paused, so that no draw comes from weights the push may have half loaded; the next successful push resumes it. The push runs each of these steps on every replica before the next step, and a step that fails on any replica stops it there, so no replica resumes on weights another may not hold. `NCCLPush` runs the same steps around its own delivery.
+`NativeRolloutServer(Server.from_task(task, slots=..., capacity=...))` runs Dew's server on a background thread. New weights are copied into the served ones between two steps and cast to their precision, so you can train in float32 and serve in bfloat16.
 
-  For `engine="sglang"` it makes one call, `POST /update_weights_from_disk {"model_path": directory, "flush_cache": true, "abort_all_requests": false, "weight_version": "v"}`. SGLang starts the load once every in-flight request has finished, holds new requests until the load returns, and flushes the radix cache before answering. So in-flight draws finish on the old weights, and the push takes as long as the longest of them. A failed SGLang load answers 400 with `{"success": false}`. The push fails on a status other than 200 or a `success` that is not true, and SGLang then re-reads the same directory as its rollback. On either engine, a failed push leaves the server's `version` where it was.
+A model that changes over the run, through `dew.nn.progress`, needs to know how far the run is. Build its task with `objective.policy(params, sampling, Progress(version))` and pass `version=version`. A task built for the end of the run is refused.
 
-  `Publication(push, version=v0, stamp=gateway.stamp)` turns a push into a versioned publisher. Its `load(variables, v)` runs the push and then the stamp, and moves `version` to `v` only when both succeed. The stamp goes to a recording gateway (`Gateway.stamp` posts rllm-model-gateway's `/admin/weight_version`) only after every replica serves `v`. The gateway stamps each call with its version when the request arrives, so a stamp ahead of any replica would claim weights the call was not sampled from, while a stamp behind them only overstates the call's lag. Construction touches no gateway. The first read of `version` stamps `v0`, the launch version, and the rollout scheduler reads it before it submits its first draw, so a stamp an earlier run left behind never labels this run's calls. One lock orders that stamp against a load, so the gateway ends at the version the engines hold.
+### vLLM and SGLang
 
-  On a multi-process trainer every process calls the push. The pool gathers the tree to host memory (`collective_host`), process 0 writes and publishes, and all processes agree on the outcome, so a failed push raises on every process.
-- `NCCLPush(pretrained, engines, library)` publishes to vLLM replicas without going through the disk. It sends the tensors `Pretrained.save` would write (`Pretrained.export`) from one trainer GPU to each replica's GPUs by NCCL broadcast. The broadcast runs over a group the trainer opens with each replica on the first push. To open it, the trainer creates the NCCL unique ID, posts it to `/init_weight_transfer_engine` and joins the group through ctypes, so the trainer does not need torch. `library` is the engine's own `libnccl.so.2` (for a pip-installed vLLM, `<venv>/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2`), because NCCL refuses a peer of another version.
+`OpenAIRolloutServer(OpenAICompletion(name, client, provider="vllm"), sampling, weights)` sends token IDs to a completions endpoint and reads back the IDs the engine sampled, so no text is tokenized twice. `provider="sglang"` does the same for SGLang.
 
-  Launch vLLM with `--weight-transfer-config '{"backend": "nccl"}'` and `VLLM_SERVER_DEV_MODE=1` (checked against v0.30.0). A push pauses each replica with `mode=wait`, then runs `/start_weight_update`, `/update_weights` while it broadcasts, `/finish_weight_update`, a reset of the prefix cache that must answer success, and `/resume`. Every process of a multi-process trainer calls it. The pool gathers the policy to host memory leaf by leaf, as `SafetensorsReload` does. The process holding the mesh's first device then exports the policy and sends it from that device, with at most two `chunk`s (or two copies of its largest tensor) on the device at a time beside the trainer's state. `close` aborts the groups, because NCCL's destroy would wait for the engine's side, which the engine keeps open until it exits.
+- **vLLM** reports raw log-probabilities by default. To sample at another temperature, start it with `--logprobs-mode processed_logprobs` and pass `processed_logprobs=True`.
+- **SGLang** reports log-probabilities after the temperature. Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset, because it switches them to raw ones. It honors the seed only with `--enable-deterministic-inference`.
+- **Stop strings.** A `Sampling` with stop strings needs the policy's tokenizer, as `decode=`. The server uses it to cut each draw at the ID that completes the string.
+- **Mixture-of-experts models.** `routing=True` records the experts each token took, so training can replay them. Start vLLM with `--enable-return-routed-experts`.
 
-  On 4x RTX 3090 (PCIe 3.0, one host), with a three-process trainer on GPUs 0 to 2 and vLLM on GPU 3, a push of Qwen3-0.6B in bfloat16 (1.1 GiB) took 6.8 to 7.3 s (the gather 4.6 to 5.1 s, the export 1.2 s, the broadcast 0.9 s), and a `SafetensorsReload` took 8.7 to 9.8 s. After either one, the engine's prompt log-probabilities for the same weights were identical. Pushing the launch weights back reproduced the engine's first answers exactly, and a policy with its `down_proj` halved moved them by up to 8.5 nats.
-- `HarnessSource(harness, Gateway(url, sandbox_url=...))` in `dew.interop.harness` runs each sample as one trial of an agent harness: a command whose agent reaches the model through rllm-model-gateway at its own session's `/sessions/{session}/v1` (`dew.interop.gateway`), and whose calls the source reads back from the gateway's traces. `Harbor(harbor=..., model=..., trials=...)` in `dew.interop.harbor` runs a Harbor trial, and `examples/train_harbor.py` trains with it; `Command(argv, verify, workspace)` runs any agent CLI that reads `OPENAI_BASE_URL`, in a fresh working directory, and scores the directory it leaves with `verify`. Harbor bounds a trial's environment build, agent and verifier itself (`--agent-timeout`, `--verifier-timeout`, `--timeout-multiplier`), but nothing of its own bounds the whole trial; `trial_timeout=S` does, interrupting a trial still running after `S` seconds as a cancel does and resolving it `INFRA_ERROR`. A cancel or a deadline signals the trial's whole process group, SIGINT, then SIGTERM and SIGKILL a `grace` apart, while its output is open; output still open a `grace` after the SIGKILL is held by a process that left the group, which keeps running, and the trial stops reading it. A cancel stops the harness, not a model call the engine is still decoding for it: rllm-model-gateway (3b40c37) keeps a non-streaming call's upstream connection after its client goes (rllm-org/rllm#938), so that call runs on to its token budget. The gateway has no authentication, and the port that proxies model calls also serves every session's traces and its admin routes (`/admin/workers`, `/admin/weight_version`).
+`VLLMGenerateServer(base_url, sampling, weights, routing=False)` uses vLLM's token route, `/inference/v1/generate`, which also returns the tokens that passed the filters. A top-k or top-p policy then trains on the set it sampled from. Start vLLM with `--enable-scale-out` (or `--tokens-only`), `--return-sampling-mask` and `--logprobs-mode processed_logprobs`, and without speculative decoding.
 
-  Sandboxes run the policy's commands, so they must never reach that port. Keep `url` on an interface only the trainer can reach, and give the sandboxes a `sandbox_url` that is a reverse proxy forwarding only `POST /sessions/<session>/v1/chat/completions`. Then restrict the task's agent phase to that proxy with Harbor's `network_mode = "allowlist"` (`allowed_hosts`, or `--allow-agent-host`). Harbor's allowlist filters hosts and not paths, so the proxy is what keeps the admin and trace routes out of reach.
-- Dew does not start the gateway or its engines; it connects to the ones you run. Two steps keep the gateway from turning a busy engine into failed trials. First, warm each engine before the gateway takes traffic, by sending one short chat request of each shape you will serve (with and without tools) straight to the engine. SGLang 0.5.20 spent 108 s compiling on its first chat request on an L4, and during that time its `/health` did not answer.
+### Sending weights to an engine
 
-  Second, rllm-model-gateway (3b40c37) marks a worker dead after 3 failed health probes of 5 s each, and while no worker is healthy it answers every call with a plain-text 500 and records nothing. Only the probe interval can be configured, so set `health_check_interval` to make 3 × interval longer than the longest stall you expect. Sixty seconds covers the 108 s compile. `HarnessSource` checks the gateway before its first submission (`Gateway.ready`). It waits up to `ready_timeout` seconds for `/health/workers` to report a healthy worker and for `GET /v1/models` to answer through the gateway. A worker that goes dead later in the run shows up as `INFRA_ERROR` sessions, which the scheduler retries. A gateway config for one engine on the trainer host:
+| Publisher | Engines | How the weights travel |
+|---|---|---|
+| `SafetensorsReload(pretrained, directory, engines, engine)` | vLLM, SGLang | As files in a directory every replica reads |
+| `NCCLPush(pretrained, engines, library)` | vLLM | From one trainer GPU to the replicas' GPUs, over NCCL |
 
-  ```yaml
-  host: 127.0.0.1            # only Dew reaches it; sandboxes go through a path-restricted proxy
-  port: 9090
-  store_worker: memory
-  sync_traces: true          # traces are stored before the reply, so a finished harness has all of them
-  health_check_interval: 60  # 3 failed probes = 3 minutes: longer than a first-request compile
-  workers:
-    - url: http://127.0.0.1:8011/v1
-      model_name: Qwen/Qwen3-0.6B
-  ```
+`engines` lists the replicas' root URLs. A push updates every replica or fails, and a failed push leaves the server's `version` unchanged. On a trainer with several processes, every process calls the push, the weights are gathered in host memory, one process sends them, and a failure raises on all.
 
-`OpenAICompletion` accepts token-id rows as prompts, and its `Completion` records per-choice `tokens` and `log_probs` when the engine reports them.
+Pushing Qwen3-0.6B in bfloat16 (1.1 GiB) from three RTX 3090s to a fourth took about 7 s with `NCCLPush` and about 9 s with `SafetensorsReload`.
+
+**`SafetensorsReload`.** Write the directory once with `SafetensorsReload.write`, then start every replica on it.
+
+- For vLLM, set `VLLM_SERVER_DEV_MODE=1`. It turns on development endpoints that can change the server, so expose them only on a trusted network. A push waits for running requests, reloads the weights, clears the prefix cache and resumes. If a push fails partway, vLLM stays paused until the next one succeeds, so nothing samples from half-loaded weights.
+- For SGLang, a push is one call to `/update_weights_from_disk`. SGLang finishes the running requests first and holds new ones, so the push takes as long as the longest of them.
+
+**`NCCLPush`.** Start vLLM with `--weight-transfer-config '{"backend": "nccl"}'` and `VLLM_SERVER_DEV_MODE=1`. `library` is the engine's own `libnccl.so.2`, because NCCL refuses a peer of another version. For a vLLM installed with pip it is `<venv>/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2`. The trainer does not need torch.
+
+Both were checked with vLLM 0.30.0.
+
+### Agent harnesses
+
+`HarnessSource(harness, Gateway(url, sandbox_url=...))` in `dew.interop.harness` runs each sample as one trial of an agent harness. The agent calls the model through [rllm-model-gateway](https://github.com/rllm-org/rllm), which records the calls, and Dew trains on the recorded tokens.
+
+- `Harbor(harbor=..., model=..., trials=...)` in `dew.interop.harbor` runs a Harbor trial.
+- `Command(argv, verify, workspace)` runs any agent program that reads `OPENAI_BASE_URL`, in a fresh directory, and scores what it leaves there with `verify`.
+
+Set `trial_timeout=S` to bound a whole trial, since Harbor bounds only its parts. A trial that runs out of time is stopped with its processes and retried. A model call already running in the engine continues to its token budget.
+
+> **Keep sandboxes away from the gateway.** The gateway has no authentication, and one port serves the model, every session's traces and its admin routes. Bind `url` to an interface only the trainer can reach. Give the sandboxes a `sandbox_url`: a reverse proxy that forwards only `POST /sessions/<session>/v1/chat/completions`. Then restrict the agent to that proxy with Harbor's `network_mode = "allowlist"`. The allowlist filters hosts and not paths, so the proxy is what hides the other routes.
+
+Dew does not start the gateway or the engines. Two steps keep a slow first request from failing trials:
+
+1. Before the gateway takes traffic, send each engine one short chat request of every kind you will serve, with and without tools. The first request can compile for a long time: SGLang took 108 s on an L4, and did not answer health checks meanwhile.
+2. Raise the gateway's `health_check_interval`. It drops a worker after three failed checks and then answers every call with an error, so make three intervals longer than the longest stall you expect.
+
+`HarnessSource` waits up to `ready_timeout` seconds for a healthy worker before its first trial. A gateway configuration for one engine on the trainer's host:
+
+```yaml
+host: 127.0.0.1            # only Dew reaches it; sandboxes go through the proxy
+port: 9090
+store_worker: memory
+sync_traces: true          # traces are stored before the reply, so a finished trial has all of them
+health_check_interval: 60  # three failed checks take three minutes
+workers:
+  - url: http://127.0.0.1:8011/v1
+    model_name: Qwen/Qwen3-0.6B
+```
+
+Each model call must carry the policy version it used. `Publication(push, version=v0, stamp=gateway.stamp)` wraps a push so the gateway's version moves only after every replica serves the new weights.
 
 ## Rollout scheduler
 
-`RolloutScheduler(acquisition, tasks=..., groups=G)` is the trainer's `Rollout` over token sessions, however they are drawn. `Synchronous(collector)` draws each call's sessions at the call from the variables the step trains: `RolloutScheduler.sampled` and `RolloutScheduler.episodes` build it over `PolicyCollector` and `EpisodeCollector`, every process of the trainer's mesh enters the draw, a failed sample abandons its group, and `old_log_probs` are the raw likelihoods the collector drew, which are the proximal policy's. `Asynchronous(source, weights, objective, width=W, rows=N, max_lag=1, ahead=1, sync_every=1, max_attempts=3)` keeps rollouts from any `SessionSource` in flight ahead of the trainer, as the rest of this section describes. Train on `scheduler.tasks(dataset)` with `Trainer(..., advanced=TrainerAdvanced(rollout=scheduler))`. `tasks` turns a batch into `Task`s; `task_ids` reads integer `task_id` rows, and `prompt_tasks` reads prompt rows.
+`RolloutScheduler(acquisition, tasks=..., groups=G)` turns rollouts into training batches. `Asynchronous(source, weights, objective, width=W, rows=N, ...)` keeps rollouts running ahead of the trainer. `RolloutScheduler.sampled` and `RolloutScheduler.episodes` build the synchronous kind instead, which samples from the weights each step trains.
 
-The wrapped stream registers each batch as the trainer's prefetch reads it. When the trainer gives the scheduler batch `i`, the scheduler submits batches `i + 1` through `i + ahead` under the version `weights` serves at that moment. Batch `i` itself was submitted `ahead` calls earlier and has been running since. The scheduler reads nothing beyond the trainer's prefetch, so the checkpointed data position is still the trainer's. A resumed run re-reads and resubmits whatever was in flight, and reopening the stream cancels the rollouts the old stream left running.
+Train on `scheduler.tasks(dataset)`, which lets the scheduler see each batch before the trainer reaches it. `tasks=prompt_tasks` reads prompt rows and `tasks=task_ids` reads rows of integer `task_id`.
 
-Each task becomes one group of `G` rollouts. The scheduler relabels every admitted rollout with its own group ID, sample index and attempt, so a resubmitted sample rejoins its group. The scheduler admits rollouts as follows:
+| `Asynchronous` argument | Default | Meaning |
+|---|---|---|
+| `width`, `rows` | required | The batch's shape, `rows` rows of `width` tokens. |
+| `ahead` | `1` | Batches submitted before the trainer needs them. |
+| `max_lag` | `1` | The most updates a rollout's oldest call may be behind. |
+| `sync_every` | `1` | Updates between weight pushes. |
+| `max_attempts` | `3` | Failed attempts before a sample's group is given up. |
 
-- `COMPLETED` and `AGENT_ERROR` rollouts are admitted with their verifier reward.
-- `TRUNCATED` rollouts complete their group and train as `truncation` says (`"mask"` by default: no loss, no baseline; see [Sessions and packed rows](../concepts/post_training.md#sessions-and-packed-rows)). Under `"score"`, a truncation that arrives without a reward is submitted again as a failed attempt: its verifier never ran, which is an infrastructure failure, not an outcome of the policy.
-- `INFRA_ERROR` and `CANCELLED` rollouts are never scored. The sample is submitted again under the served weights, up to `max_attempts` failures per sample, after which its group is abandoned.
-- A rollout whose oldest call is more than `max_lag` updates behind is discarded and submitted again. A rollout still running whose submission is already past that bound is cancelled without waiting for it.
+A first submission can be `ahead + sync_every - 1` updates old, so `max_lag` must be at least that.
 
-The scheduler keeps no clock of its own. A deadline belongs to the operation that can stop when it passes: the remote rollout servers bound each request, a sandboxed environment (`SubprocessEnvironment`) its `wall_seconds`, and `HarnessSource(..., trial_timeout=S)` each harness trial. A rollout that runs out of time there comes back as `INFRA_ERROR`, and the scheduler retries it. A reward's program past its sandbox's wall clock is a `TIMEOUT` verdict that the reward scores, not a failure.
+### Which rollouts train
 
-If a source raises instead of returning a status, Dew cancels the batch's work and the exception propagates. Two settings cut the long tail without changing the batch shape. `oversample=K` runs `G + K` samples per group and admits the first `G` to finish, and `admit=M` admits the first `M` groups of a batch to complete and cancels the rest. Both select by completion time, which favors short rollouts. A rollout that is running when a push arrives keeps running. Its later calls have the new version, and its staleness is that of its oldest call.
+Each task becomes a group of `G` rollouts. What happens to a rollout depends on how it ended:
 
-The scheduler pushes weights through `weights.load(params, updates)` whenever the served version falls `sync_every` updates behind, so a first submission is at most `ahead + sync_every - 1` updates stale. Construction refuses a `max_lag` below that. A push that does not move the served version is tried once more, and then the scheduler raises.
+| Status | What the scheduler does |
+|---|---|
+| `COMPLETED`, `AGENT_ERROR` | Trains on it with its reward. |
+| `TRUNCATED` | Follows `truncation`: `"mask"`, the default, leaves it out of the loss and the group's average ([Sessions and packed rows](../concepts/post_training.md#sessions-and-packed-rows)). With `"score"`, one without a reward is tried again. |
+| `INFRA_ERROR`, `CANCELLED` | Tries it again with the current weights, up to `max_attempts` times. |
+| Older than `max_lag` updates | Drops it and tries again. |
 
-`pack(sessions, W, rows=N)` packs the admitted groups into fixed `[N, W]` rows with per-rollout advantages. A session whose calls do not extend each other packs as one chain per call, so a complete group is admitted only if its chains fit in `N` rows beside the groups admitted before it. Otherwise the group is cut, counted in the record, and the batch trains without it. Size `N` for the chains a group can split into, because a group that cannot fit its chains in `N` rows on its own raises, whatever order the groups finish in.
+Two options avoid waiting for the slowest rollouts. `oversample=K` runs `G + K` samples and keeps the first `G` to finish, and `admit=M` keeps the first `M` groups of a batch. Both favor short rollouts.
 
-Asynchronously, `old_log_probs` is rescored under the trainer's current weights, which serve as the proximal policy ([AReaL](https://arxiv.org/abs/2505.24298)). `behavior_log_probs` keeps what the engine reported, and `GRPOObjective(behavior_importance=...)`, a TIS cap or an IcePop band, weights each token by proximal over behavior. Any schedule that allows lag needs this correction.
+Set `rows` for the most rows your groups can need. When an agent rewrites its history between calls, each call takes space for its whole context. A group that does not fit beside the others is left out and counted in the log, and one that could never fit raises.
 
-`log` receives a `SchedulerRecord` per call. It has the oldest admitted version and lag, admitted groups, resubmissions by cause, cancellations, abandoned and cut groups, seconds waited, and `session_metrics` over the admitted rollouts and their packed batch, with each rollout's latency from submission to finish.
+### Correcting for older policies
 
-A multi-process trainer runs one scheduler per process. Each scheduler has its own source over the task rows its process's data stream reads, and each packs its own `N` rows. The step's batch is every process's rows together, sharded as the trainer shards any batch, so no rollout crosses a process. The processes synchronize at the weight push, which every process calls and one process sends, and at the proximal rescoring, which runs once over the pool's batch. An admission that fails on one process raises on every process at that point, so the others are not left waiting in the rescoring.
+Rollouts come from weights that are an update or more old. The scheduler scores their tokens again under the current weights and stores the result as `old_log_probs`, as [AReaL](https://arxiv.org/abs/2505.24298) does, and `behavior_log_probs` keeps what the engine reported. Set `GRPOObjective(behavior_importance=...)`, a cap or a band, to weight each token by the ratio of the two.
 
-On 4x RTX 3090 (PCIe 3.0, one host), three trainer processes on GPUs 0 to 2 trained Qwen3-0.6B with GRPO from rollouts that vLLM drew on GPU 3, one task batch ahead (`max_lag=1`). After the first update no process waited more than 0.03 s for its rollouts, and eight updates took 161 s with `NCCLPush` and 229 s with `SafetensorsReload`.
+### Timeouts, logs and several processes
 
-Two sources run on a `RolloutServer`. `PromptSource(server, reward, decode=..., max_new_tokens=R)` draws one completion per sample and scores its decoded text on a thread pool as the draw finishes. A draw that ends on its budget is `TRUNCATED`. A draw the server cancelled, and an `InfrastructureError` or `OSError` from the draw or the reward, such as an unreachable engine or a container the reward could not start, is `INFRA_ERROR`. A non-finite reward or likelihood, or any other error of the draw, the decode or the reward, fails the rollout's future, and the scheduler raises it. The remote rollout servers raise `InfrastructureError` when the engine cannot be reached, times out, or answers 5xx or 429. `InfrastructureError` (`dew.inference`) is also how a reward, verifier or environment reports a failure of its own external boundary that is not an `OSError`: `requests` and `urllib` errors are `OSError`s, but an httpx or SDK transport error is not, so raise `InfrastructureError` from it.
+The scheduler has no timeout of its own. Set one where the work runs: the engine servers bound each request, `SubprocessEnvironment` has `wall_seconds`, and `HarnessSource` has `trial_timeout`. A rollout that times out there is tried again. A checked program that runs too long is a failed answer, which the reward scores.
 
-`EnvironmentSource(server, environment, verifier, max_prompt_tokens=P, max_new_tokens=R, max_turns=T, workers=N)` runs the in-process `Environment` protocol of [tool episodes](../concepts/post_training.md#tool-episodes), one session per sample on a worker thread. Each turn submits the observation's context to the server, so turns from different sessions share the engine's batch and do not wait for each other in a lock-step cohort. Each call keeps the version it was submitted under. An environment that reports `ERROR`, a draw the server cancelled, and an `InfrastructureError` or `OSError` from the draw, the environment or the verifier (an unreachable engine, a lost connection, `SubprocessEnvironment` past its wall clock or with a dead worker, `ContainerRunner` with a runtime that starts no container or stalls removing one) are infrastructure failures, while context, token and turn limits truncate the session. Any other error, such as a non-finite reward or an environment that returns no `Observation`, is broken code: it fails the rollout's future, and the scheduler raises it. An action carries the draw's raw likelihoods when the server reports them and `None` when it does not, as vLLM and SGLang do not; the session trains on its behavior likelihoods either way. `environment(task, identity)` enters each session's environment and `verifier(task, episode)` returns its reward, and both read the `Task`'s own payload. `cancel` stops a session at its next turn, including in the middle of a draw, and releases its environment.
+`log` receives a `SchedulerRecord` at each step, with the lag, the groups kept and dropped, the retries by cause, the seconds the trainer waited and the rollouts' own metrics.
+
+After a restart, the data position is the trainer's, and rollouts that were running are submitted again.
+
+A trainer with several processes runs one scheduler in each, over that process's share of the tasks. They meet at the weight push and the rescoring, and a failure in one raises in all.
+
+On four RTX 3090s, three training Qwen3-0.6B and one running vLLM with `max_lag=1`, the trainer never waited more than 0.03 s for rollouts after its first update. Eight updates took 161 s with `NCCLPush` and 229 s with `SafetensorsReload`.
+
+### Single completions and environments
+
+`PromptSource(server, reward, decode=..., max_new_tokens=R)` samples one completion for each sample and scores its text on a thread pool. A completion that uses up its budget is `TRUNCATED`.
+
+`EnvironmentSource(server, environment, verifier, max_prompt_tokens=P, max_new_tokens=R, max_turns=T, workers=N)` runs the environments of [tool episodes](../concepts/post_training.md#tool-episodes), one session a sample on a thread of its own, so a slow tool does not hold up the others. `environment(task, identity)` opens a session's environment and `verifier(task, episode)` returns its reward. A context, token or turn limit makes the session `TRUNCATED`.
+
+Both sources tell infrastructure failures from bugs:
+
+- An unreachable engine, a lost connection, a container that does not start or an environment that reports `ERROR` is an `INFRA_ERROR`, and the sample is tried again.
+- Anything else, such as a reward that is not finite or an exception in your code, stops the run.
+
+Your reward, verifier or environment signals the first kind by raising an `OSError`, as `requests` and `urllib` do, or `dew.inference.InfrastructureError`. The errors of `httpx` and many SDKs are not `OSError`s, so catch them and raise `InfrastructureError`.
 
 ## Sandbox fleet and verifiable rewards
 
-`dew.rl.sandbox` has the program runners. A `Program` is a set of files written into a fresh temporary directory, an argv run there without a shell, and its stdin. `SandboxFleet(runner, limits=SandboxLimits(...), workers=N)` runs programs on `N` threads, each program in its own process, and returns an `Outcome` per program with its `Verdict` (`COMPLETED`, `FAILED`, `TIMEOUT`, `CRASHED` or `OUTPUT_LIMIT`), exit code, captured output and seconds. A failed program returns an `Outcome` like any other.
+`SandboxFleet(runner, limits=SandboxLimits(...), workers=N)` in `dew.rl.sandbox` runs programs on `N` threads, each in a process of its own. A `Program` is a set of files, a command and its stdin. Each run returns an `Outcome` with the exit code, the output, the seconds it took and a `Verdict`: `COMPLETED`, `FAILED`, `TIMEOUT`, `CRASHED` or `OUTPUT_LIMIT`.
 
-- `ProcessRunner` starts the program through the `SubprocessEnvironment` launcher: RLIMIT_CPU, RLIMIT_AS, no core dumps, its own session, SIGKILL on parent death and a minimal environment. The process group is killed at the wall deadline, on excess output, and after exit. It keeps your user, filesystem and network, so a program can read and reach whatever you can.
-- `ContainerRunner(image, runtime="docker")` runs each program in a fresh container with no network, a read-only root, the job directory mounted read-only at `/work`, all capabilities dropped, `no-new-privileges`, an unprivileged user, and memory, CPU-share, process-count and CPU-time limits. The container is killed by name at the deadline. Use this runner for untrusted code.
+| Runner | Isolation | Use it for |
+|---|---|---|
+| `ProcessRunner` | Limits on CPU time, memory, wall time and output. The program keeps your user, files and network. | Code you trust |
+| `ContainerRunner(image, runtime="docker")` | A new container with no network, a read-only root, no capabilities, an unprivileged user, and limits on memory, CPU and processes. | Code a model wrote |
 
 A reward is a `Reward` callable, `(completion, record) -> float`, that the recipe supplies, and it works with both `RolloutScheduler.sampled` and `PromptSource`. `examples/train_rlvr.py` defines `CodeReward(fleet)`, which extracts the last fenced `python` block from a completion and runs it once per test case. The record's ground truth is a JSON list of `{"stdin", "stdout"}` cases, and the reward is the fraction of cases whose stdout matches line by line (`outputs_match`), or all-or-nothing with `all_or_nothing=True`.
 
