@@ -72,7 +72,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
-from dew.nn.sharding import explicit_spec, holds_sum, resharded_as, spec_partitions, summed_to
+from dew.nn.sharding import explicit_spec, holds_partial, holds_sum, resharded_as, spec_partitions, summed_to
 
 __all__ = [
     "EXACT_FLOAT32",
@@ -951,12 +951,14 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     Explicit axes split on both sides, `contracted_alike`'s, row 19758). The kernel's cotangent is JAX's
     transpose of the product for it (`lax._dot_general_transpose_rhs`), its contraction bound as
     `positions_dot_p`, placed where the kernel is (a tensor mesh's columns or features kept, rows 19736,
-    19758); positions an Explicit axis splits are each device's own
-    blocks, summed over the devices (`shard_map`, `psum`). Chosen by the platform a program lowers for, an
-    accelerator's the plain product, its program a `dot_general` to every reader of it (flops, the fuser,
+    19758); positions an Explicit axis splits are each device's own blocks, summed over the devices
+    (`shard_map`, `psum`), but over an axis the kernel is `reduced` on (a gathered weight's,
+    `Loop(gathered='sharded')`): there each device's sum is left its partial, typed `unreduced` as JAX types
+    a reduced operand's cotangent, which the gather's transpose sums (row 19781). Chosen by the platform a
+    program lowers for, an accelerator's the plain product, its program a `dot_general` to every reader of it (flops, the fuser,
     GEMM routing): the CPU's choice stages the transpose's one equation there, its blocks traced by a CPU's
     lowering alone (row 19737; row 19735: a context of no tokens). None where the product is no such
-    kernel's: another contraction, a parameter on the left, an operand holding a sum still to take."""
+    kernel's: another contraction, a parameter on the left, an operand of partial sums (`holds_partial`)."""
     if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
@@ -964,7 +966,7 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     lhs, rhs = operands
     keywords = product.keywords if isinstance(product, functools.partial) else {}
     numbers = keywords.get("dimension_numbers")
-    if numbers is None or holds_sum(lhs) or holds_sum(rhs):
+    if numbers is None or holds_partial(lhs) or holds_partial(rhs):
         return None
     written = functools.partial(product, preferred_element_type=preferred_element_type)
     # The kernel cotangent's parameters as JAX's dot wrapper canonicalizes the product's at its call: a named
@@ -982,8 +984,7 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     laid = [*rhs_batch, *columns, *np.take(against, np.argsort(contracted))]
     restored = tuple(int(axis) for axis in np.argsort(laid))
     placed = explicit_placement(jax.typeof(rhs))
-    landed = None if placed is None else jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
-        *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid)))
+    whole = frozenset() if placed is None else placed.spec.reduced
     # The mesh axes an Explicit placement splits the positions over, in the mesh's order, and the batches' and
     # positions' placement the output's cotangent is read at: the input's.
     split = explicit_placement(jax.typeof(lhs))
@@ -993,6 +994,12 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
         over = {name for position in positions for name in mesh_axes(entries[position])}
         mesh, across = split.mesh, tuple(axis for axis in split.mesh.axis_names if axis in over)
         read = tuple(entries[axis] for axis in (*lhs_batch, *positions))
+    # The axes the kernel is reduced on that split the positions: each device's sum over its own is left a
+    # partial (`unreduced`), the others summed.
+    partial = frozenset(axis for axis in across if axis in whole)
+    summing = tuple(axis for axis in across if axis not in whole)
+    landed = None if placed is None else jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+        *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid), unreduced=partial))
 
     def aligned(cotangent: jax.Array) -> jax.Array:
         """The output's cotangent placed as the input places its batches and positions, its columns on the
@@ -1016,10 +1023,19 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
             if mesh is None or not across:
                 part = local(cotangent, lhs, landed)
             else:
-                specs = tuple(kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)
-                              for x in (cotangent, lhs))
-                part = jax.shard_map(lambda cotangent, lhs: jax.lax.psum(local(cotangent, lhs, None), across),
-                                     mesh=mesh, in_specs=specs, out_specs=jax.sharding.PartitionSpec(),
+                # Each operand's placement over the mapped axes, the sums it carries over them alone: a sum
+                # over another axis is no mapped axis's, which the map refuses.
+                specs = tuple(
+                    (kept := kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)).update(
+                        reduced=kept.reduced & set(across), unreduced=kept.unreduced & set(across))
+                    for x in (cotangent, lhs))
+
+                def summed(cotangent, lhs):
+                    part = local(cotangent, lhs, None)
+                    return jax.lax.psum(part, summing) if summing else part
+
+                part = jax.shard_map(summed, mesh=mesh, in_specs=specs,
+                                     out_specs=jax.sharding.PartitionSpec(unreduced=partial),
                                      axis_names=frozenset(across), check_vma=False)(cotangent, lhs)
                 part = part if landed is None else jax.sharding.reshard(part, landed)
         return summed_to(jnp.transpose(part, restored).astype(rhs.dtype), rhs)
