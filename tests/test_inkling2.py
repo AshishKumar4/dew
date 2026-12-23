@@ -204,9 +204,9 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
     columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
     holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
     release exported byte for byte; its logits the dense load's against float64 truth; scales of other
-    blocks than its codes refused. A release spelling its decoder `llm.*` (the wrapper reads both), or
-    storing both spellings together, loads and exports packed alike under its own names, each bank bound
-    once."""
+    blocks than its codes refused. Beside a vision tower (a media wrapper, which reads its decoder spelled
+    either way), a release spelling its decoder `llm.*`, or storing both spellings together, loads and
+    exports packed alike under its own names, each bank bound once."""
     import ml_dtypes
     from flax.traverse_util import flatten_dict
 
@@ -266,13 +266,22 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
 
 
 def _nvfp4_release(tmp_path, tensors):
-    """inkling2-tiny-nvfp4's config over `tensors`, saved in `tmp_path`."""
+    """inkling2-tiny-nvfp4's decoder as `tensors` hold it beside inkling2-vision-tiny's tower (the same
+    decoder's), one release, saved in `tmp_path`: a media wrapper, whose decoder its load reads spelled
+    `model.llm.*` or `llm.*`."""
     from safetensors.numpy import save_file
 
-    directory = tmp_path / 'inkling2-tiny-nvfp4'
+    from dew.interop.sources import load_shards
+
+    vision = FIXTURES / 'inkling2-vision-tiny'
+    quantization = json.loads((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())
+    config = {**json.loads((vision / 'config.json').read_text()),
+              'quantization_config': quantization['quantization_config']}
+    tower = {name: tensor for name, tensor in load_shards(vision).items() if name.startswith('model.visual.')}
+    directory = tmp_path / 'inkling2-vision-tiny-nvfp4'
     directory.mkdir()
-    (directory / 'config.json').write_text((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())
-    save_file({name: np.asarray(tensor) for name, tensor in tensors.items()},
+    (directory / 'config.json').write_text(json.dumps(config))
+    save_file({name: np.asarray(tensor) for name, tensor in {**tensors, **tower}.items()},
               str(directory / 'model.safetensors'))
     return directory
 
