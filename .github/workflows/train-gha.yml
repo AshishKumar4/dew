@@ -728,9 +728,9 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew-programs
-          key: compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-${{ inputs.sha }}
+          key: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}
           restore-keys: |
-            compiled-${{ steps.runner-class.outputs.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-
+            compiled-${{ steps.runner-class.outputs.class }}-
       # A shard with none laid compiles its own, only slower: what a failure half wrote is removed, and it is said.
       - name: Lay the kept programs where the shard's tests read them
         shell: bash

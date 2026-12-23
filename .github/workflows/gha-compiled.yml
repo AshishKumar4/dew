@@ -56,17 +56,14 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: |
-            tools/armada/compiled.py
-            uv.lock
-            locks/cpu.txt
+          sparse-checkout: tools/armada/compiled.py
           sparse-checkout-cone-mode: false
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew-programs
-          key: &kept compiled-${{ matrix.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-${{ github.sha }}
+          key: &kept compiled-${{ matrix.class }}-${{ github.sha }}
           restore-keys: |
-            compiled-${{ matrix.class }}-${{ hashFiles('uv.lock', 'locks/cpu.txt') }}-
+            compiled-${{ matrix.class }}-
       - uses: actions/download-artifact@v4
         with:
           run-id: ${{ needs.find.outputs.run }}
@@ -77,9 +74,11 @@ jobs:
         shell: bash
         run: python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
         env:
-          # A class's programs plain, a twelfth of it as GitHub compresses them: the six classes share the
-          # repository's 10 GB with the environments and fixtures, 7 GB, that every shard starts from.
-          KEPT_BYTES: "4000000000"
+          # A class's programs plain, about a tenth of it as GitHub compresses them: six full classes are 4.4 GB of
+          # the repository's 10.7, beside the 5.3 of environments and fixtures every shard starts from. A class's
+          # programs are worth keeping for weeks: a third of a train's shard time is on tests its CPU class last
+          # ran three trains ago or less, two thirds within ten and four fifths within thirty.
+          KEPT_BYTES: "7000000000"
       # A later landing's programs stay the newest: an older landing's job, run again, adds none after them.
       - id: order
         env: &asking

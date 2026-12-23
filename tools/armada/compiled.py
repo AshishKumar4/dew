@@ -5,8 +5,9 @@ CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kep
 it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
 Once its commit is main, gha-compiled.yml finds the run that tested it (`tested`) and joins them to the
 class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
-that changed, or another jaxlib, flag or CPU, is another key, and what no shard reads any more is the first
-to leave when a class outgrows its size.
+that changed, or another jaxlib, flag or CPU, is another key, so no lock names the caches (a third of its
+changes left JAX as it was), and what no shard reads any more is the first to leave when a class outgrows
+its size.
 
 JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
 program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
@@ -161,7 +162,7 @@ def left(run: int) -> list[str]:
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
-    """The caches `ref` keeps for `cpu_class`, under any lock, by where commit `landed` stands to the landing
+    """The caches `ref` keeps for `cpu_class`, by where commit `landed` stands to the landing
     each is of: "ahead" of it, "behind" it, "identical". Asked where it is acted on: a job run again keeps
     what the jobs before it answered, however many commits have landed since (row 19605)."""
     stands: dict[str, list[int]] = {"ahead": [], "behind": [], "identical": [], "diverged": []}
