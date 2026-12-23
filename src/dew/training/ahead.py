@@ -74,7 +74,7 @@ from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
-from dew._stated import Unestablished, traceback_frames
+from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import options
 from dew.nn.kernels.generation import (
@@ -208,23 +208,6 @@ def topology_memory(serialized: bytes) -> int | None:
         message = found[0]
     stated = assembled.proto_fields(message).get(14, [])
     return stated[0] if len(stated) == 1 and isinstance(stated[0], int) and stated[0] > 0 else None
-
-
-@dataclasses.dataclass(frozen=True)
-class HeldTraceback:
-    """A traceback a program's trees hold, as its file holds it: its frames as text. A checkified program's
-    error tree holds each check's (`jax.experimental.checkify`'s `FailedCheckError.traceback_info`), which
-    no pickle holds as JAX holds it; its check's message is its own, so a loaded program's failed check
-    says what the kept one's would."""
-
-    frames: tuple[str, ...]
-
-    def __str__(self) -> str:
-        return "\n".join(self.frames)
-
-    def as_python_traceback(self) -> None:
-        """No Python traceback, which a failed check's error is raised with (checkify's `check_impl`): its
-        frames are text, which no live frame stands behind; the error says its check's message alone."""
 
 
 def _held_traceback(traceback: Traceback) -> tuple[type[HeldTraceback], tuple[tuple[str, ...]]]:

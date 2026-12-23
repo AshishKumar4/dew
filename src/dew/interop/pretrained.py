@@ -39,7 +39,7 @@ from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, qu
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
-from dew.interop.drawn import extension_drawn, initialized
+from dew.interop.drawn import declared, extension_drawn
 from dew.interop.generation_config import (
     audit_masked,
     eos_ids,
@@ -675,8 +675,8 @@ class Pretrained(decoders.ReleaseRecord):
 
         variables = unpacked(self.model, self.variables)
         held = {("params", *path) for path in flatten_dict(dict(thaw(variables).get("params", {})))}
-        declared = thaw(jax.eval_shape(functools.partial(initialized, model), jax.random.key(0)))
-        named = {("params", *path) for path in flatten_dict(dict(declared.get("params", {})))}
+        initial = thaw(declared(model))
+        named = {("params", *path) for path in flatten_dict(dict(initial.get("params", {})))}
         if held - named:
             dropped = sorted("/".join(path[1:]) for path in held - named)
             raise ValueError(f"this {type(model).__name__} reads none of the source's {dropped[:6]}: a "
@@ -690,7 +690,7 @@ class Pretrained(decoders.ReleaseRecord):
         def drawn_beside(name: str) -> bool:
             return name in self.fresh or any(part.startswith(MERGE_PREFIX) for part in name.split("/"))
 
-        loaded, drawing = shapes(thaw(variables)), shapes(declared)
+        loaded, drawing = shapes(thaw(variables)), shapes(initial)
         reshaped = sorted(name for name, shape in drawing.items()
                           if name in loaded and loaded[name] != shape and drawn_beside(name))
         if reshaped:
@@ -699,7 +699,7 @@ class Pretrained(decoders.ReleaseRecord):
         # The source's config describing `model` in its place, each field it writes otherwise rewritten.
         config = rebased_config(self.config, self.model, model)
         constants = [{("constants", *path) for path in flatten_dict(dict(thaw(tree).get("constants", {})))}
-                     for tree in (declared, variables)]
+                     for tree in (initial, variables)]
         missing = (named - held) | (constants[0] - constants[1])
         if not missing:
             return replace(self, model=model, variables=variables, config=config).bound(model, variables)

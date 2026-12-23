@@ -843,6 +843,11 @@ fire==0.7.1 \
     # via
     #   -c locks/cpu.txt
     #   xprof
+flatbuffers==25.12.19 \
+    --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
+    # via
+    #   -c locks/cpu.txt
+    #   dewml (pyproject.toml)
 flax==0.12.10.post3 \
     --hash=sha256:02aced64dc91962888346e3a75532cb7093e6ca5941ecddcec524090d03096d9 \
     --hash=sha256:c4ac939d7977179e4a2976bb11c9f79ff772603837c24a8a2465982088e461cf

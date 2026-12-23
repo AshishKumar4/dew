@@ -20,6 +20,7 @@ each met. Then, in each, from outside the checkout so nothing of it is importabl
   of its shape;
 - a tiny language model trains two steps through `Trainer.fit` on token
   stores exported here, and its parameters stay finite;
+- a server draws from that model, its programs kept for a restart;
 - a real native Rime e-graph saturation and exact in-process HiGHS MILP solve
   succeeds and returns a positive optimal cost.
 
@@ -97,6 +98,16 @@ with dew.kernels.use(attention="xla"):
 assert int(state.step) == 2, int(state.step)
 assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(state.variables["params"]))
 print("trained", int(state.step), "steps")
+# A request served by what it trained, each program kept for a restart as JAX exports it.
+from pathlib import Path
+from dew.inference import Server, TextGeneration
+from dew.sampling import Sampling
+server = Server.from_task(TextGeneration(model, state.variables, sampling=Sampling(temperature=0)),
+                          slots=1, capacity=16)
+ticket = server.submit([1, 2, 3], 4, key=0)
+server.run()
+print("served", ticket.result().host().tokens.tolist())
+assert any(Path(jax.config.jax_compilation_cache_dir).glob("dew-program-*")), "no served program was kept"
 # A real native Rime e-graph saturation + exact in-process HiGHS MILP solve inside the installed wheel.
 import rime as _rime
 from dew._rime.algebra import TypedJobBuilder
@@ -186,8 +197,8 @@ def smoke(wheel: Path, resolution: str) -> None:
         run(python, "-m", "compileall", "-q", package, cwd=root)
         run(root / "env" / "bin" / "dew", "--help", cwd=root)
         run(python, "-c", TRAIN, root / "tokens", cwd=root)
-    print(f"{wheel.name}: installs with its requirements at their {resolution}, compiles, runs `dew --help` "
-          "and trains")
+    print(f"{wheel.name}: installs with its requirements at their {resolution}, compiles, runs `dew --help`, "
+          "trains and serves")
 
 
 def main() -> None:

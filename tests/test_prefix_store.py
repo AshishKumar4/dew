@@ -581,7 +581,8 @@ def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_a
         return stat(path, *args, **kwargs)
 
     def late() -> None:
-        while row.fetch is None:
+        # The look's end alone: a read may end once its row is seated.
+        while row.fetch is None and not told.is_set():
             time.sleep(1e-3)
         tell()
         told.set()

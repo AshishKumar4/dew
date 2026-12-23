@@ -87,6 +87,28 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, kind
 
 
 @pytest.mark.distributed
+def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
+    """A server over two processes started again over the cache its first run left: neither process traces one
+    of the programs both run, nor one the other ran on its own devices, and each draws what it drew. The
+    first compiles none either (a CPU pool's others key an executable by their own devices, which JAX's
+    cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process reads none, as
+    one that measures its launches, both trace each program they share, and draw the same."""
+    kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            # As a task loaded in a pool has it (`dew._cache.agree_cache_reads`).
+            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
+    first, again, measured = (
+        run_pool(mode, tmp_path / f"run{turn}", 2, timeout=300, script=WORKER, devices=2, fsdp_size=4,
+                 interleaved=True, environment=kept)
+        for turn, mode in enumerate(("pooled_server", "pooled_server", "measured_server")))
+    compiled = [report.pop("compiled") for report in again]
+    assert all(report["rewritten"] for report in (*first, *measured))
+    assert ([report.pop("rewritten") for report in again], compiled[0]) == ([0, 0], 0)
+    for run in (first, measured):
+        assert again == [{name: report[name] for name in again[0]} for report in run]
+
+
+@pytest.mark.distributed
 def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_path):
     """Arrays over a mesh of half of each of two processes' devices moved onto a mesh of the other half
     (`regions.moved`, a server's weights and rows to its prefill mesh and back): where each process holds what

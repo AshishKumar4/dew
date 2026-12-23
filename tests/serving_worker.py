@@ -6,6 +6,7 @@ invariants stay in the test that reads the file back.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import threading
@@ -82,12 +83,14 @@ def mode_pooled_server(args) -> dict:
     devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
     store serves the same rounds `again`; with `interleaved` it serves them again `reloaded`, with weights a
     trainer lays over two meshes, neither its own, one of them the processes' devices in reverse, and once it
-    `refused` weights the first process alone held. One process serves every prompt in both rounds."""
+    `refused` weights the first process alone held. One process serves every prompt in both rounds. Each says
+    how many programs it traced and `rewritten`, and how many it `compiled` that its cache held none of."""
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from serving_support import hybrid_task
 
+    from dew.algebra import records
     from dew.inference import Engine
     from dew.inference.loading import place
     from dew.inference.serving import Server
@@ -97,6 +100,8 @@ def mode_pooled_server(args) -> dict:
     from dew.nn.sharding import boxed
     from dew.training import Layout, MeshSpec
 
+    heard = collections.Counter()
+    jax.monitoring.register_event_listener(lambda event, **named: heard.update([event]))
     rank, processes = jax.process_index(), jax.process_count()
     if args.paged:
         bound = hybrid_task()
@@ -173,7 +178,9 @@ def mode_pooled_server(args) -> dict:
         engine = "takes it"
     except ValueError:
         engine = "refuses it"
-    return {"engine": engine, **found}
+    asked, hit = (heard[f"/jax/compilation_cache/{event}"] for event in (
+        "compile_requests_use_cache", "cache_hits"))
+    return {"engine": engine, "rewritten": len(records.passes()), "compiled": asked - hit, **found}
 
 
 class SlowService:
@@ -441,7 +448,20 @@ def mode_moved(args) -> dict:
     return found
 
 
-MODES = {"pooled_server": mode_pooled_server, "lone_store": mode_lone_store, "moved": mode_moved}
+def mode_measured_server(args) -> dict:
+    """`pooled_server`, the last process's run measuring the launches its traces make, as a tuning run's
+    first alone does (`tuning_run.tuned`): it keeps no program and reads none."""
+    import jax
+
+    from dew.nn.kernels import generation, tuning_evidence
+
+    last = jax.process_index() == jax.process_count() - 1
+    with tuning_evidence.measuring(generation.gpu_target("sm90") if last else None):
+        return mode_pooled_server(args)
+
+
+MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
+         "lone_store": mode_lone_store, "moved": mode_moved}
 
 
 if __name__ == "__main__":

@@ -1096,13 +1096,10 @@ def _abstract_variables(recorded: _Recorded) -> Mapping[str, object]:
 
 
 def _traced(decoder: CausalTransformer) -> Mapping[str, object]:
-    """The variables `decoder` initializes, abstract: its draw (`drawn.initialized`) traced alone
-    (`jax.eval_shape`)."""
-    import jax
+    """The variables `decoder` initializes, abstract (`drawn.declared`)."""
+    from dew.interop.drawn import declared
 
-    from dew.interop.drawn import initialized
-
-    return jax.eval_shape(functools.partial(initialized, decoder), jax.random.key(0))
+    return declared(decoder)
 
 __all__ = [
     "CROSSING_UNWRITTEN",
