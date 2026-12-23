@@ -1363,18 +1363,22 @@ def decode_step(hooks: recurrence.Hooks, state: jax.Array, query: jax.Array, key
     """A decode token's `(output, state')` through the shared recurrence, its operands as
     `stepped_per_shard` takes them: the step kernel per shard where `decode_kernel` picks it, else the
     portable step (`recurrence.step_reference`) in the operands' own precision, which the compiler
-    partitions. The streams step in their one working dtype (bf16 queries and keys beside fp32 values in
-    fp32), the dtype the selector prices."""
-    work = jnp.result_type(query, key, value)
+    partitions. Streams of one dtype step in it; mixed streams in the step's working dtype, the value's and
+    the state's at least fp32 (`recurrence.step_reference`'s), the dtype the selector prices; the output in
+    the value's dtype either way."""
+    returned = value.dtype
+    mixed = len({query.dtype, key.dtype, value.dtype}) > 1
+    work = at_least_fp32(jnp.promote_types(value.dtype, state.dtype)) if mixed else value.dtype
     query, key, value = (x.astype(work) for x in (query, key, value))
     chosen = decode_kernel(state, groups=key.shape[1], fuses=False, io_dtype=work, hooks=hooks)
     if chosen in ('rime', 'step'):
-        return stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
-                                 skip=skip, kernel=chosen)
-    out, _, final = recurrence.step_reference(hooks, recurrence.Step(
-        state, query=query, key=key, value=value, log_decay=log_decay, beta=beta, active=active, rate=rate,
-        skip=skip))
-    return out, final
+        out, final = stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
+                                       skip=skip, kernel=chosen)
+    else:
+        out, _, final = recurrence.step_reference(hooks, recurrence.Step(
+            state, query=query, key=key, value=value, log_decay=log_decay, beta=beta, active=active,
+            rate=rate, skip=skip))
+    return out.astype(returned), final
 
 
 def decode_delta_rule(query, key, value, g, beta, state=None, *, starts=None):
