@@ -215,16 +215,18 @@ class PassReports:
 
     def beside(self, produced: Artifacts | None) -> tuple:
         """`produced`, an objective's own artifacts (its model's output, and its passes' where it reports
-        them, a `PassReports`), with each of these passes' loss statistics beside that pass's own artifacts,
-        matched by pass count: its model's output as it is, a pass it reports no artifacts of holding its
-        loss alone (a mixed distillation's losses a depth beside its student's own scores, row 19760)."""
+        them, a `PassReports`), with these passes' loss statistics beside its own passes' artifacts, by pass
+        count, over every count either reports, in order: its model's output as it is, a pass it reports no
+        artifacts of holding its loss alone, and one it reports no loss of its artifacts alone (a mixed
+        distillation's losses a depth beside its student's own scores, rows 19760, 19767)."""
         artifacts = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
         own = next((artifact for artifact in artifacts if isinstance(artifact, PassReports)), None)
-        held = {} if own is None else dict(zip(own.labels, (scored for _, scored in own.passes), strict=True))
-        passes = tuple((statistics, held.get(label))
-                       for label, (statistics, _) in zip(self.labels, self.passes, strict=True))
+        scored = {} if own is None else dict(zip(own.labels, (read for _, read in own.passes), strict=True))
+        losses = dict(zip(self.labels, (statistics for statistics, _ in self.passes), strict=True))
+        labels = tuple(sorted({*losses, *scored}))
         output = tuple(artifact for artifact in artifacts if not isinstance(artifact, PassReports))
-        return (*output, PassReports(passes, self.depths))
+        merged = tuple((losses.get(label), scored.get(label)) for label in labels)
+        return (*output, PassReports(merged, labels))
 
 
 def validate_val_passes(
