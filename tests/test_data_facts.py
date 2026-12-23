@@ -7,6 +7,8 @@ import itertools
 import json
 import threading
 
+import pytest
+
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
@@ -299,36 +301,6 @@ def test_a_view_over_a_raw_parquet_store_states_its_asked_facts_reading_no_schem
     assert asked(view, ("class_names",)) == {"class_names": {}} and SCHEMAS_READ
     assert view.metadata()["held_out"] == 2
 
-def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under_17(tmp_path):
-    """A store whose files state each row's length (a `length` column), read whole with no packing: a
-    position its read saved under plan 16, which recorded every store's lengths, resumes under this Dew's
-    plan (17), which records them only where a step packs by them, onto the rows after (row 9009's review:
-    the earlier plan's derived facts were compared with this Dew's)."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    from dew.data.pipeline import Pipeline
-    from dew.data.plan import DECIDED, described_under
-
-    pq.write_table(pa.table({"x": list(range(12)), "length": [3] * 12}), tmp_path / "rows.parquet")
-
-    def loader():
-        return compile(Pipeline(Files(str(tmp_path / "rows.parquet"))).batch(2), read="streamed",
-                       loading=Loading(workers=0))
-
-    def read(stream, count) -> list[int]:
-        return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
-
-    # Its plan described as plan 16 describes it, every store's lengths among its facts, and saved as 16's.
-    with described_under(DECIDED), contextlib.closing(loader().train(DataPartition())) as saving:
-        assert read(saving, 2) == [0, 1, 2, 3]
-        position = json.loads(saving.get_state())
-    position["dew_data_plan"]["version"] = DECIDED
-    saved = json.dumps(position).encode()
-    with contextlib.closing(loader().train(DataPartition())) as resumed:
-        resumed.set_state(saved)
-        assert read(resumed, 2) == [4, 5, 6, 7]
-
 
 
 @dataclasses.dataclass(frozen=True)
@@ -354,43 +326,6 @@ def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time
     assert shared.opened == [shared.url]
 
 
-def test_a_plan_before_shared_parts_describes_each_part_wherever_it_is_met():
-    """A step whose fields hold equal parts is described as plans before `SHARED` described it, each part
-    in full wherever it is met, where a position saved under them is compared (`described_under`); under
-    this Dew's plan, the part met again is a reference to the first (row 16875: a run saved before resumed
-    its data as changed, its saved description written whole)."""
-    from dew._canonical import SAME
-    from dew.data.plan import ASKED, described_under, structured
-
-    step = Normalized(mean=(1, 2, 3), std=(1, 2, 3))
-    name = f"{Normalized.__module__}.{Normalized.__qualname__}"
-    with described_under(ASKED):
-        assert structured(step) == {"class": name, "mean": [1, 2, 3], "std": [1, 2, 3]}
-    assert structured(step) == {"class": name, "mean": [1, 2, 3], "std": {SAME: 1}}
-
-
-def test_a_position_saved_under_plan_17_of_a_step_with_equal_parts_resumes_under_18(tmp_path):
-    """A position a read saved under plan 17, whose step holds equal parts it described twice, resumes under
-    this Dew's plan (18), which describes them once, onto the rows after (row 16875)."""
-    from dew.data.plan import ASKED, described_under
-
-    def loader():
-        return compile(Pipeline(Memory([{"x": index} for index in range(12)], identity="rows"))
-                       .map(Normalized(mean=(1, 2, 3), std=(1, 2, 3))).batch(2), read="streamed",
-                       loading=Loading(workers=0))
-
-    def read(stream, count) -> list[int]:
-        return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
-
-    with described_under(ASKED), contextlib.closing(loader().train(DataPartition())) as saving:
-        assert read(saving, 2) == [0, 1, 2, 3]
-        position = json.loads(saving.get_state())
-    position["dew_data_plan"]["version"] = ASKED
-    with contextlib.closing(loader().train(DataPartition())) as resumed:
-        resumed.set_state(json.dumps(position).encode())
-        assert read(resumed, 2) == [4, 5, 6, 7]
-
-
 @dataclasses.dataclass
 class Called:
     """A step's owner holding its own bound method as a callback."""
@@ -399,22 +334,6 @@ class Called:
 
     def handle(self, row):
         return row
-
-
-def test_a_plan_before_shared_parts_writes_a_cycle_back_where_its_container_repeats():
-    """Under plans before `SHARED`, a part met again on its own path is a reference back to it only where it
-    is a container (a generated instance, a sequence, a mapping), as those plans' walk held containers alone
-    on its path: a bound method whose owner holds it again is written again, down to its owner met again
-    (row 16875's review)."""
-    from dew.data.plan import ASKED, described_under, structured
-
-    owner = Called()
-    owner.callback = owner.handle
-    with described_under(ASKED):
-        described = structured(owner.callback)
-    name = f"{Called.__module__}.{Called.__qualname__}"
-    assert described["of"]["callback"]["method"] == described["method"], described
-    assert described["of"]["callback"]["of"] == ["again", name, 1], described
 
 
 def test_published_holdout_parts_place_their_rows_from_one_file_read(tmp_path):
@@ -483,117 +402,41 @@ def _write_external_recursive_step(directory, module_name: str, bias: int):
     return importlib.import_module(module_name)
 
 
-def _stamp_plan_version(raw_state: bytes, read_mode: str, version: int) -> tuple[bytes, dict]:
-    """Stamps `version` onto a captured position's plan record for historical-writer replay."""
-    from dew import _position
-
-    if read_mode == "streamed":
-        envelope = json.loads(raw_state)
-        saved_plan = envelope["dew_data_plan"]
-        saved_plan["version"] = version
-        return json.dumps(envelope).encode(), saved_plan
-    decoded = _position.read(raw_state)
-    saved_plan = json.loads(json.dumps(decoded.plan))
-    saved_plan["version"] = version
-    return _position.encode(dataclasses.replace(decoded, plan=saved_plan)), saved_plan
-
-
-def _seeded_key_entry(saved_plan: dict):
-    """Returns the serialized PRNG key statement for `SeededStep` from `saved_plan`."""
-    seeded = next(
-        json.loads(step["config"])
-        for step in saved_plan["manifest"]["steps"]
-        if step["name"].endswith(".SeededStep")
-    )
-    return seeded["seed"]["key"]
-
-
 def _pull_rows(stream, count: int) -> list[int]:
     return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
 
 
-def test_positions_saved_under_plan_18_and_17_with_code_and_prng_key_resume_under_19(
-        tmp_path, monkeypatch):
-    """Positions saved under plan 18 (`SHARED`, legacy `canonical` JSON) and plan 17 (`ASKED`, expanded
-    `whole` JSON) with external recursive step code and a typed PRNG key resume exactly under plan 19
-    (`CANONICAL`, Rime `canon:v4:` digests), while code or key changes still raise `PlanChanged`."""
-    import hashlib
-    from typing import Literal
-
+@pytest.mark.parametrize("read", ["streamed", "indexed"])
+def test_an_exact_resume_holds_a_steps_reached_code_and_random_key(read, tmp_path, monkeypatch):
+    """A position of a read through a user's recursive step, which declares no identity, and a step holding a
+    typed random key resumes exactly onto the rows after; with another key, or once the code the step reaches
+    changed, it is refused, as is a position saved under another plan version."""
     import jax
-    import pytest
 
-    from dew._stated import stated
-    from dew.data.plan import ASKED, CANONICAL, SHARED, PlanChanged, described_under
+    from dew.data.plan import PLAN_VERSION, PlanChanged
 
     monkeypatch.syspath_prepend(str(tmp_path))
-    module_name = f"ext_plan_v19_{abs(hash(str(tmp_path)))}"
-    external = _write_external_recursive_step(tmp_path, module_name, bias=10)
-    seed_key = jax.random.key(0)
+    module = f"external_step_{read}"
+    external = _write_external_recursive_step(tmp_path, module, bias=10)
 
-    def loader(step_fn, key_value, read_mode: str):
-        chain = (
-            Pipeline(Memory([{"x": index} for index in range(12)], identity="rows"))
-            .map(step_fn)
-            .map(SeededStep(key_value))
-            .batch(2)
-        )
-        return compile(chain, read=read_mode, loading=Loading(workers=0), resume="exact")
+    def opened(step, seed: int):
+        chain = (Pipeline(Memory([{"x": index} for index in range(12)], identity="rows"))
+                 .map(step).map(SeededStep(jax.random.key(seed))).batch(2))
+        return contextlib.closing(compile(chain, read=read, loading=Loading(workers=0),
+                                          resume="exact").train(DataPartition()))
 
-    with contextlib.closing(loader(external.bump, seed_key, "streamed").train(DataPartition())) as current:
-        assert _pull_rows(current, 1) == [10, 11]
-        v19_plan = json.loads(current.get_state())["dew_data_plan"]
-    assert v19_plan["version"] == CANONICAL
-    v19_key = _seeded_key_entry(v19_plan)
-    assert isinstance(v19_key, str) and v19_key.startswith("canon:v4:")
-
-    expected_reached = {
-        ASKED: hashlib.sha256(
-            json.dumps(stated(external.bump, f"the data step code {module_name}.bump", whole=True),
-                       sort_keys=True).encode()
-        ).hexdigest(),
-        SHARED: hashlib.sha256(
-            json.dumps(stated(external.bump, f"the data step code {module_name}.bump", legacy="shared"),
-                       sort_keys=True).encode()
-        ).hexdigest(),
-    }
-    assert len({v19_plan["reached"][0][0], expected_reached[ASKED], expected_reached[SHARED]}) == 3
-
-    legacy_modes: tuple[tuple[int, Literal["whole", "shared"]], ...] = (
-        (SHARED, "shared"),
-        (ASKED, "whole"),
-    )
-    for old_version, legacy_mode in legacy_modes:
-        expected_key = stated(seed_key.dtype, "a step's key type", legacy=legacy_mode)
-        for read_mode in ("streamed", "indexed"):
-            with described_under(old_version), contextlib.closing(
-                loader(external.bump, seed_key, read_mode).train(DataPartition())
-            ) as saving:
-                assert _pull_rows(saving, 2) == [10, 11, 12, 13]
-                stamped, saved_plan = _stamp_plan_version(saving.get_state(), read_mode, old_version)
-            assert saved_plan["reached"][0] == [expected_reached[old_version]]
-            assert _seeded_key_entry(saved_plan) == expected_key
-            with contextlib.closing(
-                loader(external.bump, seed_key, read_mode).train(DataPartition())
-            ) as resumed:
-                resumed.set_state(stamped)
-                assert _pull_rows(resumed, 2) == [14, 15, 16, 17]
-            with (
-                contextlib.closing(
-                    loader(external.bump, jax.random.key(1), read_mode).train(DataPartition())
-                ) as wrong_key,
-                pytest.raises(PlanChanged),
-            ):
-                wrong_key.set_state(stamped)
-
-    with described_under(SHARED), contextlib.closing(
-        loader(external.bump, seed_key, "streamed").train(DataPartition())
-    ) as saving_v18:
-        assert _pull_rows(saving_v18, 1) == [10, 11]
-        v18_bytes, _ = _stamp_plan_version(saving_v18.get_state(), "streamed", SHARED)
-    edited = _write_external_recursive_step(tmp_path, module_name, bias=20)
-    with (
-        contextlib.closing(loader(edited.bump, seed_key, "streamed").train(DataPartition())) as mutated,
-        pytest.raises(PlanChanged),
-    ):
-        mutated.set_state(v18_bytes)
+    with opened(external.bump, 0) as saving:
+        assert _pull_rows(saving, 2) == [10, 11, 12, 13]
+        saved = saving.get_state()
+    with opened(external.bump, 0) as resumed:
+        resumed.set_state(saved)
+        assert _pull_rows(resumed, 2) == [14, 15, 16, 17]
+    written = f'"version": {PLAN_VERSION}'.encode()
+    assert written in saved
+    with opened(external.bump, 0) as another, pytest.raises(PlanChanged):
+        another.set_state(saved.replace(written, f'"version": {PLAN_VERSION - 1}'.encode()))
+    with opened(external.bump, 1) as rekeyed, pytest.raises(PlanChanged):
+        rekeyed.set_state(saved)
+    with opened(_write_external_recursive_step(tmp_path, module, bias=20).bump, 0) as edited, pytest.raises(
+            PlanChanged):
+        edited.set_state(saved)

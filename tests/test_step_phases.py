@@ -22,11 +22,10 @@ import phase_device_worker
 import pytest
 from affine_run import FEATURES, Affine
 from resumed_support import resumed_pass
-from test_chain_compile import Tokens
+from saved_steps import Tokens
 from test_data_mixtures import (
     READ,
     Indexed,
-    Regression,
     assert_same,
     checkpointed_trainer,
     ids as batch_ids,
@@ -40,7 +39,6 @@ from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, PhasedStream, Ramp, StepPhases
 from dew.data.pipeline import DeviceStep, Pipeline
-from dew.data.plan import PlanChanged
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
@@ -381,21 +379,20 @@ def reused_unnamed_phases(appended: bool = False):
     return phases(*head, DataPhase(reused, Steps(6)), DataPhase(unnamed(3000)))
 
 
-SAVED = Path(__file__).parent / "fixtures" / "step_phases"
-"""Positions main saved: reused_unnamed_at_3.json by main at 51ef7d0cae, and reused_unnamed_at_3_rows.json by
-that revision's source with test_chain_compile.py as it now stands, its token rows alone (written on
-2026-12-04, when the module's cut tests went: its bytes moved, which the first's resume reads)."""
+SAVED_BY_MAIN = Path(__file__).with_name("fixtures") / "positions"
+"""Positions a main saved, each under that main's sha (`tools/positions_saved_by_main.py`): of the chains
+`saved_positions_support` builds, and of `reused_unnamed_phases` at step 3."""
 
 
 @pytest.mark.parametrize("appended", [False, True], ids=["as-saved", "phase-appended"])
 def test_a_position_main_saved_of_one_unnamed_corpus_two_phases_read_resumes_it(appended):
     """A read of three phases whose first and last read one unnamed Grain corpus, saved at step 3 (in the
-    middle phase) by main at 51ef7d0cae's source, its cursor keyed by the corpus's content: resumed, as saved
+    middle phase) by main at 3113005df, its cursor keyed by the corpus's content: resumed, as saved
     or with a phase appended reading another unnamed corpus alike in every stated field, it reads on as the
     read never stopped, the third phase continuing the corpus at its ninth record (1008), where keying it by
     its place in the process, or moving its key for the later corpus, read it again from its start (train
     1484's P-F2; its review)."""
-    saved = (SAVED / "reused_unnamed_at_3_rows.json").read_bytes()
+    saved = (SAVED_BY_MAIN / "main-3113005df" / "reused_unnamed_phases.position").read_bytes()
     loader = compile(reused_unnamed_phases(appended), read="streamed", loading=READ)
     whole, stream = read(loader, 8 if appended else 6)
     assert isinstance(stream, Closeable)
@@ -411,18 +408,6 @@ def test_a_position_main_saved_of_one_unnamed_corpus_two_phases_read_resumes_it(
     resumed.close()
     assert rest == whole[3:]
     assert next(ids for ids, phase in rest if phase.index == 2)[0] == 1008
-
-
-def test_a_position_saved_over_a_step_whose_module_changed_is_refused():
-    """The position main at 51ef7d0cae saved when test_chain_compile.py held its tests beside the corpus's
-    token rows (reused_unnamed_at_3.json): a plan states an external step by its module's bytes, so a read
-    whose rows' module has changed since, as their code may have, is refused (`PlanChanged`)."""
-    resumed = compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ).train(
-        DataPartition())
-    assert isinstance(resumed, Checkpointable) and isinstance(resumed, Closeable)
-    with pytest.raises(PlanChanged):
-        resumed.set_state((SAVED / "reused_unnamed_at_3.json").read_bytes())
-    resumed.close()
 
 
 def test_phases_that_share_a_corpus_otherwise_than_as_one_member_each_are_refused():
@@ -547,86 +532,6 @@ def unaligned(read_as: str, end: int | None = None) -> Loader:
     return compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read, loading=READ)
 
 
-@pytest.mark.parametrize("read_as", ["per-share", "global"])
-def test_a_phase_inside_an_update_an_earlier_dew_saved_resumes_staged_as_it_trained(read_as):
-    """The phases of `unaligned`, the second beginning inside an update, whose position at their boundary
-    the main before every phase staged its run saved (tests/fixtures/positions/main-e22056aa1ae): restored,
-    they read the second phase's first batch, as that Dew read on, where a fresh read is refused, and stage
-    the run as it did, a global order's phases of one batch and device steps one stage and a share's each
-    its own; saved again they name its rule still, so a second resume reads the next batch staged alike
-    (row 15638: the run that rule began was refused at its resume)."""
-    saved = SAVED_BY_MAIN.with_name("main-e22056aa1ae") / f"unaligned_{read_as.replace('-', '_')}.position"
-    alone = unaligned(read_as).train(DataPartition())
-    expected = [_ids(batch) for batch in itertools.islice(alone, 2)]
-    first, second = (unaligned(read_as, 1).train(DataPartition(window=2)) for _ in range(2))
-    assert isinstance(first, PhasedStream | StepPhases) and isinstance(second, PhasedStream | StepPhases)
-    first.set_state(saved.read_bytes())
-    read = [_ids(next(first))]
-    second.set_state(first.get_state())
-    read.append(_ids(next(second)))
-    staged = [[stage.records for stage in stream.stages] for stream in (first, second)]
-    for stream in (alone, first, second):
-        assert isinstance(stream, Closeable)
-        stream.close()
-    assert read == expected
-    assert staged == [[0] if read_as == "global" else [0, 8]] * 2
-
-
-def test_a_single_orders_position_an_earlier_dew_saved_resumes_into_phases_by_this_dews_rule():
-    """A position of one global order an earlier Dew saved, which records no staging rule (an earlier Dew's
-    phases' would), resumed into the global phases of `unaligned`, the second beginning inside an update:
-    refused at its first batch, as a fresh read is, its phases staged each its own; the earlier Dew staged
-    no phases of it to go on from (review of row 15638)."""
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(1).repeat().batch(8)
-    single = compile(first, read="memory", loading=READ).train(DataPartition())
-    assert isinstance(single, Checkpointable) and isinstance(single, Closeable)
-    next(single)
-    saved = json.loads(single.get_state())
-    single.close()
-    saved[_position.ENVELOPE].pop("stages", None)
-    stream = unaligned("global", 1).train(DataPartition(window=2))
-    assert isinstance(stream, PhasedStream)
-    stream.set_state(json.dumps(saved).encode())
-    with contextlib.closing(stream), pytest.raises(ValueError):
-        next(stream)
-    assert [stage.records for stage in stream.stages] == [0, 8]
-
-
-def test_a_run_an_earlier_dew_saved_inside_an_update_at_a_phase_start_resumes_the_update_whole(tmp_path):
-    """A run over the global phases of `unaligned`, updates of two steps, saved after its first step at the
-    boundary of its phases (the position main e22056aa1ae saved there, beside the step's state, its update
-    open on its first batch): resumed, its update takes the second phase's first batch as that Dew's did,
-    one stage for both phases of one batch and device steps, so the run lands where one handed the same four
-    batches in one stream lands (row 15638: the stage this Dew begins at every phase dropped the open
-    update's first batch, where its read was not refused)."""
-    import grain.python as grain
-
-    def batches(loader: Loader, count: int) -> list[dict]:
-        stream = loader.train(DataPartition())
-        held = [{"id": np.asarray(batch["id"])} for batch in itertools.islice(stream, count)]
-        assert isinstance(stream, Closeable)
-        stream.close()
-        return held
-
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(1).repeat().batch(8)
-    handed = [*batches(compile(first, read="memory", loading=READ), 1), *batches(unaligned("global"), 3)]
-
-    def accumulating(checkpoints: Checkpoints | None = None) -> Trainer:
-        return Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), accumulation=2,
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
-                       checkpoints=checkpoints)
-
-    whole = accumulating().fit(grain.MapDataset.source(handed), steps=4, log_every=100)
-    opened = accumulating().fit(grain.MapDataset.source(handed[:1]), steps=1, log_every=100)
-    saved = (SAVED_BY_MAIN.with_name("main-e22056aa1ae") / "unaligned_global.position").read_bytes()
-    with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, opened, saved, share=DataPartition())
-    resumed = accumulating(Checkpoints(str(tmp_path / "run"))).fit(unaligned("global", 1), steps=4,
-                                                                    log_every=100)
-    assert int(resumed.step) == 4
-    assert_same(parameters(resumed), parameters(whole), "the resumed update across the phases' boundary")
-
-
 def _budget(tag: int, tokens: int):
     """`source(tag)`'s rows batched by a budget of `tokens` tokens."""
     rows = [{"id": np.int32(1000 * tag + index), "length": np.int32(3 + index % 11)} for index in range(48)]
@@ -705,60 +610,24 @@ def test_phases_of_elastic_reads_resume_on_another_share_count(shared):
                 assert sorted(i for share in shares for i in _ids(next(share))) == sorted(expected)
 
 
-SAVED_BY_MAIN = Path(__file__).with_name("fixtures") / "positions" / "main-0c8cf2384"
-"""Positions main saved at 0c8cf2384, under plan 14, of the chains `saved_positions_support` builds
-(`tools/positions_saved_by_main.py`): phases on their own streams inside the first, and a bounded mixture's
-read while its layout or its held shuffle holds counts."""
-
-
-@pytest.mark.parametrize(("main", "saved"), [
-    ("0c8cf2384", "step_phases"), ("0c8cf2384", "step_phases_later"),
-    ("0c8cf2384", "bounded_mixture_strided"), ("0c8cf2384", "bounded_mixture_held"),
-    ("cdc45f8f9", "conditioned_phases"), ("cdc45f8f9", "conditioned_mixture"),
-    ("7c8274d55", "conditioned_phases")])
-def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(main, saved):
-    """A position main saved under plan 14, which described its order's stages in place, of phases on their
-    own streams, in the first or past it (its finished phase named by its plan's identity, which held 14's
-    version, `saved_identity`), or of a bounded mixture read while its layout or its held shuffle holds
-    counts, resumes, and reads what a read of the same chain stopped where it stopped reads after it. A
-    phased read past its first phase, its finished phase named by its parts' digests, and a mix keeping the
-    member that holds an encoder's step by its digest, each saved at cdc45f8f9, before the condition
-    encoders moved to dew.interop (row 5996), whose digests hash the encoder's earlier path among the step's
-    tokenizers, or the phased read at 7c8274d55, after, whose digests hash the path it has: this Dew reads
-    either form
-    (`dew.data.plan.PUBLISHED_FORMS`) and resumes (row 17385: the first was refused; row 17465: then the
-    second)."""
+@pytest.mark.parametrize("saved", ["step_phases", "step_phases_later", "bounded_mixture_strided",
+                                   "bounded_mixture_held", "conditioned_phases", "conditioned_phases_earlier",
+                                   "conditioned_mixture"])
+def test_a_position_main_saved_resumes_as_it_was_read(saved):
+    """A position main saved at 3113005df, of phases on their own streams, in the first or past it, or of a
+    bounded mixture read while its layout or its held shuffle holds counts, resumes, and reads what a read of
+    the same chain stopped where it stopped reads after it. So do a phased read past its first phase and a mix
+    keeping its member by a digest whose steps depend on a condition encoder, the phases' digests in either
+    form this Dew's plan version was published in (`dew.data.plan.PUBLISHED_FORMS`: `_earlier`, the encoder's
+    class by the path it had before it moved, as mains wrote it until December 17; rows 17385 and 17465)."""
     from resumed_support import resumed_as_read
     from saved_positions_support import SAVED
 
-    loader, steps = SAVED[saved]
+    loader, steps = SAVED[saved.removesuffix("_earlier")]
     # The rest of each read, the stopped one's and the restored one's, batch by batch, eight steps on.
-    position = (SAVED_BY_MAIN.with_name(f"main-{main}") / f"{saved}.position").read_bytes()
+    position = (SAVED_BY_MAIN / "main-3113005df" / f"{saved}.position").read_bytes()
     stopped, restored = resumed_as_read(loader, steps, position, _ids, 8)
     assert restored == stopped and stopped
-
-
-def test_a_position_main_saved_under_plan_15_resumed_and_saved_again_resumes_again():
-    """A position main saved under plan 15 past the first of two phases, that phase's rows through a step
-    whose field no repr shows (`hidden_step.Hidden`), which plan 15 did not describe and this Dew does:
-    resumed, read a step on and saved again, the position names the finished phase as this Dew describes it,
-    the rule its phase's reader writes its plan by, so a second resume from it reads what the read never
-    stopped reads (it named the phase as plan 15 did, which the second resume refused)."""
-    from saved_positions_support import SAVED
-
-    loader, steps = SAVED["hidden_phases"]
-    unstopped = loader().train(DataPartition())
-    whole = [_ids(batch) for batch in itertools.islice(unstopped, steps + 4)]
-    first, second = loader().train(DataPartition()), loader().train(DataPartition())
-    assert isinstance(first, Checkpointable) and isinstance(second, Checkpointable)
-    first.set_state((SAVED_BY_MAIN.with_name("main-ecb9577e7") / "hidden_phases.position").read_bytes())
-    assert _ids(next(first)) == whole[steps]
-    second.set_state(first.get_state())
-    rest = [_ids(batch) for batch in itertools.islice(second, 3)]
-    for stream in (unstopped, first, second):
-        assert isinstance(stream, Closeable)
-        stream.close()
-    assert rest == whole[steps + 1:]
 
 
 def test_a_profile_window_in_a_phase_that_reads_an_earlier_phases_batches_names_that_program(tmp_path):
