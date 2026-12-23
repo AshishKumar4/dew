@@ -165,5 +165,3 @@ def test_augmentation_and_caption_repeat_from_the_same_record_rng(kind):
         assert left["caption"] == right["caption"]
     assert np.array_equal(numpy_state, np.random.get_state()[1])
     assert random.getstate() == python_state
-
-

@@ -330,11 +330,6 @@ def test_gpt_oss_20b_matches_transformers_on_the_real_weights():
 
 
 # --------------------------------------------------------------------------
-# DeepSeek V2 and Kimi K2: the V2 router under MLA, and Kimi's own release
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
 # Kimi K2.5: a vision wrapper whose decoder is Kimi K2's, text half only
 # --------------------------------------------------------------------------
 
@@ -610,15 +605,3 @@ def test_deepseek_v4_mtp_matches_released_raw_stream_composition():
     ids = jnp.asarray(np.load(DEEPSEEK_V4 / 'input_ids.npy'))
     with pytest.raises(ValueError):
         mtp_logits(source.variables, inputs(source.variables, ids)[0], ids)
-
-
-# --------------------------------------------------------------------------
-# Llama 4 (text): iRoPE with chunked local layers, input-scaled experts
-# --------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Gemma 4's routed size: the parallel experts, keys as values, layer scalars
-# ---------------------------------------------------------------------------
-
-

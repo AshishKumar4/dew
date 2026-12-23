@@ -7,141 +7,18 @@ through every way a rollout leaves its group, spare samples and early
 admission included, and resumes from its checkpoint."""
 
 import dataclasses
-import threading
 from contextlib import contextmanager
 
 import jax
-import numpy as np
-import optax
 import pytest
-from flax import linen as nn
 
-from dew.data.dataset import Loader, replayed, tapped
-from dew.inference import NativeRolloutServer, TextGeneration
 from dew.inference.serving import Server
 from dew.inference.serving_caches import DenseKV, PagedKV, named_cache
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kv_cache import KVCache
-from dew.objectives.rl import EnvironmentSource, GRPOObjective
-from dew.objectives.rl.scheduler import Asynchronous, RolloutScheduler
+from dew.objectives.rl import EnvironmentSource
 from dew.sampling import Sampling
-from dew.training import Layout, Trainer, TrainerAdvanced
 
-VOCAB = 13
 STOP = 12
-WIDTH = 48
-
-
-class Watched:
-    """An `EnvironmentSource` that records every submission's key, and per submission (numbered as
-    the source numbers them, `EpisodeId.task`) its task and the scenario round it was made in, each
-    rollout it finishes, and which samples the scheduler cancelled. `changed` is notified on each."""
-
-    def __init__(self, source):
-        self.source, self.keys, self.rollouts = source, [], []
-        self.submitted, self.round, self.released = [], 0, False
-        self.results, self.cancelled = {}, set()
-        self.changed = threading.Condition()
-        self._samples = {}
-
-    def submit(self, task, samples, *, version, key, loop_passes=None):
-        self.keys.append(tuple(int(word) for word in jax.random.key_data(key)))
-        with self.changed:
-            serial = len(self.submitted)
-            futures = self.source.submit(task, samples, version=version, key=key, loop_passes=loop_passes)
-            self.submitted.append((task.id, self.round, futures))
-            self._samples.update({future: (serial, sample) for sample, future in enumerate(futures)})
-            self.changed.notify_all()
-        for future in futures:
-            future.add_done_callback(self._finished)
-        return futures
-
-    def cancel(self, futures):
-        # The source marks them cancelled first, so a session woken by the notice sees its cancel.
-        self.source.cancel(futures)
-        with self.changed:
-            self.cancelled.update(self._samples[future] for future in futures)
-            self.changed.notify_all()
-
-    def _finished(self, done):
-        if not done.cancelled() and done.exception() is None:
-            with self.changed:
-                self.rollouts.append(done.result())
-                self.results[self._samples[done]] = done.result()
-                self.changed.notify_all()
-
-    def wait(self, reached):
-        """Wait until `reached()`, a step of a scenario, holds, or the rig is closing."""
-        with self.changed:
-            self.changed.wait_for(lambda: self.released or reached())
-
-    def release(self):
-        """Let every wait end: the rig is closing, after its scheduler cancelled what it holds."""
-        with self.changed:
-            self.released = True
-            self.changed.notify_all()
-
-
-@contextmanager
-def rig(environment, verifier, *, tasks, log, workers=16, scheduler=RolloutScheduler,
-        registered=lambda batch: None, **options):
-    """A `scheduler` over `tasks` tasks a batch, two sessions a task, on Dew's own server, its
-    sessions on `workers` threads; `registered(batch)` sees each batch once the scheduler has
-    registered it. Yields the initial variables, a fit of `steps` updates (`fit(steps,
-    checkpoints=)`), the scheduler, the watched source and the server, and closes them after: the
-    scheduler cancels what it holds, every wait of the watched source ends, and the source waits
-    for its sessions."""
-    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2,
-                              head_dim=8, mlp_features=32, max_seq_len=64, dtype="float32")
-    target = GRPOObjective(model, seq_len=WIDTH - 1, behavior_importance=2.0)
-    params = nn.unbox(target.init(jax.random.key(0)))
-    sampling = Sampling(temperature=1.0, eos_token_ids=STOP)
-    server = NativeRolloutServer(Server.from_task(TextGeneration(model, params, None, sampling=sampling),
-                                                  slots=16, capacity=64))
-    episodes = EnvironmentSource(server, environment, verifier, max_prompt_tokens=32, max_new_tokens=16,
-                                 max_turns=3, workers=workers)
-    watched = Watched(episodes)
-    acquired = {name: options.pop(name) for name in ("ahead", "max_lag", "sync_every", "max_attempts")
-                if name in options}
-    rollout = scheduler(Asynchronous(watched, server, target, width=WIDTH, rows=2 * tasks, **acquired),
-                        groups=2, log=log, **options)
-    stream = rollout.tasks(
-        Loader(
-            train=replayed(lambda partition: (
-                {"task_id": np.arange(tasks, dtype=np.int32) + step * tasks} for step in range(100)
-            )),
-            val=None,
-            records=None,
-            batch=tasks,
-        )
-    )
-    stream = dataclasses.replace(stream, train=tapped(stream.train, registered))
-
-    def fit(steps, checkpoints=None):
-        trainer = Trainer(target, optax.adam(1e-2), key=jax.random.key(3),
-                          advanced=TrainerAdvanced(rollout=rollout, layout=Layout(min_shard=1,
-                                                                                  tolerance=1.0)),
-                          checkpoints=checkpoints)
-        return trainer.fit(stream, steps=steps, log_every=steps,
-                           checkpoint_every=None if checkpoints is None else 1)
-
-    try:
-        yield params, fit, rollout, watched, server
-    finally:
-        rollout.close()
-        watched.release()
-        episodes.close()
-        server.close()
-
-
-def train(environment, verifier, *, tasks, steps, **options):
-    """Fit `steps` updates on `tasks` tasks a batch, two sessions a task; return the initial
-    variables, the final state, the scheduler's records, the watched source and the served version."""
-    records = []
-    with rig(environment, verifier, tasks=tasks, log=records.append, **options) as (
-            params, fit, _, watched, server):
-        state = fit(steps)
-    return params, state, records, watched, server.version
 
 
 def test_an_environment_source_asks_a_count_only_where_one_is_set_and_refuses_it_before_any_session():

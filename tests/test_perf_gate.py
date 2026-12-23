@@ -19,11 +19,6 @@ def gate():
     return load("perf_gate")
 
 
-def samples(*values) -> list[float]:
-    """Six rounds' samples, `values` cycled: literals a binary float holds exactly."""
-    return [float(values[index % len(values)]) for index in range(6)]
-
-
 PROJECT = """[build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"

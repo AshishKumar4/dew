@@ -125,8 +125,6 @@ from dew.registry import models
 from dew.training import TrainerAdvanced
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
-# The committed byte-level BPE an export can name without a download.
-TOKENIZER = Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-tools"
 TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
         "gemma-tiny", "gemma2-tiny", "olmo3-tiny", "olmo3-yarn-tiny",
         "llama31-tiny", "gpt2-tiny", "opt-tiny", "gpt-neox-tiny",
@@ -138,7 +136,6 @@ TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
 DEEPSEEK = ("deepseek-v3-tiny", "deepseek-v32-tiny")
 ROUTED = (*DEEPSEEK, "kimi-k2-tiny", "mixtral-tiny", "qwen3-moe-tiny", "mimo-v2-flash-tiny")
 HYBRID = ("nemotron-h-tiny", "nemotron-h-moe-tiny", "nemotron-h-moe-latent-tiny")
-REAL = FIXTURES / "qwen3-0.6b"
 
 
 def fixture_config(name):
@@ -150,11 +147,6 @@ def fp32_decoder(directory, **kwargs):
     pretrained = Pretrained.load(str(directory), dtype='float32',
                                  **kwargs)
     return pretrained.model, pretrained.variables
-
-
-BIASED_SEEDS = 8
-"""The biased MLPs' declared draws of ids against the reference's logits (check 1), sized by `seeds_for`
-paired with Dew's logits on the CPU."""
 
 
 ACCURATE_SEEDS = 8
@@ -358,15 +350,6 @@ def test_a_plain_rotary_gpt_oss_exports_a_plain_record_that_reloads_to_its_logit
                                   np.asarray(model.apply(variables, ids)))
 
 
-def _translated(config):
-    """The decoder a config translates to, or the refusal's kind where the translation refuses it or
-    finds a field it requires missing."""
-    try:
-        return translate_config(config)
-    except (ValueError, KeyError) as refused:
-        return type(refused)
-
-
 @attending("reference")
 @pytest.mark.parametrize("name, theta", [
     ("llama31-tiny", 10000.0),
@@ -503,9 +486,6 @@ def test_a_biased_qwen3_export_carries_its_biases_into_transformers(tmp_path, rn
     assert again == model
     for path, leaf in flat_tree(reloaded["params"]).items():
         assert np.array_equal(np.asarray(leaf), np.asarray(flat_tree(variables["params"])[path])), path
-
-
-MIXED = ("sliding_attention", "full_attention")
 
 
 LLADA_MOE = ('llada-moe-tiny', 'llada-moe-v2-tiny', 'llada2-tiny', 'llada21-tiny', 'llada22-tiny')

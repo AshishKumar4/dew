@@ -7,13 +7,11 @@ chunk 4) and as a global layer (no rope, temperature tuning at floor_scale
 parity test states its tolerance and the largest difference observed.
 """
 
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from interop_support import fixture_arrays
 from model_support import as_stepped
 from reference_error import assert_as_exact
 
@@ -21,24 +19,7 @@ from dew.nn.inputs import MixerCall
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "llama4"
 HIDDEN, HEADS, KV_HEADS, HEAD_DIM = 32, 4, 2, 8
-
-
-def fixture(name: str) -> dict:
-    return fixture_arrays(FIXTURES / f"{name}.npz")
-
-
-def attention(*, use_rope: bool, attention_chunk_size: int | None = None, dtype=None):
-    """A layer of the kinds Llama 4's translator emits, with the fixture's geometry: a rotated one
-    turning adjacent pairs under the weightless L2 norm, or one without positions scaling its queries
-    by their place at floor_scale 4; computing in `dtype`, its context's."""
-    context = MixerContext(emb_features=HIDDEN, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=HEAD_DIM,
-                           max_seq_len=32, rope_theta=500000.0, attention_chunk=attention_chunk_size,
-                           qk_norm=use_rope, dtype=dtype)
-    mixer = (AttentionMixer(rotary_pairs="adjacent", qk_norm_weight=False) if use_rope
-             else AttentionMixer(nope=True, temperature_tuning=(4.0, 0.1)))
-    return mixer.build(context)()
 
 
 TUNED_SEEDS = 8
