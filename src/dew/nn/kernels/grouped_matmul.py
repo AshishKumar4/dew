@@ -510,7 +510,7 @@ def _rime_product(case: GroupedCase) -> bool:
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if (not case.placed or not case.whole or case.product.refusal is not None or case.paired
             or case.kind.fp8 or case.kind.promoted or targets.tpu(case.call.target)
-            or (gradient and (case.gathered or case.scattered))):
+            or (gradient and case.scattered)):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
     if binding is not None and binding[0].pinned(binding[1]) is not None:
@@ -523,7 +523,9 @@ def _rime_product(case: GroupedCase) -> bool:
     # side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has them, and
     # no pair, joined rows, matrices beside or chained products (`gmm_call`).
     if gradient:
-        return plain and len(args) == 4
+        # Rime gathers the cotangent's rows (`gathered_steps`), the tokens' read where they lie.
+        tables = args[4] if len(args) > 4 else None
+        return plain and len(args) <= 5 and (tables is None or tables[0] is None)
     optional = args[5:]
     banked = len(optional) > 1 and optional[1] is not None
     return (plain and (hooks.epilogue is not None or not any(args[4])) and len(optional) <= 4
@@ -607,7 +609,13 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
                                  hook=hook, prologue_a=prologue_a)
     offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(args[2], jnp.int32))])
     if plan is _rime_composites.grouped_tgmm:
-        return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
+        # Each group's rows of `tokens` transposed times its rows of the cotangent, those at its table's rows where
+        # it has one (`gathered_steps`): `[G, K, N]`.
+        tables = args[4] if len(args) > 4 else None
+        if tables is None:
+            return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
+        return functools.partial(plan, tokens, other, offsets, jnp.asarray(tables[1], jnp.int32),
+                                 gather_mode='gathered_steps', output_dtype=out_dtype)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
     gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
     return functools.partial(
