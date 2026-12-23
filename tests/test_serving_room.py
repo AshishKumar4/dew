@@ -1028,6 +1028,55 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     assert read == [pinned, pinned]
 
 
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
+    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
+    16-key pages, compiled for `target`: its forward reads the pool through its table, each key tile whole
+    pages its cp.async row copies gather, on a B200's or B300's 64-row tcgen05 tiles at the swizzle their
+    products' halves read (row 19742: at the widest, Mosaic's layout inference found none)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.inference.serving_kernel import AdmittedSize, Piece
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels import generation, options
+    from dew.telemetry import hlo
+
+    model = CausalTransformer(vocab_size=1024, emb_features=1024, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=1024, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=1.0)), slots=4,
+                              capacity=1024, admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
+    mesh = Mesh(np.array(generation.compile_only_gpus(target)), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def placed(tree):
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
+
+    variables = placed(server.variables)
+    shapes = placed(serving_kernel.joined(server._resident, server._carried))
+    held = server.programs
+    rest = held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
+    with compiling_for(target, mesh):
+        formats, _ = serving_kernel.resident_formats(
+            server.model, variables, server.pad_id, server.rows.placement, 1, shapes,
+            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        call = held.admitting_calls({AdmittedSize(1, Piece(128)): [server.sizes.whole]})[0]
+        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+            server.model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
+            placed(call.admission), *rest))
+    # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
+    (module,) = compiled.runtime_executable().hlo_modules()
+    ops = list(hlo.instructions(module))
+    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
+             for each in ops}
+    table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
+    launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
+    assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+
+
 def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_split_decode(monkeypatch):
     """A server's first compile (`resident_formats`), of eight rows of 32768 slots on a B200, whose attention
     runs each head's keys in several launched parts: a config stored for that split launch changes what it
