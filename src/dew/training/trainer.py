@@ -1392,9 +1392,11 @@ class Trainer(Generic[Loss, Effects]):
             accumulation=self.accumulation, checkpointed=self.checkpoints is not None,
             ranked=self.checkpoints is None or self.checkpoints.keep.ranked, restore_best=restore_best,
             examples=self._shape.examples)
-        # Every rank compiles and runs the programs root needs for its tracker and artifact files.
-        previewed, keep_scores = broadcast_from_process_zero(
-            (preview and self.tracker is not None, scored_to is not None))
+        # Every rank compiles and runs the programs root needs for its tracker and artifact files: a preview's
+        # programs where `fit` asks for one, drawn where root's tracker receives it.
+        asked, tracked, keep_scores = broadcast_from_process_zero(
+            (preview, self.tracker is not None, scored_to is not None))
+        previewed = asked and tracked
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
         has_ranked = self.checkpoints is not None and self.checkpoints.keep.ranked
@@ -1404,7 +1406,7 @@ class Trainer(Generic[Loss, Effects]):
         return FitPlan(
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,
             checkpoint_every=saved, checkpoint_final=checkpoint_final, local_every=local,
-            metrics=metrics, preview=previewed, best=selection, stop=plateau,
+            metrics=metrics, preview=previewed, preview_programs=asked, best=selection, stop=plateau,
             suites=suites, pause=pause, keep_scores=keep_scores,
             scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,

@@ -508,6 +508,9 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     def preview(self, params: Variables, batch, step: Step, *, scored=None):
         return self.actor.preview(part(params, "policy"), batch, replace(step, ema=None), scored=scored)
 
+    def preview_programs(self, params: Variables, batch, step: Step, *, scored: bool) -> None:
+        self.actor.preview_programs(part(params, "policy"), batch, replace(step, ema=None), scored=scored)
+
 
 def _over_processes(moments: jax.Array) -> jax.Array:
     """`moments` summed over every process of the pool (`from_every_process`), in float64."""

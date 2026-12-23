@@ -1319,6 +1319,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         return self.student.preview(self.student_variables(params), batch, self._student_step(step),
                                     scored=scored)
 
+    def preview_programs(self, params: Variables, batch: Batch, step: Step, *, scored: bool) -> None:
+        self.student.preview_programs(self.student_variables(params), batch, self._student_step(step),
+                                      scored=scored)
+
     def build_task(self, variables: Variables, *, processor: Processor | Omitted | None = OMITTED):
         """Return the student's task, without the teacher."""
         return self.student.build_task(self.student_variables(variables), processor=processor)

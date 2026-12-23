@@ -1593,6 +1593,11 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
         return text_preview("LM preview", setup, generate, None if settings is None else settings.decode)
 
+    def preview_programs(self, params, batch, step: Step, *, scored: bool) -> None:
+        """Its sampler's programs (`Objective.preview_programs`): its own preview's, which draws nothing while
+        they compile (`collected`), whatever a subclass's `preview` reads."""
+        TokenScorer.preview(self, params, batch, step)
+
 
 class LMObjective(TokenScorer):
     """Trains a next-token model with shifted cross entropy, teacher-forced scoring and optional previews.

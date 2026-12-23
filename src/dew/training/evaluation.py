@@ -743,9 +743,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass: each
     a training microbatch at a time (`microbatch`, `_Microbatches`), its admitted shapes cut alike
     (`_microbatch_shapes`); with `preview`, the programs the first batch's preview runs (a text preview's
-    sampling, `Objective.preview` run over the shapes, `collecting`), as the first evaluation calls it beside
-    that batch's scores (`_previewed`). Episodic and host-read objectives run only when their inputs are
-    available."""
+    sampling, `Objective.preview_programs` over the shapes, `collecting`), as the first evaluation runs
+    them beside that batch's scores (`_previewed`). Episodic and host-read objectives run only when their
+    inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
     scoring = (evaluating or loss) and objective._reports_by_program(loss=loss, evaluate=evaluating)
@@ -760,8 +760,10 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                             _folded(context.key, _SCORE))
         if preview and shapes:
             # Outside the mesh, as `_previewed` asks it: a preview decodes, which no split of the mesh does.
-            objective.preview(variables, shapes[0], replace(context, key=_folded(context.key, _PREVIEW)),
-                              scored=() if evaluating or loss else None)
+            # Its programs over the shapes alone (`Objective.preview_programs`), never the public `preview`,
+            # which a live batch's values reach (row 19796).
+            previewing = replace(context, key=_folded(context.key, _PREVIEW))
+            objective.preview_programs(variables, shapes[0], previewing, scored=evaluating or loss)
 
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
@@ -1552,7 +1554,7 @@ class Evaluator[L, E]:
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
                              metrics=suite.metrics, loss=loss, kept=kept,
                              admitted=None if batches is None else batches[name], microbatch=self.microbatch,
-                             preview=plan.preview)
+                             preview=plan.preview_programs)
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores
