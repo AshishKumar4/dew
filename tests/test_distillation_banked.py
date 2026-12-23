@@ -171,16 +171,18 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
                                                for variables in (seeded.variables, layered))
     for got, want in zip(jax.tree.leaves(banked_loss), jax.tree.leaves(layered_loss), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    # Each bank its start made on the host taken over by the state, no copy of it made: every one donated
-    # (a teacher sharing none, whose runs bank whole).
-    made: list[jax.Array] = []
+    # Each bank its start stacked on the host taken over by the state, no copy of it made: every one donated
+    # (a teacher sharing none, whose runs bank whole); one its held rows are the rows of, placed perhaps on
+    # its own buffers, copied, the teacher's to read again (each run above).
+    made: list[tuple[jax.Array, set[int]]] = []
     with monkeypatch.context() as patched:
-        patched.setattr("dew.training.execution.host_bank",
-                        lambda rows, target: made.append(host_bank(rows, target)) or made[-1])
+        patched.setattr("dew.training.execution.host_bank", lambda rows, target, stacked: made.append(
+            (host_bank(rows, target, stacked), stacked)) or made[-1][0])
         whole = placed(()).fit(BATCH, steps=1, log_every=100)
     banks = [bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
              if any(len(group_layers(name) or ()) > 1 for name in keys)]
-    assert len(made) == len(banks) and all(bank.is_deleted() for bank in made), len(made)
+    assert len(made) == len(banks) and all(bank.is_deleted() == (id(bank) in stacked)
+                                           for bank, stacked in made), len(made)
     assert banks or teacher.model.loop is not None
 
 
