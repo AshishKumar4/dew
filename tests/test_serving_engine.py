@@ -247,7 +247,7 @@ class Listed(Named):
 
 def test_a_reload_of_plain_mappings_where_frozen_ones_are_served_is_taken():
     """A reload's plain mappings stand for the served tree's frozen ones wherever they lie, under a list
-    among them (`engine.normalized`): its weights served from the next request on."""
+    among them (`engine.checked`): its weights served from the next request on."""
     from flax.core import freeze
 
     server = ScoringServer.from_task(Listed("a"), {"w": [freeze({"x": jnp.float32(1.0)})]})
@@ -487,22 +487,23 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     (None, "plain", False), ((), "scanned", False), (("stage",), "scanned", False), ((), "scanned", True),
     (("stage",), "plain", True)], ids=["layers", "stages", "explicit stages", "stages beside",
                                        "explicit single layers beside"])
-def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, stages, runs, beside):
+def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
+        scan, stages, runs, beside, monkeypatch):
     """A bf16 server handed a trainer's fp32 weights, a layer at a time or stacked over two stages, whose axis
     is Auto or Explicit, each stage's layers in one bank or a bank each (`runs`, the scan the trainer reads
     them by), on other devices than the server's or the same, its projection groups held packed and its
-    layers each apart or stacked as its scan reads them: as it starts to write them where it serves them, no
-    array lives that did not before the reload (row 19308: every leaf was cast first, and every group packed,
-    a second copy of the weights and more; row 19581: and every run of layers stacked); it asks for as many
-    programs as its leaves have shapes, not one a layer; and it draws then what a server built on those
-    weights draws, as a scoring server holds them."""
+    layers each apart or stacked as its scan reads them: as each leaf is written where it is served, no more
+    lives than before the reload but the leaves served so far and what one of them is made of (row 19308:
+    every leaf was cast first, and every group packed, a second copy of the weights and more; row 19581: and
+    every run of layers stacked), of a scoring server's reload alike; and it draws then what a server built on
+    those weights draws, as the scoring server holds them."""
     import gc
 
     from jax.sharding import NamedSharding, PartitionSpec
     from model_support import decoder, initialized
     from serving_support import assert_same_draws
 
-    from dew.inference import Server, TextGeneration, engine
+    from dew.inference import Server, TextGeneration
     from dew.nn.backbones.layer_names import stacked_by_stage, stacked_rows
     from dew.nn.kernels import generation
     from dew.nn.projections import projection_groups
@@ -547,27 +548,33 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, 
     changed = trained(params)
     assert projection_groups(model, params)
     server = served(initialized(model))
-    agreed, writing = server.programs.agreed, []
+    scoring = ScoringServer(Modelled("scores", model=model), rounded(initialized(model)))
+    ready = jax.block_until_ready
 
-    def watched(phase, operation, said):
-        writing.append(live())
-        return agreed(phase, operation, said)
+    def reloaded(server, *handed) -> None:
+        """`server` reloaded, its bytes taken as each leaf made of several is written."""
+        written = []
 
-    server.programs.agreed = watched
-    before = live()
-    engine._cast_into.cache_clear()
-    server.reload(changed)
-    assert writing[0] == before
-    assert engine._cast_into.cache_info().misses <= len(
-        {leaf.shape for leaf in jax.tree.leaves(server.variables)})
+        def watched(leaf):
+            written.append(live())
+            return ready(leaf)
+
+        before, sizes = live(), [leaf.nbytes for leaf in jax.tree.leaves(server.variables)]
+        with monkeypatch.context() as patched:
+            patched.setattr(jax, "block_until_ready", watched)
+            server.reload(*handed)
+        assert written or stages is None
+        # A leaf lives beside the fp32 rows it is made of, twice its bytes, and one more cast of it.
+        assert all(lives <= before + sum(sizes) + 3 * max(sizes) for lives in written)
+
+    reloaded(server, changed)
     built = served(params)
     drawn, alone = (each.submit([1, 2, 3], 4, key=7) for each in (server, built))
     server.run()
     built.run()
     assert_same_draws(drawn.result(), alone.result())
 
-    scoring = ScoringServer(Modelled("scores", model=model), rounded(initialized(model)))
-    scoring.reload(Modelled("scores", model=model), changed)
+    reloaded(scoring, Modelled("scores", model=model), changed)
     jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
 
 

@@ -36,7 +36,7 @@ import jax
 from dew import _cache
 from dew._coordination import agreed
 from dew.batch import Variables
-from dew.inference.engine import Timed, Waiting, compiled_behind, normalized, settled
+from dew.inference.engine import Timed, Waiting, admitted, checked, compiled_behind, reloaded, settled
 from dew.inference.tasks import held
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
@@ -475,22 +475,26 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """Serve `task` with `variables` in place of the current pair, both at once, for every request
         submitted after: a request is scored by the pair that laid it out, so its answer pairs one
         task with its own weights, as a task's calibration is fitted to the weights it came with.
-        The tree must match the served one (`dew.inference.engine.normalized`), and its leaves are
-        copied onto the served placement before the swap. Safe against a `step` on another thread."""
+        The tree must match the served one (`dew.inference.engine.checked`), and its leaves are
+        copied onto the served placement before the swap. Over several processes each reloads together, or
+        none does (`dew.inference.engine.admitted`). Safe against a `step` on another thread."""
         # A stage-local run's store is read on its stored layers, as the served tree holds them, by the
         # layers its task's model names.
         from dew.nn.backbones.layer_names import stage_count, stored_layers
 
-        if stage_count(variables) > 1:
+        def laid() -> Variables:
+            if stage_count(variables) <= 1:
+                return checked(variables, self.variables)
             if not isinstance(task, ModelScoring):
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
-            variables = stored_layers(task.model, variables, lazily=True)
+            return checked(stored_layers(task.model, variables, lazily=True), self.variables)
+
+        incoming = admitted(laid, pooled=self.pooled)
 
         def placed() -> Variables:
-            return normalized(variables, self.variables, place=True)
+            return reloaded(incoming, self.variables)
 
-        # Over several processes each reloads together, or none does.
         self._served = (task, agreed("reloaded weights", placed) if self.pooled else placed())
 
     @contextlib.contextmanager

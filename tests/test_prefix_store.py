@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import operator
 import os
 import shutil
 import threading
@@ -111,18 +112,17 @@ def test_a_server_reads_the_prefixes_an_earlier_one_stored(kind, tmp_path):
     """Requests of a server just opened, with nothing else to do, read a prefix an earlier server stored as
     its second request read it, each drawing to the bit what the earlier one's drew from its own pages: over
     attention alone, over a recurrent state read with the pages, and over a drafter's keys beside the
-    model's. A server of other weights reads none of it, nor does one whose weights are replaced, until it
-    serves the first weights again."""
+    model's, and whether it opened after the earlier one wrote it or before (row 19696). A server of other
+    weights reads none of it, nor does one whose weights are replaced, until it serves the first weights
+    again."""
     task = served(kind)
-    earlier = opened(task, tmp_path)
+    later, earlier = opened(task, tmp_path), opened(task, tmp_path)
     drawn(earlier, FIRST)
     assert earlier.prefix_hits == 0
     expected = drawn(earlier, SECOND, THIRD)
     hits = earlier.prefix_hits
     assert hits >= 2 * 16, hits
     assert written(earlier).dropped == 0
-
-    later = opened(task, tmp_path)
     for own, theirs in zip(drawn(later, SECOND, THIRD), expected, strict=True):
         assert_same_generation(own, theirs)
     assert later.prefix_hits == hits
@@ -187,10 +187,12 @@ def test_a_state_comes_back_from_the_store_to_pages_that_never_left(tmp_path):
 
 
 @attending("reference")
-@pytest.mark.parametrize("harm", ["gone", "cut short", "a bit flipped"])
-def test_a_harmed_entry_is_computed_again(harm, tmp_path):
+@pytest.mark.parametrize("harm", ["gone", "cut short", "a bit flipped", "refused"])
+def test_a_harmed_entry_is_computed_again(harm, tmp_path, caplog):
     """A stored page another server evicted, a crash cut short or a disk changed a bit of is a miss: a request
-    reads the pages before it, computes it and those after it again, and draws what it draws alone."""
+    reads the pages before it, computes it and those after it again, and draws what it draws alone; and so of
+    one the disk refuses to read (here a directory in its place), which is counted and logged as an error,
+    where none of the others is (row 19693: it passed for one evicted)."""
     task = served("attention")
     filled(task, tmp_path)
     later = opened(task, tmp_path)
@@ -200,6 +202,9 @@ def test_a_harmed_entry_is_computed_again(harm, tmp_path):
         path.unlink()
     elif harm == "cut short":
         os.truncate(path, path.stat().st_size // 2)
+    elif harm == "refused":
+        path.unlink()
+        path.mkdir()
     else:
         held = bytearray(path.read_bytes())
         held[len(held) // 3] ^= 1
@@ -207,6 +212,8 @@ def test_a_harmed_entry_is_computed_again(harm, tmp_path):
     (own,) = drawn(later, SECOND)
     assert later.prefix_hits == 8
     assert_same_draws(own, task([SECOND], BUDGET, key=0))
+    assert any(record.levelname == "ERROR" for record in caplog.records) == (harm == "refused")
+    assert written(later).refused == (harm == "refused")
 
 
 @attending("reference")
@@ -260,6 +267,8 @@ def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tm
     later.submit(prompt, BUDGET, key=0)
     paged_rows(later).fetch_ahead(later._waiting.queue, later.slots)
     row, = later._waiting.queue
+    assert row.looking is not None and row.looking.result()
+    paged_rows(later).fetch_ahead(later._waiting.queue, later.slots)
     assert row.fetch is not None and row.fetch.pages == 24
     # Every read still in flight: the prompt's 100 tokens now, its last 4 once they are done.
     row.fetch = dataclasses.replace(row.fetch, entries=tuple(Entry(Future()) for _ in row.fetch.entries))
@@ -364,21 +373,22 @@ def test_servers_built_under_other_numerics_or_kernels_share_no_directory(tmp_pa
 
 @pytest.mark.distributed
 def test_a_server_of_one_process_opens_its_store_asking_no_other(tmp_path):
-    """In a job of two processes the first alone serves over its own devices, with a store: it opens it,
-    reloads and draws, while the second takes part in nothing."""
+    """In a job of three processes the first alone serves over its own devices, with a store: it opens it,
+    reloads, draws and refuses weights that lie over the others' devices, while they take part in nothing."""
     from process_support import run_pools
 
-    (served_alone, idle), = run_pools(
-        ("lone_store", tmp_path / "pool", 2,
+    (served_alone, *idle), = run_pools(
+        ("lone_store", tmp_path / "pool", 3,
          {"script": Path(__file__).with_name("serving_worker.py"), "devices": 1}), timeout=300)
-    assert served_alone["directories"] == 2 and served_alone["shared"] > 0
-    assert idle == {}
+    assert served_alone["directories"] == 2 and served_alone["shared"] > 0 and served_alone["refused"]
+    assert idle == [{}, {}]
 
 
 def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     """A store bounded at five entries' bytes, given a sixth, evicts those read longest ago, whichever
     server's directory holds them, and keeps one a request read since; what it holds stays within its
-    bytes."""
+    bytes. An entry two servers of one directory both offer is written and counted once (row 19696: its second
+    write took its bytes again, and evicted what there was room for)."""
     put(store_of(tmp_path, None), *b"a")
     store = store_of(tmp_path, 5 * SIZE, "1")
     put(store, *b"bcde")
@@ -386,8 +396,9 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
              for name in b"abcdef"}
     for age, name in enumerate(b"abcde"):
         os.utime(paths[name], (1 + age, 1 + age))
-    fetch = store.fetch([b"b", b"none"], 0, lambda digest: False, stateful=False)
-    (entry,) = fetch.entries
+    asked, lacked = [b"b", b"none"], functools.partial(operator.contains, ())
+    found = store.find(asked, lacked, stateful=False).result()
+    (entry,) = store.fetch(asked, 0, lacked, found, stateful=False).entries
     np.testing.assert_array_equal(entry.reading.result()[0], np.full((4, 4), ord("b"), np.uint8))
 
     put(store, *b"f")
@@ -395,6 +406,11 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     assert {ord("b"), ord("f")} <= left and ord("a") not in left, left
     assert sum(path.stat().st_size for path in tmp_path.glob("*/*")) <= 5 * SIZE
     assert store.wants("page", b"c") and not store.wants("page", b"b")
+
+    both = [store_of(tmp_path / "shared", 2 * SIZE) for _ in range(2)]
+    for each, entry in zip([*both, both[0]], (1, 1, 2), strict=True):
+        put(each, entry)
+    assert {path.name for path in tmp_path.glob("shared/*/page-*")} == {"page-01", "page-02"}
 
 
 def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_back(tmp_path, monkeypatch):
@@ -417,7 +433,8 @@ def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_ba
     for index, store in enumerate((one, another)):
         store.use(store.opening(f"{index}" * 32, shapes))
     first, second = tmp_path / ("0" * 32) / "page-61", tmp_path / ("1" * 32) / "page-62"
-    with one._room(first, page.size) as file:
+    with one._claimed(first, page.size) as file:
+        assert file is not None
         another.put("page", b"b", [page])
         another.flush()
         assert not second.exists()
@@ -440,7 +457,8 @@ def test_a_write_that_took_its_room_before_a_lower_bound_is_held_to_it(tmp_path)
     since (row 19593), so the store has room for the next."""
     free, path = store_of(tmp_path, None), tmp_path / ("0" * 32) / "page-ff"
     put(free, *range(3))
-    with free._room(path, 6 * SIZE) as file:
+    with free._claimed(path, 6 * SIZE) as file:
+        assert file is not None
         bounded = store_of(tmp_path, 5 * SIZE, "1")
         assert not list(path.parent.glob("page-*"))
         file.write(bytes(6 * SIZE))
@@ -554,10 +572,12 @@ def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_a
     server = opening()
     with unread(tmp_path):
         server.submit(prompt, BUDGET, key=0)
-        server.step()
+        (row,) = server._waiting.queue
+        while row.fetch is None:
+            server.wait_for_reads()
+            server.step()
         assert server.awaiting
         planned = set(server._waiting_sizes())
-        (row,) = server._waiting.queue
         assert row.fetch is not None and row.fetch.pages == 15
         for start in range(0, 481, 32):
             left = server.sizes.admitted([(row, server._pieces(row, start=start))], 1)

@@ -44,6 +44,7 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Formats,
     Held,
+    Piece,
     Placement,
     PoolPrograms,
     Slots,
@@ -51,23 +52,26 @@ from dew.inference.serving_kernel import (
     compiled_for,
     contiguous_paths,
     decode_programs,
+    depth_formats,
     entry_programs,
     filling_program,
     grown_program,
     joined,
+    layable,
     lending_program,
     move_program,
     opened,
     page_programs,
     page_shapes,
-    parameter_formats,
     resident_formats,
+    split_donated,
     state_programs,
     state_shapes,
     state_shardings,
     table_program,
+    traced,
 )
-from dew.inference.serving_keys import key_data, no_rows, row_keys
+from dew.inference.serving_keys import compile_row_keys, key_data, row_keys
 from dew.inference.serving_moves import held_by_all, held_here, keyed_on, local_groups, row_groups
 from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_times, next_size, placed_after
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
@@ -132,7 +136,9 @@ class Programs:
         self.over: PoolPrograms
         """The programs over the pool the server holds (`open`, `grown`)."""
         self.weight_formats: Variables | None = None
-        """The layout the steps read each weight in (`parameter_formats`)."""
+        """The layout the steps read each weight in (`depth_formats`)."""
+        self._contiguous: frozenset[tuple[str, ...]] = frozenset()
+        """The stored paths of the weights that lie with their depth contiguous (`contiguous_paths`)."""
         self.bindings: Bindings = {}
         """The steps bound to the weights served now, which a server drops as it gives those up."""
         self.movers: dict[str, Callable] = {}
@@ -155,6 +161,9 @@ class Programs:
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.extent = 0
         """The most slots a row held once the last call ran, on any process."""
+        self._opened: tuple[PoolPrograms, dict[str, Callable]] | None = None
+        """A repeatable server's programs over the pool it opened with, and what moves that pool's pages and
+        states, which each of its batches begins with (`restarted`)."""
         self._stream = f"serving-pool-ahead/{next(_POOLED_SERVERS)}" if self.pooled else None
         """The stream its compiles behind the steps agree in, over several processes (`compile_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
@@ -201,10 +210,10 @@ class Programs:
         assert held is not None, "a step's local phase returns its outcome"
         return held, words
 
-    def placed(self, local: Sequence[np.ndarray | jax.Array]) -> list[jax.Array]:
+    def placed(self, local: Sequence[np.ndarray]) -> list[jax.Array]:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row
         where one process holds the mesh, and on a mesh over several, the admission's global arrays made
-        of each process's rows. A device's array goes from it to the others, never through the host."""
+        of each process's rows."""
         if not self.pooled:
             return jax.device_put(list(local), self._admitted)
         assert self._admitted is not None, "a server over several processes is on a mesh"
@@ -218,11 +227,18 @@ class Programs:
         """The keys of an admission's rows on this process (`row_keys`), placed as the admission is: made in
         the server's own context but for its mesh, as each process makes its own rows', and as they are
         compiled ahead (`compile`). `keys` lie wherever their requests put them, or on the host: each
-        goes to one device first, so every mix of them is one program's, and the host waits for none, given
-        or made (`placed`), so a key still being computed holds no call back."""
+        goes to one device first, so every mix of them is one program's, and each group's from there to its
+        devices by a copy alone, never through the host, so a key still being computed holds no call back."""
         with self.context(), jax.set_mesh(None):
-            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng)
-            return self.placed([made])[0]
+            made = row_keys(jax.device_put(tuple(keys), self._keyed_on), *rows, self.prng, len(self.local))
+        if self._admitted is None:
+            return made[0]
+        each, *shape = made[0].shape
+        whole = (each * self.groups, *shape)
+        groups = {device: 0 if index is None else (index[0].start or 0) // each
+                  for device, index in self._admitted.addressable_devices_indices_map(whole).items()}
+        return jax.make_array_from_single_device_arrays(whole, self._admitted, [
+            jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
 
     def blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
         """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
@@ -271,16 +287,20 @@ class Programs:
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.sizes.capacity,
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
+    def _lies(self, model: nn.Module, shapes: Slots) -> Slots:
+        """Where each leaf of a state of `shapes`, `model`'s, lies (`state_shardings`)."""
+        return state_shardings(self.mesh, shapes,
+                               offloaded=isinstance(model, Layered) and model.kv_cache.offloaded)
+
     def made(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:
         """The programs the server's steps run over a state of `shapes`, `model`'s, and `weights`, arrays or
         their shapes: its layout-choosing decode step compiled (`resident_formats`), every other at its first
         call or before it (`compile`)."""
-        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         formats, chosen = resident_formats(
             model, weights, self.pad_id, self.rows.placement, self.sizes.decode_steps, shapes,
-            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, self.transforms,
+            self._lies(model, shapes), self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.head, pooled=self.pooled,
-            weights=self.weight_formats, bindings=self.bindings)
+            weights=self.weight_formats, contiguous=self._contiguous, bindings=self.bindings)
         step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
                                       bindings=self.bindings, contiguous=self._contiguous)
                            for program in decode_programs(formats, self._admitted, compiler_options(),
@@ -293,17 +313,48 @@ class Programs:
 
     def open(self, model: nn.Module, shapes: Slots, variables: Variables, sites: Sequence) -> Variables:
         """Make the programs over the server's first pool, whose state is of `shapes`, and give the weights
-        in the layout its steps read them (`parameter_formats`), each written there once: their runs stacked
-        by `sites` hold their stages (`held_by_stage`), and each projection reads its weight in one order
-        (`contiguous_paths`), no step bound to them yet."""
+        in the layout its steps read them, each written there once (`depth_formats`): with their depth
+        contiguous where those reading them take them so (`readers_layout` over `_steps`) on every process,
+        since a route reads the kernels its process has met refused, which its peers' may not have. Each
+        projection reads its weight in one order (`contiguous_paths`), no
+        step bound to them yet. A run stacked by `sites` is one leaf of its layers' weights
+        (`held_by_stage`)."""
         with held_by_stage(sites):
-            self.weight_formats = parameter_formats(variables, self.slots // self.groups)
+            groups = layable(variables)
+        if groups:
+            from dew.nn.kernels.readers import readers_layout
+
+            _, said = self.agreed("the weights' layout", lambda: readers_layout(
+                self._steps(model, shapes, variables), groups, alone=self.slots == self.groups),
+                lambda laid: [list(path) for path in sorted(laid)])
+            laid = frozenset.intersection(*(frozenset(map(tuple, each)) for each in said))
+            with held_by_stage(sites):
+                self.weight_formats = depth_formats(variables, laid)
+                self._contiguous = contiguous_paths(self.weight_formats)
         if self.weight_formats is not None:
             variables = reloaded(variables, variables, borrowed=True, formats=self.weight_formats)
             self.weight_formats = laid_formats(variables, self.weight_formats)
-        self._contiguous = contiguous_paths(self.weight_formats)
         self.over = self.made(model, shapes, variables)
         return variables
+
+    def _steps(self, model: nn.Module, shapes: Slots, weights: Variables) -> list[Callable[[], None]]:
+        """The steps the server runs over `weights` and a state of `shapes`, each as its trace (`traced`): a
+        decoding one, and an admitting one of its shortest prompt piece and of its longest (`PagedRows.chunk`)
+        beside the rows that decode. Where the prompts prefill on a mesh of their own, its copy of the weights
+        lies as given, and the step that seats them reads these as a decoding step does."""
+        sizes, chunk = self.sizes, self.rows.chunk or 0
+        state = split_donated(jax.tree.map(lambda leaf, lies: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=lies), shapes, self._lies(model, shapes)))
+
+        def trace(placement: Placement, admission: Admission | None) -> Callable[[], None]:
+            return traced(model, weights, self.pad_id, placement, sizes.decode_steps, *state, admission,
+                          self.transforms, self.stopping, self.grammar, self.progress, self.head)
+
+        widths = () if self.apart is not None else sorted(
+            {sizes.piece([(0, length, chunk)]).width for length in (1, chunk or sizes.capacity - 1)})
+        return [trace(self.rows.placement, None), *(
+            trace(sizes.admitting(AdmittedSize(sizes.share, Piece(width))),
+                  self.blank(sizes.share, width, ())) for width in widths)]
 
     def open_movers(self, states: Variables | None) -> None:
         """Make the programs that move the pool's pages and tables and its rows' states, the last to and from
@@ -311,6 +362,8 @@ class Programs:
         self.states = states
         self.movers = {name: Fetched(program)
                        for name, program in self._mover_programs(self.over.formats).items()}
+        if self.sizes.repeatable:
+            self._opened = self.over, dict(self.movers)
 
     def _arguments(self, over: PoolPrograms, call: Call, held: tuple[Variables, Slots, Slots] | None = None
                    ) -> tuple:
@@ -345,15 +398,16 @@ class Programs:
         return Call(self.sizes.admitting(sized, held), admission, sized)
 
     def compile(self, over: PoolPrograms, calls: Iterable[Call]) -> None:
-        """Compile `over`'s steps for `calls` before any runs, and what makes and places the keys of each
-        one's rows on this process (`row_keys`)."""
+        """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
+        this process (`compile_row_keys`)."""
         rows: set[int] = set()
         for call in calls:
             self.compiled(over, call)
             if call.admission is not None:
                 rows.add(call.admission.slots.shape[0] // self.groups * len(self.local))
         for count in sorted(rows):
-            self.row_keys(*no_rows(count, self.prng))
+            with self.context(), jax.set_mesh(None):
+                compile_row_keys(count, self.prng, len(self.local), self._keyed_on)
 
     def compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -478,24 +532,27 @@ class Programs:
                             self.groups, joined(*held.state))
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
-        """Compile the decoding step at every reach and width a row takes and the admitting steps of `sizes`
-        (`admitting_calls`), each over every row, over every size the pool grows to, with the moves between
-        them."""
+        """Compile the decoding step at every reach and width a row takes and every count of rows
+        (`StepSizes.counts`), and the admitting steps of `sizes` (`admitting_calls`), over every size the
+        pool grows to, from the one a repeatable server's batches begin at, with the moves between them."""
         admitting = self.admitting_calls(sizes)
         with self.context():
-            calls = [*(self.decoding_call(Held(slots, fed, self.sizes.group))
+            calls = [*(self.decoding_call(Held(slots, fed, rows)) for rows in self.sizes.counts()
                        for slots in self.sizes.buckets() for fed in self.sizes.widths()), *admitting]
-            self.compile(self.over, calls)
+            first = self.over if self._opened is None else self._opened[0]
+            self.compile(first, calls)
             if not isinstance(self.rows, PagedRows):
                 return
-            self._compile_movers(self.over)
+            self._compile_movers(first)
             self.movers.update(self.over.movers)
-            smaller = {self.rows.pages[0].count: self.over}
+            smaller = {self.rows.pages[0].count if self._opened is None else self.rows.opened: first}
             while (part := self.rows.wanted(1, held=max(smaller))) > max(smaller):
                 if (over := self.ready.get(part)) is None:
                     over = self.ready[part] = self._compiled_over(part, calls, smaller)
                 else:
                     self.compile(over, calls)
+                    for count in smaller.keys() - over.grown.keys():
+                        over.grown[count] = self._move_onto(over, smaller[count])
                 smaller[part] = over
             self.agreed_ready = bool(self.ready)
 
@@ -756,16 +813,20 @@ class Programs:
                 return compiled.result()
         assert isinstance(self.rows, PagedRows)
         judged = dict.fromkeys((*sizes, *self.over.placed), ())
-        calls = [*self._foreseen_calls(), *self.admitting_calls(judged)]
+        # A repeatable server's steps compile as they come to it.
+        calls = [] if self.sizes.repeatable else [*self._foreseen_calls(), *self.admitting_calls(judged)]
         return self._compiled_over(part, calls, {self.rows.pages[0].count: self.over})
 
     def grown(self, part: int, sizes: Sequence[AdmittedSize]) -> tuple[int, Callable]:
         """Take over the programs over a pool of `part` pages a group or of the least size past it compiled
         already, every process together: that size, and the program that takes the weights and the state
-        over the pool held and moves it onto the larger (`grown_program`). The old pool's go with it."""
+        over the pool held and moves it onto the larger (`grown_program`). The old pool's go with it. A
+        repeatable server's pool grows to `part` itself, whatever has compiled, and keeps every size's
+        programs for the batches after (`restarted`)."""
         assert isinstance(self.rows, PagedRows)
         held, ahead = self.rows.pages[0].count, () if self.ahead is None else (self.ahead[0],)
-        part = min((size for size in (*self.ready, *ahead) if size >= part), default=part)
+        if not self.sizes.repeatable:
+            part = min((size for size in (*self.ready, *ahead) if size >= part), default=part)
         # One process that cannot compile them stops each here, none moving its state alone.
         over, _ = self.agreed("a larger pool's programs", lambda: self._taken_over(part, sizes),
                               lambda _: None)
@@ -773,9 +834,16 @@ class Programs:
             over.grown[held] = self._move_onto(over, self.over)
         self.over = over
         self.movers.update(over.movers)
-        self.ready = {size: larger for size, larger in self.ready.items() if size > part}
+        self.ready = {**self.ready, part: over} if self.sizes.repeatable else {
+            size: larger for size, larger in self.ready.items() if size > part}
         self.agreed_ready = bool(self.ready)
         return part, over.grown[held]
+
+    def restarted(self) -> None:
+        """Take back the programs over the pool a repeatable server opened with (`Server._anew`)."""
+        assert self._opened is not None, "a server whose steps are no batch's own keeps the pool it grew to"
+        self.over, movers = self._opened
+        self.movers = {**movers, **self.over.movers}
 
     @property
     def compiles_behind(self) -> bool:

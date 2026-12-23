@@ -272,14 +272,15 @@ def _settled_launches(compiled) -> int:
                if each.opcode == "custom-call")
 
 
-@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
-def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
+@pytest.mark.parametrize(("target", "slots", "laid"), [("sm90", 2, False), ("sm103", 1, True),
+                                                       ("sm103", 4, True), ("sm100", 1, True)])
+def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots, laid):
     """A server's decode step through the real serving compilation
     path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
     17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
     the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
-    unstated emits zero settled reads. On a single decode row the reduction takes the
-    weights in their depth-contiguous layout without transposing a matrix."""
+    unstated emits zero settled reads. Where the weights are laid depth-contiguous (`readers_layout`), a
+    decode of one row or of four takes them so without transposing a matrix."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -313,16 +314,17 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
                  server.sampling.head)
 
     with compiling_for(target, mesh):
-        weights = serving_kernel.parameter_formats(variables, slots)
+        paths = frozenset().union(*serving_kernel.layable(variables)) if laid else ()
+        weights = serving_kernel.depth_formats(variables, paths)
+        contiguous = serving_kernel.contiguous_paths(weights)
         formats, _ = serving_kernel.resident_formats(
             server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
             server.programs.transforms, server.programs.stopping, server.grammar, server.progress,
-            server.sampling.head,
-            weights=weights)
+            server.sampling.head, weights=weights, contiguous=contiguous)
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
         compiled, settled = serving_kernel.settled_executable(
-            decode_program.executable, arguments, contiguous=serving_kernel.contiguous_paths(weights))
-        if slots == 1:
+            decode_program.executable, arguments, contiguous=contiguous)
+        if laid:
             inputs = unboxed(compiled.input_formats[0][0])
             kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
                        if leaf_name(path) == "kernel"]
@@ -455,7 +457,7 @@ def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(b
 
 
 def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
-    """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
+    """A one-row server lays its dense kernels and expert banks depth-contiguous (`readers_layout`), and
     its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
     the decode row reads a laid kernel on Rime's GEMV where the runtime lowers Rime's composites, elsewhere
     reducing it along the contiguous depth (XLA), and a prompt's rows take the launches a row-major weight's
@@ -470,9 +472,10 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
 
     from dew import _cache
     from dew._rime import composites
+    from dew.inference import serving_kernel
     from dew.nn import moe
     from dew.nn.dense import Dense
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, readers
 
     native = composites.rime_composites_supported()
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
@@ -529,13 +532,31 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
     assert not prompt, prompt
     assert prompt_routes == compiled(256, laid=False)[1]
 
+    def reads() -> None:
+        with moe.inference_exchanges():
+            jax.eval_shape(step, spec((1, width)), kernel, kernel, banks, spec((1, slots), jnp.float32),
+                           spec((1, slots), jnp.int32))
+
+    # Alone on its device, a row lays every weight read so; else those Rime's launch reads. A layer's banks
+    # lie one way together, none so where one is a column wide.
+    dense = ("params", "laid_proj", "kernel")
+    held = {"laid_proj": kernel, **dict(zip(names, banks, strict=True))}
+    with compiling_for("sm103", mesh):
+        groups, narrow = (serving_kernel.layable({"params": {
+            name: {"kernel": leaf} for name, leaf in tree.items()}})
+            for tree in (held, {**held, "down_proj": spec((experts, hidden, 1))}))
+        assert narrow == [frozenset({dense})]
+        laid = readers.readers_layout([reads], groups, alone=True)
+        assert laid == {dense, *(("params", name, "kernel") for name in names)}
+        assert readers.readers_layout([reads], groups) == ({dense} if native else frozenset())
+
 
 def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
-    """A one-row server's storage order never overrides a named route: where a product of several
-    projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
-    their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
-    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only), as they do for a server
-    pinned to Rime's GEMMs."""
+    """A server's storage order never overrides a named route: where a product of several projections at once
+    is named (a fused MLP, side-by-side projections, joined gates), the server keeps their kernels as that
+    product reads them, and a named fused MLP's prompt rows run fused; one pinned to Rime's GEMMs, which
+    read a matrix with its depth contiguous alone, lays them so at one slot and at several
+    (`readers_layout`; sm103, compile-only)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -543,7 +564,7 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     from dew._rime import composites
     from dew.inference import serving_kernel
     from dew.nn import moe
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, readers
     from dew.nn.mlp import GatedMLP
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
@@ -554,31 +575,30 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
     params = {"params": {name: {"kernel": jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=on_gpu)}
                          for name, shape in shapes.items()}}
 
-    def served(**chosen):
+    def rows(count: int) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct((count, width), jnp.bfloat16, sharding=on_gpu)
+
+    def served(slots: int = 1, **chosen):
         with compiling_for("sm103", mesh), generation.chosen(**chosen):
-            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
+            def step(count: int) -> None:
+                with moe.inference_exchanges():
+                    jax.eval_shape(mlp.apply, params, rows(count))
+
+            contiguous = readers.readers_layout(
+                [functools.partial(step, slots), functools.partial(step, 256)],
+                serving_kernel.layable(params), alone=slots == 1)
             with (moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous),
                   generation.routes() as routes):
-                jax.jit(mlp.apply).lower(params, jax.ShapeDtypeStruct((256, width), jnp.bfloat16,
-                                                                      sharding=on_gpu))
+                jax.jit(mlp.apply).lower(params, rows(256))
         return contiguous, {route.kernel for route in routes if route.choice is generation.Choice.GATED_MLP}
 
-    assert served()[0] == {("params", name, "kernel") for name in shapes}
     for choice in ("gate_up", "qkv", "delta_gates"):
         assert not served(**{choice: "joined"})[0], choice
     assert served(gated_mlp="fused") == (frozenset(), {"fused"})
-    # A server pinned to Rime's GEMMs lays its kernels as they read them (`grouped_matmul.READS_LAID`), and
-    # where the runtime lowers them its products read those kernels where they lie.
-    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="rime"):
-        pinned = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
-        # Row 19503: a pinned server of several slots lays them so too, its prompt rows read as a decode
-        # row's, where an unnamed one of several slots keeps them as they are.
-        slotted = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
-    with compiling_for("sm103", mesh):
-        unnamed = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
-    assert pinned == slotted == {("params", name, "kernel") for name in shapes} and not unnamed
     if composites.rime_composites_supported():
-        assert served(grouped_matmul="rime")[0] == pinned
+        # Row 19503: at several slots too, whose prompt rows its products read as a decode row's.
+        for slots in (1, 4):
+            assert served(slots, grouped_matmul="rime")[0] == {("params", name, "kernel") for name in shapes}
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:

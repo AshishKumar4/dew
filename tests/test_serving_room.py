@@ -2,6 +2,7 @@
 compiled behind its steps, the rows and pieces a step admits beside a prefill mesh or none, and a server over
 several processes; each request drawing what it draws alone."""
 
+import contextlib
 import functools
 
 import jax
@@ -19,6 +20,7 @@ from serving_support import (
 )
 from test_serving import PROMPTS
 
+from dew._rime import composites
 from dew.inference import TextGeneration
 from dew.inference.loading import place
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -93,7 +95,8 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
     ring may, so neither's lie together in it, and so again once it reloads weights a trainer lays over other
     meshes, whose parts lie with the other process (row 19632), weights one process alone holds refused on
-    both before either moves one, and where its prompts prefill on a second mesh over the same processes; and
+    both before either moves one, and where its prompts prefill on a second mesh over the same processes; the
+    paged one repeatable (`Server.from_task`), its rounds one batch and then a batch each; and
     an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
@@ -108,7 +111,7 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
          {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None,
           "interleaved": interleaved or None}),
         timeout=300)
-    for drawn in ("drawn", *(["reloaded"] if interleaved else [])):
+    for drawn in ("drawn", *(["reloaded"] if interleaved else ["anew"] if paged and not prefill else [])):
         assert {**reports[0][drawn], **reports[1][drawn]} == single[drawn], drawn
     assert all(report.get("refused") for report in reports) == interleaved
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
@@ -259,15 +262,21 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     assert laid is not None and laid.page_size is None
 
 
-@pytest.mark.parametrize("rounds, sizes, prepared",
-                         [([(300, 300), (800, 800)], (16, 32), True), ([(300, 800)], (32,), True),
-                          ([(300, 300), (800, 800)], (16, 32), False)],
-                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind"])
-def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, monkeypatch):
+@pytest.mark.parametrize("rounds, sizes, prepared, repeatable",
+                         [([(300, 300), (800, 800)], (16, 32), True, False),
+                          ([(300, 800)], (32,), True, False),
+                          ([(300, 300), (800, 800)], (16, 32), False, False),
+                          ([(200, 200), (800, 800), (200, 200), (800, 800)], (8, 32, 8, 32), True, True)],
+                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind", "repeatable"])
+def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, repeatable, monkeypatch):
     """A pool of two rows that begins at eight pages and may hold 32 grows to 16 and then to 32 as its rounds'
     prompts lengthen, or to 32 at once where one round needs it, its rows' state moved from the size it held:
     each request draws what it draws alone. Prepared for its prompts (`Server.prepare`), no step compiles at
-    any size; prepared for none, each next size compiles behind the steps in turn."""
+    any size, over fewer rows as they end among a repeatable server's (row 19702); prepared for none, each
+    next size compiles behind the steps in turn. A repeatable server runs each round's requests again by the
+    same steps over the same pools to the same likelihoods, after a round that grew the pool and left its
+    prefixes, and after a release (rows 19700 and 19701: it kept the pool, and prefilled what they left), its
+    requests reading each other's prefixes within a `Server.batch` alone."""
     from process_support import compiled_while
 
     from dew.inference import serving_caches, serving_sizes
@@ -275,14 +284,29 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     for module in (serving_sizes, serving_caches):
         monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
     lone = task(Sampling(temperature=0.0), capacity=1024)
-    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1)
+    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1,
+                              cache=PagedKV(prefix_cache=True) if repeatable else None, repeatable=repeatable)
     (pool,) = paged_rows(server).pages
     assert (pool.count, paged_rows(server).most) == (8, 32)
+    if repeatable:
+        # Its pool grown as it prepares: a batch begins at the size it opened with all the same.
+        served(server, [("3" * 600, 4)])
+        assert pool.count > 8
     if prepared:
         server.prepare({length for lengths in rounds for length in lengths})
-    grown = []
+    grown, steps, drew, ran = [], [], [], server.programs.run
+
+    def watched(call, variables, resident, carried):
+        steps[-1].append((call.placement, call.size, pool.count))
+        return ran(call, variables, resident, carried)
+
+    server.programs.run = watched
     with compiled_while(Server, "step") as compiled:
         for lengths in rounds:
+            if len(steps) == 3:
+                server.release()
+                server.reload(lone.variables)
+            steps.append([])
             requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
             tickets = submitted(server, requests)
             # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
@@ -293,9 +317,24 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
                 server.programs.ahead[1].join()
             server.run()
             grown.append(pool.count)
+            drew.append([np.asarray(ticket.result().raw_log_probs) for ticket in tickets])
             assert_drawn_alone(tickets, lone, requests)
     assert tuple(grown) == sizes and not server.preempted
     assert not prepared or not compiled, compiled
+    for again in range(2, len(rounds)):
+        assert steps[again] == steps[again - 2]
+        jax.tree.map(np.testing.assert_array_equal, drew[again], drew[again - 2])
+    if repeatable:
+        # One batch of two turns: the second reads the first's pages, as no batch does another's.
+        assert not server.prefix_hits
+        with server.batch():
+            for _ in range(2):
+                assert_drawn_alone(served(server, requests), lone, requests)
+            server.submit(*requests[0], key=0)
+            with pytest.raises(ValueError), server.batch():
+                pass
+            server.run()
+        assert server.prefix_hits
 
 
 def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
@@ -741,6 +780,46 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
     assert_drawn_alone(tickets, lone, [short] * 3)
 
 
+@pytest.mark.skipif(not composites.rime_composites_supported(), reason="routes to Rime's launches")
+@pytest.mark.parametrize("stack, devices", [("plain", 1), ("scanned", 1), ("plain", 2)])
+def test_a_server_lays_its_weights_while_a_devices_rows_take_rimes_gemv(stack, devices):
+    """What a server holds its matrices in on B300s, compile-only: depth-contiguous where a device decodes
+    four rows, which Rime's split GEMV reads so where they lie, and as stored where it decodes 64, past that
+    launch's rows; so at both where a block names Rime's GEMMs, which read no other order, though a mesh
+    splits its prompts' rows. A bank of a scanned stack is laid as the layers it stacks (row 19336)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation, readers
+    from dew.nn.sharding import FORWARD, held_by_stage, placing
+
+    model = decoder().clone(emb_features=1024, num_layers=2, num_heads=8, num_kv_heads=8, head_dim=128,
+                            mlp_features=2048, max_seq_len=1024, dtype="bfloat16")
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", devices)), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def laid(rows: int, **named) -> set[str]:
+        with generation.chosen(layer_scan=stack):
+            server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0.0)),
+                                      slots=rows * devices, capacity=1024)
+            shapes = server.programs.shapes(server.model, server.variables)
+        variables = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu),
+                                 server.variables)
+        with compiling_for("sm103", mesh), placing(FORWARD), generation.chosen(layer_scan=stack, **named):
+            with held_by_stage(server._scanned[0]):
+                groups = serving_kernel.layable(variables)
+            found = readers.readers_layout(server.programs._steps(server.model, shapes, variables), groups)
+        with held_by_stage(server._scanned[0]):
+            assert serving_kernel.contiguous_paths(serving_kernel.depth_formats(variables, found)) == found
+        assert not found or found == frozenset().union(*groups)
+        return {path[1] for path in found}
+
+    assert laid(4) == {"layers_0", "layers_1"} and not laid(64)
+    assert laid(4, grouped_matmul="rime") == laid(64, grouped_matmul="rime") == {"layers_0", "layers_1"}
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_prefill_mesh_counts_the_rows_it_is_lent_as_placed_there():
     """A piece that goes on, on a prefill mesh, over what its row holds: those slots reach the mesh once the
@@ -799,9 +878,12 @@ def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():
 @pytest.mark.parametrize("meshed", [False, True], ids=["one device", "two devices"])
 def test_a_prepared_server_compiles_nothing_wherever_its_requests_keys_lie(meshed):
     """A server prepared for its prompts, on one device or its rows split over two, whose requests come with
-    keys on either device and with a seed, admitted together: none of its steps compiles, the program that
-    makes an admission's keys among them, and each request draws by its own."""
+    keys on either device and with a seed, admitted together: preparing runs no program (row 19695: it made
+    the keys of rows of no request), none of its steps compiles, the program that makes an admission's keys
+    among them, and each request draws by its own."""
     from process_support import compiled_while
+
+    from dew.nn.kernels import options
 
     lone = task(Sampling(temperature=0.0), capacity=64)
     served = lone
@@ -809,8 +891,16 @@ def test_a_prepared_server_compiles_nothing_wherever_its_requests_keys_lie(meshe
         with boxed(decoder_axes(lone.model)):
             served = lone.bind(place(lone.variables, MeshSpec().build(jax.devices()[:2]),
                                      Layout(min_shard=1, tolerance=1.0)))
-    server = Server.from_task(served, slots=4, capacity=64)
-    server.prepare([len(prompt) for prompt in PROMPTS[:3]])
+    server, ran = Server.from_task(served, slots=4, capacity=64), []
+
+    @contextlib.contextmanager
+    def watched(program, *_):
+        ran.append(program.called)
+        yield
+
+    with options.running(watched):
+        server.prepare([len(prompt) for prompt in PROMPTS[:3]])
+    assert not ran, ran
     keys = [*(jax.device_put(jax.random.key(at), jax.devices()[at]) for at in range(2)), 2]
     with compiled_while(Server, "step") as compiled:
         tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
@@ -886,8 +976,6 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     one of its launches where its server tunes (`read_picks`), alone or as one of a pool, as a program with
     that config pinned does, and its launches' own where it does not, before and after (row 18968: a tuned
     lowering was dropped for the untuned program's executable; row 19117: a pool's steps read none)."""
-    import re
-
     import tokamax
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
@@ -896,6 +984,7 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     from dew import _cache
     from dew.inference.serving_kernel import Dispatched
     from dew.nn.kernels import generation, options, tuning, tuning_run
+    from dew.nn.kernels.templates.assembled import binaries
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm80")), ("data",))
     arguments = [jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
@@ -907,10 +996,10 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
 
     program = options.program(step, static_argnums=(5,))
 
-    def compiled(**tuned) -> list[str]:
-        """The kernels the program launches, each named by the digest of the config it was made for."""
-        text = Dispatched(program, varying=(), **tuned).prepared(*arguments)[0].as_text()
-        return sorted(set(re.findall(r"\w+__l[0-9a-f]+", text)))
+    def compiled(**tuned) -> set[tuple[str, str | None]]:
+        """The kernels the program's executable carries, each with the launch it was made for."""
+        executable, *_ = Dispatched(program, varying=(), **tuned).prepared(*arguments)
+        return {(each.kernel, each.launch) for each in binaries(executable)}
 
     def timed(config) -> tuning.Timings:
         return tuning.Timings({config: tokamax.BenchmarkData(
@@ -945,7 +1034,6 @@ def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_spl
     launches there and no other kernel of the step (row 18968: the pick was read by a lowering that the
     compile dropped, and a pick of a launch in parts is keyed apart from a whole one's)."""
     import itertools
-    import re
 
     import tokamax
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -955,6 +1043,7 @@ def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_spl
     from dew.inference import serving_kernel
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels import generation, options, tuning, tuning_run
+    from dew.nn.kernels.templates.assembled import binaries
 
     compile_, compiled = jax.stages.Lowered.compile, []
 
@@ -983,15 +1072,14 @@ def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_spl
 
     rest = held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
 
-    def laid() -> tuple[serving_kernel.Formats, list[str]]:
-        """The formats the step that chooses them leaves, and the kernels its compile launches, each named by
-        the digest of the config it was made for; none where it compiled nothing."""
+    def laid() -> tuple[serving_kernel.Formats, set[tuple[str, str | None]]]:
+        """The formats the step that chooses them leaves, and the kernels its executable carries, each with
+        the launch it was made for; none where it compiled nothing."""
         compiled.clear()
         formats, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, placement, 1, shapes,
             serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        return formats, sorted({name for each in compiled[-1:]
-                                for name in re.findall(r"\w+__l[0-9a-f]+", each.as_text())})
+        return formats, {(each.kernel, each.launch) for held in compiled[-1:] for each in binaries(held)}
 
     with compiling_for("sm100", mesh), generation.chosen(decode="template"):
         formats, own = laid()
@@ -1007,7 +1095,7 @@ def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_spl
         stored = launch.op.get_autotuning_cache(tuning_run._mesh_kind(launch.placed))
         key = launch.keyed.autotuning_cache_key
 
-        def reading(pick: tuning.Timings) -> list[str]:
+        def reading(pick: tuning.Timings) -> set[tuple[str, str | None]]:
             """What the step launches with `pick` stored for the split decode."""
             stored[key] = pick
             _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
@@ -1019,8 +1107,7 @@ def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_spl
 
         # A pick's tile is fitted to the walk before it launches, where it may be the server's own again.
         read = next((names for pick in itertools.islice(picks, 4) if (names := reading(pick)) != own), own)
-    assert {name.removeprefix("00").partition("__l")[0] for name in {*read} ^ {*own}} == {
-        "attention_forward_split"}, (own, read)
+    assert {kernel for kernel, _ in read ^ own} == {"attention_forward_split"}, (own, read)
 
 
 def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):

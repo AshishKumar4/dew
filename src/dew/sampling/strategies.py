@@ -87,8 +87,8 @@ class DecoderState:
     acceptance: jax.Array | None = None
     """What a row's next speculative block drafts by where its plan prices a draft (`Speculative.price`),
     `[rows, 3]`: the candidates its blocks kept and tested so far, each block's counting less as others follow
-    (`RECALLED`), and the tokens its next block feeds (`draft_depth`); None where every block feeds
-    `plan.block`."""
+    (`RECALLED`), and the tokens its next block feeds (`draft_depth`), which a row that holds its depth
+    (`HELD`) feeds in every block; None where every block feeds `plan.block`."""
 
 
 @struct.dataclass
@@ -948,6 +948,11 @@ RECALLED = 0.9
 last ten blocks or so decide its depth, and a row that stopped drafting forgets why and tries again."""
 
 
+HELD = -1.0
+"""The count of tested candidates of a row whose blocks each draft the depth it holds, whatever they keep and
+whatever a draft costs, as every block of a step timed at a width does (`Server.draft_price`)."""
+
+
 def draft_depth(kept: ArrayLike, tested: ArrayLike, plan: Speculative, xp: ModuleType = jnp):
     """The tokens a row's block feeds, from 1 to `plan.block`, whose blocks kept `kept` of the `tested`
     candidates (`[rows]`): its first token, and each candidate after it while that pays. A candidate is kept
@@ -976,12 +981,13 @@ def _learned(acceptance: jax.Array, plan: Speculative, matched: jax.Array, offer
              active: jax.Array) -> jax.Array:
     """`acceptance` after a block that kept `matched` of the tokens it fed, its first among them, having been
     `offered` as many: it tested the kept candidates and the first it turned down. A row deepens by one token
-    a block at most, so a server knows how wide the blocks it has not read yet run."""
+    a block at most, so a server knows how wide the blocks it has not read yet run. One that holds its depth
+    (`HELD`) learns nothing."""
     kept, tested, depth = (acceptance[:, column] for column in range(3))
     kept = RECALLED * kept + (matched - 1)
     tested = RECALLED * tested + jnp.minimum(matched, offered - 1)
     learned = jnp.stack([kept, tested, jnp.minimum(draft_depth(kept, tested, plan), depth + 1)], axis=1)
-    return jnp.where(active[:, None], learned, acceptance)
+    return jnp.where((active & (acceptance[:, 1] != HELD))[:, None], learned, acceptance)
 
 
 def _coordinates(state: DecoderState, step: StepState, slots: jax.Array, held: jax.Array | None = None

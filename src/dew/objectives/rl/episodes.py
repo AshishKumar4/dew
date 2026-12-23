@@ -428,9 +428,10 @@ class EpisodeCollector:
     A served turn draws what the policy's draws: every row's tokens and likelihoods, the key folded by its
     global row."""
     repeatable: bool = True
-    """Whether a served cohort's steps are sized by its turns alone (`Server.from_task`), so its likelihoods,
-    which training weighs the episodes by, do not hang on what the server compiled before; False waits on no
-    compile."""
+    """Whether a served cohort is stepped as a new server would step its turns (`Server.from_task`), so its
+    likelihoods, which training weighs the episodes by, do not hang on what the server compiled or served
+    before; False waits on no compile, and lets `cache` name a `prefix_store`, whose pages earlier runs
+    left."""
     served: _CohortServer = field(default_factory=lambda: _CohortServer(), init=False, repr=False,
                                   compare=False)
     """The server `cache`'s cohorts share (`_ServedTurns.over`)."""
@@ -442,6 +443,8 @@ class EpisodeCollector:
         if self.sampling.eos_token_ids is None and not self.sampling.stop:
             raise ValueError("tool episodes need an EOS id or a stop string to tell a turn that ended "
                              "from one cut at its token limit")
+        if self.repeatable and self.cache is not None:
+            self.cache.check_repeatable()
         if self.journal is not None:
             # A journal records each episode's policy (`records.record_json`): a component it cannot
             # record is refused here, by name, not at its first turn's commit.
@@ -906,6 +909,9 @@ class _ServedTurns:
         self.server, self.sampling, self.first = server, sampling, first
         self.shared, self.made_for = shared, made_for
         self.histories: dict[int, np.ndarray] = {}
+        self.turns = ExitStack()
+        """The cohort's turns as one batch of its server's, whose later ones read the earlier ones' pages."""
+        self.turns.enter_context(server.batch())
 
     @classmethod
     def over(cls, policy: EpisodeInference, collector: EpisodeCollector, sampling: Sampling, *,
@@ -1013,6 +1019,7 @@ class _ServedTurns:
         """The cohort's collection returned on every process, its requests drained: the server's cache,
         states and weights released (`Server.release`, which every process the server spans takes together)
         and held for the next cohort to reload, where it can be shared."""
+        self.turns.close()
         if self.made_for is not None:
             self.server.release()
             self.shared.held(self.made_for, self.server)

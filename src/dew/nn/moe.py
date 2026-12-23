@@ -106,7 +106,7 @@ from .expert_routes import (
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
 from .kept_slices import BankReads, Kept, KeptSite, beside_kept, stated_updates
-from .kernels import formats, gemm, generation, projections
+from .kernels import formats, gemm, generation, projections, readers
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -2283,8 +2283,12 @@ class ExpertMLP(nn.Module):
         # whole that run apart, their matrices last (`BankReads`).
         reads = BankReads.of(self._projections(), kernels, self.num_experts)
         kernels = reads.kernels
-        contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
-                         for name in names)
+        # Each bank's read by the routed rows, recorded where a server asks what reads it (`readers.laid`).
+        shapes = [jnp.shape(each.stack if isinstance(each, Layered) else each)[-3:] for each in kernels]
+        laid = [readers.laid(projections.kernel_path(getattr(self, name)), x, jax.ShapeDtypeStruct(
+            bank, compute), compute, self.precision, routed=indices.shape[-1])
+            for name, bank in zip(names, shapes, strict=True)]
+        contiguous = all(laid)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
                                    compute, tuple(history is not None for history in histories), reads.sites,
                                    reads.site, contiguous, reads.each)
