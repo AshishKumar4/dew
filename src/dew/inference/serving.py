@@ -105,7 +105,7 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import pinned_get
 from dew.distributed.held_rows import HeldRows
-from dew.inference.engine import Waiting, checked, normalized, reloaded, settled, zero_padded
+from dew.inference.engine import Waiting, checked, reloaded, settled, zero_padded
 from dew.inference.prefix_store import Kind, Opening, store_identity
 from dew.inference.serving_apart import PrefillMesh
 from dew.inference.serving_caches import (
@@ -151,7 +151,7 @@ from dew.inference.tasks import Processor, TextGeneration, generation_budget, pr
 from dew.interop.drawn import held_tables
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
-from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
+from dew.nn.backbones.layer_names import Stacked, restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
 from dew.nn.kernels.options import shapes_of
@@ -329,7 +329,8 @@ class Server:
         sizes: dict[AdmittedSize, set[tuple[int, int]]] = {}
         for alone in {False, self.sizes.iterates}:
             for size, held in self.sizes.admitted(
-                    [(row, self._pieces(row, reused=self.reuses_prefixes, fitted=True, alone=alone))
+                    [(row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
+                                        fitted=True, alone=alone))
                      for row in rows], self.admission).items():
                 sizes.setdefault(size, set()).update(held)
         # As many rows as a step has room for, worked up to from one as a step does.
@@ -505,19 +506,20 @@ class Server:
             self._places = {kind: Places(kind, self.groups, self._local, rows.width, rows.pages[0].store)
                             for kind in kinds}
 
-    def _pieces(self, row: Row, *, start: int = 0, reused: bool = False, fitted: bool = False,
+    def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, fitted: bool = False,
                 alone: bool = False) -> dict[Piece, bool]:
         """The pieces `row`'s prompt prefills in from its token `start` on, each ending where a step's does
-        (`piece_end`), and where its request may read an earlier one's pages (`reused`), from each page's end;
-        and whether one of that size ends no prompt, which a step may then run alone (`Dense.alone`). Each is
-        cut, where `fitted`, to what the devices have room for now of the step that runs it, `alone` where it
-        may."""
+        (`piece_end`), and, where pages computed before may hold any of its tokens up to `reaches`, from each
+        page's end there; and whether one of that size ends no prompt, which a step may then run alone
+        (`Dense.alone`). Each is cut, where `fitted`, to what the devices have room for now of the step that
+        runs it, `alone` where it may."""
         length, rows, spans = len(row.prompt), self.rows, group_spans(row.groups)
         stateful = isinstance(rows, PagedRows) and rows.stateful
         kept = rows.boundaries(row, rows.pages[0].size) if isinstance(rows, PagedRows) and stateful else ()
         begins = {start}
-        if isinstance(rows, PagedRows) and reused:
-            begins |= set(range(rows.pages[0].size, length, rows.pages[0].size))
+        if isinstance(rows, PagedRows):
+            size = rows.pages[0].size
+            begins |= {end for end in range(size, min(length, reaches + 1), size) if end > start}
         fields = tuple(sorted(row.groups))
 
         def sized(begin: int, ends: Callable[..., int]) -> tuple[int, Piece]:
@@ -733,8 +735,7 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # Checked on the stored layers, and cast there where stacking could promote an integer row into a
-        # float bank. Rebuild the server's layout under the choices it opened with.
+        # Checked on the stored layers, a row at a time, and laid out as the server opened.
         sites, staged, served = self._scanned
         # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
         # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
@@ -744,18 +745,17 @@ class Server:
         with self.programs.context():
             if laid_out:
                 incoming = checked(variables, self._source_shapes, self._held_tables)
-            elif staged:
-                incoming = normalized(restaged(sites, normalized(
-                    stored_layers(self.model, variables), self._layered_shapes, tables=self._held_tables),
-                    served), self._source_shapes, tables=self._held_tables)
             else:
-                # Nothing stacks its rows: each leaf is cast as it is written (`reloaded`), no copy of the
-                # weights formed first.
-                incoming = checked(stored_layers(self.model, variables), self._layered_shapes,
+                # Each row where it lies, cut from a bank only as it is read (`StoredRow`).
+                incoming = checked(stored_layers(self.model, variables, lazily=True), self._layered_shapes,
                                    self._held_tables)
-        # A packed group's members are joined and cast in the one write that places it (`Members`, row 19308),
-        # and each leaf is placed once, on the served placement (`reloaded`, row 10822), straight into the
-        # layout the step reads it in (`parameter_formats`); a prefill mesh's copy placed from it on its own.
+                if staged:
+                    incoming = checked(restaged(sites, incoming, served, stack=Stacked),
+                                       self._source_shapes, self._held_tables)
+        # No copy of the weights is formed first: a run's rows are stacked (`Stacked`, row 19581) and a packed
+        # group's members joined (`Members`, row 19308), each cast, in the one write that places the leaf, on
+        # the served placement (`reloaded`, row 10822), straight into the layout the step reads it in
+        # (`parameter_formats`); a prefill mesh's copy is placed from it on its own.
         # Both lie before either is served, on every process, so a reload that fails leaves the server on the
         # weights, the rows and the cache it had (row 19428).
         packed = pack_projections(incoming, self._weight_groups, Members)
@@ -1459,23 +1459,27 @@ class Server:
     def _waiting_sizes(self) -> list[tuple]:
         """The admitting steps this process's waiting requests, as many as its slots, and its rows still
         prefilling come to (`StepSizes.admitted`), each by what is left of its prompt past the pages it shares
-        now, and past those it will once another row has written them (`Pages.promised`) or the prefix store
-        read them (`Fetch.pages`): what a pool compiled behind the steps is compiled for beside the calls
-        made."""
+        now, past those it will once another row has written them (`Pages.promised`) or the prefix store read
+        them (`Fetch.pages`), and past any fewer of the store's, where a file proves gone or damaged (row
+        19582), but with a row state, which only the last is read with: what a pool compiled behind the steps
+        is compiled for beside the calls made."""
         waiting = [row for row in self._rows.values() if row.prefilled < len(row.prompt)]
         waiting += list(self._waiting.queue)[:self.slots]
         parts = self.rows.pages if isinstance(self.rows, PagedRows) else ()
 
-        def starts(row: Row) -> set[int]:
+        def pieces(row: Row) -> Iterator[dict[Piece, bool]]:
+            # A read that has ended is told by the pages it left (`shared`), looked at after it.
+            read = 0 if row.fetch is None or row.fetch.ready else row.fetch.pages
             shared = (len(part.shared(row.prompt, row.salt)) * part.size for part in parts)
             now = max(row.prefilled, *shared, 0)
-            read = 0 if row.fetch is None else row.fetch.pages
-            later = (max(part.promised(row.prompt, row.salt), read) * part.size for part in parts)
-            return {now, *(max(now, start) for start in later)}
+            partly = max((read * part.size for part in parts if part.states is None), default=0)
+            yield self._pieces(row, start=now, reaches=partly)
+            for start in {max(part.promised(row.prompt, row.salt), read) * part.size for part in parts}:
+                if start > now:
+                    yield self._pieces(row, start=start)
 
         return [tuple(size) for size in self.sizes.admitted(
-            [(row, self._pieces(row, start=start)) for row in waiting for start in sorted(starts(row))],
-            len(waiting))]
+            [(row, each) for row in waiting for each in pieces(row)], len(waiting))]
 
     @staticmethod
     def _sizes_said(said: Sequence[Mapping]) -> list[AdmittedSize]:

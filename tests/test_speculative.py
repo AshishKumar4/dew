@@ -105,6 +105,15 @@ def greedy_walk(model, params, prompts, steps: int) -> np.ndarray:
     return np.asarray(walk(prompts))
 
 
+def assert_emits_the_walk(model, params, prompts, steps: int, strategy) -> None:
+    """At zero temperature a decode of `strategy` fills its budget with the greedy walk (`greedy_walk`)."""
+    drawn = generate(model, params, prompts, steps, key=jax.random.key(1),
+                     sampling=Sampling(temperature=0, strategy=strategy))
+    np.testing.assert_array_equal(np.asarray(drawn.tokens)[:, prompts.shape[1]:],
+                                  greedy_walk(model, params, prompts, steps))
+    np.testing.assert_array_equal(np.asarray(drawn.lengths), steps)
+
+
 LONGROPE_CASES = [(np.asarray([[1, 2, 3], [7, 8, 9]], np.int32), 6),
                   (np.asarray([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]], np.int32), 2)]
 """Two rows' prompts that cross LongRoPE's change past their third token, and two that start at it, each
@@ -112,23 +121,20 @@ with its budget."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("case", range(len(LONGROPE_CASES)))
-@pytest.mark.parametrize("kind", ["attention", "recurrent", "dspark"])
-def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, case):
+@pytest.mark.parametrize("kind, case, strategy", [
+    *((kind, case, Speculative(block=3)) for kind in ("attention", "recurrent", "dspark") for case in (0, 1)),
+    ("recurrent", 0, TreeSpeculative(TreeShape.widths(2, 1)))],
+    ids=[*(f"{kind}-{case}" for kind in ("attention", "recurrent", "dspark") for case in (0, 1)), "tree"])
+def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, case, strategy):
     """A LongRoPE crossing rebuilds every cache the decode keeps (`decode_ops`), a prediction depth's or
     a block drafter's with the trunk's, so speculating across it at zero temperature emits the greedy
     walk (`greedy_walk`). A row whose candidates would cross feeds its block's first token alone and walks
     the one after it (`strategies.block_step`), crossing in the block's one verify; a prompt that starts so
-    walks a token a block and still fills its budget. Each case a test of its own, its programs its own
+    walks a token a block and still fills its budget. So does a row whose tree, a pass a leaf's path
+    (`chain_tree`), would cross: it keeps none of it. Each case a test of its own, its programs its own
     (ledger 3892: DSpark's two took 168 s in one test)."""
-    model, params = longrope_speculator(kind)
-    held, steps = LONGROPE_CASES[case]
-    prompts = jnp.asarray(held)
-    speculated = generate(model, params, prompts, steps, key=jax.random.key(1),
-                          sampling=Sampling(temperature=0, strategy=Speculative(block=3)))
-    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
-                                  greedy_walk(model, params, prompts, steps))
-    np.testing.assert_array_equal(np.asarray(speculated.lengths), steps)
+    prompts, steps = LONGROPE_CASES[case]
+    assert_emits_the_walk(*longrope_speculator(kind), jnp.asarray(prompts), steps, strategy)
 
 
 def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
@@ -167,7 +173,6 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
 
     from dew.nn.inputs import ModelInputs
     from dew.nn.kernels import generation
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
     from dew.sampling import decoding
     from dew.sampling.decoding import StepState
     from dew.sampling.strategies import block_step
@@ -179,9 +184,7 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
         stack = contextlib.ExitStack()
         request.addfinalizer(stack.close)
         stack.enter_context(generation.chosen(delta_decode="fused"))
-        model = predictor(mixer=GatedDeltaNetMixer(
-            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
-            linear_value_head_dim=128, **({"linear_conv_kernel_dim": 1} if kind == "fused one-tap" else {})))
+        model = predictor(mixer=_fused_net(1 if kind == "fused one-tap" else 4))
     else:
         model = predictor(kind)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
@@ -312,23 +315,6 @@ def test_a_block_across_a_longrope_change_answers_each_token_as_the_walk_does(dr
                     seeds=CROSSING_SEEDS[drafting], truth_fn=truth)
 
 
-@attending("reference")
-@pytest.mark.parametrize("kind", ["recurrent"])
-def test_tree_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind):
-    """A tree drafted by a prediction depth's picks or by a block drafter's, a pass a leaf's path
-    (`chain_tree`), verified across a LongRoPE crossing at zero temperature, emits the greedy walk: a row
-    whose tree would cross the change keeps none of it and walks its block's one token, as a chain's
-    block does (`test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk`)."""
-    model, params = longrope_speculator(kind)
-    held, steps = LONGROPE_CASES[0]
-    prompts = jnp.asarray(held)
-    speculated = generate(model, params, prompts, steps, key=jax.random.key(1),
-                          sampling=Sampling(temperature=0, strategy=TreeSpeculative(TreeShape.widths(2, 1))))
-    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
-                                  greedy_walk(model, params, prompts, steps))
-    np.testing.assert_array_equal(np.asarray(speculated.lengths), steps)
-
-
 LAW_ROWS, LAW_SEEDS, LAW_TEMPERATURE = 512, 8, 4.0
 """The law's draws: each seed a call of `LAW_ROWS` copies of one prompt, every row drawn apart, at a
 temperature that spreads the tiny decoder's chances over every token, so each pair is drawn often enough
@@ -364,6 +350,14 @@ def test_a_blocks_first_two_tokens_are_drawn_as_the_target_draws_them(plan, top)
     assert_draws_as_declared(counts, chances[kept], "a speculative block's first two tokens", seeds=LAW_SEEDS)
 
 
+def drawing(rows: int):
+    """`rows` rows still drawing, none with a token yet."""
+    from dew.sampling.decoding import StepState
+
+    return StepState(jnp.zeros((rows, 1), jnp.int32), jnp.ones((rows, 1), bool), jnp.zeros(rows, jnp.int32),
+                     jnp.ones(rows, bool), jax.random.split(jax.random.key(0), rows))
+
+
 @pytest.mark.parametrize("top, p", [(3, None), (3, 0.7), (1, None), (13, None)])
 def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targets_law(top, p):
     """A draft under a top-k proposes among exactly `k` tokens, the first places of scores tied at the cutoff,
@@ -372,13 +366,12 @@ def test_a_draft_of_a_chains_few_tokens_and_what_a_rejection_draws_make_the_targ
     2211.17192, algorithm 1), over scores of a few values, most of them tied, and with a top-p after it. A
     row that turned none down reads the target's own."""
     from dew.sampling import decoding
-    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.decoding import TopK, TopP
     from dew.sampling.strategies import less
 
     transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
     scores = np.random.default_rng(0).integers(0, 4, (2, 64, 13)).astype(np.float32) / 2
-    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
-                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    step = drawing(64)
     target, kept = transforms(step, jnp.asarray(scores[0])), transforms.kept(step, jnp.asarray(scores[1]))
     assert kept is not None and kept.ids.shape == (64, top)
     q = np.zeros((64, 13))
@@ -403,15 +396,14 @@ def test_a_draft_over_a_split_vocabulary_holds_the_tokens_it_holds_off_the_mesh(
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.sampling import decoding
-    from dew.sampling.decoding import StepState, TopK, TopP
+    from dew.sampling.decoding import TopK, TopP
     from dew.sampling.strategies import less
     from dew.telemetry import hlo
 
     width = 104
     transforms = decoding.chain(decoding.components([TopK(top), *([] if p is None else [TopP(p)])]))
     scores = np.random.default_rng(0).integers(0, 9, (2, 8, width)).astype(np.float32) / 2
-    step = StepState(jnp.zeros((8, 1), jnp.int32), jnp.ones((8, 1), bool), jnp.zeros(8, jnp.int32),
-                     jnp.ones(8, bool), jax.random.split(jax.random.key(0), 8))
+    step = drawing(8)
     rejected = jnp.arange(8) % 3 > 0
 
     def drafted(target, proposed):
@@ -447,15 +439,14 @@ def test_a_rejection_with_nothing_left_of_the_target_draws_as_the_target(top):
     from, the target's own where nothing at all is left, as a one-token draft leaves."""
     from dew._distributions import wellformed
     from dew.sampling import decoding
-    from dew.sampling.decoding import StepState, TopK
+    from dew.sampling.decoding import TopK
     from dew.sampling.strategies import less
 
     transforms = decoding.chain([TopK(top)])
     rng = np.random.default_rng(0)
     # No two scores of a row alike, so the target keeps the draft's own tokens and none beside them.
     scores = jnp.asarray(rng.permuted(np.tile(np.arange(13, dtype=np.float32) / 3, (64, 1)), axis=1))
-    step = StepState(jnp.zeros((64, 1), jnp.int32), jnp.ones((64, 1), bool), jnp.zeros(64, jnp.int32),
-                     jnp.ones(64, bool), jax.random.split(jax.random.key(0), 64))
+    step = drawing(64)
     target, kept = transforms(step, scores), transforms.kept(step, scores)
     assert kept is not None
     alike = kept._replace(scores=jnp.take_along_axis(target, kept.ids, axis=1))
@@ -552,10 +543,7 @@ def test_a_media_decoder_over_streams_drafts_from_the_streams_its_prediction_dep
         image_token_id=1)
     prompts = jnp.asarray([[2, 3, 4], [5, 6, 7]], jnp.int32)
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), prompts))
-    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
-                          sampling=Sampling(temperature=0, strategy=Speculative(block=3)))
-    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
-                                  greedy_walk(model, params, prompts, 6))
+    assert_emits_the_walk(model, params, prompts, 6, Speculative(block=3))
     objective = LMObjective(model, prompts.shape[1] - 1, mtp_weight=0.5)
     step = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
     grads = jax.grad(lambda params: objective.scalar_loss(params, {"text": prompts}, step)[0])(params)
@@ -575,7 +563,7 @@ def test_a_cross_attending_decoder_drafting_with_its_depth_emits_its_greedy_walk
 
     model = predictor("attention", cross_attention=CrossAttention(layer_ids=(0,), context_length=4,
                                                                   context_features=6))
-    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((2, 3), jnp.int32)))
+    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32)))
     # Its blocks' gates away from zero, so the context moves the draws.
     params = jax.tree_util.tree_map_with_path(
         lambda path, leaf: jnp.full_like(leaf, 0.8) if path[-1].key.startswith("alpha_") else leaf, params)
@@ -777,6 +765,25 @@ def test_a_staged_verify_takes_the_fused_token_where_a_lone_tokens_wave_would_no
         assert decode_kernel(state, groups=16, fuses=True, tokens=4) == "fused"
 
 
+def _fused_net(taps: int = 4):
+    """A gated delta net at a head's widths its fused decode kernel takes, its conv of `taps`."""
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+    return GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                              linear_value_head_dim=128, linear_conv_kernel_dim=taps)
+
+
+def _staged_state(model, rows: int):
+    """`model`'s parameters and the state a prompt of eight tokens of `rows` rows leaves, as shapes."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
+
+    ids = jnp.ones((rows, 8), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    return params, jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
+                                                               decode_ops(model, params, 0, None))[0], params)
+
+
 def _committing(model):
     """A staged verify of each row's tokens (`DecodeOps.verify`) and the commit keeping the first `kept` of
     them (`DecodeOps.commit`), its cache, as one program of `(params, state, tokens, kept)`."""
@@ -789,35 +796,25 @@ def _committing(model):
 
     return committing
 
+
 def test_a_one_tap_staged_verify_and_its_commit_step_their_tokens_in_one_launch():
     """A gated delta net of a one-tap conv (`linear_conv_kernel_dim=1`, no history between its tokens), its
     fused token named, lowered for an sm103: a staged verify of three tokens and a commit folding a part of
     them each step their tokens in one launch a layer (`recurrence_steps`, the commit's state-only), every
     token's conv scaled first, and none a launch a token (row 19462: its zero-width history held no block,
     and each token ran a launch of its own, the state read and written a token)."""
-    from dew.nn.inputs import ModelInputs
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import reached_calls
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-    from dew.sampling.text import decode_ops, prefill_state
 
-    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
-                               linear_value_head_dim=128, linear_conv_kernel_dim=1)
-    model = decoder().clone(mixer=mixer, max_seq_len=16)
-    rows, block = 4, 3
-    ids = jnp.ones((rows, 8), jnp.int32)
-    params = jax.eval_shape(model.init, jax.random.key(0), ids)
-    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
-                                                        decode_ops(model, params, 0, None))[0], params)
-
-    committing = _committing(model)
-
+    model, rows, block = decoder().clone(mixer=_fused_net(1), max_seq_len=16), 4, 3
+    params, state = _staged_state(model, rows)
     with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
-        lowered = jax.jit(committing).trace(params, state, jnp.zeros((rows, block), jnp.int32),
+        lowered = jax.jit(_committing(model)).trace(params, state, jnp.zeros((rows, block), jnp.int32),
                                             jnp.ones(rows, jnp.int32)).lower(lowering_platforms=("cuda",))
     names = sorted({call.name.split("__l")[0] for call in reached_calls(lowered) if call.kind == "mosaic_gpu"
                     and call.name.startswith("recurrence_step")})
     assert names == ["recurrence_steps", "recurrence_steps_state"], names
+
 
 def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) run through the kernel a
@@ -833,22 +830,13 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     state alone, ran in both)."""
     import collections
 
-    from dew.nn.inputs import ModelInputs
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import reached_calls
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-    from dew.sampling.text import decode_ops, prefill_state
+    from dew.sampling.text import decode_ops
 
-    # A gated delta net at a head's widths its fused decode kernel takes.
-    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
-                               linear_value_head_dim=128)
-    model = decoder().clone(mixer=mixer, max_seq_len=16)
     # Two tokens, one fewer than its conv holds, so no operand of the history's stands for the tokens'.
-    rows, block = 4, 2
-    ids = jnp.ones((rows, 8), jnp.int32)
-    params = jax.eval_shape(model.init, jax.random.key(0), ids)
-    state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(ids),
-                                                        decode_ops(model, params, 0, None))[0], params)
+    model, rows, block = decoder().clone(mixer=_fused_net(), max_seq_len=16), 4, 2
+    params, state = _staged_state(model, rows)
 
     def decoded(params, state, token):
         return decode_ops(model, params, 0, None).advance(state, token, jnp.ones(rows, bool)).logits
@@ -965,39 +953,6 @@ def _drawn_away(params):
         for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
 
 
-def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pass():
-    """A speculative draft through the first passes of an Euler loop (`Loop.euler`, each pass moving its state
-    a share of the loop's steps) runs those passes alone, the short walk it asks for: its step writes the
-    more of the cache the more passes it runs and less than a step of every pass, its logits other than
-    every pass's, and the blocks it drafts emit the greedy walk each verify of every pass checks (row 17290's
-    review: the draft was refused, as a count that would leave the block's output short)."""
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.inputs import ModelInputs
-    from dew.sampling.text import decode_ops, prefill_state
-
-    model = predictor("attention", num_nextn_predict_layers=0, loop=Loop(4, step_norm=False, euler=True))
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
-    ops = decode_ops(model, params, 0, None)
-    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
-    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
-
-    def written(after) -> int:
-        pairs = zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True)
-        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
-
-    drafts = [ops.shallow(state, token, active, passes) for passes in (1, 2, 3)]
-    full = ops.advance(state, token, active)
-    counts = [written(drafted) for drafted, _ in drafts]
-    assert 0 < counts[0] < counts[1] < counts[2] < written(full), counts
-    assert drafts[1][1].shape == full.logits.shape
-    assert not np.array_equal(np.asarray(drafts[1][1]), np.asarray(full.logits))
-    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
-                          sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=2)))
-    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
-                                  greedy_walk(model, params, prompts, 6))
-
-
 def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
     """A looped decoder drafting its blocks with a Markov block drafter (`MarkovBlockDraft`, whose speculative
     decode records its target's visits) asked for every pass of its loop (`generate`'s `loop_passes`, a
@@ -1100,28 +1055,49 @@ def test_a_block_drafting_loop_speculates_at_fewer_passes_its_taps_reach_as_it_w
             server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=fewest - 1)
 
 
-def looped_predictor():
-    """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
-    no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
+@pytest.mark.parametrize("euler, passes", [(False, (1, 2)), (True, (2,))], ids=["whole passes", "euler"])
+def test_a_loops_first_passes_draft_blocks_that_emit_the_greedy_walk(euler, passes):
+    """A looped decoder drafting its blocks through its loop's first passes (LoopSpec,
+    `Speculative.draft_passes`: the model itself run through them and its head, `DecodeOps.shallow`), whole
+    passes or an Euler loop's, each a share of its steps, and verifying them through every pass in one staged
+    call, emits the greedy walk of every pass. A draft's step hands back the cache tree of every pass as the
+    decode keeps it, having written the more of it the more passes it runs and less than a step of every pass,
+    its logits other than that step's; one of every pass, a plan or a model with none to draft through are
+    refused (row 17290)."""
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
 
-    return predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=Loop(3, step_norm=False))
-
-
-@pytest.mark.parametrize("passes", [1, 2])
-def test_a_loops_first_passes_draft_blocks_that_emit_the_greedy_walk(passes):
-    """A looped decoder drafting each block's candidates through its loop's first passes (LoopSpec,
-    `Speculative.draft_passes`: the model itself run through them and its head, `DecodeOps.shallow`) and
-    verifying them through every pass in one staged call, at zero temperature, emits the greedy walk of
-    every pass (row 17290)."""
-    model = looped_predictor()
+    loop = Loop(4 if euler else 3, step_norm=False, euler=euler)
+    model = predictor("attention", num_layers=2, num_nextn_predict_layers=0, loop=loop)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = jax.jit(model.init)(jax.random.key(0), prompts)
-    plan = Speculative(block=3, draft_passes=passes)
-    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
-                          sampling=Sampling(temperature=0, strategy=plan))
-    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
-                                  greedy_walk(model, params, prompts, 6))
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    for count in passes:
+        assert_emits_the_walk(model, params, prompts, 6, Speculative(block=3, draft_passes=count))
+
+    ops = decode_ops(model, params, 0, None)
+    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
+
+    def written(after) -> int:
+        assert jax.tree.map(jnp.shape, after.cache) == jax.tree.map(jnp.shape, state.cache)
+        pairs = zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True)
+        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
+
+    drafts = [ops.shallow(state, token, active, count) for count in range(1, loop.steps)]
+    full = ops.advance(state, token, active)
+    counts = [0, *(written(drafted) for drafted, _ in drafts), written(full)]
+    assert all(np.diff(counts) > 0), counts
+    assert drafts[-1][1].shape == full.logits.shape
+    assert not np.array_equal(np.asarray(drafts[-1][1]), np.asarray(full.logits))
+    with pytest.raises(ValueError):
+        ops.shallow(state, token, active, loop.steps)
+    with pytest.raises(ValueError):
+        Speculative(block=3, draft_passes=0)
+    plain = predictor("attention", num_nextn_predict_layers=0)
+    with pytest.raises(ValueError):
+        generate(plain, jax.jit(plain.init)(jax.random.key(0), prompts), prompts, 4, key=jax.random.key(0),
+                 sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=1)))
 
 
 SAMPLED_DRAFT_SEEDS = 8
@@ -1201,39 +1177,6 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
         assert any(not np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
     for index in beyond:
         assert all(np.array_equal(new, old) for new, old in zip(after[index], before[index], strict=True))
-
-
-def test_a_draft_of_a_loops_first_passes_writes_their_caches_alone():
-    """A draft's step through a loop's first passes (`DecodeOps.shallow`) hands back the cache tree of every
-    pass as the decode keeps it, each leaf of its shape, having written the more of it the more passes it
-    runs and less than a step of every pass: no later pass's cache read or written; one of every pass, a
-    model that loops none, and no pass at all are refused (row 17290)."""
-    from dew.nn.inputs import ModelInputs
-    from dew.sampling.text import decode_ops, prefill_state
-
-    model = looped_predictor()
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = jax.jit(model.init)(jax.random.key(0), prompts)
-    ops = decode_ops(model, params, 0, None)
-    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
-    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
-
-    def written(after) -> int:
-        assert jax.tree.structure(after.cache) == jax.tree.structure(state.cache)
-        pairs = list(zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True))
-        assert all(new.shape == old.shape for new, old in pairs)
-        return sum(int(np.sum(np.asarray(new) != np.asarray(old))) for new, old in pairs)
-
-    drafted = [written(ops.shallow(state, token, active, passes)[0]) for passes in (1, 2)]
-    assert 0 < drafted[0] < drafted[1] < written(ops.advance(state, token, active))
-    with pytest.raises(ValueError):
-        ops.shallow(state, token, active, 3)
-    with pytest.raises(ValueError):
-        Speculative(block=3, draft_passes=0)
-    plain = predictor("attention", num_nextn_predict_layers=0)
-    with pytest.raises(ValueError):
-        generate(plain, jax.jit(plain.init)(jax.random.key(0), prompts), prompts, 4, key=jax.random.key(0),
-                 sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=1)))
 
 
 def test_a_head_wider_than_the_vocabulary_holds_every_token_then_none():
