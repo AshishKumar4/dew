@@ -40,6 +40,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank, SpanOffsets
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
+from ..qsa import Kept
 from ..sharding import (
     placed_for_map,
     placed_zeros,
@@ -410,10 +411,12 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
     the last pass's; a driven loop's carry) that holds the call's `batch` rows holds its `length` tokens
     beside them (`[B, S, ...]`), as `compacted` gathers and scatters them: a cross-attention's context
     `[B, C, D]`, its lengths `[B]`, a bias over heads `[B, H, S, S]` or a CSA2 layer's compressed entries
-    `[B, S // rate, D]` holds the rows alone, and a pass reading or leaving one runs over every row."""
+    `[B, S // rate, D]` holds the rows alone, and a pass reading or leaving one runs over every row. A
+    selection the passes share (`Kept`) gathers by its queries, whatever holds it."""
     return all(_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
                or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length)
-               for leaf in jax.tree.leaves(tree, is_leaf=_coordinates))
+               for leaf in jax.tree.leaves(tree, is_leaf=lambda node: _coordinates(node) or isinstance(
+                   node, Kept)))
 
 
 def _coordinates(node) -> bool:
@@ -798,7 +801,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     compacted row holds its documents (`_coordinates_repacked`), a block router's blocks numbered along it
     again (`_blocks_repacked`). A slot no document fills, and a row in the
     bucket beside them, runs the pass too, its state no output reads. A call holding a row-holding array
-    beside them runs its passes over every row (`compactable`). A messaged loop's memory lanes and pending
+    beside them runs its passes over every row (`compactable`). A selection the passes share gathers by its
+    queries (`Kept.gathered`). A messaged loop's memory lanes and pending
     total (`MemoryBank`) gather and scatter by their rows and tokens, their second and third axes."""
     groups, rows, _ = plan.source.shape
     batch = groups * rows
@@ -847,6 +851,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         def row_of(leaf):
             if _coordinates(leaf):
                 return _coordinates_repacked(leaf, plan, size, capacity)
+            if isinstance(leaf, Kept):
+                return leaf.gathered(lambda queries: gathered(queries, size))
             if isinstance(leaf, SpanOffsets):
                 return SpanOffsets(gathered(leaf.entered, size, 1), gathered(leaf.endpoints, size, 1))
             if isinstance(leaf, MemoryBank):
@@ -861,7 +867,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                 return dataclasses.replace(held, blocks=_blocks_repacked(leaf.blocks, plan, size))
             return leaf if axis_of(leaf) is None else gathered(leaf, size)
         return jax.tree.map(row_of, tree, is_leaf=lambda node: (
-            _coordinates(node) or isinstance(node, (MemoryBank, SpanOffsets)) or _numbers_blocks(node)))
+            _coordinates(node) or isinstance(node, (Kept, MemoryBank, SpanOffsets)) or _numbers_blocks(node)))
 
     def put(full_tree, part, size: int):
         def placed(full, each):
@@ -875,9 +881,11 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                          else scattered(full.point, each.point, size, 0 if axis_of(full.point) == 0 else 1))
                 pending = None if full.pending is None else scattered(full.pending, each.pending, size, 1)
                 return MemoryBank(point, scattered(full.lanes, each.lanes, size, 1), pending)
-            return each if axis_of(full) is None else scattered(full, each, size)
+            # A selection stays the first pass's, which no later one makes anew.
+            held = full if isinstance(full, Kept) else each
+            return held if axis_of(full) is None else scattered(full, each, size)
         return jax.tree.map(placed, full_tree, part,
-                            is_leaf=lambda node: isinstance(node, (MemoryBank, SpanOffsets)))
+                            is_leaf=lambda node: isinstance(node, (Kept, MemoryBank, SpanOffsets)))
 
     def bucket(size: int, capacity: int | None):
         def run(module, carry):

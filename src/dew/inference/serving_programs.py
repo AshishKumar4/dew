@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from jax.experimental import checkify
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache
@@ -67,7 +68,7 @@ from dew.inference.serving_kernel import (
     table_program,
 )
 from dew.inference.serving_keys import key_data, no_rows, row_keys
-from dew.inference.serving_moves import held_by_all, keyed_on, local_groups, row_groups
+from dew.inference.serving_moves import held_by_all, held_here, keyed_on, local_groups, row_groups
 from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_times, next_size, placed_after
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
 from dew.inference.serving_sizes import StepSizes
@@ -604,29 +605,33 @@ class Programs:
         return agreed_fits(sizes, [fits for _, fits in every])
 
     def seconds(self, held: Held, variables: Variables, resident: Slots, carried: Slots
-                ) -> tuple[float, Slots, Slots]:
+                ) -> tuple[float, Slots, Slots, checkify.Error]:
         """The seconds the decoding step that reads and runs `held` takes with every row drawing over a full
-        cache (`filling_program`), whose state no request's row lies in: the median of a few runs past its
-        first, which may compile it, of the slowest process, which each step waits for; and the state it
-        leaves, its rows still drawing."""
+        cache, as many tokens as the step is wide (`filling_program`), whose state no request's row lies in:
+        the median of a few runs past its first, which may compile it, of the slowest process, which each step
+        waits for; the state it leaves, its rows still drawing; and the runs' device checks, whose failure
+        leaves the seconds no step's."""
         call = self.decoding_call(held)
         filled = filling_program(
             self.over.formats, self.sizes.capacity - self.sizes.written, self.groups,
-            self.rows.pages[0].count if isinstance(self.rows, PagedRows) else 0, self.sizes.opening)
+            self.rows.pages[0].count if isinstance(self.rows, PagedRows) else 0, held.tokens)
 
-        def timed() -> tuple[float, Slots, Slots]:
-            state, rows, took = resident, carried, []
+        def timed() -> tuple[float, Slots, Slots, checkify.Error]:
+            state, rows, took, failed = resident, carried, [], None
             with self.context():
                 for _ in range(6):
                     state, rows = jax.block_until_ready(filled(state, rows))
                     began = time.perf_counter()
-                    _, (state, rows, _) = self.run(call, variables, state, rows)
+                    error, (state, rows, _) = self.run(call, variables, state, rows)
                     jax.block_until_ready((state, rows))
                     took.append(time.perf_counter() - began)
-            return statistics.median(took[1:]), state, rows
+                    error = jax.tree.map(held_here, error)
+                    failed = error if failed is None or failed.get() is None else failed
+            assert failed is not None
+            return statistics.median(took[1:]), state, rows, failed
 
-        (_, state, left), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
-        return max(said), state, left
+        (_, state, left, failed), said = self.agreed("a step's seconds", timed, lambda ran: ran[0])
+        return max(said), state, left, failed
 
     def foreseen(self) -> int:
         """The size to compile behind the steps now, by a group's pages, 0 for none: where a waiting request

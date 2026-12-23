@@ -1563,13 +1563,14 @@ def move_program(formats: Formats) -> OuterProgram:
                          out_shardings=halves)
 
 
-def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int,
-            opening: np.ndarray | None) -> tuple[Slots, Slots]:
+def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int, tokens: int
+            ) -> tuple[Slots, Slots]:
     """The state with every row drawing on from `slots` cached tokens (whole pages of them), so a step reads
     what it does once its rows are that long (`Programs.seconds`), over whatever keys lie there. A paged row's
     table names its group's `pages` (0 for a dense cache) in turn up to there and the null page past it
-    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows draft as a fresh one
-    does (`opening`)."""
+    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows that draft by price
+    draft `tokens` tokens, all a step so wide feeds, in each of its blocks: one after drafts that kept none,
+    the whole block after drafts that kept all, more of them than a block's outcome moves (`_learned`)."""
     state = joined(resident, carried)
     capacity, decoder = state.tokens.shape[1] // 2, state.decoder
     columns = [leaf.shape[-1] for path, leaf in jax.tree_util.tree_leaves_with_path(decoder.cache)
@@ -1592,18 +1593,18 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
         positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
         pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
         acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
-            jnp.asarray(opening), decoder.acceptance.shape))
+            jnp.asarray([1e30 * (tokens > 1), 1e30, tokens], decoder.acceptance.dtype),
+            decoder.acceptance.shape))
     return split_donated(dataclasses.replace(
         state, decoder=decoder, step=jnp.ones_like(state.step), budget=jnp.full_like(state.budget, capacity),
         active=jnp.ones_like(state.active)))
 
 
-def filling_program(formats: Formats, slots: int, groups: int, pages: int,
-                    opening: np.ndarray | None) -> OuterProgram:
-    """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens
-    (`_filled`), the matrices updated in place."""
+def filling_program(formats: Formats, slots: int, groups: int, pages: int, tokens: int) -> OuterProgram:
+    """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens,
+    drafting `tokens` (`_filled`), the matrices updated in place."""
     halves = split_donated(formats)
-    return outer_program(functools.partial(_filled, slots=slots, groups=groups, pages=pages, opening=opening),
+    return outer_program(functools.partial(_filled, slots=slots, groups=groups, pages=pages, tokens=tokens),
                          donate_argnums=(0,), in_shardings=halves, out_shardings=halves)
 
 

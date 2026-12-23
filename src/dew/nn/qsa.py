@@ -143,6 +143,19 @@ class Kept(NamedTuple):
     runs: KeyBits | None = None
     mask: jax.Array | None = None
 
+    def gathered(self, rows: Callable[[jax.Array], jax.Array]) -> Kept:
+        """This choice for the queries `rows` gathers (`[B, Q, ...]` to `[R, Q, ...]`), each at its own slot
+        of another row, as its document's keys are (`loop_stopping.compacted`): a key is named by its slot,
+        and none outside its query's document is, so each names the keys it named."""
+        def turned(leaf: jax.Array) -> jax.Array:
+            return jnp.swapaxes(rows(jnp.swapaxes(leaf, 1, 2)), 1, 2)
+
+        return Kept(None if self.slots is None else rows(self.slots),
+                    None if self.counts is None else rows(self.counts),
+                    None if self.runs is None else dataclasses.replace(
+                        self.runs, words=turned(self.runs.words)),
+                    None if self.mask is None else turned(self.mask))
+
 
 class QSAIndexer(nn.Module):
     """The indexer's own weights and its heads: `index_qk_proj`, `q_layernorm`, `k_layernorm`."""
