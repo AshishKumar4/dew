@@ -33,7 +33,7 @@ from dew._devices import device_memory
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
 from dew.communicators import loaded_program
-from dew.nn.kernels.generation import assumption, gpu_target
+from dew.nn.kernels import generation
 from dew.nn.kernels.options import compiler_options
 from dew.nn.sharding import trace_context
 from dew.telemetry.instrumentation import StepFlops, step_flops
@@ -65,7 +65,7 @@ def search_policy() -> tuple:
     Rule membership is independent of the process's hash seed."""
     rules = {name: sorted(value) if isinstance(value, frozenset) else value
              for name, value in vars(_cache.ALGEBRA.value).items()}
-    target = assumption()
+    target = generation.assumption()
     mode = None if target is None else (target.generation, target.interpreted, target.portable)
     return (numerics_record(), _cache.KERNEL_CHOICES.value, _cache.KERNEL_PINS.value,
             rules, _cache.DERIVED.value, sorted(compiler_options().items()), mode)
@@ -116,9 +116,7 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
     allocator = [(name, value) for name, value in os.environ.items()
                  if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR'))]
     if target_key is None:
-        target_key = (gpu_target()._rime_handle.semantic_key()
-                      if jax.default_backend() == 'gpu' or assumption() is not None
-                      else jax.default_backend())
+        target_key = generation.target_key()
     try:
         code = _code(settings, [*modules, *device], step)
     except Unestablished as unstated:

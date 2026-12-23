@@ -48,8 +48,8 @@ from dew.nn.kernels.options import (
     OuterProgram,
     Placements,
     abstract_signature,
+    answering as outer_program,
     compiler_options,
-    program as outer_program,
 )
 from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
@@ -288,9 +288,17 @@ def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: 
     cache of its pool's layout, which its step reads the pool's pages through (`Paged.prefilled`); a mixed
     step leaves its rows the same logits' and states' types. Traced at the admission's own shape for those
     types alone: the forward owns its outputs' types, the states' from the dtype its stack settles in, so
-    no spec states them. A server's start takes this trace once, at an admission it runs (`Server`); the
-    admitting step prefills inside its own program, whose inputs are the very slots these types make, so
-    JAX's trace cache, keyed on a function and its arguments' types, holds no trace of it to share."""
+    no spec states them. A server's first start takes this trace once, at an admission it runs (`Server`), and
+    a later process none (`OuterProgram.shapes`); the admitting step prefills inside its own program, whose
+    inputs are the very slots these types make, so JAX's trace cache, keyed on a function and its arguments'
+    types, holds no trace of it to share."""
+    return StateTypes.of(outer_program(_prefilled_alone, static_argnums=(0, 2, 4, 5)).shapes(
+        model, params, pad_id, admission, placement, progress))
+
+
+def _prefilled_alone(model: nn.Module, params: Variables, pad_id: int, admission: Admission,
+                     placement: Placement, progress: Progress) -> DecoderState:
+    """The state `placement`'s admitting step leaves `admission`'s rows, but its cache (`admitted_types`)."""
     def prefilled(params: Variables, admission: Admission) -> DecoderState:
         if isinstance(placement, Dense):
             return rows_prefilled(model, params, pad_id, admission, placement.plan, placement.prng,
@@ -301,8 +309,8 @@ def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: 
                                             progress=progress, adapters=_rows_of(model, admission))[0],
                               placement.plan)
 
-    _, state = jax.eval_shape(checkify.checkify(prefilled, errors=checkify.user_checks), params, admission)
-    return StateTypes.of(state)
+    _, state = checkify.checkify(prefilled, errors=checkify.user_checks)(params, admission)
+    return dataclasses.replace(state, cache={})
 
 
 def opened(model: nn.Module, params: Variables, pad_id: int, slots: int, capacity: int,
@@ -1497,7 +1505,8 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
         try:
             compiling.settled_reads(compiled)
         except compiling.SettledWritten as written:
-            _log.warning("a serving step reads its weights after each launch's wait: %s", written)
+            # Its text: a log that keeps its records would keep the exception's frames, and their arrays.
+            _log.warning("a serving step reads its weights after each launch's wait: %s", str(written))
             return compiled_by(*unstated), False
         return compiled, True
 

@@ -1,0 +1,538 @@
+"""A program's trace kept for the next process that calls it (`Restart`): the program as JAX exports it
+(`jax.export`: its StableHLO, its types, placements and effects), with the facts its trace read and the
+launches its compiles refused, held in JAX's persistent compilation cache under its size limit, beside the
+executables. A process that comes to the same call runs the exported program, tracing and rewriting nothing.
+
+The process that traces a program compiles it through the exported call too, so the cache holds the executable
+of the very module the next process lowers: compiled as traced, the first restart would compile it again. So
+which programs are kept is said where each is made (`options.program`'s `restarted`), never by where or how
+fast a call of it is traced: a call that took one form here and the other there would miss its executable."""
+
+import contextlib
+import dataclasses
+import functools
+import hashlib
+import importlib
+import importlib.metadata
+import inspect
+import itertools
+import json
+import logging
+import os
+import types
+import weakref
+from collections.abc import Callable, Hashable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import linen as nn
+from jax._src import checkify, compilation_cache, compiler, distributed, mesh as mesh_lib
+from jax.extend import core as jax_core
+from jax.extend.backend import get_backend, get_default_device
+
+from dew import _builds, _cache, _code, _facts, _records, _stated
+from dew._facts import Facts
+from dew._stated import HeldTraceback, Unestablished
+
+from . import generation, tuning
+from .templates import refusals
+
+if TYPE_CHECKING:
+    from .options import OuterProgram
+
+_log = logging.getLogger("dew.kernels")
+
+type Refusals = Sequence[tuple[str, Hashable, frozenset]]
+"""Configs refused, each by its launch and with its kernels (`refusals.refusal_snapshot`)."""
+
+_REFUSALS = f"{refusals.refusals_of.__module__}.{refusals.refusals_of.__qualname__}"
+"""The fact a trace reads of a launch's refusals, which a record hands on where it holds (`Restart._held`)."""
+
+
+@functools.cache
+def _releases() -> list[_records.JSON] | None:
+    """The build of JAX and the release of each package Dew runs on, whose code a trace runs beside Dew's own;
+    None where JAX's code is no installed build's (`dew._builds.installation`), which nothing states."""
+    if (installation := _builds.installation()) is None:
+        return None
+    held: list[_records.JSON] = [["jax", installation]]
+    for name in sorted(_stated.dependencies()):
+        try:
+            held.append([name, importlib.metadata.version(name)])
+        except importlib.metadata.PackageNotFoundError:
+            # An extra's, not installed here.
+            continue
+    return held
+
+
+def _digest(*parts: _records.JSON) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def _parts(held: tuning.Rebuilt) -> tuple:
+    """The tuple `held` is: a question or answer of a fact's as `_facts` holds it, or one a record holds."""
+    assert isinstance(held, tuple)
+    return held
+
+
+def _asks(name: str, question: _records.JSON) -> Callable[[], Hashable]:
+    """What asks the declared fact `name` (`_facts.traced_fact`) `question` again, as `_facts` holds it."""
+    module, _, reader = name.rpartition(".")
+    asked = getattr(importlib.import_module(module), reader).__wrapped__
+    given, named = _parts(tuning.decoded(question))
+    return lambda: _facts.stated(asked(*given, **dict(named)))
+
+
+class _Kept(Protocol):
+    """Where JAX keeps its executables (its `CacheInterface`), as it is read and written here."""
+
+    def get(self, key: str) -> bytes | None: ...
+
+    def put(self, key: str, value: bytes) -> None: ...
+
+
+def _refused(launch: str) -> frozenset:
+    """Each config `launch` is refused here, with its kernels (`refusals.refusals_of`)."""
+    return inspect.unwrap(refusals.refusals_of)(launch)
+
+
+def _configs(written: _records.JSON) -> frozenset:
+    """`_refused`'s, as a record holds it."""
+    held = tuning.decoded(written)
+    assert isinstance(held, frozenset)
+    return held
+
+
+def _asked(reads: Facts) -> Iterator[tuple[str, Hashable, Hashable]]:
+    """Each fact of `reads`, as a trace recorded it: its name, its question and its answer."""
+    for key, (_, answer) in reads.items():
+        name, question = _parts(key)
+        yield name, question, answer
+
+
+def _written(tree) -> _records.JSON:
+    """`tree` (a `PyTreeDef`) as a record holds it: a leaf, None; an empty node of None, nothing; any other
+    node, its class and static data (`tuning.encoded`) and its children."""
+    if (node := tree.node_data()) is None:
+        return None
+    kind, static = node
+    if kind is types.NoneType:
+        return []
+    return [tuning.encoded(kind), tuning.encoded(static), [_written(child) for child in tree.children()]]
+
+
+def _rebuilt(written: _records.JSON):
+    """The tree `_written` wrote."""
+    if not written:
+        return jax.tree.structure(0 if written is None else None)
+    assert isinstance(written, list)
+    kind, static, children = written
+    assert isinstance(children, list)
+    node = tuning.decoded(kind), tuning.decoded(static)
+    return jax.tree_util.PyTreeDef.from_node_data_and_children(
+        jax.tree_util.default_registry, node, [_rebuilt(child) for child in children])
+
+
+def _filed(tree) -> _records.JSON:
+    """`tree` written (`_written`), or TypeError where another process would rebuild another."""
+    written = _written(tree)
+    try:
+        same = _rebuilt(written) == tree
+    except ValueError as refused:
+        raise TypeError(f"no file holds its results' tree: {refused}") from refused
+    if not same:
+        raise TypeError(f"no file holds its results' tree, {tree}")
+    return written
+
+
+@jax.tree_util.register_pytree_node_class
+@dataclasses.dataclass(frozen=True)
+class _Checks:
+    """A program's checks (a `checkify.Error`) as its record holds them: the flag, code and values of each
+    kind of error, and as text which kinds they are and what each check says. The Python frames a check was
+    raised from, which no file holds, are left out (`HeldTraceback`)."""
+
+    held: tuple[list, list, list]
+    said: str
+
+    def tree_flatten(self):
+        return (self.held,), self.said
+
+    @classmethod
+    def tree_unflatten(cls, said, children):
+        (held,) = children
+        return cls(held, said)
+
+    @staticmethod
+    def of(error: checkify.Error) -> "_Checks":
+        kinds, checks = sorted(error._pred), []
+        for code, tree in sorted(error._metadata.items()):
+            check = tree.unflatten(range(tree.num_leaves))
+            if type(check) is not checkify.FailedCheckError:
+                raise TypeError(f"a {type(check).__name__}, whose text names the operation it met")
+            checks.append([int(code), check.fmt_string, tuning.encoded((check.args, check.kwargs))])
+        said = [[tuning.encoded((kind.error_type, kind.shape_dtypes)) for kind in kinds], checks]
+        return _Checks(([error._pred[kind] for kind in kinds], [error._code[kind] for kind in kinds],
+                        [error._payload[kind] for kind in kinds]), json.dumps(said))
+
+    def error(self) -> checkify.Error:
+        kinds, checks = json.loads(self.said)
+        kinds = [checkify.ErrorEffect(*_parts(tuning.decoded(kind))) for kind in kinds]
+        said = {}
+        for code, text, values in checks:
+            args, kwargs = _parts(tuning.decoded(values))
+            check = checkify.FailedCheckError(HeldTraceback(()), text, *args, **kwargs)
+            said[code] = jax.tree.structure(check)
+        flags, codes, payloads = (dict(zip(kinds, part, strict=True)) for part in self.held)
+        return checkify.Error(flags, codes, said, payloads)
+
+
+def _checks_held(returned):
+    """What a program `returned`, its checks as its record holds them (`_Checks`)."""
+    return jax.tree.map(lambda each: _Checks.of(each) if isinstance(each, checkify.Error) else each, returned,
+                        is_leaf=lambda each: isinstance(each, checkify.Error))
+
+
+def _checks_read(held):
+    """`_checks_held`'s as the program returns it."""
+    return jax.tree.map(lambda each: each.error() if isinstance(each, _Checks) else each, held,
+                        is_leaf=lambda each: isinstance(each, _Checks))
+
+
+_APART = frozenset({"jax_compilation_cache_dir", "jax_cuda_visible_devices", "jax_rocm_visible_devices",
+                    "jax_oneapi_visible_devices"})
+"""JAX's settings no program reads and a run's processes may each hold their own of: where executables are
+kept, and which devices a process sees, which a call's own placement states."""
+
+
+def _context() -> list:
+    """What a trace here reads of its thread (`options.trace_context`), as every process states it: every
+    setting of JAX's but `_APART`, those it keys no trace on among them (a lowering reads some); the states
+    JAX and Dew key a trace on, each by its name (`_cache.Carried.traced`), but the count of picks changed,
+    which no other process shares (`tuning.picks_held` says which are held); a judge's; the mesh; the
+    parameters' placement; and every context variable set, by its name."""
+    from .options import trace_context
+
+    _, mesh, placement, variables, *rest = trace_context()
+    settings = {name: value for name, value in jax.config.values.items() if name not in _APART}
+    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), _cache.KERNEL_JUDGED.value, mesh,
+            placement, [(variable.name, held) for variable, held in variables], rest]
+
+
+_ARGUMENTS: dict[tuple[int, bool], tuple[weakref.ref, _records.JSON]] = {}
+"""Each static argument's statement (`_argument`) by its object's id, while the object lives."""
+
+
+def _argument(held: _cache.Same, *, here: bool) -> _records.JSON:
+    """A static argument stated, a module once while it lives: every step of a server hands its program the
+    one model."""
+    at = (id(held.value), here)
+    if (kept := _ARGUMENTS.get(at)) is not None and kept[0]() is held.value:
+        return kept[1]
+    statement = _stated.stated(held.value, "a static argument", installed=True, own=False, here=here)
+    if isinstance(held.value, nn.Module):
+        _ARGUMENTS[at] = (weakref.ref(held.value, lambda _: _ARGUMENTS.pop(at, None)), statement)
+    return statement
+
+
+def _static(program: "OuterProgram", args: tuple, kwargs: dict, *, here: bool) -> _records.JSON:
+    """A call's program and static arguments, stated."""
+    numbers, *_ = program._arguments(args, kwargs)
+    return _stated.stated([program, [_argument(_cache.Same(args[at]), here=here) for at in sorted(numbers)], {
+        name: _argument(_cache.Same(value), here=here)
+        for name, value in kwargs.items() if name in program.names}],
+                          f"a call of {program.called}", installed=True, own=False, here=here)
+
+
+def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool) -> "Restart":
+    """Where a call of `program` is kept for the next process, under what its trace is keyed by here
+    (`OuterProgram.key_of`) and the code that traces it: Dew's whole package and the releases it runs on. A
+    call on this process's own devices is one with another process's on its own, as each process of a run may
+    serve by itself. Unnamed (`Restart.key`), and lowered as it is traced, where a value of the call's is the
+    user's own code, or one no statement names; for one that a mesh over several places and nothing of its own
+    does, which names no process it runs on; for another target than this process's own; and where JAX reads a
+    program's executables over several processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX
+    keeps no executables here either, or in a run that `measured` the launches of its traces."""
+    from .options import compiler_policy, unlaid
+
+    _, dynamic, named = program._arguments(args, kwargs)
+    leaves, structure = jax.tree.flatten((dynamic, named))
+    # Where jit places an array no device commits, whichever holds it now.
+    given = [None if isinstance(leaf, jax.Array) and not leaf.committed else getattr(leaf, "sharding", None)
+             for leaf in leaves]
+    devices = [device for held in jax.tree.leaves(
+        [given, [unlaid(program.arguments.get(name)) for name in ("in_shardings", "out_shardings")]])
+        if isinstance(held, jax.sharding.Sharding) for device in held.device_set]
+    around = mesh_lib.get_concrete_mesh()
+    unplaced = not devices and not around.empty and around.is_multi_process
+    first = devices[0] if devices else get_default_device()
+    processes = tuple(sorted({device.process_index for device in devices or [first]}))
+    alone = len(processes) == 1
+    alike: list[_records.JSON] = [program.called, *processes, *sorted({device.id for device in devices}), [
+        [str(leaf.dtype), *leaf.shape] for leaf in map(jax.typeof, leaves)]]
+    if not alone:
+        with contextlib.suppress(Unestablished):
+            alike.append(_static(program, args, kwargs, here=False))
+    restart = Restart(
+        program, args, kwargs, processes, jax.export.default_export_platform()
+        if first.platform == jax.default_backend() else first.platform, _digest(alike))
+    if (unplaced or generation.assumption() is not None or not (alone or restart.agreeing)
+            or (releases := _releases()) is None):
+        return restart
+    try:
+        call = _stated.stated(
+            [_static(program, args, kwargs, here=alone), structure,
+             [[jax.typeof(leaf), sharding] for leaf, sharding in zip(leaves, given, strict=True)],
+             _context(), compiler_policy(program.options), () if alone else processes, first.device_kind],
+            f"a call of {program.called}", installed=True, own=False, here=alone)
+    except Unestablished as unstated:
+        # Its text alone: a log that keeps its records would keep the failure's frames, and the call's arrays.
+        _log.info("%s is traced again by each process: %s", program.called, str(unstated))
+        return restart
+    backend = get_backend()
+    keeps = not measured and compilation_cache.is_cache_used(backend)
+    return dataclasses.replace(
+        restart, kept=compilation_cache._get_cache(backend) if keeps else None,
+        key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
+                    os.environ.get("XLA_FLAGS", "")))
+
+
+class _Held(NamedTuple):
+    """A record of a call's (`Restart._held`) whose facts hold here: its bytes' digest, what it says, and the
+    program JAX exported."""
+
+    digest: str
+    record: dict[str, Any]
+    written: bytes
+
+
+@dataclasses.dataclass
+class Restart:
+    """One call of a program (`place`), `kept` where JAX keeps its executables, by `key`: first the questions
+    its trace asked of the process (`_facts.traced_fact`), then, by their answers, the program. One with a key
+    compiles through its export (`lowered`), kept or not: a file of programs made where JAX's cache was off
+    (`dew.training.ahead.keeping`) holds the module a process beside a cache looks for. No function it hands
+    JAX closes over it: JAX's caches keep those, and with it a server's weights past their release."""
+
+    program: "OuterProgram"
+    args: tuple
+    kwargs: dict
+    processes: tuple[int, ...]
+    """The processes it runs over, which trace it together or not at all (`found`)."""
+    platform: str
+    """The platform its devices are, as JAX's export names it."""
+    alike: str
+    """What each of its processes names it by as they agree, whatever else each would key it by."""
+    kept: _Kept | None = None
+    key: str = ""
+    kind: str = "program"
+    """What is kept: the program a call runs, or the shapes of its results alone (`shapes`)."""
+    exported: list[tuple[jax.stages.Lowered, jax.export.Exported, _records.JSON]] = dataclasses.field(
+        default_factory=list)
+    """Each lowering made here through an exported call (`lowered`), the program it calls and its results'
+    tree."""
+
+    @property
+    def agreeing(self) -> bool:
+        """Whether the processes of a program over several agree their cache reads, as JAX's do
+        (`jax_agree_cache_reads_between_hosts`)."""
+        return (len(self.processes) > 1 and generation.assumption() is None
+                and jax.config.jax_agree_cache_reads_between_hosts
+                and distributed.global_state.client is not None)
+
+    def _read(self, name: str) -> Iterator[bytes | None]:
+        """What is kept by `name`, one record after another, None for a part of one: JAX's cache writes in
+        place, so a process ended as it wrote leaves a part, and never writes over a name. A cache that fails
+        is JAX's to raise or warn of."""
+        if self.kept is None:
+            return
+        for turn in itertools.count():
+            try:
+                held = self.kept.get(f"{name}-{turn}")
+            except Exception as failure:
+                if compiler._should_raise_persistent_cache_error(failure):
+                    raise
+                _log.warning("the programs kept for a restart cannot be read: %s", str(failure))
+                return
+            if held is None:
+                return
+            digest, _, whole = held.partition(b"\n")
+            yield whole if hashlib.sha256(whole).hexdigest().encode() == digest else None
+
+    def _write(self, name: str, whole: bytes) -> None:
+        """Keep `whole` by `name`, past the records kept there (`_read`)."""
+        held = list(self._read(name))
+        if self.kept is None or whole in held:
+            return
+        try:
+            self.kept.put(f"{name}-{len(held)}", hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
+        except Exception as failure:
+            if compiler._should_raise_persistent_cache_error(failure):
+                raise
+            _log.warning("%s cannot be kept for a restart: %s", self.program.called, str(failure))
+
+    def _answered(self, name: str, answer: Hashable) -> _records.JSON:
+        """What the fact `name` answers, stated as the call is (`place`)."""
+        return _stated.stated(answer, f"what {name} answers", installed=True, here=len(self.processes) == 1)
+
+    def _questions(self) -> list[tuple[str, _records.JSON]] | None:
+        """The questions of whichever process kept the call first, which every later one asks."""
+        whole = (held for held in self._read(f"dew-{self.kind}-asked-{self.key}") if held is not None)
+        kept = next(whole, None)
+        return None if kept is None else [(name, question) for name, question in json.loads(kept)]
+
+    def _answering(self, questions: Sequence[tuple[str, _records.JSON]]) -> str:
+        """The name the program is kept by where `questions` are answered as they are here."""
+        answers = [self._answered(name, _asks(name, question)()) for name, question in questions]
+        return f"dew-{self.kind}-{_digest(self.key, answers)}"
+
+    def _held(self) -> _Held | None:
+        """What is kept of the call where each fact its trace read answers here as it did there, and no
+        launch of it is refused here a config it was not there; nothing in a block that collects what traces
+        decide (`generation.routes`), which hears it of a trace alone."""
+        if _cache.KERNEL_ROUTES.value or (questions := self._questions()) is None:
+            return None
+        try:
+            for held in self._read(self._answering(questions)):
+                if held is None:
+                    continue
+                head, _, written = held.partition(b"\n")
+                record = json.loads(head)
+                if (all(self._answered(name, _asks(name, question)()) == answer
+                        for name, question, answer in record["facts"])
+                        and all(_refused(launch) <= _configs(refused)
+                                for launch, refused in record["refused"])):
+                    return _Held(hashlib.sha256(held).hexdigest(), record, written)
+        except Unestablished as unstated:
+            # A fact answers here what no process states: no record kept under another answer is this one's.
+            _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
+        return None
+
+    def _agreed(self, held: _Held | None) -> bool:
+        """Whether each process of a program over several holds the one record this one does: JAX's own vote
+        on such a program's cache read (`jax._src.compiler._Agreement`), each stating what it holds, or that
+        it holds none (it measures, or its cache fails). Where one of them has no name for the call, none
+        does: each lowers the program as it traced it, so all compile one module."""
+        state = distributed.global_state
+        agreement = compiler._Agreement(
+            state.client, state.process_id, self.processes, self.alike, compiler._occurrences)
+        vote = agreement.holding(self.program.called, "trace", None if held is None else held.digest,
+                                 "named" if self.key else None, held is not None)
+        if not vote.shared:
+            self.kept, self.key = None, ""
+        return vote.read
+
+    def found(self) -> tuple[jax.stages.Lowered, tuple, Facts] | None:
+        """The call's program as an earlier process traced it: lowered, the launches refused here, those its
+        own were refused as it was traced among them, and the facts it read; None where none is kept, or
+        where one of its processes holds another or none."""
+        held = self._held()
+        if self.agreeing and not self._agreed(held):
+            return None
+        if held is None:
+            return None
+        # Each config its own launches were refused as it was traced, of the same kernels on the same device.
+        refusals.refuse([(launch, *entry) for launch, refused in held.record["refused"]
+                         for entry in _configs(refused) - _refused(launch)])
+        exported = jax.export.deserialize(bytearray(held.written))
+        lowered = self._called(exported, _rebuilt(held.record["tree"]))
+        _log.info("%s runs as an earlier process traced it", self.program.called)
+        asked = [*((name, question) for name, question, _ in held.record["facts"]),
+                 *((_REFUSALS, tuning.encoded(((launch,), ()))) for launch, _ in held.record["refused"])]
+        return lowered, refusals._snapshot(), {
+            (name, tuning.decoded(question)): (_asks(name, question), _asks(name, question)())
+            for name, question in asked}
+
+    def shapes[Tree](self, evaluated: Callable[[], Tree]) -> Tree:
+        """The shapes `evaluated` states of the call's results, as an earlier process kept them where one did:
+        an abstract evaluation, which traces as much as a program and compiles none."""
+        kept = dataclasses.replace(self, kind="shapes")
+        if (held := kept._held()) is not None:
+            return _rebuilt(held.record["tree"]).unflatten(
+                [jax.ShapeDtypeStruct(shape, jnp.dtype(dtype), weak_type=weak)
+                 for shape, dtype, weak in held.record["types"]])
+        with _facts.recording() as reads:
+            shapes = evaluated()
+        leaves, tree = jax.tree.flatten(shapes)
+        if all(isinstance(leaf.dtype, np.dtype) for leaf in leaves):
+            # No launch's refused configs change what a program returns.
+            kept._keep((), reads, lambda: _filed(tree), b"", types=[
+                [[*leaf.shape], str(leaf.dtype), leaf.weak_type] for leaf in leaves])
+        return shapes
+
+    def lowered(self, traced: jax.stages.Traced) -> jax.stages.Lowered:
+        """`traced`, this call's trace, lowered through the program the next process calls; as it is where the
+        call has no name (`key`), or JAX exports no such program or would write a result without what its type
+        says of a Python scalar's (`weak_type`)."""
+        if not self.key or any(leaf.weak_type for leaf in jax.tree.leaves(traced.out_info)):
+            return traced.lower()
+        outputs, split = jax.tree.structure(traced.out_info), self.program._arguments
+        run = jax_core.jaxpr_as_fun(traced.jaxpr)
+
+        def program(*args, **kwargs):
+            _, dynamic, named = split(args, kwargs)
+            return jax.tree.leaves(_checks_held(outputs.unflatten(run(*jax.tree.leaves((dynamic, named))))))
+
+        try:
+            tree = jax.tree.structure(_checks_held(outputs.unflatten(range(outputs.num_leaves))))
+            filed = _filed(tree)
+            # Its kernels' custom calls are this release's own, which the key holds.
+            unchecked = [jax.export.DisabledSafetyCheck.custom_call("ALL")]
+            exported = jax.export.export(
+                self.program.jitted(program, exported=True), platforms=(self.platform,),
+                disabled_checks=unchecked)(*self.args, **self.kwargs)
+            # Its arguments by their places alone: the next process holds their tree.
+            exported = dataclasses.replace(
+                exported, in_tree=jax.tree.structure(((0,) * exported.in_tree.num_leaves, {})))
+            # Called as the next process reads it, so both lower one module.
+            exported = jax.export.deserialize(exported.serialize())
+        except (NotImplementedError, TypeError) as unwritten:
+            _log.info("%s is traced again by each process: %s", self.program.called, str(unwritten))
+            return traced.lower()
+        self.exported.append((self._called(exported, tree), exported, filed))
+        return self.exported[-1][0]
+
+    def keep(self, accepted: jax.stages.Lowered, refused: Refusals, reads: Facts) -> None:
+        """Keep the program `accepted` calls, the lowering its compile took, for the next process, with the
+        facts its trace `reads` and, of the launches `refused` as it was traced, its own."""
+        for lowered, exported, tree in self.exported:
+            if lowered is accepted:
+                self._keep(refused, reads, lambda tree=tree: tree, bytes(exported.serialize()))
+
+    def _keep(self, refused: Refusals, reads: Facts, tree: Callable[[], _records.JSON], written: bytes, *,
+              types: Sequence[_records.JSON] = ()) -> None:
+        """Keep what a trace of the call's that `reads` under `refused` made: its results' `tree` and the
+        program `written`, or their `types` alone."""
+        # JAX's cache is written by the first process of a pool alone, and read by all.
+        if self.kept is None or jax.process_index() != 0:
+            return
+        launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
+        try:
+            facts = [[name, tuning.encoded(question), self._answered(name, answer)]
+                     for name, question, answer in _asked(reads) if name != _REFUSALS]
+            record = {"facts": sorted(facts, key=json.dumps), "refused": [
+                [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
+                                                  if of == launch))] for launch in launches],
+                      "tree": tree(), "types": [*types]}
+        except (TypeError, Unestablished) as unstated:
+            _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
+            return
+        if self._questions() is None:
+            self._write(f"dew-{self.kind}-asked-{self.key}",
+                        json.dumps([fact[:2] for fact in record["facts"]]).encode())
+        if (questions := self._questions()) is not None:
+            self._write(self._answering(questions), json.dumps(record).encode() + b"\n" + written)
+
+    def _called(self, exported: jax.export.Exported, tree) -> jax.stages.Lowered:
+        """The call lowered through `exported`, whose results are `tree`'s leaves, under the program's own
+        jit's arguments: its static arguments, the buffers it gives, its layouts and placements, its compiler
+        options."""
+        split = self.program._arguments
+
+        def called(*args, **kwargs):
+            _, dynamic, named = split(args, kwargs)
+            return _checks_read(tree.unflatten(exported.call(*jax.tree.leaves((dynamic, named)))))
+
+        return self.program.jitted(called).lower(*self.args, **self.kwargs)

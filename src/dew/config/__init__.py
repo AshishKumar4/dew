@@ -2273,22 +2273,21 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     from flax.traverse_util import flatten_dict, unflatten_dict
 
     from dew.batch import FROZEN, thaw
-    from dew.interop.drawn import initialized
+    from dew.interop.drawn import declared
     from dew.nn.protocols import Looping
 
     if not isinstance(start.model, Looping):
         raise ValueError(f"this {type(start.model).__name__} runs no loop to remove")
 
-    def declared(each) -> set[tuple[str, ...]]:
-        shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
-        return set(flatten_dict(dict(shapes.get("params", {}))))
+    def parameters(each) -> set[tuple[str, ...]]:
+        return set(flatten_dict(dict(thaw(declared(each)).get("params", {}))))
 
     # The sites the loop alone declares on the base (an exit gate, the messages' merges), by their paths in
     # the store, as an adapter's record names its targets' (`params/early_exit_gate`): its targets there
     # leave with them (#5449's confirm pass), refused where none is left to train.
     loop_sites = {("params", *path) for path in (
-        declared(rewrapped(start.model, kept=lambda _: None))
-        - declared(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
+        parameters(rewrapped(start.model, kept=lambda _: None))
+        - parameters(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
 
     def surviving(record):
         if not isinstance(record, AdapterRecord):
@@ -2306,8 +2305,8 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     # The adapter, and any other wrapper, applied anew over the base without its loop: each reads the base
     # it was applied to (`dew.lora._View`), so the looped one's would read what the loop alone declared.
     model = rewrapped(start.model, lambda base: base.with_loop(None), surviving)
-    kept_paths = declared(model)
-    loops_alone = declared(start.model) - kept_paths
+    kept_paths = parameters(model)
+    loops_alone = parameters(start.model) - kept_paths
 
     def without_loops(collection) -> dict:
         flat = flatten_dict(dict(collection))

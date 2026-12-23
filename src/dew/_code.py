@@ -64,6 +64,9 @@ REVIEWED = {
     "dew.algebra:__getattr__:f'{__name__}.{_NAMED[name]}'":
         "the package's `_NAMED` value, each name a closure reads resolved to its module",
     "dew._devices:cublas_version:f'jax_{build}_plugin._versions'": "JAX's CUDA plugin's version reader",
+    "dew.nn.kernels.restarts:_asks:module":
+        "the module of a fact a kept program's record names (`_facts.traced_fact`), whose trace read it: the "
+        "record is kept under the digest of all of Dew's code (`restarts.place`)",
     "dew.nn.kernels.tuning:_module:module":
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
@@ -179,9 +182,11 @@ def code_digest(*roots: str, within: tuple[str, ...] | None = None,
         return (_closure_digest(roots) if within is None and apart is None
                 else _closure_digest(roots, within, apart or ()))
     except _Unreviewed as unreviewed:
+        # Its text: a log that keeps its records keeps what they hold, an exception's every caller's frame
+        # with it (a server's step, and the server past its last name).
         _log.warning("the code of %s imports by computed names at %s, none reviewed "
                      "(dew._code.REVIEWED): its records are keyed by all of Dew's code",
-                     ", ".join(roots), unreviewed)
+                     ", ".join(roots), str(unreviewed))
         return whole_digest()
     except _Changed:
         return whole_digest()

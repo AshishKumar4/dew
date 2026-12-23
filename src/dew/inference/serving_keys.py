@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.inputs import request_key
-from dew.nn.kernels.options import program as outer_program
+from dew.nn.kernels.options import answering as outer_program
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,7 @@ from dew.interop.text_encoders import (
 )
 from dew.nn.dit import TextContext
 from dew.nn.flops import ConditionWork
-from dew.nn.sharding import abstract
+from dew.nn.sharding import abstract_draw
 from dew.nn.text_checkpoints import DEFAULT_MODEL, DEFAULT_T5_MODEL
 from dew.nn.text_encoders import CLIPTextTransformer, CLIPTowerOutput, T5EncoderTransformer
 from dew.registry import dtype_name, resolve_dtype
@@ -127,7 +127,7 @@ class _TextTower(ConditionEncoder[str, TextContext]):
         """The transformer drawn over a row of token ids and its mask, as `encode` reads it
         (`ConditionEncoder.drawn`)."""
         ids = jnp.zeros((1, 2), jnp.int32)
-        return abstract(self.transformer.init, jax.random.key(0), ids, jnp.ones_like(ids))
+        return abstract_draw(self.transformer.init, jax.random.key(0), ids, jnp.ones_like(ids))
 
     def encode(self, params, tokens) -> TextContext:
         mask = jnp.asarray(tokens["attention_mask"])

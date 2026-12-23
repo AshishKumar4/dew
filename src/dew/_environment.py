@@ -38,7 +38,12 @@ data loading alone reads. A store's location changes no value a trace or a price
 none of these (`KEYED`): the suite gives each test its own, and every trace, kernel identity and stored
 rewrite keyed by them was each test's alone, written and never read."""
 
-KEYED = VARIABLES - LOCATIONS
+PLACE = frozenset({"DEW_PROCESS_COUNT", "DEW_PROCESS_ID", "DEW_POOL_WRITTEN"})
+"""Of `VARIABLES`, those a process learns its place in its run by, or tells of its memory pool (its share and
+what named it, which a report states): no trace or price reads them, and each process of a run holds its own,
+so a key that held them named one program apart on each."""
+
+KEYED = VARIABLES - LOCATIONS - PLACE
 """Dew's variables that may change what a trace or a price computes, by value: what a trace's key and a
 price's context hold of the environment (`dew.nn.kernels.options.trace_context`, `price_context`)."""
 

@@ -43,7 +43,7 @@ from dew.batch import Variables, merge, without
 from dew.nn.backbones.decoder_stack import DecoderBank
 from dew.nn.backbones.layer_names import StoredRow, group_layers, layer_index, mapped_leaves
 from dew.nn.hyper_connections import Carried
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import answering as program
 from dew.nn.protocols import BankedStacks
 
 if TYPE_CHECKING:
