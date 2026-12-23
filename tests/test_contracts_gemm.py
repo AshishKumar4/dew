@@ -793,6 +793,42 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
                     plain_fn=lambda lhs, rhs: jnp.matmul(lhs, rhs))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placement", ["no positions", "columns", "positions"])
+def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
+    """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
+    context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
+    kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
+    where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with its positions split over an
+    Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
+    gradient."""
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    positions = 0 if placement == "no positions" else 80
+    lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
+
+    def kernel_gradient(lhs, rhs, cotangent):
+        _, pulled = jax.vjp(
+            lambda lhs, rhs: precision.float32_dot_general(lhs, rhs, (((2,), (0,)), ((), ()))), lhs, rhs)
+        return pulled(cotangent)[1]
+
+    whole = jax.jit(kernel_gradient)
+    if placement == "no positions":
+        np.testing.assert_array_equal(np.asarray(whole(lhs, rhs, cotangent)), np.zeros((16, 6), np.float32))
+        return
+    axis = "tensor" if placement == "columns" else "data"
+    mesh = jax.make_mesh((2,), (axis,), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    spec = jax.sharding.PartitionSpec
+    specs = ((spec(), spec(None, axis), spec(None, None, axis)) if placement == "columns"
+             else (spec(axis), spec(), spec(axis)))
+    with jax.set_mesh(mesh):
+        split = jax.jit(kernel_gradient)(*(jax.device_put(x, jax.sharding.NamedSharding(mesh, placed))
+                                           for x, placed in zip((lhs, rhs, cotangent), specs, strict=True)))
+    assert split.sharding.is_equivalent_to(jax.sharding.NamedSharding(mesh, specs[1]), split.ndim)
+    expected = (whole(lhs, rhs, cotangent) if placement == "columns"
+                else whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:]))
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(expected))
+
+
 def test_a_once_rounded_biased_layer_holds_every_order():
     """The widened product rounds once with its bias. A mapped product rounds before adding its bias."""
     from gemm_matrix import _projection_scope
