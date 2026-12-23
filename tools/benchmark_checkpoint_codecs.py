@@ -38,7 +38,7 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -54,6 +54,9 @@ from dew.checkpoints._handlers import codec_for
 from dew.checkpoints._planes import split_planes
 from dew.checkpoints._state_trees import _delta_planes
 from dew.nn.backbones.causal_transformer import CausalTransformer
+
+if TYPE_CHECKING:
+    from collections.abc import ByteString
 
 
 class Decoder(NamedTuple):
@@ -113,7 +116,7 @@ def built(preset: str, steps: int, tokens: int, seed: int, analysed: int):
     params = meta.unbox(jax.jit(model.init)(key, batch(0)[:, :-1])["params"])
 
     def loss(weights, rows):
-        logits = cast(jax.Array, model.apply({"params": weights}, rows[:, :-1]))
+        logits = jnp.asarray(model.apply({"params": weights}, rows[:, :-1]))
         return optax.softmax_cross_entropy_with_integer_labels(logits, rows[:, 1:]).mean()
 
     gradient = jax.jit(jax.grad(loss))
@@ -177,35 +180,40 @@ _SAME = jax.jit(lambda left, right: jnp.all(
 
 
 def written(state, codec_name: str, directory: Path) -> dict:
-    """`state` saved and read back in `codec_name`, the seconds and bytes each took, and whether every array
-    read back bit for bit; its files deleted after."""
+    """`state` saved and read back in `codec_name`, a part at a time (`_parts`: the weights, each moment),
+    the seconds and bytes each took summed, and whether every array read back bit for bit; each part's files
+    deleted before the next. A save copies what it writes to host memory (`Checkpoints.save`), on a CPU a
+    second copy of the state beside it: a part at a time, that copy is a part's."""
     root = directory / codec_name
-    shutil.rmtree(root, ignore_errors=True)
-    checkpoints = Checkpoints(str(root), codec=codec_for(codec_name))
-    began = time.perf_counter()
-    checkpoints.save(1, state)
-    returned = time.perf_counter()
-    checkpoints.wait()
-    landed = time.perf_counter()
-    stored = _bytes_under(root)
-    reading = Checkpoints(str(root), codec=codec_for(codec_name))
-    restored_seconds, same = 0.0, True
+    totals = dict.fromkeys(("stored_bytes", "save_returned_seconds", "written_seconds", "restored_seconds"),
+                           0.0)
+    same = True
     for part, tree in _parts(state):
+        held = root / "-".join(part)
+        shutil.rmtree(held, ignore_errors=True)
+        checkpoints = Checkpoints(str(held), codec=codec_for(codec_name))
+        began = time.perf_counter()
+        checkpoints.save(1, _nested(part, tree))
+        returned = time.perf_counter()
+        checkpoints.wait()
+        landed = time.perf_counter()
+        totals["save_returned_seconds"] += returned - began
+        totals["written_seconds"] += landed - began
+        totals["stored_bytes"] += _bytes_under(held)
         template = jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), tree)
-        began_part = time.perf_counter()
-        read = reading.restore(_nested(part, template), 1)[0]
-        read = jax.block_until_ready(_inside(read, part))
-        restored_seconds += time.perf_counter() - began_part
+        began = time.perf_counter()
+        read = jax.block_until_ready(_inside(Checkpoints(str(held), codec=codec_for(codec_name)).restore(
+            _nested(part, template), 1)[0], part))
+        totals["restored_seconds"] += time.perf_counter() - began
         same &= all(bool(_SAME(left, right)) for left, right in
                     zip(jax.tree.leaves(tree), jax.tree.leaves(read), strict=True))
         del read
-    shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(held, ignore_errors=True)
     raw = sum(leaf.nbytes for leaf in jax.tree.leaves(state))
-    return {"codec": codec_name, "raw_bytes": raw, "stored_bytes": stored, "ratio": stored / raw,
-            "save_returned_seconds": returned - began, "written_seconds": landed - began,
-            "write_gb_per_second": raw / (landed - began) / 1e9, "restored_seconds": restored_seconds,
-            "restore_gb_per_second": raw / restored_seconds / 1e9, "bit_exact": same}
+    return {"codec": codec_name, "raw_bytes": raw, **totals, "ratio": totals["stored_bytes"] / raw,
+            "write_gb_per_second": raw / totals["written_seconds"] / 1e9,
+            "restore_gb_per_second": raw / totals["restored_seconds"] / 1e9, "bit_exact": same}
 
 
 def _parts(state) -> list[tuple[tuple[str, ...], object]]:
@@ -253,9 +261,8 @@ def candidates(arrays: Mapping[str, np.ndarray], before: Mapping[str, np.ndarray
     names = sorted(exponents)
     trained_on, measured_on = names[::2], names[1::2]
     report: dict = {"arrays": {name: list(arrays[name].shape) for name in names}}
-    samples = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, SAMPLE_BYTES)]
-    # Zstd's stub types its samples as the abstract byte strings, of which a list of `bytes` is none.
-    samples = cast(list, samples[::max(1, len(samples) // 4000)])
+    pieces = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, SAMPLE_BYTES)]
+    samples: list[ByteString] = pieces[::max(1, len(pieces) // 4000)]
     # Zstd's guidance for its trainer (zdict.h): samples about a hundred times the dictionary's size.
     dictionary = zstd.train_dictionary(min(DICTIONARY_BYTES, sum(map(len, samples)) // 100), samples)
     with_dictionary = zstd.ZstdCompressor(level=1, dict_data=dictionary)
