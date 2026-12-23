@@ -540,7 +540,7 @@ jobs:
               "exit": proc.returncode,
               "seconds": elapsed,
               "tail": tail,
-              "conclusion": "success" if proc.returncode == 0 else "failure",
+              "conclusion": {0: "success", 75: "infra"}.get(proc.returncode, "failure"),
           }
           out_dir = runner_tmp / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
