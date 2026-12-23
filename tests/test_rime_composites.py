@@ -1160,12 +1160,11 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
-def test_a_product_named_on_rimes_gemms_hands_its_other_derivatives_to_the_ordinary_products():
+def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too():
     """A bf16 product whose matrix lies depth-contiguous, named on Rime's GEMMs
-    (`Kernels(grouped_matmul="rime")`, a B300 compile-only): its forward is Rime's, and under the same name
-    its input gradient, which reads the matrix the other way, and its kernel gradient go to the ordinary
-    derivative products (`grouped_matmul._rime_direction`'s handoff), each composite the step emits compiled
-    to Rime's kernel."""
+    (`Kernels(grouped_matmul="rime")`, a B300 compile-only): its forward, its input gradient, which reads the
+    matrix the other way (`rime.gemm`'s `b_layout`), and its kernel gradient (`rime.grouped_tgmm`'s one group)
+    are each Rime's, as its planner takes them, each composite the step emits compiled to Rime's kernel."""
     from dew.nn.kernels import gemm, generation, selection
     from dew.nn.kernels.templates import assembled
 
@@ -1175,11 +1174,11 @@ def test_a_product_named_on_rimes_gemms_hands_its_other_derivatives_to_the_ordin
         lowered = jax.jit(step).lower(*specs)
     taken = collections.Counter((route.kernel, None if route.refusal is None else route.refusal.code)
                                 for route in routes if route.choice is generation.Choice.GROUPED_MATMUL)
-    # The forward on Rime, each derivative product handed to the ordinary one, in whatever order they trace.
-    assert taken == {("rime", None): 1, ("xla", "direction"): 2}, taken
-    emitted = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    # The forward and both derivative products on Rime, in whatever order they trace.
+    assert taken == {("rime", None): 3}, taken
+    emitted = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
     natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
-    assert set(emitted) == {"gemm"} and len(emitted) == len(natives) == 1, (emitted, natives)
+    assert emitted == ["gemm", "gemm", "grouped_tgmm"] and len(natives) == 3, (emitted, natives)
 
     # A primal's product Rime does not read, its matrix `[depth, width]` as it lies, still refuses the name.
     def plain(x, w):
