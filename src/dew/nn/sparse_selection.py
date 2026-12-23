@@ -41,6 +41,7 @@ from dew.nn.sharding import (
     rows_on_mesh,
     rows_put,
     shard_shapes,
+    typed_mesh,
 )
 
 
@@ -417,12 +418,14 @@ def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.A
 def _shard_pack(pack_local: Callable, lead, operands: tuple,
                 specs_of: Callable[[str | None, str | None], tuple]) -> jax.Array:
     """Shared row/query placement boundary for `[B, Q, ...] -> [B, W, Q]` selection packers (`selected_bits`
-    and `selected_slot_bits`, row 19557): Auto axes via `manual_map`, Explicit axes directly."""
-    if not automatic_axes():
-        return pack_local(lead, *operands)
-    batch, queries = rows_on_mesh(lead)
-    specs = (P(batch, queries, None), *specs_of(batch, queries))
-    return manual_map(pack_local, specs, P(batch, None, queries))(lead, *operands)
+    and `selected_slot_bits`, row 19557): Auto axes via `manual_map`, Explicit axes directly, on the mesh
+    the operands' types carry where no ambient mesh holds them (`typed_mesh`: a cached call's, row 19617)."""
+    with typed_mesh(lead):
+        if not automatic_axes():
+            return pack_local(lead, *operands)
+        batch, queries = rows_on_mesh(lead)
+        specs = (P(batch, queries, None), *specs_of(batch, queries))
+        return manual_map(pack_local, specs, P(batch, None, queries))(lead, *operands)
 
 
 def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
