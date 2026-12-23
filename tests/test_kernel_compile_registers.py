@@ -595,6 +595,7 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     answered, nothing kept, the program named; outside it, the refusal raised (row 19705)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+    from dew import algebra
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.options import collecting, owned_program
     from dew.nn.kernels.templates import compiling
@@ -607,7 +608,9 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     program, mesh = owned_program(jnp.matmul), Mesh(compile_only_gpus("sm90", 1), ("x",))
     placed = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
               for shape in (lhs, rhs)]
-    with kc.compiling_for("sm90", mesh), compiling.for_devices(), collecting() as collected:
+    # XLA's own product, which the autotuner picks for, not a template's (`algebra.passes`).
+    with (kc.compiling_for("sm90", mesh), compiling.for_devices(), algebra.passes(on=False),
+          collecting() as collected):
         with compiling.picks_read() as deferred:
             product = program(*placed)
         assert (deferred, product.shape, collected.live) == ([program.called], (1000, 1032), {}), deferred
