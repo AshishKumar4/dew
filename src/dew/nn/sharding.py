@@ -693,7 +693,7 @@ def replica_operand(operand: jax.Array | Replicas
 def replica_operand[T](operand: T) -> tuple[T, SpecTree, Callable[[T], T]]: ...
 
 
-def replica_operand(operand):
+def replica_operand(operand: object) -> tuple[object, SpecTree, Callable[..., object]]:
     """A map's operand `operand` as the map takes it (`manual_map` over every automatic axis): each table
     held as copies (`Replicas`) its stack, split over those axes, every other leaf whole; its specs; and
     what the map's body reads of its shard of it, each device's own copy (its stack's one row there)."""
