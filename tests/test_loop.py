@@ -910,6 +910,42 @@ def test_a_looped_mixture_replays_each_passs_own_routing(count):
         chosen(routed_experts=jnp.asarray(record[:, :, :layers]))
 
 
+def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
+    """Under a capture of each module's call (`capture_intermediates`) a count of passes given per call
+    captures each call its passes make, in their order, as the loop it stands for does. A cut count's are
+    those of the loop that cuts no pass, before a coda, where a pass's exit and its step both read the
+    stack's final norm, and over the whole stack, whose exit's norm is its step norm
+    (`loop_window.window_taken`: one scan of every pass; row 16817). A count scoring its first pass's exit
+    captures its fixed loop's: the skipped exit's zero is its switch's, where a zero formed by calling the
+    norm on zeros captured one more call. A capture of every method's output, whose helpers return no array,
+    works for unrolled passes and is refused under a scan, which cannot stack them."""
+    ids = tokens(jax.random.key(1))
+
+    def captured(loop: Loop, count: int | None = None, *, train: bool = True, capture=True):
+        model = tiny(num_layers=4, loop=loop, dtype="float32")
+        tree = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
+        held = {}
+
+        def run(tree, ids, count):
+            given = {} if count is None else {"loop_passes": count}
+            _, sown = model.apply(tree, ids, train=train, capture_intermediates=capture,
+                                  mutable=["intermediates", "exits"], **given)
+            held.update(jax.tree.map(lambda leaf: getattr(leaf, "shape", None), sown["intermediates"]))
+
+        jax.eval_shape(run, tree, ids, None if count is None else jnp.int32(count))
+        return held
+
+    for layers in ((1, 3), None):
+        gated = Loop(COUNTED_CAP, layers=layers, exit_gate=True)
+        assert captured(dataclasses.replace(gated, backprop_steps=1), 3) == captured(gated, 3)
+    scored = Loop(3, layers=(1, 3), exits=(0,))
+    assert captured(scored, 3, train=False) == captured(scored, train=False)
+    exiting = Loop(3, layers=(1, 3), exit_gate=True)
+    assert "looped" in captured(exiting, capture=lambda module, method: True)
+    with pytest.raises(ValueError):
+        captured(exiting, 2, capture=lambda module, method: True)
+
+
 def _runs_nothing(branch) -> bool:
     """Whether `branch` runs no pass: no equation but a fill or a placement (a skipped pass's switch, its
     outputs its inputs or zeros)."""
