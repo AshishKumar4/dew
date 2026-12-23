@@ -13,8 +13,6 @@ from dew.decision.config import DecisionRunConfig
 
 pytestmark = pytest.mark.mesh
 
-TINY = Path(__file__).parent / "fixtures" / "laya" / "tiny"
-
 
 QWEN = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
 TICKETS = Memory([{"text": text, "label": label} for text, label in
@@ -29,18 +27,6 @@ def ticket(state: str, **gold) -> dict:
     """A row asking which team takes `state`, with its `answers` or `targets` for that question."""
     stated = {kind: {"team": value} for kind, value in gold.items()}
     return {"state": state, "questions": {"team": TEAM}, **stated}
-
-
-ROWS = {
-    "tickets/0": [ticket("charged twice", answers="billing"), ticket("site down", answers="technical")],
-    "tickets/1": [ticket("refund please", targets={"technical": 0.25, "billing": 0.75}),
-                  ticket("error 500", answers=1)],
-    "tickets.held": [ticket("billed again", answers="billing"), ticket("login broken", answers="technical")],
-    "billing": [ticket("invoice wrong", answers="billing"), ticket("double charge", answers=0)],
-    "legacy": [ticket("fax broken", answers="technical")],
-}
-"""A decision mixture's files by their names in its directory, each a JSONL file of these rows: the
-`tickets` corpus's two training shards and its held rows, and the `billing` and `legacy` corpora."""
 
 
 def mixture_directory(root: Path, rows: int = 40) -> Path:

@@ -132,29 +132,3 @@ def tiny_inputs(architecture, rng):
         return (jax.random.normal(rng, (1, 8, 32)),
                 jnp.arange(8)[None], jnp.arange(8, 12)[None])
     return image, jnp.ones((1,)), text
-
-
-def forward(architecture, dtype, rng):
-    """`architecture` at `dtype`, its variables and inputs, and its forward
-    pass as a function of them: DiffusionGemma's encodes its prompt first.
-    At float64 the parameters and the float inputs are float64 too."""
-    model = build_model(architecture, dtype)
-    inputs = tiny_inputs(architecture, rng)
-    args, kwargs = inputs if isinstance(inputs[0], tuple) else (inputs, {})
-    # One program: initialized eagerly, op by op, a decoder's init compiled each operation alone (row 12809:
-    # GLM-5's tiny, 128 s a cold cell).
-    variables = nn.unbox(jax.jit(model.init)(rng, *args, **kwargs))
-    if dtype == "float64":
-        variables, args, kwargs = jax.tree.map(
-            lambda leaf: leaf.astype(jnp.float64) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
-            (variables, args, kwargs))
-
-    def run(variables, args, kwargs):
-        if architecture == "diffusion_gemma":
-            cache = model.apply(variables, 1, method=model.init_cache, mutable=["cache"])[1]["cache"]
-            cache = model.apply({**variables, "cache": cache}, jnp.zeros((1, 8), jnp.int32),
-                                method=model.encode, mutable=["cache"])[1]["cache"]
-            variables = {**variables, "cache": cache}
-        return model.apply(variables, *args, **kwargs)
-
-    return run, (variables, args, kwargs)

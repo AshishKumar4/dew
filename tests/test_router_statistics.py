@@ -1,6 +1,5 @@
 """Router losses and bias effects over the real queries of packed documents."""
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -155,91 +154,6 @@ def test_a_router_no_loss_term_reaches_is_refused_where_its_run_trains(case):
             lowered(build())
     else:
         lowered(build())
-
-
-def refused_where_traced(objective, batch) -> bool:
-    """Whether one differentiated pass of `objective`'s loss over `batch`, as a training step realizes it,
-    trains a router no term of its loss reaches (`refuse_fixed_routers`), whatever its routers' paths."""
-    from dew.nn.moe import fixed_routers
-    from dew.objectives.routing import refuse_fixed_routers
-
-    variables = nn.unbox(objective.init(jax.random.key(0)))
-    with fixed_routers() as found:
-        # Traced, as a training step realizes it, and run nothing: its eager dispatch compiled each of the
-        # model's operations alone (176 compiles, row 8419).
-        jax.eval_shape(lambda params: jax.vjp(
-            lambda params: objective.scalar_loss({**variables, "params": params}, batch, step())[0], params),
-            variables["params"])
-    try:
-        refuse_fixed_routers(found)
-    except UntrainedRouter:
-        return True
-    return False
-
-
-def _stacked(*, periodic: bool) -> None:
-    """A scanned stack's fixed router, its layers one stacked run or, `periodic`, a period's run (its period's
-    layer inside the run's scan, its routing as sown): refused unbalanced, as a layer at a time's is, and
-    balanced alike."""
-    stack = decoder().clone(mixture=Mixture(experts=2, top_k=1, bias=True), num_layers=4)
-    if periodic:
-        stack = stack.clone(layer_types=("sliding_attention", "full_attention") * 2,
-                            kinds={"sliding_attention": {"window": 4}})
-    with pytest.raises(UntrainedRouter):
-        lowered(LMObjective(stack, 8))
-    lowered(LMObjective(stack, 8, balance=ExpertBalance(aux_loss_alpha=0.2)))
-
-
-def _distilled() -> None:
-    """A distillation's teacher, whose frozen router the student's step never differentiates, is not refused
-    beside a student weighed by its score; a student with the fixed router is."""
-    from objective_cases import SEQ_LEN, decoder as case_decoder
-
-    from dew.objectives.distillation import DistillationObjective
-
-    window = {TEXT_KEY: jnp.ones((2, SEQ_LEN + 1), jnp.int32)}
-    weighed = case_decoder().clone(mixture=Mixture(experts=2, top_k=1, norm_topk_prob=False))
-    teacher = case_decoder().clone(mixture=Mixture(experts=2, top_k=1))
-    taught = DistillationObjective(LMObjective(weighed, SEQ_LEN), LMObjective(teacher, SEQ_LEN))
-    assert not refused_where_traced(taught, window)
-    assert refused_where_traced(DistillationObjective(LMObjective(teacher, SEQ_LEN),
-                                                      LMObjective(weighed, SEQ_LEN)), window)
-
-
-def _acted() -> None:
-    """A PPO actor's fixed router is refused unbalanced and trained by its balance loss, the actor's own,
-    which balances none of a critic's fixed router beside it."""
-    from objective_cases import decoder as case_decoder
-    from rl_cases import packed
-
-    from dew.objectives.rl import PPOObjective, ValueHead
-
-    teacher = case_decoder().clone(mixture=Mixture(experts=2, top_k=1))
-
-    def ppo(seq_len, *, balance, critic=None):
-        return PPOObjective(teacher, seq_len, critic=ValueHead(critic or case_decoder()), balance=balance)
-
-    def rollout(objective_for):
-        """`objective_for`'s objective and packed rows with the rollout's baseline and returns, aligned with
-        its responses, which PPO's loss reads."""
-        objective, rows = packed(objective_for)
-        mask = np.asarray(rows["response_mask"], np.float32)
-        return objective, {**rows, "old_values": np.zeros_like(mask), "returns": mask}
-
-    for balance, refused in ((None, True), (ExpertBalance(aux_loss_alpha=0.2), False)):
-        assert refused_where_traced(*rollout(functools.partial(ppo, balance=balance))) is refused
-    assert refused_where_traced(*rollout(functools.partial(
-        ppo, balance=ExpertBalance(aux_loss_alpha=0.2), critic=teacher)))
-
-
-STORES = {
-    "scanned stack": lambda: _stacked(periodic=False),
-    "periodic run": lambda: _stacked(periodic=True),
-    "distillation": _distilled,
-    "ppo actor": _acted,
-}
-"""Each place a fixed router is stored and trained from, checked as its own case (row 14233: the four in one
-case took 145 s)."""
 
 
 # Each padding, each head and each way of the sequence's balance once: the twelve cells went red at once in

@@ -15,7 +15,6 @@ import optax
 import pytest
 from etils import epath
 from model_support import attending
-from reference_error import as_given
 from test_standalone_evaluation import tiny_decoder
 
 from dew.batch import freeze, thaw
@@ -129,14 +128,3 @@ def test_runs_that_agree_average_to_their_own_weights_and_a_runs_average_is_read
                              strict=True):
             assert np.array_equal(np.asarray(leaf), np.asarray(own, np.float32))
         assert [read for _, _, read in average.runs] == [ema is None] * 3
-
-
-@as_given
-def running(*leaves) -> np.ndarray:
-    """The leaves' running mean as `averaged` takes it, one run after another."""
-    from dew.checkpoints.averaging import _taken
-
-    mean = np.asarray(leaves[0], np.float32)
-    for count, leaf in enumerate(leaves[1:], start=2):
-        mean = _taken(mean, np.asarray(leaf, np.float32), count, "run", "first")
-    return mean

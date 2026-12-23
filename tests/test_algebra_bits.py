@@ -18,10 +18,6 @@ from reference_error import ahead_arm, ran_here
 
 from dew.algebra import bits
 
-# E2M1 (OCP Microscaling Formats v1.0, §5.3.3): sign, two exponent bits of bias 1, one mantissa bit; a zero
-# exponent is subnormal. Its eight magnitudes by code.
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-
 
 def _nibbles(units=frozenset(bits.Unit)) -> bits.BitTransform:
     """A fixed 16-bit layout's transform, each byte's high nibble moved to its low one, its form issued on
