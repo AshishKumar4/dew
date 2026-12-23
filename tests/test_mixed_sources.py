@@ -49,19 +49,29 @@ def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, sources: int = 3
     return values, at, operands
 
 
-def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bool = False):
+def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bool = False,
+          copies: bool = False):
     def read(sources, queries, starts, bias, known):
+        if copies:
+            # Each table one copy a device, as a loop's passes hold its reads' (`sharding.replicated`).
+            from dew.nn.sharding import replicated
+
+            queries, bias, known = (None if table is None else replicated(table)
+                                    for table in (queries, bias, known))
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
         return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True, stream=stream,
                                            shifted=shifted, interpret=interpret, axes=axes, **given)
     return read
 
 
-def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False, shifted: bool = False):
+def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False, shifted: bool = False,
+            copies: bool = False, axes=None):
     """The read's outputs and every differentiable operand's cotangent at fixed output cotangents (its row
-    weights' too where `weighed`)."""
+    weights' too where `weighed`), its tables one copy a device where `copies`, its sources' rows placed by
+    their logical `axes` where given."""
     def read(at, *args):
-        return _read(kind, at, operands, stream=stream, interpret=interpret, shifted=shifted)(*args)
+        return _read(kind, at, operands, stream=stream, interpret=interpret, shifted=shifted,
+                     copies=copies, axes=axes)(*args)
 
     args = (sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     if weighed:
@@ -77,7 +87,7 @@ def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = F
 
 def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4, 2), width=WIDTH, sources=3,
                    rows=2, shared=False, per_token=False, mesh=None, split=None, partial=False,
-                   shifted=False):
+                   shifted=False, copies=False, axes=None):
     """The read interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its sources split along their
     dimension `split` and its row weights along their batch rows, every table whole), its outputs and
     cotangents held to its float64 truth (XLA's arithmetic on float64 operands) within a float32 sum's
@@ -99,7 +109,7 @@ def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4
         got = _pulled(kind, jax.tree.map(lambda value: placed(value, split), values),
                       placed(at, None if shared else 0),
                       {name: None if x is None else placed(x, None) for name, x in operands.items()},
-                      interpret=True, **settings)
+                      interpret=True, copies=copies, axes=axes, **settings)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)
         truth = _pulled(kind, jax.tree.map(wide, values), wide(at),
@@ -166,18 +176,33 @@ def test_a_mixed_reads_forward_and_reverse_hold_to_its_float64_truth(case):
     _held_to_truth(**READS[case])
 
 
+SPLITS = {"its batch rows split on an Explicit axis": (True, 0),
+          "its features split on an Explicit axis": (True, 2),
+          "its batch rows split on an automatic axis": (False, 0)}
+"""A split read's meshes: its data axis Explicit or automatic, and the dimension of its sources it splits (on
+an automatic axis by the rows' logical axes, which place a row kernel's operand there)."""
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("split", [0, 2], ids=["its batch rows split", "its features split"])
-def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split):
-    """An anchored read with its stream and a source unread on two devices whose Explicit data axis splits
-    its sources' batch rows, or their features (moved onto the rows, `norm_swiglu.whole_rows`), its row
-    weights' batch rows: each shard's walks read whole rows of its own (`manual_map`), the tables whole on
-    each, and its outputs (placed back as the sources were) and every cotangent, the tables' summed over the
-    shards, within a float32 sum's rounding of the read's float64 truth."""
+@pytest.mark.parametrize("copies", [False, True], ids=["its tables whole", "its tables a copy a device"])
+@pytest.mark.parametrize("split", list(SPLITS))
+def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split, copies):
+    """An anchored read with its stream and a source unread on two devices whose data axis, Explicit or
+    automatic, splits its sources' batch rows, or their features (moved onto the rows,
+    `norm_swiglu.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
+    (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.replicated`, a
+    loop's passes' copies, row 19614), and its outputs (placed back as the sources were) and every cotangent,
+    the tables' summed over the shards or the copies, within a float32 sum's rounding of the read's float64
+    truth."""
     from jax.sharding import AxisType, Mesh
 
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    _held_to_truth("anchored", stream=True, valid=True, lead=(2, 4), mesh=mesh, split=split)
+    from dew.nn.sharding import RESIDUAL
+
+    explicit, dimension = SPLITS[split]
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",),
+                axis_types=(AxisType.Explicit if explicit else AxisType.Auto,))
+    _held_to_truth("anchored", stream=True, valid=True, lead=(2, 4), mesh=mesh, split=dimension,
+                   copies=copies, axes=None if explicit else RESIDUAL)
 
 
 WEIGHED = {

@@ -844,3 +844,41 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     assert any(inst.op == "custom-call" and inst.target == "AllocateBuffer" for inst in instrs.values())
     analysis = compiled.memory_analysis()
     assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
+
+
+@pytest.mark.parametrize("gathered", [False, "sharded"], ids=["its passes sharded", "its passes gathered"])
+def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
+    """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
+    batch, its passes reading their block sharded or gathered, each later layer's read in one scan of the
+    block's seven layers: no all-reduce runs more than once a step. Each read's tables are held as one copy a
+    device (`sharding.Replicas`), so each read's map leaves its device's partial gradient in its copy and the
+    copies' broadcast sums them once, where the map's transpose summed the tables whole over the devices at
+    every read, once a layer a pass (row 19614)."""
+    import optax
+    from test_compile_ahead import gpus
+    from token_support import token_rows
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels import generation
+    from dew.objectives.lm import LMObjective
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    rule = ResidualReads(block_size=8, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                         adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
+    loop = Loop(steps=2, layers=(1, 9), backprop_steps=1, remat=False, gathered=gathered, step_norm=False,
+                rule=rule)
+    model = CausalTransformer(vocab_size=256, num_layers=10, emb_features=128, num_heads=2, num_kv_heads=1,
+                              head_dim=64, mlp_features=256, max_seq_len=64, dtype="bfloat16", loop=loop)
+    trainer = Trainer(LMObjective(model, 64), optax.adam(1e-3), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm103", 2)), checkpoints=None, tracker=None)
+    with generation.chosen(layer_scan="scanned"):
+        ahead = compile_ahead(trainer, token_rows(256, 4, 65))
+    program = trainer.executable if trainer.executable is not None else ahead.executable
+    reduced = [(name, op.runs) for name, op in hlo_instructions(program).items()
+               if collective(op.op) == "all-reduce" and not op.op.endswith("-done")
+               and not (op.groups and all(len(group) == 1 for group in op.groups))]
+    assert reduced, "a split batch's gradients are summed over its devices"
+    assert all(runs == 1 for _, runs in reduced), reduced
