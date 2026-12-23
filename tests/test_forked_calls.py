@@ -17,6 +17,7 @@ import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
+from test_qsa_decode import QSA_FIELDS
 from reference_error import assert_as_exact, assert_rows_near, dew_path
 
 from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD
@@ -122,12 +123,15 @@ BLOCKED = {
         layer_types=("blocks",) * 2, kinds={"blocks": dataclasses.replace(IN_BLOCKS, window=2)}),
     "mla in blocks": lambda: attention_model(
         mixer={"class": "mla", "fields": {**MLA, "bidirectional_blocks": True}}),
+    "qsa in blocks": lambda: attention_model(
+        mixer={"class": "qsa_attention", "fields": {**QSA_FIELDS, "bidirectional_blocks": True}}),
     "looped hybrid in blocks": lambda: hybrid_model(
         "gated_delta_net", {"class": "attention", "fields": {"bidirectional_blocks": True}}).clone(
             loop=Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(knots=2, anchor_shift=True)))),
 }
 """The decoders whose rows lie in blocks (`ROW_BLOCKS`), each token reading its own block whole and the
-earlier ones, over forks too: attention, attention past a window of two, latent attention, and a gated delta
+earlier ones, over forks too: attention, attention past a window of two, latent attention, QSA, whose
+selection reads the forks' visibility, and a gated delta
 net beside attention, its every pass over the forks reading the earlier passes' residuals."""
 
 MODELS = {
