@@ -1115,8 +1115,10 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     them (`TokenEmbedding.contracted`; row 19592: the tied head sliced the codes' holder as a table); a bf16
     head's logits its product's rounding to bf16, as the decoded table's are (`precision.bf16_product`; row
     19623: its rows' scales multiplied that rounding, off bf16's grid). The labels' read decodes their rows
-    alone: no value of the table's shape is formed or brought from the host (row 19631: the head decoded the
-    whole table, every row of a host one crossing, before taking a label's columns)."""
+    alone: no value of the table's shape is formed or brought from the host, nor by the labels' rows a
+    decision head's untied readout draws, which are the decoded table's (row 19631: the head decoded the
+    whole table, every row of a host one crossing, before taking a label's columns; row 19652: its label
+    rows so)."""
     from arm_arithmetic import widened
     from arm_forms import dew_path
     from flax.traverse_util import flatten_dict, unflatten_dict
@@ -1158,11 +1160,20 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     run = jax.jit(functools.partial(scores, model))
     truth = jax.jit(functools.partial(scores, float64_twin(model), widened(decoded)))
     hidden = jax.ShapeDtypeStruct((2, 6, 16), jnp.dtype(dtype or jnp.float32))
+    ids = jnp.asarray(labels, jnp.int32).reshape(-1)
+
+    def label_rows(tree):
+        return head_table(model, tree).rows(ids)
+
     for where, placed in (("device", coded), ("pinned_host", hosted)):
-        read = jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden)
-        whole = [eq.primitive.name for eq in programs.equations(read.jaxpr) for out in eq.outvars
-                 if isinstance(out.aval, ShapedArray) and out.aval.shape == held.shape]
-        assert not whole, (where, whole)
+        # The labels' columns and their rows, a decision head's untied labels' (row 19652), read alone.
+        for read in (jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden),
+                     jax.make_jaxpr(label_rows)(placed)):
+            whole = [eq.primitive.name for eq in programs.equations(read.jaxpr) for out in eq.outvars
+                     if isinstance(out.aval, ShapedArray) and out.aval.shape == held.shape]
+            assert not whole, (where, whole)
+        np.testing.assert_array_equal(np.asarray(jax.jit(label_rows)(placed)), np.asarray(jax.jit(
+            lambda tree: head_table(model, tree).rows())(decoded))[np.asarray(ids)])
         assert_as_exact(lambda *drawn, placed=placed: run(placed, *drawn),
                         dew_path(lambda *drawn: run(decoded, *drawn)), draw,
                         f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,

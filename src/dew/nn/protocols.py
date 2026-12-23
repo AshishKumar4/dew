@@ -297,18 +297,10 @@ class OutputTable:
         .chunked`'s support log probabilities restrict each position to its own ids, another
         contraction.) Static `ids` outside the vocabulary are refused (IndexError); traced ids are
         the caller's to bound."""
-        if isinstance(ids, jax.Array):
-            index: jax.Array | np.ndarray = ids
-        else:
-            index = np.asarray(ids, np.int64)
-            vocab = self.vocab
-            if index.size and (index.min() < 0 or index.max() >= vocab):
-                raise IndexError(f"columns {index.tolist()} reach past a vocabulary of {vocab}")
+        index = self._index(ids)
         states = self.states(hidden)
-        matrix = (self._coded_rows(index) if isinstance(self.matrix, CodedRows)
-                  else jnp.take(self.scored_matrix() if exact else self.product_matrix(states), index,
-                                axis=0 if self.vocab_major else 1))
-        subscripts = '...d,vd->...v' if self.vocab_major else '...d,dv->...v'
+        matrix = self._selected(index, None if exact else states)
+        subscripts = '...d,vd->...v'
         if exact:
             wide = jnp.promote_types(states.dtype, jnp.float32)
             logits = head_product(subscripts, states.astype(wide),
@@ -319,6 +311,28 @@ class OutputTable:
         scale = None if self.scale is None else jnp.take(self.scale, index)
         bias = None if self.bias is None else jnp.take(self.bias, index)
         return capped_logits(scaled_logits(logits, scale, bias), self.softcap, temperature)
+
+    def _index(self, ids: Sequence[int] | jax.Array) -> jax.Array | np.ndarray:
+        """`ids` as an index of its scored rows: traced ids as they are, the caller's to bound, and static ids
+        refused (IndexError) where any lies outside the vocabulary."""
+        if isinstance(ids, jax.Array):
+            return ids
+        index = np.asarray(ids, np.int64)
+        vocab = self.vocab
+        if index.size and (index.min() < 0 or index.max() >= vocab):
+            raise IndexError(f"columns {index.tolist()} reach past a vocabulary of {vocab}")
+        return index
+
+    def _selected(self, index: jax.Array | np.ndarray, states: jax.Array | None = None) -> jax.Array:
+        """Its scored rows at `index` alone, `[len(index), features]` whatever its layout, as a product over
+        `states` reads them (`product_matrix`), as stored where none: a matrix held as its rows' codes those
+        rows' codes alone read and decoded (`_coded_rows`), any other's rows taken from it. `columns`' product
+        reads these, and `rows` of some tokens, so no reader of a few rows decodes or reads the whole table
+        (row 19652: a decision head's two label rows decoded a 151,936-row coded table whole)."""
+        if isinstance(self.matrix, CodedRows):
+            return self._coded_rows(index)
+        matrix = self.scored_matrix() if states is None else self.product_matrix(states)
+        return jnp.take(matrix, index, axis=0) if self.vocab_major else jnp.take(matrix, index, axis=1).T
 
     def _coded_rows(self, index: jax.Array | np.ndarray) -> jax.Array:
         """Its scored rows at `index` of a matrix held as its rows' codes (a tied table's, vocabulary-major),
@@ -332,14 +346,18 @@ class OutputTable:
         places = jnp.where(index < 0, index + vocab, index)
         return rows_at(self.matrix, jnp.where((places >= 0) & (places < vocab), places, held))
 
-    def rows(self) -> jax.Array:
-        """Each vocabulary token's `[vocab, features]` row: the matrix's, times
-        the token's scale, whose dot product with a state as the product reads
-        it (`states`) is the token's logit before its bias and softcap, in the
-        wider of the two dtypes. A reader
-        of tokens' vectors (a decision head's lexical prior) takes these."""
-        rows = self.scored_matrix() if self.vocab_major else self.scored_matrix().T
-        return rows if self.scale is None else rows * self.scale[:, None]
+    def rows(self, ids: Sequence[int] | jax.Array | None = None) -> jax.Array:
+        """Each vocabulary token's `[vocab, features]` row, or those of the tokens `ids` alone (`_selected`,
+        static ids refused past the vocabulary as `columns` refuses them): the matrix's, times the token's
+        scale, whose dot product with a state as the product reads it (`states`) is the token's logit before
+        its bias and softcap, in the wider of the two dtypes. A reader of tokens' vectors (a decision head's
+        lexical prior, its labels' rows) takes these."""
+        if ids is None:
+            rows = self.scored_matrix() if self.vocab_major else self.scored_matrix().T
+            return rows if self.scale is None else rows * self.scale[:, None]
+        index = self._index(ids)
+        rows = self._selected(index)
+        return rows if self.scale is None else rows * jnp.take(self.scale, index)[:, None]
 
     def scored_matrix(self) -> jax.Array:
         """The matrix over the tokens it scores (`vocab`), in its stored layout: the stored matrix itself
