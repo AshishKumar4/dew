@@ -110,6 +110,51 @@ def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
     ]
 
 
+def test_an_environment_mounted_from_its_image_is_the_one_it_was_made_of(tmp_path: Path) -> None:
+    """train-gha.yml mounts what it made of an installed environment back where it was, uv's interpreter and
+    the link naming it among it. A Python with no image, or whose image will not mount, is left with nothing
+    in its place, to be installed. The mounts are copies here, as a test runs without root."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]
+    scripts = {step["name"].split()[0]: step["run"] for step in jobs["warm-cache"]["steps"]
+               if "environments" in step.get("name", "")}
+    laid(tmp_path / "bin", {
+        "mksquashfs": '#!/bin/bash\nset -e\n'
+                      'image=$(printf "%s\\n" "$@" | grep "[.]sqfs$")\nmkdir "$image.d"\n'
+                      'while [ "$1" != "$image" ]; do cp -a "$1" "$image.d/"; shift; done\n'
+                      'tar -C "$image.d" -cf "$image" .\nrm -r "$image.d"\n',
+        "sudo": '#!/bin/bash\nset -e\nfrom=${*: -2:1} onto=${*: -1}\ncase "$*" in\n'
+                '  *squashfs*) tar -C "$onto" -xf "$from" ;;\n'
+                '  *overlay*) lower=${from#lowerdir=}; cp -a "${lower%%,*}/." "$onto" ;;\n'
+                '  *--bind*) cp -a "$from/." "$onto" ;;\nesac\n'})
+    for stand_in in (tmp_path / "bin").iterdir():
+        stand_in.chmod(0o755)
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    pythons = home / ".local/share/uv/python"
+    laid(repo, {".venv-3.12/bin/tool": "tool", ".venv-3.12/.dew-venv-root": "root"})
+    laid(pythons, {"cpython-3.12.16-linux/bin/python3.12": "python"})
+    (pythons / "cpython-3.12-linux").symlink_to("cpython-3.12.16-linux")
+
+    def run(step: str, pythons: str) -> str:
+        env = {**os.environ, "HOME": str(home), "RUNNER_TEMP": str(tmp_path / "temp"), "PYTHONS": pythons,
+               "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+        return subprocess.run(["bash", "-c", scripts[step]], cwd=repo, env=env, check=True,
+                              capture_output=True, text=True).stdout
+
+    def held() -> dict[str, str]:
+        return {str(path): os.readlink(path) if path.is_symlink() else path.read_text()
+                for root in (repo, pythons) for path in root.rglob("*")
+                if path.is_symlink() or path.is_file()}
+
+    installed = held()
+    run("Make", "3.12")
+    shutil.rmtree(repo / ".venv-3.12")
+    shutil.rmtree(pythons)
+    (home / ".cache/dew-env/3.13.sqfs").write_text("no image")
+    assert run("Mount", "3.12 3.13 3.14").startswith("::warning::the environment of Python 3.13")
+    assert held() == installed
+    assert [path.name for path in repo.iterdir()] == [".venv-3.12"]
+
+
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
     """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those each
     shard added and its algebra's derivations, not a host's own readings nor a program a killed test left cut

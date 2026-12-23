@@ -111,18 +111,50 @@ jobs:
         if: contains(steps.pythons.outputs.list, '3.12')
         uses: actions/cache/restore@v4
         with: &venv-312
-          path: |
-            .venv-3.12
-            ~/.local/share/uv/python/cpython-3.12*
-          key: venv-cpu-3.12-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
+          path: ~/.cache/dew-env/3.12.sqfs
+          # v2: raised whenever the images hold other than they did, or where jobs warn that one will not mount, as a
+          # saved cache is never written again.
+          key: env-cpu-3.12-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
       - id: restore-venv-314
         if: contains(steps.pythons.outputs.list, '3.14')
         uses: actions/cache/restore@v4
         with: &venv-314
-          path: |
-            .venv-3.14
-            ~/.local/share/uv/python/cpython-3.14*
-          key: venv-cpu-3.14-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
+          path: ~/.cache/dew-env/3.14.sqfs
+          key: env-cpu-3.14-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
+      - &mount-env
+        name: Mount the environments restored
+        env:
+          PYTHONS: ${{ steps.pythons.outputs.list }}
+        shell: bash
+        # A locked environment is kept as one squashfs image, its .venv and uv's own interpreter, and mounted where
+        # it was made, what the job writes over it in RUNNER_TEMP: unpacked it is 6.5 GB in 132,000 files, 30 s of
+        # each job (46 s at most, 2026-12-22); mounted, 0.06 s and 4 s more over the first imports. In the workflow,
+        # not a script of the commit's, which may be one from before the image.
+        run: |
+          set -euo pipefail
+          for python in $PYTHONS; do
+            image=~/.cache/dew-env/$python.sqfs
+            pythons=~/.local/share/uv/python
+            at=$RUNNER_TEMP/env-$python
+            [ -f "$image" ] || continue
+            mkdir -p "$at"/{image,written,work}
+            if ! sudo mount -t squashfs -o loop,ro,threads=multi "$image" "$at/image"; then
+              echo "::warning::the environment of Python $python could not be mounted: the job installs its own"
+              continue
+            fi
+            mkdir -p "$pythons"
+            for each in "$at/image/cpython-$python"*; do
+              if [ -L "$each" ]; then
+                cp -P "$each" "$pythons/"
+              else
+                mkdir -p "$pythons/${each##*/}"
+                sudo mount --bind "$each" "$pythons/${each##*/}"
+              fi
+            done
+            mkdir ".venv-$python"
+            sudo mount -t overlay overlay \
+              -o "lowerdir=$at/image/.venv-$python,upperdir=$at/written,workdir=$at/work" ".venv-$python"
+          done
       - id: restore-fixtures
         uses: actions/cache/restore@v4
         with:
@@ -181,6 +213,18 @@ jobs:
             skip)   ;;
             *)      echo "unknown ARMADA_FIXTURES=$ARMADA_FIXTURES (expected fetch|absent|skip)" >&2; exit 2 ;;
           esac
+      - name: Make the images of the environments installed
+        env:
+          PYTHONS: ${{ steps.pythons.outputs.list }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.cache/dew-env
+          for python in $PYTHONS; do
+            image=~/.cache/dew-env/$python.sqfs
+            [ -f "$image" ] || mksquashfs ".venv-$python" ~/.local/share/uv/python/cpython-"$python"* "$image" \
+              -comp zstd -Xcompression-level 3 -b 256K -no-progress -quiet
+          done
       - uses: actions/cache/save@v4
         if: contains(steps.pythons.outputs.list, '3.12') && steps.restore-venv-312.outputs.cache-hit != 'true'
         with: *venv-312
@@ -314,6 +358,7 @@ jobs:
         if: contains(steps.pythons.outputs.list, '3.14')
         uses: actions/cache/restore@v4
         with: *venv-314
+      - *mount-env
       - uses: actions/cache/restore@v4
         if: matrix.shard.collects
         with:
@@ -703,6 +748,7 @@ jobs:
         if: contains(steps.pythons.outputs.list, '3.14')
         uses: actions/cache/restore@v4
         with: *venv-314
+      - *mount-env
       - uses: actions/cache/restore@v4
         with:
           path: tests/fixtures/fetched
