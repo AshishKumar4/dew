@@ -118,12 +118,92 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
         dsm, dbr = composites.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
         sh = composites.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
         dsh = composites.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
-        ms = composites.mixed_sources(s, q, st0, kind="mixture", sources=4, scaled=True, eps=1e-6)
+        ms = composites.mixed_sources(s, q, st0, sources=4, scaled=True, eps=1e-6)
         return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
 
     _assert_emits_rime(
         run_mhc, st, pre, mix, rate, br32, w32, sk_logits, q32, starts,
         expected_names={"mhc_collapsed_norm", "mhc_stream_mix", "sinkhorn", "mixed_sources"})
+
+
+def _departed_f64(values, query, starts, *, sources: int, eps: float, bias=None, known=None, valid=None,
+                  state=None) -> np.ndarray:
+    """`rime.mixed_sources`' scaled read in float64, as Dew's depth read states it: each source's score its
+    RMS-normed rows' product with the query over `sqrt(D)` plus its known score, an invalid source's none,
+    its share their softmax (the valid sources' count times it, anchored), the read `sum (share (start +
+    bias) - start) v`, plus a shifted read's state."""
+    rows = values.shape[0]
+    v = np.asarray(values, np.float64).reshape(rows, sources, -1)
+    scores = np.einsum("rsd,rd->rs", v, np.asarray(query, np.float64)) / np.sqrt(
+        np.mean(v * v, axis=-1) + eps) / math.sqrt(v.shape[-1])
+    scores = scores + (0.0 if known is None else np.asarray(known, np.float64))
+    if valid is not None:
+        scores = np.where(np.asarray(valid) > 0, scores, -np.inf)
+    shares = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    shares = shares / shares.sum(axis=-1, keepdims=True)
+    start = np.asarray(starts, np.float64)[None, :, None]
+    if bias is None:
+        weighed = shares[..., None] - start
+    else:
+        count = sources if valid is None else int(np.sum(np.asarray(valid) > 0))
+        weighed = count * shares[..., None] * (start + np.asarray(bias, np.float64)) - start
+    departed = np.sum(weighed * v, axis=1)
+    return departed if state is None else departed + np.asarray(state, np.float64)
+
+
+@pytest.mark.parametrize("anchored", [False, True], ids=["mixture", "anchored"])
+def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(anchored, monkeypatch):
+    """`rime.mixed_sources` read as Dew's depth read states it, against float64 (`_departed_f64`): nonzero
+    starts each source departs from, known scores added, an invalid source weighing none, and anchored, its
+    bias and a shifted read's state; and two sources of equal scores starting at 1 and 0, whose read of
+    values 1 and 3 is exactly 1. Its operands as the call lays them are a launch Rime's B200 plan admits:
+    traced for one, its plan (`common.composite_plan`) admits it."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common
+
+    rng = np.random.default_rng(19700)
+    rows, sources, width = 8, 4, 32
+    values = jnp.asarray(rng.standard_normal((rows, sources * width)), jnp.bfloat16)
+    query = jnp.asarray(rng.standard_normal((rows, width)), jnp.float32)
+    starts = jnp.asarray([1.0, 0.0, 0.5, -0.25], jnp.float32)
+    known = jnp.asarray(rng.standard_normal((rows, sources)), jnp.float32)
+    valid = jnp.asarray([1.0, 1.0, 0.0, 1.0], jnp.float32)
+    extra = () if not anchored else (
+        jnp.asarray(0.1 * rng.standard_normal((rows, sources, width)), jnp.float32),
+        jnp.asarray(rng.standard_normal((rows, width)), jnp.bfloat16))
+
+    def read(v, q, s, k, ok, *anchoring):
+        bias, state = anchoring or (None, None)
+        return (composites.mixed_sources(v, q, s, sources=sources, bias=bias, known=k, valid=ok, state=state,
+                                         scaled=True),)
+
+    (found,) = _assert_emits_rime(read, values, query, starts, known, valid, *extra,
+                                  expected_names={"mixed_sources"})
+    planned, plan = [], common.composite_plan
+
+    def spied(*arguments):
+        found = plan(*arguments)
+        planned.append((arguments[1], found["admitted"]))
+        return found
+
+    with monkeypatch.context() as patched:
+        patched.setattr(rows_dispatch, "target_sm", lambda: "sm_100a")
+        patched.setattr(common, "composite_plan", spied)
+        # A function of its own, so its trace is the B200's, not the CPU's above.
+        jax.jit(lambda *operands: read(*operands)).lower(values, query, starts, known, valid, *extra)
+    assert planned == [("rime.mixed_sources", True)], planned
+    assert found.dtype == (jnp.bfloat16 if anchored else jnp.float32)
+    expected = _departed_f64(values, query, starts, sources=sources, eps=1e-6, known=known, valid=valid,
+                             bias=extra[0] if anchored else None, state=extra[1] if anchored else None)
+    form = "anchored" if anchored else "mixture"
+    assert_rows_near(np.asarray(found, np.float32), expected.astype(np.float32), f"mixed_sources_{form}",
+                     scaled=1e-2 if anchored else 1e-4)
+    if not anchored:
+        (two,) = _assert_emits_rime(
+            lambda v, q, s: (composites.mixed_sources(v, q, s, sources=2),),
+            jnp.asarray([[1.0, 3.0]], jnp.float32), jnp.zeros((1, 1), jnp.float32),
+            jnp.asarray([1.0, 0.0], jnp.float32), expected_names={"mixed_sources"})
+        np.testing.assert_allclose(np.asarray(two), [[1.0]], rtol=1e-6)
 
 
 def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
@@ -163,6 +243,16 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
             "chunked_prefix_scan", "row_chain", "reduction",
         })
     assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
+    # A routed sum of bf16 rows from an f32 initial into f32: its terms summed in f32 and rounded once.
+    initial = jnp.asarray(rng.standard_normal((8, 64)), jnp.float32)
+    (wide,) = _assert_emits_rime(
+        lambda xi, t, w_, i0: (composites.gather_row(xi, t, kind="gather_sum", weights=w_, initial=i0,
+                                                     dtype=jnp.float32),),
+        x, tbl, rw, initial, expected_names={"gather_row"})
+    assert wide.dtype == jnp.float32
+    summed = np.asarray(initial, np.float64) + np.einsum(
+        "tk,tkd->td", np.asarray(rw, np.float64), np.asarray(x, np.float64)[np.asarray(tbl)])
+    assert_rows_near(np.asarray(wide), summed.astype(np.float32), "gather_sum_bf16_to_f32", scaled=1e-5)
     assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
     neg_sub = jnp.full((1, 32), jnp.float32(-1e-45), dtype=jnp.float32)
     neg_codes, neg_scales = jax.jit(lambda a: composites.block_quantize(a, format="mxfp8"))(neg_sub)
@@ -1001,17 +1091,23 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     mixing = jax.nn.softmax(
         jax.random.normal(jax.random.fold_in(prng, 7), (2, 8, 4, 4), jnp.float32), axis=-1)
     rate = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 8), (2, 8, 4), jnp.float32))
-    total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), jnp.bfloat16)
     cotangent = jax.random.normal(jax.random.fold_in(prng, 10), lanes.shape, jnp.bfloat16)
-    out_r, pull_r = jax.vjp(
-        lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
-            lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
-        lanes, mixing, rate, total)
-    out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
-    assert_rows_near(np.asarray(out_r, np.float32), np.asarray(out_x, np.float32), "blend_out", scaled=2e-2)
-    for idx, (got, want) in enumerate(zip(pull_r(cotangent), pull_x(cotangent), strict=True)):
-        assert_rows_near(
-            np.asarray(got, np.float32), np.asarray(want, np.float32), f"blend_grad_{idx}", scaled=3e-2)
+    # The total in the lanes' dtype, and in f32 beside bf16 lanes: each gradient in its operand's dtype.
+    for total_dtype in (jnp.bfloat16, jnp.float32):
+        total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), total_dtype)
+        out_r, pull_r = jax.vjp(
+            lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
+                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
+            lanes, mixing, rate, total)
+        out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
+        name = jnp.dtype(total_dtype).name
+        assert_rows_near(np.asarray(out_r, np.float32), np.asarray(out_x, np.float32), f"blend_out_{name}",
+                         scaled=2e-2)
+        pulled = pull_r(cotangent)
+        assert [each.dtype for each in pulled] == [each.dtype for each in (lanes, mixing, rate, total)]
+        for idx, (got, want) in enumerate(zip(pulled, pull_x(cotangent), strict=True)):
+            assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32),
+                             f"blend_grad_{idx}_{name}", scaled=3e-2)
 
 
 def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):

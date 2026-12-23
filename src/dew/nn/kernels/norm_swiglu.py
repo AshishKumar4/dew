@@ -1894,7 +1894,6 @@ class BlendCase:
     lanes_fit: bool
     placed: bool
     size: int = 0
-    matching_lanes_total: bool = False
 
 
 BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
@@ -1913,7 +1912,7 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
 )
 RIME_BLEND = _rime_rows.rime_kernel(
     BLEND_SUPPORTS, _rime_rows.plan_blend_case,
-    "rime.mhc_stream_mix requires matching lanes/total dtype admitted by the native planner",
+    "rime.mhc_stream_mix requires its lanes' and total's dtypes admitted by the native planner",
     skip=("capability", "lanes"))
 MEMORY_BLEND: Op[BlendCase] = Op(
     Choice.MEMORY_BLEND, (RIME_BLEND, Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
@@ -1924,13 +1923,12 @@ MEMORY_BLEND: Op[BlendCase] = Op(
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
     """Resolve cross-pass memory blend (`rime`, `pallas`, or `xla`)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
-    lanes_dt, total_dt = jnp.dtype(lanes.dtype), jnp.dtype(total.dtype)
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
                      placed=rows_placed((total, mixing, rate), shard_spec(axes, total)),
-                     size=size, matching_lanes_total=lanes_dt == total_dt)
+                     size=size)
     return _selected(MEMORY_BLEND, case, implementation)
 
 
@@ -2082,7 +2080,7 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None, kernel: str
         flat = cotangent.reshape(flat_lanes.shape)
         if kernel == 'rime':
             dlanes, dtotal = _rime_rows.rime_memory_blend_bwd(
-                flat_mixing, flat_rate, flat, size, lanes.dtype)
+                flat_mixing, flat_rate, flat, size, lanes.dtype, total.dtype)
         else:
             dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
                                              dtype=jnp.dtype(total.dtype).name, interpret=interpret)

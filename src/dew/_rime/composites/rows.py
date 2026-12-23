@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.typing import DTypeLike
 
 from .common import (
     DEFAULT_NORM_BWD_GROUPS,
@@ -404,7 +404,11 @@ def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array,
 
 
 def _mhc_stream_mix_decomp(*operands: jax.Array, kind: str, streams: int, backward: bool,
-                           uses_pdl: bool) -> CompositeOut:
+                           uses_pdl: bool, _branch_dtype: jnp.dtype | None = None) -> CompositeOut:
+    """`rime.mhc_stream_mix`: the lanes `[R, n * D]` mixed by `[R, n * n]` beside each row's rates `[R, n]`
+    and its branch `[R, D]` (a memory blend's total, kept at `1 - rate`); a backward's the lanes' cotangent
+    and the branch's, in the lanes' dtype and in `_branch_dtype` (the branch's own; the bridge's from the
+    results, no attribute)."""
     del uses_pdl
     is_blend = kind == "memory_blend"
     x0, mix, rate = operands[0], operands[1], operands[2]
@@ -422,14 +426,24 @@ def _mhc_stream_mix_decomp(*operands: jax.Array, kind: str, streams: int, backwa
 
     kept = (jnp.float32(1.0) - rf) * x_3d if is_blend else x_3d
     dlanes = jnp.einsum("rij,rid->rjd", mf, kept).astype(io_dtype).reshape(rows, sd)
-    dbranch = jnp.sum(rf * x_3d, axis=1).astype(io_dtype)
+    dbranch = jnp.sum(rf * x_3d, axis=1).astype(io_dtype if _branch_dtype is None else _branch_dtype)
     return dlanes, dbranch
 
 
+@functools.cache
+def _stream_mix_of(branch_dtype: jnp.dtype | None) -> Callable[..., CompositeOut]:
+    """`_mhc_stream_mix_decomp` of one branch dtype: one function a dtype, so a plan (`common._plan_of`) and a
+    trace each key it once."""
+    return functools.partial(_mhc_stream_mix_decomp, _branch_dtype=branch_dtype)
+
+
 def mhc_stream_mix(*operands: jax.Array, kind: str = "mhc_residual_mix", streams: int = 4,
-                   backward: bool = False, uses_pdl: bool = False) -> CompositeOut:
-    """Emit `rime.mhc_stream_mix` (`kind='mhc_residual_mix'|'memory_blend'`)."""
-    return _emit("rime.mhc_stream_mix", _mhc_stream_mix_decomp, *operands,
+                   backward: bool = False, branch_dtype: DTypeLike | None = None,
+                   uses_pdl: bool = False) -> CompositeOut:
+    """Emit `rime.mhc_stream_mix` (`kind='mhc_residual_mix'|'memory_blend'`); a backward's branch cotangent
+    in `branch_dtype` (the forward's branch's), else the lanes'."""
+    decomp = _stream_mix_of(None if branch_dtype is None else jnp.dtype(branch_dtype))
+    return _emit("rime.mhc_stream_mix", decomp, *operands,
                  kind=kind, streams=streams, backward=backward, uses_pdl=uses_pdl)
 
 
@@ -475,46 +489,45 @@ def sinkhorn(*operands: jax.Array, dim: int, iters: int, backward: bool = False,
 def _mixed_sources_decomp(*operands: jax.Array, kind: str, sources: int, scaled: bool,
                           has_known: bool, has_valid: bool, shifted: bool, eps: float,
                           accurate: bool, uses_pdl: bool) -> jax.Array:
+    """`rime.mixed_sources` as Dew's depth read computes it (`mixed_sources.portable_departure`'s shares and
+    departure) over its operands in Rime's order: the sources `[R, n * D]`, the query `[R, D]`, the starts
+    `[n]`, an anchored read's bias `[R, n * D]` (each source's `[R, D]`), the known scores `[R, n]` added to
+    each source's, the valid sources `[n]` (> 0) and a shifted read's state `[R, D]`. Each source's score its
+    RMS-normed rows' product with the query (over `sqrt(D)` where `scaled`), its share their softmax (`n`
+    times it, anchored), the read the sources' departure from their starts, `sum (share (start + bias) -
+    start) v`: f32, or the state plus it in the state's dtype."""
+    from dew.nn.kernels.mixed_sources import _portable_departure_from_shares, _portable_shares
+
     del accurate, uses_pdl
     vals, query, starts = operands[:3]
-    (known, valid), _ = _take_optional(operands, 3, has_known, has_valid)
+    anchored = kind == "anchored"
+    (bias, known, valid, state), _ = _take_optional(operands, 3, anchored, has_known, has_valid, shifted)
+    rows, width = vals.shape[0], vals.shape[1] // sources
+    held = list(jnp.moveaxis(vals.reshape(rows, sources, width).astype(jnp.float32), 1, 0))
+    bias = None if bias is None else bias.reshape(rows, sources, width)
 
-    rows, sd = vals.shape
-    cols = sd // sources
-    vf = vals.reshape(rows, sources, cols).astype(jnp.float32)
-    if shifted:
-        vf = vf - vf[:, :1, :]
-    msq = jnp.mean(vf * vf, axis=-1, keepdims=True) + jnp.float32(eps)
-    normed = vf * lax.rsqrt(msq)
-    qf = query.astype(jnp.float32)
-    scores = jnp.einsum("rsd,rd->rs", normed, qf)
-    if scaled:
-        scores = scores * jnp.float32(1.0 / math.sqrt(cols))
-    scores = scores + starts.astype(jnp.float32)[None, :]
-    if known is not None:
-        scores = jnp.where(known.astype(jnp.bool_), scores, jnp.float32(-jnp.inf))
-    if valid is not None:
-        scores = jnp.where(valid.astype(jnp.bool_), scores, jnp.float32(-jnp.inf))
-    if kind == "anchored":
-        peak = jnp.maximum(jnp.max(scores, axis=-1, keepdims=True), jnp.float32(0.0))
-        exps = jnp.exp(scores - peak)
-        denom = jnp.exp(-peak) + jnp.sum(exps, axis=-1, keepdims=True)
-        weights = exps / denom
-    else:
-        weights = jax.nn.softmax(scores, axis=-1)
-    return jnp.einsum("rs,rsd->rd", weights, vf)
+    def own(table: jax.Array) -> jax.Array:  # a row's own query, known scores and bias: no table mixes them
+        return table.astype(jnp.float32)
+
+    shares = _portable_shares(held, query.astype(jnp.float32), own, anchored=anchored, known=known,
+                              valid=valid, norm_eps=eps, scaled=scaled)
+    departed = _portable_departure_from_shares(held, list(starts.astype(jnp.float32)), shares, own, bias=bias)
+    return departed if state is None else (state.astype(jnp.float32) + departed).astype(state.dtype)
 
 
-def mixed_sources(values: jax.Array, queries: jax.Array, starts: jax.Array, *rest: jax.Array,
-                  kind: str = "mixture", sources: int = 4, scaled: bool = False,
-                  has_known: bool = False, has_valid: bool = False, shifted: bool = False,
-                  eps: float = 1e-6, accurate: bool = False,
-                  uses_pdl: bool = False) -> jax.Array:
-    """Emit `rime.mixed_sources` (`kind='anchored'|'mixture'`)."""
+def mixed_sources(values: jax.Array, queries: jax.Array, starts: jax.Array, *, sources: int,
+                  bias: jax.Array | None = None, known: jax.Array | None = None,
+                  valid: jax.Array | None = None, state: jax.Array | None = None, scaled: bool = False,
+                  eps: float = 1e-6, accurate: bool = False, uses_pdl: bool = False) -> jax.Array:
+    """Emit `rime.mixed_sources` (`_mixed_sources_decomp`'s read): anchored where a `bias` `[R, n, D]` is
+    given, else a mixture; shifted onto `state` where given."""
+    flat = None if bias is None else bias.reshape(bias.shape[0], -1)  # Rime's `[R, n * D]`
+    present = [each for each in (flat, known, valid, state) if each is not None]
     return _emit(
-        "rime.mixed_sources", _mixed_sources_decomp, values, queries, starts, *rest,
-        kind=kind, sources=sources, scaled=scaled, has_known=has_known, has_valid=has_valid,
-        shifted=shifted, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl,
+        "rime.mixed_sources", _mixed_sources_decomp, values, queries, starts, *present,
+        kind="anchored" if bias is not None else "mixture", sources=sources, scaled=scaled,
+        has_known=known is not None, has_valid=valid is not None, shifted=state is not None,
+        eps=float(eps), accurate=accurate, uses_pdl=uses_pdl,
     )
 
 
@@ -679,13 +692,18 @@ def router(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: boo
 
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,
-                       has_initial: bool, uses_pdl: bool) -> jax.Array:
+                       has_initial: bool, uses_pdl: bool, _out_dtype: jnp.dtype | None = None) -> jax.Array:
+    """`rime.gather_row`: each token's routed rows (`table` `[T, K]` of `rows` `[N, D]`) summed in f32 from
+    an `initial` (weighed where weights are given), or dotted with `against` `[T, D]`; rounded once to
+    `_out_dtype` (the bridge's from the results, no attribute): a sum's the rows' where unstated, a dot's
+    f32."""
     del uses_pdl
     rows, table = operands[0], operands[1]
     gathered = rows[table].astype(jnp.float32)  # [T, K, D]
     if kind == "gather_dot":
         against = operands[2].astype(jnp.float32)  # [T, D]
-        return jnp.sum(gathered * against[:, None, :], axis=-1)
+        dots = jnp.sum(gathered * against[:, None, :], axis=-1)
+        return dots if _out_dtype is None else dots.astype(_out_dtype)
     (weights_opt, init_opt), _ = _take_optional(operands, 2, has_weights, has_initial)
     acc = (init_opt.astype(jnp.float32) if init_opt is not None
            else jnp.zeros((table.shape[0], rows.shape[1]), dtype=jnp.float32))
@@ -694,21 +712,30 @@ def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights
         if weights_opt is not None:
             term = term * weights_opt[:, route].astype(jnp.float32)[:, None]
         acc = acc + term
-    return acc.astype(rows.dtype)
+    return acc.astype(rows.dtype if _out_dtype is None else _out_dtype)
+
+
+@functools.cache
+def _gather_row_of(out_dtype: jnp.dtype | None) -> Callable[..., jax.Array]:
+    """`_gather_row_decomp` of one result dtype: one function a dtype (`_stream_mix_of`'s reason)."""
+    return functools.partial(_gather_row_decomp, _out_dtype=out_dtype)
 
 
 def gather_row(rows: jax.Array, table: jax.Array, *, kind: str = "gather_sum",
                weights: jax.Array | None = None, initial: jax.Array | None = None,
-               against: jax.Array | None = None, uses_pdl: bool = False) -> jax.Array:
-    """Emit `rime.gather_row` (`kind='gather_sum'|'gather_dot'`)."""
+               against: jax.Array | None = None, dtype: DTypeLike | None = None,
+               uses_pdl: bool = False) -> jax.Array:
+    """Emit `rime.gather_row` (`kind='gather_sum'|'gather_dot'`), its result in `dtype` (a sum's the rows'
+    where None, a dot's f32)."""
     routes = int(table.shape[1])
+    decomp = _gather_row_of(None if dtype is None else jnp.dtype(dtype))
     if kind == "gather_dot":
         if against is None:
             raise ValueError("gather_row(kind='gather_dot') requires `against`")
-        return _emit("rime.gather_row", _gather_row_decomp, rows, table, against, kind=kind,
+        return _emit("rime.gather_row", decomp, rows, table, against, kind=kind,
                      routes=routes, has_weights=False, has_initial=False, uses_pdl=uses_pdl)
     ops = [a for a in (rows, table, weights, initial) if a is not None]
-    return _emit("rime.gather_row", _gather_row_decomp, *ops, kind=kind, routes=routes,
+    return _emit("rime.gather_row", decomp, *ops, kind=kind, routes=routes,
                  has_weights=weights is not None, has_initial=initial is not None, uses_pdl=uses_pdl)
 
 
