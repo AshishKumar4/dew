@@ -282,14 +282,15 @@ class _KeepAccepted:
         self.rejections = 0
         """How many records it rejected, its own and its members', counted as it rejects them."""
         self._states: SharedMapping[Mapping[str, object]] | None = None
-        self._touched: set[str] = set(self.members)
-        """The members whose counts moved since `_states` was made, which alone a capture makes again."""
+        self._touched: dict[str, None] = dict.fromkeys(self.members)
+        """The members whose counts moved since `_states` was made, which alone a capture makes again: first
+        every one, in the order the mix declares them, which each capture keeps."""
 
     def _of(self, member: str | None) -> CorpusCounts:
         """The counts a row of `member` (`MEMBER`) is counted under: its member's, else the counter's own."""
         if member is None or not self.members:
             return self.counts
-        self._touched.add(member)
+        self._touched[member] = None
         return self.members[member]
 
     def _refusing(self, member: str | None, members: Mapping[str, int]) -> list[CorpusCounts]:
@@ -314,7 +315,7 @@ class _KeepAccepted:
         at its next capture, the rejected rows as the position saved them, or, of a position that holds
         none, counted afresh, one a refusal, as each was before a row of several members' was refused under
         each (row 5716)."""
-        self._touched = set(self.members)
+        self._touched = dict.fromkeys(self.members)
         self.rejections = rejections if rejections is not None else sum(
             sum(counts.rejected.values()) for counts in (self.counts, *self.members.values()))
 
@@ -386,7 +387,7 @@ class _KeepAccepted:
         owner = self._of(own)
         for member, examples in completed.items():
             if member != own:
-                self._touched.add(member)
+                self._touched[member] = None
                 self.members[member].accepted += examples
         owner.delivered(element, 0 if own is None else completed.get(own, 0), tokens)
 
@@ -537,11 +538,13 @@ class _MixIterator(pygrain.DatasetIterator[Batch]):
         self._reads, self._keys = reads, tuple(reads)
         self._stamping = stamping
         self._held: SharedMapping[Mapping[str, object]] | None = None
-        self._moved = set(reads)
+        # First every member, in the order the mix declares them, which each capture keeps: a position is the
+        # same bytes in every process.
+        self._moved: dict[str, None] = dict.fromkeys(reads)
 
     def _draw(self, index: int) -> Batch:
         key = self._keys[index]
-        self._moved.add(key)
+        self._moved[key] = None
         return next(self._reads[key])
 
     def _snapshot(self, **values) -> Mapping[str, object]:
@@ -552,7 +555,7 @@ class _MixIterator(pygrain.DatasetIterator[Batch]):
         return {"parents": self._held, **values, **stamped}
 
     def _restore(self, state: Mapping[str, object], parents: Mapping[str, object]) -> None:
-        self._moved = set(self._keys)
+        self._moved = dict.fromkeys(self._keys)
         for key, read in self._reads.items():
             read.set_state(record(parents[key], "mixed corpus") if key in parents else {_UNOPENED: None})
         restamped(self._stamping, state)

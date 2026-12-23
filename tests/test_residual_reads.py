@@ -596,18 +596,16 @@ def _earlier(node):
     return node
 
 
-@pytest.mark.parametrize("held", ["a mapping", "a train state", "a train state, its tables frozen too"])
-@pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
-def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written, held):
-    """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
-    run writes them (`update_rate_<k>`, `update_mix_<k>_<lane>`) or as a Dew wrote them while the update took
-    the writing pass's row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`: a shortcut's knot `k` at its iterative
-    row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
-    the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
-    the template no longer named). A train state's average of them too, which a save writes as byte planes of
-    its difference from the weights, read and decoded under the names the step holds them by; and a frozen
-    collection of them (a LoRA run's base), which the store holds apart under its own record (row 17203: the
-    resume asked the store's collection by the template's names)."""
+def test_a_memorys_tables_an_earlier_dew_named_resume_as_the_run_names_them(tmp_path):
+    """A train state's loop memory's tables (`pass_rules.CrossPassMemory`), an optimizer's moments of them,
+    an average of them, which a save writes as byte planes of its difference from the weights, and a frozen
+    collection of them (a LoRA run's base), which the store holds apart under its own record, saved as a Dew
+    wrote them while the update took the writing pass's row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`: a
+    shortcut's knot `k` at its iterative row `2k`, its jump row beside it, `_earlier`), restore through the
+    run's template, each the one the checkpoint holds for its knot under the name a run writes
+    (`update_rate_<k>`, `update_mix_<k>_<lane>`; row 17119: a resume refused the earlier layout's tables,
+    which the template no longer named; row 17203: the resume asked the store's collection by the template's
+    names)."""
     import optax
 
     from dew.batch import FROZEN
@@ -621,31 +619,20 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     optimizer = optax.adam(1e-3)
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
-    state = {"params": params, "opt_state": moments}
-    if held != "a mapping":
-        zero = jnp.zeros((), jnp.int32)
-        average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
-        weights = {"params": params, **({FROZEN: params} if held.endswith("frozen too") else {})}
-        # At the step it is saved as.
-        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero, variables=weights,
-                           opt_state=moments, ema=average, key=jax.random.key(0), scale=None,
-                           window_size=jnp.ones((), jnp.int32))
-
-    def trees(state):
-        # What a resume reads of the tables: the weights and the moments, and a train state's average.
-        if isinstance(state, Mapping):
-            return state
-        return {"variables": state.variables, "opt_state": state.opt_state, "ema": state.ema}
-
-    template = (jax.tree.map(jnp.zeros_like, state) if held == "a mapping" else jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state))
+    zero = jnp.zeros((), jnp.int32)
+    # At the step it is saved as.
+    state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero,
+                       variables={"params": params, FROZEN: params}, opt_state=moments,
+                       ema={"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)},
+                       key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
+    template = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state)
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, state if written == "as a run writes it" else _earlier(state))
+        checkpoints.save(1, _earlier(state))
         checkpoints.wait()
         restored, _ = checkpoints.restore(template)
-    for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
-                                 jax.tree.leaves(trees(restored)), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
+    for field in ("variables", "opt_state", "ema"):
+        assert_leaves_equal(getattr(restored, field), getattr(state, field), field)
 
 
 @pytest.mark.parametrize("written", ["as a run writes it", "before the rename", "frozen before the rename"])

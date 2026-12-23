@@ -1454,12 +1454,13 @@ def restarted(stream: object, fresh: Position | None, saved: bytes | None, step:
               differs: tuple[str, ...]) -> bytes:
     """Where `stream` starts again where its saved plan differs in `differs`: the beginning of its order
     (`fresh`, its state as it opened), or, for a stream read in stages, the stage the run's progress stands
-    in (`step`, the run's, or the records and phases its `saved` position states) opened at its own start,
-    every boundary kept where the run's progress places it (`StepPhases.restarted`,
-    `PhasedStream.restarted`, `RampedStream.restarted`). A run bounded in examples keeps its bound on its
-    own count (`FitPlan.finished`). Refused where the stream keeps no position."""
+    in (`step`, the run's, or the records and phases its `saved` position states, none where another plan
+    version wrote it) opened at its own start, every boundary kept where the run's progress places it
+    (`StepPhases.restarted`, `PhasedStream.restarted`, `RampedStream.restarted`). A run bounded in examples
+    keeps its bound on its own count (`FitPlan.finished`). Refused where the stream keeps no position."""
     if isinstance(stream, StepPhases | PhasedStream | RampedStream):
-        start = stream.restarted(step, saved)
+        # A position another plan version wrote states nothing this Dew reads (`dew.data.plan.read_by`).
+        start = stream.restarted(step, None if "version" in differs else saved)
     elif fresh is not None:
         start = fresh
     else:
