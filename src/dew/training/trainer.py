@@ -2425,8 +2425,7 @@ class Trainer(Generic[Loss, Effects]):
                 return prepare_counts(objective, batch, count_model=True, counts=self.phase_passes.counted())
             except MissingFlopsCount as missing:
                 self._refusal = str(missing)
-                _log.debug("train/mfu is not reported for %s: %s",
-                           type(self.objective).__name__, str(missing))
+                _log.debug("no train/mfu for %s: %s", type(self.objective).__name__, str(missing))
         counted = prepare_counts(self.objective, batch, count_model=False)
         return counted if self._refusal is None else uncounted(counted, self.phase_passes.drawn_cap())
 
