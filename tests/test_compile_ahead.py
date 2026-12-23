@@ -27,7 +27,9 @@ from token_support import token_rows
 
 from dew._records import listed, record
 from dew.data.pipeline import DeviceStep
+from dew.nn.kernels import targets
 from dew.nn.kernels.generation import chosen as attended
+from dew.nn.kernels.templates import bundles
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
@@ -1588,18 +1590,24 @@ generation, in a process of its own (`process_support.fresh`): the generation is
 every kernel its routes took."""
 
 
-@pytest.mark.parametrize("generation", gate_generations(by_facts=True))
+ISSUING = tuple(next(name for name in targets.TARGETS
+                    if (found := targets.architecture(name)) and found.issuers[:1] == (issuer,))
+                for issuer in bundles.COMPOSITIONS if issuer not in ("tpu", "wgmma"))
+"""A GPU generation leading each matrix issuer (sm100 and sm80) but WGMMA's, whose H100 test_step_memory
+compiles a gated delta net's and a routed experts' steps for, two devices of it."""
+
+
+@pytest.mark.parametrize("generation", ISSUING)
 def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus(generation):
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed
     experts' feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel
     gradient's last wave balances (`tail.balanced`), compiled ahead for two compile-only GPUs of
     `generation` over an FSDP mesh: every template it runs (the attention template's mainloop, the gated
     delta rule's Mosaic GPU recurrence, the grouped matmul's Mosaic GPU mainloop) derives, lowers and
-    compiles there, one generation of those whose launches take the same bundles at the same shared memory
-    (`gate_generations`' `by_facts`), whose templates compile alike. A derivation, a selector or a rewrite
-    that computes a constant eagerly under the step's mesh places it on devices that run nothing here and
-    fails the compile ("'Executable' has no 'local_devices'": the balanced tail's walk, 6be12fce5b1; the
-    algebra's masks, b520fda9c59)."""
+    compiles there, one generation a matrix issuer: every generation's launches are the kernels' own gates' to
+    compile. A derivation, a selector or a rewrite that computes a constant eagerly under the step's mesh
+    places it on devices that run nothing here and fails the compile ("'Executable' has no 'local_devices'":
+    the balanced tail's walk, 6be12fce5b1; the algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
     assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu"),
