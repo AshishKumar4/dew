@@ -1408,7 +1408,13 @@ class Objective(ABC, Generic[Loss, Effects]):
         its own compilation, and the call always goes through the public `init`. Its structure holds the
         objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
         """
-        held = held_traced(self.held_variables())
+        return self.initializer_of(self.held_variables())
+
+    def initializer_of(self, held: Variables | None) -> Initializer:
+        """`initializer` over `held`, the objective's held tree laid out as a run holds it: a trainer's, each
+        scanned run of a frozen model it nests one bank (`dew.training.execution.held_banks`), which `init`
+        passes through as it is."""
+        held = held_traced(held)
         return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:

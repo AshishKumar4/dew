@@ -606,6 +606,13 @@ def spread(tree: Mapping, rows=lambda leaf, count: [leaf[offset] for offset in r
     return spread_tree
 
 
+def holds_banks(tree) -> bool:
+    """Whether `tree` holds a run's bank under the run's name (`layers_3_7`, `banked`) at any depth."""
+    return isinstance(tree, Mapping) and any(
+        (isinstance(value, Mapping) and len(group_layers(name) or ()) > 1) or holds_banks(value)
+        for name, value in tree.items())
+
+
 def banked(tree, sites, stack, release=None):
     """Replace a scanned run's per-layer rows with one stacked bank: `spread`'s inverse, over the view's
     own runs and bank names (`StackView.bank_names`), as `assembled` reads them.
@@ -756,18 +763,26 @@ def _cut(bank: jax.Array, *, count: int) -> tuple[jax.Array, ...]:
 def banked_placement(tree: Mapping, rows: Mapping) -> dict:
     """The placement of `tree`, which may hold banks, from `rows`, the placement of
     its `spread` view: a bank's leaf is its first layer's (`bank_sharding`)."""
-    placed = {}
+    return stacked_like(tree, rows, lambda shardings, _: bank_sharding(shardings[0],
+                                                                       memory_kind=shardings[0].memory_kind))
+
+
+def stacked_like(tree: Mapping, rows: Mapping, stack) -> dict:
+    """`tree`'s form, which may hold banks, of `rows`, a tree of its `spread` view's: each bank's leaf
+    `stack(leaves, leaf)` of its layers' leaves in their order, beside `tree`'s leaf, every other entry
+    `rows`' own (`spread`'s inverse: a bank's placement, a restore's rows an earlier Dew stored on their
+    layers)."""
+    made = {}
     for name, value in tree.items():
         layers = group_layers(name) if isinstance(value, Mapping) else None
         if layers is not None and len(layers) > 1:
-            first = narrowed(rows[f"layers_{layers[0]}"], value)
-            placed[name] = jax.tree.map(
-                lambda _, sharding: bank_sharding(sharding, memory_kind=sharding.memory_kind), value, first)
+            held = [narrowed(rows[f"layers_{index}"], value) for index in layers]
+            made[name] = jax.tree.map(lambda leaf, *leaves: stack(list(leaves), leaf), value, *held)
         elif isinstance(value, Mapping):
-            placed[name] = banked_placement(value, rows[name])
+            made[name] = stacked_like(value, rows[name], stack)
         else:
-            placed[name] = rows[name]
-    return placed
+            made[name] = rows[name]
+    return made
 
 
 def narrowed(tree: Mapping, selection: Mapping) -> dict:

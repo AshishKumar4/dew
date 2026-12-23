@@ -457,6 +457,41 @@ def _paths(tree) -> set[str]:
             for path, _ in jax.tree_util.tree_flatten_with_path(tree)[0]}
 
 
+def _frozen_collections(variables: Mapping) -> dict[str, Mapping]:
+    """The collections of `variables` no optimizer moves, which a run may hold banked (a CPU-owned run's
+    frozen collection, a frozen model's tree, `dew.training.execution.banked_frozen`), by name."""
+    return {name: tree for name, tree in variables.items() if name != "params" and isinstance(tree, Mapping)}
+
+
+def _on_layers[Tree](template: Tree | None, stored) -> tuple[Tree | None, Tree | dict | None]:
+    """`template`, a stored collection's read, and the template it is read through: its banks' layers
+    (`spread`), each row where its bank lies (`row_sharding`), where it holds banks `stored` (Orbax's metadata
+    of the store) holds on their layers alone, an earlier Dew's frozen model, which the read stacks
+    (`stacked_like`); else None and `template` as it is."""
+    from dew.inference.banks import row_sharding, spread
+
+    def rows(bank, count: int) -> list[jax.ShapeDtypeStruct]:
+        sharding = getattr(bank, "sharding", None)
+        return [jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype,
+                                     sharding=None if sharding is None else row_sharding(sharding))] * count
+
+    if template is None:
+        return None, None
+    layered, held = spread(template, rows), _paths(stored)
+    if _paths(layered) == _paths(template) or _paths(template) <= held or not _paths(layered) <= held:
+        return None, template
+    return template, layered
+
+
+def _stacked_bank(rows: list, bank):
+    """`rows` read on their layers stacked into the bank `bank` describes (`_on_layers`), where it lies: host
+    arrays a host read's, one program's output at the bank's sharding a placed read's."""
+    sharding = getattr(bank, "sharding", None)
+    if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
+        return np.stack([np.asarray(row) for row in rows])
+    return jax.jit(lambda *each: jnp.stack(each), out_shardings=sharding)(*rows)
+
+
 def _refuse_lacking(lacking: set[str], where: str, unread: Set[str] = frozenset()) -> None:
     """Refuse a template whose leaves `lacking` the checkpoint at `where` does not hold, naming what it
     holds in their place: its `unread` leaves, those the template does not ask, beside a lacking one (a
@@ -1709,6 +1744,10 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
+                # A frozen model's runs this run holds banked (`dew.training.execution.held_banks`) that an
+                # earlier Dew stored on their layers: read on their layers, each row where its bank lies,
+                # and stacked into the banks (`_stacked_bank`).
+                banks, template = _on_layers(template, stored)
                 # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
                 # clock's of a row a knot), asked as the store holds it and handed back as the template holds
                 # it (rows 17203, 17181).
@@ -1744,7 +1783,11 @@ class Checkpoints:
                 if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
-                values[name] = migrated(tree, legacy, None if templates is None else templates.get(name))
+                values[name] = migrated(tree, legacy, None if templates is None else
+                                        templates.get(name) if banks is None else template)
+                if banks is not None:
+                    from dew.inference.banks import stacked_like
+                    values[name] = stacked_like(banks, values[name], _stacked_bank)
         return values
 
     def profile_steps(self) -> list[int]:
@@ -1960,7 +2003,7 @@ class Checkpoints:
         The subtrees at `unread`'s paths are neither placed nor read
         (`dew._records.UNREAD`).
         """
-        from dew.batch import FROZEN, without
+        from dew.batch import without
         from dew.distributed.placement import (
             Layout as DefaultLayout,
             MeshSpec as DefaultMesh,
@@ -1994,41 +2037,37 @@ class Checkpoints:
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
         placement = self._read_placement(step, template, device_mesh, chosen_layout)
-        # A CPU-owned run stores its frozen collection banked: each bank reads onto its first layer's
-        # placement.
-        frozen = template["variables"].get(FROZEN)
-        if frozen is not None:
-            placement["variables"] = {**placement["variables"], FROZEN: banked_placement(
-                frozen, placement["variables"][FROZEN])}
+        # A run stores its frozen trees banked (a CPU-owned run's frozen collection, every run's frozen
+        # models, `dew.training.execution.banked_frozen`): each bank reads onto its first layer's placement.
+        frozen = _frozen_collections(template["variables"])
+        placement["variables"] = {**placement["variables"], **{
+            name: banked_placement(tree, placement["variables"][name]) for name, tree in frozen.items()}}
         params = self.materialized(template, placement, step=step, param_dtype=param_dtype,
                                    parameter_roots=parameter_roots)
-        if frozen is not None:
-            params = {**params, FROZEN: spread(params[FROZEN], placed_rows)}
+        params = {**params, **{name: spread(params[name], placed_rows) for name in frozen}}
         return jax.device_get(params) if on_host else params
 
     def _read_placement(self, step: int, template: Mapping[str, Variables], mesh, layout,
                         kept: Variables | None = None) -> dict[str, Variables]:
         """Each tree of a read's `template` (`variables`') placed onto `layout` over `mesh` under the axes the
         step's modules boxed (`boxed_axes`), at the step's own paths and collections, its frozen collection a
-        layer's row at a time, as the layout places a CPU-owned run's banked one (`spread`), each row of a
+        layer's row at a time, as the layout places a run's banked one (`spread`), each row of a
         bank where its first layer's places the bank (`banked_placement`) and a restored bank's rows land
         (`placed_rows`), the variables' placement checked (`Layout.check`) over the leaves of them `kept`
         names where given (a host tree a caller places, `placed`), else over all: the one placement a read of
         the step restores onto (`variables`) and a host read of it is placed by (`placement`)."""
-        from dew.batch import FROZEN
         from dew.inference.banks import banked_placement, narrowed, row_sharding, shape_rows, spread
 
-        frozen = template["variables"].get(FROZEN)
-        rows = template if frozen is None else {
-            **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
+        frozen = _frozen_collections(template["variables"])
+        rows = {**template, "variables": {**template["variables"], **{
+            name: spread(tree, shape_rows) for name, tree in frozen.items()}}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
         with sharding.boxed(self.boxed_axes(step)):
             placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
             layout.check(checked, narrowed(placement["variables"], checked), mesh)
-        if frozen is not None:
-            banks = banked_placement(frozen, placement["variables"][FROZEN])
-            placement["variables"] = {**placement["variables"], FROZEN: spread(
-                banks, lambda bank, count: [row_sharding(bank)] * count)}
+        placement["variables"] = {**placement["variables"], **{
+            name: spread(banked_placement(tree, placement["variables"][name]),
+                         lambda bank, count: [row_sharding(bank)] * count) for name, tree in frozen.items()}}
         return placement
 
     def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,

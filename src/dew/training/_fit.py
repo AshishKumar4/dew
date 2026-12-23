@@ -1790,7 +1790,7 @@ class Start:
         return {index: given for index, given in placing.through.items()
                 if isinstance(leaf := inputs[given], jax.Array)
                 and (leaf.sharding.memory_kind or "device") == "device"
-                and leaf.sharding == placing.shared.get(id(leaf)) == where[index]}
+                and leaf.sharding == placing.shared.get(given) == where[index]}
 
     @functools.cached_property
     def placing(self) -> StartBuild:
@@ -1800,7 +1800,7 @@ class Start:
         (`placed_host`)."""
         from dew.training.distributed import start_build
 
-        return start_build(self.build, self.initializer, self.shardings, self.through, self.built,
+        return start_build(self.build, self.shardings, self.through, self.built,
                            kept=self.kept)
 
 
