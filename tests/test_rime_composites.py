@@ -1239,13 +1239,15 @@ def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operan
 @COMPILES_ON_CPU
 @NATIVE_RIME
 def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
-    """A kernel gradient stored through an entrywise epilogue (`gemm.gemm_t`'s `epilogue`), named on Rime's
-    GEMMs (a B300 compile-only): Rime's kernel gradient runs no epilogue, so the ordinary product takes it,
-    no `rime.grouped_tgmm` in the step, and its value is the epilogue's of the product."""
+    """A kernel gradient stored through an entrywise epilogue (`gemm.gemm_t`'s `epilogue`, a narrowed read's
+    widened master: its sums rounded to bf16 in the launch, stored fp32), named on Rime's GEMMs (a B300
+    compile-only): Rime's kernel gradient runs no epilogue, so the ordinary product takes it, no
+    `rime.grouped_tgmm` in the step, and its value is the epilogue's of the product."""
     from dew.nn.kernels import gemm, generation
 
     def gradient(x, cotangent):
-        return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32, epilogue=lambda sums: sums * 2.0)
+        return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
+                           epilogue=lambda sums: sums.astype(jnp.bfloat16))
 
     specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((384, 768), jnp.bfloat16))
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
@@ -1257,9 +1259,10 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
     rng = np.random.default_rng(19818)
     x, cotangent = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
-    got = jax.jit(gradient)(x, cotangent)
-    want = 2.0 * np.asarray(x, np.float64).T @ np.asarray(cotangent, np.float64)
-    np.testing.assert_allclose(np.asarray(got[0], np.float64), want, rtol=1e-5, atol=1e-5)
+    got = np.asarray(jax.jit(gradient)(x, cotangent)[0], np.float32)
+    want = np.asarray(jnp.asarray(np.asarray(x, np.float64).T @ np.asarray(cotangent, np.float64),
+                                  jnp.bfloat16), np.float32)
+    assert_rows_near(got, want, "kernel gradient's rounding epilogue", scaled=1e-2)
 
 
 @COMPILES_ON_CPU
@@ -1270,12 +1273,13 @@ def test_a_grouped_product_through_an_epilogue_takes_rime_only_where_its_groups_
     which Rime's grouped GEMM writes as zeros, so it takes the call only where its groups' sizes, known on the
     host, hold every row, and refuses it with sizes traced."""
     from dew.nn.kernels import gemm, generation, selection
+    from dew.nn.kernels.templates.hooks import Hook
 
     rows, depth, width = 96, 128, 64
     sized = np.asarray([40, 56], np.int32)
 
     def product(x, bank, sizes):
-        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=lambda sums: sums + 1.0)
+        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=Hook(lambda sums: sums + 1.0))
 
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
              jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16))

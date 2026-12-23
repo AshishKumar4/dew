@@ -683,7 +683,6 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     hook, prologue_a = programs
     epilogue_sides = tuple(args[4]) if hook is not None else ()
     sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
-    b_layout = 'nk' if options['trans_rhs'] else 'kn'
     several = bool(options['hooks'].out_dtypes)
 
     def as_stated(made):
@@ -691,6 +690,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         return (made,) if several and not isinstance(made, tuple) else made
 
     if plan is _rime_composites.gemm:
+        b_layout = 'nk' if options['trans_rhs'] else 'kn'
+
         def dense(tokens, other, sides):
             return as_stated(plan(tokens, other[0], *sides, output_dtype=out_dtype, b_layout=b_layout,
                                   hook=hook, prologue_a=prologue_a))
@@ -712,6 +713,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
 
         return gradient, (tokens, other, args[2], steps)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
+    b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
         gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
