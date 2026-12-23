@@ -799,6 +799,37 @@ def mode_legacy_clocks(args) -> dict:
         np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 
 
+def cooled_refusal(fail: bool) -> dict:
+    """`mode_pool_refusals`' cooldown case: a branch at step 1 opens the run's stream again for its own step,
+    where this share, if it `fail`s, opens once and then fails (row 19842)."""
+    from affine_run import FEATURES, Regression
+
+    from dew.training import Cooldowns
+
+    opens = [0]
+
+    def rows(ends: int | None):
+        while ends is None or ends > 0:
+            x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
+            yield {"x": x, "y": 2 * x[:, :2]}
+            ends = None if ends is None else ends - 1
+
+    def opened(partition):
+        opens[0] += 1
+        if fail and opens[0] > 1:
+            raise ValueError("this process's share cannot open again")
+        return rows(None)
+
+    trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
+                      key=jax.random.key(0), mesh=MeshSpec())
+    try:
+        data = Loader(opened, lambda partition: rows(2), batch=BATCH, records=None)
+        trainer.fit(data, steps=3, log_every=1, cooldowns=Cooldowns(at=(1,), length=1))
+        return {"refused": None}
+    except (ValueError, RuntimeError) as error:
+        return {"refused": refusal(error)}
+
+
 def mode_pool_refusals(args) -> dict:
     """Report inconsistent data shards on every process before training starts."""
     from affine_run import FEATURES, Regression
@@ -867,29 +898,6 @@ def mode_pool_refusals(args) -> dict:
         except (ValueError, RuntimeError) as error:
             return {"refused": refusal(error), "step": None}
 
-    def cooled(fail: bool) -> dict:
-        # A cooldown branch at step 1, which opens the run's stream again for its own step, where this share
-        # opens once and then fails (row 19842).
-        from dew.training import Cooldowns
-
-        opens = [0]
-
-        def opened(partition):
-            opens[0] += 1
-            if fail and opens[0] > 1:
-                raise ValueError("this process's share cannot open again")
-            return batches(fail=False, fields=("x", "y"), ends=None)
-
-        data = Loader(opened, lambda partition: batches(fail=False, fields=("x", "y"), ends=2), batch=BATCH,
-                      records=None)
-        trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
-                          key=jax.random.key(0), mesh=MeshSpec())
-        try:
-            trainer.fit(data, steps=3, log_every=1, cooldowns=Cooldowns(at=(1,), length=1))
-            return {"refused": None}
-        except (ValueError, RuntimeError) as error:
-            return {"refused": refusal(error)}
-
     def trained(data, checkpoints=None, **flags) -> dict:
         from recording import RecordingTracker
 
@@ -918,7 +926,7 @@ def mode_pool_refusals(args) -> dict:
         "handed": handed(fail=other, steps=3),
         "handed_on": handed(fail=other, steps=4),
         "inferred": inferred(),
-        "cooled": cooled(fail=other),
+        "cooled": cooled_refusal(fail=other),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)
