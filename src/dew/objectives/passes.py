@@ -208,6 +208,25 @@ class PassReports:
     passes: tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]
     depths: tuple[int, ...] | None = struct.field(pytree_node=False, default=None)
 
+    @property
+    def labels(self) -> tuple[int, ...]:
+        """The pass count each entry reports: `depths`, else `1..len(passes)`."""
+        return self.depths if self.depths is not None else tuple(range(1, len(self.passes) + 1))
+
+    def beside(self, produced: Artifacts | None) -> tuple:
+        """`produced`, an objective's own artifacts (its model's output, and its passes' where it reports
+        them, a `PassReports`), with each of these passes' loss statistics beside that pass's own artifacts,
+        matched by pass count: its model's output as it is, a pass it reports no artifacts of holding its
+        loss alone (a mixed distillation's losses a depth beside its student's own scores, row 19760)."""
+        items = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
+        own = next((item for item in items if isinstance(item, PassReports)), None)
+        held = {} if own is None else dict(zip(own.labels, (artifacts for _, artifacts in own.passes),
+                                               strict=True))
+        passes = tuple((statistics, held.get(label))
+                       for label, (statistics, _) in zip(self.labels, self.passes, strict=True))
+        output = tuple(item for item in items if not isinstance(item, PassReports))
+        return (*output, PassReports(passes, self.depths))
+
 
 def validate_val_passes(
     model: object, val_passes: tuple[int, ...], val_primary_pass: int | None, *,
