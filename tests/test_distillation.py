@@ -1079,13 +1079,15 @@ def test_an_additive_gated_distillation_matches_its_terms_written_out(gate, spli
             return (loss, {name: metrics[name] for name in GATED}), gradient
         return jax.jit(terms)
 
+    split_run = run(tiled)
+
     @as_given
     def over_two(params):
         with jax.set_mesh(mesh):
-            return run(tiled)(jax.device_put(params, NamedSharding(mesh, P())))
+            return split_run(jax.device_put(params, NamedSharding(mesh, P())))
 
     params = nn.unbox(whole.init(jax.random.key(0)))
-    assert_as_exact(over_two if split else run(tiled), as_given(run(whole)), drawn_parameters(params),
+    assert_as_exact(over_two if split else split_run, as_given(run(whole)), drawn_parameters(params),
                     f"gated additive {gate}", seeds=24, truth_fn=as_given(gated_truth(whole, batch, gate)))
 
 
@@ -1230,6 +1232,57 @@ def test_a_validation_scores_each_depth_it_names_and_reads_its_primary_one(scori
                          key=shapes_of(jax.random.key(4)), schedule=shapes_of(jnp.int32(0)), averaged=None,
                          metrics=(), loss=True)
         assert compiled
+
+
+@pytest.mark.parametrize("metric", [False, True], ids=["no metric", "a metric"])
+@pytest.mark.parametrize("scored", [None, (1, 2, 4), (1, 2), (1, 2, 3, 4)],
+                         ids=["its output alone", "its loss depths", "fewer depths", "a depth more"])
+def test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them(
+        scored, metric):
+    """A looped student whose `evaluate` is its own (an LM's subclass: its own scores of its output, and of
+    each depth `scored` names where it names any, the depths it validates or others) keeps them where a
+    mixed distillation's validation asks its loss, with a metric or none: the loss the distillation's at each
+    of the student's `val_passes` depths (1, 2, 4) and at its primary one, whatever depths its scores name;
+    each depth its scores name its own metric, one they name alone no loss, one its loss names alone no
+    metric; only an `evaluate` its joint scores reproduce shares its prediction with the loss
+    (`Objective.joint_scores`; rows 19757, 19760, 19767: the joint scores replaced the subclass's, its depths'
+    losses fell to the primary, a depth its scores named alone was dropped)."""
+    from dew.artifacts import TokenScores
+    from dew.objectives.passes import PassReports
+
+    def own(scores, value: float) -> TokenScores:
+        assert isinstance(scores, TokenScores)
+        return TokenScores(jnp.full_like(scores.losses, value), scores.weights, scores.correct)
+
+    class OwnScores(LMObjective):
+        def evaluate(self, params, batch, step):
+            produced = super().evaluate(params, batch, step)
+            assert isinstance(produced, tuple)
+            main = own(produced[0], 7.0)
+            if scored is None:
+                return main
+            depths = tuple((None, own(produced[0], float(depth))) for depth in scored)
+            return main, PassReports(depths, scored)
+
+    student = OwnScores(models()[0].clone(loop=depth_loop(4)), SEQ, loss_role=Role.ASSISTANT,
+                        ema_decay=None, head_tile=(4, VOCAB), val_passes=(1, 2, 4), val_primary_pass=2)
+    objective, batch = gated(student, "entropy_top20", (4, VOCAB), alpha=0.5), assistant_batch()
+    assert (student.joint_scores, deep_student().joint_scores is not None) == (None, True)
+    params = nn.unbox(objective.init(jax.random.key(3)))
+    found = Evaluation.run(objective, params, replayed(lambda _: iter([batch])), key=4,
+                           metrics=(Perplexity(),) if metric else (), step=0,
+                           mesh=MeshSpec().build(jax.devices()[:1]), split="val", loss=True).scalars
+    lost = {f"val/pass_{depth}/": depth for depth in student.val_passes}
+    read = {f"val/pass_{depth}/": float(depth) for depth in (scored or ()) if metric}
+    assert {name for name in found if "pass_" in name} == {
+        *(f"{prefix}loss" for prefix in lost), *(f"{prefix}perplexity" for prefix in read)}
+    assert ("val/perplexity" in found) is metric
+    for prefix, depth in {**lost, "val/": student.val_primary_pass}.items():
+        given = {**batch, LOOP_PASSES: jnp.int32(depth)}
+        loss = objective.reduce_loss(objective.validation_loss(params, given, step_at(0, key=4))[0])[0]
+        trees_near(float(found[f"{prefix}loss"]), float(loss), f"{prefix}loss", scaled=1e-5)
+    for prefix, value in {**read, **({"val/": 7.0} if metric else {})}.items():
+        trees_near(float(found[f"{prefix}perplexity"]), math.exp(value), f"{prefix}perplexity", scaled=1e-5)
 
 
 @pytest.mark.parametrize(("changes", "settings"), [

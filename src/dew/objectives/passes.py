@@ -208,6 +208,26 @@ class PassReports:
     passes: tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]
     depths: tuple[int, ...] | None = struct.field(pytree_node=False, default=None)
 
+    @property
+    def labels(self) -> tuple[int, ...]:
+        """The pass count each entry reports: `depths`, else `1..len(passes)`."""
+        return self.depths if self.depths is not None else tuple(range(1, len(self.passes) + 1))
+
+    def beside(self, produced: Artifacts | None) -> tuple:
+        """`produced`, an objective's own artifacts (its model's output, and its passes' where it reports
+        them, a `PassReports`), with these passes' loss statistics beside its own passes' artifacts, by pass
+        count, over every count either reports, in order: its model's output as it is, a pass it reports no
+        artifacts of holding its loss alone, and one it reports no loss of its artifacts alone (a mixed
+        distillation's losses a depth beside its student's own scores, rows 19760, 19767)."""
+        artifacts = () if produced is None else produced if isinstance(produced, tuple) else (produced,)
+        own = next((artifact for artifact in artifacts if isinstance(artifact, PassReports)), None)
+        scored = {} if own is None else dict(zip(own.labels, (read for _, read in own.passes), strict=True))
+        losses = dict(zip(self.labels, (statistics for statistics, _ in self.passes), strict=True))
+        labels = tuple(sorted({*losses, *scored}))
+        output = tuple(artifact for artifact in artifacts if not isinstance(artifact, PassReports))
+        merged = tuple((losses.get(label), scored.get(label)) for label in labels)
+        return (*output, PassReports(merged, labels))
+
 
 def validate_val_passes(
     model: object, val_passes: tuple[int, ...], val_primary_pass: int | None, *,

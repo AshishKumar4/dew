@@ -417,7 +417,7 @@ class _LossSums:
         if self._total is None:
             return None
         with jax.set_mesh(mesh):
-            return objective._validation_reduction(self._total)
+            return objective.program('reduction', objective.reduce_loss)(self._total)
 
 
 @program
@@ -440,8 +440,11 @@ class _Accumulators:
         held = self._held.get(metric.name)
         self._held[metric.name] = contribution if held is None else metric.merge(held, contribution)
 
-    def finalize[S](self, metric: Metric[S]) -> float:
-        return float(metric.finalize(self._held[metric.name]))
+    def finalize[S](self, metric: Metric[S]) -> float | None:
+        """`metric`'s value over what it accumulated; None where it accumulated nothing, a pass reported
+        without artifacts (its loss alone, `dew.objectives.passes.PassReports`)."""
+        held = self._held.get(metric.name)
+        return None if held is None else float(metric.finalize(held))
 
 
 def _agree_configuration(
@@ -1159,8 +1162,8 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
     scores: dict[str, float] = {}
     for metric in metrics:
         def finalize(metric=metric) -> None:
-            if root:
-                scores[f"{split}/{metric.name}"] = summaries.finalize(metric)
+            if root and (value := summaries.finalize(metric)) is not None:
+                scores[f"{split}/{metric.name}"] = value
 
         agreed(f"finalizing metric {metric.name}", finalize)
     return scores
