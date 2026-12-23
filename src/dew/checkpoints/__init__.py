@@ -156,6 +156,7 @@ from dew.checkpoints._step_files import (
     stored_memory_timing,
 )
 from dew.checkpoints._step_records import (
+    EARLIER_WINDOW,
     Selected,
     counted_processes,
     gather_positions,
@@ -587,48 +588,13 @@ def _filled(template, restored: dict, step: int):
     # holds none of is None (`OPTIONAL`).
     started = {field.name: field.default for field in dataclasses.fields(template)
                if field.name not in CHECKPOINTED}
-    state = template.replace(**restored, **started,
-                             **{name: None for name in OPTIONAL if name not in restored})
-    window = state.window
-    if window is None or window.fill is not None:
-        return state
-    return state.with_window(dataclasses.replace(window, fill=_held_occupancy(state, template.window.fill)))
-
-
-def _held_occupancy(state, placed: jax.ShapeDtypeStruct) -> jax.Array:
-    """The occupancy of `state`'s window as the previous format saved it, which kept none
-    (`_occupancy_unsaved`), placed as `placed` says: its windows began where the clock was a multiple of
-    their size, each group's under DiLoCo, but where a commit had emptied it (`transaction.cleared`, every
-    count it holds zero: no microbatch's statistics, mass, tokens or attempt), as a shortened commit closing
-    a run's last window left it at any clock, which the format saved whole."""
-    window = state.window
-    clock = state.microstep if state.inner is None else state.inner.microstep
-    held = jax.tree.leaves((window.statistics, window.mass, window.tokens, window.attempts))
-    # Each group's window its own: a leaf's first axis is the groups' under DiLoCo.
-    kept = 1 if state.inner is not None else 0
-    holds = jnp.zeros(clock.shape, bool)
-    for leaf in held:
-        holds = holds | jnp.any(leaf != 0, axis=tuple(range(kept, leaf.ndim)))
-    fill = jnp.where(holds, clock % state.window_size, 0).astype(jnp.int32)
-    return fill if placed.sharding is None else jax.device_put(fill, placed.sharding)
+    return template.replace(**restored, **started,
+                            **{name: None for name in OPTIONAL if name not in restored})
 
 
 _WINDOWS = (("accumulation",), ("inner", "accumulation"))
-"""Where a step's state tree holds its window: the run's own, or under DiLoCo its groups'."""
-
-
-def _occupancy_unsaved(template, metadata):
-    """A restore's `template`, a train state's, without the occupancy (`Accumulation.fill`) of a window the
-    checkpoint saved in the previous format, which kept none: every branch of the restore reads that tree,
-    and `_filled` derives the occupancy (`_held_occupancy`). Any other template as it is."""
-    from dew.state import TrainState
-
-    if not isinstance(template, TrainState) or template.window is None:
-        return template
-    stored = next((_at(metadata, path) for path in _WINDOWS if _at(metadata, path) is not None), None)
-    if stored is None or "fill" in stored:
-        return template
-    return template.with_window(dataclasses.replace(template.window, fill=None))
+"""Where an earlier Dew's step held a window (`Checkpoints.inside_update`): the run's own, or under DiLoCo its
+groups'."""
 
 
 _OPTIMIZERS = (("opt_state",), ("inner", "opt_state"))
@@ -2066,27 +2032,31 @@ class Checkpoints:
         # Each host table at its own rows, which the step records (row 19475).
         return HeldRows.recorded((snapshot.custom_metadata or {}).get('held')).trimmed(stored)
 
-    def accumulation_template(self, step: int):
-        """Return the persisted pending-array shapes, a DiLoCo run's groups' stacked, without reading them."""
-        from dew.state import CHECKPOINTED, OPTIONAL, Accumulation
-        snapshot = self._step_metadata(step, local=step == self._local_latest())
-        metadata = _item_metadata(snapshot)
-        frozen_top = {t for t in ((snapshot.custom_metadata or {}).get("frozen") or {}) if "/" not in t}
-        if missing := set(CHECKPOINTED).difference(metadata.keys() | frozen_top, OPTIONAL):
-            raise ValueError(f"training checkpoint lacks required state fields {sorted(missing)}")
-        pending = metadata["accumulation"] or (metadata.get("inner") or {}).get("accumulation")
-        if pending is None:
-            return None
-        arrays = stored_shapes(dict(pending))
-        arrays.pop("started", None)  # A window's start is no save's (`dew.state.without_empty_window`).
-        for name in ("statistics", "effects", "batch_statistics", "replayed_statistics"):
-            if arrays.get(name) is not None:
-                arrays[name] = tuple(arrays[name])
-        if "fill" not in arrays:
-            # The previous format kept no occupancy, which `_filled` derives from the clock, at its shape.
-            clock = metadata["microstep"] if metadata.get("inner") is None else metadata["inner"]["microstep"]
-            arrays["fill"] = jax.ShapeDtypeStruct(clock.shape, jnp.int32)
-        return Accumulation(**arrays)
+    def inside_update(self, step: int) -> bool:
+        """Whether an earlier Dew saved `step` inside an update: with the update's start in place of its
+        window (its control's `EARLIER_WINDOW`), from which its resume replayed it, or with a window holding
+        microbatches, any DiLoCo group's, read by what the window holds: its occupancy (`Accumulation.fill`)
+        where it saved one, else its pooled counts, as the format before saved an emptied window whole
+        wherever the clock stood off a window's boundary, a shortened commit's among them. This one saves
+        where an update commits."""
+        if EARLIER_WINDOW[0] in self.control(step):
+            return True
+        local, _, metadata = self._resume_item(step, "accumulation window")
+        for path in _WINDOWS:
+            window = _at(metadata, path)
+            if isinstance(window, Mapping) and window:
+                break
+        else:
+            return False
+        counts = ("fill",) if "fill" in window else ("statistics", "mass", "tokens", "attempts")
+        held = _with(None, path, {name: window[name] for name in counts if window.get(name) is not None})
+
+        def read() -> bool:
+            restored = self._restored(step, *_host_fields(held, local=local), local=local)
+            return any(bool(np.any(np.asarray(leaf) != 0)) for leaf in jax.tree.leaves(restored))
+
+        recovery = self._recovering(step) if local else None
+        return read() if recovery is None else self._from_holder(recovery.holders, read)
 
     def _resume_item(self, step: int, field: str) -> tuple[bool, _StepFacts, Variables]:
         local = step == self._local_latest()
@@ -2182,7 +2152,7 @@ class Checkpoints:
         stored = checked_meta.keys()
         _check_template(template, checked_meta, stored, mapping=mapping)
         placed = template
-        template = _clip_pooled_unsaved(_occupancy_unsaved(template, checked_meta), checked_meta)
+        template = _clip_pooled_unsaved(template, checked_meta)
         typed, template = template, None if template is None else _stored_template(template, checked_meta)
         held: dict[str, dict] | None = None
         legacy = Migration({}, {}, {})

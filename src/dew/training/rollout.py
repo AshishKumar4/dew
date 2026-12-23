@@ -108,6 +108,19 @@ class Rollout(Protocol):
 
 
 @runtime_checkable
+class Rewinding(Protocol):
+    """A rollout whose next batches a run that ends inside an update draws again as the run that never stopped
+    drew them (a collection it serves in minibatches): `rewinder()`, a call that puts the rollout back where
+    it stands now, holding what it carries by reference, which none of its later calls donates or changes in
+    place. A run holds the one its open window began at (`dew.training._fit.FitRun.window_start`) and calls
+    it as it ends at its last commit, so the checkpoint written there holds the rollout as it stood. A rollout
+    whose calls donate what it carries (Dreamer's environments and replay) has none: what its environments did
+    stands, its pace counting the steps it took for an update not yet committed as paid."""
+
+    def rewinder(self) -> Callable[[], None]: ...
+
+
+@runtime_checkable
 class PassDrawing(Protocol):
     """A rollout that draws each of its batches at the count of a looped model's passes the run draws for
     it (`TrainerAdvanced(sampled_passes=)`, `dew.training.phase_passes.SampledPasses`), which every

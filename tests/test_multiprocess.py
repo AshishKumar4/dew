@@ -1865,7 +1865,7 @@ def test_ranks_whose_clocks_differ_evaluate_at_roots(tmp_path):
 
 
 @pytest.mark.distributed
-def test_composite_rejection_and_partial_restart_agree_across_processes(tmp_path):
+def test_a_composite_rejection_and_a_restart_past_it_agree_across_processes(tmp_path):
     pool = run_pool("training_contract", tmp_path / "pool", 2, devices=1,
                     run_dir=str(tmp_path / "pool-state"))
     single = run_worker("training_contract", tmp_path / "single.json", devices=2,

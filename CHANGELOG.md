@@ -7,6 +7,24 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
+  back (`optax.MultiSteps`), a save, an evaluation, a cooldown, a pause or a preemption that falls inside an
+  update happens at the step that commits it, and a run with checkpoints whose steps or data end inside an
+  update ends at the last step that committed; what an optimizer holds back is its own state's, saved whole. A
+  step an earlier version saved inside an update is refused by an exact resume; under `data_resume='relaxed'`
+  the update begins again from the saved data position.
+- A rejected microbatch (an overflow under a dynamic loss scale) changes what its update trains: the window
+  drops what it held, as before, and still closes `accumulation` steps after it opened, with the microbatches
+  accepted after the rejection, where it began a full window over from the next microbatch. Every update ends
+  at a step's end, and DiLoCo's groups stay on the same windows as each other.
+- DiLoCo's groups meet at every `every`th update the run commits, where they met every `every` windows of
+  attempts: a run that ends on a shortened update meets where that update is the `every`th, and a resume
+  meets where the windows close. An update the first group rejects whole, or an inner optimizer holds back
+  (`optax.MultiSteps`), does not count.
+- A run handed a state inside an update (`fit(state=...)`) that ends inside that same update ends where it
+  began; a rollout that carries state (`ControlRollout`) is saved as it stood where the run's last update
+  committed; and `Trainer.place` refuses or warns of a step an earlier version saved inside an update, as a
+  resume does.
 - Over a paged cache a server's steps run as many rows as are busy, the least power of two that holds them,
   where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
   ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter

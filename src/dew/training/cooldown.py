@@ -52,11 +52,7 @@ class Cooldowns:
                  ) -> tuple[Branch, ...]:
         """Each point resolved against a run of `steps` microsteps, a budget of `tokens` alone, or a bound
         of `examples` no pass counts steps ahead of, `accumulation` microsteps an update (`every_point`); a
-        point of steps inside an update, whose branch would begin with that update's window part filled,
-        is refused."""
-        inside = [at for at in self.at if isinstance(at, int) and at % accumulation]
-        if inside:
-            raise ValueError(f"cooldowns at steps {inside} branch inside an update of {accumulation} steps")
+        point of steps inside an update branches where that update commits (`dew.state.update_open`)."""
         return tuple(Branch(every_point(at, steps, tokens, accumulation, name="cooldowns.at",
                                         examples=examples), self) for at in self.at)
 

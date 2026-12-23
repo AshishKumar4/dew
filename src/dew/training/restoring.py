@@ -6,28 +6,31 @@ import contextlib
 import dataclasses
 import functools
 import json
+import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._records import JSON
 from dew.checkpoints import Checkpoints
-from dew.checkpoints._step_records import WINDOW_COLLECTIONS, WINDOW_FROM
+from dew.checkpoints._step_records import EARLIER_WINDOW
 from dew.data.dataset import DataPartition
 from dew.data.plan import PlanChanged, environment_changes
 from dew.distributed.placement import placed_shapes
 from dew.held_updates import input_held
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING
 from dew.objectives.base import Objective
-from dew.state import TrainState, started_fields
+from dew.state import TrainState
+from dew.training._fit import Resumed
 from dew.training.startup import refuse_other_computation
 
 if TYPE_CHECKING:
     from dew.training._fit import FitRun, Start
     from dew.training.trainer import Trainer
+
+_log = logging.getLogger(__name__)
 
 
 def reset_objective[L, E](trainer: Trainer[L, E]) -> None:
@@ -107,24 +110,46 @@ def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, training: JSON =
     return training
 
 
-def cursor[L, E](trainer: Trainer[L, E], step: int) -> tuple[bytes | None, tuple[str, ...]]:
-    """Read the admitted step's position before opening the data source."""
+def admit_inside_update[L, E](trainer: Trainer[L, E], step: int) -> None:
+    """Admit the training restore of `step`, a fit's or a placement's (`Trainer.place`), where an earlier
+    Dew saved it inside an update (`Checkpoints.inside_update`): it holds the weights its last update left
+    and none of the microbatches after it, so an exact resume refuses it, and a relaxed one reads on from
+    the saved position, where that update's data began if its save noted it."""
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
+    if not checkpoints.inside_update(step):
+        return
+    inside = (f"the checkpoint of step {step} was saved inside an update by an earlier Dew, whose resume "
+              "alone continues that update")
+    if trainer.data_resume == "exact":
+        raise ValueError(f"{inside}: resume it with that Dew, from an earlier step, or relaxed "
+                         "(`data_resume='relaxed'`), which begins the update again from its saved position")
+    _log.warning("%s: a relaxed resume begins it again, from the data position the checkpoint holds", inside)
+
+
+def resuming[L, E](trainer: Trainer[L, E], step: int, training: JSON = None) -> Resumed:
+    """What a run resumes at `step`, decided before the run writes anything (`admit_inside_update`). Its
+    share's saved position is read and not yet settled on a stream (`admitted`)."""
+    checkpoints = trainer.checkpoints
+    assert checkpoints is not None
+    admit_inside_update(trainer, step)
+    position, differs = None, ()
     try:
-        return checkpoints.position(step, DataPartition.of(trainer.device_mesh)), ()
+        position = checkpoints.position(step, DataPartition.of(trainer.device_mesh))
     except PlanChanged as changed:
         if trainer.data_resume == "exact":
             raise
-        return None, tuple(changed.differs)
+        differs = tuple(changed.differs)
+    control = {name: value for name, value in checkpoints.control(step).items()
+               if name not in EARLIER_WINDOW}
+    return Resumed(step, position, differs, control=control, resume=trainer.data_resume, training=training)
 
 
 def array_read[L, E](trainer: Trainer[L, E], start: Start, abstract: TrainState, *, positioned: bool):
     """Bind a restore to its admitted template. A fit has already read the position on the caller."""
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    template = replay_start(trainer, step, waiting_restored(trainer._configured(placed_shapes(abstract,
-                                                                                         start.shardings))))
+    template = waiting_restored(trainer._configured(placed_shapes(abstract, start.shardings)))
     refuse_lost_reference(template, checkpoints, step)
     share = DataPartition.of(trainer.device_mesh) if positioned else None
     return functools.partial(trainer._staging.restore, checkpoints, template, step, share)
@@ -135,9 +160,6 @@ def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
     """Start the array read once admission and the data cursor are settled. A pool restores in order
     with its other agreements. A host-mastered restore needs the banked shapes made at placement."""
     if trainer.host_master or jax.process_count() > 1:
-        checkpoints, step = trainer.checkpoints, start.resume
-        if checkpoints is not None and step is not None and WINDOW_FROM in checkpoints.control(step):
-            resume_shape(trainer, start)  # A replay steps at its save's split, which no window states.
         return start
     resume_shape(trainer, start)
     load = array_read(trainer, start, start.abstract, positioned=False)
@@ -146,16 +168,13 @@ def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
 
 
 def resume_shape[L, E](trainer: Trainer[L, E], start: Start) -> None:
-    """Plan a resume at the split its checkpoint's accumulation window binds, also for compile-ahead."""
+    """Plan a resume at the split its checkpoint was laid out at, also for compile-ahead."""
     from dew.training.compiler import resumed_stepping
 
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    # The checkpoint drops empty windows. A saved one already holds part of an update, as one holding its
-    # update's start does (`replay_start`), whose replay steps at its split.
-    window = start.abstract.window is not None or WINDOW_FROM in checkpoints.control(step)
     trainer._shape = resumed_stepping(
-        trainer._stepping(), checkpoints.window_size(step), held=window, pools=window,
+        trainer._stepping(), checkpoints.window_size(step), held=False, pools=False,
         replicas=start.abstract.inner is not None and step > 0).shape
 
 
@@ -169,28 +188,6 @@ def waiting_restored(template: TrainState) -> TrainState:
     nothing = jax.tree.map(lambda leaf: jax.device_put(jnp.full(leaf.shape, -1.0, leaf.dtype), leaf.sharding),
                            template.variables[NVFP4_PENDING])
     return dataclasses.replace(template, variables={**template.variables, NVFP4_PENDING: nothing})
-
-
-def replay_start[L, E](trainer: Trainer[L, E], step: int, template: TrainState) -> TrainState:
-    """`template` with the start of the update a save inside one holds (`TrainState.began`, its control's
-    `WINDOW_FROM`), laid out as `template`'s fields, its collections placed as the state's and the rest
-    replicated, which the resume rolls back to (`dew.state.rolled_back`); as it is for any other save."""
-    checkpoints = trainer.checkpoints
-    assert checkpoints is not None
-    control = checkpoints.control(step)
-    if WINDOW_FROM not in control:
-        return template
-    replicated = NamedSharding(trainer.state_mesh, PartitionSpec())
-
-    def placed(leaf, sharding=replicated):
-        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
-
-    named = control.get(WINDOW_COLLECTIONS)
-    began = started_fields(template, [str(name) for name in named] if isinstance(named, list) else ())
-    held = dataclasses.replace(jax.tree.map(placed, dataclasses.replace(began, mutable=None)),
-                               mutable=None if began.mutable is None else jax.tree.map(
-                                   lambda leaf: placed(leaf, leaf.sharding), began.mutable))
-    return dataclasses.replace(template, began=held)
 
 
 def refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:

@@ -1348,7 +1348,7 @@ def mode_evaluation_clocks(args) -> dict:
 
 
 def mode_training_contract(args) -> dict:
-    """A rejected shard and a partial composite checkpoint in a real pool."""
+    """A rejected shard, and the checkpoint its dropped window leaves, in a real pool."""
     from test_training_transactions import SHORT_SCALE, Tiny
 
     class Rows(Tiny):
@@ -1378,14 +1378,14 @@ def mode_training_contract(args) -> dict:
     for attempt, batch in enumerate(data):
         state, loss, _, finite, accepted, _ = step(state, batch)
         flags.append([bool(as_numpy(finite)), bool(as_numpy(accepted))])
-        if attempt == 0:
-            checkpoints.save(1, state, None, {"loss": float(as_numpy(loss))})
+        if attempt == 1:
+            checkpoints.save(2, state, None, {"loss": float(as_numpy(loss))})
     checkpoints.wait()
     uninterrupted = as_numpy(state)
     resumed_trainer = build()
     restored, _, _ = resumed_trainer.place()
-    step = resumed_trainer.compile(restored, data[1])
-    for batch in data[1:]:
+    step = resumed_trainer.compile(restored, data[2])
+    for batch in data[2:]:
         restored, *_ = step(restored, batch)
     resumed = as_numpy(restored)
     same = all(np.array_equal(a, b) for a, b in zip(
@@ -1929,7 +1929,8 @@ def mode_decoding_components(args) -> dict:
         agreed = task(request, 4, key=7,
                       sampling=dataclasses.replace(task.sampling, logits=chain,
                                                    stopping=(decoding.EndOfSequence(jnp.asarray([5],
-                                                                                                jnp.int32)),))).host()
+                                                                                                jnp.int32)),
+                                                             ))).host()
         if int(agreed.lengths.sum()) < 1:
             raise AssertionError("the agreed request emitted nothing")
     searched, drafted = _ragged_decoding_checks(model, params, prompts, placed, request)
@@ -2318,6 +2319,22 @@ def mode_watched_agreement(args) -> dict:
     return {"warned": warned}
 
 
+def mode_unstated_ramp(args) -> dict:
+    """A configured run saved under a batch ramp, then resumed with none, the second process's position saying
+    nothing of the ramp: what each process raises, and whether the run's record was kept."""
+    from test_data_resume_modes import SilentElsewhere, configured
+
+    where = Path(args.run_dir)
+    record, refused = where / "run" / "run.json", None
+    configured(where, (8, 24, 8), 1, "relaxed", trainer=SilentElsewhere)
+    written = record.read_bytes()
+    try:
+        configured(where, None, 2, "relaxed", trainer=SilentElsewhere)
+    except Exception as error:
+        refused = type(error).__name__
+    return {"refused": refused, "record kept": record.read_bytes() == written}
+
+
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
          "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
@@ -2341,7 +2358,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
          "local_made": mode_local_made, "local_made_lost": functools.partial(mode_local_made, lost=True),
          "legacy_clocks": mode_legacy_clocks,
-         "fp8_sites": mode_fp8_sites}
+         "fp8_sites": mode_fp8_sites, "unstated_ramp": mode_unstated_ramp}
 
 
 def parse_args(argv=None):

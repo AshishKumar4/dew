@@ -1296,7 +1296,7 @@ class RunConfig:
                                     if _holds(recorded, path)})
                 run = run._defaulted_as(recorded) if defaulting else run
         # A relaxed resume of a run saved under another version reads by this Dew's, its data started again
-        # (`dew.training.Trainer._data_resumed`); an exact one is refused by it (`read_by`).
+        # (`dew.training._fit.admitted`); an exact one is refused by it (`read_by`).
         if "data_plan_version" in built and (
                 run.data_plan_version is None or trainer.data_resume == "relaxed"):
             run = dataclasses.replace(run, data_plan_version=PLAN_VERSION)
@@ -1943,25 +1943,30 @@ class RunConfig:
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
         step, record, training = agreed("run resume", check_resumed)
 
-        def check_data() -> tuple[bytes | None, tuple[str, ...]] | None:
-            from dew.training.startup import resume_admitted
+        def check_position() -> Resumed:
+            from dew.training.restoring import resuming
 
             if step is None:
-                return None
-            if record is None:
-                from dew.training.restoring import cursor
+                return Resumed(None, training=training)
+            with routed():
+                saved = resuming(built, step, training)
+            if record is not None:
+                self._refuse_unstated_ramp(record, saved.position)
+            return saved
 
-                return cursor(built, step)
-            with _routed(record, self.UNSEEDED):
-                position, differs = resume_admitted(built, dataset, step)
-            self._refuse_unstated_ramp(record, position)
-            return position, differs
+        def routed() -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext() if record is None else _routed(record, self.UNSEEDED)
 
-        # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
-        position = agreed("run data", check_data)
-        if position is None:
-            return Resumed(step, training=training)
-        return Resumed(step, *position, training=training)
+        # What its resume asks of the run read and held to the record it was saved under by every process,
+        # before any opens its data on it; then its position settled here once, which every stream of the fit
+        # is restored to.
+        saved = agreed("run resume admission", check_position)
+        if step is None:
+            return saved
+        from dew.training.startup import resume_admitted
+
+        with routed():
+            return resume_admitted(built, dataset, saved)
 
     def _refuse_unstated_ramp(self, record: Mapping[str, object], position: bytes | None) -> None:
         """Refuse to read on without a batch ramp from the saved `position` of a run whose `record` trained
