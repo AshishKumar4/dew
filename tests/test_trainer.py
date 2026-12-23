@@ -227,7 +227,7 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), its failure and
     traceback handed to the tracker and to the run's end (`EvaluationFailed`, `FitEnded`: a preview's failure
     left a run with no preview saying nothing of why), a later one scored, and its seconds counted outside
-    the run's steps (`goodput/step_fraction`)."""
+    the run's steps (`goodput/step_fraction`, row 17013)."""
     from dew.telemetry.records import FitEnded
 
     tracker = RecordingTracker()
@@ -342,7 +342,7 @@ LOCAL = {"steps": 3, "eval_every": 2, "stop": Plateau("loss", evals=10, split="v
 WARM_FIRST = {"steps": 4, "log_every": 1, "eval_every": 3}
 
 ENDINGS = {
-    # No step is held for programs no warm compiles, saved before the first evaluation or not (a
+    # No step is held for programs no warm compiles, saved before the first evaluation or not (row 17286: a
     # run's step 1 waited on a live validation pass, out of the memory its collectives' buffers had left).
     "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, advanced=TUNED),
     "tuned, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
@@ -354,7 +354,7 @@ ENDINGS = {
     "final fails, raised": Ending(FINAL, {"at": REFUSED}, FailingOnce, RAISES),
     # Said where the run next waits for its evaluations, each of which then compiles its programs itself.
     "warm fails": Ending(MIDWAY, {"at": 6, "failures": [1.0], "scored": [2, 4, 6]}, FailingWarm),
-    # On its persistent cadence or its local one alone, at a last step with no final save.
+    # On its persistent cadence or its local one alone, at a last step with no final save (rows 17617, 17773).
     "warm fails, raised": Ending({**MIDWAY, "checkpoint_every": 2}, {"at": REFUSED, "committed": [2]},
                                  FailingWarm, RAISES, saves),
     "warm fails, raised, local": Ending(MIDWAY, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
@@ -363,7 +363,7 @@ ENDINGS = {
         {**MIDWAY, "checkpoint_final": False}, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
         RAISES, copied, val_batches(2)),
     # The step's local copy and its persistent save are one, so the late scores and stopping state published
-    # for the one are what a resume from the other reads, a best step's weights kept alone too.
+    # for the one are what a resume from the other reads, a best step's weights kept alone too (row 17772).
     "tuned, local": Ending(LOCAL, {"published": (True, True)}, advanced=TUNED, saves=copied),
     "best weights, local": Ending(
         {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
@@ -373,7 +373,7 @@ ENDINGS = {
         {"steps": 3, "eval_every": 2, "checkpoint_final": False},
         {"copied": [2], "scored": [3], "committed": []}, advanced=TUNED,
         saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
-    # A due save refused for room is not tried again for the evaluation, which waits for the next;
+    # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
     # a stream that ends on it lands it before a final validation that then fails.
     "tuned, save refused": Ending(
         {"steps": 5, "eval_every": 2, "checkpoint_every": 2},
@@ -439,8 +439,8 @@ def test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_s
 @pytest.mark.parametrize("local", [False, True], ids=["persistent", "local"])
 def test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_resume(tmp_path, local):
     """A run a failed warm ends (`evaluation_faults="raise"`) at a step whose checkpoint and cooldown branch
-    fall due: the checkpoint lands before the branch and the failure, and a resume from it runs
-    the pending branch first, only clearing its persisted marker on completion."""
+    fall due: the checkpoint lands before the branch and the failure (row 17837), and a resume from it runs
+    the pending branch first, only clearing its persisted marker on completion (row 18747)."""
     writes: list[object] = []
 
     class RecordingCheckpoints(Checkpoints):

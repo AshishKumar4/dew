@@ -390,7 +390,7 @@ EDITED = {
     "a callable object": Edited((SHIFT,), lambda user: user.Shifting(), **BY, reads=BOTH),
     "an object a field holds": Edited((SHIFT,), lambda user: Calling(user.Shifting()), **BY, reads=BOTH),
     "a class a field holds": Edited((SHIFT,), lambda user: Applying(user.Shifting), **BY, reads=BOTH),
-    # What a function declares it computes is its identity, whatever its code.
+    # What a function declares it computes is its identity, whatever its code (row 5862).
     "a function that declares its identity": Edited(
         (SHIFT,), lambda user: user.shifted, {"by": 1}, keeps=({"by": 10},), identity="shift@1"),
     # Keyed by name alone, the base's members replaced the child's.
@@ -687,11 +687,11 @@ HELD = {
     "a dataclass step its field leads back to": lambda other: routed(DataclassRoute),
     "a key its closure holds": lambda other: shifted_by_key(jax.random.key(int(other))),
     "a library function's closure": lambda other: library_scaled_by(4 if other else 3),
-    # The arrays' bytes, dtype names and shardings alike, their weak types not.
+    # The arrays' bytes, dtype names and shardings alike, their weak types not (row 7903).
     "an array's weak type": lambda other: shifted_where_weak(jnp.asarray(1, jnp.int32 if other else None)),
-    # Two implementations of one printed tag.
+    # Two implementations of one printed tag (row 7904).
     "a closed-over key's implementation": lambda other: shifted_by_key(tagged(flipped=other)),
-    # A field's key went to `np.asarray`, which refused it before any plan was made.
+    # A field's key went to `np.asarray`, which refused it before any plan was made (row 12998).
     "a key a field holds": lambda other: Keyed(jax.random.key(int(other))),
     "a field's key's implementation": lambda other: Keyed(rbg("unsafe_rbg" if other else "rbg"))}
 """Steps by what they hold: each as a run saved with it (`other` False), and holding another value."""

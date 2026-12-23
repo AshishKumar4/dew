@@ -867,7 +867,7 @@ class _Lifted(DeviceStep):
 def test_later_phases_take_the_steps_planned_off_the_loop_and_resume_as_read(tmp_path):
     """Three phases, each through its own device step: the second reads another field at twice the rows, the
     third a field no batch before it holds. The second's step is planned and compiled on a thread of its own
-    and its boundary takes that executable (`LaterPlans`); the third, which no earlier batch can be
+    and its boundary takes that executable (`LaterPlans`, row 5400); the third, which no earlier batch can be
     laid out as, compiles once at its boundary; the thread is joined as the fit returns. Stopped inside the
     second phase and resumed, the run lands where the whole one does, each reader seeking once."""
     heard: list[tuple[bool, str | None]] = []

@@ -664,7 +664,7 @@ def _pipelines() -> tuple[str, ...]:
 def represents(cell: Mapping, run: Path) -> None:
     """A trained JEPA run's target encoder (the context encoder's average) moved from where the run started
     and stands apart from the live encoder, and its trained encoder's representations of a held batch are
-    finite and not all one value."""
+    finite and not all one value (row 15211)."""
     from test_jepa import images
 
     from dew.batch import part

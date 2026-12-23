@@ -190,7 +190,7 @@ def test_a_served_int8_decoder_computes_scanned_what_it_computes_unrolled(overri
     """A served int8 decoder (`quantize_for_serving`) holds int8 kernels with their scales, and under the
     layer scan computes what it computes unrolled and what its quantized training computes, away from fp32,
     on par from float64 (check 1: two programs each): its scales read as the unrolled stack reads them
-    (`held_scales`)."""
+    (`held_scales`, row 12078)."""
     pytest.importorskip("qwix")
     spec = Quantization(patterns=(".*_proj",))
     model, qmodel, variables, ids = quantized_forward(spec, **overrides)

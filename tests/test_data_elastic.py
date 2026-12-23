@@ -226,7 +226,7 @@ def test_an_elastic_reads_rows_are_one_readers_and_its_position_resumes_on_any_c
 
 def test_loading_workers_that_expand_each_input_draw_as_the_process_that_expands_them_all():
     """A chain that expands and then draws, read by one reader without `.elastic()`, draws alike in no loading
-    workers and in workers that run the expansion over each input."""
+    workers and in workers that run the expansion over each input (row 5715)."""
     opened, read = opener(expanded_then_drawn()), []
     for workers in (0, 2):
         with contextlib.closing(opened(workers=workers)) as stream:
@@ -249,7 +249,7 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
     """A read of one pass whose last batch holds fewer rows than the batch, under a batch ramp or none: each
     step's shares, interleaved, are one reader's step, its real records and the marks of its fill
     (`VALID_ROWS`) place by place, and every reader, one whose share of the last batch holds no real row
-    among them, ends after it, where such a ramp was refused."""
+    among them, ends after it (row 4811: such a ramp was refused)."""
     def finite(count: int):
         chain = numbered(count).repeat(1).filter(odd).batch(BATCH, drop_remainder=False)
         return opener(chain.elastic(), ramp=ramp)
@@ -288,8 +288,8 @@ class FetchedOther(Fetched):
 def test_an_elastic_read_of_a_volatile_source_over_several_shares_is_refused(kind):
     """Every elastic share reads its order's whole prefix on its own, so a source a fetch reads
     differently each time (`Volatile`) would order the shares apart: over two shares it is refused
-    before any reads, and over one it reads, whichever kind of step the fetch is written
-    as."""
+    before any reads, and over one it reads (row 1914), whichever kind of step the fetch is written
+    as (row 4120)."""
     fetched = getattr(endless(32), kind)(Fetched() if kind == "map" else FetchedOther(kind=kind))
     opened = opener(fetched.filter(odd).batch(BATCH).elastic())
     with pytest.raises(ValueError):
@@ -302,7 +302,7 @@ def test_an_elastic_stream_of_a_volatile_source_reads_in_no_loading_workers_alon
     """Each loading worker reads an elastic stream whole and keeps its groups by their place in it, so a
     volatile source would move one worker's groups against another's: in loading workers, its loading's or
     the read's own `.workers(1)`, it is refused before any reads; without them, a read's own `.workers(0)`
-    under a loading that has some included, it reads."""
+    under a loading that has some included, it reads (row 1896)."""
     source = files(tmp_path, 32).repeat().map(Fetched())
 
     def opened(source: Pipeline, workers: int):
@@ -322,7 +322,7 @@ def test_an_elastic_streams_chunk_counts_hold_each_row_it_handed_on(tmp_path):
     counts, chunked after the stream or within each shard, are an ordinary read's, a batch ending inside a
     document's chunks included (documents of one, three, five and three, the first's dropped), and shards
     chunked in loading workers or in none carry theirs, two of each document; before a resume, once restored
-    and after its next batch."""
+    and after its next batch (row 1896)."""
     def written(name: str, lengths) -> str:
         (tmp_path / name).write_text("".join(json.dumps({"text": list(range(100 * at, 100 * at + length))})
                                              + "\n" for at, length in enumerate(lengths)))
@@ -583,7 +583,7 @@ def test_another_reads_position_is_its_plans_change_whole_and_damage_where_it_is
     a batch ramp over one) takes it whole, or stating an older plan, for its plan's change (`PlanChanged`),
     which a relaxed resume starts the data again past, and refuses it damaged as damage (`ValueError`), which
     no resume passes: cut short, not a Dew read's, a recognized key over no record, or missing what its read
-    is restored by (a ramp, a per-share read and an elastic one each took
+    is restored by (rows 17437, 17475, 17501, 17824: a ramp, a per-share read and an elastic one each took
     damage for a change, the run's place lost)."""
     with positioned(POSITIONED[target]().train) as stream, pytest.raises(ValueError) as refused:
         stream.set_state(handed(saved, how))

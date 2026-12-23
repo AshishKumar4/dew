@@ -202,8 +202,8 @@ def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_wei
     """`pass_weights` over a decision model's looped backbone, a consistency term beside the label loss
     over a group of two questions, one negated, whose divergence is nonzero: the loss and every parameter's
     gradient on par from float64 with each `with_passes(k)` backbone's own decision loss at its weight
-    (check 1), over a window no longer than its row. One task draws its 64 seeds: they take the
-    time its programs take to compile, which each of several tasks would again."""
+    (check 1), over a window no longer than its row (row 7291). One task draws its 64 seeds: they take the
+    time its programs take to compile, which each of several tasks would again (row 19740)."""
     from dew.decision import Group, JointSchemaHead
 
     asked = {"a": Choice("Billing?", ["y", "n"]), "b": Choice("Other?", ["y", "n"])}

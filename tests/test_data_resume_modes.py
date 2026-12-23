@@ -109,7 +109,7 @@ def test_a_resume_opens_its_shares_stream_once_whether_compiled_ahead_or_run(tmp
     on that one stream (`dew.training._fit.resumed_first`): the batch the run reads on to, its third over
     unchanged data resumed at step 2, and over data shuffled otherwise the new order's first, as the run
     starts its data again. The run opens it once too: its loop reads on from the batch its input was declared
-    off, at the position that stream settled, a restart's included."""
+    off, at the position that stream settled, a restart's included (row 19679)."""
     trainer(tmp_path, objective=Declared).fit(rows().shuffle(seed=1).repeat().batch(8), steps=2,
                                               log_every=1, checkpoint_every=1)
     for seed, at in ((1, 2), (2, 0)):
@@ -138,14 +138,14 @@ AT_ONCE = Ramp(8, 24, 8)
 """A batch ramp from 8 records a step to 32 at the first step's end."""
 OTHERS = {
     "a ramp no step of the next ends at": ((ORDERED, AT_ONCE), (ORDERED, Ramp(16, 16, 32))),
-    # Its next step reads other records than the run's would, where it resumed into its own steps.
+    # Its next step reads other records than the run's would (row 17581: resumed into its own steps).
     "a ramp a step of the next ends at": ((ORDERED, AT_ONCE), (ORDERED, Ramp(8, 8, 24))),
     "a ramp, then none": ((ORDERED, AT_ONCE), (ORDERED, None)),
-    # A run of no ramp stated none, read as a position an earlier Dew saved.
+    # A run of no ramp stated none, read as a position an earlier Dew saved (row 17581).
     "no ramp, a step of the next ending there": ((ORDERED, None), (ORDERED, Ramp(8, 8, 48))),
-    # Read for a damaged share's.
+    # Read for a damaged share's (row 17475).
     "a global order, then an elastic read": ((GLOBAL, None), (ELASTIC, None)),
-    # Read for a global count, and for damaged bytes.
+    # Read for a global count, and for damaged bytes (rows 17437, 17579).
     "a ramp over an elastic read, then a global order": ((ELASTIC, AT_ONCE), (GLOBAL, AT_ONCE)),
     "a per-share read, then a ramp over a global order": ((GLOBAL.read("streamed"), None), (GLOBAL, AT_ONCE)),
     "arrays handed whole, then a ramp over a global order": (
@@ -171,7 +171,7 @@ def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_re
     """A run checkpointed at the first step of a ramp by a Dew before plans stated a ramp's steps
     (`RAMP_STEPS`), resumed under a ramp a step of which ends there: nothing the position holds states the
     ramp that saved it, so an exact resume is refused, under its own ramp too, and a relaxed one starts its
-    data again and trains on to its steps (it resumed into the other ramp's steps, on a
+    data again and trains on to its steps (row 17581: it resumed into the other ramp's steps, on a
     warning)."""
     with stating_no_ramp_steps(monkeypatch):
         fitted(tmp_path, ORDERED, 1, ramp=AT_ONCE)

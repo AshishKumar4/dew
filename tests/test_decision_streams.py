@@ -1,6 +1,6 @@
-"""A row whose question is read apart from its own tokens: in a stream of its own (`Reads`), each
+"""A row whose question is read apart from its own tokens: in a stream of its own (`Reads`, row 2319), each
 stream reading exactly what its record says and no other row's, wherever the row lays it; or as the row's
-context (`stream="context"`), which the backbone reads in a pass of its own, its
+context (`stream="context"`, rows 2008 and 2451), which the backbone reads in a pass of its own, its
 cross-attention layers reading that pass beside the row and the head pooling a schema's questions and options
 from it (`dew.nn.cross_attention.encode_context`). Packed several a window, each row decides as it does alone,
 and a run names either on its command line."""
@@ -184,7 +184,7 @@ def test_a_run_names_where_its_rows_questions_are_read_trains_and_serves_them(
     """A decision run whose segments, one flag, read its question apart from the row, and what reads it, its
     streams' reads or its context layers, another: the parsed run trains a step, and the task loaded from it,
     over a backbone with a tokenizer of its own, lays and reads its rows so, answering each question with one
-    of its options. Segments that nothing reads are refused."""
+    of its options. Segments that nothing reads are refused (rows 2451 and 2626)."""
     # A batch of as many rows as the test mesh has shards, one an example.
     data = Memory([{"example": example} for example in rows]).read("memory").pipe(decisions).batch(8)
     flags = ["--pretrained", str(LLAMA.parent / source[0]), *source[1:],

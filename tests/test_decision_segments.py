@@ -34,7 +34,7 @@ def test_a_row_refuses_what_only_the_other_row_writes(joint, refused):
     """A joint row writes its questions, their instructions and options, in its schema and reads no cue, and
     a question row holds no schema and no images: a part of the other's among its segments, or a question
     row's described option text on a joint row, is refused when the layout is built, never rendered as
-    nothing or otherwise; each of its own parts alone builds."""
+    nothing or otherwise (row 1943); each of its own parts alone builds."""
     row = SegmentLayout.joint_row if joint else functools.partial(
         SegmentLayout.state_first_row, max_len=256, labels=Labels(variants=("{}",)))
     row(segments=(Schema(), State()) if joint else QUESTION_ROW)

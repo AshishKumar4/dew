@@ -366,10 +366,10 @@ def group_rows(loader, partition=None):
 def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(read, workers, shuffled):
     """A batched map that keeps its rows groups the order's own consecutive records, so its rows are the
     same read by one share or by two, each share's rows a part of the one read's, every row its own group's,
-    and an unshuffled read stays a global order (grouped after the share cut, each share grouped its
-    own records); read through worker processes, each making its own groups (the groups' lock and
+    and an unshuffled read stays a global order (row 9007: grouped after the share cut, each share grouped its
+    own records); read through worker processes, each making its own groups (row 10781: the groups' lock and
     cached futures failed to pickle), and under a shuffle after it, in a window or whole over a memory read
-    (the shuffle made each share group its own strided records)."""
+    (row 9784: the shuffle made each share group its own strided records)."""
     grouped = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4)
     chain = (grouped.shuffle(seed=1, **shuffled) if shuffled else grouped).batch(2)
     loader = compile(chain, read=read, loading=dataclasses.replace(READ, workers=workers))

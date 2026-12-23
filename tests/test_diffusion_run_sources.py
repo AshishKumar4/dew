@@ -63,9 +63,9 @@ def precision() -> ModelConfig:
 @attending("xla")
 def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
     """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
-    builds from: no tensor of the pipeline's files is read (`safetensors_io.read_file`,
+    builds from (rows 6148, 15383): no tensor of the pipeline's files is read (`safetensors_io.read_file`,
     which every read of their bytes goes through), and it trains on from the step its checkpoint holds. A
-    REPA-E run, which trains the pipeline's KL autoencoder end to end, and a denoiser's run
+    REPA-E run, which trains the pipeline's KL autoencoder end to end (row 15527), and a denoiser's run
     started from it, which trains over that tuned autoencoder, frozen, and resumes over it."""
     from run_kinds import pictures, read
 
