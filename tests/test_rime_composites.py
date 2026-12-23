@@ -1433,7 +1433,9 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     lowered for an sm103 over two rows of two value heads 128 wide: an fp32 state's in
     `rime.recurrence_step`, a bf16 state's, which that step does not hold, in Rime's staged step of the one
     token (`recurrence.rime_token_plan`), compiled to its native kernel; neither in the template's step
-    (`templates.recurrence.step`)."""
+    (`templates.recurrence.step`). Bf16 queries and keys beside fp32 values step in fp32, the streams' one
+    working dtype, the output fp32 as the values: the selector priced them from the values alone and the
+    staged step refused the mixed streams it then read."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import assembled
@@ -1444,13 +1446,17 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     def shaped(shape, dtype=jnp.float32):
         return jax.ShapeDtypeStruct(shape, dtype)
 
-    vectors = [shaped((rows, heads, width)) for _ in range(3)]
-    for held, name in ((jnp.float32, "recurrence_step"), (jnp.bfloat16, "recurrence_step_staged")):
+    for held, keyed, name in ((jnp.float32, jnp.float32, "recurrence_step"),
+                              (jnp.bfloat16, jnp.float32, "recurrence_step_staged"),
+                              (jnp.bfloat16, jnp.bfloat16, "recurrence_step_staged")):
         def token(state, query, key, value, g, beta):
             return decode_step(STEP, state, query, key, value, g, beta, None)
 
+        vectors = [shaped((rows, heads, width), keyed) for _ in range(2)] + [shaped((rows, heads, width))]
         gates = [shaped((rows, heads)) for _ in range(2)]
-        lowered = lowered_for(token, (shaped((rows, heads, width, width), held), *vectors, *gates), "sm103")
+        operands = (shaped((rows, heads, width, width), held), *vectors, *gates)
+        lowered = lowered_for(token, operands, "sm103")
+        assert lowered.out_info[0].dtype == jnp.float32, lowered.out_info
         calls = kernel_calls(lowered)
         assert [each.name for each in calls if each.kind == "rime"] == [name], calls
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls

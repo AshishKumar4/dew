@@ -310,14 +310,9 @@ def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int,
     form `step`; a history's dtype its tokens' where it has no conv."""
     return _accepts(
         _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
-        key_heads=step.key_heads, io_dtype=step.io_dtype, state_dtype=step.state_dtype,
+        io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
-        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, decay=step.decay,
-        delta_rule=step.delta_rule, conv_width=step.conv_width, conv_order=step.conv_order,
-        has_silu=step.has_silu, has_bias=step.has_bias, has_skip=step.has_skip, has_active=step.has_active,
-        qk_l2norm=step.qk_l2norm, q_scale=step.q_scale, has_gated_rmsnorm=step.has_gated_rmsnorm,
-        gate_first=step.gate_first, norm_eps=step.norm_eps, norm_round_in=step.norm_round_in,
-        stochastic_bf16_state=step.stochastic_bf16_state, accurate=step.accurate)
+        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, **step.attrs())
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct

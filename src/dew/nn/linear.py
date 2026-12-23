@@ -1363,9 +1363,11 @@ def decode_step(hooks: recurrence.Hooks, state: jax.Array, query: jax.Array, key
     """A decode token's `(output, state')` through the shared recurrence, its operands as
     `stepped_per_shard` takes them: the step kernel per shard where `decode_kernel` picks it, else the
     portable step (`recurrence.step_reference`) in the operands' own precision, which the compiler
-    partitions."""
-    chosen = decode_kernel(state, groups=key.shape[1], fuses=False,
-                           io_dtype=value.dtype, hooks=hooks)
+    partitions. The streams step in their one working dtype (bf16 queries and keys beside fp32 values in
+    fp32), the dtype the selector prices."""
+    work = jnp.result_type(query, key, value)
+    query, key, value = (x.astype(work) for x in (query, key, value))
+    chosen = decode_kernel(state, groups=key.shape[1], fuses=False, io_dtype=work, hooks=hooks)
     if chosen in ('rime', 'step'):
         return stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
                                  skip=skip, kernel=chosen)
