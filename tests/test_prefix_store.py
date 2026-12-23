@@ -555,11 +555,12 @@ def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, t
     assert all(path.stat().st_size == 10 * SIZE for path in others)
 
 
-def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_at(tmp_path):
+def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_at(tmp_path, monkeypatch):
     """The admitting steps a waiting request's prompt comes to (`Server._waiting_sizes`, what a pool compiles
     behind the steps), its prefix being read from the store: the one its whole read leaves, its whole prompt
     where the first page proves gone, and each between where a later one does (row 19582: the thread that
-    serves compiled those as it met them)."""
+    serves compiled those as it met them). The server awaits the look for them, however many steps meet it
+    running, then that read, told of the look's end only once a step has taken what it found."""
     short = served("attention")
     task = TextGeneration(short.model.clone(max_seq_len=512), short.variables, sampling=short.sampling)
 
@@ -570,13 +571,34 @@ def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_a
     drawn(earlier, prompt)
     written(earlier)
     server = opening()
+    (pages,) = paged_rows(server).pages
+    assert pages.store is not None
+    tell, told = pages.store.read_ended, threading.Event()
+    stat, looks = os.stat, threading.Event()
+
+    def held(path, *args, **kwargs):
+        assert not str(path).startswith(str(tmp_path)) or looks.wait(120)
+        return stat(path, *args, **kwargs)
+
+    def late() -> None:
+        while row.fetch is None:
+            time.sleep(1e-3)
+        tell()
+        told.set()
+
     with unread(tmp_path):
+        pages.store.read_ended = late
         server.submit(prompt, BUDGET, key=0)
         (row,) = server._waiting.queue
+        with monkeypatch.context() as looking:
+            looking.setattr(os, "stat", held)
+            for _ in range(2):
+                server.step()
+                assert server.awaiting
+            looks.set()
         while row.fetch is None:
-            server.wait_for_reads()
             server.step()
-        assert server.awaiting
+        assert told.wait(120) and server.awaiting
         planned = set(server._waiting_sizes())
         assert row.fetch is not None and row.fetch.pages == 15
         for start in range(0, 481, 32):
