@@ -1656,7 +1656,7 @@ def test_gated_additive_distillation_and_depth_validation():
     np.testing.assert_array_equal(
         np.asarray(loss_only["val/pass_2/loss"], np.float32), p2_loss)
 
-    _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, want_keys)
+    _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, want_keys, scores)
     _check_fixed_pass_weights_warmup_and_evaluate(student_model, t_loop, batch, mesh1)
 
 
@@ -1740,10 +1740,14 @@ def _check_fixed_pass_weights_warmup_and_evaluate(student_model, t_loop, batch, 
     assert float(warm_joint["val/pass_1/perplexity"]) != float(warm_joint["val/pass_2/perplexity"])
 
 
-def _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, want_keys) -> None:
+def _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, want_keys, alone) -> None:
     """Default mixed validation (`student_validation=False`) uses `val_primary_pass`, emits per-pass
-    losses in both loss-only and metric+loss modes, and warms ahead abstractly with zero host allocation."""
+    losses in both loss-only and metric+loss modes, and warms ahead abstractly with zero host allocation.
+    Its loss and its metrics at every depth come off one forward of the student a depth, which its program
+    traces once, its perplexities the student's own validation's (`alone`) (row 19698: the loss's program
+    and the metrics' each ran the student at every depth)."""
     from dew.batch import LOOP_PASSES
+    from dew.data.chat import Role
     from dew.nn.kernels.options import collecting, shapes_of
     from dew.objectives.lm import Perplexity
     from dew.training.evaluation import Evaluation, warmed_ahead
@@ -1780,6 +1784,29 @@ def _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, 
     assert want_keys.issubset(mixed_with_ppl), sorted(mixed_with_ppl)
     np.testing.assert_array_equal(
         np.asarray(mixed_with_ppl["val/pass_2/loss"], np.float32), mixed_k2_val)
+    for key in want_keys - {key for key in want_keys if key.endswith("loss")}:
+        np.testing.assert_allclose(np.asarray(mixed_with_ppl[key], np.float32),
+                                   np.asarray(alone[key], np.float32), rtol=2 ** -20, err_msg=key)
+    student = LMObjective(s_loop.model, SEQ, loss_role=Role.ASSISTANT, head_tile=(4, VOCAB), ema_decay=None,
+                          val_passes=(1, 2, 4), val_primary_pass=2)
+    traced: list[object] = []
+    forward = LMObjective.token_scores
+
+    def counted(self, *args, **kwargs):
+        if self is student:
+            traced.append(kwargs.get("loop_passes"))
+        return forward(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(LMObjective, "token_scores", counted)
+        joint = Evaluation.run(
+            DistillationObjective(student, t_loop, alpha=0.5, temperature=1.0, divergence="full",
+                                  ce_gate="entropy_top20", additive=True, student_validation=False),
+            v_loop, replayed(lambda _: iter([batch])), key=4, metrics=(Perplexity(),), step=0, mesh=mesh1,
+            split="val", loss=True).scalars
+    assert len(traced) == 1, traced
+    for key in want_keys:
+        np.testing.assert_array_equal(np.asarray(joint[key]), np.asarray(mixed_with_ppl[key]), err_msg=key)
     d_mixed_prim = DistillationObjective(
         s_prim, t_loop, alpha=0.5, temperature=1.0, divergence="full",
         ce_gate="entropy_top20", additive=True, student_validation=False,
