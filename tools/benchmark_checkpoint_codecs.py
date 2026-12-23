@@ -261,8 +261,9 @@ def candidates(arrays: Mapping[str, np.ndarray], before: Mapping[str, np.ndarray
     names = sorted(exponents)
     trained_on, measured_on = names[::2], names[1::2]
     report: dict = {"arrays": {name: list(arrays[name].shape) for name in names}}
-    pieces = [chunk for name in trained_on for chunk in _chunks(exponents[name], shards, SAMPLE_BYTES)]
-    samples: list[ByteString] = pieces[::max(1, len(pieces) // 4000)]
+    pieces: list[ByteString] = [chunk for name in trained_on
+                                for chunk in _chunks(exponents[name], shards, SAMPLE_BYTES)]
+    samples = pieces[::max(1, len(pieces) // 4000)]
     # Zstd's guidance for its trainer (zdict.h): samples about a hundred times the dictionary's size.
     dictionary = zstd.train_dictionary(min(DICTIONARY_BYTES, sum(map(len, samples)) // 100), samples)
     with_dictionary = zstd.ZstdCompressor(level=1, dict_data=dictionary)
