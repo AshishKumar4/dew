@@ -335,22 +335,6 @@ def test_a_pool_reads_its_own_shards_of_a_host_resident_bank(tmp_path):
         assert any(value["shard"] != value["shape"] for value in banks.values())
 
 
-class RecordedBank:
-    """A bank that records the shape of each piece of it read to the host (`np.asarray`), its pieces taken
-    by indexing as an array's are."""
-
-    def __init__(self, held: np.ndarray, read: list):
-        self.held, self.read = held, read
-        self.shape, self.dtype = held.shape, held.dtype
-
-    def __getitem__(self, key):
-        return RecordedBank(self.held[key], self.read)
-
-    def __array__(self, dtype=None, copy=None):
-        self.read.append(self.held.shape)
-        return self.held if dtype is None else self.held.astype(dtype)
-
-
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("kind", ["root", "multimodal"])
