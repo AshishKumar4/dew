@@ -1,8 +1,8 @@
 # Diffusion language models
 
-A diffusion language model writes a span of text by denoising it, all its positions at once, rather than one token after another. Dew trains masked diffusion models (MDLM's objective), runs LLaDA and Dream from their released weights, and runs and fine-tunes DiffusionGemma's block diffusion. The examples run on CPU at toy sizes and show how the calls work; [Language models](language_models.md) covers the autoregressive decoders, tokenizers and token files they share.
+A diffusion language model writes a span of text by denoising it, all its positions at once, rather than one token after another. Dew trains masked diffusion models (MDLM's objective), runs LLaDA and Dream from their released weights, and runs and fine-tunes DiffusionGemma's block diffusion. The examples run on a CPU in seconds; [Language models](language_models.md) covers the autoregressive decoders, tokenizers and token files they share.
 
-The masked example below trains on the same small corpus as that page's, written in the token-store layout. The examples after it read the tiny checkpoints under `tests/fixtures/hf` in a Dew repository checkout; the models are too small to say anything about language quality.
+The masked example below trains on the same small corpus as that page's, written in the token-store layout. The examples after it read the tiny checkpoints under `tests/fixtures/hf` in a Dew repository checkout.
 
 ```python
 import jax
@@ -72,7 +72,18 @@ On TinyStories, with the GPT-2 tokenizer, a 4-layer, 256-wide model trained on 1
 
 > Once upon a time, in a small town, there lived a little girl named Lily. Mia loved whistle. She had an key telling to try to sleep. One day, she always to see her favorite mom, dad unate to have lots of.
 
-Dew runs LLaDA and Dream through this masked-token path, starting from their released weights. They predict masked tokens with bidirectional attention and need a mask token ID and a masked-diffusion objective. Replacing the autoregressive loss alone is not enough, because the attention and the corruption process change too. For these models, `PretrainedMaskedDecoder.load(...).text_generation()`, `dew.pipeline(source_or_run)` and `MaskedDiffusionObjective.pipeline(state)` return `MaskedGeneration`. Where a source's family declares its release's walk (`DecoderFamily.masked_walk`), the task walks as the release does: Dream and DiffuCoder by Dream's `origin` sampling, `Unmask` over the release's step grid and endpoint, where Dew knows the release's sampling code, and LLaDA2 as below. Elsewhere, LLaDA's dense model among them, it runs Dew's MDLM (`DiscreteProcess` with `Unmask`). LLaDA2.0 generates as its release does, and LLaDA2.1 by the same walk without its release's editing of revealed tokens: its task walks the response 32 places at a time over 32 steps each, each position reading its document through its own block and no later one, and reveals with `Confident`, the draws past 0.95 of their distribution, else each step's quota of the most confident (`DiscreteProcess.generate(..., block=)`). At temperature 0 `Confident` takes each position's best token, where the release's `generate` documents greedy decoding but still draws, and Dew's walk never draws the mask token, which the release's can. `MaskedSettings`, `MaskedGeneration` and `MaskedDiffusionObjective` take `Confident` and `block` for any masked model, an objective over a LLaDA2.0 source taking its walk by default; the objective's previews still walk whole rows. LLaDA2.2 generates with an editing stage Dew does not run, so its task refines the whole response with MDLM.
+Dew runs LLaDA and Dream through this masked-token path, from their released weights. They read the whole sequence at once and fill in masked tokens, so they need a mask token ID and `MaskedDiffusionObjective`; changing the loss of an autoregressive model is not enough. `PretrainedMaskedDecoder.load(...).text_generation()`, `dew.pipeline(source_or_run)` and `MaskedDiffusionObjective.pipeline(state)` all return a `MaskedGeneration` task.
+
+The task fills in the masks the way each release does, where Dew has that sampler:
+
+| Model | How it generates |
+|---|---|
+| Dream, DiffuCoder | Dream's `origin` sampling: `Unmask` over the release's own steps |
+| LLaDA 2.0 | 32 tokens at a time, over 32 steps each. `Confident` reveals the tokens drawn above 0.95 probability, and otherwise each step's share of the most confident ones |
+| LLaDA 2.1 | As LLaDA 2.0, without the release's editing of tokens already revealed |
+| LLaDA, LLaDA 2.2 and others | Dew's MDLM sampler over the whole response (`DiscreteProcess` with `Unmask`). LLaDA 2.2's own editing stage is not included |
+
+At temperature 0, `Confident` takes the most likely token at each position and never the mask token. `MaskedSettings`, `MaskedGeneration` and `MaskedDiffusionObjective` accept `Confident` and `block` for any masked model. An objective over LLaDA 2.0 uses its sampler by default, and its previews still generate whole rows.
 
 ```python
 from dew.interop import PretrainedMaskedDecoder

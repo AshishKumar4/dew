@@ -1,0 +1,89 @@
+# Performance
+
+This page shows how to find out where a training step's time goes, what the speed numbers in a run's log mean, and which settings to change first. It ends with step times measured on multi-GPU nodes.
+
+## Profile a run
+
+`dew profile` trains a run for 20 warm-up steps, traces the next 10 and prints where their time went:
+
+```bash
+dew profile run.json
+```
+
+`run.json` is the record a run writes beside its checkpoints; a Python file that builds a `RunConfig` works too. `--warmup` and `--steps` change the window, and `--out` names the directory. The report is also saved as `report.json`, beside XProf's own reports, which need the `profile` extra. It gives, for each step:
+
+- the step time, the time waiting for input and the first compile;
+- the device's time in compute, in communication and idle;
+- MFU and tokens per second;
+- the kernel each operation ran;
+- the three largest losses, which is where to start.
+
+Every run also traces two of its own steps soon after its first compile, and keeps the trace with its records. `run_profile=None` in `TrainerConfig` turns that off. To trace a `Trainer` you build yourself, pass it a `ProfileWindow`, or wrap any code in `dew.Profiler`.
+
+## Read the numbers in the log
+
+| Metric | Meaning |
+|---|---|
+| `train/step_time_ms` | Time per step since the last log line, without compilation. |
+| `train/data_wait_ms` | Time a step waited for its batch. |
+| `train/tokens_per_s` | Targets the loss scored per second. Use it to compare runs of one model. |
+| `train/mfu` | Model FLOPs utilization: the model's own work over the step time and the mesh's peak bf16 FLOP/s. |
+| `train/hfu` | Hardware FLOPs utilization: the compiled step's FLOPs over the same peak, recomputed work included. |
+| `train/real_token_share` | The share of token slots that hold real tokens instead of padding. |
+
+`train/mfu` counts the forward and backward passes on real tokens. Dew computes it from the model's configuration, with causal attention counted at half. It leaves out padding, rematerialization and the optimizer. An optimizer that multiplies matrices, such as Muon, reports its own work as `train/update_mfu`. A frozen weight, as in a LoRA run, counts for its forward and its input gradient only. When a step runs a kernel or a loop whose work XLA cannot count exactly, the log names `train/hfu` as a bound, for example `train/hfu_lower_bound`.
+
+## What to change first
+
+- If the step waits for input, give the data chain more workers with `.workers(n)`, or cache its slow steps ([Training data](../concepts/data.md)).
+- If tokens per second are low but MFU looks normal, check `train/real_token_share`. Packing (`presets.lm` packs by default) removes padding.
+- If the step recomputes activations, it gives up speed for memory. A smaller batch with `accumulation=n`, or a lighter `remat` policy, recomputes less ([Rematerialization](../concepts/distributed.md#rematerialization)).
+- If communication dominates, compare mesh shapes. In the runs below, FSDP alone reached a higher MFU than FSDP with a tensor axis.
+- If one kernel dominates, look at its route in the report. `dew.kernels.use(attention="xla")` runs a block with another kernel, so you can time the two against each other.
+- If every start is slow, check that the compilation cache is on and in a directory that survives restarts ([Compilation cache](../installation.md#compilation-cache)).
+
+Time a change with the same data, shapes and hardware on both sides, and leave out the first steps, which compile.
+
+## XLA flags
+
+`import dew` sets a few XLA flags before JAX starts its backend, unless `XLA_FLAGS` already names them. The main one is `--xla_allow_excess_precision=false`, which keeps every bf16 rounding the program states, so that one device and several compute the same forward. Import Dew before JAX so the flags take effect.
+
+`TrainerConfig.xla_flags` adds flags of your own. XLA reads its flags once, when its library loads, and `dew train` restarts itself with them set if needed. In a script or notebook, set `XLA_FLAGS` before Python starts.
+
+## Benchmark a step
+
+`tools/benchmark_step.py`, in the repository, times complete training steps of Dew's architectures:
+
+```bash
+python tools/benchmark_step.py --preset small --architectures simple_dit --json-out bench.json
+```
+
+It reports milliseconds per step, percentiles, FLOPs, utilization, peak memory and compile time.
+
+## Training Qwen3-8B on several GPUs
+
+These runs trained Qwen3-8B's configuration (8.19B parameters) from random weights on rows of 4,096 random tokens, in bf16 with Adam. MFU is over the GPUs' summed bf16 peak, 312 TFLOP/s for an A100 and 989 for an H100.
+
+| GPUs | Mesh | Batch | ms per step | Tokens/s | MFU | Peak memory per GPU |
+|---|---|---|---:|---:|---:|---:|
+| 8 × A100 40GB | FSDP 8 | 8 × 4096 | 1152.3 | 28,438 | 55.9% | 36.1 GiB |
+| 8 × A100 40GB | FSDP 4 × tensor 2 | 4 × 4096 | 630.5 | 25,984 | 51.0% | 30.4 GiB |
+| 4 × H100 80GB | FSDP 4 | 4 × 4096 | 391.3 | 41,873 | 51.9% | 60.6 GiB |
+| 4 × H100 80GB | FSDP 2 × tensor 2 | 2 × 4096 | 253.4 | 32,329 | 40.1% | 46.1 GiB |
+
+## Recurrence kernels
+
+Device time of Dew's recurrence templates against the kernels they replace, on the same operands, in bf16 on one row of 4,096 tokens unless the shape says otherwise:
+
+| Operation | GPU | Shape | Dew | Reference |
+|---|---|---|---:|---:|
+| Mamba-1 selective scan, forward | H100 | 8 × 2048 × 5120 | 0.742 ms | mamba_ssm 1.311 ms |
+| Mamba-1 selective scan, forward | A100 | 8 × 2048 × 5120 | 1.389 ms | mamba_ssm 2.970 ms |
+| Kimi delta attention, forward | A100 | Kimi Linear, 32 heads of 128 | 5.06 ms | fla 8.81 ms |
+| Kimi delta attention, forward and gradient | A100 | Kimi Linear, 32 heads of 128 | 11.12 ms | fla 15.92 ms |
+| Gated DeltaNet, forward | H100 | Qwen3.5-27B | 0.364 ms | fla 0.514 ms |
+| Gated DeltaNet, forward and gradient | H100 | Qwen3.5-27B | 2.46 ms | fla 3.12 ms |
+
+## Measurement records
+
+The repository keeps the full records, with revisions, settings and commands: [performance measurements](../performance.md) for kernels, serving, XLA options and memory, and [step benchmarks](../benchmarks.md) for each architecture on one RTX 4080.
