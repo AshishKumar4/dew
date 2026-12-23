@@ -47,6 +47,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stated,
     walked_extents,
 )
+from dew.nn.kernels.templates.attention_mosaic_registers import coop_geometry
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
 
 if TYPE_CHECKING:
@@ -274,7 +275,7 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
         # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows (and whole swizzle tiles of
         # the full-width operand on register-operand families, `unit`, `attention_mosaic_coop`).
         q_width = _width(ba.arguments["query"].shape[-1], family, dtype)
-        share = q_width // config.consumers
+        share = coop_geometry(family, config.consumers, q_width, dtype).columns
         narrowest = family.narrowest_columns(dtype)
         return (config.fused and config.queries_first and config.consumers > 1 and config.columns == 1
                 and (config.block_k // config.consumers) % narrowest == 0

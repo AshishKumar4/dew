@@ -449,6 +449,31 @@ def test_a_write_that_took_its_room_before_a_lower_bound_is_held_to_it(tmp_path)
     assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
 
 
+def test_an_entry_that_gives_way_as_it_is_published_is_written_again_once_there_is_room(tmp_path):
+    """An entry offered to a store that names no bound, and a server of smaller pages that bounds the store
+    below that entry's bytes opening once it took its room: it gives way as it is published, and its store
+    wants it again (row 19621: it counted the entry stored, and never wrote it after); the bounded server
+    gone, it is written."""
+    free, bounded = store_of(tmp_path, None), []
+    cleared = free._cleared
+
+    def then_bounded(size, file) -> None:
+        cleared(size, file)
+        smaller = PrefixStore(tmp_path, SIZE // 2, room=8)
+        smaller.use(smaller.opening("1" * 32, {"page": {"key": jax.ShapeDtypeStruct((1, 2, 2), np.uint8)}}))
+        bounded.append(smaller)
+
+    free._cleared = then_bounded
+    put(free, 1)
+    assert bounded and not list(tmp_path.glob("*/page-*"))
+    assert free.wants("page", bytes([1]))
+    free._cleared = cleared
+    bounded.pop()
+    gc.collect()
+    put(free, 1)
+    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
+
+
 def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
     """A store with room for one entry and a little more: each entry written takes the place of the one
     before, and is not itself what gives way."""

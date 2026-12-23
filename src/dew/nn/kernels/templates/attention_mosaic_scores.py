@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jax_core
 
 from dew.nn import programs
@@ -160,31 +161,60 @@ def _splice_columns(tile: jax.Array, start: int, piece: jax.Array) -> jax.Array:
     return jnp.concatenate(parts, axis=1)
 
 
+def rotary_register_chunk(family: mosaic.Family, tile: jax.Array, col_start: int, col_width: int,
+                          spec: RotarySpec, cos_ref, sin_ref, row, first_pos, *,
+                          share_first: int = 0) -> jax.Array:
+    """Apply exact fp32 inverse RoPE + scale to columns `[col_start, col_start + col_width)` of register
+    tile `[rows, share_width]`, splitting rotated spans into power-of-two loads so narrow store chunks stay
+    within register budgets and handle non-power-of-two rotary pair counts."""
+    logical = share_first + col_start
+    end = logical + col_width
+    rot_start, count, scale = spec.start, spec.count, spec.scale
+    rot_end = rot_start + 2 * count
+    if rot_end <= logical or rot_start >= end:
+        chunk = (tile if (col_start == 0 and col_width == tile.shape[1])
+                 else tile[:, col_start:col_start + col_width])
+        return chunk if scale == 1.0 else chunk * jnp.float32(scale)
+    rows = tile.shape[0]
+    c_row = row if cos_ref.shape[0] > 1 else 0
+    layout = family.prologue_home.layout if family.places_on_role else None
+    cuts = sorted({logical, end, *(b for b in (rot_start, rot_start + count, rot_end) if logical < b < end)})
+    pieces: list[jax.Array] = []
+    for lo, hi in itertools.pairwise(cuts):
+        h_off, sub_w = lo - share_first, hi - lo
+        if rot_start <= lo < rot_start + count:
+            for off, span in _aligned_spans(sub_w, lo - rot_start, h_off, h_off + count):
+                first = tile[:, h_off + off:h_off + off + span]
+                second = tile[:, h_off + count + off:h_off + count + off + span]
+                c_col = pl.ds(lo - rot_start + off, span)
+                c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                   layout).astype(jnp.float32)
+                base = first * c
+                s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                   layout).astype(jnp.float32)
+                pieces.append(base + second * s)
+        elif rot_start + count <= lo < rot_end:
+            for off, span in _aligned_spans(sub_w, lo - rot_start - count, h_off, h_off - count):
+                first = tile[:, h_off - count + off:h_off - count + off + span]
+                second = tile[:, h_off + off:h_off + off + span]
+                c_col = pl.ds(lo - rot_start - count + off, span)
+                c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                   layout).astype(jnp.float32)
+                base = second * c
+                s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, c_col],
+                                   layout).astype(jnp.float32)
+                pieces.append(base - first * s)
+        else:
+            pieces.append(tile[:, h_off:h_off + sub_w])
+    out = pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=1)
+    return out if scale == 1.0 else out * jnp.float32(scale)
+
+
 def rotary_register_tile(family: mosaic.Family, tile: jax.Array, spec: RotarySpec, cos_ref, sin_ref,
                          row, first_pos, *, share_first: int = 0) -> jax.Array:
     """Apply exact fp32 inverse RoPE + scale to register tile `[rows, share_width]` before store."""
-    width = tile.shape[1]
-    rot_start, count, scale = spec.start, spec.count, spec.scale
-    rot_end = rot_start + 2 * count
-    if rot_end <= share_first or rot_start >= share_first + width:
-        return tile if scale == 1.0 else tile * jnp.float32(scale)
-    local = rot_start - share_first
-    rows = tile.shape[0]
-    c_row = row if cos_ref.shape[0] > 1 else 0
-    first = tile[:, local:local + count]
-    second = tile[:, local + count:local + 2 * count]
-    c = family.tile_of(cos_ref.at[c_row, pl.ds(first_pos, rows), 0, :]).astype(jnp.float32)
-    first_c, second_c = first * c, second * c
-    s = family.tile_of(sin_ref.at[c_row, pl.ds(first_pos, rows), 0, :]).astype(jnp.float32)
-    out_first = first_c + second * s
-    out_second = second_c - first * s
-    parts = [out_first, out_second]
-    if local > 0:
-        parts.insert(0, tile[:, :local])
-    if local + 2 * count < width:
-        parts.append(tile[:, local + 2 * count:])
-    out = jnp.concatenate(parts, axis=1)
-    return out if scale == 1.0 else out * jnp.float32(scale)
+    return rotary_register_chunk(family, tile, 0, tile.shape[1], spec, cos_ref, sin_ref, row, first_pos,
+                                 share_first=share_first)
 
 
 def _apply_staged_rotary(family: mosaic.Family, smem, cos_ref, sin_ref, c_row, first_pos,
@@ -193,8 +223,8 @@ def _apply_staged_rotary(family: mosaic.Family, smem, cos_ref, sin_ref, c_row, f
     using full swizzle-aligned physical loads/stores while supporting partial RoPE boundaries aligned to
     `family.sliced_columns`."""
     home = family.prologue_home
-    unit = swizzling.swizzle_columns(smem.dtype, swizzling.SWIZZLE_BYTES)
     width = smem.shape[1]
+    unit = min(width, swizzling.swizzle_columns(smem.dtype, swizzling.swizzle_for(smem.dtype, width)))
     has_rot = local >= 0 and local + 2 * count <= width
     if has_rot:
         cuts = sorted({
@@ -329,11 +359,85 @@ def rotary_stored(family: mosaic.Family, value: walks.Kept | jax.Array, spec: Ro
                                 share_first=share_first)
 
 
+def apply_paired_dq_rotary(family: mosaic.Family, smem, spec: RotarySpec, rotary_refs: tuple,
+                           row, q_first, *, cta=None) -> None:
+    """Apply exact fp32 inverse RoPE + scale in place on a paired Blackwell fused `dQᵀ` SMEM stage
+    `[half, block_q]` (axis 0 = CTA-local head channels, axis 1 = query positions) using `WGMMA_TRANSPOSED`
+    8-channel slices before TMA reduce."""
+    cos_ref, sin_ref = rotary_refs
+    c_row = row if cos_ref.shape[0] > 1 else 0
+    half, block_q = smem.shape
+    rot_cta = spec.start // half
+    local, count, scale = spec.start - rot_cta * half, spec.count, spec.scale
+    own_cta = mosaic.cluster_index(family.cluster) if cta is None else cta
+    plgpu.commit_smem()
+
+    def scale_channels(ch_start: int, ch_end: int, qs) -> None:
+        def body(chunk, _):
+            view = smem.at[pl.ds(ch_start + chunk * 8, 8), qs].T
+            view[...] = family.tile_of(view, plgpu.Layout.WGMMA_TRANSPOSED) * jnp.float32(scale)
+
+        lax.fori_loop(0, (ch_end - ch_start) // 8, body, None)
+
+    def rotate_own() -> None:
+        for q_col in range(0, block_q, 64):
+            qs = pl.ds(q_col, 64)
+            q_gmem = pl.ds(q_first + q_col, 64)
+
+            def body(chunk, _, q_gmem=q_gmem, qs=qs):
+                off = chunk * 8
+                c_col = pl.ds(off, 8)
+                v1 = smem.at[pl.ds(local + off, 8), qs].T
+                v2 = smem.at[pl.ds(local + count + off, 8), qs].T
+                c = plgpu.layout_cast(
+                    family.tile_of(cos_ref.at[c_row, q_gmem, 0, c_col],
+                                   plgpu.Layout.WGMMA).astype(jnp.float32),
+                    plgpu.Layout.WGMMA_TRANSPOSED)
+                if scale != 1.0:
+                    c = c * jnp.float32(scale)
+                fc = family.tile_of(v1, plgpu.Layout.WGMMA_TRANSPOSED) * c
+                sc = family.tile_of(v2, plgpu.Layout.WGMMA_TRANSPOSED) * c
+                s = plgpu.layout_cast(
+                    family.tile_of(sin_ref.at[c_row, q_gmem, 0, c_col],
+                                   plgpu.Layout.WGMMA).astype(jnp.float32),
+                    plgpu.Layout.WGMMA_TRANSPOSED)
+                if scale != 1.0:
+                    s = s * jnp.float32(scale)
+                out2 = sc - family.tile_of(v1, plgpu.Layout.WGMMA_TRANSPOSED) * s
+                v1[...] = fc + family.tile_of(v2, plgpu.Layout.WGMMA_TRANSPOSED) * s
+                v2[...] = out2
+
+            lax.fori_loop(0, count // 8, body, None)
+            if scale != 1.0:
+                if local > 0:
+                    scale_channels(0, local, qs)
+                if local + 2 * count < half:
+                    scale_channels(local + 2 * count, half, qs)
+
+    def scale_other() -> None:
+        for q_col in range(0, block_q, 64):
+            scale_channels(0, half, pl.ds(q_col, 64))
+
+    if isinstance(own_cta, int):
+        if own_cta == rot_cta:
+            rotate_own()
+        elif scale != 1.0:
+            scale_other()
+    else:
+        pl.when(own_cta == rot_cta)(rotate_own)
+        if scale != 1.0:
+            pl.when(own_cta != rot_cta)(scale_other)
+
+
 def backward_rotary_ownership(op, ba, config: BackwardTiles, target,
                               q_spec: RotarySpec | None, k_spec: RotarySpec | None) -> tuple[bool, bool]:
     """Whether `config`'s backward stores legally own `dQ` (`q_spec`) and `dK` (`k_spec`) inverse-RoPE +
-    scale pullbacks without cross-share splitting."""
-    from dew.nn.kernels.templates.attention_mosaic_program import _width, bundle_of
+    scale pullbacks without cross-share splitting, sharing each schedule's store channel spans directly."""
+    from dew.nn.kernels.templates.attention_mosaic_coop import coop_dq_spans
+    from dew.nn.kernels.templates.attention_mosaic_dkv import dq_channel_spans
+    from dew.nn.kernels.templates.attention_mosaic_fused import fused_dq_spans
+    from dew.nn.kernels.templates.attention_mosaic_program import _width, bounding_keys, bundle_of
+    from dew.nn.kernels.templates.attention_mosaic_registers import coop_geometry
 
     if op.accurate:
         return False, False
@@ -341,15 +445,36 @@ def backward_rotary_ownership(op, ba, config: BackwardTiles, target,
     dtype = jnp.dtype(query.dtype)
     family = bundle_of(config, dtype, target=target)
     width = _width(query.shape[-1], family, dtype)
-    owns_q = (not config.fused and q_spec is not None and all(
-        owns_rotary(q_spec, family, (c * (width // config.columns), width // config.columns))
-        for c in range(config.columns)))
+    owns_q = False
+    if q_spec is not None:
+        if not config.fused:
+            share_w = width // config.columns
+            dq_family, q_spans = family, tuple((c * share_w, share_w) for c in range(config.columns))
+        elif config.dkv_apart:
+            dkv = config.dkv
+            dq_family = bundle_of(dkv, dtype, target=target)
+            q_spans = dq_channel_spans(dq_family, _width(query.shape[-1], dq_family, dtype))
+        elif config.shared_keys:
+            dq_family, q_spans = family, coop_dq_spans(family, config.consumers, width, dtype)
+        else:
+            key, value = ba.arguments["key"], ba.arguments["value"]
+            start, query_ids, key_ids = (ba.arguments[n] for n in ("start", "query_ids", "key_ids"))
+            score_params, drop = ba.arguments["score_params"], ba.arguments.get("drop")
+            spec = op._spec(start.shape[1], key.shape[1], ids=query_ids is not None,
+                            initial=ba.arguments["initial"] is not None, config=config)
+            registered = op.registered(query, value, score_params, drop, config,
+                                       ids=query_ids is not None and key_ids is not None)
+            dq_family = family
+            q_spans = fused_dq_spans(family, config, width, dtype,
+                                     head=None if registered is None else registered.width,
+                                     keys=bounding_keys(spec.form, spec.keys))
+        owns_q = bool(q_spans) and all(owns_rotary(q_spec, dq_family, span) for span in q_spans)
     owns_k = False
     if not op.query_only and k_spec is not None:
         if config.queries_first:
             if config.shared_keys:
-                cols = width // config.consumers
-                owns_k = all(owns_rotary(k_spec, family, (i * cols, cols)) for i in range(config.consumers))
+                columns = coop_geometry(family, config.consumers, width, dtype).columns
+                owns_k = all(owns_rotary(k_spec, family, (col, columns)) for col in range(0, width, columns))
             else:
                 owns_k = owns_rotary(k_spec, family, (0, width))
         else:
@@ -868,7 +993,8 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
 
 
 def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
-              columns: tuple[pl.Slice, int] | None = None, lent=None) -> None:
+              columns: tuple[pl.Slice, int] | None = None, lent=None,
+              q_rotary_refs: tuple | None = None) -> None:
     """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots, or through its
     one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired."""
     row, head = place
@@ -876,6 +1002,10 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
     # head's width).
     share, width = (None, dq.shape[1]) if columns is None else columns
+    share_first = 0 if share is None else share.start
+    assert isinstance(share_first, int)
+    dq = rotary_stored(walk.program.family, dq, walk.query_rotary, q_rotary_refs, row, q_first,
+                       share_first=share_first)
     view = dq_ref.at[index if walk.interpret else 0,
                      *head_slice(walk.program.family, row, head, pl.ds(q_first, rows), dq_ref.dtype,
                                  width=width)]

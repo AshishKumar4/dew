@@ -283,7 +283,6 @@ class PrefixStore:
                 for part in parts:
                     file.write(part)
                 file.write(checksum.to_bytes(CHECKED, "little"))
-            self._held.add(name)
         except NoRoom as failure:
             if not self._full:
                 self._full = True
@@ -297,8 +296,7 @@ class PrefixStore:
     def _room(self, path: Path, size: int) -> Iterator[io.BufferedWriter]:
         """A file to write `size` bytes to, the store's room for them taken (`_cleared`), published as `path`
         once the block ends, or gone where it raises. It is held locked until it is published, that under the
-        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`); and
-        published, it counts as any entry against a bound named since it took its room (`_trimmed`)."""
+        store's lock, so no server's eviction ever finds it free, as it finds one a crash left (`_live`)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         with (contextlib.ExitStack() as publishing, replacing(path, durable=False) as temporary,
               Unlocking(temporary, "r+") as file):
@@ -307,8 +305,17 @@ class PrefixStore:
             writer = io.BufferedWriter(file)
             yield writer
             writer.detach()
-            publishing.enter_context(self._locked())
-            publishing.callback(self._trimmed)
+            publishing.enter_context(self._publishing(str(path.relative_to(self.path))))
+
+    @contextlib.contextmanager
+    def _publishing(self, name: str) -> Iterator[None]:
+        """The store locked as the block's end publishes the entry `name`, which then counts as any against a
+        bound named since it took its room (`_trimmed`): held before that, so where it gives way itself it is
+        one to write again (row 19621)."""
+        with self._locked():
+            yield
+            self._held.add(name)
+            self._trimmed()
 
     def _locked(self) -> FileLock:
         """The lock every server that shares the store counts and evicts under."""

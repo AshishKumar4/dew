@@ -1808,11 +1808,16 @@ class RowWalked(NamedTuple):
     noted: jax.Array | None
 
 
-def _row_outputs(rowed: tuple, walk: ColumnWalk, width: int, programs: int, kept: int, noted: int) -> tuple:
+def _row_outputs(rowed: tuple, weighted: tuple[jax.Array, tuple[jax.Array, ...]] | None,
+                 walk: ColumnWalk, width: int, programs: int, kept: int, noted: int) -> tuple:
     """A row walk's outputs' types: its tiles' outputs (`walk.outputs`), each accumulated table's programs'
     partials, its kept values a program's and its noted values a row's, fp32."""
-    m = outputs.axis(rowed[0], 0)
-    return (*(outputs.output(dtype, m, outputs.axis(rowed[0], 1).sized(parts * width))
+    if rowed:
+        m, col = outputs.axis(rowed[0], 0), outputs.axis(rowed[0], 1)
+    else:
+        assert weighted is not None
+        m, col = outputs.axis(weighted[0], 0), outputs.axis(weighted[1][0], 1)
+    return (*(outputs.output(dtype, m, col.sized(parts * width))
               for parts, dtype in walk.outputs),
             *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
             *((outputs.output(jnp.float32, programs, kept),) if kept else ()),
@@ -2000,6 +2005,8 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
     outputs during the single reduction walk without rereading operands or table mixes (row 18799)."""
     if finished is None and not walk.sums:
         raise ValueError("row_walk requires summed (with walk.sums > 0) or finished")
+    if not rowed and weighted is None:
+        raise ValueError("row_walk requires rowed or weighted operands")
     kept = 0 if keeping is None else keeping[0]
     noted, note = (0, None) if noting is None else noting
     fused_outputs = finished is None and walk.sums > 0
@@ -2007,7 +2014,12 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
                      rowed=rowed if finished is not None else (), fused_outputs=fused_outputs)
     if plan is None:
         raise ValueError(f"no warpgroup walks a {width}-wide row of {walk}")
-    size, target = rowed[0].shape[0], _target()
+    if rowed:
+        size = rowed[0].shape[0]
+    else:
+        assert weighted is not None
+        size = weighted[0].shape[0]
+    target = _target()
     columns, scratch, held, peak_vectors, staged_count = plan
     tiles, rows_summed = width // columns, sum(walk.accumulated)
     row_scalars = walk.scalars_for(direct=False) + kept
@@ -2032,7 +2044,8 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
     operands = tuple(varied_alike((*rowed, *scalars, *weight_args)))
     # Every program's row steps (each marked, `row_step`), its longest program's its trips.
     stated = walked_rows(size, pl.cdiv(size, programs))
-    launched = list(_warpgroup(entry, operands, _row_outputs(rowed, walk, width, programs, kept, noted),
+    out_types = _row_outputs(rowed, weighted, walk, width, programs, kept, noted)
+    launched = list(_warpgroup(entry, operands, out_types,
                                name=name, grid=(programs,), width=columns, vectors=peak_vectors,
                                scalars=row_scalars, interpret=interpret, scratch=scratch, stated=stated))
     made, summed_rows = len(walk.outputs), len(walk.accumulated)

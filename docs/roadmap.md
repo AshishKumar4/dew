@@ -38,7 +38,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19573]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
@@ -99,3 +98,4 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545]

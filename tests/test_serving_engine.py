@@ -571,30 +571,40 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, 
     jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
 
 
-@pytest.mark.parametrize("place", [jnp.asarray, np.asarray], ids=["device", "host"])
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("lie", ["device", "host", "apart", "apart, served from the host"])
 @pytest.mark.parametrize("alone", [2, 0], ids=["last", "first"])
-def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, place):
+def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, lie):
     """A served bank of three layers' lookup tables of six rows each, held padded to eight, handed as a
     trainer holds them, two in a bank padded to seven and one, the last or the first, alone at its own six:
-    each row is served with zeros past its own, in the served dtype; and a bank that holds a value past them
-    is refused."""
+    each row is served with zeros past its own, in the served dtype and memory, the bank in another device's
+    host memory and the row on the server's own device among them; and a bank that holds a value past them is
+    refused."""
+    from jax.sharding import make_single_device_sharding
+
     from dew.distributed.held_rows import HeldRows
     from dew.inference import engine
     from dew.nn.backbones.layer_names import Stacked, StoredRow
 
     tables = HeldRows(((("bank",), 2, 6, 8),))
-    served = {"bank": jnp.zeros((1, 3, 8, 2), jnp.bfloat16)}
+    first, second = jax.devices()[:2]
+    here, pinned = make_single_device_sharding(first), make_single_device_sharding(second).with_memory_kind(
+        "pinned_host")
+    lies = here.with_memory_kind("pinned_host") if "served" in lie else here
+    served = {"bank": jax.device_put(jnp.zeros((1, 3, 8, 2), jnp.bfloat16), lies)}
+    place = {"device": jnp.asarray, "host": np.asarray}.get(lie, lambda row: jax.device_put(row, first))
+    banked = place if "apart" not in lie else lambda bank: jax.device_put(bank, pinned)
     rows = np.arange(1.0, 37.0, dtype=np.float32).reshape(3, 6, 2)
     bank = np.pad(np.delete(rows, alone, axis=0), ((0, 0), (0, 1), (0, 0)))
 
     def handed(bank):
-        held = [StoredRow(place(bank), (0,)), StoredRow(place(bank), (1,))]
+        held = [StoredRow(banked(bank), (0,)), StoredRow(banked(bank), (1,))]
         held.insert(alone, place(rows[alone]))
         checked = engine.checked({"bank": Stacked(held, (1, 3))}, served, tables)
         return engine.zero_padded(checked, served, tables)
 
     held = engine.reloaded(handed(bank), served)["bank"]
-    assert held.dtype == jnp.bfloat16
+    assert held.dtype == jnp.bfloat16 and held.sharding == lies
     np.testing.assert_array_equal(np.asarray(held, np.float32),
                                   np.pad(rows, ((0, 0), (0, 2), (0, 0)))[None])
     bank[1, 6] = 1.0
@@ -603,14 +613,19 @@ def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, place
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host"])
+@pytest.mark.parametrize("lie", ["here", "on another device", "in another order", "one on the host",
+                                 "each on its own", "each on its own, over both",
+                                 "one on an Explicit mesh", "one on an Explicit mesh, one elsewhere"])
 def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
     """A packed leaf handed as its members (`projections.Members`), a packed bank as its members' rows
     (`layer_names.Stacked`), some of them cut from another bank (`StoredRow`), and a leaf of its own: on the
     server's device, on another, over the server's devices in another order (a trainer's mesh of another
-    shape, which one program cannot read while it writes the server's), or one of them on the host. Each lands
-    where the server's lies, its values rounded once, and the arrays handed in stay as they were."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
+    shape, which one program cannot read while it writes the server's), one of them on the host, or each on a
+    device of its own (row 19620: one program was handed both), the server's leaf on one or split over both,
+    or one on an Explicit mesh (a trainer's), which JAX reads beside no other mesh, over the same devices too.
+    Each lands where the server's lies, its values rounded once, and the arrays handed in stay as they
+    were."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 
     from dew.inference.engine import reloaded
     from dew.nn.backbones.layer_names import Stacked, StoredRow
@@ -622,16 +637,25 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
         """Rows split over `devices`, in their order."""
         return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec("rows"))
 
-    here = over(first, second) if lie == "in another order" else make_single_device_sharding(first)
-    there = {"on another device": make_single_device_sharding(second),
-             "in another order": over(second, first)}.get(lie, here)
+    alone, both = make_single_device_sharding, over(first, second)
+    trained = NamedSharding(Mesh(np.asarray((first, second)), ("rows",), axis_types=(AxisType.Explicit,)),
+                            PartitionSpec("rows"))
+    # Where the server's leaf lies, some of what it is made of, and the rest.
+    here, there, beside = {
+        "here": (alone(first),) * 3, "one on the host": (alone(first),) * 3,
+        "on another device": (alone(first), alone(second), alone(second)),
+        "in another order": (both, over(second, first), over(second, first)),
+        "each on its own": (alone(first), alone(second), alone(first)),
+        "each on its own, over both": (both, alone(second), alone(first)),
+        "one on an Explicit mesh": (both, trained, both),
+        "one on an Explicit mesh, one elsewhere": (both, trained, alone(second))}[lie]
     whole = np.arange(40, dtype=np.float32).reshape(4, 10) / 3
     left, right = whole[:, :4], whole[:, 4:]
     members = [jax.device_put(left, there),
-               right if lie == "one on the host" else jax.device_put(right, there)]
+               right if lie == "one on the host" else jax.device_put(right, beside)]
     lefts = jax.device_put(np.stack([left, 2 * left]), there)
     bank = Members([Stacked([StoredRow(lefts, (row,)) for row in range(2)], (2, 1)),
-                    Stacked([members[1], jax.device_put(2 * right, there)], (2, 1))])
+                    Stacked([members[1], jax.device_put(2 * right, beside)], (2, 1))])
     handed = {"kernel": Members(members), "bias": jax.device_put(whole, there), "bank": bank}
     truth = {"kernel": whole, "bias": whole, "bank": np.stack([whole, 2 * whole])[:, None]}
     served = {name: jax.device_put(jnp.zeros(value.shape, jnp.bfloat16), here)

@@ -187,21 +187,21 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
     return [(probe["fits"], probe.get("loop_gathered", False)) for probe in plan["probes"]]
 
 
-PLACES = {"own": None, **{name: REMAT_POLICIES[name] for name in (
-    "all_but_recurrence_memory", "minimal_with_context_mixer_normed_delta_proj_scan_and_conv",
-    "minimal_with_mixer_normed_delta_proj_scan_and_conv", "save_dot_except_mlpwi", "full")}}
+PLACES = ("all_but_recurrence_memory", "minimal_with_context_mixer_normed_delta_proj_scan_and_conv",
+          "minimal_with_mixer_normed_delta_proj_scan_and_conv", "save_dot_except_mlpwi", "full")
 """The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
 attention decoder tells apart, beside 'minimal''s, which
-test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy: the
+test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy, and
+its own, which test_a_looped_walk_stepping_down_to_room_for_its_gathered_copy_asks_it_gathered_first does: the
 ladder's other places differ from these only in a mixer's own norm, a scan, a conv or a delta rule's
 projections, none of which this decoder runs, so each compiles one of these steps."""
 
 
-@pytest.mark.parametrize("policy", PLACES.values(), ids=PLACES)
+@pytest.mark.parametrize("policy", PLACES)
 def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_path, monkeypatch, policy):
     """Each layer reduces its gradient once when the gathered block fits beside the initial plan."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    plan = planned(*looped_decoder(ROOMY, policy))
+    plan = planned(*looped_decoder(ROOMY, REMAT_POLICIES[policy]))
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
@@ -359,6 +359,7 @@ def test_a_looped_walk_stepping_down_to_room_for_its_gathered_copy_asks_it_gathe
     whole = planned(*looped_decoder(ROOMY))
     halved = planned(*looped_decoder(ROOMY, split=2))
     assert read(whole) == read(halved) == [(True, False), (True, True)], (read(whole), read(halved))
+    assert whole.get("loop_gathered") is True, whole
     # Between the sharded block's need at one microbatch and the gathered one's at two.
     short, held = (ROOMY - plan["probes"][at]["headroom"] for plan, at in ((whole, 0), (halved, 1)))
     assert held < short, (held, short)

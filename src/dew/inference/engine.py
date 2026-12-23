@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 from jax.experimental.layout import Format
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
 
 from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
@@ -40,7 +40,7 @@ from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
-from dew.nn.sharding import leading_row, parameter_path
+from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
 
 if TYPE_CHECKING:
     from jaxlib._jax import Device
@@ -163,8 +163,9 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     devices (or on none it is committed to), else cast where it lies, moved across the device sets in the
     served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
     already, left where it is. A leaf not made yet (`_formed`) is made in that write where all it is made of
-    lies so, else in the served dtype where that lies, on the host where some of it does. A CPU placement may
-    alias its host buffer."""
+    lies so, else in the served dtype where that lies, on the host where some of it does; where its parts lie
+    so that no one program reads them all (`_read_by`), each comes to the served leaf's devices first
+    (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
     placement = form if form is not None else (
         old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
     target = placement.sharding if isinstance(placement, Format) else placement
@@ -172,7 +173,13 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         held: list[jax.Array | np.ndarray] = []
         making, dtype = _formed(new, held), jnp.dtype(old.dtype)
         arrays = [leaf for leaf in held if isinstance(leaf, jax.Array)]
-        if len(arrays) < len(held):
+        spread = len({_read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
+        if len(arrays) == len(held) and spread and target is not None:
+            # Every part, one on the served leaf's devices already among them: its mesh may be another's.
+            row, leading = old.shape[making.leading:], {part.array: part.leading for part in making.parts}
+            whole = drop_leading(target, making.leading) if isinstance(target, NamedSharding) else target
+            arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
+        if len(arrays) < len(held) or (spread and target is None):
             made = _made_on_host([np.asarray(leaf) for leaf in held], making, dtype)
             written = _placed(made, old, borrowed=True, form=form)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
@@ -210,6 +217,29 @@ def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
     """Whether `leaf` is committed to other devices than `target`'s, or to the same ones in another order (a
     trainer's mesh of another shape), which no one program reads and writes."""
     return target is not None and leaf.committed and _in_order(leaf.sharding) != _in_order(target)
+
+
+def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sharding.Sharding,
+            dtype: np.dtype) -> jax.Array:
+    """`leaf`, one row of a served leaf or a bank of them past its `leading` axes, cast to `dtype` where it
+    lies and moved onto the devices the served leaf's rows, each of shape `row`, lie on by `target`: split as
+    they are along each axis it is as long on, and whole along any other (a packed leaf's member, a table's
+    other padding), in the memory `target` names, a host table's the host's."""
+    if isinstance(target, NamedSharding):
+        split = (*spec_partitions(target.spec), *(None,) * len(row))
+        target = NamedSharding(target.mesh, PartitionSpec(*(None,) * leading, *(
+            axes if size == whole else None
+            for axes, size, whole in zip(split, leaf.shape[leading:], row, strict=False))),
+            memory_kind=target.memory_kind)
+    return jax.device_put(leaf if leaf.dtype == dtype else leaf.astype(dtype), target)
+
+
+def _read_by(sharding: jax.sharding.Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh | None]:
+    """What one program reads arrays together by: their devices, in the order it runs over them, and the mesh
+    of one with an Explicit axis, beside which JAX takes no array of another mesh."""
+    mesh = sharding.mesh if isinstance(sharding, NamedSharding) else None
+    explicit = mesh is not None and AxisType.Explicit in mesh.axis_types
+    return tuple(_in_order(sharding)), mesh if explicit else None
 
 
 def _in_order(sharding: jax.sharding.Sharding) -> list[Device]:

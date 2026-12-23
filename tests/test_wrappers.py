@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import respelled
+from interop_support import assert_restores, respelled
 from model_support import attending
 from safetensors.numpy import load_file, save_file
 
@@ -44,10 +44,7 @@ def test_an_explicit_causal_source_override_exports_through_the_native_decoder(t
     loaded = Pretrained.load(directory, dtype="float32")
     exported = tmp_path / "derived"
     PretrainedDecoder.from_model(loaded.model, loaded.variables).save(exported)
-    restored = Pretrained.load(exported, dtype="float32")
-    tokens = jnp.asarray([[1, 2, 3, 4]], jnp.int32)
-    np.testing.assert_array_equal(restored.model.apply(restored.variables, tokens),
-                                  loaded.model.apply(loaded.variables, tokens))
+    assert_restores(loaded.model, loaded.variables, Pretrained.load(exported, dtype="float32"))
 
 
 @attending("reference")
@@ -170,7 +167,7 @@ def _without(source, target, dropped):
 def test_a_text_only_load_is_the_wrappers_language_model_as_its_text_checkpoint(tmp_path):
     """`text_only` loads Qwen3.5's language model alone: a checkpoint without its vision tower loads as
     a decoder holding no media part, it computes the wrapper's text logits bit for bit, and it saves as
-    Qwen3.5's text checkpoint (`Qwen3_5ForCausalLM`, no tower), which loads back to the same logits."""
+    Qwen3.5's text checkpoint (`Qwen3_5ForCausalLM`, no tower), which loads back to the same model."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
     source = FIXTURES / "qwen35-native-tiny"
@@ -180,16 +177,15 @@ def test_a_text_only_load_is_the_wrappers_language_model_as_its_text_checkpoint(
     assert isinstance(text, PretrainedDecoder) and isinstance(text.model, CausalTransformer)
     ids = jnp.asarray(np.load(source / "input_ids.npy"))
     ids = jnp.where(ids < text.model.vocab_size, ids, 0)
-    logits = np.asarray(text.model.apply(text.variables, ids))
-    np.testing.assert_array_equal(logits, np.asarray(wrapper.model.apply(wrapper.variables, ids)))
+    np.testing.assert_array_equal(np.asarray(text.model.apply(text.variables, ids)),
+                                  np.asarray(wrapper.model.apply(wrapper.variables, ids)))
 
     text.save(tmp_path / "export")
     config = json.loads((tmp_path / "export" / "config.json").read_text())
     assert (config["model_type"], config["architectures"]) == ("qwen3_5_text", ["Qwen3_5ForCausalLM"])
     assert not any(name.startswith(("model.visual.", "visual.")) for name in load_file(
         tmp_path / "export" / "model.safetensors"))
-    reloaded = Pretrained.load(tmp_path / "export", dtype="float32")
-    np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)), logits)
+    assert_restores(text.model, text.variables, Pretrained.load(tmp_path / "export", dtype="float32"))
 
 
 def test_the_pipeline_selects_what_a_source_loads(tmp_path):
@@ -276,12 +272,10 @@ def test_a_load_builds_and_reads_only_the_prediction_depths_it_keeps(tmp_path, f
     assert not any("mtp_" in jax.tree_util.keystr(path)
                    for path, _ in jax.tree_util.tree_leaves_with_path(loaded.variables))
     ids = jnp.arange(8, dtype=jnp.int32)[None] % decoder(loaded).vocab_size
-    logits = loaded.model.apply(loaded.variables, ids)
-    np.testing.assert_array_equal(logits, whole.model.apply(whole.variables, ids))
+    np.testing.assert_array_equal(loaded.model.apply(loaded.variables, ids),
+                                  whole.model.apply(whole.variables, ids))
     loaded.save(tmp_path / "saved")
-    reloaded = load(tmp_path / "saved")
-    assert decoder(reloaded).num_nextn_predict_layers == 0
-    np.testing.assert_array_equal(reloaded.model.apply(reloaded.variables, ids), logits)
+    assert_restores(loaded.model, loaded.variables, load(tmp_path / "saved"))
 
     # Qwen can spell the prediction depth at the root or under its language model. Neither
     # spelling may be read when dropping it, even when both exist and conflict.

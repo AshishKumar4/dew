@@ -37,7 +37,7 @@ from jax.sharding import PartitionSpec as P
 from model_support import attending, decode_through, initialized, kept_by_slot
 from quantized_basis import dequantized_in_own_basis
 from recording import RecordingTracker
-from reference_error import assert_as_exact, widened
+from reference_error import assert_as_exact, dew_path, widened
 from selection_margins import indexer_margins
 from tool_support import load
 
@@ -240,7 +240,7 @@ def test_a_paged_latent_cache_decodes_what_the_compact_cache_decodes(name, quant
             return compact.apply(widened(variables), hidden)
         return uncached_dequantized_steps(compact, widened(variables), hidden, quantized)
 
-    assert_as_exact(decoded(paged), decoded(compact), draw, f"{name} {quantized} paged decode",
+    assert_as_exact(decoded(paged), dew_path(decoded(compact)), draw, f"{name} {quantized} paged decode",
                     seeds=SEEDS["paged decode"], truth_fn=truth)
 
 

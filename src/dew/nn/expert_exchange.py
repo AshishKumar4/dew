@@ -16,14 +16,15 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
+from jax.sharding import PartitionSpec as P
 
-from dew.mesh import EXPERT_AXIS
+from dew.mesh import EXPERT_AXIS, batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
 from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
-from .sharding import varying_like
+from .sharding import placed_back, rows_over, varying_like
 
 __all__ = ["exchange_share"]
 
@@ -652,3 +653,105 @@ def _staged(function: Callable, *example):
         return jax.tree.unflatten(structure, eval_jaxpr(closed.jaxpr, held, *jax.tree.leaves(arguments)))
 
     return call, list(closed.consts), tuple(closed.out_avals), structure
+
+
+type Rows = tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
+"""An exchange's operands: its tokens, their routes, their input weights and their initial term."""
+
+
+class ExchangeRows(NamedTuple):
+    """A dispatch's rows as its map takes them (`exchanged_rows`): its operands, its tokens' and routes' specs
+    as its map splits them (`mapped`) and as the rules place its `rows` unpadded (`outward`), the exchange
+    axes its rows spread over beside the rules' (`spread`), and its padding's layout (`laid_out`): `shards`
+    leading shards, each taking `taken` rows in turn padded to `held`."""
+
+    operands: Rows
+    mapped: tuple[P, P]
+    outward: tuple[P, P]
+    spread: tuple[str, ...]
+    rows: int
+    shards: int
+    taken: int
+    held: int
+
+    def back(self, projected: jax.Array, *, routed: bool) -> jax.Array:
+        """The map's output `projected`, the tokens' (each route's where `routed`), at the unpadded rows as
+        the rules place them (`outward`): rows laid where they lie placed so, each shard's padding cut there
+        (the rules place the rows as they did the padded ones, the two extents one); a padding past the rows
+        cut where a split legal at both extents places them (`_split_at_both`), then placed so, as the rules
+        may place the rows over other axes than the padded rows'; as it is where the map took the rows as
+        given."""
+        if not self.spread and self.shards * self.held == self.rows:
+            return projected
+        outward = P(*self.outward[1], None) if routed else self.outward[0]
+        if self.shards * self.taken != self.rows:
+            return placed_back(outward, placed_back(_split_at_both(outward, projected.shape[0]),
+                                                    projected)[:self.rows])
+        projected = placed_back(outward, projected)
+        cut = projected.reshape(self.shards, self.held, *projected.shape[1:])[:, :self.taken]
+        return cut.reshape(self.rows, *projected.shape[1:])
+
+
+def _split_at_both(spec: P, extent: int) -> P:
+    """`spec` splitting rows it divides with its rows' leading axes kept in turn while they divide `extent`
+    too, the rest whole there: a split legal at both extents, which `spec` refines."""
+    mesh = jax.sharding.get_abstract_mesh()
+    leading, *rest = spec_partitions(spec, 1)
+    kept: list[str] = []
+    for axis in mesh_axes(leading):
+        if extent % (math.prod(mesh.shape[each] for each in kept) * mesh.shape[axis]):
+            break
+        kept.append(axis)
+    return P(tuple(kept) if len(kept) > 1 else next(iter(kept), None), *rest)
+
+
+def exchanged_rows(operands: Rows, positions: tuple[str, ...], axes: tuple[str, ...] | None,
+                   sentinel: int) -> ExchangeRows:
+    """A dispatch's rows (`moe._dispatched`, `ExchangeRows`): where it exchanges over `axes` (None where it
+    does not), split over every axis `activation_batch` takes, and also over each of `axes` the tokens lie
+    whole over (a layout keeping the activations whole beside experts split), so no two devices send one row.
+    Both splits' extents are derived first and the rows laid out once (`laid_out`), their padding to the
+    `sentinel`: each shard's rows padded where they lie where the rows split evenly over the batch's shards
+    (as an Explicit split lays them), else the padding past the rows. Tokens a layout splits over an exchange
+    axis on any dimension (a long sequence's length) spread over none (row 19573)."""
+    x, indices = operands[:2]
+    rows = x.shape[0]
+    mesh = jax.sharding.get_abstract_mesh()
+
+    def specs(count: int) -> tuple[P, P]:
+        return (logical_spec((*positions, 'activation_embed'), (count, *x.shape[1:])),
+                logical_spec((*positions, None), (count, *indices.shape[1:])))
+
+    outward = specs(rows)
+    if axes is None:
+        return ExchangeRows(operands, outward, outward, (), rows, 1, rows, rows)
+    share = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
+    padded = -(-rows // share) * share
+    placed = specs(padded)
+    spread = tuple(axis for axis in axes if axis not in spec_axes(placed[0]))
+    shards = math.prod(mesh.shape[axis] for axis in mesh_axes(spec_partitions(placed[0], 1)[0]))
+    spreads = math.prod(mesh.shape[axis] for axis in spread)
+    held = -(-(padded // shards) // spreads) * spreads
+    taken = padded // shards if padded == rows else held
+    mapped = (rows_over(placed[0], spread), rows_over(placed[1], spread))
+    return ExchangeRows(laid_out(operands, shards, taken, held, sentinel), mapped, outward, spread, rows,
+                        shards, taken, held)
+
+
+def laid_out(operands: Rows, shards: int, taken: int, held: int, sentinel: int) -> Rows:
+    """`operands` whose rows lie in `shards` leading shards, each taking `taken` rows in turn, padded once to
+    `held` a shard (`ExchangeRows`), its routes' padding to the `sentinel`: past the rows where they fill no
+    `shards` of `taken` (each shard then taking `held`), else each shard's where it lies, so none moves."""
+    def laid(operand: jax.Array, value: int = 0) -> jax.Array:
+        rows, tail = operand.shape[0], ((0, 0),) * (operand.ndim - 1)
+        if rows < shards * taken:
+            return jnp.pad(operand, ((0, shards * taken - rows), *tail), constant_values=value)
+        if held == taken:
+            return operand
+        grid = operand.reshape(shards, taken, *operand.shape[1:])
+        return jnp.pad(grid, ((0, 0), (0, held - taken), *tail),
+                       constant_values=value).reshape(shards * held, *operand.shape[1:])
+
+    x, indices, input_weights, initial = operands
+    return (laid(x), laid(indices, sentinel), None if input_weights is None else laid(input_weights),
+            None if initial is None else laid(initial))

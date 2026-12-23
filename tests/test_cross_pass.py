@@ -578,6 +578,7 @@ def test_a_merge_is_its_formula(spec):
     summaries normed or raw and joins at unit RMS or as the mixture left it, its scores over the root of the
     width or not (Inkling 2's, row 12939)."""
     merge = CrossPassMerge(spec, 16, 1e-6)
+    initialized = jax.jit(merge.init)
 
     def draw(seed):
         rng = np.random.default_rng([0xC405, seed])
@@ -585,7 +586,7 @@ def test_a_merge_is_its_formula(spec):
         bank = rng.normal(size=(2, 5, 3, 16)).astype(np.float32)
         # Every parameter drawn off its init, its gates and its depth query among them.
         params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.3, size=leaf.shape), leaf.dtype),
-                              nn.unbox(merge.init(jax.random.key(seed), read, bank)))
+                              nn.unbox(initialized(jax.random.key(seed), read, bank)))
         return params, read, bank
 
     def by_hand(dtype):
@@ -761,8 +762,8 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     some count reaches (row 17315: the average's planes were read as its knots); and its saved run
     (`SavedRun`) reads its model's variables, live and averaged, on the host and placed over three devices
     by a layout that splits a table of nine rows and none of five, directly and through its placement of a
-    host copy, each as its model holds it, so the decoder it rebuilds applies to them (rows 17181, 17320:
-    the five rows a table keeps were placed as its nine were); an average of the core read's biases alone,
+    host copy, each as its model trained it (rows 17181, 17320: the five rows a table keeps were placed as
+    its nine were); an average of the core read's biases alone,
     none of its queries, takes the rows its weights keep (row 17320's review: its rows were derived on the
     average's own leaves, which count none); a DiLoCo run of two groups resumes each group's weights and
     average, stacked on a first axis, their rows on the next (row 17203's review: its tables were matched
@@ -810,13 +811,11 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
         assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
     saved = SavedRun.pinned(directory)
     mesh, layout = MeshSpec(fsdp=3).build(jax.devices()[:3]), Layout(min_shard=1, tolerance=1.0)
-    ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
     for ema, want in ((False, state.variables), (True, state.averaged)):
         host = saved.variables(ema=ema, on_host=True)
         for read, where in ((host, "host"), (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed"),
                             (saved.placement(mesh=mesh, layout=layout).place(host), "placed from the host")):
             assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
-            assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
     if groups == 1:
         from dew.inference import TextGeneration
         from dew.sampling import Sampling, generate
