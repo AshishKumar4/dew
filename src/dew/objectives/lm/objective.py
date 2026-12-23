@@ -270,101 +270,9 @@ def _streamed_depths(model: nn.Module) -> bool:
 
 
 ADAPTATION_WEIGHTED = "adaptation_token_weights"
-"""Training-record key versioning probability-weighted inner `ChunkAdaptation` steps (rows 18771, 18849):
-explicitly recorded as a boolean on new checkpoints; for markerless pre-version checkpoints, resolved from
-explicitly bound migration provenance, saved `artifact["adaptation"]` (`InContext.token_weights`), or saved
-checkpoint `environment["revision"]` ancestry, and refused only when none identifies the arithmetic."""
+"""A training record's key for whether a level's inner steps (`ChunkAdaptation`) weigh their targets as its
+loss does (`token_weights`)."""
 
-def _needs_adaptation_entry(entry: JSON) -> bool:
-    return (isinstance(entry, dict) and entry.get("token_weights") is not None
-            and ADAPTATION_WEIGHTED not in entry)
-
-
-def needs_adaptation_provenance(training: JSON) -> bool:
-    """Whether a saved `training` record has `token_weights` without `ADAPTATION_WEIGHTED`."""
-    return isinstance(training, dict) and (
-        _needs_adaptation_entry(training) or _needs_adaptation_entry(training.get("student"))
-    )
-
-
-_CLEAN_ADAPTATION_REVISIONS: Mapping[str, bool] = MappingProxyType({
-    # Clean published `main` commits with weighted markerless inner `ChunkAdaptation`.
-    "1cab4e936271c6d5a0cbc4a10dbe5a0437fe04a7": True,
-    "ef38cf5613dc1c973d6c77fe8269670b7746611e": True,
-    "c6edd9628db3deb8659f9e37f4a1a22e3b662c0c": True,
-    "6360f0bc5367076cd91901f2a8989d3780c0586e": True,
-    "6286a2a27c5cfe3a99430f534331929ad36273f8": True,
-    "44441ff3e8e83aaa4cae58fdb04848061fd3ebae": True,
-    # Clean published `main` commits with `ProbabilityWeights` before inner `ChunkAdaptation` weighting.
-    "155e95badca45e8922a2e47de73a6941f62341ba": False,
-    "637e14ef558983325562f01986dfa53053fbd7b9": False,
-    "7ec6c5f61200bf5a3f00bb8294892039d6accbf6": False,
-    "715f348e0e8fdd0db98ef4e546f3b7c1bbf670eb": False,
-    "395869f74ad271e117398a883abc65723040fa07": False,
-    "edaf169a24cff4149694134b3f7644928511e264": False,
-    "e4bdb401dcb03d85037412fe8c2f79739aeb4b2b": False,
-    "dda2d07c682b679f90c8c3e179ba508215dcdb8a": False,
-    "fd1e25618feca44c6927f4990b688b8fd76da107": False,
-    "9cd0865edc5592ea7205d73eccfa553b3373c0aa": False,
-    "364bc026fafb3ceb5803e2486f1bcb82267f1087": False,
-    "c73e05f1fc586c6b77565bed7483f135db0df4f1": False,
-    "7b4d6c33c8130499e1bd56c0167df51533881b20": False,
-    "4fd70027f2f7e33171d8283d34fed3160539799f": False,
-    "201198ffeba66a4097ff8d0e9638bb713112d308": False,
-    "8e97ace5a7985760ff8353394cfc74bf839b1aa5": False,
-    "a3976003263adbc2bda70d1be9ccac7a51d743de": False,
-    "20cc44bc1b7beee10b8848acb08043af7672e71e": False,
-    "a65015736d00cfbdb588f45d67b30c788ed9e80a": False,
-    "f50ed6cd12ca5ce64dbfde45ed56119041f04031": False,
-    "a96e48b1fd54d56ca556450d54599d8953de902c": False,
-    "520589e9283c066552656834dde4db6075246a7c": False,
-    "13a72165c267f7bf4d6514424c8564faca215b0d": False,
-})
-"""Known clean published revisions spanning markerless `ProbabilityWeights` + `ChunkAdaptation` saves,
-resolved without shelling out to Git so wheel installs and checkouts behave identically (row 18947)."""
-
-
-def with_adaptation_provenance(training: JSON, artifact: JSON, *,
-                               weighted: bool | None = None,
-                               clean_revision: str | None = None) -> JSON:
-    """Populate missing `ADAPTATION_WEIGHTED` on a markerless saved `training` record strictly from
-    save-owned evidence: (1) a generation-bound explicit provenance declaration (`weighted`,
-    `bind_adaptation_weighted`), (2) saved `artifact["adaptation"]` (`InContext.token_weights`), or
-    (3) a verified clean saved writer revision (`clean_revision` in `_CLEAN_ADAPTATION_REVISIONS`); leave
-    absent for dirty, unknown, or unversioned writers so exact resume refuses until explicitly bound
-    (rows 18771, 18849, 18947)."""
-    if not needs_adaptation_provenance(training):
-        return training
-    authoritative: bool | None = None
-    if (isinstance(artifact, dict) and "unrecorded" not in artifact
-            and isinstance(artifact.get("adaptation"), dict)):
-        from dew.registry import from_record
-
-        from .adaptation import InContext
-
-        authoritative = from_record(InContext, artifact["adaptation"]).token_weights is not None
-    if authoritative is None and clean_revision is not None:
-        authoritative = _CLEAN_ADAPTATION_REVISIONS.get(clean_revision)
-    if authoritative is not None:
-        if isinstance(weighted, bool) and weighted != authoritative:
-            raise ValueError(
-                f"explicit adaptation_weighted binding ({weighted}) conflicts with save-owned "
-                f"adaptation provenance ({authoritative})"
-            )
-        resolved: bool | None = authoritative
-    else:
-        resolved = weighted if isinstance(weighted, bool) else None
-    if resolved is None:
-        return training
-    assert isinstance(training, dict)
-    out: dict[str, JSON] = dict(training)
-    if _needs_adaptation_entry(out):
-        out[ADAPTATION_WEIGHTED] = resolved
-    if _needs_adaptation_entry(out.get("student")):
-        student = out["student"]
-        assert isinstance(student, dict)
-        out["student"] = {**student, ADAPTATION_WEIGHTED: resolved}
-    return out
 
 RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({
     "token_weights": None, "ce_gate": "none", "additive": False, "shared_frozen": []})
@@ -1844,9 +1752,7 @@ class LMObjective(TokenScorer):
         return record
 
     def resumed(self, training: JSON) -> Self:
-        """Apply explicit `ADAPTATION_WEIGHTED` checkpoint provenance (either written directly or inferred
-        from saved `InContext` artifact provenance via `with_adaptation_provenance`); never silently flip
-        markerless checkpoints whose provenance is absent (row 18771)."""
+        """The objective weighing its inner steps as `training`'s run did (`ADAPTATION_WEIGHTED`)."""
         if self.adaptation is None or self.token_weights is None:
             return self
         if not isinstance(training, dict):

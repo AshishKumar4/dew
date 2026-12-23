@@ -3,6 +3,7 @@ field at a drawn point of the walk the objective's own forward ran, each documen
 its term joined to the task's prediction by the mass the task scores it with."""
 
 import dataclasses
+import functools
 import itertools
 from pathlib import Path
 
@@ -10,23 +11,63 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from decision_support import decision_rows
+from flax import linen as nn
 from model_support import TINY_DECODER
 from reference_error import assert_computes_the_oracle, assert_fp32_reduction_bound, widened
-from test_residual_reads import VOCAB, decoder, ids, moved_reads
+from sharded import between_devices
+from test_residual_reads import VOCAB, _unet, decoder, ids, moved_reads
 from token_support import write_token_corpus
 
-from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, VALID_ROWS
-from dew.data import Loading, presets
-from dew.data.compile import compile
+from dew.batch import DOCUMENTS_FIELD, FROZEN, LOOP_PASSES, TEXT_KEY, VALID_ROWS, freeze, unboxed
+from dew.data import Loading, Memory, from_grain, presets
+from dew.data.cache import Cache
+from dew.data.compile import compile, publish
 from dew.data.dataset import Checkpointable, DataPartition
+from dew.data.packing import numbering, packed_documents
+from dew.data.pipeline import DOCUMENT_ID, Pack, Pipeline, mix, namespaced
 from dew.data.sources import TokenFiles
+from dew.data.text import ByteTokenizer
+from dew.decision import Choice, DecisionObjective, Example, GroupedExamples, Specials
+from dew.decision.data import ParseExample
+from dew.decision.head import LabelReadout
+from dew.decision.layout import Labels, SegmentLayout
+from dew.decision.rows import row_documents
+from dew.diffusion.discrete import MDLM
+from dew.diffusion.presets import Flow
+from dew.distributed.placement import Layout
+from dew.inputs import Field, InputSpec
 from dew.layout import coordinates
+from dew.mesh import DEFAULT_RULES
+from dew.nn.backbones import SimpleDiT
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.loop_gathering import handed_copies
 from dew.nn.backbones.looping import refined_point as point
-from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.objectives.base import Aux, Ratio, Step, Weighted
+from dew.nn.hyper_connections import HyperConnections
+from dew.nn.inputs import DenoisingCondition
+from dew.nn.pass_rules import MemoryBank, ResidualReads, TimeReads, bank_point, read_scope
+from dew.nn.protocols import GATHERED_COPY, REFINEMENT
+from dew.nn.sharding import placing
+from dew.objectives.base import TEACHER, Aux, Ratio, Recorder, Step, Weighted
+from dew.objectives.diffusion import DiffusionObjective, MaskedDiffusionObjective
+from dew.objectives.distillation import DistillationObjective, prediction_of
+from dew.objectives.lm import ProbabilityWeights
 from dew.objectives.lm.objective import LMObjective
-from dew.objectives.refinement import Ends, RefinementLoss, document_terms, refinement_terms
+from dew.objectives.passes import PassWeights, weighed
+from dew.objectives.refinement import (
+    Ends,
+    RefinementLoss,
+    document_terms,
+    query_rngs,
+    refinement_sums,
+    refinement_terms,
+    times,
+    walks,
+)
+from dew.objectives.supervised import Supervised
+from dew.sampling import Euler
+from dew.training import MeshSpec
 
 LOOP = Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
 """A walk by time of two passes: its first pass's offsets X and its last estimate's Y."""
@@ -211,9 +252,6 @@ def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing(
     shown = {name: ratio(aux.pooled[f"refinement/{name}"]) for name in ("low", "mid", "high", "still")}
     assert sum(shown[name].mass for name in ("low", "mid", "high")) == term.mass and shown["still"].total == 0
 
-    from dew.objectives.base import TEACHER
-    from dew.objectives.distillation import DistillationObjective
-
     mixed = DistillationObjective(refined, plain, alpha=0, divergence="selected")
     distilled = ratio(mixed.loss({**variables, TEACHER: variables}, batch, at)[0])
     _, units = refined.scored_units(variables, batch, at)
@@ -239,8 +277,6 @@ def test_a_rows_padding_takes_no_part_in_its_term_and_frozen_weights_are_read_as
     """A row's term is its real tokens' alone: a row padded past its tokens takes, bit for bit, the term it
     takes padded with other tokens, as its padding is no real slot of the forward's. A decoder whose
     embedding is held frozen queries its field with the frozen weights the forward read, bit for bit."""
-    from dew.batch import freeze
-
     objective = lm(RefinementLoss(1.0))
     variables = moved_reads(objective.init(jax.random.key(0)), 16)
     row = ids(1, 9, seed=17)
@@ -294,142 +330,95 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
     np.testing.assert_array_equal(swapped.total, reported(part(refined, [2, 3])[1]).total)
 
 
-@pytest.mark.parametrize("floor", [0.25, 0.05])
-def test_normalized_probability_weights_keep_refinement_mass_and_distillation_weight(floor):
-    """With `ProbabilityWeights(normalized=True)` and `RefinementLoss`, document refinement masses match the
-    prediction's effective target mass across constant-floor weights, nonuniform weights, uneven microbatches,
-    and distillation student weighting (row 17952)."""
-    from dew.objectives.distillation import DistillationObjective, prediction_of
-    from dew.objectives.lm import ProbabilityWeights
+exact = functools.partial(assert_computes_the_oracle, roundings=10_000)
 
+
+@pytest.mark.parametrize("floor", [0.25, 0.05])
+def test_a_term_joins_a_normalized_probability_weighted_loss_at_its_predictions_mass(floor):
+    """Beside targets weighed by their normalized probability (`ProbabilityWeights`), alike at a floor above
+    each or not, the documents' term takes the prediction's effective mass (row 17952): the loss and its
+    gradient are the task's plus the weight times the term's mean, over a batch or two microbatches of
+    unequal mass pooled; and in a distillation, its cross entropy gated by each target's probability or not,
+    the student's share of it at the term's own mass (row 19305)."""
     rows = ids(4, 13, seed=11).at[1, 5:].set(0).at[3, 10:].set(0)
-    roundings = 10_000
+    batch, at = {TEXT_KEY: rows}, step(4)
     with jax.enable_x64(new_val=True):
         model = decoder(LOOP).clone(dtype=jnp.float64)
-        base_vars = widened(moved_reads(
-            LMObjective(model, 12, pad_id=0, ema_decay=None).init(jax.random.key(0)), 10))
-        weighing = ProbabilityWeights(floor=floor, normalized=True)
-        plain = LMObjective(model, 12, pad_id=0, ema_decay=None, token_weights=weighing)
-        ref_obj = LMObjective(model, 12, pad_id=0, ema_decay=None, token_weights=weighing,
-                              refinement=RefinementLoss(0.5))
+        plain, refined = (LMObjective(model, 12, pad_id=0, ema_decay=None, refinement=term,
+                                      token_weights=ProbabilityWeights(floor=floor, normalized=True))
+                          for term in (None, RefinementLoss(0.5)))
+        variables = widened(moved_reads(plain.init(jax.random.key(0)), 10))
 
-        def scalar_with_ref(variables):
-            stats, aux = ref_obj.loss(variables, {TEXT_KEY: rows}, step(4))
-            loss, _ = ref_obj.reduce_loss(stats)
-            return loss, (prediction_of(stats), reported(aux))
+        def joined(variables):
+            stats, aux = refined.loss(variables, batch, at)
+            return refined.reduce_loss(stats)[0], (prediction_of(stats).mass, reported(aux).mass)
 
-        def scalar_task_plus_reported(variables):
-            p_stats, _ = plain.loss(variables, {TEXT_KEY: rows}, step(4))
-            _, r_aux = ref_obj.loss(variables, {TEXT_KEY: rows}, step(4))
-            p_loss, _ = plain.reduce_loss(p_stats)
-            r_mean, _ = reported(r_aux).mean()
-            return p_loss + 0.5 * r_mean
+        def apart(variables):
+            return (plain.reduce_loss(plain.loss(variables, batch, at)[0])[0]
+                    + 0.5 * reported(refined.loss(variables, batch, at)[1]).mean()[0])
 
-        (loss, (pred_ratio, ref_ratio)), grad_got = jax.value_and_grad(
-            scalar_with_ref, has_aux=True)(base_vars)
-        expected_loss, grad_exp = jax.value_and_grad(scalar_task_plus_reported)(base_vars)
-        assert_computes_the_oracle(np.asarray(ref_ratio.mass), np.asarray(pred_ratio.mass),
-                                   "refinement mass", roundings=roundings)
-        assert_computes_the_oracle(np.asarray(loss), np.asarray(expected_loss),
-                                   "weighted refinement loss", roundings=roundings)
-        for (path, got_leaf), exp_leaf in zip(jax.tree_util.tree_leaves_with_path(grad_got),
-                                              jax.tree.leaves(grad_exp), strict=True):
-            assert_computes_the_oracle(np.asarray(got_leaf), np.asarray(exp_leaf),
-                                       f"refinement gradient at {jax.tree_util.keystr(path)}",
-                                       roundings=roundings)
-
-        parts = [prediction_of(ref_obj.loss(base_vars, {TEXT_KEY: rows[jnp.asarray(p)]},
-                                            step(len(p), places=p, count=4))[0])
-                 for p in ([0, 1], [2, 3])]
+        (loss, (task_mass, mass)), gradient = jax.value_and_grad(joined, has_aux=True)(variables)
+        exact(np.asarray(mass), np.asarray(task_mass), "a term's mass")
+        jax.tree.map(lambda got, held: exact(np.asarray(got), np.asarray(held), "a term's loss and gradient"),
+                     (loss, gradient), jax.value_and_grad(apart)(variables))
+        parts = [prediction_of(refined.loss(variables, {TEXT_KEY: rows[jnp.asarray(places)]},
+                                            step(2, places=places, count=4))[0])
+                 for places in ([0, 1], [2, 3])]
         assert float(parts[0].mass) != float(parts[1].mass)
-        pooled_loss, _ = Ratio.pooled(parts).mean()
-        assert_computes_the_oracle(np.asarray(pooled_loss), np.asarray(loss),
-                                   "pooled microbatch refinement loss", roundings=roundings)
+        exact(np.asarray(Ratio.pooled(parts).mean()[0]), np.asarray(loss), "microbatches' pooled loss")
 
         teacher = LMObjective(model.clone(), 12, pad_id=0, ema_decay=None)
-        joint = widened(DistillationObjective(ref_obj, teacher, alpha=0.4).init(jax.random.key(2)))
-        joint = {**joint, "params": base_vars["params"]}
-        # Gated by each target's probability too, the refinement term keeps its own mass, apart from the
-        # gated cross entropy's (row 19305: joined to it, a gate g scaled it by 1/g).
+        both = {**widened(DistillationObjective(refined, teacher).init(jax.random.key(2))),
+                "params": variables["params"]}
         for gate in ("none", "probability"):
-            dist_plain = DistillationObjective(plain, teacher, alpha=0.4, ce_gate=gate)
-            dist_ref = DistillationObjective(ref_obj, teacher, alpha=0.4, ce_gate=gate)
-            d_plain_loss, _ = dist_plain.scalar_loss(joint, {TEXT_KEY: rows}, step(4))
-            d_ref_stats, d_ref_aux = dist_ref.loss(joint, {TEXT_KEY: rows}, step(4))
-            d_ref_loss, _ = dist_ref.reduce_loss(d_ref_stats)
-            d_ref_mean, _ = reported(d_ref_aux).mean()
-            assert_computes_the_oracle(np.asarray(d_ref_loss - d_plain_loss),
-                                       np.asarray(0.6 * 0.5 * d_ref_mean),
-                                       f"distillation refinement term, gate {gate}", roundings=roundings)
-        if floor == 0.05:
-            _check_best_pass_normalized_ranking(roundings)
+            task, whole = (DistillationObjective(student, teacher, alpha=0.4, ce_gate=gate)
+                           for student in (plain, refined))
+            stats, aux = whole.loss(both, batch, at)
+            exact(np.asarray(whole.reduce_loss(stats)[0] - task.scalar_loss(both, batch, at)[0]),
+                  np.asarray(0.6 * 0.5 * reported(aux).mean()[0]), f"a distilled term, gate {gate}")
 
 
-def _check_best_pass_normalized_ranking(roundings: int) -> None:
-    """Rows 18769 & 18848: `RefinementLoss(target="best")` under `ProbabilityWeights(normalized=True)` ranks
-    each candidate pass through the LM objective's `_refined` path by its own effective weights and
-    denominator rather than shared mixture `mass_weights` (reverts of `_refined` plumbing fail here)."""
-    from dew.objectives.lm import ProbabilityWeights
-    from dew.objectives.refinement import refinement_terms, walks
+def test_the_best_pass_is_ranked_by_its_own_normalized_weights():
+    """`RefinementLoss(target="best")` beside normalized probability weights ranks each pass by its own
+    targets' weights over their sum, not by the mixture's (rows 18769, 18848): of two targets, a first pass
+    at cross entropies 0.1 and 4 (0.30 by its own weights, 0.90 by the mixture's) is a document's best over
+    a last at 1 and 1 (1.00 and 0.85), so its term is the one whose end is the first pass."""
+    with jax.enable_x64(new_val=True):
+        model, batch, at = decoder(LOOP).clone(dtype=jnp.float64), {TEXT_KEY: jnp.asarray([[1, 2, 3]],
+                                                                                          jnp.int32)}, step(1,
+                                                                                                            seed=18848)
+        objective = LMObjective(model, 2, pad_id=0, pass_weights=(0.5, 0.5),
+                                token_weights=ProbabilityWeights(0.05, normalized=True),
+                                refinement=RefinementLoss(0.5, target="best"))
+        variables = widened(moved_reads(objective.init(jax.random.key(18848)), 15))
+        trunk, inputs = objective._scored_trunk(model), batch[TEXT_KEY][:, :-1]
+        last, sown = trunk.apply(variables, inputs, train=False, mutable=["exits"], method="hidden_states")
+        states = np.concatenate([np.asarray(pass_states[0], np.float64) for pass_states in (
+            *objective._looped().exit_passes(sown).states, last)])
+        # The head that reads those cross entropies off the two passes' states: one logit a row above zeros.
+        logits = np.zeros((4, VOCAB))
+        logits[range(4), [2, 3, 2, 3]] = np.log((VOCAB - 1) / np.expm1([0.1, 4.0, 1.0, 1.0]))
+        head = variables["params"]["lm_head"]
+        variables["params"]["lm_head"] = {**head, "kernel": jax.tree.map(
+            lambda leaf: jnp.asarray(np.linalg.lstsq(states, logits, rcond=None)[0], leaf.dtype),
+            head["kernel"])}
+        scores = objective.token_scores(variables, batch[TEXT_KEY], train=True, exits=True, refinement=True)
+        exact(np.stack([np.ravel(scores.exits[0][0]), np.ravel(scores.losses)]),
+              np.asarray([[0.1, 4.0], [1.0, 1.0]]),
+              "the passes' losses")
+        _, (drawn, documents, segments), _ = objective._query(variables, objective._text(batch), batch, at)
 
-    best_model = decoder(LOOP)
-    best_obj = LMObjective(best_model, 2, pad_id=0, pass_weights=(0.5, 0.5),
-                           token_weights=ProbabilityWeights(0.05, normalized=True),
-                           refinement=RefinementLoss(0.5, target="best"))
-    best_vars = widened(moved_reads(best_obj.init(jax.random.key(18848)), 15))
-    small_rows = jnp.asarray([[1, 2, 3]], jnp.int32)
-    # Collect pass-0 and pass-1 hidden states from the real looped backbone and solve `lm_head` so pass 0
-    # gets exact token CEs [0.1, 4.0] (normalized 0.304, shared-mix 0.900) and pass 1 gets [1.0, 1.0]
-    # (normalized 1.000, shared-mix 0.845): per-pass normalized ranking picks pass 0, shared-mix picks 1.
-    last_h, sown_exits = best_obj._scored_trunk(best_model).apply(
-        best_vars, small_rows[:, :-1], train=False, mutable=["exits"], method="hidden_states")
-    exit_states = (*best_obj._looped().exit_passes(sown_exits).states, last_h)
-    assert len(exit_states) == 2
-    h_mat = np.concatenate([np.asarray(s[0], np.float64) for s in exit_states], axis=0)
-    vocab_sz = best_model.vocab_size
-    target_logits = np.zeros((4, vocab_sz), np.float64)
-    for row_i, (tok, ce) in enumerate(((2, 0.1), (3, 4.0), (2, 1.0), (3, 1.0))):
-        target_logits[row_i, tok] = np.log((vocab_sz - 1) / (np.exp(ce) - 1.0))
-    solved_w, *_ = np.linalg.lstsq(h_mat, target_logits, rcond=None)
-    best_vars = {**best_vars, "params": {
-        **best_vars["params"],
-        "lm_head": {**best_vars["params"]["lm_head"],
-                    "kernel": jax.tree.map(lambda leaf: jnp.asarray(solved_w, leaf.dtype),
-                                           best_vars["params"]["lm_head"]["kernel"])},
-    }}
-    st = step(1, seed=18848)
-    _, best_aux = best_obj.loss(best_vars, {TEXT_KEY: small_rows}, st)
-    got_ref, _ = reported(best_aux).mean()
-    # Compare against the exact trajectories for `best=[0]` (normalized) vs `best=[1]` (shared mix).
-    scores_b = best_obj.token_scores(best_vars, small_rows, train=True, exits=True, refinement=True)
-    assert scores_b.exits is not None and scores_b.refinement is not None
-    assert_computes_the_oracle(np.asarray(scores_b.exits[0][0]), np.asarray([0.1, 4.0]),
-                               "pass 0 token CEs", roundings=roundings)
-    assert_computes_the_oracle(np.asarray(scores_b.losses[0]), np.asarray([1.0, 1.0]),
-                               "pass 1 token CEs", roundings=roundings)
-    _, drawn_q, _ = best_obj._query(best_vars, best_obj._text({TEXT_KEY: small_rows}),
-                                    {TEXT_KEY: small_rows}, st)
-    q_times, docs_q, segs_q = drawn_q
+        def query(_site, anchor, point, tau):
+            return trunk.apply(variables, anchor, point, tau, inputs, train=True, method="refined")
 
-    def field_fn(_site, anchor, at, tau):
-        return best_obj._scored_trunk(best_model).apply(
-            best_vars, anchor, at, tau, small_rows[:, :-1], train=True, method="refined")
-
-    real_b = jnp.ones((1, 2), bool)
-    ref_pass0 = refinement_terms(field_fn, walks(scores_b.refinement), st, rows=1, documents=docs_q,
-                                 segments=segs_q, real=real_b, query_times=q_times,
-                                 term=best_obj.refinement, model=best_model,
-                                 best=jnp.asarray([0], jnp.int32))[0]
-    ref_pass1 = refinement_terms(field_fn, walks(scores_b.refinement), st, rows=1, documents=docs_q,
-                                 segments=segs_q, real=real_b, query_times=q_times,
-                                 term=best_obj.refinement, model=best_model,
-                                 best=jnp.asarray([1], jnp.int32))[0]
-    assert float(ref_pass1) > 0.0, (ref_pass0, ref_pass1)
-    with pytest.raises(AssertionError):
-        assert_computes_the_oracle(np.asarray(got_ref), np.asarray(ref_pass1),
-                                   "target='best' must not pick pass 1", roundings=roundings)
-    assert_computes_the_oracle(np.asarray(got_ref), np.asarray(ref_pass0),
-                               "target='best' normalized pass selection", roundings=roundings)
+        first, final = (refinement_terms(query, walks(scores.refinement), at, rows=1, documents=documents,
+                                         segments=segments, real=jnp.ones((1, 2), bool), query_times=drawn,
+                                         term=objective.refinement, model=model, best=jnp.asarray([best]))[0]
+                        for best in (0, 1))
+        term = np.asarray(reported(objective.loss(variables, batch, at)[1]).mean()[0])
+        exact(term, np.asarray(first), "the best pass's term")
+        with pytest.raises(AssertionError):
+            exact(term, np.asarray(final), "the last pass's term")
 
 
 @pytest.mark.mesh(devices=2)
@@ -441,18 +430,6 @@ def test_the_term_costs_one_query_of_the_field():
     refined, plain = lm(RefinementLoss(1.0)), lm()
     query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
     assert refined.training_flops(None, batch) == plain.training_flops(None, batch) + query
-
-    from flax import linen as nn
-    from sharded import between_devices
-
-    from dew.batch import FROZEN, freeze, unboxed
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.backbones.loop_gathering import handed_copies
-    from dew.nn.pass_rules import read_scope
-    from dew.nn.protocols import GATHERED_COPY
-    from dew.nn.sharding import placing
-    from dew.training import MeshSpec
 
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
 
@@ -534,9 +511,6 @@ def test_a_numbered_packs_published_generation_reads_as_its_chain_does(tmp_path)
     preset with the generation as its cache: its documents' ids are stamped inside the cached prefix, so the
     generation stands for that prefix and its packing plan for the pack, and the rows name the documents the
     uncached chain's do (a stamp after the cache left the generation refused)."""
-    from dew.data.cache import Cache
-    from dew.data.compile import publish
-
     url = documents_store(tmp_path / "store", 12)
     generation = publish(numbered_chain(url, 8), Cache(str(tmp_path / "cache")), read="indexed")
     cached = TokenFiles(url).pipe(presets.lm, None, seq_len=8, batch=None, pack="first-fit", bins=2,
@@ -577,9 +551,6 @@ def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids()
     the order they come in; a document stamped with none is refused, naming the step that stamps them."""
     import grain.python as pygrain
 
-    from dew.data.packing import numbering, packed_documents
-    from dew.data.pipeline import DOCUMENT_ID, Pack
-
     def piece(value: int, ident: int) -> dict:
         return {"text": np.full(3, value, np.int32), DOCUMENT_ID: ident}
 
@@ -606,13 +577,8 @@ def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
     naming no document, pass the member's namespacing as they are."""
     import grain.python as pygrain
 
-    from dew.data.pipeline import Pipeline, namespaced
-
     rows = [b"\x01raw", {"text": [1, 2]}]
     assert list(namespaced(pygrain.MapDataset.source(rows), (3,))) == rows
-
-    from dew.data import from_grain
-    from dew.data.pipeline import mix
 
     class Decode(pygrain.MapTransform):
         def map(self, raw):
@@ -632,8 +598,6 @@ def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
 def test_two_mixed_corpora_never_name_one_document_alike(tmp_path):
     """Two corpora mixed, each numbering its documents from 0, name them under their keys apart: no id names
     documents of both, and each corpus's documents keep one id each however often read."""
-    from dew.data.pipeline import mix
-
     stores = [documents_store(tmp_path / name, 20) for name in ("a", "b")]
     chain = mix([numbered_chain(url, 8).repeat() for url in stores], weights=[1.0, 1.0])
     rows = named(itertools.islice(compile(chain.batch(2), read="memory", loading=READ).train(DataPartition()),
@@ -651,7 +615,6 @@ def test_a_documents_time_is_drawn_once_by_its_id_and_replayed_from_a_tape():
     """`Step.sample` over documents draws each document's value by its id alone, the same in any row and
     slot, its id's two halves both read (two ids sharing a low half draw apart); a slot of no document
     draws too, and a step reading a tape of the draws takes the tape's."""
-    from dew.objectives.base import Recorder
 
     def uniform(key):
         return jax.random.uniform(key, (), jnp.float32)
@@ -670,10 +633,6 @@ def test_a_documents_time_is_drawn_once_by_its_id_and_replayed_from_a_tape():
 
 
 def masked_diffusion(refinement: RefinementLoss | None):
-    from dew.diffusion.discrete import MDLM
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.objectives.diffusion import MaskedDiffusionObjective
-
     model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
                                  "causal": False, "loop": LOOP})
     return MaskedDiffusionObjective(model, MDLM(mask_id=VOCAB - 1)(), 12, ema_decay=None,
@@ -681,12 +640,6 @@ def masked_diffusion(refinement: RefinementLoss | None):
 
 
 def dit_diffusion(refinement: RefinementLoss | None):
-    from dew.diffusion.presets import Flow
-    from dew.inputs import Field, InputSpec
-    from dew.nn.backbones import SimpleDiT
-    from dew.objectives.diffusion import DiffusionObjective
-    from dew.sampling import Euler
-
     model = SimpleDiT(patch_size=4, emb_features=32, num_layers=2, num_heads=2, mlp_ratio=1, loop=LOOP)
     return DiffusionObjective(model, Flow(), InputSpec(Field("image", (8, 8, 3))), solver=Euler(), steps=2,
                               ema_decay=None, refinement=refinement)
@@ -725,12 +678,6 @@ def test_a_filled_rows_document_carries_no_mass_and_a_model_of_no_walk_is_refuse
     """A masked diffusion batch's filled row (`VALID_ROWS`) weighs its term at nothing, as its ELBO does: the
     term is its real row's alone, whatever the filled row holds. A supervised objective over a model that runs
     no residual-read walk refuses its refinement term, rather than train without it."""
-    from flax import linen as nn
-
-    from dew.batch import VALID_ROWS
-    from dew.inputs import Field, InputSpec
-    from dew.objectives.supervised import Supervised
-
     objective = masked_diffusion(RefinementLoss(1.0))
     variables = moved_reads(objective.init(jax.random.key(0)), 18)
     rows = ids(2, 12, seed=19)
@@ -764,8 +711,6 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
     """A numbered decision window names each row (`row_documents`): a unit of one row by its packer
     document's id, a unit of several by that id and the row's place in it, so the same unit's row has one id
     in whatever window and slot it lands, and two rows of a unit differ."""
-    from dew.decision.rows import row_documents
-
     units = np.array([1, 1, 1, 2, 2, 2, 2, 0])
     inner = np.array([0, 0, 1, 0, 0, 0, 0, 0])
     segments = np.array([1, 1, 2, 3, 3, 3, 3, 0])
@@ -782,12 +727,6 @@ def test_a_decision_windows_rows_take_ids_their_units_give_them_however_packed()
 
 
 def decision_objective(refinement: RefinementLoss | None, *, scored=False, siblings=False):
-    from dew.data.text import ByteTokenizer
-    from dew.decision import DecisionObjective, Specials
-    from dew.decision.head import LabelReadout
-    from dew.decision.layout import Labels, SegmentLayout
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
     head = LabelReadout(features=32, label_ids=(), count=4)
     labels = Labels(names=("A", "B", "C", "D"), variants=("{}",))
     layout = SegmentLayout.state_first_row(max_len=128, labels=labels,
@@ -805,9 +744,6 @@ def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(shar
     its query deferred to the walk's chord or its shortcut's halves, memory lanes beside: none at one pass.
     A hyper-connected decoder's four streams a token are walked, chosen and queried as its tokens (row
     16547)."""
-    from dew.batch import LOOP_PASSES
-    from dew.nn.hyper_connections import HyperConnections
-
     loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
                 rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
     model = decoder(loop)
@@ -835,8 +771,6 @@ def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(shar
 
 @pytest.mark.parametrize("share", [0.25, 0.9])
 def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
-    from dew.objectives.passes import PassWeights, weighed
-
     weights = PassWeights.of({"first": share})
     values = jnp.asarray([2., 11., 17., 31.])
 
@@ -864,9 +798,6 @@ def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
 
 
 def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
-    from dew.nn.pass_rules import MemoryBank
-    from dew.objectives.refinement import refinement_sums, walks
-
     # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
     docs = jnp.asarray(halves(31, 7, 12, 4)[None])
     segments = jnp.arange(1, 5)[None]
@@ -909,13 +840,6 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
 
 
 def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
-    from test_residual_reads import _unet
-
-    from dew.nn.inputs import DenoisingCondition
-    from dew.nn.pass_rules import MemoryBank, bank_point
-    from dew.nn.protocols import REFINEMENT
-    from dew.objectives.refinement import refinement_sums, walks
-
     root = _unet(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3), memory_lanes=2)))
     key = jax.random.key(4)
     images, noise = jax.random.normal(key, (1, 4, 4, 4)), jnp.asarray([0.4])
@@ -945,34 +869,8 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
                                     sum(bank_point(walk.first).size for walk in ends.values()))
 
 
-def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():
-    from contextlib import closing
-
-    from dew.data import Memory, mix
-    from dew.decision import Choice, Example, decisions
-
-    objective = decision_objective(RefinementLoss(0.5))
-    examples = [Example(f"ticket {i}", {"team": Choice("Which?", ["a", "b"])}, {"team": i % 2})
-                for i in range(12)]
-    members = [Memory([{"example": ex} for ex in part]).pipe(decisions)
-               for part in (examples[:6], examples[6:])]
-    chain = mix(members, seed=1).batch(2)
-    data = compile(chain, objective=objective.data(), read="memory", loading=READ, resume="exact")
-    with closing(data.train(DataPartition())) as original, closing(data.train(DataPartition())) as restored:
-        batch = next(original)
-        restored.set_state(original.get_state())
-        np.testing.assert_array_equal(next(restored)[DOCUMENTS_FIELD], next(original)[DOCUMENTS_FIELD])
-    variables = moved_reads(objective.init(jax.random.key(0)), 15)
-    result = reported(objective.loss(variables, batch, step(2))[1])
-    assert float(result.mass) > 0 and np.isfinite(float(result.total))
-
-
 def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
-    from decision_support import decision_rows
-
-    from dew.decision import Choice, Example, GroupedExamples
-
     team = Choice("Which team?", ["billing", "technical", "sales", "legal"])
     a = Example("charged twice", {"team": team}, {"team": 0})
     b = Example("site down", {"team": team}, {"team": 1})
@@ -988,19 +886,12 @@ def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
 @pytest.mark.parametrize("target_mode", ["best", "endpoints"])
 def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass(target_mode):
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
-    draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
-    numerator its own plus the weight times the rows' question-weighted term."""
-    from dew.data import Memory
-    from dew.data.pipeline import mix
-    from dew.decision import Choice
-    from dew.decision.data import ParseExample
-    from dew.nn.protocols import REFINEMENT
-    from dew.objectives.refinement import query_rngs, times, walks
-
+    draws its own time, the same after an exact resume of a mixture read whole or streamed; its rows' terms
+    join the label loss at the questions' mass, the label loss's numerator its own plus the weight times the
+    rows' question-weighted term."""
     questions = {k: Choice("Team?", ["bill", "tech"]).wire() for k in ("team", "route")}
     examples = [{"state": f"ticket {i}", "questions": questions, "answers": {"team": i % 2, "route": 1}}
                 for i in range(16)]
-    from dew.batch import LOOP_PASSES
 
     counted = target_mode == "endpoints"
     refinement = RefinementLoss(0.5, target_passes=None if counted else 3, target=target_mode)
@@ -1008,7 +899,7 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     plain = decision_objective(None, scored=True)
     members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]
-    data = compile(mix(members, seed=3).batch(4), read="streamed", loading=READ,
+    data = compile(mix(members, seed=3).batch(4), read="streamed" if counted else "memory", loading=READ,
                    objective=refined.data(), widths={"slots": {"questions": len(questions), "options": 2}},
                    resume="exact")
     names = []

@@ -836,6 +836,15 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   resume did before.
   `compile(..., resume=)` takes `"relaxed"` where it took `"non-exact"`, and a plan's refusal is a
   `dew.data.plan.PlanChanged` naming what differs (`differs`).
+- `WorkBalance` deals a step's rows one way, by row shard, and its `split` is gone. A data position a balanced
+  read saved before 2026-12-21 names an earlier dealing: an exact resume refuses it by that name
+  (`rules.balance`), a relaxed one keeps the weights and starts the data again.
+- A position saved at the step that ended a phase on the committed-token clock, over phases read per share,
+  states its data plan version, and an exact resume refuses one that states another or none (`version`): read
+  under another version it drew other records. Every other position of phases resumes as before.
+- A step saved by a run that adapts a level under `token_weights` before its record said whether the inner steps
+  weigh their targets is refused as another computation, where a resume read it off the step's inference
+  declaration; a weighted run with no adaptation reads no such declaration.
 
 - Data plan version 19: a plan describes each step by its structure (its class and fields, a callable by
   its own identity, an array by its fingerprint, a mapping in its order) once, in its manifest, its order

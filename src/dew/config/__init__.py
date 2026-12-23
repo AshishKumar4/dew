@@ -64,7 +64,7 @@ from dew.data import records
 from dew.data.compile import fitted
 from dew.data.dataset import Closeable, Loader, Reader
 from dew.data.pipeline import Dataset, ObjectiveData
-from dew.data.plan import PLAN_VERSION, SCHEDULE, PlanOrderChanged, read_by
+from dew.data.plan import PLAN_VERSION, SCHEDULE, PlanChanged, PlanOrderChanged, read_by
 from dew.distributed.placement import MeshSpec
 from dew.interop.weights import AUTO
 from dew.lora import AdapterRecord, LoRA, rewrapped
@@ -998,15 +998,8 @@ class RunConfig:
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
-        outgoing_record = _launched_apart(self.record())
-        if target.exists():
-            from dew.checkpoints._step_records import preserve_legacy_ramp
-            from dew.data.ramp import recorded_ramp_record
-
-            preserve_legacy_ramp(str(path),
-                                 incoming_ramped=recorded_ramp_record(outgoing_record) is not None)
         # Whole or not at all: `load` reads it while a run is resumed.
-        write_atomically(target, json.dumps(outgoing_record, indent=2, sort_keys=True))
+        write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         return str(target)
 
     def record(self) -> dict[str, JSON]:
@@ -1782,31 +1775,7 @@ class RunConfig:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
-                    from dew.checkpoints._step_records import (
-                        StepProvenance,
-                        preserve_legacy_ramp,
-                        preserved_run_directory,
-                    )
-
-                    admitted_extra: tuple[StepProvenance, ...] = ()
-                    if (admitted.step is not None and admitted.step == read.selected.step
-                            and read.selected.custom.get("ramp_stated") is not True):
-                        raw_save = read.selected.custom.get("save")
-                        admitted_extra = (StepProvenance(
-                            run_directory=checkpoints.directory,
-                            step=admitted.step,
-                            save=raw_save if isinstance(raw_save, str) else None,
-                            commit_ns=read.selected.commit_ns,
-                            is_latest=True,
-                            attestation_ns=read.selected.attestation_ns,
-                        ),)
-                    from dew.data.ramp import recorded_ramp_record
-
-                    preserve_legacy_ramp(
-                        checkpoints.directory, extra=admitted_extra,
-                        incoming_ramped=recorded_ramp_record(self.to_dict()) is not None)
-                    with preserved_run_directory(checkpoints.directory):
-                        self.save(checkpoints.directory)
+                    self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
                         tracker_json(summary or {}), steps, packages_installed(),
                         device_kind=jax.devices()[0].device_kind, devices=jax.device_count(),
@@ -1983,13 +1952,29 @@ class RunConfig:
 
                 return cursor(built, step)
             with _routed(record, self.UNSEEDED):
-                return resume_admitted(built, dataset, step)
+                position, differs = resume_admitted(built, dataset, step)
+            self._refuse_unstated_ramp(record, position)
+            return position, differs
 
         # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
         position = agreed("run data", check_data)
         if position is None:
             return Resumed(step, training=training)
         return Resumed(step, *position, training=training)
+
+    def _refuse_unstated_ramp(self, record: Mapping[str, object], position: bytes | None) -> None:
+        """Refuse to read on without a batch ramp from the saved `position` of a run whose `record` trained
+        under one, where the position does not state it (`dew.data.ramp.states_ramp`): it reads as an
+        unramped run's, and the run took other records."""
+        if self.trainer.batch_ramp is not None or position is None:
+            return
+        from dew.data.ramp import states_ramp
+
+        recorded = self._saved_as(record)
+        if recorded is not None and recorded.trainer.batch_ramp is not None and not states_ramp(position):
+            raise PlanChanged(("trainer.batch_ramp",), (
+                "the run to resume trained under trainer.batch_ramp, which its data position was saved too "
+                "early to state; resume it with the ramp its record holds, or train under another name"))
 
     def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
         """The training record of the checkpoint at `step` the run resumes as its admission and its fit's

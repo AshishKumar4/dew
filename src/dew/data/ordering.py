@@ -321,12 +321,6 @@ class Windowed(grain.DatasetIterator[Batch]):
         return self._order.name
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        if "parent" in state:
-            # A streamed balance's position as its own iterator saved it before this cursor (row 17071):
-            # where its parent stood at its window's start, its count and the rows given of it, its next
-            # window's start, count and none given once one is given whole: Grain's state of that place.
-            state = {"parent_window_start_state": state["parent"], "window_index": state["window"],
-                     "pos_in_window": state["given"]}
         self._ended, self._ahead, self._next, self._served = False, [], None, None
         # Grain's own restore: its window filled again from its start (`_fill`), the records it gave passed
         # over; a served one gives on from its position (`WindowOrder.place`).

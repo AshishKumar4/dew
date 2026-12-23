@@ -9,13 +9,14 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import attending, stacked as stack_scanned
-from reference_error import assert_as_exact, widened, with_gradients
+from reference_error import assert_as_exact, with_gradients
 
 from dew.layout import Coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import stack_layers
 from dew.nn.continuum import feedforward_levels
 from dew.nn.mixers import AttentionMixer
+from dew.objectives.lm import ProbabilityWeights
 from dew.objectives.lm.adaptation import ChunkAdaptation
 from dew.objectives.lm.stacking import stacked_scores
 
@@ -62,14 +63,15 @@ def token_losses(logits, targets, *, truth: bool):
 
 
 def chunk_loop(model, variables, tokens, adaptation: ChunkAdaptation, *, truth: bool = False,
-               blocks=None):
+               blocks=None, floor: float | None = None):
     """Section 7.3 read literally, chunk by chunk along each row, a chunk the least window: each chunk's
     tokens read every level at the version its window opened with; the row runs whole again for every
     chunk, its slots past the chunk invalid, each earlier token's blocks at the versions its own chunk read
     (an interceptor applies each block at each version and keeps a token's own); a level's window gradient
     sums its chunks' loss gradients in it, the earlier chunks' versions fixed; at a window's end its level
     steps by its rate times it. A row's `blocks` `[B, S]` (-1 for none), each read whole, put a block's
-    tokens in the chunk its first token is in, every other token in its own. The decoder runs the plain
+    tokens in the chunk its first token is in, every other token in its own. With a `floor`, a chunk's loss
+    weighs each target by its probability, at least `floor`, held still. The decoder runs the plain
     loop (`stack_scanned`), as the interceptor reads each layer's feed-forward by its own module (`layers_N`),
     which a scan runs as one body of its run."""
     with stack_scanned(scanned=False):
@@ -118,7 +120,9 @@ def chunk_loop(model, variables, tokens, adaptation: ChunkAdaptation, *, truth: 
                     logits = logits_at([*history, current], which, row_inputs, row_blocks, which <= index)
                     losses_here = token_losses(logits, row_targets, truth=truth)
                     chunk_losses = jnp.where(which == index, losses_here, 0)
-                    return jnp.sum(chunk_losses), chunk_losses
+                    weights = 1.0 if floor is None else jnp.maximum(
+                        jax.lax.stop_gradient(jnp.exp(-chunk_losses)), floor)
+                    return jnp.sum(weights * chunk_losses), chunk_losses
 
                 (_, chunk_losses), gradient = jax.value_and_grad(chunk_loss, has_aux=True)(dict(levels))
                 partials = jax.tree.map(jnp.add, partials, gradient)
@@ -129,14 +133,16 @@ def chunk_loop(model, variables, tokens, adaptation: ChunkAdaptation, *, truth: 
         return jax.vmap(row)(inputs, targets, blocks)
 
 
-def stacked(adaptation: ChunkAdaptation, model=STACKED, store=None):
+def stacked(adaptation: ChunkAdaptation, model=STACKED, store=None, floor: float | None = None):
     """Dew's arm: the stacked pass's losses (`stacked_scores`) of `model` over a draw's tokens and their
-    blocks where it holds them, every target weighed alike, its variables as `store` holds them."""
+    blocks where it holds them, every target weighed alike or by its probability at a `floor`, its variables
+    as `store` holds them."""
     def losses(variables, tokens, blocks=None):
         inputs, targets = tokens[:, :-1], tokens[:, 1:]
         fields = {} if blocks is None else {"block_groups": blocks}
         _, adapted = stacked_scores(model, variables if store is None else store(variables), inputs, targets,
-                                    jnp.ones(targets.shape), fields, adaptation, predict=False, logits=False)
+                                    jnp.ones(targets.shape), fields, adaptation, predict=False, logits=False,
+                                    probability=None if floor is None else ProbabilityWeights(floor))
         return adapted.losses
     return losses
 
@@ -201,56 +207,3 @@ def test_a_stacked_row_refuses_several_packed_documents():
     with pytest.raises(ValueError):
         stacked_scores(STACKED, variables, inputs, targets, jnp.ones(targets.shape),
                        {"segment_ids": documents}, adaptation, predict=False, logits=False)
-
-
-@attending("xla")
-def test_probability_weighted_stacked_adaptation_matches_explicit_weighted_update():
-    """A probability-weighted language-model objective with stacked `ChunkAdaptation(layers=...)` applies
-    the detached probability weight inside each stacked block's inner chunk update."""
-    from test_chunk_adaptation import assert_probability_weighted_matches_explicit
-
-    from dew.nn.continuum import with_feedforward_levels
-    from dew.objectives.lm import LMObjective
-    from dew.objectives.lm.chunked import ProbabilityWeights, logits_cross_entropy
-
-    window, seq_len, rate = 3, 6, 0.5
-    weighing = ProbabilityWeights(floor=0.1)
-    adaptation = ChunkAdaptation(window=window, rate=rate, layers=(0,))
-    with jax.enable_x64(new_val=True):
-        objective = LMObjective(TRUTH, seq_len, adaptation=adaptation, token_weights=weighing,
-                                ema_decay=None)
-        unweighted = LMObjective(TRUTH, seq_len, adaptation=adaptation, ema_decay=None)
-        raw_vars, full_tokens = draw(2, scale=0.35)
-        variables = widened(raw_vars)
-        tokens = jnp.asarray(full_tokens[:2, :seq_len + 1])
-
-        def explicit_second_window(params):
-            view = TRUTH.stored_view(params)
-            starts = feedforward_levels(view, params, (0,))
-            targets = tokens[:, 1:]
-
-            def row_chunk(level, cache, tok):
-                held = {**with_feedforward_levels(view, params, level), "cache": cache}
-                (_, logits), mutated = TRUTH.apply(
-                    held, tok[None], decode=True, train=False, mutable=["cache"], method="states_and_logits")
-                return logits[0], mutated["cache"]
-
-            def chunk0_loss(batched_levels, caches):
-                logits0, caches0 = jax.vmap(row_chunk)(batched_levels, caches, tokens[:, :window])
-                ce, _, _ = logits_cross_entropy(logits0, targets[:, :window], predict=False)
-                return jnp.sum(weighing.held(ce) * ce), (logits0, caches0)
-
-            cache0 = TRUTH.apply(params, 1, method="init_cache", mutable=["cache"])[1]["cache"]
-            caches = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), cache0)
-            batched = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), starts)
-            (_, (logits0, caches0)), grad0 = jax.value_and_grad(chunk0_loss, has_aux=True)(batched, caches)
-            stepped = jax.tree.map(lambda p, g: p - rate * g, batched, grad0)
-            logits1, _ = jax.vmap(row_chunk)(stepped, caches0, tokens[:, window:seq_len])
-            all_logits = jnp.concatenate([logits0, logits1], axis=1)
-            ce, _, _ = logits_cross_entropy(all_logits, targets, predict=False)
-            return jnp.sum(weighing.held(ce) * ce) / ce.size, logits1
-
-        assert_probability_weighted_matches_explicit(
-            objective, unweighted, variables, tokens, window, explicit_second_window,
-            "probability-weighted stacked adaptation",
-        )
