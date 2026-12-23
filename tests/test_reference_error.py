@@ -759,6 +759,63 @@ def test_a_recorded_site_that_stacks_examples_is_judged_by_its_recorded_examples
                         truth_fn=truth, examples=True)
 
 
+def lopsided_examples(seed):
+    """A draw of 8 examples of 32 values: the first a thousandth the size of its rounding (a row that
+    cancels), the last float64 zero, which holds no sized row; seed 3's every example float64 zero (a draw
+    whose leaf takes no gradient)."""
+    x = np.random.default_rng([19642, seed]).standard_normal((8, 32))
+    x[0] *= 1e-3
+    x[-1] = 0.0
+    if seed == 3:
+        x[:] = 0.0
+    return (x.astype(np.float32),)
+
+
+def lopsided_arm(arm: int):
+    """`lopsided_examples`' arm `arm`: each value plus a rounding of one scale, Dew's five times larger on the
+    cancelling example, the reference's on the next, both exact on a zero one."""
+    @as_given
+    def run(x):
+        rng = np.random.default_rng([arm, int(np.asarray(x).view(np.uint32)[1, 0])])
+        noise = rng.standard_normal(x.shape) * 1e-7
+        noise[0] *= (5.0, 1.0)[arm]
+        noise[1] *= (1.0, 5.0)[arm]
+        noise[~np.asarray(x).any(axis=1)] = 0.0
+        return {"rows": np.asarray(x, np.float64) + noise}
+    return run
+
+
+@as_given
+def lopsided_truth(x):
+    return {"rows": np.asarray(x, np.float64)}
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["live", "recorded"])
+def test_an_example_of_no_sized_row_leaves_its_leafs_other_examples_to_their_paired_rows(recorded):
+    """At a site that stacks examples, an example of float64 zero holds no worst row, nor a draw's every
+    example of float64 zero, live or recorded (`record_case`'s summary), and its leaf's other examples are
+    judged pair by pair as ever (row 19642): Dew five times off on a cancelling example and the reference
+    five times off on another pass, where the maximum of every example's worst row against the
+    reference's, which the zero example once took the whole leaf to, refused them, five against four."""
+    dew, reference, drawn, truth = lopsided_arm(0), lopsided_arm(1), lopsided_examples, lopsided_truth
+    seeds = 8
+    if recorded:
+        from tool_support import load
+
+        def draw(seed):
+            return {"x": lopsided_examples(seed)[0]}
+
+        recording = load("recorded_references").record_case(
+            "lopsided", draw, lambda inputs: (lopsided_arm(1)(**inputs), lopsided_truth(**inputs)),
+            summary=True, examples=True, dew=lambda inputs: lopsided_arm(0)(**inputs))
+        seeds = int(recording["lopsided.seeds"])
+        drawn, reference, truth = indexed_recording(
+            dict(recording), "lopsided", seeds, inputs_of=draw,
+            truth_fn=lambda inputs: {"rows": jnp.asarray(inputs["x"], jnp.float64)})
+        dew = as_given(lambda index, inputs: lopsided_arm(0)(**inputs))
+    assert_as_exact(dew, reference, drawn, "lopsided", seeds=seeds, truth_fn=truth, examples=True)
+
+
 def bits_apart():
     """A product whose last bits alternate from call to call, as a GPU reduction that adds with atomics in
     arrival order does: odd calls exact, even calls an ulp up (its calls counted in a list it closes over)."""
