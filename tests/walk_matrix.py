@@ -1,5 +1,5 @@
 """The channel walks' check-1 matrix (tests/kernel_matrix.py): the recurrence template's walks
-(`templates.recurrence.walks`) on par with their ops' portable math.
+(`templates.recurrence.walks`, RWKV4's) and Rime's diagonal one on par with their ops' portable math.
 
 Its cells run generation.CHOICES' `diagonal_scan` and `wkv4`, each op's kernel named (`generation.chosen`):
 HGRN's diagonal scan (`kernels.diagonal.diagonal_scan`) and RWKV4's WKV (`kernels.rwkv4.wkv4`), over 16-bit or
@@ -28,10 +28,10 @@ CHOICES = frozenset(OPS)
 KERNELS = {choice: frozenset(kernel.name for kernel in op.kernels if not kernel.generic)
            for choice, op in OPS.items()}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the recurrence template's walk."""
+one each is held to: Rime's diagonal walk, the recurrence template's WKV walk."""
 
-KERNEL = "mosaic_gpu"
-"""The kernel each cell holds to the portable math: the recurrence template's walk."""
+KERNEL = {choice: kernel for choice, (kernel,) in KERNELS.items()}
+"""The kernel each op's cells hold to the portable math, its selector's one walk."""
 
 LENGTH = 300
 """A cell's tokens: several spans a row at every generation's facts (`walks.walk`)."""
@@ -64,7 +64,9 @@ def differentiated(fn):
 def token_by_token(x, g, state, starts):
     """HGRN's diagonal recurrence a token at a time, as fla's naive HGRN writes it (fla/ops/hgrn/naive.py):
     each token's state `exp(g_t) h_{t-1} + x_t` its output, the last the final state; a document's first
-    token (`starts`) its own write alone."""
+    token (`starts`) its own write alone; a log decay a group of adjacent channels where `g` is narrower."""
+    g = jnp.repeat(g, x.shape[-1] // g.shape[-1], axis=-1)
+
     def step(h, token):
         x_t, g_t, first = token
         h = jnp.where(first[:, None], x_t, jnp.exp(g_t) * h + x_t)
@@ -142,10 +144,10 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
     named = dict(case)
     with generation.assumed(named["generation"]), generation.routes() as found:
         try:
-            jax.eval_shape(_step(named["op"], KERNEL), *_drawn(named)(0))
+            jax.eval_shape(_step(named["op"], KERNEL[named["op"]]), *_drawn(named)(0))
         except KernelRefused:
             return False
-    return any(route.kernel == KERNEL for route in found)
+    return any(route.kernel == KERNEL[named["op"]] for route in found)
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -172,6 +174,7 @@ def a_channel_walks_training_step_is_on_par(case: tuple[str, ...]) -> None:
     family's (`CHOICES`)."""
     named = dict(zip(AXES["channel_walk"], case, strict=True))
     with generation.routes() as found:
-        assert_as_exact(_step(named["op"], KERNEL), _step(named["op"], "xla"), _drawn(named), "-".join(case),
+        assert_as_exact(_step(named["op"], KERNEL[named["op"]]), _step(named["op"], "xla"), _drawn(named),
+                        "-".join(case),
                         seeds=SEEDS, truth_fn=jax.jit(differentiated(TRUTHS[named["op"]])))
     assert {route.choice for route in found} <= CHOICES
