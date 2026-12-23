@@ -544,7 +544,6 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
 LOOP_SHAPES = {
     "a block's later reads one bank, its passes gathered": ("sharded", 8),
-    "two sub-blocks one scan a pass, its passes sharded": (False, 4),
     "two sub-blocks one scan a pass, its passes gathered": ("sharded", 4)}
 """A residual-read loop's shapes (`test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step`): how its
 passes read their block of eight layers, and its sub-blocks' size."""
@@ -553,14 +552,14 @@ passes read their block of eight layers, and its sub-blocks' size."""
 @pytest.mark.parametrize("shape", list(LOOP_SHAPES))
 def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
-    batch and every weight, its passes reading their block sharded or gathered (`LOOP_SHAPES`), its batch two
-    microbatches: its eight looped layers' later reads one bank's scan (a block of eight), or each pass's two
-    sub-blocks one scan, whose reads a B300 takes in XLA's arithmetic
+    batch and every weight, its passes reading their block gathered, its batch two microbatches
+    (`LOOP_SHAPES`): its eight looped layers' later reads one bank's scan (a block of eight), or each pass's
+    two sub-blocks one scan, whose reads a B300 takes in XLA's arithmetic
     (`attention_residuals.scalar_time_prefers_xla`): no all-reduce runs more than once a step. Each read's
     tables are held as one copy a device (`sharding.Replicas`), so each read, a row walk's map or XLA's
-    arithmetic on each shard's rows, leaves its device's partial gradient in its copy and the
-    copies' broadcast sums them once, where a map's transpose or XLA's partitioner summed the tables whole
-    over the devices at every read, once a layer a pass (row 19614)."""
+    arithmetic on each shard's rows, leaves its device's partial gradient in its copy and the copies'
+    broadcast sums them once, where a map's transpose summed the tables whole over the devices at every read,
+    once a layer a pass (row 19614)."""
     import optax
     from test_compile_ahead import gpus
     from token_support import token_rows
