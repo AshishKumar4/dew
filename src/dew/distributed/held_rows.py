@@ -27,8 +27,7 @@ from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew.batch import unboxed
-from dew.collective import collective_host
-from dew.distributed.regions import Region, held_where_placed, host_read, joined, regions
+from dew.distributed.regions import Region, held_where_placed, host_read, joined, on_every_host, regions
 from dew.nn.kernels.options import program
 from dew.nn.sharding import boxed_axes, parameter_path, spec_partitions
 
@@ -247,17 +246,14 @@ def _parts(leaf, sharding, shape: tuple[int, ...]) -> dict[Region, jax.Array | n
     """The parts `leaf` is read from for its shards of `shape` placed by `sharding` (`padded_leaf`), each by
     its region: an array's distinct shards on this process's devices where every process's hold all its
     shards read (`held_where_placed`); one gathered to every process's host first otherwise
-    (`collective_host`, every process calling it, as each reads the leaf in the same order); a host array
+    (`on_every_host`, every process calling it, as each reads the leaf in the same order); a host array
     whole."""
     whole = tuple((0, extent) for extent in np.shape(leaf))
     if not isinstance(leaf, jax.Array):
         return {whole: np.asarray(leaf)}
     if not (leaf.is_fully_addressable or held_where_placed(leaf.sharding, leaf.shape, sharding, shape)):
-        mesh = leaf.sharding.mesh if isinstance(leaf.sharding, NamedSharding) else None
-        assert isinstance(mesh, jax.sharding.Mesh), "an array over several processes is placed on a mesh"
-        with jax.set_mesh(mesh):
-            (gathered,) = collective_host([leaf], phase="a table read whole")
-        return {whole: np.asarray(gathered)}
+        (gathered,) = on_every_host([leaf], phase="a table read whole")
+        return {whole: gathered}
     lies = regions(leaf.sharding, leaf.shape)
     parts: dict[Region, jax.Array | np.ndarray] = {}
     for shard in leaf.addressable_shards:

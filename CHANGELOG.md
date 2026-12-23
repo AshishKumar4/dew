@@ -7,6 +7,19 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Over a paged cache a server's steps run as many rows as are busy, the least power of two that holds them,
+  where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
+  ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter
+  reach does.
+- A prompt whose admitting step is not compiled yet waits in its slot while that step compiles behind, and the
+  rows beside it draw on. They waited out the compile.
+- `Server.draft_price` times the server's own steps, and asks for an idle server. It read XLA's cost analysis,
+  which counts none of the work inside a GPU kernel's call; `telemetry.instrumentation.roofline`, which the
+  training planner prices its plans by, now adds what each kernel states of its FLOPs and bytes.
+- `Loop.share_selection`, off by default, has a looped block's QSA layers choose the keys their queries read
+  on the first pass alone; each later pass reads that choice over keys and values of its own and runs no
+  indexer. It approximates the loop that chooses on every pass, and computes the same where no query sees more
+  keys than its layer's budget.
 - Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
   each candidate where it held the whole vocabulary's, on a mesh that splits the vocabulary too; a rejected
   candidate is replaced by a draw that changes the target's own scores at those tokens alone. The law of the

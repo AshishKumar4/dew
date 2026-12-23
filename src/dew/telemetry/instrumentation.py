@@ -777,20 +777,50 @@ def _library_flops(call: _Call, instruction: _Instruction,
     return None
 
 
-def _stated_flops(config: str, kind: str) -> float | None:
-    """The FLOPs a Pallas kernel's call of `kind` states in its backend config as stored, None where it states
-    none: Mosaic TPU's JSON (`custom_call_config`'s `cost_estimate`), or a GPU kind's attribute dictionary
-    as XLA prints it, read as the lowered call's (`lowered.stated_flops`)."""
+def _stated_cost(config: str, kind: str) -> Mapping[str, float]:
+    """The cost a Pallas kernel's call of `kind` states in its backend config as stored, by its
+    `pl.CostEstimate`'s fields, empty where it states none: Mosaic TPU's JSON (`custom_call_config`'s
+    `cost_estimate`), or a GPU kind's attribute dictionary as XLA prints it, read as the lowered call's
+    (`lowered.stated_cost`)."""
     if kind == 'mosaic_tpu':
-        flops = json.loads(config)['custom_call_config'].get('cost_estimate', {}).get('flops')
-    else:
-        from jax.extend.mlir import ir
+        return json.loads(config)['custom_call_config'].get('cost_estimate', {})
+    from jax.extend.mlir import ir
 
-        from dew.nn.kernels import lowered
+    from dew.nn.kernels import lowered
 
-        with ir.Context():
-            flops = lowered.stated_flops(ir.DictAttr(ir.Attribute.parse(config)))
+    with ir.Context():
+        return lowered.stated_cost(ir.DictAttr(ir.Attribute.parse(config)))
+
+
+def _stated_flops(config: str, kind: str) -> float | None:
+    """The FLOPs a Pallas kernel's call of `kind` states (`_stated_cost`), None where it states none."""
+    flops = _stated_cost(config, kind).get('flops')
     return None if flops is None else float(flops)
+
+
+def _launched(module: hlo.NativeModule) -> tuple[float, float]:
+    """The FLOPs `module` runs in its custom calls, whose work XLA's cost analysis cannot see and counts as -1
+    each, and the bytes its Pallas kernels state they move: each call's as Dew's FLOP count sizes it
+    (`_instruction_flops`; none where nothing sizes it). Counted as that analysis counts the instructions
+    beside them, so the two add: a loop's body once, whatever its trips, and a conditional's costliest
+    branch."""
+    computations, entry = _read(hlo.walk(module), described=False)
+
+    @functools.cache
+    def counted(name: str) -> tuple[float, float]:
+        flops = moved = 0.0
+        for each in computations[name].instructions.values():
+            if each.op == 'custom-call':
+                flops += 1.0 + (_hardware(_instruction_flops(each, computations[name].shapes)) or 0.0)
+                if (kind := custom_call_kind(each.target)) in PALLAS:
+                    moved += 1.0 + float(_stated_cost(each.config, kind).get('bytes_accessed', 0.0))
+            if within := [counted(called) for called in each.called if called in computations]:
+                taken = max if each.op == 'conditional' else sum
+                flops, moved = (held + taken(costs) for held, costs in zip(
+                    (flops, moved), zip(*within, strict=True), strict=True))
+        return flops, moved
+
+    return (0.0, 0.0) if entry is None else counted(entry)
 
 
 def sizes(kind: str | None, stated: float | None) -> bool:
@@ -1475,7 +1505,8 @@ def model_flops_utilization(
 def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0) -> float | None:
     """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
     and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
-    partitions it: `share` of each, the device's share of its rows. A device reading weights gathered whole
+    partitions it, and its custom calls, a GPU's kernels among them, by what they state (`_launched`):
+    `share` of each, the device's share of its rows. A device reading weights gathered whole
     reads more of them than its share, which their gather, priced apart over a slower link, outweighs. Read
     by this process's CPU client, which needs no device of
     `program`'s target (a compile-only GPU's backend counts none) and counts every target's program alike by
@@ -1491,8 +1522,11 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.
         return None
     # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
     bindings = importlib.import_module("jaxlib._jax")
-    counted = bindings.hlo_module_cost_analysis(client, module.as_hlo_module())
+    lowered = module.as_hlo_module()
+    counted = bindings.hlo_module_cost_analysis(client, lowered)
     if not counted:
         return None
-    flops, moved = float(counted.get("flops", 0.0)), float(counted.get("bytes accessed", 0.0))
+    launched, read = _launched(lowered)
+    flops = float(counted.get("flops", 0.0)) + launched
+    moved = float(counted.get("bytes accessed", 0.0)) + read
     return share * max(flops / peak, moved / rate)

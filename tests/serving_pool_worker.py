@@ -14,8 +14,9 @@ from dew.training import TrainerAdvanced
 
 
 def mode_served_refusals(args) -> dict:
-    """Refuse a single-process engine, then score together. Exercise both a full stop and a
-    continuation into a smaller bucket with the schema read as context."""
+    """Refuse a single-process engine, then score together, before and after refusing to reload weights the
+    first process alone holds. Exercise both a full stop and a continuation into a smaller bucket with the
+    schema read as context."""
     from dataclasses import replace
 
     import jax
@@ -61,6 +62,15 @@ def mode_served_refusals(args) -> dict:
         except ValueError as error:
             scoring = str(error)
     score(server, "refund", 1, 1)
+    alone = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    try:
+        server.reload(server._served[0], jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, alone, lambda part: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype),
+            server.variables))
+        refused = False
+    except (ValueError, RuntimeError):  # The process that holds none's own, and its peer's of it.
+        refused = True
+    score(server, "refund", 1, 1)
     task, context, counts = server_for("context", 1.0)
     score(context, "refund " * 128, 3, STEPS)
     assert list(counts.widths.values()) == [{jax.device_count(): STEPS - 1}]
@@ -101,7 +111,7 @@ def mode_served_refusals(args) -> dict:
     [share] = admitted_shares(mesh, [lambda: (project(request),)])
     assert share is not None and share >= 1
     assert project.keeps()
-    return {"scoring": scoring, "compiled": compiled.count}
+    return {"scoring": scoring, "compiled": compiled.count, "refused": refused}
 
 
 def served_run(records: list) -> tuple:
