@@ -2,7 +2,6 @@
 and exchange weights/cotangents through shared memory."""
 
 import functools
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -40,7 +39,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     scopes_products,
     streamed_statistics_order,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import dq_strip_width
+from dew.nn.kernels.templates.attention_mosaic_registers import coop_geometry
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     _Backward,
     _parts_dq,
@@ -52,30 +51,15 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 )
 
 
-class CoopGeometry(NamedTuple):
-    """A shared-keys program's (`_coop_launch`) channel plan (`coop_geometry`): each consumer's `columns`
-    share of the head, whose dK and dV it adds whole, and the `dq_chunk` strip of that share each of its dQ
-    adds takes whole (`dq_strip_width`)."""
-
-    columns: int
-    dq_chunk: int
-
-
-def coop_geometry(family: mosaic.Family, consumers: int, width: int, dtype) -> CoopGeometry:
-    """The one channel plan of a shared-keys program that its launch's adds, scratch and staging
-    (`_coop_launch`, `coop_products`, `coop_staging`) and its rotary admission (`coop_dq_spans`,
-    `attention_mosaic_scores.backward_rotary_ownership`) read."""
-    columns = width // consumers
-    return CoopGeometry(columns, dq_strip_width(family, columns, dtype))
-
-
-def coop_products(family: mosaic.Family, config: BackwardTiles, columns: int) -> tuple | None:
+def coop_products(family: mosaic.Family, config: BackwardTiles, width: int, dtype) -> tuple | None:
     """Product scratch tuple for `_coop_launch` on consumer-issued scoped-product families (`tcgen05.chunks`),
     else None: each consumer holds two concurrent `(block_q, block_k / consumers)` score tiles (`S`, `dP`) in
     `together`, persistent `(block_k, columns)` `dK`/`dV` accumulators in `sums`, and one fresh
-    `(block_q, columns)` `dQ` accumulator in `tmem`, `columns` a consumer's share (`coop_geometry`)."""
+    `(block_q, columns)` `dQ` accumulator in `tmem`, `columns` a consumer's share of the head's `width`
+    (`coop_geometry`)."""
     if not scopes_products(family) or family.places_on_role:
         return None
+    columns = coop_geometry(family, config.consumers, width, dtype).columns
     keys = config.block_k // config.consumers
     return (config.consumers, (columns,), (), (), (columns, columns), (keys, keys))
 
@@ -381,7 +365,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
 
     stages = min(program.tiles.stages, q_steps)
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
-    products = coop_products(family, program.tiles, columns)
+    products = coop_products(family, program.tiles, width, query.dtype)
     tmem = family.product_columns(products) if products is not None else 0
     stats_streamed, out_buffers, (scoped, rings) = coop_staging(
         family, program.tiles, width, query.dtype, stages, reduced=reduced, products=products)
