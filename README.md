@@ -100,7 +100,6 @@ def train():
         num_layers=4,
         num_heads=4,
         dtype=jnp.bfloat16,
-        attention_impl="auto",
     )
     objective = DiffusionObjective(
         model,
@@ -214,7 +213,7 @@ In code, you build a model from its class (`from dew.nn.backbones import SimpleD
 
 DPO and GRPO train with the same `Trainer` as pretraining. `dew.rl` has PPO's advantage estimators and loss terms as separate functions, so you can build your own policy loop from them.
 
-`attention_impl` selects the attention kernel. `AttentionImpl` in [`dew/nn/attention.py`](https://github.com/AshishKumar4/dew/blob/main/src/dew/nn/attention.py) names every kernel and states the order in which `"auto"`, the default, picks one each time it traces an attention call.
+Dew picks the attention kernel for each call it traces, in the order `AttentionImpl` states in [`dew/nn/attention.py`](https://github.com/AshishKumar4/dew/blob/main/src/dew/nn/attention.py). You can [name one yourself](#kernels-and-the-algebra-engine).
 
 The kernel never changes the parameter tree, so a checkpoint trained with one kernel loads with any other.
 
@@ -240,7 +239,7 @@ Rime also compiles kernels of its own. On an NVIDIA GPU under Linux x86-64, the 
 
 Every rewrite and kernel passes one accuracy gate: its RMS error from a float64 reference stays within 1.5 times the reference implementation's ([testing](https://github.com/AshishKumar4/dew/blob/main/docs/design/testing.md#numerical-accuracy)).
 
-To choose a kernel yourself, name it for a block of code:
+To choose a kernel yourself, name it for a block of code, or for a whole run with `--diagnostics.kernels.attention xla`:
 
 ```python
 import dew.kernels
@@ -1340,7 +1339,7 @@ for text in result.text:
 
 The task includes the checkpoint's processor, so it accepts strings and `result.text` holds the decoded continuations. The second positional argument is the token budget; if the checkpoint's `generation_config.json` declares one, that is the default. `n=4` draws four continuations per prompt. The prompts above go straight to the tokenizer. To apply the checkpoint's chat template, call `task.processor.chat(messages)` and pass the `ModelInputs` it returns to the same call.
 
-E2B wraps a multimodal model, and the task also accepts `images=` when the checkpoint declares a vision tower. The `dtype` here sets the compute dtype, not how weights are stored: each parameter keeps the dtype the checkpoint stores it in, and `param_dtype=` changes that ([`dew.pipeline`'s parameters](https://github.com/AshishKumar4/dew/blob/main/src/dew/inference/pipeline.py)). When you choose a GPU, count the KV cache and the loading buffers beside the weights.
+E2B wraps a multimodal model, and the task also accepts `images=` when the checkpoint declares a vision tower. The `dtype` here sets the compute dtype, not how weights are stored: each parameter keeps the dtype the checkpoint stores it in, and `param_dtype=` changes that ([`dew.pipeline`'s parameters](https://github.com/AshishKumar4/dew/blob/main/src/dew/inference/loading.py)). When you choose a GPU, count the KV cache and the loading buffers beside the weights.
 
 ### Generating text with a large decoder on a TPU slice
 
