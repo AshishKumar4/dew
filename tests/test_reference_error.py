@@ -789,7 +789,8 @@ def lopsided_examples(seed):
 
 def lopsided_arm(arm: int):
     """`lopsided_examples`' arm `arm`: each value plus a rounding of one scale, Dew's five times larger on the
-    cancelling example, the reference's on the next, both exact on a zero one."""
+    cancelling example, the reference's on the next, both exact on a zero one; and an empty leaf, a one-tap
+    conv's cache `[B, 0, C]`, which holds no row."""
     @as_given
     def run(x):
         rng = np.random.default_rng([arm, int(np.asarray(x).view(np.uint32)[1, 0])])
@@ -797,22 +798,23 @@ def lopsided_arm(arm: int):
         noise[0] *= (5.0, 1.0)[arm]
         noise[1] *= (1.0, 5.0)[arm]
         noise[~np.asarray(x).any(axis=1)] = 0.0
-        return {"rows": np.asarray(x, np.float64) + noise}
+        return {"rows": np.asarray(x, np.float64) + noise, "cache": np.zeros((len(x), 0, 4))}
     return run
 
 
 @as_given
 def lopsided_truth(x):
-    return {"rows": np.asarray(x, np.float64)}
+    return {"rows": np.asarray(x, np.float64), "cache": np.zeros((len(x), 0, 4))}
 
 
 @pytest.mark.parametrize("recorded", [False, True], ids=["live", "recorded"])
 def test_an_example_of_no_sized_row_leaves_its_leafs_other_examples_to_their_paired_rows(recorded):
     """At a site that stacks examples, an example of float64 zero holds no worst row, nor a draw's every
-    example of float64 zero, live or recorded (`record_case`'s summary), and its leaf's other examples are
-    judged pair by pair as ever (row 19642): Dew five times off on a cancelling example and the reference
-    five times off on another pass, where the maximum of every example's worst row against the
-    reference's, which the zero example once took the whole leaf to, refused them, five against four."""
+    example of float64 zero, nor an empty leaf's (row 19655), live or recorded (`record_case`'s summary), and
+    its leaf's other examples are judged pair by pair as ever (row 19642): Dew five times off on a
+    cancelling example and the reference five times off on another pass, where the maximum of every
+    example's worst row against the reference's, which the zero example once took the whole leaf to,
+    refused them, five against four."""
     dew, reference, drawn, truth = lopsided_arm(0), lopsided_arm(1), lopsided_examples, lopsided_truth
     seeds = 8
     if recorded:
@@ -827,7 +829,7 @@ def test_an_example_of_no_sized_row_leaves_its_leafs_other_examples_to_their_pai
         seeds = int(recording["lopsided.seeds"])
         drawn, reference, truth = indexed_recording(
             dict(recording), "lopsided", seeds, inputs_of=draw,
-            truth_fn=lambda inputs: {"rows": jnp.asarray(inputs["x"], jnp.float64)})
+            truth_fn=lambda inputs: lopsided_truth(**inputs))
         dew = as_given(lambda index, inputs: lopsided_arm(0)(**inputs))
     assert_as_exact(dew, reference, drawn, "lopsided", seeds=seeds, truth_fn=truth, examples=True)
 
