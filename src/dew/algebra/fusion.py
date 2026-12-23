@@ -101,14 +101,14 @@ class Region(NamedTuple):
 
 
 def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
-                  settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
+                  settled: frozenset[jcore.Var] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
     from dew.algebra import hooked, leaves, recognize, region_names, statistics, xla_dots
     from dew.nn.kernels import launches
 
-    settled = shards.settled_vars(jaxpr, settled)
+    settled = shards.settled_vars(jaxpr) if settled is None else settled
     mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         index = Index(jaxpr) if mapped else None
@@ -164,7 +164,7 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None,
-                    settled: frozenset[jcore.Var] = frozenset()) -> jcore.Jaxpr:
+                    settled: frozenset[jcore.Var] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each bound launch and each Algebra span a product region the pass takes reaches across
     opened in place (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`),
     which would leave its span declaring its statement no more; `jaxpr` itself where it holds neither a
@@ -173,7 +173,8 @@ def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | No
 
     if not recognize.binds_any(jaxpr, (*PRODUCTS, derivative_kinds.marked_call_p)):
         return jaxpr
-    return _opened_where_fused(jaxpr, choice_context(_base), shards.settled_vars(jaxpr, settled))
+    known = shards.settled_vars(jaxpr) if settled is None else settled
+    return _opened_where_fused(jaxpr, choice_context(_base), known)
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
@@ -200,7 +201,8 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable],
     trial, owned = _canonical(*_opened(jaxpr, meanings), launches)
     if not any(product_form(equation) for equation in trial.eqns):
         return jaxpr
-    settled = shards.settled_vars(trial, settled)
+    if settled:
+        settled = shards.settled_vars(trial, settled)
     index = Index(trial)
     products, _ = eligible(index, _base=base)
     opened = set().union(*owned.values())
@@ -706,19 +708,14 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
-    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
-    Layer planning uses the same claims for its report rather than recognizing those calls twice."""
-    front = _front(index, choice_context(_base))
-    return tuple(_outside(index, {place for region in front for place in region.places})), front
-
-
-def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
-    """The attention and recurrence regions `recognize` writes as Dew's calls in `index`'s body, weighed
-    before its product regions (`fused_program`)."""
+    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others: the
+    regions `recognize` writes as Dew's calls, weighed before the products. Layer planning uses the same
+    claims for its report rather than recognizing those calls twice."""
     from dew.algebra import recognize
 
-    families = (*recognize.ATTENTION, *recognize.RECURRENCES)
-    return recognize.recognized(index.jaxpr, index, families, _base=base)
+    front = recognize.recognized(index.jaxpr, index, (*recognize.ATTENTION, *recognize.RECURRENCES),
+                                 _base=choice_context(_base))
+    return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
 def _outside(index: Index, held: set[int]) -> Iterator[Region]:
