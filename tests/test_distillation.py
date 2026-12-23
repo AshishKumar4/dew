@@ -25,7 +25,14 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, equations, widened
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    assert_rows_near,
+    equations,
+    widened,
+)
 
 from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
@@ -1785,8 +1792,7 @@ def _check_mixed_depth_validation(s_loop, s_prim, t_loop, v_loop, batch, mesh1, 
     np.testing.assert_array_equal(
         np.asarray(mixed_with_ppl["val/pass_2/loss"], np.float32), mixed_k2_val)
     for key in want_keys - {key for key in want_keys if key.endswith("loss")}:
-        np.testing.assert_allclose(np.asarray(mixed_with_ppl[key], np.float32),
-                                   np.asarray(alone[key], np.float32), rtol=2 ** -20, err_msg=key)
+        assert_rows_near(np.atleast_1d(mixed_with_ppl[key]), np.atleast_1d(alone[key]), key, scaled=2 ** -20)
     student = LMObjective(s_loop.model, SEQ, loss_role=Role.ASSISTANT, head_tile=(4, VOCAB), ema_decay=None,
                           val_passes=(1, 2, 4), val_primary_pass=2)
     traced: list[object] = []
