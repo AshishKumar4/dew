@@ -82,6 +82,7 @@ from dew.sampling import decoding
 from dew.sampling.decoding import LogitsTransform, StepState
 from dew.sampling.guided import Grammar
 from dew.sampling.strategies import (
+    HELD,
     DecodeOps,
     DecoderState,
     Speculative,
@@ -1576,8 +1577,8 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
     what it does once its rows are that long (`Programs.seconds`), over whatever keys lie there. A paged row's
     table names its group's `pages` (0 for a dense cache) in turn up to there and the null page past it
     (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows that draft by price
-    draft `tokens` tokens, all a step so wide feeds, in each of its blocks: one after drafts that kept none,
-    the whole block after drafts that kept all, more of them than a block's outcome moves (`_learned`)."""
+    draft `tokens` tokens, all a step so wide feeds, in each of its blocks, whatever the price they are timed
+    to find (`HELD`; row 19706: the second block of a step drafted what the plan's own price paid for)."""
     state = joined(resident, carried)
     capacity, decoder = state.tokens.shape[1] // 2, state.decoder
     columns = [leaf.shape[-1] for path, leaf in jax.tree_util.tree_leaves_with_path(decoder.cache)
@@ -1600,7 +1601,7 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
         positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
         pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
         acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
-            jnp.asarray([1e30 * (tokens > 1), 1e30, tokens], decoder.acceptance.dtype),
+            jnp.asarray([0, HELD, tokens], decoder.acceptance.dtype),
             decoder.acceptance.shape))
     return split_donated(dataclasses.replace(
         state, decoder=decoder, step=jnp.ones_like(state.step), budget=jnp.full_like(state.budget, capacity),

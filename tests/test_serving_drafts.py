@@ -310,9 +310,10 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     """A row that kept every candidate drafts its whole block at a price below a token's worth, one that kept
     none feeds its first token alone, and a free draft is always worth its block; and a server that times
     its steps prices a further token at its share of a step's time, its rows drawing over a full cache as they
-    are timed, each drafting as many tokens as the step is wide, and writing none of the pages a prompt left,
-    refuses to while a request runs or once released, and draws as before; a step whose device checks fail
-    raises (row 19654: both steps' rows drafted a fresh row's two, and the failed check went unread)."""
+    are timed, each drafting as many tokens as the step is wide in every block of it (row 19706), and writing
+    none of the pages a prompt left, refuses to while a request runs or once released, and draws as before; a
+    step whose device checks fail raises (row 19654: both steps' rows drafted a fresh row's two, and the
+    failed check went unread)."""
     from jax.experimental import checkify
 
     from dew.inference.serving_kernel import joined
@@ -334,18 +335,27 @@ def test_a_draft_pays_deeper_the_more_of_it_is_kept_and_the_less_a_token_costs()
     for prompt in prompts:
         served(server, [(prompt, 2)])
     kept, hits = [(prompts[1], 16)], server.prefix_hits
-    ran, depths = server.programs.run, {}
 
-    def watched(call, variables, resident, carried):
-        depths[call.placement.width or 3] = joined(resident, carried).decoder.acceptance[:, 2].tolist()
-        return ran(call, variables, resident, carried)
+    def timed_depths(server) -> dict[int, list]:
+        """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
+        ran, depths = server.programs.run, {}
 
-    server.programs.run = watched
-    server.draft_price()
-    server.programs.run = ran
-    assert depths == {1: [1, 1], 3: [3, 3]}
-    # Two blocks a step, the second as deep as the first.
-    assert Server.from_task(lone, slots=1, capacity=64, decode_steps=2).draft_price() >= 0
+        def watched(call, variables, resident, carried):
+            first = np.array(joined(resident, carried).decoder.acceptance)[None]
+            failed, (*state, draws) = ran(call, variables, resident, carried)
+            blocks = np.concatenate([first, np.asarray(draws.acceptance)[:-1]])
+            depths[call.placement.width or 3] = blocks[..., 2].tolist()
+            return failed, (*state, draws)
+
+        server.programs.run = watched
+        server.draft_price()
+        server.programs.run = ran
+        return depths
+
+    assert timed_depths(server) == {1: [[1, 1]], 3: [[3, 3]]}
+    # Two blocks a step, the second as deep as the first, at a price that pays for no draft.
+    costly = Server.from_task(drafting("depths", price=1.2), slots=1, capacity=64, decode_steps=2)
+    assert timed_depths(costly) == {1: [[1], [1]], 3: [[3], [3]]}
     cache = joined(server._resident, server._carried).decoder.cache
     # Each row's furthest: a prediction depth's cache holds a token fewer.
     reached = np.max([np.reshape(leaf, (-1, 2)).max(0) for path, leaf in
