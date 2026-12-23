@@ -804,27 +804,28 @@ def cooled_refusal(fail: bool) -> dict:
     where this share, if it `fail`s, opens once and then fails (row 19842)."""
     from affine_run import FEATURES, Regression
 
+    from dew.data import Memory
+    from dew.data.compile import compile
+    from dew.data.pipeline import Pipeline
     from dew.training import Cooldowns
 
+    x = np.repeat(np.arange(64, dtype=np.float32)[:, None], FEATURES, axis=1)
+    records = Memory({"x": x, "y": 2 * x[:, :2]})
+    compiled = compile(Pipeline(records).shuffle(0).repeat().batch(BATCH),
+                       validation=Pipeline(records).batch(BATCH), seed=0, loading=Loading(workers=0))
     opens = [0]
-
-    def rows(ends: int | None):
-        while ends is None or ends > 0:
-            x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
-            yield {"x": x, "y": 2 * x[:, :2]}
-            ends = None if ends is None else ends - 1
 
     def opened(partition):
         opens[0] += 1
         if fail and opens[0] > 1:
             raise ValueError("this process's share cannot open again")
-        return rows(None)
+        return compiled.train(partition)
 
     trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
                       key=jax.random.key(0), mesh=MeshSpec())
     try:
-        data = Loader(opened, lambda partition: rows(2), batch=BATCH, records=None)
-        trainer.fit(data, steps=3, log_every=1, cooldowns=Cooldowns(at=(1,), length=1))
+        trainer.fit(dataclasses.replace(compiled, train=opened), steps=3, log_every=1, eval_every=100,
+                    cooldowns=Cooldowns(at=(1,), length=1))
         return {"refused": None}
     except (ValueError, RuntimeError) as error:
         return {"refused": refusal(error)}
