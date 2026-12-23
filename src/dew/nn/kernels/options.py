@@ -603,6 +603,12 @@ def collecting() -> Iterator[_Collection]:
         yield collected
 
 
+def collected() -> bool:
+    """Whether a program called through Dew's compile point answers with its results' shapes, running nothing
+    (`collecting`): what a caller reading a program's results on the host reads none of then."""
+    return _COLLECTED.get() is not None
+
+
 _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.stages.Lowered]]] | None] = (
     _cache.untraced(contextvars.ContextVar("dew_lowering_programs", default=None)))
 

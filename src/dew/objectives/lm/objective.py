@@ -89,6 +89,7 @@ from dew.nn.cross_attention import crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, pad_token_rows, rotate_rows
 from dew.nn.inspection import INDEXER_COLLECTION, current_positions, watched_positions
+from dew.nn.kernels.options import collected
 from dew.nn.mla import INDEXER
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
@@ -1674,9 +1675,13 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens
 
         def generate(prepared: tuple[TextGeneration, ModelInputs, int]
-                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
             policy, prompt, max_new_tokens = prepared
-            tokens = np.asarray(policy(prompt, max_new_tokens, key=step.key).host().tokens)
+            generated = policy(prompt, max_new_tokens, key=step.key)
+            if collected():
+                # Its programs compiled ahead of the evaluation that draws it (`collecting`), nothing drawn.
+                return None
+            tokens = np.asarray(generated.host().tokens)
             ids = np.asarray(prompt.tokens)
             asked = real_slots(prompt.token_fields, ids.shape, xp=np)
             # The prompt's padding is no text; every drawn column is shown, as it was drawn.

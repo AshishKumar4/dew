@@ -311,18 +311,18 @@ def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
 
 def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
     """Return `inputs` left-padded to `width` slots, with the filler marked invalid, laid out again
-    (`ModelInputs.laid`)."""
+    (`ModelInputs.laid`): on the host, as a request's rows are prepared before they are placed, so padding
+    one runs no program on the devices (a preview's, compiled ahead with its run, `options.collecting`)."""
     extra = width - inputs.tokens.shape[1]
     if extra < 1:
         return inputs
     valid = token_validity(inputs.token_fields)
-    if valid is None:
-        valid = jnp.ones(inputs.tokens.shape, bool)
+    valid = np.ones(inputs.tokens.shape, bool) if valid is None else np.asarray(valid)
     positions = token_positions(inputs.token_fields)
     left = ((0, 0), (extra, 0))
-    fields = {VALIDITY_FIELD: jnp.pad(valid, left),
-              **({} if positions is None else {POSITIONS_FIELD: jnp.pad(positions, left)})}
-    return replace(inputs, tokens=jnp.pad(inputs.tokens, left), token_fields=fields).laid()
+    fields = {VALIDITY_FIELD: np.pad(valid, left),
+              **({} if positions is None else {POSITIONS_FIELD: np.pad(np.asarray(positions), left)})}
+    return replace(inputs, tokens=np.pad(np.asarray(inputs.tokens), left), token_fields=fields).laid()
 
 
 @functools.cache
@@ -351,6 +351,17 @@ def merge_sized(model: nn.Module, capacity: int) -> nn.Module:
 
 
 def _requested(generated: Generation, budget: int, padding: int) -> Generation:
+    """`_cut` of `generated` to `budget` tokens past its first `padding` slots, through a program of Dew's,
+    which a run compiles ahead with the generation it cuts (`options.collecting`); `generated` itself where
+    neither cuts."""
+    if not padding and generated.behavior_log_probs.shape[1] == budget:
+        return generated
+    from dew.nn.kernels.options import program
+
+    return program(_cut, static_argnames=("budget", "padding"))(generated, budget=budget, padding=padding)
+
+
+def _cut(generated: Generation, budget: int, padding: int) -> Generation:
     """Return `generated` cut back to the shapes the caller asked for.
 
     A bucket pads the prompt on the left and scans past the budget, so the
@@ -360,8 +371,6 @@ def _requested(generated: Generation, budget: int, padding: int) -> Generation:
     which is what the unbucketed scan reports for it.
     """
     trips = generated.behavior_log_probs.shape[1]
-    if not padding and trips == budget:
-        return generated
     lengths = generated.lengths
     return replace(generated,
                    tokens=generated.tokens[:, padding:generated.tokens.shape[1] - trips + budget],

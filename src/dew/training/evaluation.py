@@ -735,21 +735,29 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
                  kept: bool = False, admitted: list[Batch] | None = None,
-                 microbatch: int | None = None) -> None:
+                 microbatch: int | None = None, preview: bool = False) -> None:
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass: each
     a training microbatch at a time (`microbatch`, `_Microbatches`), its admitted shapes cut alike
-    (`_microbatch_shapes`). Episodic and host-read objectives run only when their inputs are available."""
+    (`_microbatch_shapes`); with `preview`, the programs the first batch's preview runs (a text preview's
+    sampling, `Objective.preview` run over the shapes, `collecting`), as the first evaluation calls it beside
+    that batch's scores (`_previewed`). Episodic and host-read objectives run only when their inputs are
+    available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
-    if (batches is None or episodic(batches) or not (evaluating or loss)
-            or not objective._reports_by_program(loss=loss, evaluate=evaluating)):
+    scoring = (evaluating or loss) and objective._reports_by_program(loss=loss, evaluate=evaluating)
+    if batches is None or episodic(batches) or not (scoring or preview):
         return
     if isinstance(batches, Dataset):
         from dew.data.compile import held
         batches = held(batches, objective=objective.data())
     def prepare(shapes):
-        _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
-                        _folded(context.key, _SCORE))
+        if scoring:
+            _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
+                            _folded(context.key, _SCORE))
+        if preview and shapes:
+            # Outside the mesh, as `_previewed` asks it: a preview decodes, which no split of the mesh does.
+            objective.preview(variables, shapes[0], replace(context, key=_folded(context.key, _PREVIEW)),
+                              scored=() if evaluating or loss else None)
 
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
@@ -1482,9 +1490,9 @@ class Evaluator[L, E]:
 
     def preparable(self, plan: FitPlan) -> bool:
         """A validation executable can be built over shapes when the objective never reads results
-        on the host: its scoring, a preview's beside it too, whose text the first evaluation that asks for
-        it generates (a W&B run's), compiled there. Episodes and host-staged models compile at their first
-        evaluation."""
+        on the host: its scoring, and a preview's programs beside it (`warmed_ahead`: its sampling over the
+        weights' shapes), which the first evaluation that asks for it runs. Episodes and host-staged models
+        compile at their first evaluation."""
         return not self.layout.host and all(
             not episodic(suite.data) and self.objective._reports_by_program(
                 loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
@@ -1524,7 +1532,8 @@ class Evaluator[L, E]:
                 warmed_ahead(self.objective, state.variables, suite.data,
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
                              metrics=suite.metrics, loss=loss, kept=kept,
-                             admitted=None if batches is None else batches[name], microbatch=self.microbatch)
+                             admitted=None if batches is None else batches[name], microbatch=self.microbatch,
+                             preview=plan.preview)
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores

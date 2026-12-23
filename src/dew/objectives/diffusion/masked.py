@@ -38,6 +38,7 @@ from dew.diffusion.discrete import MDLM_STEPS, REVEALED_UNDEFINED, Confident, Di
 from dew.inference.tasks import MaskedGeneration, MaskedSettings, processor_settings
 from dew.inputs import Field, InputSpec, OutsideTable
 from dew.layout import field_coordinates, flat_field, real_slots
+from dew.nn.kernels.options import collected
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
@@ -406,6 +407,9 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         def generate(prepared):
             weights, count = prepared
             sampled, undefined = self._sample(weights, step.key, count=count)
+            if collected():
+                # Its programs compiled ahead of the evaluation that draws it (`collecting`), nothing drawn.
+                return None
             if bool(jax.device_get(undefined)):
                 raise ValueError(REVEALED_UNDEFINED)
             return sampled, None, None
