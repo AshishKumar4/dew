@@ -17,8 +17,8 @@ import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
-from test_qsa_decode import QSA_FIELDS
 from reference_error import assert_as_exact, assert_rows_near, dew_path
+from test_qsa_decode import QSA_FIELDS
 
 from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD
 from dew.data.forked_rows import ForkedRows
