@@ -298,30 +298,23 @@ def test_the_loss_its_terms_and_the_students_gradient_match_the_maxtext_referenc
     assert untaught or all(float(np.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(gradient))
 
 
-def head_products(graph) -> int:
-    """The products of a head's states against a tile of its table (`chunked._tile_logits`:
-    `[tokens, features] @ [columns, features].T`) a call of `graph` runs, a `cond`'s branch of the most taken,
-    as one of them runs."""
-    def cond(equation) -> bool:
-        return equation.primitive.name == "cond"
-
-    def product(equation) -> bool:
-        return (equation.primitive.name == "dot_general"
-                and [variable.aval.ndim for variable in equation.invars] == [2, 2]
-                and equation.params["dimension_numbers"] == (((1,), (1,)), ((), ())))
-
-    return sum(max(map(head_products, equation.params["branches"])) if cond(equation) else product(equation)
-               for equation in equations(graph, prune=cond))
-
-
 def test_a_tiled_distillation_reads_each_head_once():
     """The student's loss, its z-loss, the teacher's loss and the KL of a tiled distillation come off one
-    pass over the two heads (row 17327: each traced its own)."""
+    pass over the two heads (row 17327: each traced its own): its compiled loss does the matmul work of the
+    untiled one, which reads each head whole once, however its tiles are cut or its products outlined (row
+    19684: a count of one form of product broke at an equivalent tiling)."""
+    from dew.telemetry.instrumentation import hlo_flops
+
     arrays = fixture()
-    objective, params = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2))
-    assert objective.tile_head((2 * SEQ, VOCAB)) is not None
-    graph = jax.make_jaxpr(lambda params: objective.scalar_loss(params, fixture_batch(arrays), step_at()))
-    assert head_products(graph(params)) == 2
+    (tiled, params), (whole, _) = (fixture_objective(
+        arrays, student_type=functools.partial(LMObjective, z_loss=1e-2)) for _ in range(2))
+    assert tiled.tile_head((2 * SEQ, VOCAB)) is not None
+
+    def work(objective) -> float:
+        loss = jax.jit(lambda params: objective.scalar_loss(params, fixture_batch(arrays), step_at()))
+        return hlo_flops(loss.lower(params).compile()).model
+
+    assert work(tiled) == work(whole), (work(tiled), work(whole))
 
 
 # --------------------------------------------------------------------------
