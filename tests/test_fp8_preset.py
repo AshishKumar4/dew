@@ -799,30 +799,35 @@ def test_a_current_nvfp4_dispatchs_products_on_split_tokens_hold_check_1_against
                 return out, *pull(cotangent.astype(out.dtype))
         return pulled
 
+    # One program a side, traced once and run on every draw.
+    stepped = jax.jit(reference(jnp.bfloat16, on=dispatch))
+
     @as_given
     def split(up, down, x, indices, cotangent):
         def placed(spec, value):
             return jax.device_put(value, jax.sharding.NamedSharding(mesh, spec))
 
         with nn.logical_axis_rules(DEFAULT_RULES), jax.set_mesh(mesh):
-            return jax.jit(reference(jnp.bfloat16, on=dispatch))(
+            return stepped(
                 placed(P("expert", None, None), up), placed(P("expert", None, None), down),
                 placed(P(None, "sequence", None), x), placed(P(None, "sequence", None), indices),
                 placed(P(None, "sequence", None, None), cotangent))
+
+    @jax.jit
+    def slotted(up, down, x, indices, cotangent):
+        def slots(x):
+            return sum(jnp.where((indices == expert)[..., None],
+                                 (jax.nn.relu(x @ up[expert]) @ down[expert])[..., None, :], 0)
+                       for expert in range(4))
+
+        out, pull = jax.vjp(slots, x)
+        return out, *pull(cotangent)
 
     @as_given
     def truth(up, down, x, indices, cotangent):
         # Each slot's expert's projection of its token in float64, a slot past the experts none.
         with jax.enable_x64(new_val=True):
-            up, down, x, cotangent = widened((up, down, x, cotangent))
-
-            def slots(x):
-                return sum(jnp.where((indices == expert)[..., None],
-                                     (jax.nn.relu(x @ up[expert]) @ down[expert])[..., None, :], 0)
-                           for expert in range(4))
-
-            out, pull = jax.vjp(slots, x)
-            return out, *pull(cotangent)
+            return slotted(*widened((up, down, x)), indices, *widened((cotangent,)))
 
     with nn.logical_axis_rules(DEFAULT_RULES):
         assert_as_exact(split, jax.jit(reference(jnp.bfloat16)), draw,

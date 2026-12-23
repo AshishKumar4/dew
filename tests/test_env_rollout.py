@@ -92,6 +92,84 @@ def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_st
                    for one, other in zip(bits(whole), bits(afresh), strict=True))
 
 
+class HostWalks:
+    """`Walk`'s environments stepped from the host (a `dew.rl.simulator.Simulator`), `count` of them, each
+    episode truncated at its eighth step; it counts the resets it was asked for."""
+
+    action_size = 1
+
+    def __init__(self, count: int):
+        self.count, self.resets = count, 0
+        self._x = self._t = np.zeros(count, np.float32)
+
+    def reset(self, seed):
+        self.resets += 1
+        self._x = np.random.default_rng(seed).integers(-2, 3, self.count).astype(np.float32)
+        self._t = np.zeros(self.count, np.float32)
+        return self._x[:, None].copy()
+
+    def step(self, action):
+        self._x = self._x + np.round(2 * np.asarray(action, np.float32)[:, 0])
+        self._t = self._t + 1
+        return TimeStep(self._x[:, None].copy(), -np.square(self._x), np.abs(self._x) > 50.0, self._t >= 8)
+
+    def restart(self, mask):
+        mask = np.asarray(mask, bool)
+        self._x, self._t = np.where(mask, 0.0, self._x), np.where(mask, 0.0, self._t)
+        return self._x[:, None].copy()
+
+
+class RewindingWalks(HostWalks):
+    """`HostWalks` that can be put back where they stand (`dew.rl.simulator.Rewindable`)."""
+
+    def rewinder(self):
+        kept = self._x, self._t
+
+        def rewound():
+            self._x, self._t = kept
+        return rewound
+
+
+@pytest.mark.parametrize(("rewinds", "epochs"), [(True, 1), (False, 1), (False, 2)],
+                         ids=["rewinding", "restarting", "serving"])
+def test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_its_carry(
+        tmp_path, rewinds, epochs):
+    """A PPO run over walks a host simulator steps, two steps to an update and saved where one ends, stopped
+    at its third step, inside an update: the run puts its rollout back where its second step left it
+    (`dew.training.rollout.Rewinding`). Two minibatches a collection, the third step collected again,
+    stepping the walks: the simulator's walks go back with the carry's observations of them, so the same
+    rollout taken on to the sixth step ends, every leaf bit for bit, as the run that never stopped (row 19795:
+    the carry went back a step and the simulator stayed, each observation paired with walks a step on); a
+    simulator that cannot be put back starts its walks afresh with the carry's, a second reset. Two epochs of
+    them, the third step served the first collection and stepped no walk: nothing restarts, and the run ends
+    as the one that never stopped."""
+    from dew.checkpoints import Checkpoints, Keep
+    from dew.config.env import idle
+    from dew.training import Trainer
+
+    objective = ControlPPOObjective(ActorCritic(1, (16, 16), (32, 32)), 1, discount=0.9, entropy_cost=1e-3)
+    walks = RewindingWalks if rewinds else HostWalks
+
+    def trained(directory, steps, rollout):
+        trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5), accumulation=2,
+                          advanced=TrainerAdvanced(rollout=rollout),
+                          checkpoints=Checkpoints(str(directory / "run"), keep=Keep(latest=8)))
+        return trainer.fit(idle(), steps=steps, log_every=1)
+
+    def made(simulator):
+        return ControlRollout(objective, simulator, unroll_length=4, epochs=epochs, minibatches=2)
+
+    simulator = walks(16)
+    rollout = made(simulator)
+    trained(tmp_path / "stopped", 3, rollout)
+    again = trained(tmp_path / "stopped", 6, rollout)
+    if rewinds or epochs > 1:
+        whole = trained(tmp_path / "whole", 6, made(walks(16)))
+        for one, other in zip(bits(whole), bits(again), strict=True):
+            np.testing.assert_array_equal(one, other)
+    assert simulator.resets == (2 if not rewinds and epochs == 1 else 1), simulator.resets
+
+
 def test_a_pool_is_refused_a_rollout_that_checkpoints_its_state_as_its_run_starts(tmp_path):
     """A trainer over a rollout that checkpoints the state it carries, made from an integer seed before
     its process joins a pool (made without opening JAX's backend, which a pool forms only before), is

@@ -417,3 +417,8 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         return text_preview("masked diffusion preview",
                              lambda: (self.evaluation_variables(params, step), self.samples), generate,
                              self.decode)
+
+    def preview_programs(self, params, batch, step: Step, *, scored: bool) -> None:
+        """Its sampler's programs (`Objective.preview_programs`): its own preview's, which draws nothing while
+        they compile (`collected`), whatever a subclass's `preview` reads."""
+        MaskedDiffusionObjective.preview(self, params, batch, step)

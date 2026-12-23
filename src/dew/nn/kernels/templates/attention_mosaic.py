@@ -743,6 +743,13 @@ class MosaicForward(_Mainloop[Tiles]):
         family = bundle_of(config, query.dtype, target=target)
         if config.stages < 2 and not _allows_single_stage(family):
             return False
+        # A paged call's key tiles (the launch's, its natural rewalk's) whole in its pages or its pages whole
+        # in them, gathered by its consumers (`_pages_hold`): asked before any allocation is
+        # staged (`staged_bytes`), whose streams take no tile its consumers cannot gather.
+        page = _page(ba)
+        if page is not None and not all(_pages_hold(page, tile, family, config.consumers)
+                                        for tile in (config.block_k, config.relaunch_k or config.block_k)):
+            return False
         # A family that places its products on a role issues its logits ahead (`_ahead`: tcgen05's rows,
         # whose issuer warp is a step ahead of its consumer), which past its tensor memory it does not: its
         # products' scratch then none it takes (`Issuer.product_scratch`). Checked before `super().legal`
@@ -802,12 +809,8 @@ class MosaicForward(_Mainloop[Tiles]):
                 and config.block_k % swizzling.swizzle_columns(
                     staged, swizzling.swizzle_for(staged, val_columns))):
             return False
-        # A paged call's key tiles (the launch's, its natural rewalk's) whole in its pages or its pages whole
-        # in them (`_pages_hold`).
-        tiles = (config.block_k, config.relaunch_k or config.block_k)
-        page = _page(ba)
         if config.consumers > 1 and family.walks_scoped:
-            if config.narrow or (page is not None and page < config.block_k):
+            if config.narrow:
                 return False
             blocks, _, hooked = forward_stream_blocks(
                 family, config, width, val_columns, query.dtype, parts=self.parts, codes=codes,
@@ -817,7 +820,7 @@ class MosaicForward(_Mainloop[Tiles]):
                 return False
             if not family.shares(lambda: blocks, config.consumers):
                 return False
-        return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
+        return True
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """Derive forward tiles from call and device facts. Pick the first family in `layouts`

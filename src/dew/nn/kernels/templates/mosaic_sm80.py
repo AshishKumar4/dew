@@ -1358,6 +1358,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     load_completions = False
     copies_vectors = False  # cp.async spreads a copy over the warpgroup's threads, 128 elements at least
     gathers_rows = True  # its one warpgroup's cp.async copies gather a step's rows (`_Gathered`)
+    gathering_consumers = 1  # by one consumer's rows (`_Gathered`)
     # `_streamed` would allocate a folded once block a slot per stage in the walk's scope, where its
     # planned once allocation (`lifetimes`) holds one: no once stream walks here until the plan counts it.
     walks_once = False
@@ -1410,7 +1411,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         _most(self, consumers, clustered=bool(multicast))
         if gathered and set(gathered) != set(blocks):
             raise NotImplementedError("an A100's walk gathers every stream's rows or none")
-        if gathered and consumers > 1:
+        if gathered and not self.gathers_for(consumers):
             raise NotImplementedError("an A100's gathered walk copies by one consumer's rows")
         if any(count > 1 for count in (copies or {}).values()):
             raise ValueError("an A100's pipeline loads a step's block in one copy, not in pieces")

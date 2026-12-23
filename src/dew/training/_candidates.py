@@ -205,6 +205,11 @@ class Stepping[LossT, EffectsT]:
     traced_on: TracedOn
     shape: RunShape
     validation: Callable[[TrainState], Validation]
+    admitting: _cache.Carried
+    """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
+    of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
+    inside the search, and each call's after, whatever the caller holds then, so its verdict's program is
+    compiled once."""
 
     def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
                     copies: dict | None = None, shardings: Placement[TrainState] | None = None,

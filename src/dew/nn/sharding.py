@@ -43,7 +43,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -667,7 +667,15 @@ def held_as_copies(tree) -> bool:
     return any(map(_replicas, jax.tree.leaves(tree, is_leaf=_replicas)))
 
 
-def whole_tables[T](tree: T) -> T:
+@overload
+def whole_tables(tree: jax.Array | Replicas) -> jax.Array: ...
+
+
+@overload
+def whole_tables[T](tree: T) -> T: ...
+
+
+def whole_tables[T](tree: T | jax.Array | Replicas) -> T | jax.Array:
     """`tree` with each table held as copies (`Replicas`) its whole table: what a read outside a map takes."""
     return jax.tree.map(lambda leaf: leaf.whole if _replicas(leaf) else leaf, tree, is_leaf=_replicas)
 
@@ -676,7 +684,18 @@ type SpecTree = jax.sharding.PartitionSpec | None | tuple[SpecTree, ...]
 """A map's specs of one operand (`manual_map`): its spec, or each of its leaves' (a read's `ReadTables`)."""
 
 
-def replica_operand[T](operand: T) -> tuple[T, SpecTree, Callable[[T], T]]:
+@overload
+def replica_operand(operand: jax.Array | Replicas
+                    ) -> tuple[jax.Array, SpecTree, Callable[[jax.Array], jax.Array]]: ...
+
+
+@overload
+def replica_operand[T](operand: T) -> tuple[T, SpecTree, Callable[[T], T]]: ...
+
+
+def replica_operand[T](
+        operand: T | jax.Array | Replicas,
+) -> tuple[T | jax.Array, SpecTree, Callable[[T], T] | Callable[[jax.Array], jax.Array]]:
     """A map's operand `operand` as the map takes it (`manual_map` over every automatic axis): each table
     held as copies (`Replicas`) its stack, split over those axes, every other leaf whole; its specs; and
     what the map's body reads of its shard of it, each device's own copy (its stack's one row there)."""
@@ -1580,6 +1599,13 @@ def holds_sum(x: jax.Array) -> bool:
     return _holds_sum(explicit_placement(jax.typeof(x)))
 
 
+def holds_partial(x: jax.Array) -> bool:
+    """Whether `x`'s Explicit placement holds partial sums over a mesh axis (`unreduced`), which no operation
+    but JAX's own reads; a `reduced` value (a gathered weight's) is whole, only its cotangent partial."""
+    placed = explicit_placement(jax.typeof(x))
+    return placed is not None and bool(placed.spec.unreduced)
+
+
 def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
     they hold partial ones (`sums_taken`), each typed `reduced` as all of them are alone
@@ -1678,12 +1704,11 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
     if not (isinstance(lhs, jax.Array) and isinstance(rhs, jax.Array)):
         # An operand of no JAX type (a quantized weight a quantizing provider hands its product).
         return lhs, rhs, None
-    left_placed, right_placed = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
-    if ((left_placed is not None and left_placed.spec.unreduced)
-            or (right_placed is not None and right_placed.spec.unreduced)):
+    if holds_partial(lhs) or holds_partial(rhs):
         # An unreduced operand keeps JAX's own route; a reduced one (a gathered weight) may still contract
         # a tensor-split axis (`P('tensor', None, reduced={'fsdp'})`).
         return lhs, rhs, None
+    left_placed, right_placed = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
     left, right = explicit_spec(lhs), explicit_spec(rhs)
     if left is None or right is None:
         return lhs, rhs, None

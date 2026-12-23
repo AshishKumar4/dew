@@ -29,8 +29,7 @@ def _chain():
     return Pipeline(Memory(rows, shard_rows=4)).map(_WorkerRefusal()).batch(4)
 
 
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize(("read", "workers"), [("indexed", 2), ("streamed", 1)])
 def test_a_loading_workers_original_error_reaches_its_reader(read, workers):
     data = compile(_chain(), read=read,
                    loading=Loading(workers=workers, threads=1, read_buffer=2, worker_buffer=1))

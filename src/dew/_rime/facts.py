@@ -10,13 +10,10 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-import gzip
 import itertools
-import json
 import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import rime as _rime
@@ -24,7 +21,7 @@ import rime as _rime
 if TYPE_CHECKING:
     import numpy as np
     from jax.experimental import pallas as pl
-    from rime._rime import LaunchFeatureDict, ScheduleGraphDict
+    from rime._rime import LaunchFeatureDict
 
 CUDA_EXPONENTIALS: float = _rime.CUDA_EXPONENTIALS
 INTEGER_PER_CLOCK: float = _rime.INTEGER_PER_CLOCK
@@ -38,7 +35,6 @@ Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
 Architecture = _rime.Architecture
 CandidateSelection = _rime.CandidateSelection
-GraphScheduleRanker = _rime.GraphScheduleRanker
 NodeSiliconProfile = _rime.NodeSiliconProfile
 ResidualEstimate = _rime.ResidualEstimate
 ResidualCalibrator = _rime.ResidualCalibrator
@@ -105,18 +101,7 @@ walk_unpriced = _rime.facts_walk_unpriced
 walk_tiebreak = _rime.facts_walk_tiebreak
 cheaper_values = _rime.facts_cheaper_values
 
-MOSAIC_DIVISION: Work = _rime.facts_mosaic_division()
 IEEE_DIVISION: Work = _rime.facts_ieee_division()
-SOFTWARE_DIVISION: dict[tuple[bool, str | None], Work] = {
-    (is_cuda, kind): _rime.facts_software_division(is_cuda, kind)
-    for is_cuda in (True, False)
-    for kind in (None, "approximate", "accurate")
-}
-TPU_PASSES: dict[str, int] = {
-    name: passes
-    for name in ("DEFAULT", "HIGH", "HIGHEST")
-    if (passes := _rime.facts_tpu_passes(name)) is not None
-}
 
 
 class TargetView:
@@ -194,48 +179,10 @@ def _device_kind_of(target: TargetLike | str) -> str:
     return target._rime_handle.device_kind
 
 
-HYBRID_RANKER_WEIGHT: float = 0.30
-"""Blending weight for `default_schedule_ranker` over Layer 1 + GBDT log-runtime predictions
-(10-fold group-disjoint multi-GPU CV: cuts top-1 regret from 6.64% to 2.20% and P95 from 30.34% to 11.04%)."""
-
-
-def _load_packaged_json(filename: str):
-    return json.loads(gzip.decompress(Path(__file__).with_name(filename).read_bytes()))
-
-
 @functools.cache
 def default_calibrator() -> ResidualCalibrator:
-    """Pre-calibrated Layer 2 GBDT `ResidualCalibrator` shipped with Dew."""
-    return ResidualCalibrator.from_dict(_load_packaged_json("residual_calibrator.json.gz"))
-
-
-@functools.cache
-def default_schedule_ranker() -> GraphScheduleRanker:
-    """Pre-calibrated listwise `GraphScheduleRanker` neural IR ranker shipped with Dew."""
-    return GraphScheduleRanker.from_dict(_load_packaged_json("schedule_ranker.json.gz"))
-
-
-def blend_with_schedule_ranker(
-    calibrator: ResidualCalibrator,
-    sku: str,
-    family: str,
-    physics_seconds: float,
-    estimate: ResidualEstimate,
-    graph: ScheduleGraphDict | None,
-    *,
-    ranker: GraphScheduleRanker | None,
-    weight: float = HYBRID_RANKER_WEIGHT,
-) -> ResidualEstimate:
-    """Blend a catalog-basis Layer 2 GBDT `estimate` with `ranker`'s listwise `ScheduleGraph` residual
-    prediction over Layer 1 when `(sku, family)` has active Layer 2 calibration."""
-    if ranker is None or graph is None or weight <= 0.0:
-        return estimate
-    if not calibrator.gbdt_active_for(sku=sku, family=family):
-        return estimate
-    layer1_mu = calibrator.predict(physics_seconds, sku=sku, family=family, features=None).log_mu
-    gnn_mu = layer1_mu + float(ranker.predict_log_residual(graph))
-    blended_mu = (1.0 - weight) * estimate.log_mu + weight * gnn_mu
-    return ResidualEstimate.from_lognormal(estimate.physics_seconds, blended_mu, estimate.log_sigma)
+    """The calibration Rime ships, which its planners quote launch plans by."""
+    return ResidualCalibrator.shipped()
 
 
 def launch_feature_input(
@@ -425,17 +372,22 @@ def validated_silicon_profile(
     if prior is not None and not has_rates:
         return _reclock(prior, valid_clock)
     if has_rates:
-        try:
-            return NodeSiliconProfile.from_probe(
-                sku,
-                valid_clock,
-                dram_bytes_per_s=dram_bytes_per_s,
-                l2_bytes_per_s=l2_bytes_per_s,
-                tensor16_flops_per_s=tensor16_flops_per_s,
-                launch_gap_seconds=launch_gap_seconds,
-            )
-        except ValueError as err:
-            _log.debug("discarding out-of-range silicon probe rates for %s (%s)", sku, str(err))
+        # Each probed rate on its own: one out of range is reported and left out, never the others with it.
+        probed = {"dram_bytes_per_s": dram_bytes_per_s, "l2_bytes_per_s": l2_bytes_per_s,
+                  "tensor16_flops_per_s": tensor16_flops_per_s, "launch_gap_seconds": launch_gap_seconds}
+        kept, dropped = {}, {}
+        for name, value in probed.items():
+            if value is None:
+                continue
+            try:
+                NodeSiliconProfile.from_probe(sku, valid_clock, **{name: value})
+                kept[name] = value
+            except ValueError as err:
+                dropped[name] = f"{value!r} ({err})"
+        if dropped:
+            _log.warning("silicon probe of %s: out-of-range rates left out: %s", sku, dropped)
+        if kept:
+            return NodeSiliconProfile.from_probe(sku, valid_clock, **kept)
     if prior is not None:
         return _reclock(prior, valid_clock)
     return NodeSiliconProfile.from_probe(sku, valid_clock)
@@ -465,43 +417,6 @@ def normalize_measured_to_catalog(
     return catalog_s if math.isfinite(catalog_s) and catalog_s > 0.0 else measured_seconds
 
 
-def schedule_graph_of(
-    target: TargetLike | str,
-    launches: Sequence[LaunchFeatureDict],
-    physics_seconds: float,
-    *,
-    sm_clock_mhz: float | None = None,
-    agg_features: Sequence[float] | None = None,
-) -> ScheduleGraphDict | None:
-    """Build a canonical per-launch `ScheduleGraph` dict (`node_features`, `edges`, `global_features`)
-    for `GraphScheduleRanker` from emitted native launches on a pinned SKU."""
-    agg = (
-        tuple(agg_features)
-        if agg_features is not None
-        else extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
-    )
-    if agg is None:
-        return None
-    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    if sku is None:
-        return None
-    node_features: list[list[float]] = []
-    for launch in launches:
-        try:
-            _, nf = extract_residual_features(
-                sku, [launch], rime_seconds=None, sm_clock_mhz=sm_clock_mhz
-            )
-            node_features.append(list(nf))
-        except ValueError:
-            node_features.append(list(agg))
-    edges = [(i, i + 1) for i in range(len(node_features) - 1)]
-    return {
-        "node_features": node_features,
-        "edges": edges,
-        "global_features": list(agg),
-    }
-
-
 def calibrated_seconds(
     target: TargetLike | str,
     family: str,
@@ -509,13 +424,11 @@ def calibrated_seconds(
     physics_seconds: float,
     *,
     calibrator: ResidualCalibrator | None = None,
-    ranker: GraphScheduleRanker | None = None,
     sm_clock_mhz: float | None = None,
     profile: NodeSiliconProfile | None = None,
 ) -> float:
-    """Calibrated expected runtime in seconds when Layer 2 GBDT (+ shipped `GraphScheduleRanker`
-    hybrid blend) is active for `(sku, family)` or a live `NodeSiliconProfile` adjusts the estimate;
-    returns `physics_seconds` unchanged otherwise."""
+    """Calibrated expected runtime in seconds when Layer 2 GBDT is active for `(sku, family)` or a live
+    `NodeSiliconProfile` adjusts the estimate; returns `physics_seconds` unchanged otherwise."""
     if physics_seconds <= 0 or not launches:
         return physics_seconds
     gbdt_active = calibration_active(target, family, calibrator=calibrator)
@@ -523,18 +436,10 @@ def calibrated_seconds(
         return physics_seconds
     sku = sku_for_device(_device_kind_of(target), pinned_only=True)
     cal = default_calibrator() if calibrator is None else calibrator
-    effective_ranker = default_schedule_ranker() if (calibrator is None and ranker is None) else ranker
     features = extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
     if gbdt_active and features is not None:
         assert sku is not None
         est = cal.predict(physics_seconds, sku=sku, family=family, features=features)
-        if effective_ranker is not None:
-            graph = schedule_graph_of(
-                target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz, agg_features=features
-            )
-            est = blend_with_schedule_ranker(
-                cal, sku, family, physics_seconds, est, graph, ranker=effective_ranker
-            )
     elif profile is not None:
         est = ResidualEstimate.from_lognormal(physics_seconds, math.log(physics_seconds), 0.0)
     else:

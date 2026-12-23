@@ -1241,14 +1241,15 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def _validation_pass_scores(self, params, batch: Batch, step: Step):
         """The mixed validation loss and the student's scores (`evaluate`'s) at each of its LM's `val_passes`
         depths, both off one prediction of the student a depth (row 19698: the loss and the metrics each ran
-        the student at every depth, in two programs), as the LM's joint scoring reports them
-        (`LMObjective._validation_scores`)."""
-        from dew.artifacts import TokenScores
+        the student at every depth, in two programs), its scores what its LM reports of that prediction
+        (`LMObjective.prediction_scores`)."""
         from dew.batch import LOOP_PASSES
         from dew.objectives.passes import PassReports, map_val_passes
 
         student_lm = self._student_lm()
         assert student_lm is not None
+        scores_of = student_lm.prediction_scores
+        assert scores_of is not None
         evaluating = replace(step, training=False)
 
         def score_depth(depth: jax.Array):
@@ -1256,8 +1257,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             predicted = self._predictions(params, dated, evaluating, correct=True)
             statistics, _ = self._mixed(params, dated, evaluating, *predicted)
             student = predicted[2]
-            assert student.correct is not None
-            return statistics, TokenScores(student.losses, student.weights, student.correct)
+            return statistics, scores_of(student.losses, student.weights, student.correct)
 
         (main, scores), by_depth, depths = map_val_passes(
             student_lm.val_passes, student_lm.val_primary_pass, score_depth)
@@ -1279,23 +1279,28 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
-        if loss and self._scores_passes():
-            # The loss alone, or both off one prediction of the student a depth.
-            name, report = (("val_pass_scores", self._validation_pass_scores) if evaluate else
-                            ("val_pass_losses", self._validation_pass_losses))
-            return self.program(name, report)(self.evaluation_variables(variables, step), batch, step)
-        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-    def _scores_passes(self) -> bool:
-        """Whether its validation scores its student's LM's `val_passes` depths
-        (`_validation_pass_scores`)."""
         student_lm = self._student_lm()
-        return student_lm is not None and bool(student_lm.val_passes)
+        if loss and student_lm is not None and student_lm.val_passes:
+            # Its loss at each of its student's LM's `val_passes` depths, from its own programs: alone, or
+            # with the student's scores off the same prediction a depth where those are what the student's
+            # `evaluate` reports of it (`LMObjective.prediction_scores`); else beside the student's own
+            # `evaluate`, its artifacts matched by depth (rows 19757, 19760, 19813).
+            weights = self.evaluation_variables(variables, step)
+            if evaluate and student_lm.prediction_scores is not None:
+                return self.program("val_pass_scores", self._validation_pass_scores)(weights, batch, step)
+            statistics, losses = self.program("val_pass_losses", self._validation_pass_losses)(weights, batch,
+                                                                                               step)
+            return statistics, losses.beside(self.evaluate(variables, batch, step)) if evaluate else losses
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:
             return self.student._reports_by_program(loss=loss, evaluate=evaluate)
-        return (loss and self._scores_passes()) or super()._reports_by_program(loss=loss, evaluate=evaluate)
+        student_lm = self._student_lm()
+        if loss and student_lm is not None and student_lm.val_passes:
+            # The student's own `evaluate` may read the batch on the host.
+            return not evaluate or student_lm.prediction_scores is not None
+        return super()._reports_by_program(loss=loss, evaluate=evaluate)
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))
@@ -1313,6 +1318,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
                 scored: Artifacts | None = None) -> Artifacts | None:
         return self.student.preview(self.student_variables(params), batch, self._student_step(step),
                                     scored=scored)
+
+    def preview_programs(self, params: Variables, batch: Batch, step: Step, *, scored: bool) -> None:
+        self.student.preview_programs(self.student_variables(params), batch, self._student_step(step),
+                                      scored=scored)
 
     def build_task(self, variables: Variables, *, processor: Processor | Omitted | None = OMITTED):
         """Return the student's task, without the teacher."""

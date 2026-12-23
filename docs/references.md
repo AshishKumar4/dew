@@ -1,6 +1,6 @@
 # Papers and attribution
 
-The papers below explain methods that Dew uses. The projects below are Dew's dependencies, reference implementations it is checked against, or sources of code it adapts. Citing a paper or project does not mean Dew reproduces all of its results or supports every model it covers. Dew's own interfaces are in the [API reference](reference/core-api.md), and its measurements with hardware and revision in [Step benchmarks](benchmarks.md).
+The papers below explain methods that Dew uses. The projects below are Dew's dependencies, reference implementations it is checked against, or sources of code it adapts. Dew's own interfaces are in the [API reference](reference/core-api.md), and its measurements with hardware and revision in [Step benchmarks](benchmarks.md).
 
 ## Diffusion and flow models
 
@@ -40,8 +40,6 @@ The [representation-learning guide](guides/representation-learning.md) explains 
 - [DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models](https://arxiv.org/abs/2402.03300) introduces GRPO.
 - [TRL](https://github.com/huggingface/trl) and [verl](https://github.com/verl-project/verl) are the reference implementations for the small numerical comparisons recorded in [post-training](concepts/post_training.md).
 
-Those comparisons check fixed losses, gradients, and one chat-rendering case. They do not show that Dew learns end to end like TRL or verl, and they say nothing about agentic RL or production deployment.
-
 ## Dependencies and adapted code
 
 Dew uses [JAX](https://github.com/jax-ml/jax) for arrays and transformations, [Flax Linen](https://github.com/google/flax) for neural-network modules, [Optax](https://github.com/google-deepmind/optax) for optimizers, [Orbax](https://github.com/google/orbax) for checkpoints, and [Grain](https://github.com/google/grain) for data loading. [tyro](https://github.com/brentyi/tyro) turns the recipe dataclasses into command-line interfaces. [Weights & Biases](https://github.com/wandb/wandb) is an optional run tracker.
@@ -62,4 +60,4 @@ Dew's first diffusion experiments started from the Keras tutorials for [DDPM by 
 
 [MaxText](https://github.com/AI-Hypercomputer/maxtext) and [Levanter](https://github.com/stanford-crfm/levanter) are JAX projects for training language models. [verl](https://github.com/verl-project/verl) is for RL post-training and [vLLM](https://github.com/vllm-project/vllm) is for inference and serving. Each project documents its own supported models and deployment requirements.
 
-Dew's `save_hf_layout` writes `model.safetensors` and `config.json` into a directory in the Hugging Face layout. It does not translate tensor names or the model configuration. `PretrainedDecoder.from_model(...).save` does translate for the decoder families it accepts, refuses model features it does not support, and writes the files of the tokenizer you give it next to the weights. Neither API guarantees that a given serving engine can run the export. [Language models](concepts/language_models.md) lists the family-specific limits; test an export in the program that will load it.
+Dew's `save_hf_layout` writes `model.safetensors` and `config.json` into a directory in the Hugging Face layout. It does not translate tensor names or the model configuration. `PretrainedDecoder.from_model(...).save` does translate for the decoder families it accepts, refuses model features it does not support, and writes the files of the tokenizer you give it next to the weights. [Language models](concepts/language_models.md) lists the limits of each family's export.

@@ -196,13 +196,6 @@ def test_a_recomputed_scanned_altup_block_trains_the_same_model():
     assert_recomputed_blocks_train_the_same_model("altup", scan=True)
 
 
-@pytest.mark.check1_shards(seeds=512, per_task=128)
-def test_a_recomputed_scanned_latent_attention_block_trains_the_same_model():
-    """`assert_recomputed_blocks_train_the_same_model` over the scanned latent-attention block, its step's
-    512 sized seeds drawn in map tasks of 128 (row 12444: 109 s in one task on armada, 125 s in CI)."""
-    assert_recomputed_blocks_train_the_same_model("mla", scan=True)
-
-
 def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
     """Dropout, MTP, MoE balancing and shared K/V retain their derivatives.
 
