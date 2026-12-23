@@ -122,7 +122,23 @@ The trainer calls `Objective.preview` once per evaluation event, and only if you
 
 ## Inspecting parameters, gradients and updates
 
-`TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))` summarizes, at every hundredth window of the run's accumulation steps (the update that commits in it: every hundredth update, unless a rejected, non-finite step shifts the windows, after which a sampled window that commits nothing skips its sample), each parameter whose path a glob selects: the parameters the update applies to, the gradient the optimizer is handed (unscaled, before its own transforms such as clipping), the optimizer's update and the parameters' actual change, each by its mean, root mean square, largest magnitude, non-finite count and zero fraction, beside each tree's L2 norm and the update-to-weight ratio. The summaries are reduced inside the step, over the global arrays, and logged under `inspect/` with the next log, off the step loop. A run that inspects nothing compiles its step unchanged; one that does compiles a second, sampled step beside it, held to the same memory check. `Inspection(modules=("*Attention*", "*MLP*"))` also summarizes each call's output of the modules a glob of their class name or of their path as the log names it (`layers_3/*`, a layer by its place in the decoder, scanned or pipelined) selects, a language model's at its real tokens alone, one summary a layer in a scanned stack and one a microbatch in a pipelined one, logged as `inspect/activations/<module path>/<statistic>`, from the forward the loss trains, and `histogram=True` adds each summary's share of magnitudes in each decade. A recorded run names it with `--trainer.inspection.paths` and `--trainer.inspection.every`, or in its record (`TrainerConfig.inspection`); `dew inspect run.json` with that setting prints one sampled update of a saved run, from its latest checkpoint or its start, over the batch its first step takes, and writes nothing; and `dew.training.inspected(trainer, batch)` gives the same view of a loaded run on one batch. With `cotangents=True` (`Inspection(modules=("*MLP",), cotangents=True)`) the sampled step also logs the loss's cotangent at each watched output over the same positions, `inspect/cotangents/<module path>/<statistic>`: its mean, standard deviation, root mean square and non-finite and zero shares, summed over every call of the module in the step (each transition of a Flow-GRPO rollout), taken from a probe whose gradient is the cotangent's sufficient statistics, so no tensor of the output's size is kept and the update is the unwatched step's. A pipelined stack's layer reports one summary over its microbatches; an objective whose model calls drop the variables' extra collections is refused as the step traces.
+To see what a run does to its weights, pass an `Inspection`. This one looks at every parameter whose path matches `*attn*`, once every 100 updates:
+
+```python
+from dew.training import Inspection, TrainerAdvanced
+
+advanced = TrainerAdvanced(inspection=Inspection(paths=("*attn*",), every=100))
+```
+
+For each parameter it logs the weight, the gradient before clipping, the optimizer's update and the actual change, under `inspect/`. Each gets its mean, root mean square, largest magnitude, share of zeros and count of non-finite values, and the log also has each tree's L2 norm and the ratio of update to weight. The numbers are computed inside a second compiled step that runs only on the sampled updates, so the other steps run as before.
+
+| `Inspection` option | What it adds |
+|---|---|
+| `modules=("*Attention*", "layers_3/*")` | The same numbers for the outputs of modules matched by class name or path, under `inspect/activations/`. A language model's padding is left out. |
+| `cotangents=True` | The loss's gradient at each of those outputs, under `inspect/cotangents/`. An objective whose model calls drop extra variable collections refuses it. |
+| `histogram=True` | The share of magnitudes in each power of ten. |
+
+A recorded run sets `--trainer.inspection.paths` and `--trainer.inspection.every`. `dew inspect run.json` prints one sampled update of a saved run without changing it, and `dew.training.inspected(trainer, batch)` does the same for a run you have loaded.
 
 ## Trackers
 
