@@ -24,9 +24,10 @@ def wellformed(scores: jax.Array) -> jax.Array:
 
     A NaN or a `+inf` beside a finite score makes the softmax undefined and
     the draw arbitrary; a row with nothing finite has no distribution at all.
+    Its maximum says which: a NaN's is NaN, a `+inf`'s `+inf` and a row's of
+    nothing finite `-inf`, the reduction its log partition takes too.
     """
-    return (jnp.all(jnp.isfinite(scores) | jnp.isneginf(scores), axis=-1)
-            & jnp.any(jnp.isfinite(scores), axis=-1))
+    return jnp.isfinite(jnp.max(scores, axis=-1))
 
 
 def draw(key: jax.Array, scores: jax.Array, where: jax.Array | None = None,
