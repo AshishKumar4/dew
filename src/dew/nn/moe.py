@@ -1424,6 +1424,12 @@ def expert_dispatch[Parameters](
     capacity's dropped slots, an exchange's padding and its shards' counts, rows split over the devices),
     it counts its own, as without them.
 
+    Under a recipe scaling its products currently (NVFP4's current scaling), each product `project` calls
+    takes its tensor scales from what one device sees: its rows' from the rows it is handed (a device's own,
+    an exchange round's), its matrix's from the bank's share the device holds; the 16-wide block scales carry
+    the local range, so a mesh holds check 1 against one device, not bit for bit, and no collective runs
+    inside `project`, whose branches need not agree across devices (row 19404).
+
     `variants`, an adapter set's rows: `project`'s groups are then each expert's adapters apart
     (`Variants.groups`), its sizes and ids theirs, the slots, their capacity and the shards that own them the
     experts' as without it.
@@ -1698,17 +1704,14 @@ def _dispatched[Parameters](
     def body(x, indices, parameters, input_weights, initial, sizes):
         specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
         leaves = jax.tree.leaves(parameters, is_leaf=_layered)
-        # A device sorting its own rows projects them once (`_sorted_locally`), so its products quantize under
-        # the whole layer's current scales, their peaks taken over the rows' axes inside each product
-        # (`projections.rows_split_over`); an exchange's rounds, as many as each group's routing takes, state
-        # none.
-        with projections.rows_split_over(() if exchanging else rows_axes):
-            projected, observed = inner(
-                x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
-                                               [_read_parameter(*leaf) for leaf in
-                                                zip(leaves, specs, reads, owned, strict=True)]),
-                input_weights, **({} if sizes is None else {"sizes": sizes}),
-                **({} if initial is None else {"initial": initial}))
+        # Each product's current scales its own rows' as this device sees them (`expert_dispatch`): no
+        # collective inside `project`, whose branches each device takes by its own rows.
+        projected, observed = inner(
+            x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
+                                           [_read_parameter(*leaf) for leaf in
+                                            zip(leaves, specs, reads, owned, strict=True)]),
+            input_weights, **({} if sizes is None else {"sizes": sizes}),
+            **({} if initial is None else {"initial": initial}))
         # The largest magnitudes over every device's rows.
         return projected, jax.lax.pmax(observed, rows_axes)
 
