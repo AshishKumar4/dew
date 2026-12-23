@@ -6,6 +6,7 @@ per-layer slicing), in-kernel zero-initialization of unwritten rows for EP/dropp
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -21,14 +22,14 @@ from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
 from dew.algebra.error import triton_dot
-from dew.mesh import LogicalAxes, logical_spec, mesh_axes
+from dew.mesh import LogicalAxes, explicit_placement, logical_spec, mesh_axes, spec_partitions
 from dew.nn import activations
 from dew.nn.kernels import formats, generation, launches, selection
 from dew.nn.kernels.formats import MxFp8Bank
 from dew.nn.kernels.templates import outputs, product
 from dew.nn.kernels.templates.gemm import Gather, gather_rows, launched_whole
 from dew.nn.kernels.templates.gemm.routed_vectors import _activate
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
+from dew.nn.sharding import automatic_axes, manual_map, ordered_axes, typed_mesh
 
 BLOCK_M = 16
 BLOCK_N = 64
@@ -344,39 +345,141 @@ class _ShardPlan(NamedTuple):
     local_width: int
 
 
+def _mesh_scope(*operands) -> contextlib.AbstractContextManager:
+    """Enter the operand-carried Explicit mesh when tracing/running outside an ambient mesh context."""
+    if jax.sharding.get_abstract_mesh().axis_names:
+        return contextlib.nullcontext()
+    for leaf in jax.tree.leaves(operands):
+        if isinstance(leaf, jax.Array) and explicit_placement(jax.typeof(leaf)) is not None:
+            return typed_mesh(leaf)
+    return contextlib.nullcontext()
+
+
+def _explicit_parts(
+    leaf: jax.Array | np.ndarray, explicit: frozenset[str],
+) -> tuple[tuple[str, ...], ...] | None:
+    """Active Explicit mesh axes on each dimension of `leaf`; None when `leaf` carries partial/reduced
+    reduction metadata (`unreduced` or `reduced`) that the packed launch does not preserve."""
+    if not isinstance(leaf, jax.Array):
+        return ((),) * leaf.ndim
+    placed = explicit_placement(jax.typeof(leaf))
+    if placed is None:
+        return ((),) * leaf.ndim
+    if placed.spec.unreduced or placed.spec.reduced:
+        return None
+    padded = spec_partitions(placed.spec, leaf.ndim)
+    return tuple(tuple(a for a in mesh_axes(entry) if a in explicit) for entry in padded)
+
+
+def _merge_axis_split(
+    primary: tuple[str, ...], secondary: tuple[str, ...],
+) -> tuple[str, ...] | None:
+    """Combine two operand splits along one shared dimension: equal splits keep their order, a replicated
+    operand adopts the sharded operand's split (local slice, zero collective), and conflicting splits
+    decline."""
+    if not primary:
+        return secondary
+    if not secondary or primary == secondary:
+        return primary
+    return None
+
+
+def _axes_spec(axes: tuple[str, ...]) -> str | tuple[str, ...] | None:
+    return None if not axes else axes[0] if len(axes) == 1 else axes
+
+
+def _fitting_auto(
+    candidates: tuple[str, ...], remaining: int, taken: frozenset[str],
+    mesh: jax.sharding.AbstractMesh,
+) -> tuple[str, ...]:
+    """Keep logical Auto axes whose shard counts divide the remaining `remaining` units (width entries or
+    `MX_GROUP` depth blocks) left by Explicit placement; axes that do not fit are omitted so `manual_map`
+    replicates over them instead of declining an otherwise valid packed launch."""
+    kept: list[str] = []
+    used = set(taken)
+    for axis in candidates:
+        size = mesh.shape[axis]
+        if axis in used or remaining % size != 0:
+            continue
+        kept.append(axis)
+        used.add(axis)
+        remaining //= size
+    return tuple(kept)
+
+
 def _shard_plan(
     x: jax.Array, banks: tuple[MxFp8Bank, ...], sizes_i32: jax.Array, layer: jax.Array | None,
     gather: jax.Array | None, scatter: jax.Array | None, bias: jax.Array | None,
     depth: int, width: int, weight_axes: LogicalAxes | None,
 ) -> tuple[_ShardPlan | None, bool]:
     """Resolve `(plan, whole)` for a packed MXFP8 launch: `(None, True)` when every operand is already whole
-    (`launched_whole`), `(_ShardPlan, True)` when remaining automatic axes split width or `MX_GROUP`-aligned
-    depth cleanly under `weight_axes`, else `(None, False)`."""
+    (`launched_whole`), `(_ShardPlan, True)` when active Explicit operand `PartitionSpec`s and/or remaining
+    Auto axes under `weight_axes` split width or `MX_GROUP`-aligned depth cleanly, else `(None, False)`."""
     if launched_whole(x, *banks, sizes_i32, layer, gather, scatter, bias):
         return None, True
     mesh = jax.sharding.get_abstract_mesh()
     auto = automatic_axes()
-    if mesh.empty or not auto or weight_axes is None or len(weight_axes) < 2:
+    if mesh.empty or not auto:
         return None, False
-    for leaf in jax.tree.leaves((x, *banks, sizes_i32, layer, gather, scatter, bias)):
-        placed = explicit_spec(leaf)
-        if placed is not None and not placed.is_fully_replicated:
+    explicit_active = frozenset(a for a in auto if a in mesh.explicit_axes)
+    auto_active = frozenset(a for a in auto if a in mesh.auto_axes)
+    for opt in (sizes_i32, layer, gather, scatter):
+        if opt is not None:
+            parts = _explicit_parts(opt, explicit_active)
+            if parts is None or any(parts):
+                return None, False
+    exp_width: tuple[str, ...] = ()
+    exp_depth: tuple[str, ...] = ()
+    for bank in banks:
+        for plane in (bank.codes, bank.scales):
+            p_parts = _explicit_parts(plane, explicit_active)
+            if p_parts is None or any(p_parts[:-2]):
+                return None, False
+            merged_w = _merge_axis_split(exp_width, p_parts[-2])
+            merged_d = _merge_axis_split(exp_depth, p_parts[-1])
+            if merged_w is None or merged_d is None:
+                return None, False
+            exp_width, exp_depth = merged_w, merged_d
+    x_parts = _explicit_parts(x, explicit_active)
+    if x_parts is None or x_parts[0]:
+        return None, False
+    merged_depth = _merge_axis_split(exp_depth, x_parts[1])
+    if merged_depth is None:
+        return None, False
+    exp_depth = merged_depth
+    if bias is not None:
+        bias_parts = _explicit_parts(bias, explicit_active)
+        if bias_parts is None or bias_parts[0]:
             return None, False
-    depth_spec, width_spec = (*logical_spec(weight_axes[-2:], (depth, width)), None, None)[:2]
-    depth_axes = tuple(a for a in mesh_axes(depth_spec) if a in auto)
-    width_axes = tuple(a for a in mesh_axes(width_spec) if a in auto)
-    active = {a for a in auto if mesh.shape[a] > 1}
-    if (not active.issubset(set(width_axes) | set(depth_axes))
-            or (set(width_axes) & set(depth_axes))
-            or (len(banks) > 1 and depth_axes)):
+        merged_width = _merge_axis_split(exp_width, bias_parts[1])
+        if merged_width is None:
+            return None, False
+        exp_width = merged_width
+    if (set(exp_width) & set(exp_depth)) or (len(banks) > 1 and exp_depth):
         return None, False
+    exp_w_shards = math.prod(mesh.shape[a] for a in exp_width)
+    exp_d_shards = math.prod(mesh.shape[a] for a in exp_depth)
+    if width % exp_w_shards != 0 or depth % (exp_d_shards * MX_GROUP) != 0:
+        return None, False
+    logical_depth: tuple[str, ...] = ()
+    logical_width: tuple[str, ...] = ()
+    if weight_axes is not None and len(weight_axes) >= 2:
+        auto_d_spec, auto_w_spec = (*logical_spec(weight_axes[-2:], (depth, width)), None, None)[:2]
+        logical_depth = mesh_axes(auto_d_spec)
+        logical_width = mesh_axes(auto_w_spec)
+    auto_width = _fitting_auto(
+        tuple(a for a in logical_width if a in auto_active),
+        width // exp_w_shards, frozenset(exp_depth), mesh)
+    auto_depth = (() if len(banks) > 1 else _fitting_auto(
+        tuple(a for a in logical_depth if a in auto_active),
+        (depth // MX_GROUP) // exp_d_shards, frozenset((*exp_width, *auto_width)), mesh))
+    depth_axes = ordered_axes(exp_depth, logical_depth, auto_depth)
+    width_axes = ordered_axes(exp_width, logical_width, auto_width)
     w_shards = math.prod(mesh.shape[a] for a in width_axes)
     d_shards = math.prod(mesh.shape[a] for a in depth_axes)
-    if width % w_shards != 0 or depth % (d_shards * MX_GROUP) != 0:
-        return None, False
     return _ShardPlan(
-        depth_spec if depth_axes else None,
-        width_spec if width_axes else None,
+        _axes_spec(depth_axes),
+        _axes_spec(width_axes),
         depth_axes,
         depth // d_shards,
         width // w_shards,
@@ -389,13 +492,14 @@ def admits_sharding(
     weight_axes: LogicalAxes | None,
 ) -> bool:
     """Whether `x` and `banks` can run packed through `_launch_mxfp8_grouped` (either whole or via
-    `manual_map` over aligned automatic axes under `weight_axes`)."""
+    `manual_map` over aligned Explicit/Auto mesh axes)."""
     mx_banks = tuple(b for b in banks if isinstance(b, MxFp8Bank))
     if len(mx_banks) != len(banks) or not mx_banks:
         return False
-    return _shard_plan(
-        x, mx_banks, group_sizes, layer, gather, scatter, bias, x.shape[-1], mx_banks[0].shape[-1],
-        weight_axes)[1]
+    with _mesh_scope(x, *mx_banks, group_sizes, layer, gather, scatter, bias):
+        return _shard_plan(
+            x, mx_banks, group_sizes, layer, gather, scatter, bias, x.shape[-1], mx_banks[0].shape[-1],
+            weight_axes)[1]
 
 
 def _run_packed(
@@ -466,17 +570,18 @@ def mxfp8_grouped_gemm(
         x, (bank,), group_sizes, compute=compute, out_dtype=out_dtype, gather=gather)
     if total_rows == 0 or width == 0:
         return jnp.zeros((total_rows, width), out_dt)
-    plan, whole = _shard_plan(
-        x, (bank,), sizes_i32, layer, gather, scatter, bias, depth, width, weight_axes)
-    route = selection.select(MXFP8_GROUPED, MxFp8GroupedCase(compute_dt, precision, whole, interpret))
-    if route.kernel == "xla":
-        return _xla_grouped_gemm(
-            x, bank, sizes_i32, compute_dt=compute_dt, out_dt=out_dt, precision=precision,
-            layer=layer, gather=gather, scatter=scatter, bias=bias, total_rows=total_rows)
-    return _run_packed(
-        plan, x, (bank,), sizes_i32, compute_dt=compute_dt, out_dt=out_dt, total_rows=total_rows,
-        depth=depth, width=width, layer=layer, gather=gather, scatter=scatter, bias=bias,
-        activation=None, limit=None, interpret=interpret)
+    with _mesh_scope(x, bank, sizes_i32, layer, gather, scatter, bias):
+        plan, whole = _shard_plan(
+            x, (bank,), sizes_i32, layer, gather, scatter, bias, depth, width, weight_axes)
+        route = selection.select(MXFP8_GROUPED, MxFp8GroupedCase(compute_dt, precision, whole, interpret))
+        if route.kernel == "xla":
+            return _xla_grouped_gemm(
+                x, bank, sizes_i32, compute_dt=compute_dt, out_dt=out_dt, precision=precision,
+                layer=layer, gather=gather, scatter=scatter, bias=bias, total_rows=total_rows)
+        return _run_packed(
+            plan, x, (bank,), sizes_i32, compute_dt=compute_dt, out_dt=out_dt, total_rows=total_rows,
+            depth=depth, width=width, layer=layer, gather=gather, scatter=scatter, bias=bias,
+            activation=None, limit=None, interpret=interpret)
 
 
 def mxfp8_grouped_gated(
@@ -492,24 +597,25 @@ def mxfp8_grouped_gated(
         x, (gate_bank, up_bank), group_sizes, compute=compute, out_dtype=out_dtype, gather=gather)
     if total_rows == 0 or width == 0:
         return jnp.zeros((total_rows, width), out_dt)
-    plan, whole = _shard_plan(
-        x, (gate_bank, up_bank), sizes_i32, layer, gather, None, None, depth, width, weight_axes)
-    route = selection.select(
-        MXFP8_GROUPED, MxFp8GroupedCase(compute_dt, precision, whole, interpret, activation))
-    if route.kernel == "xla":
-        g_out = _xla_grouped_gemm(
-            x, gate_bank, sizes_i32, compute_dt=compute_dt, out_dt=compute_dt, precision=precision,
-            layer=layer, gather=gather, scatter=None, bias=None, total_rows=total_rows)
-        u_out = _xla_grouped_gemm(
-            x, up_bank, sizes_i32, compute_dt=compute_dt, out_dt=compute_dt, precision=precision,
-            layer=layer, gather=gather, scatter=None, bias=None, total_rows=total_rows)
-        return activations.gated_product(activation, implementation="xla")(
-            *activations.swiglu_clamped(g_out, u_out, limit)
-        ).astype(out_dt)
-    return _run_packed(
-        plan, x, (gate_bank, up_bank), sizes_i32, compute_dt=compute_dt, out_dt=out_dt,
-        total_rows=total_rows, depth=depth, width=width, layer=layer, gather=gather, scatter=None,
-        bias=None, activation=activation, limit=limit, interpret=interpret)
+    with _mesh_scope(x, gate_bank, up_bank, sizes_i32, layer, gather):
+        plan, whole = _shard_plan(
+            x, (gate_bank, up_bank), sizes_i32, layer, gather, None, None, depth, width, weight_axes)
+        route = selection.select(
+            MXFP8_GROUPED, MxFp8GroupedCase(compute_dt, precision, whole, interpret, activation))
+        if route.kernel == "xla":
+            g_out = _xla_grouped_gemm(
+                x, gate_bank, sizes_i32, compute_dt=compute_dt, out_dt=compute_dt, precision=precision,
+                layer=layer, gather=gather, scatter=None, bias=None, total_rows=total_rows)
+            u_out = _xla_grouped_gemm(
+                x, up_bank, sizes_i32, compute_dt=compute_dt, out_dt=compute_dt, precision=precision,
+                layer=layer, gather=gather, scatter=None, bias=None, total_rows=total_rows)
+            return activations.gated_product(activation, implementation="xla")(
+                *activations.swiglu_clamped(g_out, u_out, limit)
+            ).astype(out_dt)
+        return _run_packed(
+            plan, x, (gate_bank, up_bank), sizes_i32, compute_dt=compute_dt, out_dt=out_dt,
+            total_rows=total_rows, depth=depth, width=width, layer=layer, gather=gather, scatter=None,
+            bias=None, activation=activation, limit=limit, interpret=interpret)
 
 
 def project_or_decode(
