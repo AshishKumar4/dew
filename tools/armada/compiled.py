@@ -5,8 +5,9 @@ CPU). Now a shard (.github/workflows/train-gha.yml) starts from the programs kep
 it can only read (`lay`), and leaves those it added and the names of those it read as an artifact (`pack`).
 Once its commit is main, gha-compiled.yml finds the run that tested it (`tested`) and joins them to the
 class's (`join`), so a commit that never lands leaves nothing in them. The keys are JAX's own: a program
-that changed, or another jaxlib, flag or CPU, is another key, and what no shard reads any more is the first
-to leave when a class outgrows its size.
+that changed, or another jaxlib, flag or CPU, is another key, so no lock names the caches (a third of its
+changes left JAX as it was), and what no shard reads any more is the first to leave when a class outgrows
+its size.
 
 JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
 program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
@@ -59,11 +60,16 @@ def lay(kept: Path, root: Path, held: Path) -> None:
         held.write_text(json.dumps(list(pool.map(written, entries(kept)))))
 
 
-def pack(root: Path, held: Path, archive: Path) -> None:
+def pack(root: Path, held: Path, archive: Path, verdicts: Path) -> None:
     """Write what a shard added to `root` since `lay` into `archive`, plain, and the names of what it read:
-    all it was laid where the disk keeps no access times to tell."""
+    all it was laid where the disk keeps no access times to tell. No archive where a task of the shard's, as
+    its `verdicts` state them, was not green: what it compiled may be why, and kept would be why again."""
     import zstandard
 
+    tasks = [task for each in verdicts.glob("*.json") for task in json.loads(each.read_text()).values()]
+    if not tasks or any(task.get("exit") != 0 for task in tasks):
+        print("a shard with a task that was not green leaves no programs")
+        return
     before, laid, read, added = set(json.loads(held.read_text())), [], [], 0
     with tarfile.open(archive, "w") as packed:
         def add(name: str, content: bytes) -> None:
@@ -128,13 +134,14 @@ def listed(path: str, name: str) -> list[dict[str, Any]]:
 
 def tested(landed: str) -> int | None:
     """The run whose shards tested commit `landed`, or None: main's own train workflow, started by the
-    repository's owner as the land queue starts it, every task green, its receipt naming that whole commit.
-    A run's title is its starter's words, and one on another branch runs that branch's workflow: neither says
-    what was tested (row 19604)."""
+    repository's owner as the land queue starts it, run to its end, its receipt naming that whole commit. A
+    commit lands past a red that does not repeat, whose shard left nothing here (`pack`). A run's title is
+    its starter's words, and one on another branch runs that branch's workflow: neither says what was tested
+    (row 19604)."""
     started = asked("actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100")
     for run in started["workflow_runs"]:
         nonce = run["display_title"].removeprefix("train-gha shards ")
-        if not (run["head_branch"] == "main" and run["conclusion"] == "success"
+        if not (run["head_branch"] == "main" and run["conclusion"] in ("success", "failure")
                 and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
                 and nonce.startswith(landed[:9])):
             continue
@@ -155,7 +162,7 @@ def left(run: int) -> list[str]:
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
-    """The caches `ref` keeps for `cpu_class`, under any lock, by where commit `landed` stands to the landing
+    """The caches `ref` keeps for `cpu_class`, by where commit `landed` stands to the landing
     each is of: "ahead" of it, "behind" it, "identical". Asked where it is acted on: a job run again keeps
     what the jobs before it answered, however many commits have landed since (row 19605)."""
     stands: dict[str, list[int]] = {"ahead": [], "behind": [], "identical": [], "diverged": []}
@@ -178,7 +185,8 @@ def replace(cpu_class: str, landed: str, ref: str) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, places in (("lay", "kept root held"), ("pack", "root held archive"), ("join", "kept")):
+    for name, places in (("lay", "kept root held"), ("pack", "root held archive verdicts"),
+                         ("join", "kept")):
         command = commands.add_parser(name)
         for place in places.split():
             command.add_argument(place, type=Path)
@@ -192,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         case "lay":
             lay(given.kept, given.root, given.held)
         case "pack":
-            pack(given.root, given.held, given.archive)
+            pack(given.root, given.held, given.archive, given.verdicts)
         case "find":
             run = tested(os.environ["GITHUB_SHA"])
             print(f"run={run or ''}\nclasses={json.dumps(left(run) if run else [])}")
