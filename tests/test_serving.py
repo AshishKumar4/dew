@@ -1,9 +1,9 @@
 """A served request draws what the same request draws alone.
 
-The server keeps a resident cache and moves rows in and out of it, so the
-checks are that no row sees another row's state: a batch of mixed lengths
-and budgets, a row admitted while others run, a slot reused after its row
-left, a queue longer than the slots, and a request too large for the cache.
+A server keeps a resident cache and moves rows in and out of it. Each flow here (`serving_support.Flow`) is
+one server and what comes to it, over a task whose draws hang on every state it reads: prompts in pieces,
+prefixes read from pages, blocks verified beside prompts, rows that outgrow their pool, weights on a mesh. The
+likelihoods are held to a full forward's by check 1, over each arithmetic a server's steps run.
 """
 
 import contextlib
@@ -17,1221 +17,292 @@ import pytest
 from arm_arithmetic import float64_held
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import Digits, allocated_cache, attending, decoder, initialized, serving_task as task
+from model_support import attending, decoder, initialized, moved, serving_task as task
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
+    BUDGETS,
+    PROMPTS,
+    VOCAB,
+    Flow,
     Served,
     assert_drawn_alone,
-    assert_same_draws,
+    assert_flows,
     assert_same_generation,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
-    assert_served_to_the_bit,
+    drew,
+    flow_task,
+    hybrid_model,
+    hybrid_task,
     paged_rows,
+    parallel_hybrid_model,
+    placed,
     served,
     submitted,
 )
 from sharded import assert_sharded
 
-from dew.inference import RunProcessor, TextGeneration
+from dew.inference import TextGeneration
 from dew.inference.banks import HeldBanks
-from dew.inference.loading import place
 from dew.inference.serving import DenseKV, PagedKV, Server
-from dew.interop.decoder_parts import decoder_axes
 from dew.mesh import BATCH_AXES
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.kv_cache import POOLED, KVCache, leaf_name
-from dew.nn.sharding import boxed
 from dew.sampling import Sampling, Speculative
-from dew.training import Layout, MeshSpec
+from dew.training import MeshSpec
 
-VOCAB = 13
-EOS = 12
-PROMPTS = ["12", "5", "1234567", "98", "321"]
-BUDGETS = [5, 9, 3, 12, 7]
-MESH_SEEDS = 16
-"""The mesh server's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` (2026-10-21,
-on armada: 16 for each of the three meshes)."""
-INTERPRETED_BUDGETS = [2, 3, 1, 4, 2]
-"""`PROMPTS`' budgets where an interpreted kernel runs each step's launches: a few tokens a request, each
-ending at its own step."""
-
-
-def workload(draw, budgets=BUDGETS) -> list:
-    """`draw(prompt, budget, key=index)` of each of the workload's prompts (`PROMPTS`) at `budgets`: a lone
-    call's draws, or a server's tickets where `draw` submits."""
-    return [draw(prompt, budget, key=index)
-            for index, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=True))]
+PAGES = PagedKV(page_size=4, pages=40, prefix_cache=True)
+"""Pages of four prompt tokens, shared."""
+SHARED = (1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3)
+"""Three pages of prompt."""
+PREFIXED = ((((*SHARED, 4, 5, 6), 12),), (((*SHARED, 4, 5, 7, 8), 7), ((*SHARED, 9), 12), (SHARED, 7)))
+"""A prompt, then three that begin with its first three pages, one of them agreeing past them, one ending
+there."""
+APART = (((*SHARED, 4), 12), ((5, 6), 7), ((7, 8, 9, 1, 2), 12), ((*SHARED, 5, 6, 7), 7), ((3,), 12))
+"""Five requests of unlike lengths and budgets, more than the slots."""
+SHORT = tuple((tuple(map(int, prompt)), budget)
+              for prompt, budget in zip(PROMPTS, (7, 12, 7, 12, 7), strict=True))
+OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
+"""Five requests whose rows seat in a pool of eight pages of four and draw past it."""
+LAUNCHED = tuple((prompt, budget) for (prompt, _), budget in zip(SHORT, (2, 3, 2, 3, 2), strict=True))
+"""Requests of a few tokens each, for a flow whose every launch is interpreted."""
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(stack_scan):
-    """A bf16 decoder served on a two-device mesh whose slots split its rows, its layers each its own or
-    scanned as one stack, the GEMM template named and interpreted as an H100's: its projections take the
-    template's launch on each device's own rows, each weight entering whole (`dew.nn.sharding.FORWARD`,
-    traced under `placing`), as a trainer's step takes them per shard, and every request draws what it
-    draws alone on one device: a served step traced under no placement left every product to the
-    partitioner, which no launch takes."""
-    from dew.nn.kernels import generation
-
-    model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128, num_layers=2)
-    bound = TextGeneration(model, initialized(model), RunProcessor(Digits()), sampling=task().sampling)
-    with boxed(decoder_axes(model)):
-        placed = bound.bind(place(bound.variables, MeshSpec().build(jax.devices()[:2]),
-                                  Layout(min_shard=1, tolerance=1.0)))
-    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as routes):
-        _, tickets = served_alongside(placed, slots=2, admission=2, budgets=INTERPRETED_BUDGETS)
-        alone = workload(bound, INTERPRETED_BUDGETS)
-    assert any(route.choice is generation.Choice.GROUPED_MATMUL and route.kernel == "mosaic"
-               for route in routes), routes
-    for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
-        assert_same_draws(ticket.result(), lone)
+def states(first: tuple[int, ...], *flips: tuple[int, ...]) -> tuple:
+    """Rounds of one request each: `first`, then it with each of `flips`' places changed."""
+    return tuple(((tuple(token + 5 if at in flip else token for at, token in enumerate(first)), 7),)
+                 for flip in ((), *flips))
 
 
-@pytest.mark.mesh(devices=3)
-def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_devices_launch():
-    """A bf16 decoder decoding on one device with no mesh, its prompts prefilled on two devices of their own
-    whose rows split, the GEMM template named and interpreted as an H100's: the prefill's projections take
-    the template's launch on each prefilling device's rows, each weight whole (`dew.nn.sharding.FORWARD`,
-    which the prefill takes on its mesh whether or not the decode has one), and every request draws what
-    it draws alone: an unmeshed server traced its prefill under no placement, whose chosen launch the
-    partitioned rows refused."""
-    from dew.nn.kernels import generation
-
-    model = decoder().clone(dtype="bfloat16", emb_features=64, max_seq_len=128)
-    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()), sampling=task().sampling)
-    placed = dataclasses.replace(lone, variables=jax.device_put(lone.variables, jax.devices()[0]))
-    prefilling = MeshSpec().build(jax.devices()[1:3])
-    # Prompts two at a time, each admission's rows split one a prefilling device: a lone row's admission
-    # splits over none, which no launch takes whole on that mesh and the chosen kernel would refuse.
-    requests = list(zip(PROMPTS[:4], INTERPRETED_BUDGETS[:4], strict=True))
-    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic")):
-        server = Server.from_task(placed, slots=4, capacity=128, admission=2, prefill_mesh=prefilling)
-        assert_drawn_alone(served(server, requests), lone, requests)
+def unshared(pages: int, page_size: int = 4) -> PagedKV:
+    """A pool of `pages` whose prompts share none."""
+    return PagedKV(page_size=page_size, pages=pages, prefix_cache=False)
 
 
-def test_a_servers_programs_are_kept_by_their_admissions_trees():
-    """A server keeps a prefill's and a step's programs by their admission as the program reads it: two
-    admissions whose leaves are shaped alike, one carrying a prompt's image groups and the other its block
-    groups, or alike but in a leaf's dtype, each run their own (row 19396: kept by the leaves' shapes alone,
-    the second ran the first's executable, which takes the first's tree)."""
-    from dew.inference.serving_kernel import Dispatched
-    from dew.nn.kernels.options import program
-
-    def weighed(weight, admission, settled=False):
-        del settled
-        scale = 2 if "image_groups" in admission else 3
-        return weight * scale + sum(jnp.sum(leaf) for leaf in jax.tree.leaves(admission))
-
-    dispatched = Dispatched(program(weighed, static_argnums=(2,)), varying=(1,))
-    tokens, weight = jnp.ones((2, 4), jnp.int32), jnp.float32(10)
-    for name, scale in (("image_groups", 2), ("block_groups", 3)):
-        for held in (tokens, tokens.astype(jnp.int16), tokens + 1):
-            admission = {"tokens": held, name: jnp.zeros((2, 4), jnp.int32)}
-            assert float(dispatched(weight, admission)) == 10 * scale + int(jnp.sum(held))
+def held(pages: int, **tier) -> PagedKV:
+    """A pool of `pages` of four, its prefixes' pages and recurrent states kept as `tier` says."""
+    return PagedKV(page_size=4, pages=pages, prefix_cache=True, **tier)
 
 
-PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
-"""Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
-an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
+NINE, TWELVE = (1, 2, 3, 4, 1, 2, 3, 4, 1), (1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4)
+ONE_SLOT = {"slots": 1, "admission": 1}
+FLOWS = {
+    # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
+    # drafter's keys and states.
+    "pieces": Flow("depths", PREFIXED, {"chunk": 3}, idle=4, prepared=True),
+    # Its last piece as wide as the others only where each is cut as a step runs it.
+    "pieces, prepared for none": Flow("depths", ((((*SHARED, 9, 4), 12),),), {"cache": PAGES, "chunk": 2},
+                                      idle=6),
+    "pieces of a token": Flow("depths", (APART[:2],), {"chunk": 1, "cache": unshared(32)}, slots=2),
+    "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28),
+    "prefix, pieces": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 2, "decode_steps": 2}, hits=28,
+                           idle=7, prepared=True),
+    "recurrent prefix": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=12, idle=3,
+                             prepared=True),
+    "loop prefix": Flow("loop", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
+    "drafter prefix": Flow("drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
+    # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
+    "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28),
+    "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=12),
+    "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
+    "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
+    "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
+    # Weights on a mesh, a group of rows a device.
+    "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
+    "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
+    "tensor": Flow("sampled", (APART, ((SHORT[2]),)), {"cache": PAGES, "chunk": 3}, mesh="tensor", slots=8),
+    # Each prompt's chunk and cache whole on its positions' axis, over which the template maps (row 17061).
+    "sequence": Flow("sampled", (APART,), {"cache": PAGES, "chunk": 4}, mesh="sequence", slots=8,
+                     chosen={"attention": "template"}),
+    "experts": Flow("experts", (APART,), {"decode_steps": 4}, mesh="experts", slots=8, admission=8),
+    # Pools their rows outgrow, and fill to the last page.
+    "tight": Flow("guided", (OUTGROWING,), {"cache": PagedKV(page_size=4, pages=8), "decode_steps": 2},
+                  slots=3, preempts=True),
+    "tight, drafted": Flow("depths", ((((1, 2, 3, 4, 5, 6, 7), 24), ((1, 2, 3), 24)), OUTGROWING),
+                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg"),
+    "seated as preempted": Flow("depths", tuple((((1, 2, 3, 4), 14), ((5, 6, 7, 8, 9, 1)[:length], 14))
+                                                for length in range(1, 7)),
+                                {"cache": unshared(26, page_size=1)}, slots=3, preempts=True),
+    "a page": Flow("sampled", ((((1, 2, 3, 4), 1),),), {"cache": unshared(1)}, **ONE_SLOT),
+    "to the last slot": Flow("sampled", ((((SHARED * 6)[:64], 1),),), {"cache": unshared(16)}, **ONE_SLOT),
+    # A recurrent state kept beside a prefix's pages: where one is kept, by which prompt, and on the host.
+    "states": Flow("hybrid", states(TWELVE, (), (9,), (1,), (), (6,)), {"cache": PAGES},
+                   hits=(0, 8, 16, 16, 24, 24)),
+    "states every page": Flow("hybrid", states(TWELVE, (6,)), {"cache": held(40, prefix_state_every=1)},
+                              hits=(0, 4)),
+    "states booked twice": Flow("hybrid", (states(TWELVE)[0], states(TWELVE)[0] * 2), {"cache": PAGES},
+                                admission=1, hits=(0, 16)),
+    "state evicted": Flow("hybrid", states(TWELVE, (1,), ()), {"cache": held(8, prefix_states=1)},
+                          hits=(0, 0, 0), **ONE_SLOT),
+    "state without its pages": Flow(
+        "hybrid", (*states(NINE), *states(TWELVE, (0,), (0, 1))[1:], *states(NINE)),
+        {"cache": held(8, prefix_states=4, host_pages=1)}, hits=(0, 0, 0, 0), **ONE_SLOT),
+    "pages from the host": Flow("hybrid", states(TWELVE, (0,), ()), {"cache": held(
+        6, prefix_states=4, host_pages=8)}, hits=(0, 0, 8), **ONE_SLOT),
+    "state from the host": Flow("hybrid", states(NINE, (0,), ()), {"cache": held(
+        8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
+    "states past the host's pages": Flow("thin hybrid", states(NINE, (0,), (0, 1), (0, 2), (0, 1), (0,)),
+                                         {"cache": held(8, prefix_states=1, host_pages=2)}, **ONE_SLOT),
+    # What the weights and the cache are held as.
+    "int8 weights": Flow("int8", (SHORT,)), "fp8 weights": Flow("fp8", (SHORT,)),
+    "past the default cache": Flow("context", (SHORT,)),
+    "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}),
+    "offloaded, drafted": Flow("depths", (SHORT,), {"cache": PagedKV(
+        layout=KVCache(page_size=16, offloaded=True))}),
+}
+"""Each flow, by what it is there for."""
 
 
-@attending("reference")
-@pytest.mark.parametrize("case", PACKED_SEEDS)
-def test_inference_projection_layout_preserves_special_attention_logits(case):
-    """The inference layout of a decoder's projections (`inference_projections`, its projections packed)
-    over a decoder that shares its last layer's keys and values, reads its values from its keys, or gates
-    its attention's output: every logit on par with the plain layout's from the plain model in float64
-    (check 1, two layouts of one model's weights), the logits whole and each a leaf of its own, over drawn
-    weights and tokens."""
-    from model_support import float64_twin
+@pytest.mark.parametrize("name", [pytest.param(name, marks=pytest.mark.mesh(devices=flow.devices))
+                                  if flow.devices > 1 else name for name, flow in FLOWS.items()])
+def test_a_flow_of_requests_draws_what_each_draws_alone(name):
+    """Each of `FLOWS`: every request draws what it draws alone, whatever came with it (`assert_flows`).
 
-    from dew.nn.projections import inference_projections, projection_groups, unpacked
-
-    model = CausalTransformer(
-        vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16,
-        mlp_features=64, max_seq_len=64,
-        kv_shared_layers=(1,) if case == "kv_shared" else None, attention_k_eq_v=case == "k_eq_v",
-        v_norm=case == "k_eq_v", output_gate=case == "output_gate")
-    if case in ("gated_streams", "qkvz"):
-        from dew.nn.engram import Engram
-        from dew.nn.hyper_connections import HyperConnections
-        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-
-        mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
-                                   linear_key_head_dim=8, linear_value_head_dim=8,
-                                   linear_conv_kernel_dim=4, fused_in_proj=case == "qkvz")
-        lookup = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=2, vocab_size=32,
-                        n_heads=2, head_dim=8, compressed_vocab_size=32, ple_conv_kernel_size=2)
-        model = model.clone(vocab_size=32, dtype=jnp.bfloat16, mixer=mixer, pre_norms=False,
-                            hyper_connections=HyperConnections(hc_mult=4, head="gated", hc_lowrank=16),
-                            engram=lookup, final_norm=False)
-    init = jax.jit(lambda key, tokens: nn.unbox(model.init(key, tokens)))
-
-    def draw(seed):
-        """A seed's weights, their inference layout, packed once as a server packs them, and tokens."""
-        tokens = jax.random.randint(jax.random.fold_in(jax.random.key(5), seed), (2, 8), 0, VOCAB)
-        variables = init(jax.random.fold_in(jax.random.key(13), seed), tokens)
-        return variables, inference_projections(model, variables), tokens
-
-    def logits(module, variables, tokens):
-        """The logits, whole and each logit a leaf of its own, so no other logit's rounding error buys
-        budget for one wrong logit's."""
-        out = module.apply(variables, tokens)
-        return {"logits": out, "each": tuple(out.reshape(-1))}
-
-    if case in ("gated_streams", "qkvz"):
-        original, packed, _ = draw(0)
-        groups = projection_groups(model, original)
-        assert {"down_inject_proj", "in_proj_all", "kv_proj"} <= {group.packed for group in groups}
-        restored = unpacked(model, packed)
-        assert jax.tree.structure(restored) == jax.tree.structure(original)
-        for before, after in zip(jax.tree.leaves(original), jax.tree.leaves(restored), strict=True):
-            np.testing.assert_array_equal(before, after)
-    wide = float64_twin(model)
-    assert_as_exact(lambda variables, packed, tokens: logits(model, packed, tokens),
-                    dew_path(lambda variables, packed, tokens: logits(model, variables, tokens)), draw,
-                    f"{case} packed projections", seeds=PACKED_SEEDS[case],
-                    truth_fn=lambda variables, packed, tokens: logits(wide, variables, tokens))
+    A prediction depth holds token `t` past `t - 1`'s place, so a page's last keys at each depth are the
+    tokens after it: two prompts that part right after a page share up to the page before, where a sampled
+    row, a loop's drafts or a block drafter's windows share it, and a stack with a recurrent state shares a
+    prefix as deep as one was kept, the first piece of a prompt reaching back over what its depths read past
+    the pages. A step runs its rows' blocks and its prompts' pieces in one forward, over one group of rows or
+    several (row 19415), and pieces that end no prompt beside no row that draws run no block. A row whose
+    budget's last token would land past its pages writes no slot past them, and one preempted seats again
+    holding its last draw unfed, its key, history and grammar where they were; a slot is charged for each
+    token a step feeds, not for each draw. A state goes with its prefix's deepest page alone, the later
+    booking's where two prompts leave one together; a store of one entry evicts it or sends it to the host's
+    tier, which reads nothing back without its pages."""
+    flow = FLOWS[name]
+    server = assert_flows(flow)
+    if "weights" not in name and not flow.apart:
+        # Prompts prefill in the rows' own forward.
+        assert server.mixed_refusal is None, server.mixed_refusal
+    if name.startswith("offloaded"):
+        pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+                  if leaf_name(path) in POOLED]
+        assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
+    if name == "states past the host's pages":
+        assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
 
 
-@pytest.mark.parametrize("dtype", ["int8", "fp8"])
-def test_quantized_weights_serve_the_same_greedy_text_as_the_task(dtype):
-    from dew.quantization import Quantization
-
-    pytest.importorskip("qwix")
-    bound = task().quantized(Quantization(dtype=dtype, weight_only=True))
-    server = Server.from_task(bound, slots=2, capacity=128)
-    for result, prompt in zip(server(["12", "567"], 4, key=3), ("12", "567"), strict=True):
-        alone = bound(prompt, 4, key=3)
-        assert result.text == alone.text
-        assert_same_draws(result, alone)
-
-
-def test_a_server_holds_rows_past_the_cache_its_model_opens_by_default_within_its_stated_context():
-    """A decoder whose default cache (`max_seq_len`, 64 slots) a loader opens below the context its checkpoint
-    states (`context_length`, 256): a server's rows of 128 slots hold within that context
-    (`protocols.cache_ceiling`), each served row the task's own draw."""
-    base = task(capacity=64)
-    bound = TextGeneration(base.model.clone(context_length=256), base.variables, RunProcessor(Digits()),
-                           sampling=base.sampling)
-    requests = [("12", 4), ("567", 4)]
-    assert_drawn_alone(served(Server.from_task(bound, slots=2, capacity=128), requests), bound, requests)
+def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
+    """Rows whose untrained depths draft what the target seldom keeps, each drafting as deep as its own kept
+    candidates pay for (`Speculative.price`), over a pool too small for them: the steps narrow as the deepest
+    row does, those that admit prompts beside the rows among them (row 19427), a step of pieces alone is one
+    program whatever the widths of the blocks beside the others, and every request draws what the lone call
+    draws, whose every block is as wide as the plan's."""
+    requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
+    server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
+                               admission=1, preempts=True, prepared=True))
+    calls = [call for call in server.programs.calls.values() if (call.placement.width or 6) < 6]
+    assert {call.size is not None for call in calls} == {True, False}
+    alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
+             for each in compiled}
+    assert alone == {server.sizes.whole}
 
 
-@pytest.mark.parametrize("options", [{}, {"cache": PagedKV(page_size=16, pages=12)}],
-                         ids=["dense", "paged"])
-def test_a_multimodal_model_serves_over_its_language_models_cache(options):
-    """A wrapper that conditions its language model on images, as Qwen3.5 and Gemma 3 load,
-    holds its cache in that language model, whose layout a server replaces through the wrapper
-    (`Layered.with_kv_cache`), dense or paged: every served row of a text prompt is the greedy
-    continuation a fresh full forward gives at each token, and the lone task call's."""
+def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_it_draws_alone():
+    """Rows of a looped stack of recurrent and attention layers, some ended by a stop their verify accepted
+    among a block's candidates, others by one drawn after them: a finished row's state is kept as its history
+    without its last token leaves it, so a prompt that goes on from the row reads that state and then the
+    stop, where a state that had read the stop would read it twice."""
+    # Pages of one token, so every history ends at a page's end, where a state is kept.
+    server = Flow("looped hybrid", (), {"cache": PagedKV(page_size=1, pages=256, prefix_cache=True,
+                                                         prefix_states=64)}).opened()
+    prompts = [((1 + index, 2, 3, 4), 24) for index in range(8)]
+    histories = [ticket.result().host().tokens[0].tolist() for ticket in served(server, prompts)]
+    ended = [each[:each.index(5, 4) + 1] for each in histories if 5 in each[4:]]
+    assert len(ended) > 3 and not server.prefix_hits
+    again = [((*each, 6, 7), 7) for each in ended]
+    tickets = served(server, again, first=50)
+    assert server.prefix_hits >= sum(len(each) - 1 for each in ended)
+    assert_drawn_alone(tickets, flow_task("looped hybrid"), again, first=50)
+
+
+@pytest.mark.parametrize("kind, options", [("sampled", {}), ("depths", {"cache": PAGES, "chunk": 5})],
+                         ids=["sampled", "drafted, paged, in pieces"])
+def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before(kind, options):
+    """Weights reloaded as rows draw, one of them still waiting for a slot: the tokens read before are the old
+    weights' greedy walk, and every one after the walk the new weights take from the prompt and those tokens.
+    A row that went on over keys, states or scores of the old weights would leave that walk."""
+    old = flow_task(kind)
+    old = dataclasses.replace(old, sampling=dataclasses.replace(old.sampling, temperature=0.0))
+    new = old.bind(initialized(old.model, jnp.ones((1, 4), jnp.int32), key=1))
+    requests = [((*SHARED, 4, 5, 6), 20), ((*SHARED, 9), 20), ((5, 6), 20)]
+    server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
+    tickets = submitted(server, requests)
+    # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
+    while not tickets[0].tokens:
+        server.step()
+        if server.programs.behind is not None:
+            server.programs.behind[1].result()
+    server.reload(new.variables)
+    before = [list(ticket.tokens) for ticket in tickets]
+    # Over shared pages the second prompt waits for the first one's, and the third takes its slot.
+    assert sum(map(bool, before)) == 2
+    server.run()
+    for ticket, held_before, (prompt, budget) in zip(tickets, before, requests, strict=True):
+        drawn, _, _ = drew(ticket.result(), budget)
+        kept = len(held_before)
+        assert drawn[:kept] == drew(old([prompt], budget, key=0), budget)[0][:kept]
+        on = [(*prompt, *held_before)]
+        assert drawn[kept:] == drew(new(on, budget, key=0), budget)[0][:budget - kept]
+
+
+def test_a_multimodal_model_serves_over_its_language_models_cache():
+    """A wrapper that conditions its language model on images holds its cache in that language model, whose
+    layout a server replaces through the wrapper (`Layered.with_kv_cache`): every served row of a text prompt
+    over a paged one is the greedy continuation a fresh full forward gives at each token."""
     from model_support import greedy_walk
     from tiny_models import build_model, tiny_inputs
 
     model = build_model("multimodal_transformer", dtype="float32").with_cache_capacity(128)
     args, fields = tiny_inputs("multimodal_transformer", jax.random.key(0))
     params = initialized(model, *args, key=1, **fields)
-    bound = TextGeneration(model, params, RunProcessor(Digits()), sampling=Sampling(temperature=0))
-    alone = workload(bound)
-    _, tickets = served_alongside(bound, **options)
-    for ticket, lone, prompt, budget in zip(tickets, [*alone, alone[2]], [*PROMPTS, PROMPTS[2]],
-                                            [*BUDGETS, BUDGETS[2]], strict=True):
-        served = ticket.result()
-        assert_same_draws(served, lone)
-        ids = np.asarray([Digits().encode(prompt)], np.int32)
-        # A generation's tokens are the prompt and its continuation.
-        walked = greedy_walk(model, params, ids, budget)
-        np.testing.assert_array_equal(served.host().tokens[:, :walked.shape[1]], walked)
+    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=4, capacity=128,
+                              cache=PagedKV(page_size=16, pages=12))
+    for ticket, (prompt, budget) in zip(served(server, SHORT), SHORT, strict=True):
+        walked = greedy_walk(model, params, np.asarray([prompt], np.int32), budget)
+        np.testing.assert_array_equal(ticket.result().host().tokens, walked)
 
 
-DELTA_NET = {"linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 6,
-             "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}
-"""`hybrid_model`'s gated delta net's fields."""
-
-THIN_DELTA_NET = {"linear_num_key_heads": 1, "linear_num_value_heads": 1, "linear_key_head_dim": 4,
-                  "linear_value_head_dim": 4, "linear_conv_kernel_dim": 2}
-"""A delta net of one 4-by-4 value head and a two-tap convolution: a row state of 224 bytes, under half
-a page of four tokens' keys (512 bytes, beside their values' bounds), so a host tier holds more states than
-pages."""
-
-
-def _settled_launches(compiled) -> int:
-    """The launches of `compiled` that read a matrix ahead of their waits (`compiling.SETTLED`), none of them
-    written by it first (`compiling.settled_reads`)."""
-    from dew.nn.kernels.templates import compiling
-    from dew.telemetry import hlo
-
-    compiling.settled_reads(compiled)
-    (module,) = hlo.compiled_modules(compiled)
-    return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
-               for computation in hlo.walk(module).computations for each in computation.instructions
-               if each.opcode == "custom-call")
-
-
-@pytest.mark.parametrize(("target", "slots"), [("sm90", 2), ("sm103", 1), ("sm100", 1)])
-def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
-    """A server's decode step through the real serving compilation
-    path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
-    17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
-    the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
-    unstated emits zero settled reads. On a single decode row the reduction takes the
-    weights in their depth-contiguous layout without transposing a matrix."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.batch import unboxed
-    from dew.inference import serving_kernel
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.options import compiler_options
-
-    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
-                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
-    # Its weights held in the dtype its projections read, each read as it is held.
-    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
-                          jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
-    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=slots,
-                              capacity=64)
-    mesh = Mesh(np.array(generation.compile_only_gpus(target)), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-
-    def placed(tree):
-        return jax.tree.map(
-            lambda leaf: None if leaf is None else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
-                                                                        sharding=on_gpu),
-            tree, is_leaf=lambda leaf: leaf is None)
-
-    variables = placed(server.variables)
-    resident, carried = placed(server._resident), placed(server._carried)
-    shapes = serving_kernel.joined(resident, carried)
-    shardings = serving_kernel.state_shardings(mesh, shapes)
-    arguments = (server.model, variables, server.pad_id, server.rows.placement, 1, resident, carried, None,
-                 server.programs.transforms, server.programs.stopping, server.grammar, server.progress,
-                 server.sampling.head)
-
-    with compiling_for(target, mesh):
-        weights = serving_kernel.parameter_formats(variables, slots)
-        formats, _ = serving_kernel.resident_formats(
-            server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
-            server.programs.transforms, server.programs.stopping, server.grammar, server.progress,
-            server.sampling.head,
-            weights=weights)
-        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
-        compiled, settled = serving_kernel.settled_executable(
-            decode_program.executable, arguments, contiguous=serving_kernel.contiguous_paths(weights))
-        if slots == 1:
-            inputs = unboxed(compiled.input_formats[0][0])
-            kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
-                       if leaf_name(path) == "kernel"]
-            assert kernels and all(fmt.layout.major_to_minor == (1, 0) for fmt in kernels)
-            # Even one transpose of a dense kernel would fill this workspace.
-            assert compiled.memory_analysis().temp_size_in_bytes < model.emb_features ** 2 * 2
-            return
-        unstated_args = (*arguments, False)
-        unstated = decode_program.executable(*unstated_args)
-
-    assert settled is True
-    assert _settled_launches(compiled) > 0
-    assert _settled_launches(unstated) == 0
-
-
-def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
-    """The prefill a server runs on a mesh of its own (`Server.from_task`'s `prefill_mesh`), compiled for an
-    H100 as the server compiles it (`serving_apart.PrefillMesh`) at a single-CTA prefill bucket (64 tokens,
-    where `sm90` derives `cluster=1` so `mosaic_gpu._plain` admits settled reads): its projections' launches
-    read their matrices ahead of their waits through the algebra rewrite (`compiling.SETTLED`), while
-    compiling the same program unstated emits zero settled launches (row 17550)."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.inference import serving_kernel
-    from dew.nn.kernels import generation
-    from dew.nn.sharding import FORWARD, placing, whole
-
-    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
-                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
-    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
-    server = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=2, capacity=256,
-                              prefill_mesh=MeshSpec().build(jax.devices()[:1]))
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    assert server.programs.apart is not None
-    model, variables, pad_id, placement, slots, admission, progress, _ = server.programs.apart._arguments(
-        server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
-        server.programs.blank(1, 64, ()), server.progress, None, shapes=True)
-    variables, admission = jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), (variables, admission))
-    arguments = (model, variables, pad_id, placement, slots, admission, progress, None)
-    program = serving_kernel.apart_program()
-    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
-        compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
-        unstated_args = (*arguments, False)
-        unstated = program.executable(*unstated_args)
-    assert settled is True
-    assert _settled_launches(compiled) > 0
-    assert _settled_launches(unstated) == 0
-
-
-@pytest.mark.parametrize("dtype, cache", [("bfloat16", DenseKV()), ("float32", DenseKV()),
-                                          ("float32", PagedKV(page_size=16, pages=4)),
-                                          ("bfloat16", PagedKV(page_size=16, pages=4))],
-                         ids=["bf16", "fp32", "fp32, paged", "bf16, paged"])
-def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, cache):
-    """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
-    server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, a reduction
-    and a write a layer, which only the template's paged decode would choose its walk by, and its fast form
-    walks plainly; an fp32 paged step kept one too, though the template takes no fp32 pages), and normed
-    query and key heads cost it no more than one launch a layer over a decoder without them. A bf16 paged
-    step takes the template, named here."""
-    from jax.sharding import Mesh
-    from kernel_compile import compiling_for
-
-    from dew.nn.kernels import generation
-    from dew.telemetry import hlo
-
-    layers = 2
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
-
-    def compiled(qk_norm):
-        model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=layers, num_heads=4,
-                                  head_dim=64, mlp_features=512, max_seq_len=64, dtype=dtype, qk_norm=qk_norm)
-        params = jax.tree.map(lambda leaf: leaf.astype(dtype), initialized(model))
-        served = Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=1, capacity=64,
-                                  cache=cache).model
-
-        def logits(params, cache, ids):
-            return served.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[0]
-
-        paged = {"paged_decode": "template"} if isinstance(cache, PagedKV) and dtype == "bfloat16" else {}
-        with compiling_for("sm103", mesh), generation.chosen(**paged):
-            held = jax.eval_shape(lambda params: allocated_cache(served, params, 1), params)
-            arguments = (jax.eval_shape(lambda params: params, params), held,
-                         jax.ShapeDtypeStruct((1, 1), jnp.int32))
-            (module,) = hlo.compiled_modules(jax.jit(logits, keep_unused=True).lower(*arguments).compile())
-        return arguments, list(hlo.instructions(module))
-
-    arguments, step = compiled(qk_norm=True)
-    names = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(arguments)]
-    read = {operand for each in step for operand in each.operands}
-    unread = [names[each.proto.parameter_number] for each in step
-              if each.opcode == "parameter" and each.entry and each.name not in read]
-    assert not unread, unread
-
-    def launched(step):
-        return sum(each.entry and each.opcode in ("fusion", "custom-call") for each in step)
-
-    assert launched(step) - launched(compiled(qk_norm=False)[1]) <= layers
-
-
-@pytest.mark.parametrize("boxes", [False, True], ids=["arrays", "a draw's boxes"])
-def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(boxes):
-    """A server of weights a caller keeps on the devices, a layer at a time, holds every projection group its
-    model reads packed (`projections.packed_beside`), from its start and through a reload, beside the
-    caller's arrays, none given up: its every step read each group's members apart, a launch each, where a
-    load's store and a scanned one were packed. A draw's own tree, its leaves boxed with their axes' names,
-    is held so too. It draws the tokens a task draws over the same weights, and the reloaded server the same
-    bits."""
-    from dew.nn.projections import pending, projection_groups
-
-    model = measured_decoder()
-    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    bound = TextGeneration(model, params if boxes else nn.unbox(params), sampling=GREEDY)
-    kept = jax.tree.leaves(bound.variables)
-    assert projection_groups(bound.model, bound.variables)
-    server, prompts, drawn = Server.from_task(bound, slots=2, capacity=64), ([5, 6, 7], [9, 8]), []
-    for _ in range(2):
-        assert not pending(bound.model, server.variables)
-        tickets = [server.submit(prompt, 6, key=0) for prompt in prompts]
-        server.run()
-        drawn.append([ticket.result() for ticket in tickets])
-        server.reload(bound.variables)
-    for prompt, first, again in zip(prompts, *drawn, strict=True):
-        np.testing.assert_array_equal(first.host().tokens, bound([prompt], 6, key=0).host().tokens)
-        assert_same_generation(again, first)
-    assert not any(leaf.is_deleted() for leaf in kept)
-
-
-def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
-    """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
-    its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
-    the decode row reads a laid kernel on Rime's GEMV where the runtime lowers Rime's composites, elsewhere
-    reducing it along the contiguous depth (XLA), and a prompt's rows take the launches a row-major weight's
-    would. A row-major kernel beside it keeps its vector, and no kernel or bank is transposed for either
-    (sm103, compile-only)."""
-    import re
-
-    from flax import linen as nn
-    from jax.experimental.layout import Format, Layout
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew import _cache
-    from dew._rime import composites
-    from dew.nn import moe
-    from dew.nn.dense import Dense
-    from dew.nn.kernels import generation
-
-    native = composites.rime_composites_supported()
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    width, hidden, experts, slots = 1024, 256, 16, 4
-    names = ("gate_proj", "up_proj", "down_proj")
-    mixture = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
-
-    class Projected(nn.Module):
-        @nn.compact
-        def __call__(self, x):
-            laid = Dense(width, use_bias=False, dtype=jnp.bfloat16, name="laid_proj")(x)
-            return Dense(width, use_bias=False, dtype=jnp.bfloat16, name="row_proj")(laid)
-
-    def spec(shape, dtype=jnp.bfloat16):
-        return jax.ShapeDtypeStruct(shape, dtype, sharding=on_gpu)
-
-    kernel = spec((width, width))
-    banks = (spec((experts, width, hidden)), spec((experts, width, hidden)), spec((experts, hidden, width)))
-    weights = {f"bf16[{','.join(map(str, leaf.shape))}]" for leaf in (kernel, *banks)}
-
-    def step(x, kernel, row, banks, routing, ids):
-        y = Projected().apply({"params": {"laid_proj": {"kernel": kernel}, "row_proj": {"kernel": row}}}, x)
-        held = {name: {"kernel": bank} for name, bank in zip(names, banks, strict=True)}
-        return mixture.apply({"params": held}, y, routing, ids)
-
-    def compiled(rows: int, laid: bool):
-        placed = ((Format(Layout((1, 0)), on_gpu), on_gpu,
-                   tuple(Format(Layout((0, 2, 1)), on_gpu) for _ in banks))
-                  if laid else (on_gpu, on_gpu, (on_gpu,) * len(banks)))
-        contiguous = frozenset({("params", "laid_proj", "kernel"),
-                                *(("params", name, "kernel") for name in names)})
-        arguments = (spec((rows, width)), kernel, kernel, banks, spec((rows, slots), jnp.float32),
-                     spec((rows, slots), jnp.int32))
-        with (compiling_for("sm103", mesh), moe.inference_exchanges(),
-              _cache.DEPTH_CONTIGUOUS(new_value=contiguous if laid else frozenset()),
-              generation.routes() as routes):
-            lowered = jax.jit(step, in_shardings=(on_gpu, *placed, on_gpu, on_gpu)).lower(*arguments)
-            executable = lowered.compile()
-        text = executable.as_text()
-        # A weight-sized array the step writes is a copy of a weight in another layout.
-        written = [line for line in text[text.find("ENTRY"):].splitlines()
-                   if re.search(r"= (bf16\[[\d,]+\])\{[\d,]+\} (fusion|copy|transpose)\(", line)
-                   and re.search(r"= (bf16\[[\d,]+\])", line)[1] in weights]
-        chosen = sorted((route.choice.value, route.kernel) for route in routes
-                        if route.choice is generation.Choice.GROUPED_MATMUL)
-        return written, chosen
-
-    decoded, decoded_routes = compiled(1, laid=True)
-    # The laid kernels' decode rows where they lie (Rime's GEMV, else XLA's), the unlaid one's on the vector.
-    laid_decode = ("grouped_matmul", "rime" if native else "xla")
-    assert not decoded and {laid_decode, ("grouped_matmul", "vector")} <= set(decoded_routes)
-    prompt, prompt_routes = compiled(256, laid=True)
-    assert not prompt, prompt
-    assert prompt_routes == compiled(256, laid=False)[1]
-
-
-def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
-    """A one-row server's storage order never overrides a named route: where a product of several
-    projections at once is named (a fused MLP, side-by-side projections, joined gates), the server keeps
-    their kernels as that product reads them, and a named fused MLP's prompt rows run fused; unnamed, the
-    same kernels lie depth-contiguous (`parameter_formats`; sm103, compile-only), as they do for a server
-    pinned to Rime's GEMMs."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew import _cache
-    from dew._rime import composites
-    from dew.inference import serving_kernel
-    from dew.nn import moe
-    from dew.nn.kernels import generation
-    from dew.nn.mlp import GatedMLP
-
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-    width, hidden = 1024, 2048
-    mlp = GatedMLP(hidden_features=hidden, out_features=width, activation="swiglu", dtype=jnp.bfloat16)
-    shapes = {"gate_proj": (width, hidden), "up_proj": (width, hidden), "down_proj": (hidden, width)}
-    params = {"params": {name: {"kernel": jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=on_gpu)}
-                         for name, shape in shapes.items()}}
-
-    def served(**chosen):
-        with compiling_for("sm103", mesh), generation.chosen(**chosen):
-            contiguous = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
-            with (moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous),
-                  generation.routes() as routes):
-                jax.jit(mlp.apply).lower(params, jax.ShapeDtypeStruct((256, width), jnp.bfloat16,
-                                                                      sharding=on_gpu))
-        return contiguous, {route.kernel for route in routes if route.choice is generation.Choice.GATED_MLP}
-
-    assert served()[0] == {("params", name, "kernel") for name in shapes}
-    for choice in ("gate_up", "qkv", "delta_gates"):
-        assert not served(**{choice: "joined"})[0], choice
-    assert served(gated_mlp="fused") == (frozenset(), {"fused"})
-    # A server pinned to Rime's GEMMs lays its kernels as they read them (`grouped_matmul.READS_LAID`), and
-    # where the runtime lowers them its products read those kernels where they lie.
-    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="rime"):
-        pinned = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 1))
-        # Row 19503: a pinned server of several slots lays them so too, its prompt rows read as a decode
-        # row's, where an unnamed one of several slots keeps them as they are.
-        slotted = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
-    with compiling_for("sm103", mesh):
-        unnamed = serving_kernel.contiguous_paths(serving_kernel.parameter_formats(params, 4))
-    assert pinned == slotted == {("params", name, "kernel") for name in shapes} and not unnamed
-    if composites.rime_composites_supported():
-        assert served(grouped_matmul="rime")[0] == pinned
-
-
-def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
-    """Qwen3.5's stack at toy size: two gated-delta-net layers (`delta_net`'s fields), whose recurrent
-    memory and conv tail are each row's own state, and one full-attention layer, whose keys a paged server
-    pages."""
-    return CausalTransformer(
-        vocab_size=vocab_size, emb_features=width, num_layers=3, num_heads=2, num_kv_heads=2, head_dim=8,
-        mlp_features=2 * width, max_seq_len=128, dtype="float32",
-        layer_types=("linear_attention",) * 2 + ("full_attention",),
-        kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": delta_net}}})
-
-
-def parallel_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
-    """Falcon-H1's stack at toy size: every layer Mamba-2 beside attention on one norm
-    (`dew.nn.mixers.parallel`), each branch scaled in and out, the Mamba-2 branch's state and conv tail
-    each row's own and the attention branch's keys a paged server's pages."""
-    return CausalTransformer(
-        vocab_size=vocab_size, emb_features=width, num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8,
-        mlp_features=2 * width, max_seq_len=128, dtype="float32",
-        mixer={"class": "parallel", "fields": {"branches": [
-            {"name": "mamba", "input_multiplier": 1.3, "output_multiplier": 0.7,
-             "mixer": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 8, "state_size": 8,
-                                                     "n_groups": 1, "chunk_size": 4}}},
-            {"name": "attention", "input_multiplier": 0.8, "output_multiplier": 0.6,
-             "mixer": {"class": "attention", "fields": {}}}]}})
-
-
-def hybrid_task(stack=hybrid_model):
-    """A hybrid `stack`'s greedy task (`hybrid_model`'s by default), over drawn weights."""
-    model = stack()
-    params = initialized(model)
-    return TextGeneration(model, params, RunProcessor(Digits()),
-                          sampling=Sampling(temperature=0, eos_token_ids=EOS))
-
-
-HYBRID_CACHE = PagedKV(page_size=4, pages=40, prefix_cache=True)
-"""Full pages of 4 prompt tokens shared, a row's recurrent state kept beside them."""
-HYBRID_SHARED = {"slots": 2, "capacity": 64, "cache": HYBRID_CACHE}
-"""A paged server sharing full pages of 4 prompt tokens, its rows' recurrent state beside them."""
-
-
-@dataclasses.dataclass(frozen=True)
-class HybridSite:
-    """A shared prefix site's model and draws: its declared seeds, sized paired by `seeds_for` on armada,
-    its vocabulary and width, and the tokens each request draws. A site sized each run drew twice its
-    count again as pilots, two thirds of its draws (evicted's 141 s, armada)."""
-
-    seeds: int
-    vocab: int = 256
-    width: int = 16
-    budget: int = 8
-
-
-WIDE_HYBRID = HybridSite(vocab=512, width=64, budget=16, seeds=256)
-"""The site of the requests whose repeats share the most: at 256 words, 16 wide and 8 draws, fp32 sums as
-users' are (ledger 1698) leave their scores' paired ratio unresolved within 512 seeds, which 512 words, 64
-wide and 16 draws a request resolve at 256 (armada, rows/1698-serving-hybrid)."""
-NARROW_HYBRID, NARROW_HYBRID_TAILED = HybridSite(seeds=256), HybridSite(seeds=512)
-"""The sites at 256 words, 16 wide and 8 draws, sized paired by `seeds_for` on armada (11-03, at
-0fccb01d79): every-page's and restores-past-admission's resolve at 256, one-entry-booked-twice's at 512,
-as evicted's did, which the every-page site's server now holds to the bit."""
-
-
-EVERY_PAGE = {"cache": dataclasses.replace(HYBRID_CACHE, prefix_state_every=1)}
-"""A state kept at every page of a shared prefix."""
-FROM_THE_HOST = {"slots": 1, "cache": PagedKV(page_size=4, pages=6, prefix_cache=True, prefix_states=4,
-                                                host_pages=8)}
-"""One slot over a pool of six pages with a host tier of eight and a store of four states."""
-
-
-@attending("reference")
-@pytest.mark.parametrize("requests, options, hits, rounds, site", [
-    ((Served(12), Served(12), Served(12, flipped=(9,)), Served(12, flipped=(1,)), Served(12),
-      Served(12, flipped=(6,))), {}, (0, 8, 16, 16, 24, 24), None, WIDE_HYBRID),
-    ((Served(12), Served(12), Served(12, flipped=(9,))), {"chunk": 3}, (0, 8, 16), None, WIDE_HYBRID),
-    ((Served(12), Served(12, flipped=(6,))), EVERY_PAGE, (0, 4), None, NARROW_HYBRID),
-    ((Served(12), Served(12), Served(12)), {"admission": 1}, (0, 16), (1, 2), NARROW_HYBRID),
-    ((Served(12), Served(12, flipped=(0,)), Served(12)), FROM_THE_HOST, (0, 0, 8), None, NARROW_HYBRID)],
-    ids=["by-default", "in-pieces", "every-page", "restores-past-admission", "from-the-host"])
-# Each map task draws every case's seeds it holds and pays its setup and compiles once: a larger task
-# spreads them over more seeds.
-@pytest.mark.check1_shards(seeds=256, per_task=64)
-def test_a_hybrid_stack_reads_a_shared_prefix_with_the_state_its_prompt_left(requests, options, hits, rounds,
-                                                                             site):
-    """`assert_reads_a_shared_prefix`'s sites of 256 seeds, which CI draws in map tasks of 64."""
-    assert_reads_a_shared_prefix(requests, options, hits, rounds, site)
-
-
-BIT_DRAWS = 8
-"""The drawn rows whose prompts two servers are to serve the same bits."""
-
-
-@pytest.mark.parametrize("requests, options, hits, sized", [
-    ((Served(12), Served(12, flipped=(1,)), Served(12)),
-     {"slots": 1, "admission": 1, "cache": dataclasses.replace(HYBRID_CACHE, prefix_states=1)}, (0, 0, 0),
-     {**EVERY_PAGE, "slots": 1}),
-    ((Served(9), Served(12, flipped=(0,)), Served(12, flipped=(0, 1)), Served(9)),
-     {"slots": 1, "admission": 1,
-      "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4, host_pages=1)},
-     (0, 0, 0, 0), FROM_THE_HOST),
-    ((Served(9), Served(9, flipped=(0,)), Served(9)),
-     {"slots": 1, "admission": 1,
-      "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=1, host_pages=6)},
-     (0, 0, 8), FROM_THE_HOST)],
-    ids=["evicted", "from-one-host-slot", "a-state-from-the-host"])
-def test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sites_server(
-        requests, options, hits, sized):
-    """What a server keeps of a shared prefix changes none of a row's bits. A store of one entry evicts the
-    first prompt's state for the next one's, so its repeat reads nothing and computes its row again; a tier
-    of one host slot keeps one of a prompt's two reclaimed pages, where the store holds the state after the
-    deepest page only, so the repeat reads nothing back; a store of one entry sends a prompt's state to
-    the host tier when another prompt's takes the entry, and its repeat reads it back with its pages. Each
-    serves what the sized site's server of the same step serves the same requests (`sized`:
-    `assert_reads_a_shared_prefix`'s every-page and from-the-host sites), every field to the bit, with its
-    own shared prefix tokens (`hits`): that site's check 1 holds its likelihoods. A few rows' prompts tell
-    whether the bits are the same: another state's move every likelihood after it.
-
-    The bits agree by the engine's construction, under two conditions these sites meet. Wherever the store
-    has an entry to keep a state in, a prompt's prefill is cut at its deepest shareable page, so a row that
-    finds no state runs the same first piece that made the state another row restores, and the rest from
-    the same bits. And the piece computed again runs among as many rows as the first did: every site here
-    seats one request a round over one slot, where a GPU's products choose their algorithm by their row
-    count, so a site that computes a row again inside a fuller step is no site of this kind."""
-    site = NARROW_HYBRID
-    model = hybrid_model(vocab_size=site.vocab, width=site.width)
-    task = TextGeneration(model, initialized(model),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    assert_served_to_the_bit(task, requests, f"hybrid shared prefix {hits}",
-                             serving={**HYBRID_SHARED, **options}, sized={**HYBRID_SHARED, **sized},
-                             hits=hits, draws=BIT_DRAWS, budget=site.budget)
-
-
-def assert_reads_a_shared_prefix(requests, options, hits, rounds, site):
-    """A shared prefix's pages hold its keys, and a hybrid stack's rows keep their recurrent memory and
-    conv tail beside them: the server keeps the state a prompt leaves at its deepest shareable page
-    boundary (and every `prefix_state_every` pages below it), a piece cut to end there, and a later prompt
-    reuses the pages as deep as a state is kept, starting its row from that state. By default (a store of
-    two entries): a repeat reads both full pages, as does a prompt agreeing with it past its deepest
-    boundary; one agreeing nowhere reads none, its state taking the other entry, so the first prompt's
-    is still kept and its repeat reads its pages again; one agreeing only through its first page reads
-    none, as no state is kept there. Where a state is kept every page, that one reads its first page. Two
-    prompts admitted together into a store of one entry keep one state, the later booking's, which the
-    next round's repeat of it reads; two repeats seated together each restore their state, past the
-    one prompt piece a call admits. A pool of six pages with a host tier spills the first prompt's pages
-    while another prompt runs, its state kept in a store of four entries, and its repeat reads its pages
-    back (a pool without the tier reads none: its other prompt takes the pages; `dew.inference.pages.States`).
-    A store's or a tier's other fates of a state (evicted, half its pages kept, sent to the host) are
-    `test_a_hybrid_stack_keeps_or_loses_a_prefixs_state_to_the_bit_of_a_sized_sites_server`'s. Each
-    request draws what it draws alone and scores it as a full forward does (check 1)."""
-    # A vocabulary of 256 at least and eight draws a request, so each request's scores spread enough to
-    # measure: at 64, fp32 sums as users' are (ledger 2468) leave the ratio unresolved within 512 seeds.
-    model = hybrid_model(vocab_size=site.vocab, width=site.width)
-    task = TextGeneration(model, initialized(model),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    assert_served_as_exact(task, requests, f"hybrid shared prefix {hits}",
-                           serving={**HYBRID_SHARED, **options}, hits=hits, rounds=rounds, budget=site.budget,
-                           seeds=(site.seeds, site.seeds))
-
-
-@attending("reference")
-@pytest.mark.check1_shards(seeds=256, per_task=64)
-def test_a_host_tier_of_more_states_than_pages_reads_each_state_back():
-    """A hybrid stack whose row state is smaller than a page keeps more states on the host than pages
-    (`THIN_DELTA_NET`: five states in two pages' bytes, a page's keys, values and their bounds), each in
-    its own slot: three prompts send
-    their states there as a store of one entry gives way, the third to the slot past the pages' count,
-    and their repeats read each back with its own prefix (ledger 4602's review), each request drawing
-    what it draws alone and scoring it as a full forward does (check 1)."""
-    model = hybrid_model(256, delta_net=THIN_DELTA_NET)
-    # It draws greedily to its budget alone, no end token, as the check scores every draw.
-    task = TextGeneration(model, initialized(model),
-                          sampling=Sampling(temperature=0, pad_token_id=0))
-    requests = (Served(9), Served(9, flipped=(0,)), Served(9, flipped=(0, 1)), Served(9, flipped=(0, 2)),
-                Served(9, flipped=(0, 1)), Served(9, flipped=(0,)))
-    serving = {**HYBRID_SHARED, "slots": 1, "admission": 1,
-               "cache": PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=1, host_pages=2)}
-    server = Server.from_task(task, **serving)
-    # More states than pages, whatever count the tier derives for them (its budget's own test above).
-    assert server.rows.pages[0].states.host.slots > serving["cache"].host_pages
-    assert_served_as_exact(task, requests, "thin hybrid host states", serving=serving,
-                           rounds=(1,) * len(requests), budget=8, seeds=(256, 256))
-
-
-def served_alongside(bound, slots=4, admission=2, budgets=BUDGETS, **options):
-    """Every prompt submitted at once, plus the longest again once it is done,
-    through a server with `options`; returns the server and the tickets."""
-    return served_by(Server.from_task(bound, slots=slots, capacity=128, admission=admission, **options),
-                     budgets)
-
-
-def served_by(server, budgets=BUDGETS):
-    """`served_alongside`'s requests, `PROMPTS` at `budgets`, through `server`; returns the server and the
-    tickets."""
-    tickets = workload(server.submit, budgets)
-    server.run()
-    tickets.append(server.submit(PROMPTS[2], budgets[2], key=2))
-    server.run()
-    return server, tickets
-
-
-def shared_page(options: dict) -> int:
-    """The prompt tokens a repeated "1234567" reads from its first run's pages under `options`: one full
-    page of four where the server pages its cache in fours and shares prefixes, as a paged server does
-    unless told not to (`prefix_cache` None), its last token prefilled again; none in pages of 16, which
-    the prompt fills none of, or over a dense cache."""
-    cache = options.get("cache")
-    return 4 if isinstance(cache, PagedKV) and cache.page_size == 4 and cache.prefix_cache is not False else 0
-
-
-def measured_decoder(**fields) -> CausalTransformer:
-    """The mixed step's decoder: 256 words, 32 wide and two layers, whose scores spread enough to measure."""
-    return CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
-                             max_seq_len=64, dtype="float32", **fields)
-
-
-GREEDY = Sampling(temperature=0, pad_token_id=0)
-"""A greedy draw that stops at its budget alone."""
-
-
-def measured_task(model: CausalTransformer, sampling: Sampling = GREEDY, **controls) -> TextGeneration:
-    """A task over `model`'s drawn weights that stops at its budget alone, greedy unless `sampling` says."""
-    return TextGeneration(model, initialized(model),
-                          sampling=sampling, **controls)
-
-
-ARITHMETIC = {
-    "sampled": (lambda: measured_task(measured_decoder(), Sampling(temperature=0.8, top_k=5, pad_token_id=0)),
-                {"slots": 3, "capacity": 64}, (Served(7), Served(5), Served(9)), 3),
-    "several-steps-over-pages": (
-        lambda: measured_task(measured_decoder()),
-        {"slots": 3, "capacity": 64, "cache": PagedKV(page_size=16, pages=12), "decode_steps": 3},
-        (Served(7), Served(5), Served(9)), 8),
-    "a-parallel-hybrid": (
-        lambda: measured_task(parallel_hybrid_model(vocab_size=256)),
-        {"slots": 2, "capacity": 64, "cache": PagedKV(page_size=4, pages=40)},
-        (Served(12), Served(9), Served(12, flipped=(6,))), 8),
-    "speculative-blocks": (
-        lambda: measured_task(measured_decoder(num_nextn_predict_layers=1),
-                              dataclasses.replace(GREEDY, strategy=Speculative(block=3))),
-        {"slots": 3, "capacity": 64}, (Served(7), Served(5), Served(9)), 8),
-}
-"""The cells of a server's arithmetic no other sized site holds (`assert_served_as_exact`), by name: the task,
-the serving options, the requests and the tokens each draws. A served likelihood is the server's own
-program's, so the scenarios of this file hold their draws to the lone task's exactly
-(`assert_same_draws`) and these cells, with the sized sites around them, hold the likelihoods over the
-dimensions that change the server's sums: the cache's layout (dense here and in the mixed step's site,
-pages of 16 here, pages of 4 in the hybrid sites), a prefill whole or in pieces (the hybrid in-pieces
-site), a prefix read or not (the hybrid sites), one decode step a call or several, a greedy draw or a
-sampled one (whose behavior likelihood is held too), a row of attention alone or with a layered or a
-parallel recurrent state, requests alone or mixed mid-flight, speculative blocks, and the meshes
-(`test_a_server_on_a_mesh_draws_what_each_request_draws_alone`, the prefill mesh's site below). The weights'
-form (packed, quantized, adapted, reloaded) is none of them: served and lone run the same weights. A
-quantized cache (`KVCache.quantized`), which rounds every step's attention operands, has cells of its own
-(`QUANTIZED_CACHES`)."""
-ARITHMETIC_SEEDS = {"sampled": 256, "several-steps-over-pages": 64, "a-parallel-hybrid": 128}
-PREFILL_MESH_SEEDS = 64
-"""Each cell's declared seeds and the prefill mesh's, sized paired by `seeds_for` on armada's CPUs
-(2026-11-12, eg-serving-cells at 6d599746e47); the speculative blocks' 64 their mark's, their sites drawn
-in armada's map tasks of 32 (`check1_shards`: whole, CI's took 158 s, train 1003 at de27b8e32, row 7446)."""
-
-
-@attending("reference")
-@pytest.mark.parametrize("cell", [
-    *ARITHMETIC_SEEDS,
-    pytest.param("speculative-blocks", id="speculative-blocks",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32))])
-def test_a_server_scores_its_draws_as_a_full_forward_over_its_arithmetic(cell, request):
-    """Each cell of `ARITHMETIC`: every request draws what the lone task draws, and its likelihoods are on
-    par with a full forward's from the float64 twin (check 1)."""
-    bound, serving, requests, budget = ARITHMETIC[cell]
-    seeds = ARITHMETIC_SEEDS[cell] if cell in ARITHMETIC_SEEDS else marked_seeds(request)
-    assert_served_as_exact(bound(), requests, f"served arithmetic: {cell}", serving=serving, budget=budget,
-                           seeds=(seeds,) * 2)
-
-
-QUANTIZED_CACHES = {
-    "int8": ({"slots": 2, "capacity": 64, "cache": DenseKV(KVCache(quantized="int8"))},
-             (Served(7), Served(5), Served(9)), None),
-    "float8-over-pages": ({"slots": 2, "capacity": 64, "decode_steps": 3,
-                           "cache": PagedKV(layout=KVCache(quantized="float8_e4m3fn", page_size=4, pages=12),
-                                            prefix_cache=False)},
-                          (Served(7), Served(5), Served(9)), None),
-    "int8-over-a-shared-prefix": ({"slots": 2, "capacity": 64,
-                                   "cache": PagedKV(layout=KVCache(quantized="int8", page_size=4, pages=24),
-                                                    prefix_cache=True)},
-                                  (Served(7), Served(5), Served(9, flipped=(4,))), (0, 4, 4)),
-}
-"""The cells of a server over a quantized cache (`assert_served_through_its_cache_as_exact`), by name: its
-serving options, its requests, served one a round, and where it keeps a prefix cache, the prompt tokens each
-round reads from earlier rounds' pages. Each format's own arithmetic: int8 codes of keys in the Hadamard
-rotation, which every query takes, in a dense cache, a decode step a call; float8 codes of the keys as given,
-in pages of four whose scales a read gathers through each row's table, three decode steps a call; int8 pages
-of four a later prompt reads where an earlier request wrote them, its first page's codes the first request's
-(ledger 6007): each prompt a prefix of the draw's row but the last's fifth token, so each later prompt shares
-the first page and no other, whatever the earlier requests drew."""
-QUANTIZED_CACHE_BUDGET = 8
-"""Each quantized-cache cell's tokens each request draws."""
-
-
-@attending("reference")
-@pytest.mark.parametrize("cell", [
-    pytest.param("int8", id="int8", marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
-    pytest.param("float8-over-pages", id="float8-over-pages",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("int8-over-a-shared-prefix", id="int8-over-a-shared-prefix",
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
-def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(cell, request):
-    """Each cell of `QUANTIZED_CACHES`: the server's draws score on par with the decoder's own cached decode
-    of them through a cache of the same format, each held to the float64 forward that reads the codes and
-    scales its cache held (check 1, followed), over its mark's declared seeds (`marked_seeds`), sized paired
-    by `seeds_for` on armada's CPUs (2026-11-14, kvq-size-1 at 021c8ff5a4c; the shared prefix's
-    prefix-size-1 at bfe8c21f164). Each cell's draws run in armada's map tasks of 32: whole, CI's int8
-    cell took 123 to 240 s, its shared prefix's 122 to 147 s and float8's pages 73 to 106 s (CI at mains
-    3e5b75d3c to 599a23f5d, row 6971)."""
-    serving, requests, hits = QUANTIZED_CACHES[cell]
-    assert_served_through_its_cache_as_exact(measured_task(measured_decoder()), requests,
-                                             f"served arithmetic: a quantized cache, {cell}", serving=serving,
-                                             budget=QUANTIZED_CACHE_BUDGET, seeds=marked_seeds(request),
-                                             hits=hits)
-
-
-@attending("reference")
-@pytest.mark.mesh(devices=3)
-def test_a_server_that_prefills_on_a_mesh_of_its_own_scores_its_draws_as_a_full_forward():
-    """Disaggregated serving's arithmetic: prompts prefilled on two devices of their own, their rows' state
-    moved to the decoding device, draw what the lone task draws and score it on par with a full forward's
-    from the float64 twin (check 1)."""
-    prefilling = MeshSpec(fsdp=2).build(jax.devices()[1:3])
-    assert_served_as_exact(measured_task(measured_decoder()), (Served(7), Served(5), Served(9)),
-                           "served arithmetic: a prefill mesh",
-                           serving={"slots": 3, "capacity": 64, "prefill_mesh": prefilling}, budget=8,
-                           seeds=(PREFILL_MESH_SEEDS,) * 2)
-
-
-@pytest.mark.parametrize("temperature, decode_steps, keys, drafter",
-                         [(0.0, 1, None, "depth"), (1.0, 4, None, "depth"), (1.0, 4, "rbg", "depth"),
-                          (0.0, 1, None, "loop")],
-                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg", "greedy-loop"])
-def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys, drafter):
-    """A task whose strategy is speculative blocks (`Speculative`) serves them: each iteration every row
-    drafts with the model's prediction depth, or a looped model's first passes (`draft_passes`), verifies and
-    emits a block, rows of different widths and budgets beside one another, seated mid-flight, ending inside
-    a call, and every request draws what its lone task call draws, greedy or sampled, the sampled ones under
-    counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
-    slot it sits in, where vmap would draw them all from the first), served outside the context that made
-    RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
-    seated beside drafted ones, held no pending token's leaf); and over a pool of pages of four, each row
-    taking its pages as its blocks reach them and the pool's rows outgrowing it, a block's rejected keys left
-    past its row's cursor in its own pages (`staged_steps.committed`), every request draws the same."""
-    from dew.nn.backbones.decoder_stack import Loop
-
-    if drafter == "depth":
-        model, plan = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1), Speculative(block=3)
-    else:
-        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
-        plan = Speculative(block=3, draft_passes=2)
-    # Drawn under one compile: op by op, the draw was 22 s of the greedy case's 122 (row 12454).
-    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    bound = TextGeneration(model, params, RunProcessor(Digits()),
-                           sampling=Sampling(temperature=temperature, strategy=plan))
-    with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
-        alone = workload(bound)
-        servers = [Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
-                                    cache=cache) for cache in (DenseKV(), PagedKV(page_size=4, pages=8,
-                                                                                  prefix_cache=False))]
-    for server in servers:
-        # Prompts prefill in the blocks' own verify (row 19031).
-        assert server.mixed_refusal is None, server.mixed_refusal
-        for ticket, lone in zip(served_by(server)[1], [*alone, alone[2]], strict=True):
-            assert_same_draws(ticket.result(), lone)
-
-
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("mesh, options", [
-    (MeshSpec(), {}),
-    (MeshSpec(tensor=2), {"cache": PagedKV(page_size=4, pages=64, prefix_cache=True), "chunk": 3}),
-    (MeshSpec(fsdp=2, tensor=2), {"cache": PagedKV(page_size=16, pages=16), "decode_steps": 4}),
-    (MeshSpec(sequence=2), {"cache": PagedKV(page_size=4, pages=64), "chunk": 4, "attention": "template"}),
-], ids=["data", "data-tensor-chunked-prefix", "data-fsdp-tensor-paged-four-steps", "data-sequence-chunked"])
-def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
-    """Weights placed on a mesh serve on it: the slots and the pool's pages
-    split over the row axes, one group of rows per device group, the heads
-    over the tensor axis, and on a sequence axis each prompt's chunk and cache
-    whole (`sharding.whole`): its attention the template's, which maps over the
-    mesh's shards, none of its operands split over the positions its exchange no
-    longer gathers (row 17061: each shard attended its own keys). Every row is still the lone
-    single-device call, a chunked prompt included, and the repeated prompt starts from the page the
-    first one published in its group: over weights drawn from each declared
-    seed, its tokens, lengths and terminations are the lone call's, its
-    behaviour log-likelihoods (the greedy policy's, exactly zero) and the
-    likelihood arrays' fill past each row's length are the lone call's bit for
-    bit, and its log-likelihoods are as exact as the lone call's (check 1),
-    truth the float64 model's on the lone call's tokens."""
-    from dew.nn.kernels.generation import chosen
+def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
+    """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces over a mesh's
+    two row groups keeps its pages below the measured crossover, which is no choice for prompts in pieces (row
+    13539), its weights a scanned mixture's banks; each row draws what the task alone draws. A pool of named
+    pages its groups cannot split whole (five over two) is refused."""
+    from dew.inference.serving_caches import SHARED_PAGES_FROM
 
-    layout = Layout(min_shard=1, tolerance=1.0)
-    rows = [*zip(PROMPTS, BUDGETS, strict=True), (PROMPTS[2], BUDGETS[2])]
-    attention = options.get("attention")
-    options = {name: value for name, value in options.items() if name != "attention"}
-
-    @functools.cache
-    def drawn(seed):
-        """The lone calls' and the mesh server's rows over the weights `seed` draws."""
-        bound = task()
-        bound = bound.bind(initialized(bound.model, key=seed))
-        alone = [generation.host() for generation in workload(bound)]
-        with boxed(decoder_axes(bound.model)):
-            placed = bound.bind(place(bound.variables, mesh, layout))
-        with contextlib.nullcontext() if attention is None else chosen(attention=attention):
-            server, tickets = served_alongside(placed, slots=8, admission=8, **options)
-        assert_sharded(placed.variables["params"], server.mesh)
-        assert server.groups == jax.device_count() // (mesh.tensor * mesh.sequence)
-        # Prompts prefill in the rows' own forward over several groups of rows as over one (row 19415).
-        assert server.mixed_refusal is None, server.mixed_refusal
-        assert server.prefix_hits == shared_page(options)
-        if "cache" in options:
-            pool = next(leaf for leaf in jax.tree.leaves(server.cache) if leaf.ndim == 4)
-            pages = pool.sharding.spec[1]
-            assert ((pages,) if isinstance(pages, str) else tuple(pages)) == tuple(
-                axis for axis in BATCH_AXES if server.mesh.shape[axis] > 1)
-        return bound, [*alone, alone[2]], [ticket.result().host() for ticket in tickets]
-
-    def likelihoods(generations):
-        return {"raw": np.concatenate([generation.raw_log_probs[0, :generation.lengths[0]]
-                                       for generation in generations])}
-
-    @as_given
-    def served(seed):
-        _, alone, rows_served = drawn(int(seed))
-        for row, lone in zip(rows_served, alone, strict=True):
-            for field in ("tokens", "lengths", "terminated", "behavior_log_probs"):
-                np.testing.assert_array_equal(getattr(row, field), getattr(lone, field))
-            np.testing.assert_array_equal(row.raw_log_probs[0, row.lengths[0]:],
-                                          lone.raw_log_probs[0, lone.lengths[0]:])
-        return likelihoods(rows_served)
-
-    @as_given
-    def truth(seed):
-        """The float64 model's raw log-likelihood of each lone row's tokens, teacher-forced."""
-        bound, alone, _ = drawn(int(seed))
-        with jax.enable_x64(new_val=True):
-            model = bound.model.clone(dtype=jnp.float64)
-            params = float64_held(bound.variables)
-            picked = []
-            for (prompt, _), lone in zip(rows, alone, strict=True):
-                ids = Digits().encode(prompt)
-                drawn_ids = lone.tokens[0, lone.prompt_width:lone.prompt_width + lone.lengths[0]]
-                sequence = jnp.asarray([*ids, *drawn_ids.tolist()], jnp.int32)[None]
-                log_probs = jax.nn.log_softmax(model.apply(params, sequence)[0], axis=-1)
-                picked.append(np.asarray(log_probs[np.arange(len(ids) - 1, len(ids) - 1 + len(drawn_ids)),
-                                                   drawn_ids]))
-        return {"raw": np.concatenate(picked)}
-
-    assert_as_exact(served, as_given(lambda seed: likelihoods(drawn(int(seed))[1])),
-                    lambda seed: (np.int32(seed),), f"a server on {mesh}", seeds=MESH_SEEDS, truth_fn=truth)
-
-
-def speculating_expert_tasks(dispatch: str) -> tuple[TextGeneration, TextGeneration]:
-    """A one-layer decoder of a four-expert mixture beside a draft layer, greedy in speculative blocks of
-    three: its lone task on one device, and its task over the same weights placed on an expert mesh of
-    four, its mixture dispatching as `dispatch`."""
-    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
-                              mlp_features=32, max_seq_len=128, dtype="float32", num_nextn_predict_layers=1,
-                              mixture=Mixture(experts=4, top_k=2, dispatch="global"))
-    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    sampling = Sampling(temperature=0, eos_token_ids=EOS, strategy=Speculative(block=3))
-    lone = TextGeneration(model, params, RunProcessor(Digits()), sampling=sampling)
-    with boxed(decoder_axes(model)):
-        placed = place(params, MeshSpec(expert=4), Layout(min_shard=1, tolerance=1.0))
-    served = TextGeneration(model.clone(mixture=Mixture(experts=4, top_k=2, dispatch=dispatch)), placed,
-                            RunProcessor(Digits()), sampling=sampling)
-    return lone, served
-
-
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("dispatch", ["global", "exchange"])
-def test_a_speculating_server_on_an_expert_mesh_drafts_what_one_device_drafts(dispatch):
-    """Speculative blocks served on an expert mesh: each block's draws are checked before the next block's
-    model call, which runs the mixture's dispatch (the exchange in a shard_map), and every request draws
-    what its lone call draws on one device, several steps a call."""
-    lone, served = speculating_expert_tasks(dispatch)
-    alone = workload(lone)
-    server, tickets = served_alongside(served, slots=8, admission=8, decode_steps=4)
-    assert_sharded(served.variables["params"], server.mesh)
-    for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
-        assert_same_draws(ticket.result(), row)
-
-
-def banked_task(sampling: Sampling, *, layers: int = 4, devices: int = 1) -> TextGeneration:
-    """A scanned MoE decoder's task over a banked store (`dew.inference.banks.HeldBanks.place`, the run's
-    `layers` weights one array a leaf, `layers_0_3`), on one device, as the task's lone calls run (a mesh
-    over the suite's devices splits the slots), or on a mesh of the last `devices` rows' devices."""
-    scanned = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=layers, num_heads=2, head_dim=8,
-                                mlp_features=32, max_seq_len=128, dtype="float32",
-                                mixture=Mixture(experts=4, top_k=2))
+    scanned = decoder().clone(num_layers=4, max_seq_len=128, mixture=Mixture(experts=4, top_k=2))
     weights = jax.jit(scanned.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    mesh = MeshSpec(fsdp=devices).build(jax.devices()[-devices:] if devices > 1 else jax.devices()[:1])
-    banked = HeldBanks(weights).place(scanned, mesh=mesh)
-    return TextGeneration(scanned, banked, RunProcessor(Digits()), sampling=sampling)
-
-
-@pytest.mark.parametrize("drafts", [False, True], ids=["sampled", "drafted"])
-@pytest.mark.parametrize("paged", [True, False], ids=["paged", "dense"])
-def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged, drafts):
-    """A server whose keys and values live in host memory (`KVCache.offloaded`, Hugging Face's offloaded
-    cache), each layer's brought to the device for its step and written back after it, serves every
-    request what the same server over a resident cache serves, its pool held in pinned host memory: the
-    same program over the same values, moved and not recomputed, so the draws are the same bits. So does one
-    drawing speculative blocks, whose prediction depth's own cache lies there too."""
-    bound = task()
-    if drafts:
-        model = bound.model.clone(num_nextn_predict_layers=1)
-        bound = TextGeneration(model, initialized(model), RunProcessor(Digits()),
-                               sampling=dataclasses.replace(GREEDY, strategy=Speculative(block=3)))
-    resident, offloaded = (Server.from_task(bound, slots=4, capacity=128, admission=2, cache=(
-        PagedKV(layout=KVCache(page_size=16, offloaded=held)) if paged else DenseKV(KVCache(offloaded=held))))
-                           for held in (False, True))
-    pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(offloaded.cache)
-              if leaf_name(path) in POOLED]
-    assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
-    generations = []
-    for server in (resident, offloaded):
-        tickets = workload(server.submit)
-        server.run()
-        generations.append([ticket.result() for ticket in tickets])
-    for mine, theirs in zip(*generations, strict=True):
-        assert mine.text == theirs.text
-        assert_same_generation(mine, theirs)
-
-
-def test_a_decode_executable_binds_a_snapshot_including_unused_leaves():
-    """A different parameter prefix reuses the physical program with the same dynamic inputs."""
-    from dew.inference.serving_kernel import _bound_weights
-    from dew.nn.kernels.options import program
-
-    def project(parameters, x):
-        return x @ parameters["weight"]
-
-    inputs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
-    first = {"unused": inputs, "weight": jnp.eye(4)}
-    second = {**first, "weight": -first["weight"]}
-    ready = program(project, keep_unused=True).executable(first, inputs)
-    captured = _bound_weights(ready, first)
-    np.testing.assert_array_equal(captured(inputs), inputs)
-    np.testing.assert_array_equal(_bound_weights(ready, second)(inputs), -inputs)
-    np.testing.assert_array_equal(ready(first, inputs), inputs)
-
-
-def test_served_snapshots_release_bound_arguments_and_reuse_their_programs():
-    """No bound weight survives release. Identically shaped replacements change the draws."""
-    from dew.batch import unboxed
-
-    model = decoder()
-    params = unboxed(initialized(model))
-    policy = task().sampling
-    first = TextGeneration(model, params, RunProcessor(Digits()), sampling=policy)
-    server = Server.from_task(first, slots=1, capacity=model.max_seq_len)
-    prompt = PROMPTS[0]
-    previous = server([prompt], 3, key=7)[0]
-    programs = set(server.programs.bindings)
-    assert programs
-    server.release()
-    assert not server.programs.bindings
-    changed = jax.tree.map(lambda w: -w if jnp.issubdtype(w.dtype, jnp.floating) else w, params)
-    server.reload(changed)
-    loaded = server([prompt], 3, key=7)[0]
-    assert set(server.programs.bindings) == programs
-    assert_same_draws(loaded, first.bind(changed)(prompt, 3, key=7))
-    assert not np.array_equal(previous.host().raw_log_probs, loaded.host().raw_log_probs)
-
-
-def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
-    """A server built from a task that draws at a run's progress (a DEX decoder half way through its
-    anneal, `TextGeneration.progress`) draws as the task does, and reloaded at another version's
-    (`Server.reload`, as `NativeRolloutServer.load` reloads it) as the task at that progress does; one
-    built at the run's end serves that end, refusing a run's progress, and a rollout server, which loads
-    each run version at its progress, refuses it (ledger 2695)."""
-    from dew.inference.rollouts import NativeRolloutServer
-    from dew.nn.dex import DifferentialExtension
-    from dew.nn.progress import END, Progress
-
-    model = decoder().clone(max_seq_len=128).with_dex(DifferentialExtension(((0, (0, 1)),), anneal_steps=10))
-    params = initialized(model)
-
-    def at(updates: int | None) -> TextGeneration:
-        progress = END if updates is None else Progress(jnp.asarray(updates, jnp.int32))
-        return TextGeneration(model, params, RunProcessor(Digits()), sampling=task().sampling,
-                              progress=progress)
-
-    server = Server.from_task(at(5), slots=2, capacity=128)
-    for actual, prompt in zip(server(PROMPTS[:2], 5, key=3), PROMPTS[:2], strict=True):
-        assert_same_draws(actual, at(5)(prompt, 5, key=3))
-    server.reload(params, Progress(jnp.asarray(1, jnp.int32)))
-    for actual, prompt in zip(server(PROMPTS[:2], 5, key=3), PROMPTS[:2], strict=True):
-        assert_same_draws(actual, at(1)(prompt, 5, key=3))
-    assert not np.array_equal(at(5)(PROMPTS[0], 5, key=3).host().raw_log_probs,
-                              at(1)(PROMPTS[0], 5, key=3).host().raw_log_probs)
+    lone, grouped = (TextGeneration(scanned, HeldBanks(weights).place(
+        scanned, mesh=MeshSpec(fsdp=len(devices)).build(devices)), sampling=GREEDY)
+        for devices in (jax.devices()[:1], jax.devices()[2:4]))
+    server = Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(shared=True), chunk=16)
+    assert SHARED_PAGES_FROM > 128 and server.groups == 2 and paged_rows(server)
     with pytest.raises(ValueError):
-        Server.from_task(at(None), slots=2, capacity=128).reload(params, Progress(jnp.asarray(1, jnp.int32)))
-    with pytest.raises(ValueError):
-        NativeRolloutServer(Server.from_task(at(None), slots=2, capacity=128))
+        Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(page_size=4, pages=5))
+    assert_drawn_alone(served(server, SHORT), lone, SHORT)
 
 
-def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_them():
-    """A rollout's draws end on its policy's EOS ids or are cut short: a caller's criterion naming one of
-    them beside the policy's own (`Sampling.criteria`) ends no draw the policy would not, so its server
-    serves; one naming another id is refused (`NativeRolloutServer`)."""
-    from dew.inference.rollouts import NativeRolloutServer
-    from dew.sampling.decoding import EndOfSequence
+# --- requests withdrawn, and rows that end ------------------------------------------------------------------
 
-    def served(also: int) -> NativeRolloutServer:
-        sampling = Sampling(eos_token_ids=(1, 2), stopping=(EndOfSequence(jnp.asarray([also], jnp.int32)),))
-        return NativeRolloutServer(Server.from_task(task(sampling), slots=2, capacity=128))
-
-    served(1)
-    with pytest.raises(ValueError):
-        served(3)
-
-
-WITHDRAWN_BUDGET = 24
-"""The tokens a request draws that another withdraws as it draws: beside a 33-token prompt, four pages of 16,
-which a pool of four holds once."""
-WITHDRAWN_PROMPTS = ("1234567890" * 3 + "123", "9876543210" * 3 + "987", "2468013579" * 3 + "246")
-"""Prompts of 33 tokens, each seated with its first draw in three pages of 16 (`PagedRows.seat`), so a pool of
-four seats one at a time."""
-
-
-def withdrawing_server(sampling: Sampling) -> Server:
-    """A server of three slots over a pool of four pages of 16, which holds one request's pages at a time."""
-    return Server.from_task(task(sampling), slots=3, capacity=128, cache=PagedKV(page_size=16, pages=4))
+LONG = [tuple((start + at) % 9 + 1 for at in range(33)) for start in range(3)]
+"""Prompts of 33 tokens, each seated with its first draw in three pages of 16, its 24 draws in a fourth: a
+pool of four holds one request at a time."""
 
 
 def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
-    """A request withdrawn as it draws (`Server.cancel`; row 17628: a rollout its scheduler cancelled kept its
-    slot and its pages to its budget's end): the next step retires it, its ticket settled cancelled, and the
-    request waiting for its pages seats in them and draws what it draws alone, no later call writing the
-    withdrawn row's keys there; the server steps none of the budget the withdrawn row no longer draws. A
-    request withdrawn as it waits never seats, and a wait on every ticket ends (its review: a cancelled
-    future's waiters were never told). A request of two continuations withdrawn with one seated retires both;
-    a failure after it settles every other request and leaves the withdrawn one's outcome (its review: the
-    waiting continuation's ticket was settled twice, the sweep raising); the step retiring them seats the
-    request waiting behind in the slot they left, its call driving it (row 17684: a call that drove no row
-    ran first, the slot held until it was read). A one-slot server's only request
-    withdrawn and the server run to its end: the next request seats at its first step and draws there (row
-    17650: the slot stayed held until a step ran, an empty call the next request waited through)."""
+    """A request withdrawn as it draws (row 17628): the next step retires it, its ticket settled cancelled,
+    and the request waiting for its pages seats in them and draws what it draws alone; the server steps none
+    of the budget the withdrawn row no longer draws. One withdrawn as it waits never seats, and a wait on
+    every ticket ends. Of a one-slot server's running request withdrawn, the next seats at its first step (row
+    17650), and with the one behind it cancelled too, the step runs no call (row 17725)."""
     from concurrent.futures import CancelledError, wait
 
-    sampling = Sampling(temperature=0.0)
-    lone = task(sampling)
-    server = withdrawing_server(sampling)
-    running, waiting, dropped = (server.submit(prompt, WITHDRAWN_BUDGET, key=key)
-                                 for key, prompt in enumerate(WITHDRAWN_PROMPTS))
+    lone = task(Sampling(temperature=0.0))
+    server = Server.from_task(lone, slots=3, capacity=128, cache=PagedKV(page_size=16, pages=4))
+    running, waiting, dropped = submitted(server, [(prompt, 24) for prompt in LONG])
     server.step()
     server.step()
     assert running.running() and (server.occupancy, server.queued) == (1, 2)
@@ -1241,19 +312,46 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     with pytest.raises(CancelledError):
         running.result()
     assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
-    assert_same_draws(waiting.result(), lone(WITHDRAWN_PROMPTS[1], WITHDRAWN_BUDGET, key=1))
-    assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
+    assert_drawn_alone([waiting], lone, [(LONG[1], 24)], first=1)
+    assert server.steps < 2 * 24, server.steps
 
-    paired = Server.from_task(dataclasses.replace(lone, n=2), slots=1, capacity=128)
-    both, behind = (paired.submit(prompt, WITHDRAWN_BUDGET, key=key)
-                    for key, prompt in enumerate(PROMPTS[2:4]))
+    single = Server.from_task(lone, slots=1, capacity=128)
+
+    def withdrawn_running():
+        (ticket,) = submitted(single, [((9, 8), 24)])
+        single.step()
+        single.step()
+        assert ticket.running()
+        single.cancel(ticket)
+
+    withdrawn_running()
+    single.run()
+    (after,) = submitted(single, [((3, 2, 1), 24)])
+    single.step()
+    assert after.running() and (single.occupancy, single.queued) == (1, 0)
+    single.run()
+    assert_drawn_alone([after], lone, [((3, 2, 1), 24)])
+    withdrawn_running()
+    (queued,) = submitted(single, [((3, 2, 1), 24)])
+    queued.cancel()
+    steps = single.steps
+    single.step()
+    assert single.steps == steps and (single.occupancy, single.queued) == (0, 0), single.steps
+
+
+def test_a_request_of_two_continuations_withdrawn_with_one_seated_retires_both():
+    """A request of two continuations withdrawn with one seated: the step retiring them seats the request
+    behind in the slot they left, its call driving it (row 17684); and a failure after it settles every other
+    request and leaves the withdrawn one's outcome."""
+    from concurrent.futures import CancelledError
+
+    paired = Server.from_task(dataclasses.replace(task(), n=2), slots=1, capacity=128)
+    both, behind = submitted(paired, [((9, 8), 24), ((3, 2, 1), 24)])
     paired.step()
     paired.step()
-    # One continuation of the first seated, its other and both of the second's waiting.
     assert both.running() and (paired.occupancy, paired.queued) == (1, 3)
     paired.cancel(both)
     paired.step()
-    # Both of the first's retired, and one of the second's seated in the slot its row left, the other waiting.
     assert behind.running() and (paired.occupancy, paired.queued) == (1, 1)
     failure = RuntimeError("a device check failed")
     paired.fail(failure)
@@ -1261,155 +359,29 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
         both.result()
     assert behind.exception() is failure
 
-    single = Server.from_task(lone, slots=1, capacity=128)
-    alone = single.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
-    single.step()
-    single.step()
-    assert alone.running()
-    single.cancel(alone)
-    single.run()
-    after = single.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
-    single.step()
-    assert after.running() and (single.occupancy, single.queued) == (1, 0)
-    single.run()
-    assert_same_draws(after.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
 
-    # Its running request withdrawn and the one queued behind it cancelled, the step runs no call (row
-    # 17725: the queue read before the seating dropped the cancelled request launched a call of no row).
-    emptied = Server.from_task(lone, slots=1, capacity=128)
-    running = emptied.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
-    emptied.step()
-    emptied.step()
-    queued = emptied.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
-    emptied.cancel(running)
-    queued.cancel()
-    steps = emptied.steps
-    emptied.step()
-    assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
-
-
-PREEMPTED_BUDGET = 12
-"""The tokens each of `PROMPTS` draws over a pool of eight pages of 4: three rows seat in it, their draws
-outgrow it."""
-
-
-def alternating() -> Sampling:
-    """A sampled policy under a repetition penalty and a grammar alternating odd and even ids (`Grammar`), a
-    preempted row's draws read again as its history and its grammar state."""
-    from dew.sampling.guided import Grammar
-    from dew.sampling.strategies import Sample
-
-    classes = jnp.asarray(np.arange(VOCAB) % 2, jnp.int32)
-    transitions = jnp.asarray([[1, 2], [-1, 2], [1, -1]], jnp.int32)
-    return Sampling(temperature=0.8, repetition_penalty=1.25, strategy=Sample(Grammar(transitions, classes)))
-
-
-@pytest.mark.parametrize("sampling, decode_steps", [
-    (Sampling(temperature=0.0), 1), (Sampling(temperature=0.0), 2), (alternating(), 1),
-], ids=["greedy", "greedy-two-steps", "sampled-penalized-guided"])
-def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_it_draws_alone(
-        sampling, decode_steps):
-    """A server of three slots over a pool of eight pages of 4, which its rows' prompts seat in, each row
-    taking its pages as its draws reach them (`PagedRows.grow`), and which their draws outgrow: the pool
-    preempts the row seated last (`Server._preempted`), which prefills its prompt and its draws again and
-    draws on from them, at its step, its key, its history and its grammar state (`Admission.steps`), the
-    draws a call in flight made there read by no row; every request draws what it draws alone, at one or
-    two iterations a call, greedily, or sampled under a repetition penalty and a grammar."""
-    lone = task(sampling)
-    server = Server.from_task(lone, slots=3, capacity=128, decode_steps=decode_steps,
-                              cache=PagedKV(page_size=4, pages=8))
-    requests = [(prompt, PREEMPTED_BUDGET) for prompt in PROMPTS]
-    assert_drawn_alone(served(server, requests), lone, requests)
-    assert server.preempted
-
-
-def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
-    """A sampled request whose prompt fills a pool's one page of four and whose budget is one draw, which no
-    step feeds, fits it (`written_slots`: four slots), is seated holding that page alone and draws what it
-    draws alone; and one whose prompt fills its rows' whole capacity, 64 slots, with a budget of one fits
-    them, as a lone call's cache does (row: admission, seating and the capacity check at its ingress charged
-    a slot for every draw)."""
-    for capacity, prompt, pages in ((8, "1234", 1), (64, "123456789" * 7 + "1", 16)):
-        lone = task(Sampling(temperature=0.0), capacity=capacity)
-        server = Server.from_task(lone, slots=1, capacity=capacity,
-                                  cache=PagedKV(page_size=4, pages=pages, prefix_cache=False))
-        requests = [(prompt[:capacity], 1)]
-        assert_drawn_alone(served(server, requests), lone, requests)
-
-
-def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_own_keys():
-    """Three slots over a prefix cache of pages of four, one prompt a step (`admission=1`): of three requests
-    seated in one step, the first prefills; the second, whose full first page the third shares, waits for a
-    later step, so the third names no page of the second's as written this step (`Pages.reserve`'s `whole`),
-    and withdrawn before its step, the second leaves the third to compute those keys itself, reading no
-    prompt token from a page (`prefix_hits`), and it draws what it draws alone (row: the third read keys the
-    withdrawn second never wrote)."""
-    lone = task(Sampling(temperature=1.0))
-    server = Server.from_task(lone, slots=3, capacity=128, admission=1,
-                              cache=PagedKV(page_size=4, pages=24, prefix_cache=True))
-    first, second, third = (server.submit(prompt, 6, key=key)
-                            for key, prompt in enumerate(("98765", "1234567", "1234568")))
+def test_a_prompt_seated_behind_a_withdrawn_writer_of_its_page_computes_its_own_keys():
+    """One prompt a step over pages of four: of three requests seated in one step the first prefills, and the
+    second, whose full first page the third shares, is withdrawn before its own: the third reads no page the
+    second never wrote, and draws what it draws alone."""
+    lone = flow_task("sampled")
+    requests = [((9, 8, 7, 6, 5), 7), ((1, 2, 3, 4, 5, 6, 7), 7), ((1, 2, 3, 4, 5, 6, 8), 7)]
+    server = Server.from_task(lone, slots=3, capacity=128, admission=1, cache=held(24))
+    first, second, third = submitted(server, requests)
     server.step()
     server.cancel(second)
     server.run()
     assert server.prefix_hits == 0
-    assert_same_draws(first.result(), lone("98765", 6, key=0))
-    assert_same_draws(third.result(), lone("1234568", 6, key=2))
-
-
-def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_replay_their_unfed_draw():
-    """Sampled speculative blocks (`Speculative(block=3)`) over pages of four. A row whose budget's last token
-    would land past its footprint's pages (a prompt of three and a budget of six: eight slots, two pages)
-    writes no slot past them, its verify feeding no token past its budget's last (`block_step`) and every
-    table entry past a row's pages naming the null page (`NULL_PAGE`), so the row beside it, which holds the
-    pool's first page, draws what it draws alone. A pool its rows outgrow preempts the row seated last, which
-    seats again holding its last draw unfed (`Row.unfed`), as its next block feeds it first, and every
-    request draws what it draws alone."""
-    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
-    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
-                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=3)))
-    beside = Server.from_task(lone, slots=2, capacity=128, admission=2,
-                              cache=PagedKV(page_size=4, pages=16, prefix_cache=False))
-    requests = [("1234567", 24), ("123", 6)]
-    assert_drawn_alone(served(beside, requests), lone, requests)
-    tight = Server.from_task(lone, slots=3, capacity=128,
-                             cache=PagedKV(page_size=4, pages=8, prefix_cache=False))
-    requests = [(prompt, PREEMPTED_BUDGET) for prompt in PROMPTS]
-    assert_drawn_alone(served(tight, requests), lone, requests)
-    assert tight.preempted
-
-
-def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_flight():
-    """Sampled speculative blocks (`Speculative(block=4)`) over pages of four, long budgets: a row holds the
-    pages of its prompt and its kept draws and of at most what the call in flight and the next write
-    (`Row.held`, read back to its kept draws as each call is read, `Server._settle`), whatever its
-    proposals' rejections, and draws what it draws alone (row 19309: its held slots grew by every call's
-    whole block, rejected proposals among them, and a pool grew or preempted at the block's rate)."""
-    model = decoder().clone(max_seq_len=256, num_nextn_predict_layers=1)
-    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
-                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=4)))
-    server = Server.from_task(lone, slots=2, capacity=256,
-                              cache=PagedKV(page_size=4, pages=128, prefix_cache=False))
-    rows, requests = paged_rows(server), [("12", 96), ("98", 96)]
-    tickets = submitted(server, requests)
-    while server.busy:
-        server.step()
-        for row in server._rows.values():
-            if row.prefilled == len(row.prompt):
-                kept = len(row.asked) + len(row.tokens)
-                assert len(row.pages) <= rows.needed(kept + 2 * server.sizes.written), (kept, len(row.pages))
-    assert_drawn_alone(tickets, lone, requests)
+    for key, ticket in ((0, first), (2, third)):
+        assert_drawn_alone([ticket], lone, [requests[key]], first=key)
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
-    """A one-slot server of a hybrid decoder keeping prefix states (`PagedKV(prefix_states=)`): its request of
-    one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
-    after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
-    ran first with no row, the request seated a step later)."""
-    server = Server.from_task(hybrid_task(), slots=1, capacity=64,
-                              cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
-    first = server.submit((1, 2, 3, 4), 1, key=0)
-    second = server.submit((5, 6, 7), 4, key=1)
+    """A one-slot server of a hybrid decoder keeping prefix states: a request of one page and a budget of one
+    finishes, its slot held until its state at the page's end is kept; the step after keeps it and seats the
+    request behind, which draws in that step's call (row 17726)."""
+    server = Server.from_task(hybrid_task(), slots=1, capacity=64, cache=held(8, prefix_states=4))
+    first, second = submitted(server, [((1, 2, 3, 4), 1), ((5, 6, 7), 4)])
     server.step()
     server.step()
     assert first.done() and not second.running()
@@ -1420,21 +392,23 @@ def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_
 
 
 def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
-    """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
-    another count is, row 17628) withdraws its draw from Dew's own server (`NativeRolloutServer`), whose
-    pages a rollout submitted after it then draws in: the server steps none of the cancelled draw's budget
-    past its withdrawal, where the draw had run on unscored, holding them to its budget's end; a wait on the
-    cancelled rollout, or on a draw cancelled on the server, ends."""
+    """A prompt rollout its scheduler cancels (row 17628) withdraws its draw from Dew's own server, whose
+    pages a rollout submitted after it draws in, stepping none of the cancelled draw's budget past its
+    withdrawal; and a wait on the cancelled rollout, or on a draw cancelled on the server, ends. A rollout
+    server ends its draws on its policy's EOS ids alone: a caller's criterion naming one of them beside the
+    policy's own is taken, one naming another id refused."""
     from concurrent.futures import wait
 
     from dew.data.prompts import PromptRecord
     from dew.inference.rollouts import NativeRolloutServer
     from dew.objectives.rl.sessions import Status, Task
     from dew.objectives.rl.sources import PromptSource
+    from dew.sampling.decoding import EndOfSequence
 
-    served = withdrawing_server(Sampling(temperature=0.0))
-    server = NativeRolloutServer(served)
-    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=WITHDRAWN_BUDGET)
+    inner = Server.from_task(task(Sampling(temperature=0.0)), slots=3, capacity=128,
+                             cache=PagedKV(page_size=16, pages=4))
+    server = NativeRolloutServer(inner)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=24)
     cancelled, later = (Task(name, {"prompt": prompt, "record": PromptRecord()})
                         for name, prompt in (("cancelled", (1, 2, 3, 4, 5, 6, 7)), ("later", (9, 8))))
     try:
@@ -1443,23 +417,324 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
         (drawn,) = source.submit(later, 1, version=0, key=jax.random.key(1))
         # Drawn to its budget, no policy's EOS ending it.
         assert drawn.result().status is Status.TRUNCATED
-        # A cancelled rollout's waiters, and a cancelled draw's, are told.
-        draw = server.submit((1, 2, 3), WITHDRAWN_BUDGET, key=2)
+        draw = server.submit((1, 2, 3), 24, key=2)
         draw.cancel()
         assert not wait([*rollouts, draw], timeout=60).not_done
     finally:
         source.close()
         server.close()
-    assert served.steps < 2 * WITHDRAWN_BUDGET, served.steps
+    assert inner.steps < 2 * 24, inner.steps
+    for also in (1, 3):
+        policy = Sampling(eos_token_ids=(1, 2), stopping=(EndOfSequence(jnp.asarray([also], jnp.int32)),))
+        with contextlib.nullcontext() if also == 1 else pytest.raises(ValueError):
+            NativeRolloutServer(Server.from_task(task(policy), slots=2, capacity=128))
 
+
+# --- the weights a server draws with ------------------------------------------------------------------------
+
+GREEDY = Sampling(temperature=0, pad_token_id=0)
+"""A greedy draw that stops at its budget alone."""
+
+
+def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
+    """A server built from a task that draws at a run's progress (a DEX decoder half way through its anneal)
+    draws as the task does, and reloaded at another version's as the task at that progress does; one built at
+    the run's end serves that end, refusing a run's progress, and a rollout server, which loads each run
+    version at its progress, refuses it (ledger 2695)."""
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.nn.dex import DifferentialExtension
+    from dew.nn.progress import END, Progress
+
+    model = decoder().clone(max_seq_len=128).with_dex(DifferentialExtension(((0, (0, 1)),), anneal_steps=10))
+    params = moved(initialized(model), jax.random.key(1), 0.3)
+    half, begun = (Progress(jnp.asarray(step, jnp.int32)) for step in (5, 1))
+
+    def at(progress) -> TextGeneration:
+        return TextGeneration(model, params, sampling=Sampling(pad_token_id=0), progress=progress)
+
+    requests, drew = [(prompt, 24) for prompt, _ in SHORT[:2]], []
+    server = Server.from_task(at(half), slots=2, capacity=128)
+    for progress in (half, begun):
+        tickets = served(server, requests)
+        assert_drawn_alone(tickets, at(progress), requests)
+        drew.append([np.asarray(ticket.result().tokens).tolist() for ticket in tickets])
+        server.reload(params, begun)
+    assert drew[0] != drew[1]
+    ended = Server.from_task(at(END), slots=2, capacity=128)
+    for refused in (lambda: ended.reload(params, begun), lambda: NativeRolloutServer(ended)):
+        with pytest.raises(ValueError):
+            refused()
+
+
+def test_a_released_server_keeps_no_weight_and_reuses_its_programs_over_the_next():
+    """Released, a server holds none of the weights its programs were bound to; handed weights of the same
+    shapes, it draws what they draw by the same programs, compiling none. A program bound to weights keeps a
+    leaf it never reads its place."""
+    from process_support import compiled_while
+
+    from dew.inference.serving_kernel import _bound_weights
+    from dew.nn.kernels.options import program
+
+    lone = TextGeneration(decoder(), initialized(decoder()), sampling=GREEDY)
+    server = Server.from_task(lone, slots=1, capacity=lone.model.max_seq_len)
+    served(server, SHORT[:1])
+    programs = set(server.programs.bindings)
+    server.release()
+    assert programs and not server.programs.bindings
+    changed = lone.bind(jax.tree.map(jnp.negative, lone.variables))
+    server.reload(changed.variables)
+    with compiled_while(Server, "step") as compiled:
+        tickets = served(server, SHORT[:1])
+    assert set(server.programs.bindings) == programs and not compiled, compiled
+    assert_drawn_alone(tickets, changed, SHORT[:1])
+    inputs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    first = {"unused": inputs, "weight": jnp.eye(4)}
+    ready = program(lambda weights, x: x @ weights["weight"], keep_unused=True).executable(first, inputs)
+    for sign in (1, -1):
+        bound = _bound_weights(ready, {**first, "weight": sign * first["weight"]})
+        np.testing.assert_array_equal(bound(inputs), sign * inputs)
+
+
+@pytest.mark.parametrize("boxes", [False, True], ids=["arrays", "a draw's boxes"])
+def test_a_server_over_weights_its_caller_keeps_reads_their_projections_packed(boxes):
+    """A server of weights a caller keeps on the devices, a layer at a time, or a draw's own tree, its leaves
+    boxed with their axes' names, holds every projection group its model reads packed, from its start and
+    through a reload, beside the caller's arrays, none given up; it draws what the task draws, and the
+    reloaded server the same bits."""
+    from dew.nn.projections import pending, projection_groups
+
+    model = measured_decoder()
+    params = jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    bound = TextGeneration(model, params if boxes else nn.unbox(params), sampling=GREEDY)
+    kept = jax.tree.leaves(bound.variables)
+    assert projection_groups(bound.model, bound.variables)
+    server, requests, drawn = Server.from_task(bound, slots=2, capacity=64), SHORT[2:4], []
+    for _ in range(2):
+        assert not pending(bound.model, server.variables)
+        drawn.append(served(server, requests))
+        server.reload(bound.variables)
+    assert_drawn_alone(drawn[0], bound, requests)
+    for first, again in zip(*drawn, strict=True):
+        assert_same_generation(again.result(), first.result())
+    assert not any(leaf.is_deleted() for leaf in kept)
+
+
+PACKED_SEEDS = {"kv_shared": 8, "k_eq_v": 8, "output_gate": 8, "gated_streams": 8, "qkvz": 8}
+"""Each case's declared draws of the packed layout against the plain one (check 1), sized by `seeds_for` on
+an EPYC 7713 (x86-64-v3, the level that needs most) and a 9684X, the decoder's heads 16 wide."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("case", PACKED_SEEDS)
+def test_inference_projection_layout_preserves_special_attention_logits(case):
+    """The inference layout of a decoder's projections (`inference_projections`, packed) over a decoder that
+    shares its last layer's keys and values, reads its values from its keys, gates its attention's output, or
+    carries gated streams and an n-gram lookup beside a gated delta net: every logit on par with the plain
+    layout's from the plain model in float64 (check 1), the logits whole and each a leaf of its own, so no
+    other logit's rounding buys budget for one wrong one's; and unpacked, the weights it was packed from."""
+    from model_support import float64_twin
+
+    from dew.nn.projections import inference_projections, projection_groups, unpacked
+
+    streamed = case in ("gated_streams", "qkvz")
+    model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1, head_dim=16,
+        mlp_features=64, max_seq_len=64, kv_shared_layers=(1,) if case == "kv_shared" else None,
+        attention_k_eq_v=case == "k_eq_v", v_norm=case == "k_eq_v", output_gate=case == "output_gate")
+    if streamed:
+        from dew.nn.engram import Engram
+        from dew.nn.hyper_connections import HyperConnections
+        from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+        mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4,
+                                   linear_key_head_dim=8, linear_value_head_dim=8,
+                                   linear_conv_kernel_dim=4, fused_in_proj=case == "qkvz")
+        lookup = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=2, vocab_size=32, n_heads=2,
+                        head_dim=8, compressed_vocab_size=32, ple_conv_kernel_size=2)
+        model = model.clone(vocab_size=32, dtype=jnp.bfloat16, mixer=mixer, pre_norms=False, engram=lookup,
+                            hyper_connections=HyperConnections(hc_mult=4, head="gated", hc_lowrank=16),
+                            final_norm=False)
+    init = jax.jit(lambda key, tokens: nn.unbox(model.init(key, tokens)))
+
+    def draw(seed):
+        """A seed's weights, their inference layout, packed once as a server packs them, and tokens."""
+        tokens = jax.random.randint(jax.random.fold_in(jax.random.key(5), seed), (2, 8), 0, VOCAB)
+        variables = init(jax.random.fold_in(jax.random.key(13), seed), tokens)
+        return variables, inference_projections(model, variables), tokens
+
+    def logits(module, variables, tokens):
+        out = module.apply(variables, tokens)
+        return {"logits": out, "each": tuple(out.reshape(-1))}
+
+    original, packed, _ = draw(0)
+    if streamed:
+        assert {"down_inject_proj", "in_proj_all", "kv_proj"} <= {
+            group.packed for group in projection_groups(model, original)}
+    jax.tree.map(np.testing.assert_array_equal, unpacked(model, packed), original)
+    wide = float64_twin(model)
+    assert_as_exact(lambda variables, packed, tokens: logits(model, packed, tokens),
+                    dew_path(lambda variables, packed, tokens: logits(model, variables, tokens)), draw,
+                    f"{case} packed projections", seeds=PACKED_SEEDS[case],
+                    truth_fn=lambda variables, packed, tokens: logits(wide, variables, tokens))
+
+
+# --- a server's arithmetic, by check 1 ----------------------------------------------------------------------
+
+def measured_decoder(**fields) -> CausalTransformer:
+    """The mixed step's decoder: 256 words, 32 wide and two layers, whose scores spread enough to measure."""
+    return CausalTransformer(vocab_size=256, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
+                             max_seq_len=64, dtype="float32", **fields)
+
+
+def measured_task(model: CausalTransformer, sampling: Sampling = GREEDY) -> TextGeneration:
+    """A task over `model`'s drawn weights that stops at its budget alone, greedy unless `sampling` says."""
+    return TextGeneration(model, initialized(model), sampling=sampling)
+
+
+THREE = (Served(7), Served(5), Served(9))
+ARITHMETIC = {
+    "sampled": (lambda: measured_task(measured_decoder(), Sampling(temperature=0.8, top_k=5, pad_token_id=0)),
+                {"slots": 3}, THREE, 3, 256),
+    "several-steps-over-pages": (lambda: measured_task(measured_decoder()),
+                                 {"slots": 3, "cache": PagedKV(page_size=16, pages=12), "decode_steps": 3},
+                                 THREE, 8, 64),
+    "a-parallel-hybrid": (lambda: measured_task(parallel_hybrid_model(vocab_size=256)),
+                          {"slots": 2, "cache": PagedKV(page_size=4, pages=40)},
+                          (Served(12), Served(9), Served(12, flipped=(6,))), 8, 128),
+    "a-prefill-mesh": (lambda: measured_task(measured_decoder()), {"slots": 3}, THREE, 8, 64),
+    "speculative-blocks": (lambda: measured_task(
+        measured_decoder(num_nextn_predict_layers=1),
+        dataclasses.replace(GREEDY, strategy=Speculative(block=3))), {"slots": 3}, THREE, 8, 64),
+    "a-restored-state-in-pieces": (lambda: measured_task(hybrid_model(vocab_size=512, width=64)),
+                                   {"slots": 2, "cache": PAGES, "chunk": 3},
+                                   (Served(12), Served(12), Served(12, flipped=(9,))), 16, 256),
+}
+"""The cells of a server's arithmetic (`assert_served_as_exact`), by name: the task, the serving options, the
+requests, the tokens each draws and the site's declared seeds, sized paired by `seeds_for`. A served
+likelihood is the server's own program's, so the flows hold their draws to the lone task's exactly and these
+cells hold the likelihoods over the dimensions that change the server's sums: the cache's layout, a prefill
+whole or in pieces, a prefix read or not, one decode step a call or several, a greedy draw or a sampled one
+(whose behavior likelihood is held too), a row of attention alone or with a layered or a parallel recurrent
+state, a prefill on devices of its own, speculative blocks, and a mesh
+(`test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward`). At fewer words, narrower, or with fewer draws
+a request, the hybrid's scores leave their paired ratio unresolved. The weights' form (packed, quantized,
+adapted, reloaded) is none of them: served and lone run the same weights. A quantized cache, which rounds
+every step's attention operands, has cells of its own (`QUANTIZED_CACHES`)."""
+MARKS = {"a-prefill-mesh": pytest.mark.mesh(devices=3),
+         "speculative-blocks": pytest.mark.check1_shards(seeds=64, per_task=32),
+         "a-restored-state-in-pieces": pytest.mark.check1_shards(seeds=256, per_task=64)}
+"""A site drawn in CI's map tasks, each paying its setup and compiles once, or over devices of its own."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("cell", [pytest.param(cell, marks=MARKS.get(cell, ())) for cell in ARITHMETIC])
+def test_a_server_scores_its_draws_as_a_full_forward_over_its_arithmetic(cell):
+    """Each cell of `ARITHMETIC`: every request draws what the lone task draws, and its likelihoods are on par
+    with a full forward's from the float64 twin (check 1), a repeated prompt's from the state and the pages
+    the first one's prompt left."""
+    bound, serving, requests, budget, seeds = ARITHMETIC[cell]
+    if cell == "a-prefill-mesh":
+        serving = {**serving, "prefill_mesh": MeshSpec(fsdp=2).build(jax.devices()[1:3])}
+    assert_served_as_exact(bound(), requests, f"served arithmetic: {cell}",
+                           serving={"capacity": 64, **serving}, budget=budget, seeds=(seeds,) * 2,
+                           hits=(0, 8, 16) if cell == "a-restored-state-in-pieces" else None)
+
+
+QUANTIZED_CACHES = {
+    "float8-over-pages": ({"decode_steps": 3, "cache": PagedKV(
+        layout=KVCache(quantized="float8_e4m3fn", page_size=4, pages=12), prefix_cache=False)}, THREE, None),
+    "int8-over-a-shared-prefix": ({"cache": PagedKV(
+        layout=KVCache(quantized="int8", page_size=4, pages=24), prefix_cache=True)},
+        (Served(7), Served(5), Served(9, flipped=(4,))), (0, 4, 4)),
+}
+"""The cells of a server over a quantized cache, by name: its serving options, its requests, served one a
+round, and where it keeps a prefix cache, the prompt tokens each round reads from earlier rounds' pages. Each
+format's own arithmetic: float8 codes of the keys as given, whose scales a read gathers through each row's
+table, three decode steps a call; and int8 codes of keys in the Hadamard rotation, which every query takes, in
+pages a later prompt reads where an earlier request wrote them (ledger 6007)."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("cell", [
+    pytest.param("float8-over-pages", marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
+    pytest.param("int8-over-a-shared-prefix", marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
+def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(cell, request):
+    """Each cell of `QUANTIZED_CACHES`: the server's draws score on par with the decoder's own cached decode
+    of them through a cache of the same format, each held to the float64 forward that reads the codes and
+    scales its cache held (check 1, followed), over its mark's declared seeds, sized paired by `seeds_for`."""
+    serving, requests, hits = QUANTIZED_CACHES[cell]
+    assert_served_through_its_cache_as_exact(
+        measured_task(measured_decoder()), requests, f"served arithmetic: a quantized cache, {cell}",
+        serving={"slots": 2, "capacity": 64, **serving}, budget=8, seeds=marked_seeds(request), hits=hits)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():
+    """Weights placed on a mesh of FSDP and tensor axes serve on it, the slots and the pool's pages split over
+    the row axes, one group of rows per device group, the heads over the tensor axis, four steps a call: over
+    weights drawn from each declared seed every row's tokens, length and termination, its behavior
+    log-likelihoods (the greedy policy's, exactly zero) and the likelihood arrays' fill past its length are
+    the lone single-device call's bit for bit, and its log-likelihoods are as exact as the lone call's (check
+    1), truth the float64 model's on the lone call's tokens."""
+    mesh = MeshSpec(fsdp=2, tensor=2).build(jax.devices()[:4])
+    requests = list(zip(PROMPTS, BUDGETS, strict=True))
+
+    @functools.cache
+    def drawn(seed):
+        """The lone calls' and the mesh server's rows over the weights `seed` draws."""
+        bound = task()
+        bound = bound.bind(initialized(bound.model, key=seed))
+        over = placed(bound, mesh)
+        server = Server.from_task(over, slots=8, capacity=128, admission=8, decode_steps=4,
+                                  cache=PagedKV(page_size=16, pages=16))
+        tickets = served(server, requests)
+        assert_sharded(over.variables["params"], server.mesh)
+        assert server.groups == 2 and server.mixed_refusal is None, server.mixed_refusal
+        pool = next(leaf for leaf in jax.tree.leaves(server.cache) if leaf.ndim == 4)
+        assert np.atleast_1d(pool.sharding.spec[1]).tolist() == [
+            axis for axis in BATCH_AXES if server.mesh.shape[axis] > 1]
+        alone = [bound(prompt, budget, key=key).host() for key, (prompt, budget) in enumerate(requests)]
+        return bound, alone, [ticket.result().host() for ticket in tickets]
+
+    def likelihoods(generations):
+        return {"raw": np.concatenate([each.raw_log_probs[0, :each.lengths[0]] for each in generations])}
+
+    @as_given
+    def ours(seed):
+        _, alone, rows = drawn(int(seed))
+        for row, lone in zip(rows, alone, strict=True):
+            for field in ("tokens", "lengths", "terminated", "behavior_log_probs"):
+                np.testing.assert_array_equal(getattr(row, field), getattr(lone, field))
+            np.testing.assert_array_equal(row.raw_log_probs[0, row.lengths[0]:],
+                                          lone.raw_log_probs[0, lone.lengths[0]:])
+        return likelihoods(rows)
+
+    @as_given
+    def truth(seed):
+        """The float64 model's raw log-likelihood of each lone row's tokens, teacher-forced."""
+        bound, alone, _ = drawn(int(seed))
+        picked = []
+        with jax.enable_x64(new_val=True):
+            model, params = bound.model.clone(dtype=jnp.float64), float64_held(bound.variables)
+            for lone in alone:
+                end = lone.prompt_width + lone.lengths[0]
+                sequence, at = jnp.asarray(lone.tokens[:, :end]), np.arange(lone.prompt_width, end)
+                log_probs = jax.nn.log_softmax(model.apply(params, sequence)[0], axis=-1)
+                picked.append(np.asarray(log_probs[at - 1, lone.tokens[0, at]]))
+        return {"raw": np.concatenate(picked)}
+
+    assert_as_exact(ours, as_given(lambda seed: likelihoods(drawn(int(seed))[1])),
+                    lambda seed: (np.int32(seed),), "a server on a mesh", seeds=16, truth_fn=truth)
+
+
+# --- apart from a server ------------------------------------------------------------------------------------
 
 def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
-    """A greedy request (temperature 0) takes its argmax, which no top-k or min-p truncation moves, so an
-    OpenAI completion takes a policy naming them and sends neither; a sampled request, which they would
-    move, is refused, and so is a greedy one's repetition penalty, which moves its argmax. A policy recording
-    its sampler's head (`Sampling.head`), which no remote engine or transformers generation config records,
-    is refused by an OpenAI-compatible completion, an Ollama one and the config's export alike, before any
-    request (row 17695: each dropped it)."""
+    """A greedy request takes its argmax, which no top-k or min-p truncation moves, so an OpenAI completion
+    takes a policy naming them and sends neither; a sampled request, which they would move, is refused, and so
+    is a greedy one's repetition penalty. A policy recording its sampler's head, which no remote engine or
+    transformers generation config records, is refused by an OpenAI-compatible completion, an Ollama one and
+    the config's export alike, before any request (row 17695)."""
     from openai import OpenAI
 
     from dew.inference.clients import OpenAICompletion, _ollama_budget
@@ -1474,16 +749,15 @@ def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
                         Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
-    with pytest.raises(ValueError):
-        _ollama_budget(None, 4, None, headed)
-    with pytest.raises(ValueError):
-        generation_config_of(headed)
+    for refused in (lambda: _ollama_budget(None, 4, None, headed), lambda: generation_config_of(headed)):
+        with pytest.raises(ValueError):
+            refused()
 
 
 def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
-    """A host tier asked to keep a digest it holds already (a prefix recomputed after its page left the
-    device) hands back the slot that holds it, kept most recently, so its two slots hold two entries:
-    kept again, the second slot it took was never freed, and the next entry evicted the first (row 12173)."""
+    """A host tier asked to keep a digest it holds already hands back the slot that holds it, kept most
+    recently, so its two slots hold two entries (row 12173: the second slot it took was never freed, and the
+    next entry evicted the first)."""
     from dew.inference.pages import HostTier
 
     tier = HostTier(2)
@@ -1494,24 +768,21 @@ def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
     assert tier.kept(b"c") != tier.slot(b"b") and b"a" not in tier
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.mesh(devices=4)
-def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
-    """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
-    over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`), which is
-    no choice for prompts in pieces (row 13539); each row draws what the task alone draws. A pool of named
-    pages its groups cannot split whole (five over two) is refused by name, no page of it lost to the
-    split."""
-    from dew.inference.serving_caches import SHARED_PAGES_FROM
+def test_a_servers_programs_are_kept_by_their_admissions_trees():
+    """A server keeps a program by its admission as the program reads it: two admissions whose leaves are
+    shaped alike, one carrying a prompt's image groups and the other its block groups, or alike but in a
+    leaf's dtype, each run their own (row 19396: the second ran the first's executable)."""
+    from dew.inference.serving_kernel import Dispatched
+    from dew.nn.kernels.options import program
 
-    sampling = Sampling(temperature=0, eos_token_ids=EOS)
-    lone = banked_task(sampling)
-    alone = workload(lone)
-    assert SHARED_PAGES_FROM > 128
-    grouped = banked_task(sampling, devices=2)
-    server, tickets = served_alongside(grouped, cache=PagedKV(shared=True), chunk=16)
-    assert server.groups == 2 and paged_rows(server)
-    with pytest.raises(ValueError):
-        Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(page_size=4, pages=5))
-    for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
-        assert_same_draws(ticket.result(), row)
+    def weighed(weight, admission, settled=False):
+        del settled
+        scale = 2 if "image_groups" in admission else 3
+        return weight * scale + sum(jnp.sum(leaf) for leaf in jax.tree.leaves(admission))
+
+    dispatched = Dispatched(program(weighed, static_argnums=(2,)), varying=(1,))
+    tokens, weight = jnp.ones((2, 4), jnp.int32), jnp.float32(10)
+    for name, scale in (("image_groups", 2), ("block_groups", 3)):
+        for ids in (tokens, tokens.astype(jnp.int16), tokens + 1):
+            admission = {"tokens": ids, name: jnp.zeros((2, 4), jnp.int32)}
+            assert float(dispatched(weight, admission)) == 10 * scale + int(jnp.sum(ids))

@@ -1067,7 +1067,7 @@ def _laid_step(rows: int, depth: int, width: int):
 @pytest.mark.parametrize("rows", [1, 4])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_decode_gemv(rows):
     """A draw's rows (`moe.inference_exchanges`) by a dense kernel lying depth-contiguous (a server's
-    `parameter_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
+    `depth_formats`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) reads
     the kernel where it lies, the compiled step writing no kernel-sized copy (no pad, no transpose), its
     value the product's (sm103, compile-only; its sums interpreted on a CPU)."""
     from jax.experimental.layout import Format, Layout

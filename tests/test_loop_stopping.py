@@ -17,7 +17,9 @@ from test_loop import VOCAB, tiny
 from dew.layout import coordinates
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.kernels import generation
 from dew.nn.protocols import EXIT_PASSES, EXITS
+from dew.registry import mixers
 
 ROWS, DOCUMENT = 4, 4
 """Each row packs two documents of `DOCUMENT` tokens: one at its first slots, one at its last."""
@@ -103,9 +105,11 @@ ROUTED = {"a capacity": (Mixture(experts=4, top_k=2, capacity_factor=0.5), 2),
           "block routing": (Mixture(experts=4, top_k=1, routing_block=4, block_experts=1), 1)}
 """Each mixture a looped decoder's layers route by (`Mixture`), and the rows its compacted passes run over
 the two documents still looping of `test_a_compacted_pass_routes_each_document_as_its_own_row_does`."""
+SELECTED = {"a selection of every key": 8, "a selection": 1, "a selection as a mask": 1}
+"""The keys a QSA query keeps of those it sees, which the loop's passes share (`Loop.share_selection`)."""
 
 
-@pytest.mark.parametrize("routed", list(ROUTED))
+@pytest.mark.parametrize("routed", [*ROUTED, *SELECTED])
 def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     """A looped decoder of routed experts scoring packed rows under a threshold no document's gate reaches
     (`Loop.exit_by='row'`): one row's document at slots 1-3, another's at slots 4-7 but for a hole of padding
@@ -117,12 +121,17 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     one row held both documents, the second admitted after the first's tokens); under block routing
     (`Mixture.routing_block`) the two share one row, each its block numbered again along it (row 17629: both
     numbered 1 in their own rows, their blocks chose their experts as one; and its review: the second's block
-    across its hole, numbered as two runs, chose its experts as two)."""
+    across its hole, numbered as two runs, chose its experts as two), as under a selection of keys the first
+    pass left them, whose keys keep their slots (row 19653: every pass ran every row)."""
     from jax.extend.core import jaxprs_in_params
 
-    mixture, width = ROUTED[routed]
-    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
-    looped = tiny(num_layers=4, dtype="float32", loop=loop, mixture=mixture)
+    mixture, width = ROUTED.get(routed, (None, 1))
+    mixer = None if mixture is not None else mixers.build(
+        "qsa_attention", indexer_n_heads=2, indexer_head_dim=8, indexer_budget=SELECTED[routed],
+        indexer_compress_ratio=1)
+    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5,
+                share_selection=mixer is not None)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop, mixture=mixture, mixer=mixer)
     segments = jnp.asarray([[1, 2, 2, 2, 3, 3, 3, 3], [1, 1, 1, 1, 2, 2, 2, 2]] + [[1] * 8] * 2)
     real = np.zeros(segments.shape, bool)
     real[0, 1:4] = real[1, [4, 6, 7]] = True
@@ -134,8 +143,9 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
         "kernel": jnp.zeros((looped.emb_features, 1)), "bias": jnp.full((1,), -20.0)}}}
 
     def scored(opened):
-        return jax.jit(lambda values: looped.apply(values, ids, coordinates=packed, mutable=opened)).trace(
-            variables)
+        with generation.chosen(**({"attention": "reference"} if "mask" in routed else {})):
+            return jax.jit(lambda values: looped.apply(
+                values, ids, coordinates=packed, mutable=opened)).trace(variables)
 
     def unswitched(program, switched=False):
         # Each loop of the program (a plan's over its documents) outside every switch, a kernel's own apart.
@@ -154,7 +164,7 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     assert set(np.asarray(ran).tolist()) == {width}, np.asarray(ran)
     assert np.isfinite(np.asarray(logits)[real]).all()
     np.testing.assert_array_equal(np.asarray(logits)[real], np.asarray(whole)[real])
-    assert not list(unswitched(traced.jaxpr.jaxpr))
+    assert mixer is not None or not list(unswitched(traced.jaxpr.jaxpr))
 
 
 @pytest.mark.mesh(devices=2)

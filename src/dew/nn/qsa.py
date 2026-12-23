@@ -78,6 +78,7 @@ from .sparse_selection import (
     selected_bits,
     selected_slot_bits,
     summed_agreements,
+    sums_in_launch,
     top_k_chosen,
     top_k_keys,
 )
@@ -142,6 +143,19 @@ class Kept(NamedTuple):
     counts: jax.Array | None = None
     runs: KeyBits | None = None
     mask: jax.Array | None = None
+
+    def gathered(self, rows: Callable[[jax.Array], jax.Array]) -> Kept:
+        """This choice for the queries `rows` gathers (`[B, Q, ...]` to `[R, Q, ...]`), each at its own slot
+        of another row, as its document's keys are (`loop_stopping.compacted`): a key is named by its slot,
+        and none outside its query's document is, so each names the keys it named."""
+        def turned(leaf: jax.Array) -> jax.Array:
+            return jnp.swapaxes(rows(jnp.swapaxes(leaf, 1, 2)), 1, 2)
+
+        return Kept(None if self.slots is None else rows(self.slots),
+                    None if self.counts is None else rows(self.counts),
+                    None if self.runs is None else dataclasses.replace(
+                        self.runs, words=turned(self.runs.words)),
+                    None if self.mask is None else turned(self.mask))
 
 
 class QSAIndexer(nn.Module):
@@ -533,8 +547,8 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
         return ((place_l >= 0)[..., None] & (first >= 0) & (opened >= 0) & (opened % ratio == 0)
                 & (first + ratio <= place_l[..., None] + 1))
 
-    def finish(best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr):
-        win_c = jnp.sum(best_v, axis=-1, dtype=jnp.int32)
+    def finish(best_s, best_v, best_f, next_s, max_s, zero_gap, max_agr, chosen=None):
+        win_c = jnp.sum(best_v if chosen is None else chosen, axis=-1, dtype=jnp.int32)
         if not observing:
             return best_f, win_c
         return best_f, win_c, *_obs_bounds(best_s, best_v, next_s, max_s, zero_gap, max_agr, score_dtype)
@@ -575,7 +589,8 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
                 max_s = jnp.zeros((b_l, q_len), score_dtype)
                 zero_gap = jnp.full((b_l, q_len), jnp.inf, score_dtype)
                 max_agr = jnp.zeros((b_l, q_len), score_dtype)
-            return finish(best_s, valid, win_f, next_s, max_s, zero_gap, max_agr)
+            # Counted where they were chosen, so a caller observing none places their first slots alone.
+            return finish(best_s, valid, win_f, next_s, max_s, zero_gap, max_agr, chosen=picked)
 
         init = (
             jnp.int32(0), jnp.zeros((b_l, q_len, kept), score_dtype),
@@ -607,7 +622,8 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
             lambda c: c[0] < max_live, body, init)
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
-    return jax.lax.cond(max_live <= kept, short_path, scored_path)
+    # One pass over the table takes no branch either: a GPU reads its predicate back on the host.
+    return scored_path() if total <= chunk else jax.lax.cond(max_live <= kept, short_path, scored_path)
 
 
 def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
@@ -615,9 +631,14 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
                      ) -> tuple[jax.Array, jax.Array]:
     """Select up to `spec.blocks` winning window first slots `[B, Q, kept]` (ascending in slot order, `-1`
     past the count) and their counts `[B, Q]` over each row's live windows `[0, live[row])` without
-    allocating or ranking full table width (rows 19335, 19417, 19555). Runs per row-shard so each shard
-    terminates at its own `max(live)` with zero collectives; when `SELECTIONS` is mutable, collects bounded
-    per-query margin statistics and sows them via `mla.sow_selection_bounds`."""
+    allocating or ranking full table width (rows 19335, 19417, 19555): a chunk of the table at a time, each
+    row-shard ending at its own `max(live)` with zero collectives. A few queries (a decode step's, a verified
+    block's), whose scores, and agreements where they are written (`sums_in_launch`), take no more room than
+    the window keys they are made of, rank it in one pass: the
+    call reaches no page past twice its rows' own (`KVStore.paged_entries`), its scores read none past a
+    row's `live`, and a chunk's launches, and its end read back on the host, cost a query more than its rows
+    do (row 19031). When `SELECTIONS` is mutable, collects bounded per-query margin statistics and sows them
+    via `mla.sow_selection_bounds`."""
     from jax.experimental import pallas as pl
     from jax.sharding import PartitionSpec as P
 
@@ -642,7 +663,11 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
                 jnp.zeros((batch, queries), score_dt),
             )
         return win_f, win_c
-    chunk = min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
+    stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
+    # A score a query and window, or, where its heads' agreements are written, one of each.
+    tables = queries * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
+    few = tables * at_least_fp32(query.dtype).itemsize <= stored.shape[-1] * stored.dtype.itemsize
+    chunk = total if few else min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
     local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
                               observing=observing)
 

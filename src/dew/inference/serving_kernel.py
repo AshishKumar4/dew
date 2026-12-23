@@ -15,7 +15,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
 from typing import ClassVar, NamedTuple
 
 import jax
@@ -82,6 +82,7 @@ from dew.sampling import decoding
 from dew.sampling.decoding import LogitsTransform, StepState
 from dew.sampling.guided import Grammar
 from dew.sampling.strategies import (
+    HELD,
     DecodeOps,
     DecoderState,
     Speculative,
@@ -1196,66 +1197,57 @@ Formats = Slots
 """A `Slots` whose leaves are `Format`s: the resident layout of each leaf."""
 
 
-def parameter_formats(params: Variables, rows: int) -> Variables | None:
-    """Keep depth contiguous for GPU projections serving one row per device, or any rows where the call
-    names a kernel that reads its matrices only so (`grouped_matmul.NEEDS_LAID`, Rime's GEMMs).
-    A stacked bank keeps its expert or layer stride. A named matrix kernel reading another layout
-    (`grouped_matmul.READS_LAID` none of it), or a
-    named product of several projections at once (a fused MLP, a side-by-side
-    gate and up or attention map, joined gates), keeps the layout it consumes.
-    Each physical format preserves sharding."""
-    from dew.nn.kernels.grouped_matmul import NEEDS_LAID, READS_LAID
-
-    joint = (generation.Choice.GATED_MLP, generation.Choice.GATE_UP, generation.Choice.QKV,
-             generation.Choice.DELTA_GATES)
-    named = generation.kernel_named(generation.Choice.GROUPED_MATMUL)
-    if (generation.backend() != 'gpu'
-            or not (named in NEEDS_LAID or (rows == 1 and named in (None, *READS_LAID)))
-            or any(generation.kernel_named(choice) == "fused" for choice in
-                   (generation.Choice.GEMM_EPILOGUE, generation.Choice.GEMM_PROLOGUE))
-            or any(generation.kernel_named(choice) not in (None, 'apart') for choice in joint)):
-        return None
-
+def layable(params: Variables) -> list[frozenset[tuple[str, ...]]]:
+    """The weights a GPU's server may hold with their depth contiguous (`depth_formats`), by their stored
+    paths (`_stored`), in groups that lie one way together: a projection's 16-bit matrix alone, or a layer
+    bank of them, each device's share of it more than one row and one column; and the banks of an expert
+    layer, whose paired and chained products read them as one walk, where each of them may. Which groups
+    should is for what reads them to say (`dew.nn.kernels.readers.readers_layout`)."""
+    if generation.backend() != 'gpu':
+        return []
     from dew.nn.expert_parameters import EXPERT_AXES
     from dew.nn.sharding import layers_of
 
-    def order(path, value):
-        if (isinstance(value, jax.Array | jax.ShapeDtypeStruct) and value.ndim >= 2
-                and value.dtype in (jnp.bfloat16, jnp.float16) and leaf_name(path) == 'kernel'
-                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)[-2:]) > 1):
-            _, stacked = layers_of(path)
-            rank = value.ndim - stacked
-            if rank == 2 or (rank == 3 and leaf_name(path[:-1]) in EXPERT_AXES):
-                layout = (*range(value.ndim - 2), value.ndim - 1, value.ndim - 2)
-                return Format(Layout(major_to_minor=layout), value.sharding)
-        return None
+    groups: dict[tuple[str, ...], dict[tuple[str, ...], bool]] = {}
+    # Each parameter's own path, read through any Flax axis metadata.
+    for path, value in jax.tree_util.tree_leaves_with_path(unboxed(params)):
+        if leaf_name(path) != 'kernel' or not isinstance(value, jax.Array | jax.ShapeDtypeStruct):
+            continue
+        rank = value.ndim - layers_of(path)[1]
+        banked = rank == 3 and leaf_name(path[:-1]) in EXPERT_AXES
+        lies = ((rank == 2 or banked) and value.dtype in (jnp.bfloat16, jnp.float16)
+                and value.sharding is not None and min(value.sharding.shard_shape(value.shape)[-2:]) > 1)
+        stored = _stored(path)
+        groups.setdefault(stored[0][:-2] if banked else stored[0], {}).update(dict.fromkeys(stored, lies))
+    return [frozenset(members) for members in groups.values() if all(members.values())]
 
-    # Read each parameter's own path through any Flax axis metadata.
-    # The compiled argument keeps the original boxes around its formats.
+
+def depth_formats(params: Variables, paths: Collection[tuple[str, ...]]) -> Variables | None:
+    """The formats a server holds `params` in: the weights at `paths` (of `layable`) with their depth
+    contiguous, a bank's experts or layers first as they lie, each as it is sharded; None at every other, and
+    None whole where `paths` names none. The compiled argument keeps the boxes `params` holds around them."""
     leaves = jax.tree_util.tree_leaves_with_path(unboxed(params))
-    formats = [order(path, value) for path, value in leaves]
-    # An expert layer's banks share one order: its paired and chained products read them as one walk.
-    banks: dict[tuple, list[int]] = {}
-    for at, (path, _) in enumerate(leaves):
-        if leaf_name(path) == 'kernel' and leaf_name(path[:-1]) in EXPERT_AXES:
-            banks.setdefault(tuple(path[:-2]), []).append(at)
-    for members in banks.values():
-        if not all(formats[at] is not None for at in members):
-            for at in members:
-                formats[at] = None
+    formats = [Format(Layout(major_to_minor=(*range(value.ndim - 2), value.ndim - 1, value.ndim - 2)),
+                      value.sharding) if _stored(path)[0] in paths else None for path, value in leaves]
     return jax.tree.unflatten(jax.tree.structure(params), formats) if any(formats) else None
 
 
+def _stored(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[tuple[str, ...], ...]:
+    """The stored paths a leaf at `path` stands for, as key names, as a projection names the weight it reads
+    (`dew.nn.kernels.projections.depth_contiguous`): its own, or every layer's of the run it stacks, under the
+    sites in context (`held_by_stage`)."""
+    from dew.nn.sharding import layers_of
+
+    return tuple(tuple(entry.key for entry in layer if isinstance(entry, jax.tree_util.DictKey))
+                 for layer in layers_of(path)[0])
+
+
 def contiguous_paths(formats: Variables | None) -> frozenset[tuple[str, ...]]:
-    """The stored path (key names) of each weight `formats` lays depth-contiguous (`parameter_formats`), as
-    a projection names the weight it reads (`dew.nn.kernels.projections.depth_contiguous`)."""
+    """The stored path of each weight `formats` lays with its depth contiguous (`depth_formats`)."""
     if formats is None:
         return frozenset()
-    laid = jax.tree_util.tree_leaves_with_path(formats, is_leaf=lambda leaf: isinstance(leaf, Format))
-    return frozenset(tuple(entry.key for entry in path if isinstance(entry, jax.tree_util.DictKey))
-                     for path, leaf in laid if isinstance(leaf, Format))
-
-
+    held = jax.tree_util.tree_leaves_with_path(formats, is_leaf=lambda leaf: isinstance(leaf, Format))
+    return frozenset(stored for path, leaf in held if isinstance(leaf, Format) for stored in _stored(path))
 
 
 def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stages.Compiled:
@@ -1384,7 +1376,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False, weights: Variables | None = None, bindings: Bindings | None = None
+                      pooled: bool = False, weights: Variables | None = None,
+                      contiguous: frozenset[tuple[str, ...]] = frozenset(), bindings: Bindings | None = None
                       ) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
@@ -1398,7 +1391,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     decode step itself (`_reusable`), so a server compiles its largest program
     once, not again at the formats (`decode_programs`); else None.
     `state` is abstract: choosing the layout allocates nothing. `shardings`
-    places each leaf (`state_shardings`).
+    places each leaf (`state_shardings`). The step reads `params` in the formats
+    `weights`, those at `contiguous` where they lie (`contiguous_paths`).
     """
     resident, carried = split_donated(state)
 
@@ -1421,9 +1415,23 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
         functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
-        contiguous=contiguous_paths(weights))
+        contiguous=contiguous)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats, bindings)
+
+
+def traced(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
+           resident: Slots, carried: Slots, admission: Admission | None, *rest) -> Callable[[], None]:
+    """The trace of the step `_stepped` runs of these arguments, arrays or their shapes, made as it is called
+    and as its compile makes it (`settled_executable`)."""
+    def step(params: Variables, resident: Slots, carried: Slots, admission: Admission | None):
+        return _stepped(model, params, pad_id, placement, steps, resident, carried, admission, *rest)
+
+    def trace() -> None:
+        with inference_exchanges():
+            jax.eval_shape(step, params, resident, carried, admission)
+
+    return trace
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Draws]]]
@@ -1463,6 +1471,14 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     return step
 
 
+@contextlib.contextmanager
+def _settling(contiguous: frozenset[tuple[str, ...]]) -> Iterator[None]:
+    """The scopes a server's step is traced and compiled in: its experts' tokens exchanged as inference does,
+    its projections reading the weights `contiguous` names where they lie (`depth_formats`)."""
+    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
+        yield
+
+
 def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
                        contiguous: frozenset[tuple[str, ...]] = frozenset()
                        ) -> tuple[jax.stages.Compiled, bool]:
@@ -1472,11 +1488,11 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none. The executable and whether it states
-    them. Its projections read the weights `contiguous` names where they lie (`parameter_formats`), the
+    them. Its projections read the weights `contiguous` names where they lie (`depth_formats`), the
     compiler's consumer rewrites after the model's trace among them."""
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
-    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
+    with _settling(contiguous):
         compiled = compiled_by(*stated)
         try:
             compiling.settled_reads(compiled)
@@ -1563,13 +1579,29 @@ def move_program(formats: Formats) -> OuterProgram:
                          out_shardings=halves)
 
 
-def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int,
-            opening: np.ndarray | None) -> tuple[Slots, Slots]:
+def _halted(carried: Slots, stopped: jax.Array) -> Slots:
+    """The state's vectors with each slot `stopped` `[slots]` names drawing nothing more (`Slots.active`),
+    none of its row's tokens unfed (`DecoderState.pending`, a free slot's)."""
+    decoder = carried.decoder
+    if decoder.pending is not None:
+        decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
+    return dataclasses.replace(carried, decoder=decoder, active=carried.active & ~stopped)
+
+
+def halt_program(formats: Formats) -> OuterProgram:
+    """The program that stops rows (`_halted`) over the vectors of a server's state in `formats`."""
+    _, carried = split_donated(formats)
+    return outer_program(_halted, in_shardings=(carried, None), out_shardings=carried)
+
+
+def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int, tokens: int
+            ) -> tuple[Slots, Slots]:
     """The state with every row drawing on from `slots` cached tokens (whole pages of them), so a step reads
     what it does once its rows are that long (`Programs.seconds`), over whatever keys lie there. A paged row's
     table names its group's `pages` (0 for a dense cache) in turn up to there and the null page past it
-    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows draft as a fresh one
-    does (`opening`)."""
+    (`NULL_PAGE`), so its draws write no page a kept prefix lies in. Speculative rows that draft by price
+    draft `tokens` tokens, all a step so wide feeds, in each of its blocks, whatever the price they are timed
+    to find (`HELD`; row 19706: the second block of a step drafted what the plan's own price paid for)."""
     state = joined(resident, carried)
     capacity, decoder = state.tokens.shape[1] // 2, state.decoder
     columns = [leaf.shape[-1] for path, leaf in jax.tree_util.tree_leaves_with_path(decoder.cache)
@@ -1592,18 +1624,18 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
         positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
         pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
         acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
-            jnp.asarray(opening), decoder.acceptance.shape))
+            jnp.asarray([0, HELD, tokens], decoder.acceptance.dtype),
+            decoder.acceptance.shape))
     return split_donated(dataclasses.replace(
         state, decoder=decoder, step=jnp.ones_like(state.step), budget=jnp.full_like(state.budget, capacity),
         active=jnp.ones_like(state.active)))
 
 
-def filling_program(formats: Formats, slots: int, groups: int, pages: int,
-                    opening: np.ndarray | None) -> OuterProgram:
-    """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens
-    (`_filled`), the matrices updated in place."""
+def filling_program(formats: Formats, slots: int, groups: int, pages: int, tokens: int) -> OuterProgram:
+    """The program that sets every row of a server's state in `formats` drawing on from `slots` cached tokens,
+    drafting `tokens` (`_filled`), the matrices updated in place."""
     halves = split_donated(formats)
-    return outer_program(functools.partial(_filled, slots=slots, groups=groups, pages=pages, opening=opening),
+    return outer_program(functools.partial(_filled, slots=slots, groups=groups, pages=pages, tokens=tokens),
                          donate_argnums=(0,), in_shardings=halves, out_shardings=halves)
 
 
@@ -1837,19 +1869,38 @@ class Dispatched:
             held = self._executables[key] = self._compiled(arguments)
         return held
 
+    def lowered(self, *arguments) -> None:
+        """Within a block that compiles its calls at once (`options.compiled_together`), lower the step a call
+        with `arguments` runs, to compile beside the block's others, so `prepared` finds it compiled after.
+        Nothing where it is compiled already, or where a pool settles its picks, which every process does in
+        turn as it compiles."""
+        if self._key(arguments) in self._executables or (self.read_picks and self.pooled):
+            return
+        # Its weights stated settled, as `settled_executable` compiles it first.
+        settled = (*arguments, True)
+        with self._reading(), _settling(self.contiguous):
+            self.program(*settled)
+
+    def _reading(self) -> contextlib.AbstractContextManager[None]:
+        """The scope a server of one process lowers its steps in: under the picks stored for their launches,
+        where it reads them."""
+        from dew.nn.kernels import tuning
+
+        return tuning.reading() if self.read_picks else contextlib.nullcontext()
+
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
         failed to compile, so that every process holds the same (`Programs.drained`)."""
         self._executables.pop(self._key(arguments), None)
 
     def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
-        from dew.nn.kernels import tuning, tuning_run
+        from dew.nn.kernels import tuning_run
 
         if self.read_picks and self.pooled:
             return settled_executable(
                 functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments,
                 contiguous=self.contiguous)
-        with tuning.reading() if self.read_picks else contextlib.nullcontext():
+        with self._reading():
             return settled_executable(self.program.executable, arguments, contiguous=self.contiguous)
 
     def __call__(self, *arguments):
@@ -1927,6 +1978,9 @@ class PoolPrograms(NamedTuple):
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
+    halted: Callable[[Slots, jax.Array], Slots]
+    """The program that stops rows (`halt_program`), compiled as the pool's are made: a row cancelled or
+    preempted stops at the next step, whatever compiles behind it."""
 
     def taken(self, placement: Placement, admission: Admission | None) -> Step:
         """The step a call of `placement` and `admission` runs."""
