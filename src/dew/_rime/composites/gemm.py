@@ -159,7 +159,7 @@ def _prepare_gemm_inputs(
 
 def _side_count(program: str | None) -> int:
     """The side operands a program reads (`;s` items of its canonical text)."""
-    return 0 if program is None else sum(item.startswith("s ") for item in program.split(";"))
+    return 0 if program is None else sum(statement.startswith("s ") for statement in program.split(";"))
 
 
 def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prologue_a: str | None,
@@ -200,7 +200,7 @@ def _program_type(program: str) -> jnp.dtype:
     """The type a program's first output is stored as."""
     from dew._rime import hooks
 
-    first = next(item for item in program.split(";") if item.startswith("o "))
+    first = next(statement for statement in program.split(";") if statement.startswith("o "))
     return jnp.dtype(hooks._JNP_TYPES[first.split(" ")[2]])
 
 
@@ -218,7 +218,7 @@ def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[
     made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
     if accum is not None:
         made[0] = made[0] + accum.astype(jnp.float32)
-    stored = [item.split(" ")[2] for item in program.split(";") if item.startswith("o ")]
+    stored = [statement.split(" ")[2] for statement in program.split(";") if statement.startswith("o ")]
     return tuple(value.astype(hooks._JNP_TYPES[dtype]) for value, dtype in zip(made, stored, strict=True))
 
 
@@ -238,7 +238,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     acc = lax.dot_general(a_eff, b_rows, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
     if hook is not None:
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum)
-        return made if len(made) > 1 else made[0]
+        return made[0] if len(made) == 1 else made
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
     y_f32 = _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
@@ -378,7 +378,7 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
             outside[0] = accum.astype(made[0].dtype)
         made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in zip(made, outside))
         made = _scattered(made, rows_at)
-        return made if len(made) > 1 else made[0]
+        return made[0] if len(made) == 1 else made
     if bias is not None:
         bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
     if accum is not None:

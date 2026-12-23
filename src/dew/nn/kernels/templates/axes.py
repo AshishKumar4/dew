@@ -48,11 +48,16 @@ def whole_axis(extent: int) -> str:
     return f'{WHOLE_AXIS} {extent}'
 
 
+def _counted(axis, prefix: str) -> int | None:
+    """The count an axis named `prefix` then a number states, None for any other axis."""
+    if not isinstance(axis, str) or not axis.startswith(prefix):
+        return None
+    return int(axis[len(prefix):])
+
+
 def whole_of(axis) -> int | None:
     """The extent of a launch's `whole_axis`, None for any other axis (a call's own `WHOLE_AXIS` too)."""
-    if not isinstance(axis, str) or not axis.startswith(f'{WHOLE_AXIS} '):
-        return None
-    return int(axis[len(WHOLE_AXIS) + 1:])
+    return _counted(axis, f'{WHOLE_AXIS} ')
 
 
 def whole_extents(axes: Sequence[str]) -> dict:
@@ -126,9 +131,7 @@ def depth_blocks(span: int) -> str:
 
 def blocks_of(axis) -> int | None:
     """The span of a `depth_blocks` axis, None for any other axis."""
-    if not isinstance(axis, str) or not axis.startswith(f'{DEPTH_BLOCKS}/'):
-        return None
-    return int(axis[len(DEPTH_BLOCKS) + 1:])
+    return _counted(axis, f'{DEPTH_BLOCKS}/')
 
 
 def runs_in(axes: Sequence[str]) -> int:

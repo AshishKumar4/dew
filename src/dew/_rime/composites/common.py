@@ -98,14 +98,14 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
         _PLANNING.reset(token)
 
 
-def _verdict(target_sm: str, name: str, args: tuple, results, attrs: dict) -> str | None:
-    """The planner's reason for refusing composite `name` at `args`, producing `results`; None where it takes it."""
+def _verdict(target_sm: str, name: str, args: tuple, made, attrs: dict) -> str | None:
+    """The planner's reason for refusing composite `name` at `args`, making `made`; None where it takes it."""
     from rime import _rime
 
     def described(values):
         return [(jnp.dtype(value.dtype).name, tuple(value.shape)) for value in jax.tree.leaves(values)]
 
-    plan = _rime.codegen_plan_xla_composite(target_sm, name, described(args), described(results), attrs)
+    plan = _rime.codegen_plan_xla_composite(target_sm, name, described(args), described(made), attrs)
     return None if plan["admitted"] else (plan["reason"] or "declined")
 
 

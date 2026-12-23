@@ -18,8 +18,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.algebra import bits
-from dew.nn.kernels.formats import NVFP4_STAGE as NVFP4_STEP, TERNARY_GROUP, TERNARY_STAGE as TERNARY_STEP, WINDOW
-from dew.nn.kernels.formats import WindowLayout, ternary_staged_depth
+from dew.nn.kernels.formats import NVFP4_STAGE as NVFP4_STEP, TERNARY_GROUP, WINDOW, WindowLayout
+from dew.nn.kernels.formats import TERNARY_STAGE as TERNARY_STEP
 from dew.nn.kernels.templates import product as product_formats, swizzling
 
 if TYPE_CHECKING:

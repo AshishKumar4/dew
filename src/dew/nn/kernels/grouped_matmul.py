@@ -546,39 +546,59 @@ def _rime_product(case: GroupedCase) -> bool:
 def _rime_epilogue(case: GroupedCase) -> str | None:
     """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the lanes, its
     side operands the call's epilogue operands over the output's rows and columns, its outputs the call's), or None
-    where it has none or its program says what Rime's programs do not (`hooks.Untranslatable`)."""
+    where it has none; `hooks.Untranslatable` where Rime's programs do not say it (a broadcast or formed output, a
+    kernel gradient's, or an operation they lack), so a call never runs without its hook."""
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
     hooks = options['hooks']
-    if (hooks.epilogue is None or hooks.epilogue_broadcast or hooks.out_forms is not None
-            or case.kind.made is Made.KERNEL_GRADIENT):
+    if hooks.epilogue is None:
         return None
+    if hooks.epilogue_broadcast or hooks.out_forms is not None or case.kind.made is Made.KERNEL_GRADIENT:
+        raise rime_hooks.Untranslatable("an epilogue broadcast over its outputs, storing formed outputs, or a kernel "
+                                        "gradient's")
     sides = [(jnp.dtype(side.dtype), axes) for side, axes in zip(args[4], hooks.epilogue_axes, strict=True)]
-    try:
-        return rime_hooks.program(hooks.epilogue, hooks.accumulators, sides, ('rows', 'columns'), jnp.float32,
-                                  hooks.out_dtypes or (options['out_dtype'],))
-    except rime_hooks.Untranslatable:
-        return None
+    return rime_hooks.program(hooks.epilogue, hooks.accumulators, sides, ('rows', 'columns'), jnp.float32,
+                              hooks.out_dtypes or (options['out_dtype'],))
 
 
 def _rime_prologue(case: GroupedCase) -> str | None:
     """`case`'s prologue hook as Rime's element program on its rows (`prologue_a`: each element of A widened, its
     side operands the call's prologue operands over its rows and depth, its one output the element the product
-    multiplies), or None where it has none or Rime's programs do not say it."""
+    multiplies), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say it."""
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
     hooks = options['hooks']
-    if hooks.prologue is None or hooks.prologue_broadcast or case.kind.made is Made.KERNEL_GRADIENT:
+    if hooks.prologue is None:
         return None
+    if hooks.prologue_broadcast or case.kind.made is Made.KERNEL_GRADIENT:
+        raise rime_hooks.Untranslatable("a prologue broadcast over its rows, or a kernel gradient's")
     tokens = args[0]
     sides = [(jnp.dtype(side.dtype), axes) for side, axes in zip(args[3], hooks.prologue_axes, strict=True)]
+    return rime_hooks.program(hooks.prologue, 1, sides, ('rows', 'depth'), jnp.dtype(tokens.dtype),
+                              (jnp.dtype(tokens.dtype),))
+
+
+def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
+    """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's programs
+    do not say one of them, which its refusal states (`RIME`)."""
+    from dew._rime import hooks as rime_hooks
+
+    args, _ = case.stated
     try:
-        return rime_hooks.program(hooks.prologue, 1, sides, ('rows', 'depth'), jnp.dtype(tokens.dtype),
-                                  (jnp.dtype(tokens.dtype),))
-    except rime_hooks.Untranslatable:
-        return None
+        return (_rime_epilogue(case) if len(args) > 4 else None, _rime_prologue(case))
+    except rime_hooks.Untranslatable as untranslatable:
+        return str(untranslatable)
+
+
+def _rime_refusal(case: GroupedCase) -> str:
+    """Why none of Rime's GEMMs takes `case` (`RIME`): a hook its programs do not say, or its planner's verdict on
+    the launch the call makes at its operands."""
+    programs = _rime_programs(case) if _rime_composites.rime_composites_supported() else None
+    if isinstance(programs, str):
+        return f"Rime's element programs do not say the call's hook: {programs}"
+    return "Rime's own planner does not take the GEMM its launch makes of the call at its operands"
 
 
 def _rime_plan(case: GroupedCase) -> Callable | None:
@@ -610,8 +630,10 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     if plan is _rime_composites.splitk_gemv:
         return functools.partial(plan, tokens, other[0], output_dtype=out_dtype)
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
-    hook = _rime_epilogue(case) if len(args) > 4 else None
-    prologue_a = _rime_prologue(case)
+    programs = _rime_programs(case)
+    if isinstance(programs, str):
+        return None
+    hook, prologue_a = programs
     sides = (*(tuple(args[4]) if hook is not None else ()), *(tuple(args[3]) if prologue_a is not None else ()))
     if plan is _rime_composites.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
@@ -775,9 +797,7 @@ RIME = selection.Kernel[GroupedCase]('rime', (
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
     *SUPPORTS,
-    _Need('rime', lambda case: _rime_plan(case) is not None,
-          "Rime's own planner takes the GEMM its launch makes of the call at its operands (no hook, table, pair, "
-          "side matrix or split operand yet)", row=INHERENT),
+    _Need('rime', lambda case: _rime_plan(case) is not None, lambda case: _rime_refusal(case), row=INHERENT),
 ), generic=True)
 """Rime's GEMMs (`dew._rime.composites`, `_rime_plan`) where the active JAX lowers its composites
 (`rime_composites_supported`, as every Rime selector reads it): a draw's decode GEMV (`rime.splitk_gemv`),

@@ -121,11 +121,11 @@ def _walk(builder, jaxpr, env: dict) -> None:
                          None)
             if inner is None:
                 raise Untranslatable(f"a call {name} whose body the program cannot read")
-            closed = inner if hasattr(inner, "jaxpr") else jax_core.ClosedJaxpr(inner, ())
-            scope = dict(zip(closed.jaxpr.invars, args, strict=True))
+            # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
+            scope = dict(zip(inner.invars, args, strict=True))
             scope.update({var: _constant(builder, value)
-                          for var, value in zip(closed.jaxpr.constvars, closed.consts, strict=True)})
-            _walk(builder, closed.jaxpr, scope)
+                          for var, value in zip(inner.constvars, inner.consts, strict=True)})
+            _walk(builder, inner, scope)
             for out, var in zip(eqn.outvars, closed.jaxpr.outvars, strict=True):
                 env[out] = _read(builder, scope, var)
             continue
@@ -184,10 +184,18 @@ def _converted(builder, value: int, source, target) -> int:
     return builder.round(tag(target), value)
 
 
+def _activations():
+    """Dew's activations, its one logistic among them, imported where a program reads them."""
+    from dew.nn import activations
+
+    return activations
+
+
 _JNP_UNARY = {
     "neg": jnp.negative, "abs": jnp.abs, "exp": jnp.exp, "exp2": jnp.exp2, "log": jnp.log, "log2": jnp.log2,
     "sqrt": jnp.sqrt, "rsqrt": jax.lax.rsqrt, "recip": jnp.reciprocal, "tanh": jnp.tanh,
-    "sigmoid": jax.nn.sigmoid, "silu": jax.nn.silu, "gelu_tanh": lambda x: jax.nn.gelu(x, approximate=True),
+    "sigmoid": lambda x: _activations().logistic(x), "silu": lambda x: _activations().silu(x),
+    "gelu_tanh": lambda x: jax.nn.gelu(x, approximate=True),
     "erf": jax.scipy.special.erf, "floor": jnp.floor, "ceil": jnp.ceil, "round_even": jnp.round,
     "trunc": jnp.trunc,
 }
@@ -218,13 +226,13 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
     `[rows, cols]` tiles, each side read at the element's place (`rows`, `cols`, `groups`: each element's
     coordinates, broadcast to the tile), each output in FP32 (a predicate's as a bool), rounded where the
     program rounds. A composite's decomposition: Rime's kernel runs the same program."""
-    items = text.split(";")
+    statements = text.split(";")
     values: list[jax.Array] = []
     side_index = 0
     side_values: list[jax.Array] = []
     outputs: list[jax.Array] = []
-    for item in items[1:]:
-        fields = item.split(" ")
+    for statement in statements[1:]:
+        fields = statement.split(" ")
         head = fields[0]
         if head == "s":
             dtype, row, col = fields[1], fields[2], fields[3]
