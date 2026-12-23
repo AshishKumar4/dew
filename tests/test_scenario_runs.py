@@ -661,6 +661,31 @@ def _pipelines() -> tuple[str, ...]:
     return tuple(PIPELINES)
 
 
+def represents(cell: Mapping, run: Path) -> None:
+    """A trained JEPA run's target encoder (the context encoder's average) moved from where the run started
+    and stands apart from the live encoder, and its trained encoder's representations of a held batch are
+    finite and not all one value."""
+    from test_jepa import images
+
+    from dew.batch import part
+    from dew.objectives.jepa import JepaObjective
+    from dew.training import MeshSpec
+
+    devices = cell["devices"]
+    trainer = scenario_called.jepa_trainer(cell, MeshSpec(fsdp=devices).build(jax.devices()[:devices]))
+    objective = trainer.objective
+    assert isinstance(objective, JepaObjective)
+    held, _ = Checkpoints(str(run)).restore()
+    start, target, live = (jax.tree.leaves(tree["params"]["context_encoder"]) for tree in (
+        trainer.initial_state().ema, held["ema"], held["variables"]))
+    for other in (start, live):
+        assert target and any(not np.array_equal(np.asarray(one), np.asarray(two))
+                              for one, two in zip(target, other, strict=True))
+    represented = np.asarray(objective.encode(part(held["variables"], "context_encoder"), images(batch=4)),
+                             np.float32)
+    assert np.isfinite(represented).all() and np.ptp(represented) > 0
+
+
 PRECISIONS = ("32-true", "bf16-mixed")
 """The precisions a scenario's CPU cells train at (fp8 needs widths a multiple of 128)."""
 
@@ -687,7 +712,7 @@ SCENARIOS: Mapping[str, Scenario] = {
          "devices": (1, 2)}, trained=called("diffusion_trained"), sampled="imaged", claims=diffusion),
     "Representation learning": Scenario(
         {"precision": PRECISIONS, "devices": (1, 2), "read": ("memory", "indexed", "streamed")},
-        trained=called("jepa_trained"), pauses=True),
+        trained=called("jepa_trained"), claims=represents, pauses=True),
     "Online post-training": Scenario(
         {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
         trained=online_rl_trained, apart=("method",), claims=online_rl,
