@@ -786,13 +786,18 @@ def stacked_like(tree: Mapping, rows: Mapping, stack) -> dict:
 
 
 def stacked_bank(rows: Sequence, bank):
-    """`rows`, a bank's layers in order, stacked into the bank `bank` describes, where it lies: host rows on
-    the host; rows a placed run left on its devices (a restore's placed read, a frozen model a pool's fit
-    placed, whose shards no one host holds) by one program at the bank's sharding, each device stacking the
-    rows' shards it holds."""
+    """`rows`, a bank's layers in order, stacked into the bank `bank` describes (`layered_banks`), where it
+    lies: host rows on the host, rows on devices where they lie (`placed_stack`)."""
     sharding = getattr(bank, "sharding", None)
     if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
         return np.stack([np.asarray(row) for row in rows])
+    return placed_stack(rows, sharding)
+
+
+def placed_stack(rows: Sequence[jax.Array], sharding: Sharding) -> jax.Array:
+    """`rows`, a bank's layers a placed run left on its devices (a restore's placed read, a frozen model a
+    pool's fit placed, whose shards no one host holds), stacked where they lie: one program at the bank's
+    `sharding`, each device stacking the rows' shards it holds."""
     return owned_program(_stacked, out_shardings=sharding)(*rows)
 
 

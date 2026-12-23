@@ -50,7 +50,7 @@ from dew.inference.banks import (
     logical,
     narrowed,
     one_layer,
-    stacked_bank,
+    placed_stack,
     without_banks,
 )
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
@@ -774,7 +774,7 @@ def host_bank(rows, target: jax.sharding.Sharding, stacked: set[int] | None = No
     every row is its row of, in its order, where one is (`whole_bank`: an objective's held rows a placed run
     left it, row 19303), as it is; rows an earlier run placed on its devices (a teacher a pool's FSDP fit
     trained, global arrays whose shards no one host holds, row 19755) stacked where they lie
-    (`stacked_bank`); else the rows stacked on the host, whatever memory each lies in (a held tree an
+    (`placed_stack`); else the rows stacked on the host, whatever memory each lies in (a held tree an
     earlier run placed holds some on the host and some on a device, a shared layer it pruned stays), each
     row's pages let go once the bank lands, so the host holds one bank in transit, not the stack."""
     from dew.distributed.host import place_leaf
@@ -785,8 +785,7 @@ def host_bank(rows, target: jax.sharding.Sharding, stacked: set[int] | None = No
     if whole is not None:
         return place_leaf(whole, target)
     if all(isinstance(row, jax.Array) for row in rows) and not on_host(rows):
-        bank = stacked_bank(rows, jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype,
-                                                       sharding=target))
+        bank = placed_stack(rows, target)
     else:
         read = [np.asarray(row) for row in rows]
         bank = place_leaf(np.stack(read), target)
