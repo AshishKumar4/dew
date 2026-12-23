@@ -73,7 +73,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/compiled.tar
+          python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/*.tar
         env:
           # A class's programs plain, about a tenth of it as GitHub compresses them: six full classes are 4.4 GB of
           # the repository's 10.7, beside the 5.3 of environments and fixtures every shard starts from. A class's

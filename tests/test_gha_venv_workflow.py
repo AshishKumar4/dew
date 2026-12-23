@@ -2,6 +2,7 @@
 exact same-root editable refresh, relocated-workspace rebuild, and mixed hit/miss shard behavior."""
 
 import base64
+import glob
 import gzip
 import json
 import os
@@ -225,7 +226,8 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
     """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
     each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
     each bundle's own archive: not a red one's between them, though the packing before it was cut short (row
-    19754), a host's own readings nor a program a killed test left cut short; past
+    19754), a host's own readings nor a program a killed test left cut short; none before the bundle's
+    verdicts are out, and all of a runner's at once as it ends, so none holds a verdict (row 19763); past
     their size they lose first what no shard has read or written for longest: a program an older train
     compiled and this one read outlives a later one nobody read."""
     compiled = load("compiled", "tools/armada")
@@ -233,11 +235,12 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
     program = bytes(range(256))
     as_jax_writes = zstandard.compress(program)
     leaving = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
+    running = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]["shards-run"]
     keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
     holding, packing = (step["run"] for step in leaving if step.get("id") in ("hold", "pack"))
-    [uploaded] = [step["with"] for step in leaving
-                  if step.get("with", {}).get("name", "").startswith("compiled-")]
-    assert "steps.pick.outputs.bundle" in uploaded["name"] and "overwrite" not in uploaded
+    assert leaving[-1]["run"] == packing and leaving[-2]["with"]["name"].startswith("test-shard-")
+    uploading = running["steps"][-1]
+    assert uploading["with"]["name"].startswith("compiled-") and uploading["timeout-minutes"] <= 5
     [joining] = [step["run"] for step in keeping["steps"] if " join " in step.get("run", "")]
 
     def ran(script: str, home: Path, **given: str) -> None:
@@ -274,8 +277,7 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         for bundle, (code, programs) in enumerate(((0, added[0]), (None, cut), (1, red), (0, added[1]))):
             ran(holding, work, BUNDLE=str(bundle))
             written(shard, **programs)
-            archive = Path(uploaded["path"].replace("${{ runner.temp }}", str(work)).replace(
-                "${{ steps.pick.outputs.bundle }}", str(bundle)))
+            archive = work / f"programs/{bundle}.tar"
             if code is None:  # Green, and killed as it packs.
                 laid(work, {f"{archive.relative_to(work).with_suffix('.partial')}": "cut short"})
             else:
@@ -283,8 +285,9 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
                 laid(work, {f"bundle-{bundle}/task.json": verdicts})
                 ran(packing, work, BUNDLE=str(bundle))
             assert archive.is_file() == (code == 0)
-            if code == 0:
-                shutil.copytree(archive.parent, tmp_path / f"left/{number}-{bundle}")
+        (left := tmp_path / f"left/{number}").mkdir(parents=True)
+        for archive in glob.glob(uploading["with"]["path"].replace("${{ runner.temp }}", str(work))):
+            shutil.copy(archive, left)
     whole = 4 * len(program) + len(b"form")
     ran(joining, tmp_path, KEPT_BYTES=str(whole))
     assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}

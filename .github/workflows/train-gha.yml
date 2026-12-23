@@ -786,7 +786,6 @@ jobs:
         uses: ./.gha-workflow-tools/.github/actions/bundle
         with:
           nonce: ${{ inputs.nonce }}
-          sha: ${{ inputs.sha }}
           runner: ${{ matrix.runner }}
           class: ${{ steps.runner-class.outputs.class }}
       - *bundle
@@ -798,6 +797,19 @@ jobs:
       - *bundle
       - *bundle
       - *bundle
+      # The programs of the bundles that ended green, an archive each, which gha-compiled.yml fetches as the commit
+      # lands. In the minutes this takes at most, and after every verdict: what cannot leave costs the next train its
+      # compiling again.
+      - if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/programs/*.tar
+          if-no-files-found: ignore
+          compression-level: 1
+          retention-days: 1
 
   shards-finalize:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards' && always()
