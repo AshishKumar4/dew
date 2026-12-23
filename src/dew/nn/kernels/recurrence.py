@@ -1288,9 +1288,22 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     if has_active:
         extra.append(jnp.asarray(local_operands.active, jnp.bool_).astype(jnp.uint8))
     accurate = generation.numerics().forms == "accurate"
+    formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
+    decays, gated = log_g is not None, hooks.delta and beta is not None
+
+    def meaning(query, key, value, state, *extra):
+        # The step's own arithmetic (`step_reference`) of the formed operands: its prologue taken, its decay
+        # given (base 2 here) and its write gate formed.
+        rest = iter(extra)
+        given = {'log_decay': next(rest) * math.log(2) if decays else None,
+                 'beta': next(rest) if gated else None, 'skip': next(rest) if hooks.skip else None,
+                 'active': next(rest).astype(jnp.bool_) if has_active else None}
+        out, _, updated = step_reference(formed, Step(state, query=query, key=key, value=value, **given))
+        return out, updated
+
     out, state_out = composites.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
-        local_operands.state, *extra, decay=_rime_decay(hooks), delta_rule=hooks.delta,
+        local_operands.state, *extra, meaning=meaning, decay=_rime_decay(hooks), delta_rule=hooks.delta,
         has_skip=hooks.skip, has_state_in=True, has_state_out=True,
         has_active=has_active, accurate=accurate)
     return out.astype(io_dtype if dtype is None else dtype), None, state_out

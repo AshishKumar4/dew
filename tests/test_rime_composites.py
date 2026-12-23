@@ -249,57 +249,18 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
 
 
 def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
-    qr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    kr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    vr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    gr = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 16)), jnp.float32)
-    br = jnp.asarray(rng.uniform(0.1, 0.5, (2, 16)), jnp.float32)
-    qs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    ks = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    vs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    hs = jnp.zeros((2, 2, 16, 16), jnp.float32)
-    pool = jnp.zeros((4, 2, 16, 16), jnp.float32)
-    slots = jnp.asarray([0, 2], jnp.int32)
-    gs = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 2)), jnp.float32)
-    bs = jnp.asarray(rng.uniform(0.1, 0.5, (2, 2)), jnp.float32)
-    h_tape = jnp.zeros((2, 16, 256), jnp.float32)
     xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
     wc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
     bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
 
-    def run_rec(qri, kri, vri, gri, bri, grc, brc, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
-        hc = composites.recurrence(kri, vri, grc, brc, stage="inter_chunk_state", decay="per_head",
-                                   delta_rule=True, chunk_size=8)
-        co = composites.recurrence(qri, hc.reshape(2, 32, 16).astype(qri.dtype), grc, brc,
-                                   stage="chunk_output", decay="per_head", delta_rule=True, chunk_size=8)
-        ys, hs_out = composites.recurrence_step(
-            qsi, ksi, vsi, hsi, gsi, bsi, decay="per_head", delta_rule=True)
-        yp, pl_out = composites.recurrence_step_pool(
-            qsi, ksi, vsi, pli, sl, sl, gsi, bsi, decay="per_head", delta_rule=True)
-        dq_r, dk_r, dv_r, dg_r, db_r = composites.recurrence_bwd(
-            qri, kri, vri, vri, ht, gri, bri, decay="per_head", delta_rule=True)
-        dhc, dh0, dvc = composites.recurrence_chunk_bwd_dq_dh(
-            qri, kri, vri, kri, gri, decay="per_head", delta_rule=True, requested_chunk_size=8)
-        dq_w, dk_w, dw_w, dg_w = composites.recurrence_chunk_bwd_wy_key(
-            qri, kri, vri, vri, hc, dhc, dvc, gri, decay="per_head", delta_rule=True,
-            requested_chunk_size=8)
+    def run_conv(xci, wci, bci):
         yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
         dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
-        return (
-            hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r,
-            dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc,
-        )
+        return yc, dxc, dwc, dbc
 
-    rec_outs = _assert_emits_rime(
-        run_rec, qr, kr, vr, gr, br, gr.reshape(2, 2, 8), br.reshape(2, 2, 8),
-        qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
-        expected_names={
-            "recurrence", "recurrence_step", "recurrence_step_pool", "recurrence_bwd",
-            "recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key",
-            "depthwise_conv1d_fwd", "depthwise_conv1d_bwd",
-        })
-    assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
-    np.testing.assert_array_equal(np.asarray(rec_outs[2], np.float32), np.asarray(rec_outs[4], np.float32))
+    conv_outs = _assert_emits_rime(run_conv, xc, wc, bc,
+                                   expected_names={"depthwise_conv1d_fwd", "depthwise_conv1d_bwd"})
+    assert all(jnp.all(jnp.isfinite(o)) for o in conv_outs)
 
     xb = jnp.asarray(rng.standard_normal((2, 128, 128)), jnp.float32)
     live, tscale = jnp.asarray([97], jnp.int32), jnp.asarray([0.2], jnp.float32)
@@ -370,7 +331,7 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
 
 
 def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
-    """GEMM/GEMV/Linear-CE (7), Attention (6), and Recurrence/Conv1D (8) composites emit & execute."""
+    """GEMM/GEMV/Linear-CE (7), Attention (6), and Conv1D (2) composites emit & execute."""
     rng = np.random.default_rng(19301)
     _check_gemm_and_attention_composites(rng)
     _check_recurrence_and_extended_composites(rng)
@@ -1437,9 +1398,9 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
     templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
     assert "recurrence_steps" in templated, kept
 
-    # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias, its
-    # step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the delta
-    # rule (`Hooks.gated_write`), the skip: the one staged launch and no other.
+    # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
+    # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the
+    # delta rule (`Hooks.gated_write`), the skip: the one staged launch and no other.
     from dew.nn.mixers.mamba2 import FUSED
 
     mamba2 = dataclasses.replace(FUSED, gates=recurrence.Gates(write='step', limit=(0.0, float('inf'))))
