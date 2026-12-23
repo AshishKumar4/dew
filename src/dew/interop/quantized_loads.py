@@ -260,21 +260,16 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     held = dict(flatten_dict(dict(variables.get(QUANTIZATION, {}))))
     bound = {layout.name: layout for layout in layouts}
     members: dict[tuple[str, ...], dict[int, tuple[str, NvFp4]]] = {}
-    spelled: dict[object, tuple[str, NvFp4]] = {}
+    spelled: dict[object, str] = {}
     for name, bank in banks.items():
         layout = bound.get(name)
-        # Spellings of one weight a source stores together (a wrapper's `model.llm.` and `llm.`, which
-        # `read_wrapper` checks equal by shape alone where the load holds them packed) are one bank, bound
-        # once: each later spelling holds the first's bits, and each is written back under its own name
-        # (`weight_records`).
+        # Spellings of one weight a source stores together (a wrapper's `model.llm.` and `llm.`), checked
+        # equal on its values before the banks took their places (`quantized_weights.source_aliases`), are
+        # one bank, bound once; each is written back under its own name (`weight_records`).
         stack = None if stacks is None else stacks.get(name)
         target = (stack.name if stack is not None else name if layout is None
                   else (layout.paths, layout.expert_index))
-        first, kept = spelled.setdefault(target, (name, bank))
-        if first != name:
-            if not _same_bits(kept, bank):
-                raise ValueError(f"{name} and {first} name one weight and hold different values; a source "
-                                 "stores a weight's spellings equal")
+        if spelled.setdefault(target, name) != name:
             continue
         if layout is not None and layout.expert_index is not None:
             if (len(layout.paths) != 1 or layout.paths[0][0] != "params" or layout.concatenate is not None
@@ -308,17 +303,6 @@ def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: M
     for path, stack in members.items():
         held[path] = _stacked_members(path, params.pop(path), stack)
     return {**variables, "params": unflatten_dict(params), QUANTIZATION: unflatten_dict(held)}
-
-
-def _same_bits(first: NvFp4, second: NvFp4) -> bool:
-    """Whether two packed banks hold the same bits, every field's; of a load without its weights, whether
-    they hold the same shapes and dtypes (`unread.equal`)."""
-    if jax.tree.structure(first) != jax.tree.structure(second):
-        return False
-    return all(np.shape(one) == np.shape(other) and one.dtype == other.dtype
-               and (not (isinstance(one, np.ndarray) and isinstance(other, np.ndarray))
-                    or np.ascontiguousarray(one).tobytes() == np.ascontiguousarray(other).tobytes())
-               for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(second), strict=True))
 
 
 def _stacked_members(path: tuple[str, ...], leaf, stack: Mapping[int, tuple[str, NvFp4]]) -> NvFp4:

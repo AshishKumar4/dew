@@ -217,16 +217,10 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
 
     directory = FIXTURES / 'inkling2-tiny-nvfp4'
     if spellings != ('model.llm.',):
-        from safetensors.numpy import save_file
-
-        respelled = tmp_path / 'inkling2-tiny-nvfp4'
-        respelled.mkdir()
-        (respelled / 'config.json').write_text((directory / 'config.json').read_text())
-        save_file({spelled: np.asarray(tensor) for name, tensor in load_shards(directory).items()
-                   for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
-                                   if name.startswith('model.llm.') else [name])},
-                  str(respelled / 'model.safetensors'))
-        directory = respelled
+        directory = _nvfp4_release(tmp_path, {
+            spelled: tensor for name, tensor in load_shards(directory).items()
+            for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
+                            if name.startswith('model.llm.') else [name])})
     abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
     dense = Pretrained.load(directory, dtype='bfloat16', packed_weights=False)
     packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
@@ -269,6 +263,44 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
                     jax.jit(lambda ids: dense.model.apply(dense.variables, ids, train=False)), tokens,
                     'packed NVFP4 Inkling 2', seeds=8,
                     truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
+
+
+def _nvfp4_release(tmp_path, tensors):
+    """inkling2-tiny-nvfp4's config over `tensors`, saved in `tmp_path`."""
+    from safetensors.numpy import save_file
+
+    directory = tmp_path / 'inkling2-tiny-nvfp4'
+    directory.mkdir()
+    (directory / 'config.json').write_text((FIXTURES / 'inkling2-tiny-nvfp4' / 'config.json').read_text())
+    save_file({name: np.asarray(tensor) for name, tensor in tensors.items()},
+              str(directory / 'model.safetensors'))
+    return directory
+
+
+@pytest.mark.parametrize('agrees', [True, False], ids=['equal', 'different'])
+def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, agrees):
+    """A release storing an NVFP4 bank beside a dense spelling of it (its `llm.*` alias decoded, which a
+    wrapper reads as the same weight) loads packed where the two hold equal values, the bank bound in the
+    dense leaf's place, and is refused where they differ: the alias is checked on the source's values
+    before the bank takes its place (`quantized_weights.source_aliases`)."""
+    from dew.interop import codecs
+    from dew.interop.sources import load_shards
+    from dew.quantization import QUANTIZATION
+
+    tensors = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+    bank = next(name.removesuffix('_amax') for name in tensors if name.endswith('w2_weight_amax'))
+    dense = np.array(codecs.inkling2_experts().decode(tensors, bank), np.float32)
+    if not agrees:
+        dense.flat[0] += 1.0
+    directory = _nvfp4_release(tmp_path, {**tensors, 'llm.' + bank.removeprefix('model.llm.'): dense})
+    if not agrees:
+        with pytest.raises(ValueError):
+            Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+        return
+    packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
+    reference = Pretrained.load(FIXTURES / 'inkling2-tiny-nvfp4', dtype='bfloat16', packed_weights=True)
+    assert (jax.tree.structure(dict(packed.variables[QUANTIZATION]))
+            == jax.tree.structure(dict(reference.variables[QUANTIZATION])))
 
 
 def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):

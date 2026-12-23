@@ -63,7 +63,13 @@ from dew.interop.pipeline_assembly import (
     text_components,
 )
 from dew.interop.processors import Processor, hosts
-from dew.interop.quantized_weights import QuantizedWeight, decoded_weights, stored_grid, weight_records
+from dew.interop.quantized_weights import (
+    QuantizedWeight,
+    decoded_weights,
+    source_aliases,
+    stored_grid,
+    weight_records,
+)
 from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
@@ -2239,12 +2245,16 @@ def _translated(config: Mapping[str, object],
     input scales bound. No processor, generation config or bundle is built."""
     banks: dict[str, NvFp4] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
+    aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
     codec = source_quantization(config)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
+        # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
+        # alias's alike, before the banks take their places (`source_aliases`).
+        aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute))
         tensors, banks = quantized_loads.packed_banks(tensors, codec)
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
@@ -2255,7 +2265,7 @@ def _translated(config: Mapping[str, object],
         packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
     tensors, quantized, scale_dtype, checked = decoded_weights(
         tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
-        media=isinstance(route, WrapperRoute))
+        media=isinstance(route, WrapperRoute), aliases=aliases)
     if packed is not None:
         quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
     grid = stored_grid(quantized)
