@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 from reference_error import GateFailure, assert_as_exact
 
-
 DIVISOR = np.float32(1.3 * 2.0 ** 127)
 """A divisor whose reciprocal lies below float32's least normal, 2^-126: XLA's algebraic simplifier rewrites a
 quotient by it, a constant, as a product by its reciprocal (`HandleDivide`'s `A / Const`, which it takes

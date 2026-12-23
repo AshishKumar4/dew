@@ -18,7 +18,6 @@ from dew.decision.task import usage_of
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.training.trainer import Trainer
 
-
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 LAYOUT = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)

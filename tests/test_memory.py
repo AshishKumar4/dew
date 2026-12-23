@@ -9,7 +9,6 @@ reading the initial network; and an orthogonalized step. Its compositions are
 
 import jax
 import jax.numpy as jnp
-from flax import linen as nn
 
 from dew.nn.memory import ResidualMemory
 

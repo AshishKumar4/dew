@@ -20,8 +20,6 @@ from generation_support import node_topology
 from reference_error import assert_as_exact
 from truths_ahead import compiled_truths
 
-from dew.nn.kernels import generation
-
 
 @pytest.fixture
 def store():

@@ -9,8 +9,6 @@ from pathlib import Path
 import pytest
 from process_support import device_flags
 
-from dew.nn.backbones.causal_transformer import CausalTransformer
-
 ROOT = Path(__file__).resolve().parents[1]
 
 

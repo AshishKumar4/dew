@@ -11,14 +11,12 @@ from contextlib import contextmanager
 
 import jax
 import pytest
-from flax import linen as nn
 
 from dew.inference.serving import Server
 from dew.inference.serving_caches import DenseKV, PagedKV, named_cache
 from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EnvironmentSource
 from dew.sampling import Sampling
-from dew.training import Trainer
 
 STOP = 12
 

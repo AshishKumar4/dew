@@ -14,13 +14,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from flax import linen as nn
 from model_support import attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
-from dew.nn.gemma3n import AltUp
 from dew.nn.mlp import GatedMLP
-
 
 STEP_ROWS, STEP_LENGTH = 4, 32
 """A training step's draw: rows a device and ids a row, within the checkpoint's 64 positions."""

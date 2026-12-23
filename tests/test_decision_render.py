@@ -11,7 +11,6 @@ from pathlib import Path
 
 from dew.data.text import HFTokenizer, least_tokens
 
-
 _BLOCK = "\u2580"
 """A character the merging vocabulary below spells by its bytes alone, E2 96 80."""
 

@@ -25,7 +25,6 @@ from dew.decision.layout import SegmentLayout
 from dew.decision.task import laid_out
 from dew.nn.backbones.causal_transformer import CausalTransformer
 
-
 CLAUSES, HYPOTHESES = 24, 6
 """The ragged rows' real options: one question of `CLAUSES` and `HYPOTHESES` of three. At three rows of 40,
 6 x 3 and 24 a window was 1504 tokens and 13 questions of 40 slots deep, and the site's 512 draws took 201-266

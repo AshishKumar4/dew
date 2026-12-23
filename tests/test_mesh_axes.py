@@ -14,7 +14,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from flax import linen as nn
 from model_support import TINY_DECODER
 from token_support import repeated_token_batch
 

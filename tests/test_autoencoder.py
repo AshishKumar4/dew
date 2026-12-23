@@ -13,7 +13,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 _PINNED_LOCATION = """
 import json, sys
 from dew.interop.autoencoders.vae import located_vae

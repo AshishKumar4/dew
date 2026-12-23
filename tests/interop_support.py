@@ -24,7 +24,6 @@ from reference_error import (
     widened,
 )
 
-
 TINY_DECODER_FIELDS = {"hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 4,
                        "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 128, "vocab_size": 256,
                        "max_position_embeddings": 64, "tie_word_embeddings": False, "pad_token_id": 0,

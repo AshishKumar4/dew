@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from block_support import VOCAB, block_causal, model, wrapped
+from block_support import VOCAB, model, wrapped
 from model_support import attending, model_draw
 from reference_error import as_given, assert_as_exact
 from serving_support import Served, admission_bytes, assert_same_draws, assert_served_as_exact
@@ -28,7 +28,7 @@ from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
 from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import TextGeneration
-from dew.layout import coordinates, prefix_blocks
+from dew.layout import prefix_blocks
 from dew.nn.inputs import ModelInputs
 from dew.nn.mixers import AttentionMixer
 from dew.nn.visibility import served_blocks

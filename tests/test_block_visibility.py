@@ -12,7 +12,7 @@ server keeps a block layer's prefill apart, and a prediction depth reads the gro
 import jax
 import jax.numpy as jnp
 import numpy as np
-from block_support import VOCAB, block_causal, model
+from block_support import VOCAB, model
 from model_support import attending
 
 from dew.layout import coordinates

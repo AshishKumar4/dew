@@ -9,7 +9,6 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from architecture_cases import CASES as ARCHITECTURE_CASES
-from flax import linen as nn
 from tiny_configs import COMPOSITES, FRAMES, LM, PER_ARCH, RES, TINY
 
 from dew.interop.hf_decoders import translate_config

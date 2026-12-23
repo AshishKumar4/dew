@@ -13,7 +13,7 @@ from objective_cases import cases
 from objective_data import corpus_windows
 
 from dew.nn.backbones import CausalTransformer
-from dew.objectives.base import Objective, frozen_value, stated_trace
+from dew.objectives.base import frozen_value, stated_trace
 from dew.objectives.lm.objective import LMObjective
 from dew.optim import Adam
 
