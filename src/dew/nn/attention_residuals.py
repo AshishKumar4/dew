@@ -52,7 +52,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -1244,9 +1244,18 @@ def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
     return low * over_streams(at, source.ndim).astype(at_least_fp32(source.dtype))[..., None]
 
 
+@overload
+def _known(tables: ReadTables[jax.Array], wide) -> jax.Array | None: ...
+
+
+@overload
+def _known(tables: ReadTables[jax.Array | Replicas], wide) -> jax.Array | Replicas | None: ...
+
+
 def _known(tables: ReadTables, wide) -> jax.Array | Replicas | None:
     """Each row's identity query against each source's key, `[rows, n]` (a token's rows weighing them), where
-    the read holds identity queries; None, none."""
+    the read holds identity queries; None, none. Of tables held as one copy a device (`sharding.Replicas`),
+    each copy's beside the whole tables' (`sharding.over_replicas`)."""
     if tables.identities is None:
         return None
     assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
