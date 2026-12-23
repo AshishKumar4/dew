@@ -1436,12 +1436,18 @@ def _example_ratios(leaves, references, truths) -> list[np.ndarray | None]:
 def _example_worst_rows(leaves, references, truths) -> list[np.ndarray | None]:
     """Each leaf's per-example paired worst rows at a site that stacks examples (`judge`'s `examples`): on
     each example, Dew's worst sized row less the reference's on the same example (`example_worst`, the
-    reference's live or recorded). None for a leaf under rank two (no rows), or an example with no sized
-    row."""
+    reference's live or recorded), not a number on an example of no sized row. A draw whose truth sizes no
+    row of a leaf pairs none of its examples, whatever the reference's evidence: a recording reads such a
+    draw's, all not a number, as none (`RecordedLeaf.example_worst`), which would leave the leaf's every
+    draw to the maximum's rule where its live run pairs the others (row 19642). None for a leaf under rank
+    two (no rows), or where the reference holds no evidence of a draw whose truth sizes a row."""
     found: list[np.ndarray | None] = []
     for leaf, reference, truth in zip(leaves, jax.tree.leaves(references), truths, strict=True):
         mine, theirs = example_worst(leaf, truth), _theirs(reference, truth, example_worst, "example_worst")
-        found.append(None if mine is None or theirs is None else mine - theirs)
+        if mine is None or (theirs is None and not np.isnan(mine).all()):
+            found.append(None)
+        else:
+            found.append(mine if theirs is None else mine - theirs)
     return found
 
 
