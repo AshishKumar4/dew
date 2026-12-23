@@ -137,6 +137,7 @@ from dew.training._fit import (
     stage_reached,
     staged,
     stages_of,
+    stream_start,
     unrecorded_parts,
     validation_read,
     waited_read,
@@ -1461,8 +1462,10 @@ class Trainer(Generic[Loss, Effects]):
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
         run.started_updates(state, listed=bool(plan.listed_updates), split=self._shape.split or 1)
         run.rolls_back = self._rolls_back
-        if run.rolls_back and initial is not None:
-            run.window_handed(state)
+        if self.checkpoints is not None and initial is not None:
+            run.window_handed(state, interval, self.rollout, run.train.start if run.train is not None else (
+                lambda: _position.Unread(functools.cache(functools.partial(
+                    stream_start, plan.dataset, self._stream_partition(plan.dataset))))))
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -1635,6 +1638,11 @@ class Trainer(Generic[Loss, Effects]):
         self._declare_input(lambda: self._primed_first(run, dataset))
         resumed = run.resumed  # As the stream that read its first batch admitted it.
         if initial is not None:
+            # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
+            self._shape = _compiler.resumed_stepping(
+                self._stepping(), int(initial.window_size), held=initial.window is not None,
+                pools=bool(occupied(initial.window)),
+                replicas=initial.inner is not None and int(initial.step) > 0).shape
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
             # run reads its data afresh: a clock of examples starts at none consumed, a run on another clock
