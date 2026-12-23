@@ -64,7 +64,7 @@ The script binds `--dataset` to a Hub Source and gives it to a Chat recipe. A lo
 
 ## GRPO with verifiable rewards
 
-[`examples/train_rlvr.py`](https://github.com/AshishKumar4/dew/blob/main/examples/train_rlvr.py) trains Qwen2.5-0.5B-Instruct with GRPO on generated programming tasks. Each prompt asks for a Python program that reads two integers from stdin and prints a stated function of them. A completion's reward is the fraction of three hidden test cases its program passes. The programs run in a `SandboxFleet` of processes with a wall clock, a CPU-time limit and a memory cap. Rollouts come from a rollout server one update ahead of the trainer, and the GRPO objective's importance cap corrects for that one update of staleness. [Post-training](../concepts/post_training.md#asynchronous-rlvr) describes the pieces.
+[`examples/train_rlvr.py`](https://github.com/AshishKumar4/dew/blob/main/examples/train_rlvr.py) trains Qwen2.5-0.5B-Instruct with GRPO on generated programming tasks. Each prompt asks for a Python program that reads two integers from stdin and prints a stated function of them. A completion's reward is the fraction of three hidden test cases its program passes. The programs run in a `SandboxFleet` of processes with a wall clock, a CPU-time limit and a memory cap. Rollouts come from a rollout server one update ahead of the trainer, and the GRPO objective's importance cap corrects for that one update of staleness. [Asynchronous RL](async-rl.md) describes the pieces.
 
 ```bash
 python examples/train_rlvr.py --backend native --steps 40 --out runs/rlvr-native

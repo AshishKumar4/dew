@@ -51,6 +51,7 @@ export const groups = [
 			{ source: 'docs/concepts/diffusion_language_models.md', slug: 'guides/diffusion-language-models', label: 'Diffusion language models' },
 			{ source: 'docs/concepts/moe.md', slug: 'concepts/moe', label: 'Mixture of experts' },
 			{ source: 'docs/concepts/post_training.md', slug: 'guides/post-training', label: 'Post-training' },
+			{ source: 'docs/guides/async-rl.md', slug: 'guides/async-rl', label: 'Asynchronous RL' },
 			{ source: 'docs/concepts/inference.md', slug: 'guides/inference', label: 'Generation and serving' },
 		],
 	},

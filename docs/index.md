@@ -58,6 +58,7 @@ The pages assume you know Python, NumPy and the basics of training with gradient
 | Diffusion language models: masked diffusion, DiffusionGemma | [Diffusion language models](concepts/diffusion_language_models.md) |
 | Mixture-of-experts layers | [Mixture of experts](concepts/moe.md) |
 | SFT, DPO, GRPO and PPO | [Post-training](concepts/post_training.md) |
+| RL with a rollout server, a sandbox or an agent harness | [Asynchronous RL](guides/async-rl.md) |
 | Text generation and serving | [Generation and serving](concepts/inference.md) |
 | JEPA encoders | [JEPA](guides/representation-learning.md) |
 | Meshes, sharding rules and several hosts | [Distributed training](concepts/distributed.md), [Multiple hosts](guides/multi-node.md), [Cloud TPUs](tpu.md) |
