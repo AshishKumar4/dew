@@ -389,13 +389,15 @@ def test_a_decision_release_partitioned_over_a_pool_publishes_its_readout(tmp_pa
 @pytest.mark.distributed
 def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_path):
     """Over two processes, an engine over a scoring server whose weights span both is refused by name on
-    every process before any program compiles (row 4361); and a reload of weights one process alone holds is
-    refused on both, which score on together."""
+    every process before any program compiles (row 4361); and a reload of weights one process alone holds, of
+    a leaf misshapen on one, or of each one's own in dtypes that differ, is refused on both before either
+    moves a leaf (row 19677: the other waited in a move for the one that had stopped), and they score on
+    together."""
     reports = run_pool("served_refusals", tmp_path, 2, timeout=120,
                        script=Path(__file__).with_name("serving_pool_worker.py"))
     for report in reports:
         assert "an engine steps kinds of one process" in report["scoring"], report
-        assert report["compiled"] == 0 and report["refused"], report
+        assert report["compiled"] == 0 and report["refused"] == [True] * 3, report
 
 
 @pytest.mark.distributed

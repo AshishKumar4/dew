@@ -743,8 +743,19 @@ def _shares_from_scores(scores: jax.Array, *, anchored: bool, valid: jax.Array |
 
 def _flat_mixer(weights: jax.Array, per: int, wide) -> Callable[[jax.Array], jax.Array]:
     """Mix a compact `[r, k]` table by flat `[R_a, r]` weights and expand to `[R, k]` via `jnp.repeat`."""
-    w = weights.astype(wide)
-    return lambda table: _expanded_rows(per, w @ table.astype(wide))
+    return lambda table: _expanded_rows(per, _knots_mixed(weights.astype(wide), table.astype(wide), per))
+
+
+def _knots_mixed(weights: jax.Array, table: jax.Array, per: int) -> jax.Array:
+    """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, each for `per` of the read's rows: a
+    product, or a decode step's few rows' own arithmetic (`xla_products.small_product`)."""
+    from dew.nn.kernels.grouped_matmul import under_a_tile
+    from dew.nn.kernels.xla_products import small_product
+
+    tokens = weights.shape[0] * per
+    if not under_a_tile(tokens):
+        return weights @ table
+    return small_product("...r,rk->...k", weights, table, tokens=tokens)
 
 
 def _ranked_mixer(at_w: jax.Array, wide) -> Callable[[jax.Array], jax.Array]:
@@ -807,7 +818,7 @@ def _factored_read(
     rest = sources[pre:]
     if rest:
         if per > 1 or rows_a <= knots:
-            q_mix = w_wide @ q_wide
+            q_mix = _knots_mixed(w_wide, q_wide, per)
             dots_list = [
                 jnp.sum(_whole(s).reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
                 for s in rest
@@ -825,7 +836,7 @@ def _factored_read(
         dots = jnp.zeros((scores.shape[0], 0), wide)
         rms_inv = jnp.zeros((scores.shape[0], 0), wide)
     if known is not None:
-        scores = scores + _expanded_rows(per, w_wide @ known.astype(wide))
+        scores = scores + _expanded_rows(per, _knots_mixed(w_wide, known.astype(wide), per))
     if valid is not None:
         scores = jnp.where(valid > 0, scores, -jnp.inf)
     shares = _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)

@@ -1306,9 +1306,8 @@ class _Passes:
         self.halt = gate_stop(loop) if self.stops else None
         # Scoring that stops runs a pass over its documents still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
-        # (`DecisionModel.exit_logits`), sown once over every row after the passes. Under selections shared
-        # by the passes it runs every document's rows, a selection naming its keys by their places in them.
-        self.compacts = self.stops and not self.decode and not loop.share_selection
+        # (`DecisionModel.exit_logits`), sown once over every row after the passes.
+        self.compacts = self.stops and not self.decode
         if loop.exit_gate and loop.exit_by == "row":
             # A row's gate pools each of its documents' tokens: whole-document scoring's (`Loop.exit_by`).
             coordinates = (None if (metadata := self.inputs.get('attention_metadata')) is None

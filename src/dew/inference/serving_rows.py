@@ -10,6 +10,7 @@ import logging
 import secrets
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -20,7 +21,7 @@ from jax.typing import DTypeLike
 from dew.batch import VALIDITY_FIELD, Settled
 from dew.inference.engine import Timed
 from dew.inference.pages import Pages, States
-from dew.inference.prefix_store import Entry, Fetch
+from dew.inference.prefix_store import Entry, Fetch, Found
 from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_state
 from dew.inference.serving_keys import KeyData
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
@@ -277,9 +278,17 @@ class Row:
     """The tokens its next piece holds at most where its devices have room for no more as this step is sized
     (`Server._sized`); None where the server's `chunk` alone bounds it, as at every later step until its own
     room is read."""
+    looking: Future[Found] | None = None
+    """The look for the waiting row's prompt's pages in the server's prefix store (`PrefixStore.find`), None
+    before it began and once the row is seated."""
     fetch: Fetch | None = None
-    """What the waiting row reads from the server's prefix store of its prompt (`PagedRows.fetch_ahead`);
-    None before that is looked up, and once it is seated."""
+    """What the row reads from the store then (`PagedRows.fetch_ahead`), None before the look ended and once
+    it is seated."""
+
+    @property
+    def reading(self) -> bool:
+        """Whether the store still looks for the waiting row's pages, or reads them."""
+        return self.looking is not None if self.fetch is None else not self.fetch.ready
 
     def named(self) -> bool:
         """Whether the row's prefix pages have their names. Where its request's key names them too, `salt`
@@ -421,7 +430,9 @@ class PagedRows:
         self.ahead = ahead
         """The slots past its prompt the call that seats a row writes (`call_writes`), which its pages
         hold."""
-        self.most = pages[0].count if most is None else most
+        self.opened = pages[0].count
+        """The pages a group's part holds as the server opens."""
+        self.most = self.opened if most is None else most
         """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
         self.states = states
         """The row states each group keeps for a shared prefix where its rows hold state beside pages."""
@@ -497,10 +508,10 @@ class PagedRows:
         return self.pages[row.group].grow(row.pages, self.needed(row.due))
 
     def fetch_ahead(self, queue: deque[Row], rows: int) -> None:
-        """Start reading from the prefix store the pages of the next `rows` requests' prompts past those a
-        group holds, ahead of their seats: no more at once than fill a row's table in each group, one that
-        several prompts share read and counted once, so the host holds that much of the store in memory,
-        whatever waits. A request it does not come to waits for its turn (`seat`)."""
+        """Look in the prefix store for the pages of the next `rows` requests' prompts, and start reading
+        those found past what a group holds, ahead of their seats: no more at once than fill a row's table in
+        each group, one that several prompts share read and counted once, so the host holds that much of the
+        store in memory, whatever waits. A request it does not come to waits for its turn (`seat`)."""
         store = self.pages[0].store
         if store is None:
             return
@@ -509,14 +520,21 @@ class PagedRows:
             if row.fetch is None:
                 if len(reading) >= self.width * len(self.pages):
                     return
-                if not row.named():
-                    # Its key may be there by its turn (`seat`).
+                if not row.named() or (row.looking is not None and not row.looking.done()):
+                    # Its key may be there by its turn (`seat`), or what the store holds of it.
                     continue
                 part = self.pages[0]
                 digests = part.names(row.prompt, part.whole(len(row.prompt) - 1), row.salt)
+
+                def holds(digest: bytes) -> bool:
+                    return all(each.holds(digest) for each in self.pages)
+
+                if row.looking is None:
+                    row.looking = store.find(digests, holds, stateful=self.stateful)
+                if not row.looking.done():
+                    continue
                 shared = max(len(each.shared(row.prompt, row.salt)) for each in self.pages)
-                row.fetch = store.fetch(digests, shared, lambda digest: all(
-                    each.holds(digest) for each in self.pages), stateful=self.stateful)
+                row.fetch = store.fetch(digests, shared, holds, row.looking.result(), stateful=self.stateful)
             reading.update(row.fetch.entries)
 
     def seat(self, queue: deque[Row], free: list[list[int]], room: list[int],
@@ -583,7 +601,7 @@ class PagedRows:
             # By identity: a row is one request, and its arrays compare by value.
             queue.remove(row)
             # What the store read for it is its owed copies' now (`Transfers.uploads`).
-            row.fetch = None
+            row.looking = row.fetch = None
             row.group = group
             if claimed(row):
                 seated.append(_seated_in(group, free, taken, row))
@@ -661,6 +679,13 @@ class PagedRows:
     def reloaded(self) -> None:
         for part in self.pages:
             part.forget()
+
+    def restarted(self) -> bool:
+        """Begin each group's part again as the server opened it, no row seated: whether it had grown."""
+        grown = self.pages[0].count != self.opened
+        for part in self.pages:
+            part.restart(self.opened)
+        return grown
 
 
 Rows = DenseRows | PagedRows
