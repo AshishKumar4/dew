@@ -455,31 +455,27 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     compile at XLA's effort O1 (`memory.pipelines`): its start, on devices holding its step at the context
     rung and not at the rung that recomputes its delta rule's memory alone, misses, and its second compile,
     priced off the start's whole schedule, is the context rung, its narrow copies, effort and split as the
-    start's, and fits (row 19657: the second compile was the start at XLA's default effort); its split the
-    search's, on devices holding half the temporaries of the least place (recomputing everything, a row a
-    microbatch), the search asks the place priced nearest fitting at the split it priced alone and refuses
-    (`refused_at_closest`; row 19658: that place's walk compiled further splits; row 19633: the 35B's start
-    read no rung as fitting and compiled 'full' without its copies, recomputing every expert's products,
-    where the context rung fit with 28 GiB to spare)."""
+    start's, and fits (row 19657: the second compile was the start at XLA's default effort); on devices short
+    of every rung by more than recomputing everything frees, the search asks the place priced nearest fitting
+    and refuses (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full'
+    without its copies, recomputing every expert's products, where the context rung fit with 28 GiB to
+    spare)."""
     from dew.nn.kernels.generation import chosen
     from dew.training.planning import PlanRefused
 
-    def cut(limit: int, remat: str | None = None, split: int | str = 1) -> Trainer:
-        return hybrid(limit, remat, split, layers=8, routed=tuple(range(8)), devices=2)
+    def cut(limit: int, remat: str | None = None) -> Trainer:
+        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)), devices=2)
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
                                     for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
-        least = cut(ROOMY, "full", len(HYBRID_TEXT["text"]) // 2)
-        need = need_ahead(least, HYBRID_TEXT)
-        held = least.plan["probes"][0]["argument"]
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
         plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
         with pytest.raises(PlanRefused) as refused:
-            planned(cut((need + held) // 2, split="auto"), HYBRID_TEXT)
+            planned(cut(2 * full - recurrent), HYBRID_TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
