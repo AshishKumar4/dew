@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, "tests")
 
-from dew.data.dataset import DataPartition, Loader
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader
 from dew.data.plan import PUBLISHED_FORMS
 
 
@@ -34,9 +34,12 @@ def positions(name: str, loader: Callable[[], Loader], steps: int) -> dict[str, 
     """The position a read of `loader` saves after `steps`, by its file's name, in each published form."""
     held: dict[str, bytes] = {}
     for form, ending in zip(PUBLISHED_FORMS, ("", "_earlier"), strict=True):
-        with form(), contextlib.closing(loader().train(DataPartition())) as stream:
-            list(itertools.islice(stream, steps))
-            state = stream.get_state()
+        with form():
+            stream = loader().train(DataPartition())
+            assert isinstance(stream, Checkpointable) and isinstance(stream, Closeable)
+            with contextlib.closing(stream):
+                list(itertools.islice(stream, steps))
+                state = stream.get_state()
         if state not in held.values():
             held[f"{name}{ending}"] = state
     return held

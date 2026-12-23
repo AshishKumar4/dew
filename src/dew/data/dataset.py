@@ -2081,7 +2081,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened, self._shares = list(readers), list(ends[:-1]), opened, shares
         # Each phase's statement, read once a published form and resolved balance dealing (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int, bool, str | None, str], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, bool, str | None, str], tuple[str, Ends]] = {}
         self._phase_dealings: dict[int, str] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)

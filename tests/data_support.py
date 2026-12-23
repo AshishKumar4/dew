@@ -9,7 +9,7 @@ import itertools
 import grain.python as grain
 import numpy as np
 
-from dew.data import Memory, images
+from dew.data import images
 
 CAPTION_TEMPLATES = ("a photo of a {}", "a photo of a {} flower", "This is a photo of a {}")
 """More than one, so a test can see which the record's rng drew."""

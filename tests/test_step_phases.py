@@ -39,7 +39,6 @@ from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, PhasedStream, Ramp, StepPhases
 from dew.data.pipeline import DeviceStep, Pipeline
-from dew.data.plan import PlanChanged
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective

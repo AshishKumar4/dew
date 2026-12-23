@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import COMPILES_ON_CPU, INTERPRETS, here, lowers, on_the_host
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers, on_the_host
 from jax.sharding import Mesh
 from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32

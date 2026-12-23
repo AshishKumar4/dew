@@ -782,6 +782,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
     model = decoder("attention", steps=9, messages=spec)
+    objective = LMObjective(model, seq_len=12, ema_decay=0.5)
     rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
     data = compile(Memory(rows).repeat().batch(8), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
@@ -792,8 +793,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
 
     directory = str(tmp_path / "run")
-    trained = Trainer(LMObjective(model, seq_len=12, ema_decay=0.5), optax.sgd(0.1), key=0,
-                      checkpoints=Earlier(directory, keep=1),
+    trained = Trainer(objective, optax.sgd(0.1), key=0, checkpoints=Earlier(directory, keep=1),
                       mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(
         data, steps=1, checkpoint_every=1, log_every=100)
     mesh, layout = MeshSpec(fsdp=3).build(jax.devices()[:3]), Layout(min_shard=1, tolerance=1.0)
@@ -816,7 +816,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     def later(step: int, **fields):
         state = dataclasses.replace(trained, step=jnp.asarray(step, trained.step.dtype), **fields)
         with Earlier(directory, keep=1) as checkpoints:
-            checkpoints.save(step, state)
+            checkpoints.save(step, state, artifact=objective.inference_record())
             checkpoints.wait()
         return state
 
