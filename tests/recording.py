@@ -19,6 +19,13 @@ class RecordingTracker:
     def artifact(self, value, step):
         self.artifacts.append((step, value))
 
+    def failed(self) -> list[str]:
+        """The evaluations the run went on past (`EvaluationFailed`), each its phase, step and traceback."""
+        from dew.telemetry.records import EvaluationFailed
+
+        return [f"{value.phase} at {value.step}: {value.traceback}" for _, value in self.artifacts
+                if isinstance(value, EvaluationFailed)]
+
 
 def finite(tree) -> bool:
     """Whether every floating or complex entry of `tree`'s leaves (a value, or a tree of them) is finite, as

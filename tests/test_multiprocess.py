@@ -1446,6 +1446,8 @@ def test_a_pool_scores_a_diffusion_validation_pass(tmp_path):
 
     assert [report["process_count"] for report in reports] == [2, 2]
     assert [report["step"] for report in reports] == [1, 1]
+    # The run went on past no failed evaluation (a preview's failure leaves its grid undrawn).
+    assert reports[0]["failed"] == [], reports[0]["failed"]
     # The tracker draws on process zero only, and what it drew is the whole
     # grid, not this rank's quarter of it.
     drawn, rest = reports[0]["drawn"], reports[1]["drawn"]

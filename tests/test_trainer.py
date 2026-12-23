@@ -240,9 +240,13 @@ class SlowlyFailing(FailingOnce):
 
 def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     """A midway evaluation that fails (`Evaluator.midway`) ends no run: it trains on to its last step, the
-    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), a later one scored,
-    and its seconds counted outside the run's steps (`goodput/step_fraction`, row 17013); with
-    `evaluation_faults="raise"` the failure ends the run."""
+    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), its failure and
+    traceback handed to the tracker and to the run's end (`EvaluationFailed`, `FitEnded`: a preview's failure
+    left a run with no preview saying nothing of why), a later one scored, and its seconds counted outside
+    the run's steps (`goodput/step_fraction`, row 17013); with `evaluation_faults="raise"` the failure ends
+    the run."""
+    from dew.telemetry.records import FitEnded
+
     tracker = RecordingTracker()
     SlowlyFailing.failed = False
     began = time.perf_counter()
@@ -254,6 +258,11 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
                 if "evaluation/failures" in scalars]
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
     assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
+    (failed,) = tracker.failed()
+    (ended,) = [value for _, value in tracker.artifacts if isinstance(value, FitEnded)]
+    assert failed.startswith("midway at 2: Traceback") and "CUDA_ERROR_INVALID_VALUE" in failed, failed
+    assert [(each.phase, each.step, each.error) for each in ended.evaluations_failed] == [
+        ("midway", 2, "RuntimeError: CUDA_ERROR_INVALID_VALUE at a validation graph's build")], ended
     # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
     fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
                     if "goodput/step_fraction" in scalars)
