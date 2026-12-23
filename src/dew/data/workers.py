@@ -8,7 +8,6 @@ import logging
 import math
 import pickle
 import subprocess
-import sys
 import time
 
 _log = logging.getLogger(__name__)
@@ -59,7 +58,23 @@ def worker_start() -> tuple[float, int]:
     except (subprocess.CalledProcessError, ValueError, IndexError) as error:
         _log.warning("a loading worker's start, its main module run again, failed (%s); measured importing "
                      "alone, at %d MiB", str(error), WORKER_PROCESS_BYTES // 2**20)
-        began = time.perf_counter()
-        subprocess.run([sys.executable, "-c", "import grain.python, dew.data.lowering"], check=True,
+        return worker_floor(), WORKER_PROCESS_BYTES
+
+
+@functools.cache
+def worker_floor() -> float:
+    """The least a loading worker of this process takes to start: a fresh interpreter importing what a worker
+    imports (Grain, Dew's data lowering), the run's main module not run again, which `worker_start`'s
+    measure runs. Automatic loading weighs a run's reading against it first (`Loading.resolved`), so a run
+    its workers could not pay for never runs its main module again to time one (a script of no main guard
+    trained itself twice in that measure). Infinite where no process may start, which sizes no worker."""
+    from multiprocessing import spawn
+
+    began = time.perf_counter()
+    try:
+        subprocess.run([spawn.get_executable(), "-c", "import grain.python, dew.data.lowering"], check=True,
                        capture_output=True)
-        return time.perf_counter() - began, WORKER_PROCESS_BYTES
+    except PermissionError as refused:
+        _log.info("no loading worker may start here (%s): the run reads in its process", str(refused))
+        return math.inf
+    return time.perf_counter() - began
