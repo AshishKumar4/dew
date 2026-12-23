@@ -69,8 +69,7 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
         [config] = timings
         assert config == ba.heuristics_config and timings.fastest_config == config
         assert timings[config] == timing
-        assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
-                               norm_swiglu.SwigluBackward))
+        assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))
 
 
 def _timed(ms):

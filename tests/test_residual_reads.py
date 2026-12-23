@@ -25,6 +25,7 @@ from model_support import (
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew._records import JSON
+from dew._rime import composites
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -296,9 +297,13 @@ def _streamed_memory_loop() -> CausalTransformer:
     return decoder(Loop(3, step_norm=False, rule=rule)).clone(hyper_connections=HyperConnections(hc_mult=4))
 
 
-FUSED_MIXES = {"sinkhorn": "pallas", "memory_blend": "pallas"}
+RIME = composites.rime_composites_supported()
+"""Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (an aarch64 host's lowers none)."""
+
+FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "pallas"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-`norm_swiglu.memory_blend`), named so a test's route is theirs whatever its selectors would take."""
+Rime's where this jaxlib lowers it, and `norm_swiglu.memory_blend`), named so a test's route is theirs
+whatever its selectors would take."""
 
 
 def _stepped(model):
@@ -333,13 +338,16 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
                                                                  PartitionSpec("data")), frozenset())
     with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="pallas"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
-        names = [call.name for call in kernel_calls(lowered, unrun=True)]
-    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward",
-                "rms_norm_forward")
+        calls = kernel_calls(lowered, unrun=True)
+    names = [call.name for call in calls]
+    launches = ("memory_blend_forward", "memory_blend_backward", "rms_norm_forward")
     assert all(any(launch in name for name in names) for launch in launches), names
+    # Rime's Sinkhorn launches, forward and reverse alike (`rime.sinkhorn`, its direction an attribute).
+    sinkhorns = [call for call in calls if call.kind == "rime" and call.name == "sinkhorn"]
+    assert len(sinkhorns) >= 2 if RIME else not sinkhorns, names
 
 
-@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Pallas Triton kernels, on a GPU")
+@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's and Pallas Triton's, on a GPU")
 def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
     """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
     (`FUSED_MIXES`): its logits and every parameter's gradient are as exact as XLA's arithmetic gives them

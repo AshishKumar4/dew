@@ -879,14 +879,14 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
 
                 yield Candidate((packed,), (output,), halves, functools.partial(cast_packed, dtype=dtype),
                                 lambda packed=packed: norm_swiglu.packed_swiglu_kernel(
-                                    "auto", typed(packed)) in ("rime", "pallas"))
+                                    "auto", typed(packed)) == "rime")
 
             def product(g, u, implementation='auto', dtype=dtype):
                 return gated_product("swiglu", implementation=implementation)(g, u).astype(dtype)
 
             yield Candidate((gate, up), (output,), product, functools.partial(cast_pair, dtype=dtype),
                             lambda gate=gate, up=up: norm_swiglu.swiglu_kernel(
-                                "auto", typed(gate), typed(up)) in ("rime", "pallas"))
+                                "auto", typed(gate), typed(up)) == "rime")
 
 
 def _packed(index: fusion.Index, gate: jcore.Var, up: jcore.Var) -> jcore.Var | None:

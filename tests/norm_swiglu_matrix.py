@@ -1,21 +1,22 @@
 """The fused norms' and SiLU products' check-1 matrix (tests/kernel_matrix.py): a training step through the
-public entry of each Pallas kernel on par with the same entry's XLA arithmetic.
+public entry of each kernel on par with the same entry's XLA arithmetic.
 
 Each cell runs an entry as a model's block does, the forward and its reverse mode in one program: the pre-norm
-seam's plain, stream (`norms.stream_rms_normalized`, the residual stream and its norm) or gated
-(`norms.gated_rms_normalized`, Qwen3-Next's) RMS norm, or the SwiGLU product of a gate and an up projection
-apart (`activations.gated_product`) or of one packed projection's two halves read in place
+seam's plain, stream (`norms.stream_rms_normalized`, the residual stream and its norm), gated
+(`norms.gated_rms_normalized`, Qwen3-Next's) or collapsed (`norms.collapsed_rms_normalized`, a
+hyper-connection's read of its streams and the read's norm) RMS norm, or the SwiGLU product of a gate and an
+up projection apart (`activations.gated_product`) or of one packed projection's two halves read in place
 (`activations.packed_gated_product`). The output and the gradient of every differentiable operand
 (`reference_error.with_gradients`, a drawn cotangent) are held to the same entry's with its choice named XLA
 (`generation.chosen`, check 1), from the entry in float64 on the CPU, as tests/test_norm_swiglu.py holds the
-kernels it calls itself. The kernels under test are the Pallas ones, named where the cells run them (the
-selector's own pick over the rows its receipts measured, `norm_swiglu.RECEIVED`): the cells' `CHOICES` are
-`rms_norm`, `swiglu` and the contiguous `gated_read`, a cell running its own op's and naming XLA for the rest.
+kernels it calls itself. The kernels under test are each op's (`KERNEL`: the norms' and the gated read's
+Pallas kernels, SwiGLU's Rime launch), named where the cells run them: the cells' `CHOICES` are `rms_norm`,
+`swiglu` and the contiguous `gated_read`, a cell running its own op's and naming XLA for the rest.
 
 What the route serves is read from the op's own selector (`norm_swiglu.NORM`, `SWIGLU`): the entry's training
-step traced for its shapes as the case's generation within an abstract mesh of one of its devices, its
-kernel named `pallas`, a call the kernel's requirements refuse (a norm wider than its register tile) raising
-`selection.KernelRefused`, and the route the selector reports the Pallas kernel's.
+step traced for its shapes as the case's generation within an abstract mesh of one of its devices, its op's
+kernel named, a call the kernel's requirements refuse (a norm wider than its register tile) raising
+`selection.KernelRefused`, and the route the selector reports that kernel's.
 """
 
 import functools
@@ -25,6 +26,7 @@ import jax.numpy as jnp
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
+from dew._rime import composites
 from dew.nn import activations, norms
 from dew.nn.kernels import gated_read, generation, selection
 
@@ -35,7 +37,7 @@ WIDTHS = {"narrow": 31, "ragged": 1000, "wide": 4096, "beyond": 16384}
 divides (the masked columns), one whole row of a program (4096), and one wider than a program's register tile,
 which the norm walks a step of its columns at a time (row 820)."""
 WAYS = 4
-FORMS = {"rms_norm": ("plain", "stream", "gated"), "swiglu": ("apart", "packed"),
+FORMS = {"rms_norm": ("plain", "stream", "gated", "collapsed"), "swiglu": ("apart", "packed"),
          "gated_read": ("contiguous",)}
 """The forms each op's entries take, by the `op` axis's value."""
 EPSILON = 1e-5
@@ -46,16 +48,18 @@ SEEDS = {"narrow": 32, "ragged": 32, "wide": 8, "beyond": 8}
 """Each width's declared draws for check 1 (`reference_error.seeds_for`, sized as tests/test_norm_swiglu.py's
 `SEEDS` are: the fewest for which XLA compared with itself resolves the factor in every output and
 gradient)."""
-KERNEL = "pallas"
-"""The selectors' name for the fused kernels, which the cells name where they run them."""
+KERNEL = {"rms_norm": "pallas", "swiglu": "rime", "gated_read": "pallas"}
+"""Each op's kernel under test, which the cells name where they run them: the norms' and the gated read's
+Pallas kernels, SwiGLU's Rime launch (`rime.swiglu`)."""
 REFERENCE = "xla"
 """The selectors' name for XLA's arithmetic, the reference path's route and the other op's in every cell."""
 CHOICES = frozenset(FORMS)
-"""The `generation.CHOICES` entries the cells run, the kernel under test the Pallas kernels: each cell asserts
-that its routes run its op's kernel (`KERNEL`) and that any other choice runs at XLA."""
-KERNELS = {op: frozenset({KERNEL, "rime"}) if op in ("rms_norm", "swiglu") else frozenset({KERNEL})
-           for op in FORMS}
-"""The kernels under test of each choice the cells run: each op's Pallas and Rime kernels."""
+"""The `generation.CHOICES` entries the cells run: each cell asserts that its routes run its op's kernel
+(`KERNEL`) and that any other choice runs at XLA."""
+KERNELS = {"rms_norm": frozenset({"pallas", "rime"}), "swiglu": frozenset({"rime"}),
+           "gated_read": frozenset({"pallas"})}
+"""The kernels under test of each choice the cells run: the norm's Pallas and Rime kernels, SwiGLU's Rime
+launch and the gated read's Pallas kernel."""
 
 
 def _entry(case: dict[str, str], output, axes=None):
@@ -71,6 +75,11 @@ def _entry(case: dict[str, str], output, axes=None):
         case "gated":
             return lambda x, gate, scale: norms.gated_rms_normalized(x, gate, scale, EPSILON, output, "silu",
                                                                      axes=axes)
+        case "collapsed":
+            # A hyper-connection's read: its weight `1 + w` multiplied before the cast, as its block's is.
+            return lambda streams, pre, scale: norms.collapsed_rms_normalized(
+                streams, pre, scale, EPSILON, output, scale_offset=True, scale_after_cast=False,
+                fp32_statistics=True, axes=axes)
         case "apart":
             return activations.gated_product("swiglu", axes=axes)
         case "contiguous":
@@ -79,7 +88,7 @@ def _entry(case: dict[str, str], output, axes=None):
             portable = functools.partial(_gated_read, WAYS)
 
             def read(up, streams):
-                if gated_read.implementation(streams, WAYS, up.dtype, axes=axes) == KERNEL:
+                if gated_read.implementation(streams, WAYS, up.dtype, axes=axes) == KERNEL["gated_read"]:
                     return gated_read.read(up, streams, WAYS, portable, axes=axes)
                 return portable(up, streams)
 
@@ -131,15 +140,16 @@ def _spec(case: dict[str, str]) -> tuple:
             return rows, branch, scale, (rows, rows)
         case "gated":
             return rows, rows, scale, rows
+        case "collapsed":
+            # Its streams, each read at its weight, and the cotangent of the read and its norm.
+            return (rows.update(shape=(*LEAD, WAYS, width)), jax.ShapeDtypeStruct((*LEAD, WAYS), jnp.float32),
+                    scale, (rows, rows))
         case "contiguous":
             streams = rows.update(shape=(*LEAD, WAYS * width))
             return streams, streams, rows
         case "apart":
-            # Mixed operands, their product promoted: an fp32 gate's up bf16, an fp16 gate's up fp32 (its
-            # up's gradient the forward's rounded SiLU coefficient's).
-            mixed = {jnp.dtype(jnp.float32): jnp.bfloat16, jnp.dtype(jnp.float16): jnp.float32}
-            up = jax.ShapeDtypeStruct(rows.shape, mixed[dtype]) if dtype in mixed else rows
-            return rows, up, jax.ShapeDtypeStruct(rows.shape, jnp.result_type(dtype, up.dtype))
+            # A gate and up of one dtype, as Rime's launch takes them: a promoted product is XLA's.
+            return rows, rows, rows
     return jax.ShapeDtypeStruct((*LEAD, 2, width), dtype), rows
 
 
@@ -161,18 +171,20 @@ def _drawn(case: dict[str, str]):
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its op has the form (`FORMS`), and its
     entry's training step, traced for its shapes as its generation within an abstract mesh of one of its
-    devices with the op's kernel named `pallas`, is not refused by the kernel's requirements
-    (`selection.KernelRefused`) and reports the Pallas kernel for the op."""
+    devices with the op's kernel named (`KERNEL`), is not refused by the kernel's requirements
+    (`selection.KernelRefused`) and reports that kernel for the op."""
     if case["form"] not in FORMS[case["op"]]:
         return False
+    kernel = KERNEL[case["op"]]
     try:
-        routes = traced_routes(case["generation"], with_gradients(_call(case, KERNEL)), *_spec(case))
+        routes = traced_routes(case["generation"], with_gradients(_call(case, kernel)), *_spec(case))
     except selection.KernelRefused:
         return False
-    return {route.kernel for route in routes if route.choice == case["op"]} == {KERNEL}
+    return {route.kernel for route in routes if route.choice == case["op"]} == {kernel}
 
 
-CASES = (
+# No SwiGLU case where this jaxlib lowers no Rime composite, its launch under test (an aarch64 host's).
+CASES = tuple(case for case in (
     ('sm90', 'gated_read', 'contiguous', 'bfloat16', 'narrow'),
     ('sm80', 'gated_read', 'contiguous', 'float16', 'ragged'),
     ('sm90', 'gated_read', 'contiguous', 'float32', 'wide'),
@@ -197,7 +209,11 @@ CASES = (
     ('sm90', 'rms_norm', 'gated', 'bfloat16', 'ragged'),
     ('sm90', 'swiglu', 'apart', 'bfloat16', 'beyond'),
     ('sm90', 'swiglu', 'packed', 'bfloat16', 'ragged'),
-)
+    ('sm90', 'rms_norm', 'collapsed', 'bfloat16', 'narrow'),
+    ('sm80', 'rms_norm', 'collapsed', 'float16', 'ragged'),
+    ('sm90', 'rms_norm', 'collapsed', 'float32', 'wide'),
+    ('sm80', 'rms_norm', 'collapsed', 'bfloat16', 'beyond'),
+) if KERNEL[case[1]] != "rime" or composites.rime_composites_supported())
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("norm_swiglu")`, regenerated where the axes or the route's support change)."""
 
@@ -206,13 +222,14 @@ CASES = (
 def a_fused_entrys_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """The fused kernel's training step of `case` on its GPU on par with its entry's XLA arithmetic (check
     1): the output and the gradients of every operand, from the entry in float64. Its routes run its op's
-    Pallas kernel and every other choice at XLA (`CHOICES`)."""
+    kernel (`KERNEL`) and every other choice at XLA (`CHOICES`)."""
     combination = dict(zip(AXES["norm_swiglu"], case, strict=True))
+    kernel = KERNEL[combination["op"]]
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(with_gradients(_call(combination, KERNEL))),
+        assert_as_exact(jax.jit(with_gradients(_call(combination, kernel))),
                         jax.jit(with_gradients(_call(combination, REFERENCE))), _drawn(combination),
                         "-".join(case), seeds=SEEDS[combination["width"]], truth_fn=_truth(combination))
-    ran_alone(routes, (combination["op"], KERNEL), {combination["op"]}, (REFERENCE,))
+    ran_alone(routes, (combination["op"], kernel), {combination["op"]}, (REFERENCE,))
 
 
 def per_shard(choice: str, kernel: str) -> dict:
@@ -250,6 +267,9 @@ def per_shard(choice: str, kernel: str) -> dict:
         def placed(leaf) -> PartitionSpec:
             if leaf.ndim == 1:
                 return PartitionSpec()
+            if leaf.ndim == len(rows) and leaf.shape[-1] == WAYS:
+                # A read's weights, a stream each, whole along their streams.
+                return PartitionSpec(*spec[:-1], None)
             # A packed product's pair axis, beside its hidden width, whole.
             return spec if leaf.ndim == len(rows) else PartitionSpec(*spec[:-1], None, spec[-1])
 

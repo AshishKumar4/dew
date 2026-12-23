@@ -391,7 +391,7 @@ def plan_swiglu_case(case: _RimeSwigluCase, sm: str) -> bool:
 
 def plan_sinkhorn_case(case: _RimeSinkhornCase, sm: str) -> bool:
     """Query Rime's native planner for a `SinkhornCase`."""
-    if not case.square or case.size < 2 or case.iters < 1:
+    if not case.square or case.iters < 1:
         return False
     tag = io_dtype_tag(case.dtypes[0])
     return tag is not None and sinkhorn_planned(sm, tag, case.size, case.iters)

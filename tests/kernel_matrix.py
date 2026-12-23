@@ -170,7 +170,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "norm_swiglu": {
         "generation": ("sm90", "sm80"),
         "op": ("rms_norm", "swiglu", "gated_read"),
-        "form": ("plain", "stream", "gated", "apart", "packed", "contiguous"),
+        "form": ("plain", "stream", "gated", "collapsed", "apart", "packed", "contiguous"),
         "dtype": ("bfloat16", "float16", "float32"),
         "width": ("narrow", "ragged", "wide", "beyond"),
     },

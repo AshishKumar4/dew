@@ -61,9 +61,8 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
             gate_form="gate_after", gate_activation="silu", eps=1e-6)
         return y, stream, dx, dgate, jnp.sum(dw, axis=0)
 
-    y, _stream, dx, dgate, dw = _assert_emits_rime(
+    y, *_ = _assert_emits_rime(
         run_norm, x, w, branch, gate, dy, expected_names={"row_norm_fwd", "row_norm_bwd"})
-    assert y.shape == (16, 64) and dx.shape == (16, 64) and dgate.shape == (16, 64) and dw.shape == (64,)
     ref_s = np.asarray((x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16), np.float64)
     w64, g64 = np.asarray(w, np.float64), np.asarray(gate, np.float64)
     ref_y = ref_s / np.sqrt(np.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w64
@@ -104,10 +103,9 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
         ms = composites.mixed_sources(s, q, st0, kind="mixture", sources=4, scaled=True, eps=1e-6)
         return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
 
-    outs = _assert_emits_rime(
+    _assert_emits_rime(
         run_mhc, st, pre, mix, rate, br32, w32, sk_logits, q32, starts,
         expected_names={"mhc_collapsed_norm", "mhc_stream_mix", "sinkhorn", "mixed_sources"})
-    assert all(jnp.all(jnp.isfinite(o)) for o in outs)
 
 
 def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
@@ -166,7 +164,11 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
 
 
 def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
-    """Rows/pointwise family (13 composites + generic reduction): StableHLO emission & f64 parity."""
+    """Rows/pointwise family (13 composites + generic reduction): each emitted as StableHLO, the forward
+    values held to float64 where stated (the gated norm, quantization, GEMM). The backward's parity with a
+    drawn cotangent is the public check-1 flows': tests/norm_swiglu_matrix.py's norms (the gated and the
+    collapsed hyper-connection read among them) on one device and sharded, tests/sinkhorn_matrix.py, and the
+    memory blend's Rime launch against XLA's mix (`_check_recurrence_step_and_blend`)."""
     rng = np.random.default_rng(19300)
     _check_rows_norms_and_mhc(rng)
     _check_rows_quant_and_chain(rng)
@@ -430,7 +432,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, router, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection, short_conv
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
@@ -462,7 +464,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         with generation.assumed("sm100"):
             y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
         y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
-        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
+        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True)
         yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
@@ -478,7 +480,6 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
     # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
     with generation.assumed("sm100"):
-        assert norm_swiglu.swiglu_kernel("pallas", g, u) == "pallas"
         assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
         assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
         with generation.chosen(routed_sum="pallas"):
@@ -486,22 +487,30 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         if composites.rime_composites_supported():
             with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
-                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
-            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+        with generation.chosen(rms_norm="pallas", routed_sum="pallas", memory_blend="pallas",
+                               short_conv="mosaic_gpu"):
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
             assert routed.routed_kernel(x, tbl) == "pallas"
             assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
-    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
+    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic without Rime, and XLA
+    # where Rime alone launches the family (SwiGLU, Sinkhorn).
     with monkeypatch.context() as mp:
         mp.setattr(composites, "rime_composites_supported", lambda: False)
-        with generation.assumed("sm100"):
+        with generation.assumed("sm100"), generation.routes() as fallen:
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
-            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
-            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "pallas"
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "xla"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "xla"
+            plain = router.RouterCase(whole=True, plain=True, experts=8, top_k=2, dtype=np.dtype(np.float32))
+            assert selection.select(router.ROUTER, plain).kernel == "xla"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+        # Never silent: each route Rime alone launches states its refusal, this jaxlib's.
+        alone = [route for route in fallen if route.choice in (generation.Choice.SWIGLU,
+                                                               generation.Choice.SINKHORN,
+                                                               generation.Choice.ROUTER)]
+        assert len(alone) == 3 and all(route.preferred == "rime" and route.refusal is not None
+                                       and route.refusal.code == "rime_runtime" for route in alone), alone
         with generation.assumed("sm100", interpreted=True):
             fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)
             fb_calls = kernel_calls(fb_lowered)
@@ -813,10 +822,9 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
     w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
     with generation.assumed("sm103"):
-        expected = "rime" if supported else "pallas"
         assert norm_swiglu.rms_kernel(
-            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == expected
-        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == expected
+            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == ("rime" if supported else "pallas")
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == ("rime" if supported else "xla")
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
