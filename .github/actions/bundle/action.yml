@@ -1,0 +1,78 @@
+name: Take and run one bundle
+description: >
+  One bundle of a train's test tasks (train-gha.yml, mode shards), where one is left that ends by the train's time: a
+  runner that starts early takes several, and one that starts late takes none. A bundle is a runner's once it has
+  uploaded the artifact that names it: GitHub gives a run one artifact of a name, so no two runners take one. What no
+  runner takes the land queue gives the fleet.
+inputs:
+  nonce:
+    required: true
+  sha:
+    required: true
+  runner:
+    description: This runner's number among the run's, from 0.
+    required: true
+  class:
+    description: The runner's CPU class.
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: pick
+      shell: bash
+      run: python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" pick "$NUMBER" "taken-$NONCE-" >> "$GITHUB_OUTPUT"
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NONCE: ${{ inputs.nonce }}
+        NUMBER: ${{ inputs.runner }}
+    - id: take
+      if: steps.pick.outputs.bundle != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: taken-${{ inputs.nonce }}-${{ steps.pick.outputs.bundle }}
+        path: ${{ runner.temp }}/asked.json
+        retention-days: 1
+    # Another runner's, or GitHub failed: said which, and either way this runner has not taken it.
+    - if: steps.take.outcome == 'failure'
+      shell: bash
+      run: python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" refused "taken-$NONCE-" "$BUNDLE"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
+        GH_TOKEN: ${{ github.token }}
+        NONCE: ${{ inputs.nonce }}
+    - if: steps.take.outcome == 'success'
+      shell: bash
+      run: python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" run "$BUNDLE" "$CLASS"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
+        CLASS: ${{ inputs.class }}
+    # Before its verdicts, which may end the run (row 19713), in the seconds this takes: a bundle that cannot leave
+    # its programs costs the next train their compiling again, never this one its tests. One archive a runner, of
+    # all its green bundles so far, which gha-compiled.yml fetches.
+    - id: pack
+      if: steps.take.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      run: |
+        timeout 60 .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla \
+          "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/bundle-$BUNDLE"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
+    - if: steps.pack.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: compiled-${{ inputs.class }}-${{ inputs.sha }}-${{ inputs.runner }}
+        path: ${{ runner.temp }}/compiled.tar
+        overwrite: true
+        if-no-files-found: ignore
+        compression-level: 1
+        retention-days: 1
+    - if: always() && steps.take.outcome == 'success'
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-shard-${{ inputs.nonce }}-${{ steps.pick.outputs.bundle }}
+        path: ${{ runner.temp }}/bundle-${{ steps.pick.outputs.bundle }}/*
+        retention-days: 3
+        if-no-files-found: ignore

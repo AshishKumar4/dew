@@ -62,24 +62,29 @@ def lay(kept: Path, root: Path, held: Path) -> None:
 
 
 def pack(root: Path, held: Path, archive: Path, verdicts: Path) -> None:
-    """Write what a shard added to `root` since `lay` into `archive`, plain, and the names of what it read:
-    all it was laid where the disk keeps no access times to tell. No archive where a task of the shard's, as
-    its `verdicts` state them, was not green: what it compiled may be why, and kept would be why again."""
+    """Write what a runner's bundles added to `root` into `archive`, plain, and the names of what they read:
+    all that was laid where the disk keeps no access times to tell. `held` names what `root` held before
+    them. Where a task of the last bundle, as its `verdicts` state them, was not green, what it added joins
+    those: it may be why, and kept would be why again; the archive stays as the bundles before it left
+    it."""
     import zstandard
 
+    before = set(json.loads(held.read_text()))
+    found = {path.relative_to(root).as_posix(): path for path in entries(root)}
     tasks = [task for each in verdicts.glob("*.json") for task in json.loads(each.read_text()).values()]
     if not tasks or any(task.get("exit") != 0 for task in tasks):
-        print("a shard with a task that was not green leaves no programs")
+        kept = set(tarfile.open(archive).getnames()) if archive.is_file() else set()
+        held.write_text(json.dumps([*before, *(found.keys() - before - kept)]))
+        print("a bundle with a task that was not green leaves no programs")
         return
-    before, laid, read, added = set(json.loads(held.read_text())), [], [], 0
+    laid, read, added = [], [], 0
     with tarfile.open(archive, "w") as packed:
         def add(name: str, content: bytes) -> None:
             member = tarfile.TarInfo(name)
             member.size = len(content)
             packed.addfile(member, io.BytesIO(content))
 
-        for path in entries(root):
-            name = path.relative_to(root).as_posix()
+        for name, path in found.items():
             if name in before:
                 laid.append(name)
                 if path.stat().st_atime_ns:
