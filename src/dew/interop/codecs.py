@@ -2080,8 +2080,20 @@ def _decode_inkling2(tensors: Mapping[str, Stored], name: str) -> Stored:
     if scales.dtype != ml_dtypes.float8_e4m3fn or codes.shape[-1] * 2 != scales.shape[-1] * 16:
         raise ValueError(f"{name} is NVFP4, packed E2M1 pairs under an F8_E4M3 scale per 16, got "
                          f"{codes.shape} under {scales.dtype} {scales.shape}")
-    factor = (unread.held(tensors[name + "_amax"], np.float32)
-              / unread.held(tensors[name + "_outer_scale_denominator"], np.float32))
+    return _inkling2_nvfp4(codes, scales, _inkling2_factor(tensors, name))
+
+
+def _inkling2_factor(tensors: Mapping[str, Stored], name: str) -> Stored:
+    """An NVFP4 bank's factor `amax / outer_scale_denominator`, flat: one an expert, or one the bank's,
+    however its release lays the two out (`[experts]`, `[1, experts]` over a scalar, ...)."""
+    return (unread.held(tensors[name + "_amax"], np.float32)
+            / unread.held(tensors[name + "_outer_scale_denominator"], np.float32)).reshape(-1)
+
+
+def _inkling2_nvfp4(codes: Stored, scales: Stored, factor: Stored) -> Stored:
+    """NVFP4 experts `[experts, rows, columns / 2]` of packed E2M1 pairs under their F8_E4M3 scales per 16
+    and their flat factor (`_inkling2_factor`, one an expert or one the bank's), float32, as transformers
+    dequantizes them."""
     groups = unread.lookup(_E2M1_BYTES, codes).reshape(*scales.shape, 16)
     values = groups * scales.astype(np.float32)[..., None]
     values = values * factor.reshape(-1, *(1,) * (values.ndim - 1))
@@ -2173,23 +2185,21 @@ def _inkling2_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts |
         raise ValueError(f"{name} NVFP4 outer scale expects 1 or {experts} entries, "
                          f"got amax {amax.shape} and denominator {denom.shape}")
 
+    factor = _inkling2_factor(tensors, name)
+
     def rows(start: int, stop: int) -> Stored:
-        # Its experts decoded as the whole is (`_decode_inkling2`), from their codes', scales' and factors'
+        # Its experts decoded as the whole is (`_inkling2_nvfp4`), from their codes', scales' and factors'
         # own rows, a factor one the bank's read whole by every expert.
-        own = {part: held if (held := tensors[name + part]).size == 1 else held[start:stop]
-               for part in ("_amax", "_outer_scale_denominator")}
-        return _decode_inkling2({name: stored[start:stop], name + "_scale": scales[start:stop],
-                                 **{name + part: held for part, held in own.items()}}, name)
+        return _inkling2_nvfp4(codes[start:stop], scales[start:stop],
+                               factor if factor.size == 1 else factor[start:stop])
     if not (unread.valued(codes) and unread.valued(scales) and unread.valued(amax) and unread.valued(denom)):
         return ((jax.ShapeDtypeStruct((experts, inputs, outputs), np.uint8),
                  jax.ShapeDtypeStruct((experts, inputs // 16, outputs), ml_dtypes.float8_e4m3fn),
                  jax.ShapeDtypeStruct((experts,), np.float32)), (experts, outputs, inputs), rows)
-    factor = np.broadcast_to((np.asarray(amax, np.float32) / np.asarray(denom, np.float32)).reshape(-1),
-                             (experts,)).copy()
     nibbles = np.stack([codes & 15, codes >> 4], axis=-1).reshape(experts, outputs, inputs)
     # Transposed views: the packing gathers the nibbles and lays the scales back out itself (`NvFp4.of`).
     return ((np.swapaxes(nibbles, -1, -2), np.swapaxes(np.asarray(scales, ml_dtypes.float8_e4m3fn), -1, -2),
-             factor), (experts, outputs, inputs), rows)
+             np.broadcast_to(np.asarray(factor), (experts,)).copy()), (experts, outputs, inputs), rows)
 
 
 def inkling2_experts(grid: Mapping[str, Stored] | None = None,

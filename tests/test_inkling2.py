@@ -277,18 +277,25 @@ def _nvfp4_release(tmp_path, tensors):
     return directory
 
 
+@pytest.mark.parametrize('factors', ['stored', 'one_row'])
 @pytest.mark.parametrize('agrees', [True, False], ids=['equal', 'different'])
-def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, agrees):
+def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, agrees, factors):
     """A release storing an NVFP4 bank beside a dense spelling of it (its `llm.*` alias decoded, which a
     wrapper reads as the same weight) loads packed where the two hold equal values, the bank bound in the
-    dense leaf's place, and is refused where they differ: the alias is checked on the source's values
-    before the bank takes its place (`quantized_weights.source_aliases`)."""
+    dense leaf's place, and is refused where they differ: the alias is checked on the source's values, an
+    expert at a time, before the bank takes its place (`quantized_weights.source_aliases`); its experts'
+    factors stored as the fixture stores them or as one row `[1, experts]` over a scalar denominator."""
     from dew.interop import codecs
     from dew.interop.sources import load_shards
     from dew.quantization import QUANTIZATION
 
-    tensors = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+    tensors = dict(load_shards(FIXTURES / 'inkling2-tiny-nvfp4'))
     bank = next(name.removesuffix('_amax') for name in tensors if name.endswith('w2_weight_amax'))
+    if factors == 'one_row':
+        tensors[bank + '_amax'] = np.asarray(tensors[bank + '_amax']).reshape(1, -1)
+        tensors[bank + '_outer_scale_denominator'] = np.asarray(
+            tensors[bank + '_outer_scale_denominator']).reshape(())
+        assert tensors[bank + '_amax'].size > 1
     dense = np.array(codecs.inkling2_experts().decode(tensors, bank), np.float32)
     if not agrees:
         dense.flat[0] += 1.0
