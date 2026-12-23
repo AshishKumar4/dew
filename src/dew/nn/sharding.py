@@ -1599,6 +1599,13 @@ def holds_sum(x: jax.Array) -> bool:
     return _holds_sum(explicit_placement(jax.typeof(x)))
 
 
+def holds_partial(x: jax.Array) -> bool:
+    """Whether `x`'s Explicit placement holds partial sums over a mesh axis (`unreduced`), which no operation
+    but JAX's own reads; a `reduced` value (a gathered weight's) is whole, only its cotangent partial."""
+    placed = explicit_placement(jax.typeof(x))
+    return placed is not None and bool(placed.spec.unreduced)
+
+
 def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
     they hold partial ones (`sums_taken`), each typed `reduced` as all of them are alone
@@ -1697,12 +1704,11 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
     if not (isinstance(lhs, jax.Array) and isinstance(rhs, jax.Array)):
         # An operand of no JAX type (a quantized weight a quantizing provider hands its product).
         return lhs, rhs, None
-    left_placed, right_placed = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
-    if ((left_placed is not None and left_placed.spec.unreduced)
-            or (right_placed is not None and right_placed.spec.unreduced)):
+    if holds_partial(lhs) or holds_partial(rhs):
         # An unreduced operand keeps JAX's own route; a reduced one (a gathered weight) may still contract
         # a tensor-split axis (`P('tensor', None, reduced={'fsdp'})`).
         return lhs, rhs, None
+    left_placed, right_placed = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
     left, right = explicit_spec(lhs), explicit_spec(rhs)
     if left is None or right is None:
         return lhs, rhs, None
