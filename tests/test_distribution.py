@@ -299,7 +299,17 @@ def test_processes_that_hold_the_same_rows_read_the_same_share(tmp_path, referen
     """Four processes of one device, with the pipeline's stage axis or a split sequence between them: each
     pair holds one row shard, so the pair reads one share of the batch and the pool trains losses as exact as
     one process of every device trains (check 1, both from the same runs in float64, whose losses no mesh
-    lays out otherwise). A leaf the sequence axis splits is placed from the share whole."""
+    lays out otherwise). A leaf the sequence axis splits is placed from the share whole. One process over the
+    same mesh reads every row, the one share, and places it whole."""
+    import jax
+    from distribution_worker import placed_whole
+
+    from dew.data.dataset import DataPartition
+    from dew.training import MeshSpec
+
+    alone = MeshSpec(**mesh).build(jax.devices()[:4])
+    share = DataPartition.of(alone)
+    assert (share.count, share.readers) == (1, 1) and placed_whole(alone, share)
     pool = Draws(tmp_path, mesh, processes=4, devices=4)
 
     assert pool.record["partition"] == {"count": 2, "readers": 2}
