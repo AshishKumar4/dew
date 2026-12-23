@@ -1030,11 +1030,11 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
                         reduced=kept.reduced & set(across), unreduced=kept.unreduced & set(across))
                     for x in (cotangent, lhs))
 
-                def summed(cotangent, lhs):
+                def partials(cotangent, lhs):
                     part = local(cotangent, lhs, None)
                     return jax.lax.psum(part, summing) if summing else part
 
-                part = jax.shard_map(summed, mesh=mesh, in_specs=specs,
+                part = jax.shard_map(partials, mesh=mesh, in_specs=specs,
                                      out_specs=jax.sharding.PartitionSpec(unreduced=partial),
                                      axis_names=frozenset(across), check_vma=False)(cotangent, lhs)
                 part = part if landed is None else jax.sharding.reshard(part, landed)
