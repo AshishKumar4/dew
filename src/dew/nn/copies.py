@@ -17,6 +17,8 @@ router) sums the two in the master's dtype, where a stack read once at its scan 
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
@@ -25,6 +27,9 @@ from flax.core import meta
 from dew.nn.derivatives import Realization, Statement, bind, held_together
 from dew.nn.programs import narrower
 from dew.nn.protocols import COPIES, NARROW_READ
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.formats import CodedRows
 
 
 def compute_read(master: jax.Array, copy: jax.Array) -> jax.Array:
@@ -72,7 +77,7 @@ def read_narrow(module: nn.Module, name: str, value: jax.Array, dtype) -> jax.Ar
         return value.astype(dtype)
 
 
-def copied(module: nn.Module, name: str, value: jax.Array, dtype) -> jax.Array | None:
+def copied(module: nn.Module, name: str, value: jax.Array | CodedRows, dtype) -> jax.Array | None:
     """The step's copy of `module`'s parameter `name` in `dtype` where `value` is that parameter as stored
     and the scope holds one of its shape (`COPIES`), else None: what a reader that narrows it only on some
     of its routes takes there (`dew.nn.protocols.OutputTable.product_matrix`), through `compute_read`."""

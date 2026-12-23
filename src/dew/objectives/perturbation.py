@@ -122,7 +122,7 @@ def _table(context, output) -> TableUse | None:
     if not _reads_table(context, output):
         return None
     unbound, _ = context.module.unbind()
-    return TableUse(unbound, tuple(context.module.path), tuple(output.matrix.shape), output.matrix.dtype)
+    return TableUse(unbound, tuple(context.module.path), tuple(output.matrix.shape), output.dtype)
 
 
 def _passed(next_fun, args, kwargs, context):
@@ -504,8 +504,8 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
                     return output
                 drawn = noise(next(read), draw)
                 # A moved matrix, which holds no copy of the stored one's (`OutputTable.with_matrix`).
-                return output.with_matrix(output.matrix + jnp.asarray(sign * self.weight_sigma,
-                                                                       drawn.dtype) * drawn)
+                return output.with_matrix(output.decoded_matrix() + jnp.asarray(sign * self.weight_sigma,
+                                                                                 drawn.dtype) * drawn)
 
             # The moved point's forward reads its own parameters: no compute copy of the clean ones, which a
             # step hands beside them (`COPIES`, a window's `GATHERED_COPY`), is the moved values' cast.
@@ -531,7 +531,7 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
                        for name, tree in {**variables, "params": trained}.items() if _holds(tree, table.path)}
                 read = head_table(table.module, own)
                 assert read is not None, "the head read its matrix in the clean pass"
-                return read.matrix
+                return read.decoded_matrix()
 
             _, back = jax.vjp(matrix, variables["params"])
             (taken,) = back(estimate.astype(table.dtype))
