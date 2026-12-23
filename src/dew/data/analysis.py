@@ -81,14 +81,7 @@ from dew.data.pipeline import (
     runs,
     with_children,
 )
-from dew.data.plan import (
-    Manifest,
-    StepIdentity,
-    _changed,
-    _semantic,
-    identified,
-    streams_parquet,
-)
+from dew.data.plan import Manifest, StepIdentity, _changed, _semantic, identified, streams_parquet
 from dew.data.sources.base import (
     READS,
     SAME_ROWS,

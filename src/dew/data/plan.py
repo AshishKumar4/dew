@@ -43,7 +43,6 @@ _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from dew.batch import Batch
-    from dew.data.pipeline import HostStep, Stage
 
 _RESUMED = ("resume with the Dew that wrote it, or go on from its weights as a new run that reads its data "
             "afresh: `--pretrained <run directory>` on the command line or in run.json, or its state "
