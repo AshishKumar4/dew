@@ -79,7 +79,7 @@ def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | 
     """`template`, a stored collection's read, and the template it is read through: its banks' layers
     (`spread`), each row where its bank lies (`row_sharding`), where it holds banks `stored` (Orbax's metadata
     of the store) holds on their layers alone, an earlier Dew's frozen model, whose read the caller stacks
-    (`stacked_bank`); else None and `template` as it is (row 19635)."""
+    (`dew.inference.banks.stacked_bank`); else None and `template` as it is (row 19635)."""
     from dew.inference.banks import row_sharding, spread
 
     def rows(bank, count: int) -> list[jax.ShapeDtypeStruct]:
@@ -93,22 +93,6 @@ def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | 
     if _paths(layered) == _paths(template) or _paths(template) <= held or not _paths(layered) <= held:
         return None, template
     return template, layered
-
-
-def stacked_bank(rows: list, bank):
-    """`rows` read on their layers stacked into the bank `bank` describes (`layered_banks`), where it lies:
-    host arrays a host read's, one program's output at the bank's sharding a placed read's."""
-    from dew.nn.kernels.options import owned_program
-
-    sharding = getattr(bank, "sharding", None)
-    if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
-        return np.stack([np.asarray(row) for row in rows])
-    return owned_program(_stacked, out_shardings=sharding)(*rows)
-
-
-def _stacked(*rows: jax.Array) -> jax.Array:
-    """`rows` as one array, the leading axis theirs."""
-    return jnp.stack(rows)
 
 
 WEIGHTS: Path = ("variables", "params")

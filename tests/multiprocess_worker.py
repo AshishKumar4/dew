@@ -399,6 +399,29 @@ def mode_reads(args) -> dict:
             "sum": float(compiled(jnp.zeros(()), jnp.zeros(()), placed))}
 
 
+def mode_placed_bank(args) -> dict:
+    """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
+    stacked into the bank a run's start holds them in (`execution.host_bank`): every process's shards of the
+    bank its layers' rows, in order, at the bank's placement (row 19755)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.training.execution import host_bank
+
+    mesh = MeshSpec(fsdp=jax.device_count()).build()
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    placed = NamedSharding(mesh, PartitionSpec("fsdp"))
+    rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
+            for layer in layers]
+    target = NamedSharding(mesh, PartitionSpec(None, "fsdp"))
+    stacked: set[int] = set()
+    bank = host_bank(rows, target, stacked)
+    whole = np.stack(layers)
+    return {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+            "stacked": id(bank) in stacked,
+            "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                       for shard in bank.addressable_shards]}
+
+
 def mode_packed_fit(args) -> dict:
     """Record packed windows beside the weights they trained. Their cursor is a global count."""
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
@@ -2320,7 +2343,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
-         "packed_fit": mode_packed_fit, "reads": mode_reads,
+         "packed_fit": mode_packed_fit, "reads": mode_reads, "placed_bank": mode_placed_bank,
          "inference_pipeline": mode_inference_pipeline,
          "continuations": mode_continuations,
          "decoding_components": mode_decoding_components,

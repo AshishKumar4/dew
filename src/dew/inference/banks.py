@@ -43,7 +43,7 @@ from dew.batch import Variables, merge, without
 from dew.nn.backbones.decoder_stack import DecoderBank
 from dew.nn.backbones.layer_names import StoredRow, group_layers, layer_index, mapped_leaves
 from dew.nn.hyper_connections import Carried
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import owned_program, program
 from dew.nn.protocols import BankedStacks
 
 if TYPE_CHECKING:
@@ -783,6 +783,22 @@ def stacked_like(tree: Mapping, rows: Mapping, stack) -> dict:
         else:
             made[name] = rows[name]
     return made
+
+
+def stacked_bank(rows: Sequence, bank):
+    """`rows`, a bank's layers in order, stacked into the bank `bank` describes, where it lies: host rows on
+    the host; rows a placed run left on its devices (a restore's placed read, a frozen model a pool's fit
+    placed, whose shards no one host holds) by one program at the bank's sharding, each device stacking the
+    rows' shards it holds."""
+    sharding = getattr(bank, "sharding", None)
+    if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
+        return np.stack([np.asarray(row) for row in rows])
+    return owned_program(_stacked, out_shardings=sharding)(*rows)
+
+
+def _stacked(*rows: jax.Array) -> jax.Array:
+    """`rows` as one array, the leading axis theirs."""
+    return jnp.stack(rows)
 
 
 def narrowed(tree: Mapping, selection: Mapping) -> dict:

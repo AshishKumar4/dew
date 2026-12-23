@@ -106,7 +106,6 @@ from dew.checkpoints._legacy import (
     migrated,
     migrated_fields,
     migration,
-    stacked_bank,
 )
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
@@ -1751,7 +1750,7 @@ class Checkpoints:
                 values[name] = migrated(tree, legacy, None if templates is None else
                                         templates.get(name) if banks is None else template)
                 if banks is not None:
-                    from dew.inference.banks import stacked_like
+                    from dew.inference.banks import stacked_bank, stacked_like
                     values[name] = stacked_like(banks, values[name], stacked_bank)
         return values
 
