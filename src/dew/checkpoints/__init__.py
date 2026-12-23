@@ -1221,6 +1221,7 @@ class Checkpoints:
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
         stored: str | None = None
+        opened: dict = {}
         if recovery is not None:
             # Every surviving holder's copy validated under one agreement before any restores from its own, a
             # refusal the pool's (row 19321: a second holder's alone, raised in its restore while its peers
@@ -1240,7 +1241,6 @@ class Checkpoints:
             held = self._metadata
             if held is not None and held[:3] == (local, step, stored):
                 return held[3]
-            opened: dict = {}
             with _planes.reading(opened):
                 metadata = _facts(self._open_local().metadata(step)) if local else _facts(
                     self._open().metadata(step), self._payloads(step))

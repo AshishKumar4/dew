@@ -255,10 +255,10 @@ async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
             raw_sharding = sharding_map.get(manifest_key(infos[i].name))
             sharding = (_parse_sharding_metadata(raw_sharding)
                         if isinstance(raw_sharding, str | Mapping) else None)
-            chunks = tuple(int(size) for size in stores["exp"].chunk_layout.read_chunk.shape)
             out[i] = value_metadata.ArrayMetadata(
                 name=infos[i].name, directory=infos[i].parent_dir, shape=domain_shape, sharding=sharding,
-                dtype=dtype, storage=value_metadata.StorageMetadata(chunk_shape=chunks))
+                dtype=dtype, storage=value_metadata.StorageMetadata(
+                    chunk_shape=stores["exp"].chunk_layout.read_chunk_template.shape))
     return out
 
 
