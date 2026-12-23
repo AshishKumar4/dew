@@ -632,16 +632,3 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
         "rime.linear_ce_merge", _linear_ce_merge_decomp, *ops, vocab_size=vocab_size,
         emit_best=in_b is not None, keep_oob_logsumexp=True if keep_oob_logsumexp else None,
         accurate=accurate, uses_pdl=uses_pdl)
-
-
-def greedy(states: jax.Array, table: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A greedy draw at each row of `states` (`[rows, width]`) by the vocabulary `table` (`[vocab, width]`, as
-    it lies): its best token (the first of equal peaks, a NaN logit taking it, as `jnp.argmax` takes it), that
-    token's log-likelihood (`-log(mass)` at the peak) and whether the row was sound (its peak and mass
-    finite). Two launches (`linear_ce`, `linear_ce_merge`), the logits rounded to bf16 before the softmax as a
-    bf16 product rounds them, none written."""
-    targets = jnp.zeros((states.shape[0],), jnp.int32)
-    peaks, masses, picked, rests, bests = linear_ce(states, table, targets, round_logits=True, emit_best=True)
-    _, peak, mass, _, best = linear_ce_merge(peaks, masses, picked, rests, targets, vocab_size=table.shape[0],
-                                             in_b=bests, keep_oob_logsumexp=True)
-    return best, -jnp.log(mass), jnp.isfinite(peak) & jnp.isfinite(mass)

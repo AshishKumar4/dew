@@ -511,7 +511,6 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     _check_seam_numerical_parity(rng, x, g, w)
 
 
-@COMPILES_ON_CPU
 def test_a_grouped_gemm_reads_its_matrices_where_they_lie_either_way():
     """`rime.grouped_gmm`'s meaning multiplies each group's rows by its matrix lying `[K, N]`
     (`b_layout='kn'`) or `[N, K]` alike, as `gemm.gemm` hands a forward's matrices (`[G, K, N]`)."""
@@ -569,6 +568,7 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
                          scaled=2e-2)
 
 
+@COMPILES_ON_CPU
 def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` scales runs portable fallback everywhere and
     compiles to a zero-spill native Rime cubin on compile-only sm100 when Rime composites are supported."""
@@ -1213,6 +1213,79 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
         lowered = jax.jit(plain).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
                                          for shape in ((384, 512), (512, 768))))
     assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operands():
+    """A plain Dense layer's product named on Rime's GEMMs (`Kernels(grouped_matmul="rime")`, a B300
+    compile-only): its projection asks the route of its rows' and kernel's shapes alone
+    (`projections.launches`), which Rime's planner judges abstractly, and the step emits Rime's gemm."""
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import generation
+
+    layer = Dense(768, use_bias=False, dtype=jnp.bfloat16)
+
+    def step(x, kernel):
+        return layer.apply({"params": {"kernel": kernel}}, x)
+
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        lowered = jax.jit(step).lower(*specs)
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
+    """A kernel gradient stored through an entrywise epilogue (`gemm.gemm_t`'s `epilogue`), named on Rime's
+    GEMMs (a B300 compile-only): Rime's kernel gradient runs no epilogue, so the ordinary product takes it,
+    no `rime.grouped_tgmm` in the step, and its value is the epilogue's of the product."""
+    from dew.nn.kernels import gemm, generation
+
+    def gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32, epilogue=lambda sums: sums * 2.0)
+
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((384, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        lowered = jax.jit(gradient).lower(*specs)
+    assert not [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert products and all(route.kernel != "rime" for route in products), products
+
+    rng = np.random.default_rng(19818)
+    x, cotangent = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
+    got = jax.jit(gradient)(x, cotangent)
+    want = 2.0 * np.asarray(x, np.float64).T @ np.asarray(cotangent, np.float64)
+    np.testing.assert_allclose(np.asarray(got[0], np.float64), want, rtol=1e-5, atol=1e-5)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_grouped_product_through_an_epilogue_takes_rime_only_where_its_groups_hold_every_row():
+    """A grouped product stored through an epilogue (`gemm.gemm`'s `epilogue`), named on Rime's GEMMs (a B300
+    compile-only): its rows past its groups (a capacity's dropped rows) hold the epilogue of a zero sum,
+    which Rime's grouped GEMM writes as zeros, so it takes the call only where its groups' sizes, known on the
+    host, hold every row, and refuses it with sizes traced."""
+    from dew.nn.kernels import gemm, generation, selection
+
+    rows, depth, width = 96, 128, 64
+    sized = np.asarray([40, 56], np.int32)
+
+    def product(x, bank, sizes):
+        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=lambda sums: sums + 1.0)
+
+    specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+             jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        lowered = jax.jit(lambda x, bank: product(x, bank, sized)).lower(*specs)
+        assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["grouped_gmm"]
+        with pytest.raises(selection.KernelRefused) as refused:
+            jax.jit(product).lower(*specs, jax.ShapeDtypeStruct((2,), jnp.int32))
+    assert refused.value.first.code == "rime", refused.value
 
 
 def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
