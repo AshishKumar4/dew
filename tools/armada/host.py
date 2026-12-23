@@ -1,7 +1,6 @@
 """The host a process runs on, as the CI's records, the tests' shared compilation cache and its XLA
 bundles key it: a tool, not Dew's library, which keys nothing by its host."""
 
-import collections
 import functools
 import hashlib
 import importlib
@@ -21,6 +20,8 @@ _FLOATS = re.compile("sse|avx|amx|fma|f16c")
 """The x86 instruction sets floats are computed with, among `CPUINFO`'s flags."""
 L1D = Path("/sys/devices/system/cpu/cpu0/cache/index0/size")
 """The size of the first processor's first data cache, as Linux names it."""
+_TARGET = ("xla_cpu_max_isa", "xla_cpu_prefer_vector_width")
+"""The XLA flags that say what machine XLA:CPU compiles for, of its host's."""
 
 
 @functools.cache
@@ -104,23 +105,21 @@ def lane_environment():
 
 
 def arithmetic(cpuinfo: str | None = None) -> str:
-    """What one commit's float results depend on here: this host's `cpu_class`, and a digest of the
+    """The machine a test's float results are computed on here: this host's `cpu_class`, and a digest of the
     instruction sets its kernel offers for floats (on Arm all it lists), its first data cache's size, and
-    the settings a pytest given this environment computes under, as its conftest sets them before JAX
-    starts, so a flag the task was given is among them. Two machines of one model may differ in the first
-    two, which a virtual machine may mask: XLA:CPU then tunes one program for another CPU, and Eigen, whose
-    kernel and blocks follow them, sums one product in another order (GitHub's runners and the fleet's sum
-    320 products in three orders between them)."""
-    fields, lane = described(cpuinfo), lane_environment().configured(os.environ)
+    the machine XLA:CPU compiles for in a pytest given this environment (`_TARGET`), as its conftest sets it
+    before JAX starts. Two machines of one model may differ in the first two, which a virtual machine may
+    mask: XLA:CPU then tunes one program for another CPU, and Eigen, whose kernel and blocks follow them,
+    sums one product in another order (GitHub's runners and the fleet's sum 320 products in three orders
+    between them). What else its tests compute under is their rows' key's to hold and names no machine, so
+    two commits' runs on one machine name it alike whatever they set (2026-12-23: named by those settings
+    too, main's runs and a train's had no name in common, and no red between them could be settled)."""
+    fields, lane = described(cpuinfo), lane_environment()
     offered = [name for name in fields.get("flags", "").split() if _FLOATS.search(name)]
-    # As XLA reads them: two flags in any order, one flag's values in theirs, of which it takes the last or
-    # all in turn.
-    flags, xla_flags = collections.defaultdict(list), lane_environment().xla_flags
-    for name, span in xla_flags.spans(lane["XLA_FLAGS"]):
-        flags[name].append(xla_flags.value(name, span))
+    flags = lane.configured(os.environ)["XLA_FLAGS"]
     told = [*sorted({*offered, *fields.get("Features", "").split()}),
-            L1D.read_text() if L1D.is_file() else "", sorted(flags.items()),
-            lane.get("JAX_DEFAULT_MATMUL_PRECISION"), lane.get("DEW_WIDE_CPU_ARITHMETIC")]
+            L1D.read_text() if L1D.is_file() else "",
+            *(lane.xla_flags.flag(flags, name) for name in _TARGET)]
     return f"{cpu_class(cpuinfo)}-{hashlib.sha256(repr(told).encode()).hexdigest()[:8]}"
 
 
