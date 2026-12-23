@@ -642,8 +642,8 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     states, histories = ({leaf.shape for leaf in cache if leaf.ndim == ndim} for ndim in (4, 3))
     # The conv's taps `[width, taps]`, which a lone token's conv reads in a launch of its own beside its step.
     filters = {(width, held + 1) for _, held, width in histories}
-    # A stage's one launch reads the state, the conv's history and its taps together; a one-tap conv's holds no
-    # history, its tokens scaled first (`recurrence._one_tap`).
+    # A stage's one launch reads the state, the conv's history and its taps together; a one-tap conv's holds
+    # no history, its tokens scaled first (`recurrence._one_tap`).
     stage_reads = (states, histories, filters) if taps > 1 else (states,)
 
     def reading(calls, shapes) -> list:
