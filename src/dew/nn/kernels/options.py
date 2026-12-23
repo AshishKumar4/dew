@@ -1132,11 +1132,21 @@ class OuterProgram:
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         snapshot = refusals._snapshot()
         if (collected := _COLLECTED.get()) is not None:
+            from dew.nn.kernels.templates import compiling
+
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
-            kept = (_holding(self._kept.get(shapes, ()), snapshot)
-                    or self._kept_for(shapes, args, kwargs, snapshot))
+            try:
+                kept = (_holding(self._kept.get(shapes, ()), snapshot)
+                        or self._kept_for(shapes, args, kwargs, snapshot))
+            except compiling.Untuned as untuned:
+                if (deferred := compiling.deferred_picks()) is None:
+                    raise
+                # A choice no compile measured yet, which a compile reading the run's picks alone may not make
+                # (`compiling.picks_read`): the program compiles where it first runs, which measures it.
+                deferred.append(self.called)
+                return shapes_of(_visible_outputs(untuned.lowered))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
             return shapes_of(_visible_outputs(kept.executable))

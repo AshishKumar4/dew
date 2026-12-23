@@ -1042,19 +1042,17 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm validation over its shapes once a rung, beside training where it may; where it may not (a
-        pool's, a profiled or tuned run's), or with no shapes, the evaluation compiles where it first runs."""
+        """Warm validation over its shapes once a rung, beside training where it may, reading the autotuner's
+        picks the run's own compiles made and measuring none (`Evaluator.warmed`); where it may not (a pool's,
+        a profiled or tuned run's), or with no shapes, the evaluation compiles where it first runs."""
         if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
                 or (batches := run.validation_shapes) is None):
             return
-        from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile
 
-        devices = list(self.device_mesh.devices.flat)
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
-                      and not self.tune_kernels and not pgle_runs()
-                      and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
+                      and not self.tune_kernels and not pgle_runs() and self.profile is None)
         run.warmed = rung
         if not background:
             # A warm the loop would wait out, every process's beside a pool's or a profile's: each evaluation

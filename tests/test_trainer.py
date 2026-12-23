@@ -313,18 +313,37 @@ class FailingWarm(Regression):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
-def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations():
+def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations(monkeypatch):
     """A run whose validation warm beside training fails (`Evaluator.warmed`) ends no run: the failure is
     said where the run next waits for its evaluations, counted once to the tracker (`evaluation/failures`),
-    and every evaluation then compiles its programs itself and scores."""
-    tracker = RecordingTracker()
-    state = make_trainer(objective=FailingWarm(), tracker=tracker).fit(
-        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
-    assert int(state.step) == 6
-    failures = [scalars["evaluation/failures"] for _, scalars in tracker.scalars
-                if "evaluation/failures" in scalars]
-    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
+    and every evaluation then compiles its programs itself and scores. A warm reads the autotuner's picks
+    alone (`compiling.picks_read`), so it runs beside a run whose compiles tune (row 19705: it ran only where
+    the autotuner was off): a program holding a pick no compile measured yet (`Untuned`) is no failure, its
+    evaluation compiling it where it first runs."""
+    from dew.nn.kernels.templates import compiling
+
+    def scored_past(objective) -> tuple[list, list]:
+        tracker = RecordingTracker()
+        state = make_trainer(objective=objective, tracker=tracker).fit(
+            dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+        assert int(state.step) == 6
+        return ([scalars["evaluation/failures"] for _, scalars in tracker.scalars
+                 if "evaluation/failures" in scalars],
+                [step for step, scalars in tracker.scalars if "val/loss" in scalars])
+
+    failures, scored = scored_past(FailingWarm())
     assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
+    compiled, unmeasured = compiling.xla_compiled, []
+
+    def unmeasured_beside_steps(lowered, options, *args, **kwargs):
+        if compiling.deferred_picks() is not None:
+            unmeasured.append(lowered)
+            raise compiling.Untuned("a pick no device run has measured", lowered)
+        return compiled(lowered, options, *args, **kwargs)
+
+    monkeypatch.setattr(compiling, "xla_compiled", unmeasured_beside_steps)
+    failures, scored = scored_past(Regression())
+    assert unmeasured and not failures and {2, 4, 6} <= set(scored), (len(unmeasured), failures, scored)
 
 
 @pytest.mark.parametrize("cadence", [
