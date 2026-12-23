@@ -81,6 +81,18 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     with pytest.raises(ValueError):
         Pretrained.load(lacking, dtype="float32")
 
+    # A section stating no router change beside the router changes it holds is refused, not kept unused.
+    import json
+    import shutil
+
+    stale = tmp_path / "stale"
+    shutil.copytree(tmp_path / "release", stale)
+    config = json.loads((stale / "config.json").read_text())
+    config[loop_release.SECTION] = {**config[loop_release.SECTION], "router_deltas": False}
+    (stale / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        Pretrained.load(stale, dtype="float32")
+
 
 @pytest.mark.parametrize(("lost", "reads", "loop"), [
     ("loop.rule.step_gate", dataclasses.replace(READS, step_gate=True), {}),
@@ -101,3 +113,25 @@ def test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose(lo
     assert lost in loop_release.unstated(looped.model)
     with pytest.raises(ValueError):
         looped.export()
+
+
+def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path):
+    """A media wrapper whose language model loops by residual reads saves its loop under the language model's
+    prefix (`model.language_model.`); a load of the language model alone (`text_only`) reads it under the
+    text family's names, the loop and its own parameters as saved, every unexpected loop leaf refused."""
+    fixture = Path(__file__).parent / "fixtures" / "hf" / "qwen35-vision-tiny"
+    source = Pretrained.load(fixture, dtype="float32")
+    language = source.model.language_model
+    looped_language = language.clone(loop=Loop(3, step_norm=False, layers=(1, language.num_layers),
+                                               rule=dataclasses.replace(READS, adapter_rank=0)))
+    looped = source.with_model(source.model.clone(language_model=looped_language), key=3)
+    looped.save(tmp_path / "release")
+    saved = load_shards(tmp_path / "release")
+    assert loop_release.loop_tensors(saved, "model.language_model.")
+    text = Pretrained.load(tmp_path / "release", dtype="float32", text_only=True)
+    assert text.model.loop == looped_language.loop
+    want = flatten_dict(dict(looped.variables["params"]["language_model"]))
+    got = flatten_dict(dict(text.variables["params"]))
+    for path, leaf in want.items():
+        if loop_release.own(path):
+            np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf), err_msg=str(path))

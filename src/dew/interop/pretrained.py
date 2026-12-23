@@ -2355,7 +2355,7 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
     wrapper's language model's alone, under its text family's names, where that is taken alone."""
     config, route, language = routed.config, routed.route, routed.language
     # A residual-read loop's own tensors carried apart by their release names (`looped_translation`).
-    tensors, own = (tensors, {}) if routed.loop is None else loops.apart(tensors, stated)
+    tensors, own = (tensors, {}) if routed.loop is None else loops.apart(tensors, stated, config)
     if mamba2.is_mamba_ssm(stated):
         tensors = mamba2.tensors_from_mamba_ssm(tensors)
     tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)

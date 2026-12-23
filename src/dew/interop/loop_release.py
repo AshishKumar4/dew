@@ -33,7 +33,7 @@ from dew.batch import Variables
 from dew.collective import read_home
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, Unread
-from dew.interop.weights import checkpoint_dtype
+from dew.interop.weights import check_shapes, checkpoint_dtype
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
 from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder, prediction_depths
@@ -284,34 +284,39 @@ def loop_tensors(names, at: str) -> frozenset[str]:
     return frozenset(name for name in names if loop_name(name))
 
 
-def apart(tensors: Mapping[str, Stored], release: Mapping[str, object]
-          ) -> tuple[Mapping[str, Stored], Mapping[str, Stored]]:
+def apart(tensors: Mapping[str, Stored], release: Mapping[str, object],
+          read: Mapping[str, object] | None = None) -> tuple[Mapping[str, Stored], Mapping[str, Stored]]:
     """A release's `tensors` (its config `release`) but its loop's own (`loop_tensors`), which its decoder's
-    family reads none of, each read as it is read (`LazyTensors`), and the loop's own by their names."""
-    own = loop_tensors(tensors, prefix(release))
+    family reads none of, each read as it is read (`LazyTensors`), and the loop's own, named under the
+    decoder's prefix in a release of `read` (a wrapper's language model read alone: its text config's),
+    `release`'s own where None."""
+    at = prefix(release)
+    own = loop_tensors(tensors, at)
+    into = at if read is None else prefix(read)
     specs = {name: spec for name, spec in tensor_specs(tensors).items() if name not in own}
-    return LazyTensors(specs, tensors.__getitem__), {name: tensors[name] for name in own}
+    renamed = {into + name.removeprefix(at): tensors[name] for name in own}
+    return LazyTensors(specs, tensors.__getitem__), renamed
 
 
 def looped_translation(translated: _Translated, stated: Mapping[str, object], tensors: Mapping[str, Stored],
                        release: Mapping[str, object], param_dtype: str) -> _Translated:
     """A load's `translated` source, the decoder a residual-read loop repeats, running the loop its release
-    states (`loaded`), each of the loop's own leaves held at the shape the looped model draws it, refused by
-    path where the release holds it at another or none; its axes the looped model's own."""
+    states (`loaded`): the loop's own leaves it holds exactly those the looped model draws, each at its
+    shape, else refused naming every missing, unexpected and misshaped one (`check_shapes`), the base's
+    own unchecked again (a packed one's banks among them); its axes the draw's."""
+    from dew.nn.sharding import boxed_axes
+
     built = translated.built
     model, variables = loaded(built.model, built.variables, stated, tensors, release, param_dtype)
-    drawn = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, _drawn(model)))))
-    held = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, variables))))
-    wrong = sorted("/".join(path) for path, shape in drawn.items() if own(path) and held.get(path) != shape)
-    if wrong:
-        raise ValueError(f"the release's residual-read loop holds none of, or other shapes of, {wrong}")
-    return translated._replace(built=built._replace(model=model, variables=variables, axes=None))
-
-
-def _drawn(model: nn.Module) -> Variables:
-    """The shapes of `model`'s variables as a draw makes them, read off its init traced for shapes alone."""
     ids = np.zeros((1, 2 + prediction_depths(model)), np.int32)
-    return nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
+    boxed = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+    def loop_shapes(tree) -> dict[tuple[str, ...], tuple[int, ...]]:
+        flat = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, tree))))
+        return {path: shape for path, shape in flat.items() if own(path)}
+
+    check_shapes(loop_shapes(variables).items(), loop_shapes(nn.unbox(boxed)))
+    return translated._replace(built=built._replace(model=model, variables=variables, axes=boxed_axes(boxed)))
 
 
 def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],
