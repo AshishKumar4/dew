@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import pickle
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import pytest
+import rime
 from process_support import fresh
 
 from dew import _stated
@@ -108,7 +110,8 @@ def test_configs_priced_alike_are_all_kept() -> None:
 
 def test_a_device_reads_its_own_skus_calibration() -> None:
     """A device's name names its SKU, one whose clock is unpinned only where asked, an unknown one none; a
-    calibrated family's price moves off the physics and an uncalibrated one's is the physics."""
+    learnt family's price moves off the physics, every pinned price is no less than the launches' physics
+    bound, and a GPU without pinned facts is quoted at its analytic price."""
     assert facts.sku_for_device("NVIDIA B200", pinned_only=True) == "b200"
     assert facts.sku_for_device("NVIDIA B300 SXM6 AC", pinned_only=True) == "b300"
     assert facts.sku_for_device("NVIDIA H100 80GB HBM3", pinned_only=True) == "h100"
@@ -120,13 +123,28 @@ def test_a_device_reads_its_own_skus_calibration() -> None:
     )
     cal_b200 = facts.calibrated_seconds("NVIDIA B200", "gemm", [sample_launch], 1.0e-4)
     assert math.isfinite(cal_b200) and cal_b200 > 0.0 and cal_b200 != 1.0e-4
-    cal_b300 = facts.calibrated_seconds("NVIDIA B300 SXM6 AC", "attention", [sample_launch], 1.0e-4)
-    assert math.isfinite(cal_b300) and cal_b300 > 0.0 and cal_b300 != 1.0e-4
-    uncal_b300 = facts.calibrated_seconds(
-        "NVIDIA B300 SXM6 AC", "uncalibrated_family", [sample_launch], 1.0e-4
-    )
-    assert uncal_b300 == 1.0e-4
-    assert facts.calibrated_seconds("Tesla T4", "gemm", [sample_launch], 1.0e-4) == 1.0e-4
+    for device in ("NVIDIA B200", "NVIDIA B300 SXM6 AC", "NVIDIA H100 80GB HBM3"):
+        sku = facts.sku_for_device(device, pinned_only=True)
+        physics, _ = facts.extract_residual_features(sku, [sample_launch], rime_seconds=1.0e-9)
+        assert facts.calibrated_seconds(device, "attention", [sample_launch], 1.0e-9) >= physics
+    assert facts.calibrated_seconds("Tesla T4", "attention", [sample_launch], 1.0e-4) == 1.0e-4
+
+
+def test_a_silicon_probe_leaves_out_only_its_rate_out_of_range(caplog: pytest.LogCaptureFixture) -> None:
+    """A probed DRAM rate a thousandth of the part's is left out with a warning naming it, and the L2 and
+    tensor rates probed beside it, in range, still scale the profile."""
+    bounds = rime.facts_sku_bounds_summary("b300")
+    hz = bounds["clock_mhz"] * 1e6
+    with caplog.at_level(logging.WARNING, logger=facts.__name__):
+        profile = facts.validated_silicon_profile(
+            "NVIDIA B300 SXM6 AC",
+            dram_bytes_per_s=bounds["dram_bytes_per_cycle"] * hz / 1000,
+            l2_bytes_per_s=0.9 * bounds["l2_bytes_per_cycle"] * hz,
+            tensor16_flops_per_s=0.8 * 2 * bounds["tensor_macs_16_per_cycle"] * hz,
+        )
+    assert profile is not None and profile.dram_scale == 1.0
+    assert round(profile.l2_scale, 9) == 0.9 and round(profile.tensor_scale, 9) == 0.8
+    assert any("dram_bytes_per_s" in record.getMessage() for record in caplog.records)
 
 
 def test_a_launch_of_unstated_shared_memory_is_not_one_of_none() -> None:
