@@ -105,7 +105,7 @@ def cadence(value, option: str, kind: CadenceKind) -> int | str | AtSteps | date
             return steps
         if value.isdecimal():
             return int(value)
-        if timed and value[-1:] in ("s", "m", "h"):
+        if timed and value[:1].isdecimal() and value[-1:] in ("s", "m", "h"):
             return duration(value)
     forms = ("steps", *names, *(("updates:a,b", "steps:a,b") if listed else ()), "a share such as 5%",
              *(("a duration such as 30m",) if timed else ()))
