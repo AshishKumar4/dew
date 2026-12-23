@@ -630,6 +630,29 @@ def test_a_position_main_saved_resumes_as_it_was_read(saved):
     assert restored == stopped and stopped
 
 
+@pytest.mark.parametrize("read_as", ["per-share", "global"])
+def test_phases_an_earlier_dew_staged_are_refused_before_their_read_moves(read_as):
+    """A position of this Dew's plan version whose run an earlier Dew staged, which names no staging rule in
+    any position it has saved since (row 15638), is refused by that rule, never restored to fail at its first
+    batch, and the read it was given to reads on as it stood."""
+    from dew.data.plan import PlanChanged
+
+    stream = unaligned(read_as, 1).train(DataPartition())
+    expected = [_ids(batch) for batch in itertools.islice(unaligned(read_as, 1).train(DataPartition()), 3)]
+    assert _ids(next(stream)) == expected[0]
+    held = json.loads(stream.get_state())
+    if read_as == "global":
+        held[_position.ENVELOPE]["stages"] = None
+    else:
+        del held[_position.STEP_PHASES]["stages"]
+    assert _ids(next(stream)) == expected[1]
+    with contextlib.closing(stream):
+        with pytest.raises(PlanChanged) as refused:
+            stream.set_state(json.dumps(held).encode())
+        assert refused.value.differs == ("stages",)
+        assert _ids(next(stream)) == expected[2]
+
+
 def test_phases_an_earlier_plan_version_saved_are_refused_by_that_version():
     """A position past the first of two phases on their own streams, saved under the plan version before this
     Dew's, is refused by its version, which names the ways the run goes on, not as phases read otherwise,

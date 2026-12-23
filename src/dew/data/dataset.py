@@ -1601,6 +1601,15 @@ def phase_at(ends: Sequence[int | None], at: int) -> int:
     return next((index for index, end in enumerate(ends) if end is None or at < end), len(ends))
 
 
+def _left_behind(saved: bytes | None) -> _position.Global | None:
+    """The place `saved` states, the position a restart leaves behind; None where there is none, or where it
+    is of another plan version and holds less than this Dew reads (`_position.decode`)."""
+    try:
+        return None if saved is None else _position.decode(saved)
+    except _position.PlanChanged:
+        return None
+
+
 class PhasedStream(Cursored):
     """Reads one global order per phase (`GlobalReader`), switching at step or committed-token boundaries.
 
@@ -1798,6 +1807,8 @@ class PhasedStream(Cursored):
 
     def set_state(self, state: bytes) -> None:
         from dew.data.balance import saved_phase_dealings
+        from dew.data.plan import staged_by
+
         saved = _position.read(state)
         unread = bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
         ends, shifts = self._restored_ends(saved), saved.shifted
@@ -1811,6 +1822,7 @@ class PhasedStream(Cursored):
 
         try:
             self._compared(saved, ends, shifts, stream)
+            staged_by(saved.stages)
         except BaseException:
             for reader in staged.values():
                 reader.close()
@@ -1914,7 +1926,7 @@ class PhasedStream(Cursored):
                 if not steps:
                     break
             return self.placed(records, saved)
-        place = None if saved is None else _position.decode(saved)
+        place = _left_behind(saved)
         if place is None:
             return self.get_state()
         phase, records = min(len(place.completed), len(self._ends)), place.records
@@ -1967,7 +1979,7 @@ class PhasedStream(Cursored):
         start; each phase before it past the shift an earlier restart opened it past, as the run's position
         `saved` states it, else as this run holds it, so each later phase continues what it trained."""
         phase = phase_at(self._ends, records)
-        place = None if saved is None else _position.decode(saved)
+        place = _left_behind(saved)
         held = self._shifts if place is None else place.shifted
         shifts = tuple(held.get(index, 0) for index in range(phase))
         opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
@@ -2268,7 +2280,7 @@ class StepPhases(Forwarding):
         return self.get_state()
 
     def set_state(self, state: bytes) -> None:
-        from dew.data.plan import read_by, saved_identity
+        from dew.data.plan import read_by, saved_identity, staged_by
 
         saved = record(record(json.loads(state), "saved phases' position").get(_position.STEP_PHASES),
                        "saved phases' position")
@@ -2278,6 +2290,7 @@ class StepPhases(Forwarding):
         own_plan = None if own is None else _position.saved_plan(own)
         if own_plan is not None:  # Its version first, which its phases' identities are written under.
             read_by(own_plan.get("version"))
+        staged_by(saved.get("stages"))
         identities = [saved_identity(held) for held in place.identities]
         held = self._held_ends(ends, steps, tokens)
         matched = (None if phase >= len(self._make) or ends != held[:phase]

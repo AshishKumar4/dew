@@ -24,7 +24,7 @@ import numpy as np
 from dew import _checkout, _sources
 from dew._canonical import Graph, canonical, parts
 from dew._hashing import array_header
-from dew._position import PER_SHARE, PlanChanged, unplaced
+from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
 from dew._records import (
     ADDED,
     JSON,
@@ -1102,6 +1102,17 @@ def read_by(version: object) -> int:
         raise PlanChanged(("version",), f"this Dew reads data plans by version {PLAN_VERSION}, not "
                                         f"{version!r}: {_RESUMED}")
     return PLAN_VERSION
+
+
+def staged_by(rule: object) -> None:
+    """Refuse a position of a run an earlier Dew staged, which names no rule its phases were staged by, or
+    another than this Dew's (`dew._position.STAGES`), in every position it has saved since, whatever its plan
+    version: that Dew began a stage only at a phase of other batch or device steps (row 15638), so the run
+    neither steps nor pools its updates here as it did."""
+    if rule != STAGES:
+        raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only where "
+                                       "their batch or device steps changed, and this Dew begins one at every "
+                                       f"phase: {_RESUMED}")
 
 
 def streams_parquet(source: JSON) -> bool:
