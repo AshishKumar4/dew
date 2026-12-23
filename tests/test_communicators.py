@@ -412,3 +412,77 @@ def a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_commun
     (requests, hits), read = ran()
     assert len(written) == 1 and read == written
     assert requests and hits == requests
+
+
+EVALUATED = {"two nodes' data, fsdp within each": {"fsdp": 8}, "fsdp across both nodes": {"fsdp": 16},
+             "experts apart": {"fsdp": 4, "expert": 2}, "tensor pairs": {"fsdp": 4, "tensor": 2},
+             "sequence pairs": {"fsdp": 4, "sequence": 2}}
+"""The meshes over two nodes of eight H100s a run's evaluation is compiled on beside its training step
+(`test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not`): their axes, the data axis the
+rest; with experts, the decoder's feed-forward a mixture."""
+
+
+@pytest.mark.parametrize("mesh", list(EVALUATED))
+def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh):
+    """A run's evaluation, its scoring and loss programs and the gather of what they return and of its batch
+    to the host (`dew.collective.collective_host`), as XLA's GPU compiler compiles them for two nodes of
+    eight GPUs, makes no communicator its training step does not (`communicators.collectives_of`): its first
+    collective, hours into a run, brings up no NCCL connection across the nodes for XLA's first-run
+    rendezvous to wait out (row 16109)."""
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec
+    from model_support import memory_limited_to
+    from token_support import token_rows
+
+    from dew.collective import _identity
+    from dew.data.dataset import Loader, replayed
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.options import collecting, program
+    from dew.nn.kernels.templates import refusals
+    from dew.objectives.lm import LMObjective, Perplexity
+    from dew.training import MeshSpec, Trainer, ahead
+    from dew.training.distributed import under_numerics
+
+    axes = EVALUATED[mesh]
+    rows = token_rows(256, 16, 33)
+    data = Loader(replayed(lambda partition: iter([rows] * 4)), replayed(lambda partition: iter([rows])),
+                  batch=16, records=None)
+    model = CausalTransformer(vocab_size=256, num_layers=2, emb_features=64, num_heads=2, head_dim=32,
+                              mlp_features=128, max_seq_len=32,
+                              mixture=Mixture(experts=4, top_k=2) if "expert" in axes else None)
+    devices = generation.compile_only_gpus("sm90", 16, memory_limited_to(2**36))
+    trainer = Trainer(LMObjective(model, 32), optax.adamw(1e-3), key=0, mesh=MeshSpec(**axes).build(devices))
+    with (under_numerics(trainer.numerics), ahead.stepping_whole(), generation.assumed("sm90", portable=True),
+          refusals.certifying(devices[0])):
+        plan = trainer._fit_plan(data, steps=2, eval_every=1, log_every=1, metrics=[Perplexity()])
+        trainer._reading(data, steps=2)
+        start = trainer._started()
+        batch = ahead.step_batch(trainer, rows)
+        planned = trainer._compiled_plan(start.abstract, batch, None, placed=start.placed_variables)
+        trained = ahead.started(trainer, start, planned, None)
+        scoring = ahead.started(trainer, start, planned, plan)
+        evaluated = [compiled for digest, (compiled, _) in scoring.items() if digest not in trained]
+        # What each scoring program returns, and the batch, sharded over the mesh: gathered whole to every
+        # host by one replicating program each (`dew.collective._gathered`).
+        for returned in [*(compiled.out_info for compiled in evaluated), batch]:
+            sharded = [leaf for leaf in jax.tree.leaves(returned)
+                       if isinstance(leaf.sharding, NamedSharding) and leaf.sharding.spec != PartitionSpec()]
+            if sharded:
+                whole = NamedSharding(sharded[0].sharding.mesh, PartitionSpec())
+                with collecting() as collected:
+                    program(_identity, out_shardings=(whole,) * len(sharded))(*(
+                        jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
+                        for leaf in sharded))
+                evaluated += collected.values()
+
+    def made(compiled) -> Collectives:
+        placed = next(leaf for leaf in jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
+                      if isinstance(leaf, NamedSharding))
+        return communicators.collectives_of(compiled, tuple(device.id for device in placed.mesh.devices.flat))
+
+    held = made(planned.executable)
+    assert evaluated and held.groups
+    added = [(compiled.as_text().split("\n", 1)[0], made(compiled).beyond(held)) for compiled in evaluated]
+    assert all(beyond == Collectives() for _, beyond in added), added
