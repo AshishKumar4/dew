@@ -196,15 +196,17 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
             np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
 
 
-@pytest.mark.parametrize('spelling', ['model.llm.', 'llm.'], ids=['prefixed', 'unprefixed'])
-def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spelling):
+@pytest.mark.parametrize('spellings', [('model.llm.',), ('llm.',), ('model.llm.', 'llm.')],
+                         ids=['prefixed', 'unprefixed', 'both'])
+def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spellings):
     """Inkling 2's NVFP4 expert banks loaded packed (`packed_weights=True`, `codecs._inkling2_as_nvfp4`),
     no float32 decode of their bytes: the fused `w13_weight` bound to its two kernels along strided output
     columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
     holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
     release exported byte for byte; its logits the dense load's against float64 truth; scales of other
-    blocks than its codes refused. A release spelling its decoder `llm.*` (the wrapper reads both) loads and
-    exports packed alike under its own names."""
+    blocks than its codes refused. A release spelling its decoder `llm.*` (the wrapper reads both), or
+    storing both spellings together, loads and exports packed alike under its own names, each bank bound
+    once."""
     import ml_dtypes
     from flax.traverse_util import flatten_dict
 
@@ -214,14 +216,15 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
     from dew.quantization import QUANTIZATION, packed_values
 
     directory = FIXTURES / 'inkling2-tiny-nvfp4'
-    if spelling != 'model.llm.':
+    if spellings != ('model.llm.',):
         from safetensors.numpy import save_file
 
         respelled = tmp_path / 'inkling2-tiny-nvfp4'
         respelled.mkdir()
         (respelled / 'config.json').write_text((directory / 'config.json').read_text())
-        save_file({spelling + name.removeprefix('model.llm.') if name.startswith('model.llm.') else name:
-                   np.asarray(tensor) for name, tensor in load_shards(directory).items()},
+        save_file({spelled: np.asarray(tensor) for name, tensor in load_shards(directory).items()
+                   for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
+                                   if name.startswith('model.llm.') else [name])},
                   str(respelled / 'model.safetensors'))
         directory = respelled
     abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
@@ -234,7 +237,12 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
         return {path: leaf for path, leaf in flat.items() if isinstance(leaf, formats.NvFp4)}
 
     held, shapes = banks(packed), banks(abstract)
-    assert held and set(shapes) == set(held)
+    # Each bank bound once, however many spellings store it: the interleaved `w13_weight` as its two
+    # kernels, `w2_weight` as one.
+    nvfp4 = [name.removesuffix('_amax') for name in load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+             if name.endswith('_weight_amax')]
+    assert len(held) == sum(2 if name.endswith('w13_weight') else 1 for name in nvfp4) > 0
+    assert set(shapes) == set(held)
     assert not set(held) & set(flatten_dict(dict(packed.variables['params'])))
     dense_params = flatten_dict(dict(dense.variables['params']))
     for path, bank in held.items():
