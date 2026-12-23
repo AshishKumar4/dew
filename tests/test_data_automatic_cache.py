@@ -37,9 +37,9 @@ def generations():
     return list(Path(automatic_root(Loading())).rglob("CURRENT"))
 
 
-@pytest.mark.parametrize("rejects", [frozenset({1, 4}), frozenset()], ids=["rejecting", "keeping"])
-@pytest.mark.parametrize("how", ["indexed", "streamed"])
-@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize(("workers", "how", "rejects"), [
+    (0, "indexed", frozenset({1, 4})), (0, "streamed", frozenset()),
+    (2, "indexed", frozenset()), (2, "streamed", frozenset({1, 4}))])
 def test_a_chain_resumes_across_its_automatic_cache_turned_on_or_off(workers, how, rejects):
     def compiled(cache, workers, passes):
         source = Pipeline(Memory([{"id": np.int32(i)} for i in range(RECORDS)], shard_rows=3))

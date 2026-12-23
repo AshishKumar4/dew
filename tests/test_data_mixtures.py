@@ -676,8 +676,9 @@ def test_a_streamed_token_mix_weighs_the_rows_it_hands_on():
     with positioned(data.train) as resumed, pytest.raises(_position.PlanChanged):
         resumed.set_state(json.dumps(order).encode())
     shuffled = mix([members[0].shuffle(5, window=2), members[1]], by="tokens").filter(_positive_id)
-    for rank in range(2):
-        assert starved(chain.batch(2), rank, 2, shuffled.batch(2), access="memory") == (rank == 0)
+    # Each order of a share's rows agrees whether it can supply a batch.
+    reads = ((order.batch(2), rank, 2, 0, "memory") for rank in range(2) for order in (chain, shuffled))
+    assert list(starved(*reads)) == [True, True, False, False]
 
 
 @READS
