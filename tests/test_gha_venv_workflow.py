@@ -1,6 +1,8 @@
 """GitHub Actions prebuilt Python venv cache tests (`.github/workflows/train-gha.yml`): cold miss,
 exact same-root editable refresh, relocated-workspace rebuild, and mixed hit/miss shard behavior."""
 
+import base64
+import gzip
 import json
 import os
 import shutil
@@ -163,13 +165,83 @@ def test_an_environment_mounted_from_its_image_is_the_one_it_was_made_of(tmp_pat
     assert held() == {}
 
 
+def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_none(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    """Runners take a train's bundles by the steps of .github/actions/bundle, each its own and then the
+    others', until none is left that ends in time: so one that starts early takes several and one that
+    starts late none; no two run one; and a taking that fails though no runner has the bundle is said and
+    left for the next. GitHub's artifacts are files here, one of a name, which a listing that fails hides
+    without a bundle lost or run twice, and which only a runner that is to run another's asks for."""
+    shard_task, clock = load("shard_task", "tools/armada"), [0.0]
+    artifacts, listing, requests = tmp_path / "artifacts", tmp_path / "listing", tmp_path / "requests"
+    artifacts.mkdir()
+    given = {"mainline": "", "ends": 1000, "runners": 3, "shards": [
+        {"id": number, "seconds": seconds, "tasks": [{"idx": number, "python": "3.12"}]}
+        for number, seconds in enumerate((400, 400, 300, 200, 200, 100))]}
+    (tmp_path / "gh").write_text(
+        f'#!/bin/sh\necho >> "{requests}"\n[ -e "{listing}" ] || exit 1\nls "{artifacts}"\n')
+    (tmp_path / "gh").chmod(0o755)
+    payload = base64.b64encode(gzip.compress(json.dumps(given).encode())).decode()
+    for name, value in (("PATH", f"{tmp_path}:{os.environ['PATH']}"), ("GITHUB_REPOSITORY", "o/dew"),
+                        ("RUNNER_TEMP", str(tmp_path)), ("GITHUB_RUN_ID", "1"),
+                        ("INPUT_SHARDS_JSON", payload)):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(shard_task.time, "time", lambda: clock[0])
+    ran: dict[int, int] = {}
+
+    def step(runner: int, now: float, *, broken: bool = False) -> str:
+        """What one use of the action does at `now`: its bundle, or what it says."""
+        clock[0] = now
+        temp = tmp_path / str(runner)
+        temp.mkdir(exist_ok=True)
+        monkeypatch.setenv("RUNNER_TEMP", str(temp))
+        shard_task.main(["pick", str(runner), "taken-n-"])
+        if not (number := capfd.readouterr().out.strip().removeprefix("bundle=")):
+            return "none"
+        taken = artifacts / f"taken-n-{number}"
+        if broken or taken.exists():
+            shard_task.main(["refused", "taken-n-", number])
+            return capfd.readouterr().out
+        taken.touch()
+        assert int(number) not in ran
+        ran[int(number)] = runner
+        return number
+
+    shard_task.main(["pythons"])
+    assert capfd.readouterr().out == "3.12\n"
+    assert [step(0, 100), step(1, 110), step(0, 500), step(1, 510)] == ["0", "1", "3", "4"]
+    assert not requests.exists()
+    # Its own done, a runner takes one of a runner yet to start, unlisted; which then is refused it.
+    assert step(0, 690) == "2"
+    assert step(2, 695).startswith("::warning::taken-n-2 failed, and GitHub does not say")
+    listing.touch()
+    assert step(1, 700, broken=True).startswith("::warning::taken-n-5 failed, and no runner has it")
+    assert step(0, 705) == "5" and step(2, 710) == "taken-n-5: another runner has it\n"
+    assert step(0, 720) == step(1, 720) == step(2, 720) == "none"
+    assert ran == {0: 0, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0} and step(0, 0) == "none"
+
+
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
-    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those each
-    shard added and its algebra's derivations, not a host's own readings nor a program a killed test left cut
-    short; past their size they lose first what no shard has read or written for longest: a program an older
-    train compiled and this one read outlives a later one nobody read."""
+    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
+    each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
+    not a red one's between them, a host's own readings nor a program a killed test left cut short; past
+    their size they lose first what no shard has read or written for longest: a program an older train
+    compiled and this one read outlives a later one nobody read."""
     compiled = load("compiled", "tools/armada")
-    kept, day = tmp_path / "kept", 86_400 * 10**9
+    kept, day = tmp_path / ".cache/dew-programs", 86_400 * 10**9
+    program = bytes(range(256))
+    as_jax_writes = zstandard.compress(program)
+    leaving = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
+    keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
+    red = {"red_cache": as_jax_writes}
+    [packing] = [step["run"] for step in leaving if step.get("id") == "pack"]
+    [uploaded] = [step["with"]["path"] for step in leaving if step.get("with", {}).get("overwrite")]
+    [joining] = [step["run"] for step in keeping["steps"] if " join " in step.get("run", "")]
+
+    def ran(script: str, home: Path, **given: str) -> None:
+        subprocess.run(["bash", "-euc", script], check=True, cwd=ROOT if script is joining else home, env={
+            **os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "HOME": str(home),
+            "RUNNER_TEMP": str(home), **given})
 
     def written(root: Path, **files: bytes) -> None:
         for name, content in files.items():
@@ -181,29 +253,29 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         minor = kept / "python3.12"
         return {path.relative_to(minor).as_posix() for path in minor.rglob("*") if path.is_file()}
 
-    program = bytes(range(256))
-    as_jax_writes = zstandard.compress(program)
     written(kept, read_cache=program, unread_cache=program)
     for age, name in enumerate(("read", "unread"), 1):
         os.utime(kept / f"python3.12/{name}-cache", ns=(age * day, age * day))
-    archives = []
-    for number, added in enumerate(({"first_cache": as_jax_writes, "dew_links__host": b"host"},
-                                    {"second_cache": as_jax_writes, "dew_derived__form": b"form",
-                                     "killed_cache": as_jax_writes[:-8]})):
-        shard, work = tmp_path / f"shard-{number}", tmp_path / f"work-{number}"
-        work.mkdir()
+    for number, added in enumerate((({"first_cache": as_jax_writes}, {"dew_links__host": b"host"}),
+                                    ({"second_cache": as_jax_writes}, {"dew_derived__form": b"form",
+                                                                       "killed_cache": as_jax_writes[:-8]}))):
+        work = tmp_path / f"work-{number}"
+        shard = work / ".cache/dew/xla"
+        laid(work, {".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
+                    "workflow-tools/compiled.py": (ROOT / "tools/armada/compiled.py").read_text()})
+        (work / ".venv/bin/python").chmod(0o755)
         compiled.lay(kept, shard, work / "held.json")
-        written(shard, **added)
         read = shard / "python3.12/read-cache"
         assert zstandard.decompress(read.read_bytes()) == program
         os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
-        for code in (1, 0):  # A red task's shard leaves nothing.
-            laid(work, {"verdicts/shard.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
-            compiled.pack(shard, work / "held.json", work / "compiled.tar", work / "verdicts")
-            assert (work / "compiled.tar").exists() is (code == 0)
-        archives.append(work / "compiled.tar")
+        for bundle, (code, programs) in enumerate(((0, added[0]), (1, red), (0, added[1]))):
+            written(shard, **programs)
+            laid(work, {f"bundle-{bundle}/task.json": json.dumps({"3": {"exit": 0}, "4": {"exit": code}})})
+            ran(packing, work, BUNDLE=str(bundle))
+        (tmp_path / f"left/{number}").mkdir(parents=True)
+        shutil.copy(uploaded.replace("${{ runner.temp }}", str(work)), tmp_path / f"left/{number}")
     whole = 4 * len(program) + len(b"form")
-    assert compiled.join(kept, archives, whole) == whole
+    ran(joining, tmp_path, KEPT_BYTES=str(whole))
     assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
     assert (kept / "python3.12/first-cache").read_bytes() == program
     assert compiled.join(kept, [], whole - 1) == whole - len(program)
