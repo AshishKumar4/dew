@@ -148,17 +148,22 @@ def _recurrence_decomp(*operands: jax.Array, stage: str, decay: str, delta_rule:
     if stage == "intra_chunk_solve":
         # Each chunk's `(I + A)^-1`, `A` strictly lower `A[r, c] = beta_r sum_d K[r, d] K[c, d] 2^(g[r, d] -
         # g[c, d])` (rime-ptx `recurrence/mod.rs`'s solve, fla's `solve_tril`), in at least fp32.
+        # A key dimension's decay inside the keys' sum, its relative exponent each pair's; a head's (or
+        # none) a factor of each pair's whole product, taken after it.
         work = jnp.promote_types(op0.dtype, jnp.float32)
         keys = _chunks(op0, nchunks, work)
-        decays = (jnp.zeros((*keys.shape[:3], 1), work) if decay == "none"
-                  else g.astype(work)[..., None] if decay == "per_head" else g.astype(work))
-        gram = jnp.sum(keys[:, :, :, None, :] * keys[:, :, None, :, :] * _causal_decays(decays, strict=True),
-                       axis=-1)
+        if decay == "per_key_dim":
+            gram = jnp.sum(keys[:, :, :, None, :] * keys[:, :, None, :, :]
+                           * _causal_decays(g.astype(work), strict=True), axis=-1)
+        else:
+            decays = (jnp.zeros((*keys.shape[:3], 1), work) if decay == "none"
+                      else g.astype(work)[..., None])
+            gram = jnp.einsum("bctk,bcsk->bcts", keys, keys) * _causal_decays(decays, strict=True)[..., 0]
         if delta_rule:  # Each row's write gate, `[BH, NC, C]`.
             gram = gram * operands[3].astype(work)[..., None]
-        eye = jnp.eye(chunk_size, dtype=work)
-        return jax.scipy.linalg.solve_triangular(eye + gram, jnp.broadcast_to(eye, gram.shape), lower=True,
-                                                 unit_diagonal=True)
+        # The unit-diagonal solve reads the strictly lower `A` alone, the diagonal ones its own.
+        eye = jnp.broadcast_to(jnp.eye(chunk_size, dtype=work), gram.shape)
+        return jax.scipy.linalg.solve_triangular(gram, eye, lower=True, unit_diagonal=True)
     if stage == "inter_chunk_state":
         vc = op1.astype(jnp.float32).reshape(bh, nchunks, chunk_size, bv)
         if decay == "per_head":
