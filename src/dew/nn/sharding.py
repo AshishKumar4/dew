@@ -649,14 +649,16 @@ def device_copies(x: jax.Array) -> jax.Array:
 
 
 def over_replicas(fn: Callable[..., jax.Array], *tables) -> jax.Array | Replicas:
-    """`fn(*tables)`, where any of `tables` is held as copies (`Replicas`, all of them then): `fn` of each
-    device's copies (its stack's leading axis, `jax.vmap`) beside `fn` of the tables whole, so a table derived
-    from a loop's replicated parameters (a read's stacked queries, its padded bias, its keys' slots) is held
-    as copies alike."""
-    if not any(map(_replicas, tables)):
+    """`fn(*tables)`, where any of `tables` is held as copies (`Replicas`): `fn` of each device's copies
+    (their stacks' leading axis, `jax.vmap`, a table held whole read alike by each) beside `fn` of the tables
+    whole, so a table derived from a loop's replicated parameters (a read's stacked queries, its padded
+    bias, its keys' slots) is held as copies alike."""
+    held = tuple(map(_replicas, tables))
+    if not any(held):
         return fn(*tables)
-    assert all(map(_replicas, tables)), "a table derived from copies derives from copies alone"
-    return Replicas(jax.vmap(fn)(*(table.stack for table in tables)), fn(*(table.whole for table in tables)))
+    copies = jax.vmap(fn, in_axes=tuple(0 if each else None for each in held))(
+        *(table.stack if each else table for table, each in zip(tables, held, strict=True)))
+    return Replicas(copies, fn(*whole_tables(tables)))
 
 
 def held_as_copies(tree) -> bool:
