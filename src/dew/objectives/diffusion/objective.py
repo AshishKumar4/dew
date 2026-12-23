@@ -46,6 +46,7 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.autoencoders.kl import posterior_latent
 from dew.nn.flops import ConditionWork, MissingFlopsCount
 from dew.nn.inputs import DenoisingCondition
+from dew.nn.kernels.options import collected
 from dew.nn.mp import Uncertainty
 from dew.nn.programs import on_host
 from dew.nn.protocols import (
@@ -1089,6 +1090,9 @@ class DiffusionObjective(Objective[Ratio]):
         None.
         """
         drawn = self._draw(params, batch, step, VALIDATION_SAMPLES)
+        if collected():
+            # Its programs compiled ahead of the evaluation that draws it (`collecting`), nothing drawn.
+            return None
         hosted = collective_host(drawn, phase="diffusion preview", held_by="first")
         if hosted is None:
             return None

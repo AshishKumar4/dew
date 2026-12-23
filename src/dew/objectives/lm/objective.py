@@ -89,6 +89,7 @@ from dew.nn.cross_attention import crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, pad_token_rows, rotate_rows
 from dew.nn.inspection import INDEXER_COLLECTION, current_positions, watched_positions
+from dew.nn.kernels.options import collected
 from dew.nn.mla import INDEXER
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
@@ -601,15 +602,16 @@ def prefixed_fields(fields: Mapping[str, jax.Array | np.ndarray | Coordinates], 
 
 
 def text_preview[S](phase: str, setup: Callable[[], S | None],
-                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None]],
+                     generate: Callable[[S], tuple[ArrayLike, ArrayLike | None, ArrayLike | None] | None],
                      decode: Callable[[list[int]], str] | None) -> TextSamples | None:
     """A text preview, on every process: agree on `setup`, generate from what
     it returns the rows, which of their slots are real (None for all), and the
     ids of the prompt they continue (None for none), gather them to process
     zero's host (`collective_host`, held by the first), and decode each row's
     real ids into `TextSamples` there. The other processes return None, as
-    every process does when `setup` returns None, which draws no preview.
-    Without `decode`, the artifact holds the ids alone."""
+    every process does when `setup` returns None, which draws no preview, or
+    `generate` (its programs compiled ahead, `options.collected`). Without
+    `decode`, the artifact holds the ids alone."""
     prepared = agreed(f"{phase} setup", setup)
     drawn = agreed(f"{phase} generation", lambda: None if prepared is None else generate(prepared))
     drawn = collective_host(drawn, phase=phase, held_by="first")
@@ -1039,11 +1041,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 return (3.0 if training else 1.0) * model.selected_logits_flops(lengths, columns)
         return (self._head_training_flops(model, lengths) if training
                 else self._head_forward_flops(model, lengths))
-
-    @staticmethod
-    def _trunk_training_flops(model: CountedLogits, lengths: np.ndarray) -> float:
-        return (model.training_flops(lengths)
-                if isinstance(model, CountedLogitsTraining) else 3.0 * counted_flops(model, lengths))
 
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
@@ -1674,9 +1671,12 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens
 
         def generate(prepared: tuple[TextGeneration, ModelInputs, int]
-                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
             policy, prompt, max_new_tokens = prepared
-            tokens = np.asarray(policy(prompt, max_new_tokens, key=step.key).host().tokens)
+            generated = policy(prompt, max_new_tokens, key=step.key)
+            if collected():  # its programs compiled ahead of the evaluation that draws it, nothing drawn
+                return None
+            tokens = np.asarray(generated.host().tokens)
             ids = np.asarray(prompt.tokens)
             asked = real_slots(prompt.token_fields, ids.shape, xp=np)
             # The prompt's padding is no text; every drawn column is shown, as it was drawn.
