@@ -399,29 +399,48 @@ def mode_reads(args) -> dict:
             "sum": float(compiled(jnp.zeros(()), jnp.zeros(()), placed))}
 
 
+POOL_PLACED_ROWS = {
+    "the bank's mesh": ("every", "every"), "its devices reversed": ("every", "reversed"),
+    "its devices, another shape": ("every", "rows of four"),
+    "other devices, one shape": ("first a host", "second a host"),
+    "two a host onto four a host": ("two a host", "every"),
+    "four a host onto two a host": ("every", "last two"),
+    "two a host onto the other host's": ("two a host", "the other host's last two")}
+"""Where a pool's fit placed a frozen model's rows and where the bank a start holds them in lies, by the
+meshes `mode_placed_bank` names over two processes of four devices each: on one mesh, on the same devices in
+another order or shape, on other devices of one shape, and of others (the new fit's four a host reading the
+old fit's two, the reverse, and rows whose region another host holds)."""
+
+
 def mode_placed_bank(args) -> dict:
     """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
-    stacked into the bank a run's start holds them in (`execution.host_bank`): every process's shards of the
-    bank its layers' rows, in order, at the bank's placement, on the bank's own mesh where they lie (row
-    19755), and from a mesh of other devices, each process's first device's rows into a bank on its second
-    (a teacher trained on one device seeding a fit on another), moved through the one placement every array
-    takes (row 19761)."""
+    stacked into the bank a run's start holds them in (`execution.host_bank`), wherever the two lie
+    (`POOL_PLACED_ROWS`): every process's shards of the bank its layers' rows, in order, at the bank's
+    placement (rows 19755, 19761, 19766)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.training.execution import host_bank
 
-    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
-    whole = np.stack(layers)
-    every = MeshSpec(fsdp=jax.device_count()).build()
     held = [[device for device in jax.devices() if device.process_index == index]
             for index in range(jax.process_count())]
-    first, second = (Mesh(np.asarray([devices[at] for devices in held]), ("fsdp",)) for at in (0, 1))
+    every = [device for devices in held for device in devices]
+    meshes = {
+        "every": Mesh(np.asarray(every), ("fsdp",)), "reversed": Mesh(np.asarray(every[::-1]), ("fsdp",)),
+        "rows of four": Mesh(np.asarray(every).reshape(4, -1), ("fsdp", "r")),
+        "first a host": Mesh(np.asarray([devices[0] for devices in held]), ("fsdp",)),
+        "second a host": Mesh(np.asarray([devices[1] for devices in held]), ("fsdp",)),
+        "two a host": Mesh(np.asarray([device for devices in held for device in devices[:2]]), ("fsdp",)),
+        "last two": Mesh(np.asarray([device for devices in held for device in devices[2:]]), ("fsdp",)),
+        "the other host's last two": Mesh(np.asarray([device for devices in held[::-1]
+                                                      for device in devices[2:]]), ("fsdp",))}
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    whole = np.stack(layers)
     report = {}
-    for name, rows_on, bank_on in (("same", every, every), ("moved", first, second)):
-        placed = NamedSharding(rows_on, PartitionSpec("fsdp"))
+    for name, (rows_on, bank_on) in POOL_PLACED_ROWS.items():
+        placed = NamedSharding(meshes[rows_on], PartitionSpec("fsdp"))
         rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
                 for layer in layers]
-        target = NamedSharding(bank_on, PartitionSpec(None, "fsdp"))
+        target = NamedSharding(meshes[bank_on], PartitionSpec(None, "fsdp"))
         stacked: set[int] = set()
         bank = host_bank(rows, target, stacked)
         report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,

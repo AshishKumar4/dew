@@ -227,21 +227,31 @@ def as_rows(store, run: str, *paths):
             LAYER_ROWS: {run: {"params": rows}}}
 
 
+PLACED_ROWS = {
+    "the bank's mesh": ((0, 1), (0, 1)), "another device": ((0,), (1,)),
+    "its devices reversed": ((1, 0), (0, 1)), "its devices, another shape": ((0, 1), ((0, 1),)),
+    "a split onto one device": ((0, 1), (1,)), "one device onto a split": ((1,), (0, 1))}
+"""Where a run placed a frozen model's rows and where the bank a start holds them in lies, by the devices'
+places (`test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them`): a mesh's
+devices, or its rows of devices for a two-axis mesh; a pool's, two processes', in
+`multiprocess_worker.mode_placed_bank`."""
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("rows_on", "bank_on"),
-                         [((0, 1), (0, 1)), ((0,), (1,)), ((1, 0), (0, 1)), ((0, 1), (1,))],
-                         ids=["the bank's mesh", "another device", "its devices reversed", "split onto one"])
-def test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them(rows_on, bank_on):
+@pytest.mark.parametrize("placed", list(PLACED_ROWS))
+def test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them(placed):
     """A frozen model's layers a run placed stack into the bank a start holds them in (`execution.host_bank`),
-    at the bank's placement with its rows' values: on the bank's own mesh where they lie, and from another
-    mesh (a teacher trained on one device seeding a fit on another, its devices in another order, a split
-    onto one device) through the one placement every array takes (row 19761: one program over two meshes,
-    which JAX refuses)."""
+    at the bank's placement with its rows' values, wherever the two lie (`PLACED_ROWS`): on the bank's own
+    mesh where they lie, and from another mesh, of other devices or its own in another order or shape,
+    through the one placement every array takes (rows 19761, 19766)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     def mesh(at):
+        if isinstance(at[0], tuple):
+            return Mesh(np.asarray([[jax.devices()[index] for index in row] for row in at]), ("r", "fsdp"))
         return Mesh(np.asarray([jax.devices()[index] for index in at]), ("fsdp",))
 
+    rows_on, bank_on = PLACED_ROWS[placed]
     layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
     rows = [jax.device_put(layer, NamedSharding(mesh(rows_on), P("fsdp"))) for layer in layers]
     target = NamedSharding(mesh(bank_on), P(None, "fsdp"))
