@@ -150,7 +150,7 @@ def compile_threads(group: Path | None = None, root: Path | None = None, *,
 class Attempt:
     """A program's first compile (`attempted`): its executable, or the error XLA raised of it, which its
     settlement raises in its caller's turn (`settled`) where it is no refusal of a Triton kernel asking
-    shared bytes past a block (`shared_asked`)."""
+    a block's resources past its own (`resources_asked`)."""
 
     executable: jax.stages.Compiled | None
     error: Exception | None = None
@@ -186,7 +186,7 @@ KERNEL_RESOURCE_EXCEEDED = "https://openxla.org/gpu/kernel_resource_exceeded/"
 """The payload XLA's ResourceExhausted carries where a kernel of a program asks more of a resource than a
 block of its GPU holds (`kKernelResourceExceededPayloadKey`; error_payloads.proto's `KernelResourceExceeded`,
 its value: the kernel as its compile names it, and each resource it needs, requested and available), as
-JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resource_asked`)."""
+JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resources_asked`)."""
 
 
 MEMORY_ALLOCATION_FAILURE = "tf-allocator-allocation-error"
@@ -244,17 +244,12 @@ def resources_asked(payloads: Mapping[str, bytes]) -> dict[str, int]:
     """What a kernel of the program XLA refused asked past a block's of each resource it names
     (`KernelResourceExceeded`'s needs, by name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS'), read from the
     refusal's payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); empty where none states
-    one."""
+    one. The one reader of that payload: certification, tuning and the compile-only harness read it here."""
     if (exceeded := _payload(payloads, KERNEL_RESOURCE_EXCEEDED)) is None:
         return {}
     return {need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name:
             need.requested for need in exceeded.needs}
 
-
-def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
-    """What a kernel of the program XLA refused asked of `resource` past a block's (`resources_asked`); None
-    where none states it."""
-    return resources_asked(payloads).get(resource)
 
 
 class Untuned(RuntimeError):

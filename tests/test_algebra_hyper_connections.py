@@ -1193,7 +1193,7 @@ def test_a_four_layer_weighted_mhc_decoder_lowers_cleanly_under_dew_jit():
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, kernel_launches
     from dew.nn.kernels.templates import assembled
     from dew.nn.precision import FP32_SUMS
     from dew.training import MeshSpec
@@ -1241,8 +1241,40 @@ def test_a_four_layer_weighted_mhc_decoder_lowers_cleanly_under_dew_jit():
             calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
             assert calls, "expected native kernel calls in 4-layer weighted mHC lowering"
             if fp32_sums:
-                counts = collections.Counter(calls)
-                assert counts["stream_map_reverse"] > 0 and counts["formed_statistics"] > 0, counts
+                launches = kernel_launches(lowered)
+                by_name: collections.Counter[str] = collections.Counter()
+                for call, times in launches:
+                    by_name[call.name.split("__")[0]] += int(times)
+                # 4 layers x 2 sites + 1 weighted hc_head = 9 map sites: all 8 post-mix sites fuse
+                # `mix_streams + rms_statistics + flat @ fn.T` into `formed_statistics`, and all 9 fuse
+                # backward `dstreams + d_fn` into `stream_map_reverse` with zero spills.
+                tabled_stats = sum(
+                    int(times) for call, times in launches
+                    if call.name.split("__")[0] == "formed_statistics"
+                    and any(dtype == "f32" and shape[-1] > 1 for shape, dtype in call.signature[1]))
+                assert by_name["formed_statistics"] == 8 and tabled_stats == 8, (
+                    by_name, tabled_stats,
+                    [(c.name.split("__")[0], int(t), c.signature[1]) for c, t in launches
+                     if c.name.split("__")[0] in ("formed_statistics", "formed_statistics_mixes")])
+                assert by_name["stream_map_reverse"] == 9, (
+                    by_name, [(c.name.split("__")[0], int(t), c.signature[0], c.signature[1])
+                              for c, t in launches
+                              if c.name.split("__")[0] in ("stream_map_reverse", "stream_map_gradient",
+                                                           "formed_statistics", "dew_gmm", "dew_tgmm")])
+                # A map product multiplies the streams' flattened row (`hc_mult * emb_features` wide). Only
+                # layer 0's broadcast `enter_streams` map stays a product of the program's own (one call,
+                # whatever branches its launch lowers): every other site's runs inside `formed_statistics`
+                # and `stream_map_reverse`.
+                wide = spec.hc_mult * 256
+
+                def multiplies_row(eqn, wide: int = wide) -> bool:
+                    return ((eqn.primitive is jax.lax.dot_general_p
+                             and any(wide in getattr(var.aval, "shape", ()) for var in eqn.invars))
+                            or any(multiplies_row(inner, wide)
+                                   for body in jax_core.jaxprs_in_params(eqn.params) for inner in body.eqns))
+
+                sites = [place for place, eqn in enumerate(traced.jaxpr.jaxpr.eqns) if multiplies_row(eqn)]
+                assert len(sites) <= 1, [traced.jaxpr.jaxpr.eqns[place].primitive.name for place in sites]
                 compiled = lowered.compile()
                 bins = assembled.binaries(compiled, named=("stream_map_reverse", "formed_statistics"))
                 assert {"stream_map_reverse", "formed_statistics"} <= {b.kernel.split("__")[0] for b in bins}

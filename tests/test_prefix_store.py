@@ -54,10 +54,11 @@ def served(kind: str, key: int = 0) -> TextGeneration:
         temperature=0.0, strategy=Speculative(block=3) if depths else None))
 
 
-def opened(task: TextGeneration, path, *, pages: int = 40, slots: int = 2, **cache) -> Server:
+def opened(task: TextGeneration, path, *, pages: int = 40, page_size: int = 4, slots: int = 2,
+           capacity: int = 64, **cache) -> Server:
     """A server of `task` that keeps its prefixes under `path`, over a pool of `pages` pages."""
-    return Server.from_task(task, slots=slots, capacity=64, cache=PagedKV(
-        page_size=4, pages=pages, prefix_cache=True, prefix_store=path, **cache))
+    return Server.from_task(task, slots=slots, capacity=capacity, cache=PagedKV(
+        page_size=page_size, pages=pages, prefix_cache=True, prefix_store=path, **cache))
 
 
 def drawn(server: Server, *prompts: list[int]) -> list:
@@ -65,6 +66,26 @@ def drawn(server: Server, *prompts: list[int]) -> list:
     tickets = [server.submit(prompt, BUDGET, key=key) for key, prompt in enumerate(prompts)]
     server.run()
     return [ticket.result() for ticket in tickets]
+
+
+PAGE = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
+"""What a store alone keeps in these tests: pages of sixteen bytes."""
+SIZE = 4 * 4 + 4
+"""The bytes of such a page's file."""
+
+
+def store_of(path: Path, most: int | None, name: str = "0") -> PrefixStore:
+    """A store under `path` bounded at `most` bytes, writing pages of `PAGE` in the directory `name` names."""
+    store = PrefixStore(path, most, room=8)
+    store.use(store.opening(name * 32, PAGE))
+    return store
+
+
+def put(store: PrefixStore, *entries: int) -> None:
+    """`store` handed the page each of `entries` names, filled with it, each on disk before the next."""
+    for entry in entries:
+        store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
+        store.flush()
 
 
 def written(server: Server) -> PrefixStore:
@@ -229,10 +250,7 @@ def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tm
     task = served("attention")
     prompt = [1 + 5 * place % 12 for place in range(100)]
 
-    def opening() -> Server:
-        return Server.from_task(task, slots=2, capacity=128, cache=PagedKV(
-            page_size=4, pages=64, prefix_cache=True, prefix_store=tmp_path))
-
+    opening = functools.partial(opened, task, tmp_path, pages=64, capacity=128)
     earlier = opening()
     # A page is stored once a second request reads it.
     drawn(earlier, prompt)
@@ -361,32 +379,21 @@ def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):
     """A store bounded at five entries' bytes, given a sixth, evicts those read longest ago, whichever
     server's directory holds them, and keeps one a request read since; what it holds stays within its
     bytes."""
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
-    size = 4 * 4 + 4
-    leaves = {name: [np.full((4, 4), index, np.uint8)] for index, name in enumerate(b"abcdef")}
-    another = PrefixStore(tmp_path, None, room=8)
-    others, mine = "0" * 32, "1" * 32
-    another.use(another.opening(others, shapes))
-    another.put("page", b"a", leaves[ord("a")])
-    another.flush()
-    store = PrefixStore(tmp_path, 5 * size, room=8)
-    store.use(store.opening(mine, shapes))
-    for name in b"bcde":
-        store.put("page", bytes([name]), leaves[name])
-    store.flush()
-    paths = {name: tmp_path / (others if name == ord("a") else mine) / f"page-{name:02x}"
+    put(store_of(tmp_path, None), *b"a")
+    store = store_of(tmp_path, 5 * SIZE, "1")
+    put(store, *b"bcde")
+    paths = {name: tmp_path / (("0" if name == ord("a") else "1") * 32) / f"page-{name:02x}"
              for name in b"abcdef"}
     for age, name in enumerate(b"abcde"):
         os.utime(paths[name], (1 + age, 1 + age))
     fetch = store.fetch([b"b", b"none"], 0, lambda digest: False, stateful=False)
     (entry,) = fetch.entries
-    np.testing.assert_array_equal(entry.reading.result()[0], leaves[ord("b")][0])
+    np.testing.assert_array_equal(entry.reading.result()[0], np.full((4, 4), ord("b"), np.uint8))
 
-    store.put("page", b"f", leaves[ord("f")])
-    store.flush()
+    put(store, *b"f")
     left = {name for name, path in paths.items() if path.exists()}
     assert {ord("b"), ord("f")} <= left and ord("a") not in left, left
-    assert sum(path.stat().st_size for path in tmp_path.glob("*/*")) <= 5 * size
+    assert sum(path.stat().st_size for path in tmp_path.glob("*/*")) <= 5 * SIZE
     assert store.wants("page", b"c") and not store.wants("page", b"b")
 
 
@@ -419,26 +426,60 @@ def test_a_write_in_flight_takes_its_room_from_every_server_and_none_takes_it_ba
 
 
 def test_a_write_a_crash_left_gives_way_to_an_entry(tmp_path):
-    """A store full of what a server that died was writing evicts it for the next entry."""
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
-    store = PrefixStore(tmp_path, 5 * 20, room=8)
-    store.use(store.opening("0" * 32, shapes))
+    """A store a server opens full of what one that died was writing evicts it for the next entry."""
     left = tmp_path / ("0" * 32) / ".dew-00.tmp"
-    left.write_bytes(bytes(5 * 20))
-    store.put("page", b"a", [np.zeros((4, 4), np.uint8)])
-    store.flush()
+    left.parent.mkdir()
+    left.write_bytes(bytes(5 * SIZE))
+    put(store_of(tmp_path, 5 * SIZE), *b"a")
     assert [path.name for path in left.parent.iterdir()] == ["page-61"]
+
+
+def test_a_write_that_took_its_room_before_a_lower_bound_is_held_to_it(tmp_path):
+    """An entry of six pages' bytes is being written as a server that bounds the store at five opens beside
+    its writer: the pages there give way at once and the entry as it is published, no server having written
+    since (row 19593), so the store has room for the next."""
+    free, path = store_of(tmp_path, None), tmp_path / ("0" * 32) / "page-ff"
+    put(free, *range(3))
+    with free._room(path, 6 * SIZE) as file:
+        bounded = store_of(tmp_path, 5 * SIZE, "1")
+        assert not list(path.parent.glob("page-*"))
+        file.write(bytes(6 * SIZE))
+    assert not path.exists()
+    put(bounded, 1)
+    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
+
+
+def test_an_entry_that_gives_way_as_it_is_published_is_written_again_once_there_is_room(tmp_path):
+    """An entry offered to a store that names no bound, and a server of smaller pages that bounds the store
+    below that entry's bytes opening once it took its room: it gives way as it is published, and its store
+    wants it again (row 19621: it counted the entry stored, and never wrote it after); the bounded server
+    gone, it is written."""
+    free, bounded = store_of(tmp_path, None), []
+    cleared = free._cleared
+
+    def then_bounded(size, file) -> None:
+        cleared(size, file)
+        smaller = PrefixStore(tmp_path, SIZE // 2, room=8)
+        smaller.use(smaller.opening("1" * 32, {"page": {"key": jax.ShapeDtypeStruct((1, 2, 2), np.uint8)}}))
+        bounded.append(smaller)
+
+    free._cleared = then_bounded
+    put(free, 1)
+    assert bounded and not list(tmp_path.glob("*/page-*"))
+    assert free.wants("page", bytes([1]))
+    free._cleared = cleared
+    bounded.pop()
+    gc.collect()
+    put(free, 1)
+    assert [each.name for each in tmp_path.glob("*/page-*")] == ["page-01"]
 
 
 def test_a_store_of_one_entry_holds_the_last_one_written(tmp_path):
     """A store with room for one entry and a little more: each entry written takes the place of the one
     before, and is not itself what gives way."""
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
-    store = PrefixStore(tmp_path, 4 * 4 + 4 + 1, room=8)
-    store.use(store.opening("0" * 32, shapes))
+    store = store_of(tmp_path, SIZE + 1)
     for entry in range(3):
-        store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
-        store.flush()
+        put(store, entry)
         assert [path.name for path in (tmp_path / ("0" * 32)).iterdir()] == [f"page-{entry:02x}"]
 
 
@@ -460,38 +501,69 @@ def unread(path: Path) -> Iterator[None]:
             os.close(end)
 
 
-@pytest.mark.parametrize("larger", [None, 40], ids=["one names none", "one names more"])
+@pytest.mark.parametrize("larger", [None, 40, 5], ids=["one names none", "one names more", "both the same"])
 def test_a_store_holds_at_most_what_every_server_that_shares_it_allows(larger, tmp_path):
-    """Two stores over one directory, one bounded at five entries' bytes and the other at more or at nothing
-    but its disk (row 19574: the other filled the directory past the first's bound): while both serve, neither
-    writes it past the five, whichever began first; once the bounded one is gone the other's own bound holds,
-    and the number a store that crashed left there bounds nobody."""
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
-    size = 4 * 4 + 4
+    """Two stores over one directory, one bounded at five entries' bytes and the other at more, the same or
+    nothing but its disk (row 19574: the other filled the directory past the first's bound): what the other
+    holds is within the five as soon as the bounded one opens, which writes nothing (row 19593), and neither
+    writes it past them while both serve; once the bounded one is gone the other's own bound holds, and the
+    number a store that crashed left there bounds nobody. Neither evicts a file of anyone else's under that
+    path, however old and however many bytes it takes."""
+    others = [tmp_path / "datasets" / "images" / "page-00", tmp_path / "datasets" / "page-00",
+              tmp_path / ("2" * 32) / "notes.txt"]
+    for path in others:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(10 * SIZE))
+        os.utime(path, (1, 1))
 
     def held() -> int:
         """The entries' bytes."""
-        return sum(path.stat().st_size for path in tmp_path.glob("*/page-*"))
+        return sum(path.stat().st_size for name in "01" for path in tmp_path.glob(f"{name * 32}/page-*"))
 
-    def stored(store: PrefixStore, entries: range) -> None:
-        for entry in entries:
-            store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
-            store.flush()
+    free = store_of(tmp_path, None if larger is None else larger * SIZE)
+    put(free, *range(12))
+    bounded = store_of(tmp_path, 5 * SIZE, "1")
+    assert 0 < held() <= 5 * SIZE
+    for stores in ([free] * 12, [bounded] * 12, [free, bounded] * 8):
+        for entry, store in enumerate(stores):
+            put(store, entry)
+            assert 0 < held() <= 5 * SIZE
 
-    bounded, free = (PrefixStore(tmp_path, most, room=8) for most in (
-        5 * size, None if larger is None else larger * size))
-    for index, store in enumerate((free, bounded)):
-        store.use(store.opening(f"{index}" * 32, shapes))
-    stored(free, range(12))
-    assert 0 < held() <= 5 * size
-    stored(bounded, range(12))
-    assert 0 < held() <= 5 * size
-
-    del bounded, store
+    del bounded, stores, store
     gc.collect()
-    (tmp_path / f".prefix.most-{size}-{'0' * 16}").touch()
-    stored(free, range(12, 24))
-    assert held() >= 12 * size
+    (tmp_path / f".prefix.most-{SIZE}-{'0' * 16}").touch()
+    put(free, *range(16, 28))
+    assert SIZE < held() <= 5 * SIZE if larger == 5 else held() >= 12 * SIZE
+    assert all(path.stat().st_size == 10 * SIZE for path in others)
+
+
+def test_a_waiting_requests_steps_are_planned_for_every_page_its_read_may_stop_at(tmp_path):
+    """The admitting steps a waiting request's prompt comes to (`Server._waiting_sizes`, what a pool compiles
+    behind the steps), its prefix being read from the store: the one its whole read leaves, its whole prompt
+    where the first page proves gone, and each between where a later one does (row 19582: the thread that
+    serves compiled those as it met them)."""
+    short = served("attention")
+    task = TextGeneration(short.model.clone(max_seq_len=512), short.variables, sampling=short.sampling)
+
+    opening = functools.partial(opened, task, tmp_path, slots=1, capacity=512, page_size=32)
+    prompt = [1 + 7 * place % 12 for place in range(481)]
+    earlier = opening()
+    drawn(earlier, prompt)
+    drawn(earlier, prompt)
+    written(earlier)
+    server = opening()
+    with unread(tmp_path):
+        server.submit(prompt, BUDGET, key=0)
+        server.step()
+        assert server.awaiting
+        planned = set(server._waiting_sizes())
+        (row,) = server._waiting.queue
+        assert row.fetch is not None and row.fetch.pages == 15
+        for start in range(0, 481, 32):
+            left = server.sizes.admitted([(row, server._pieces(row, start=start))], 1)
+            assert {tuple(size) for size in left} <= planned, start
+    assert len({size[1] for size in planned}) > 2
+    server.run()
 
 
 @attending("reference")
@@ -538,27 +610,3 @@ def test_a_request_withdrawn_while_its_prefix_is_read_ends_its_servers_run(tmp_p
         running.join(timeout=60)
         assert not running.is_alive() and not server.busy
     assert ticket.cancelled()
-
-
-def test_servers_that_share_a_store_hold_it_to_its_bytes_and_leave_other_files_alone(tmp_path):
-    """Two stores over one directory, each bounded at five entries' bytes and writing eight in turn with the
-    other, hold no more than five between them, and evict no file of anyone else's under the path they were
-    given, however old and however many bytes it takes."""
-    shapes = {"page": {"key": jax.ShapeDtypeStruct((1, 4, 4), np.uint8)}}
-    size = 4 * 4 + 4
-    others = [tmp_path / "datasets" / "images" / "page-00", tmp_path / "datasets" / "page-00",
-              tmp_path / ("2" * 32) / "notes.txt"]
-    for path in others:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(bytes(10 * size))
-        os.utime(path, (1, 1))
-    stores = [PrefixStore(tmp_path, 5 * size, room=8) for _ in range(2)]
-    for index, store in enumerate(stores):
-        store.use(store.opening(f"{index}" * 32, shapes))
-    for entry in range(8):
-        for store in stores:
-            store.put("page", bytes([entry]), [np.full((4, 4), entry, np.uint8)])
-            store.flush()
-            held = [path for index in range(2) for path in (tmp_path / (f"{index}" * 32)).iterdir()]
-            assert 0 < sum(path.stat().st_size for path in held) <= 5 * size
-    assert all(path.stat().st_size == 10 * size for path in others)

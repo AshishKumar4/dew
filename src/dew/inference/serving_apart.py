@@ -33,6 +33,7 @@ from dew.inference.serving_kernel import (
 from dew.inference.serving_moves import moved, on_mesh, row_groups
 from dew.inference.serving_rows import PagedRows, Rows
 from dew.mesh import batch_axes
+from dew.nn.kernels.options import shapes_of
 from dew.nn.progress import Progress
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling.strategies import DecoderState
@@ -100,7 +101,9 @@ class PrefillMesh:
         placement = dataclasses.replace(
             placement, groups=row_groups(self.mesh) if split else 1, continuing=piece.continues, mixed=False,
             width=None, reach=None, alone=False)
-        return (model, self.variables, pad_id, placement, piece.slots,
+        # A compile behind the steps holds no weight a release would free (row 19583).
+        weights = shapes_of(self.variables) if shapes else self.variables
+        return (model, weights, pad_id, placement, piece.slots,
                 place(admission, phase="an admission to the prefill mesh"), progress,
                 None if lent is None else place(lent, phase="rows to the prefill mesh"))
 

@@ -7,7 +7,7 @@ import collections
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.extend.core as jax_core
@@ -60,6 +60,24 @@ def dq_strip_width(family: mosaic.Family, width: int, dtype) -> int:
         return width
     tile = swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, width))
     return tile if tile < width and width % tile == 0 else width
+
+
+class CoopGeometry(NamedTuple):
+    """A shared-keys program's (`_coop_launch`) channel plan (`coop_geometry`): each consumer's `columns`
+    share of the head, whose dK and dV it adds whole, and the `dq_chunk` strip of that share each of its dQ
+    adds takes whole (`dq_strip_width`)."""
+
+    columns: int
+    dq_chunk: int
+
+
+def coop_geometry(family: mosaic.Family, consumers: int, width: int, dtype) -> CoopGeometry:
+    """The one channel plan of a shared-keys program that its launch's adds, scratch and staging
+    (`attention_mosaic_coop._coop_launch`, `coop_products`, `coop_staging`), its rotary admission
+    (`coop_dq_spans`, `attention_mosaic_scores.backward_rotary_ownership`), its legality
+    (`attention_mosaic_derivation._columns_legal`) and its registers (`backward_registers`) read."""
+    columns = width // consumers
+    return CoopGeometry(columns, dq_strip_width(family, columns, dtype))
 
 
 def _hook_live(family: mosaic.Family, block_q: int, block_k: int, params: tuple, *, grads: str | None = None,
@@ -653,14 +671,15 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
     if config.shared_keys:
         share = config.consumers
-        kept = scopes_products(family) and family.keeps_sums(width // share)
+        planned = coop_geometry(family, share, width, dtype)
+        kept = scopes_products(family) and family.keeps_sums(planned.columns)
         carried = ([] if kept else
-                   [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)])
+                   [(block_k, planned.columns, jnp.float32), (block_k, value_width // share, jnp.float32)])
         products = [(block_q, block_k // share, jnp.float32)] * 2 + [(block_q, block_k // share, jnp.int8)]
         if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
             products += [(block_q, block_k // share, jnp.float32), *[(block_q, block_k // share, dtype)] * 2]
         slope_tiles = [(block_q, block_k // share, jnp.float32)] * slopes
-        dq_width = dq_strip_width(family, width // share, dtype)
+        dq_width = planned.dq_chunk
         # Each consumer's share of the keys a step, a call of documents' ids at that share (`_ids_registers`).
         shared_ids = (_ids_registers(family, block_k // share, ids)
                       + (family.row_registers(block_q, jnp.int32) if ids else 0))

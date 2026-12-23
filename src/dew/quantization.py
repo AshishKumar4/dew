@@ -618,9 +618,11 @@ def coded_tables(variables: Variables, *, sites: Sequence[str]) -> Variables:
     their `embedding`, under `params` or a frozen base's `FROZEN`: an n-gram table's `layers_1/engram/embed`)
     held as its rows' codes (`formats.CodedRows`: one E4M3 block a row, `fake_quant.fp8_block_cast`, a host
     array's cast on the host) in `QUANTIZATION` at its module's path, its parameter gone, which its lookup
-    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339): a byte a weight
-    where four were, a host table's codes and scales alone crossing. A site of no such table is refused by
-    its name; frozen, its lookup takes no gradient in it."""
+    reads by its rows and decodes where they land (`dew.nn.host_memory.rows_at`, row 19339), and a product
+    over every row (a tied head's) reads its rows decoded where it reads them
+    (`dew.nn.blocks.TokenEmbedding.contracted`, rows 19592 and 19623): a byte a weight where four were, a host
+    table's codes and scales alone crossing. A site of no such table is refused by its name; frozen, its
+    lookup takes no gradient in it."""
     from dew.batch import FROZEN
 
     trees = {name: flatten_dict(dict(variables[name])) for name in ("params", FROZEN) if name in variables}

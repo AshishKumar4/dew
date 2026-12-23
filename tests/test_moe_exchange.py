@@ -1,5 +1,6 @@
 """Expert exchange against global dispatch and MaxText's capacity mask against a slot loop."""
 
+import contextlib
 import functools
 import json
 from pathlib import Path
@@ -57,13 +58,23 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
     indices, weights = arrays[f"{case}/indices"], arrays[f"{case}/weights"]
     kept = np.take_along_axis(arrays[f"{case}/dispatch"].any(-1), indices, axis=-1)
     dropless = ExpertMLP(shape["experts"], 12, 8)
-    gradient = functools.partial(jax.value_and_grad, argnums=(0, 1, 2), has_aux=True)
     names = ["output", "down", "gate", "up", "tokens", "weights"]
 
-    def run(module, values, given):
-        loss = functools.partial(objective, module, jnp.asarray(indices))
-        (_, output), grads = jax.jit(gradient(loss))(*values, given)
-        return [np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))]
+    def compiled(loss):
+        """The output and gradients of `loss` as host leaves, one program for every draw."""
+        step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True))
+
+        def run(parameters, x, given):
+            (_, output), grads = step(parameters, x, given)
+            return [np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))]
+        return run
+
+    def through(module):
+        return compiled(functools.partial(objective, module, jnp.asarray(indices)))
+
+    def loop(parameters, tokens, given):
+        out = expert_loop(tokens, given, indices, kept, parameters)
+        return jnp.sum(jnp.sin(out)), out
 
     def held(leaves):
         """The leaves check 1 reads, the weights' gradient at the slots kept."""
@@ -77,27 +88,24 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
         x = rng.normal(size=(shape["batch"], shape["length"], 8)).astype(np.float32)
         return nn.unbox(initialized(jax.random.key(seed), x, weights, indices)), x
 
+    layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
+    whole, exchanged, wide, looped = (through(dropless), through(layer),
+                                      through(dropless.clone(dtype=jnp.float64)), compiled(loop))
+
     def reference(parameters, x):
-        return held(run(dropless, (parameters, x), np.where(kept, weights, 0).astype(np.float32)))
+        return held(whole(parameters, x, np.where(kept, weights, 0).astype(np.float32)))
 
     def widened(parameters, x):
         return jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf), jnp.float64), (parameters, x))
 
     def twin(parameters, x):
         with jax.enable_x64(new_val=True):
-            return held(run(dropless.clone(dtype=jnp.float64), widened(parameters, x),
-                            np.where(kept, weights, 0).astype(np.float64)))
+            return held(wide(*widened(parameters, x), np.where(kept, weights, 0).astype(np.float64)))
 
     def truth(parameters, x):
         with jax.enable_x64(new_val=True):
-            def loop(params, tokens, given):
-                out = expert_loop(tokens, given, indices, kept, params)
-                return jnp.sum(jnp.sin(out)), out
+            return held(looped(*widened(parameters, x), jnp.asarray(weights, jnp.float64)))
 
-            (_, output), grads = gradient(loop)(*widened(parameters, x), jnp.asarray(weights, jnp.float64))
-            return held([np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))])
-
-    layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
     spec = CAPACITY_MESHES[mesh]
     mesh = spec.build(jax.devices()[:4])
     if spec.fsdp > 1 and (shape["batch"] % mesh.size == 0 or dispatch == "exchange"):
@@ -112,7 +120,7 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
 
     def dropping(parameters, x):
         with jax.set_mesh(mesh):
-            leaves = run(layer, (parameters, x), weights)
+            leaves = exchanged(parameters, x, weights)
         np.testing.assert_array_equal(np.where(kept, 0, leaves[-1]), 0)
         return held(leaves)
 
@@ -419,6 +427,168 @@ COMBINED_ROUTINGS = {
     "repeated": ([[0, 1, 0]] * 8,
                  [[0, 2, 4], [1, 3, 5], [2, 4, 6], [3, 5, 7], [0, 4, 7], [1, 2, 6], [3, 4, 5], [0, 6, 7]], 4),
 }
+
+
+def _exchanged_beside_global(mesh, rows_spec, rules, shape):
+    """A combined exchange (`ExpertMLP`'s, its slots summed by their weights) of float64 tokens of `shape`
+    placed as `rows_spec` on `mesh` under the rule table `rules` (a layout's, `bound_rules`; None, the
+    default's), its banks split over the experts: each of its loss and gradients of the tokens and the
+    experts beside the global dispatch's on one device, its output as it lies beside the global dispatch's on
+    the mesh, and its forward's program."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import bound_rules
+
+    rng = np.random.default_rng(19573)
+    x = jnp.asarray(rng.normal(size=shape), jnp.float64)
+    weights = jnp.asarray(rng.uniform(0.2, 0.8, size=(*shape[:-1], 2)), jnp.float64)
+    indices = jnp.asarray(rng.integers(0, 8, size=(*shape[:-1], 2)), jnp.int32)
+    layer = ExpertMLP(8, 12, 8, dispatch="global", dtype=jnp.float64)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.float64),
+                          nn.unbox(layer.init(jax.random.key(19573), x, weights, indices)))
+
+    def stepped(layer, weights, indices):
+        return jax.jit(jax.value_and_grad(lambda p, t: jnp.sum(layer.apply(p, t, weights, indices)),
+                                          argnums=(0, 1)))
+
+    wanted, (wanted_params, wanted_x) = stepped(layer, weights, indices)(params, x)
+    exchanged = layer.clone(dispatch="exchange")
+    with jax.set_mesh(mesh), (contextlib.nullcontext() if rules is None else bound_rules(rules)):
+        placed = [jax.device_put(value, NamedSharding(mesh, rows_spec)) for value in (x, weights, indices)]
+        banks = jax.device_put(params, NamedSharding(mesh, P("expert", None, None)))
+        got, (got_params, got_x) = stepped(exchanged, *placed[1:])(banks, placed[0])
+        output, laid = (jax.jit(lambda banks, x, each=each: each.apply(banks, x, *placed[1:]))(
+            banks, placed[0]) for each in (exchanged, layer))
+        program = jax.make_jaxpr(lambda banks, x: exchanged.apply(banks, x, *placed[1:]))(banks, placed[0])
+    pairs = [(got, wanted, "the loss"), (got_x, wanted_x, "the tokens' gradient"),
+             *((found, want, "an expert's gradient") for found, want in
+               zip(jax.tree.leaves(got_params), jax.tree.leaves(wanted_params), strict=True))]
+    return pairs, (output, laid), program
+
+
+def _activations_whole():
+    """A layout's rule table keeping the activations whole, the rest the default's."""
+    from dew.mesh import DEFAULT_RULES
+
+    activations = ("activation_batch", "activation_length")
+    return (*((name, None) for name in activations),
+            *(rule for rule in DEFAULT_RULES if rule[0] not in activations))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "auto"])
+@pytest.mark.parametrize("whole", [False, True], ids=["activations split", "activations whole"])
+def test_a_combined_exchange_beside_an_axis_of_one_device_computes_the_global_dispatch(whole, explicit):
+    """A combined exchange on a mesh whose sequence axis is one device wide beside two expert shards
+    (`MeshSpec(sequence=1, expert=2)`, both axes Explicit or both Auto), its tokens placed on that axis
+    though it splits nothing, under the default rules or a layout keeping the activations whole (`whole`)
+    beside the experts split: its loss and gradients of the tokens and the experts those of the global
+    dispatch on one device, in float64, and where the activations are whole its output whole on every
+    device as the layout places it (row 19573: an Explicit map left the axis to its context, and its pairs'
+    `jnp.where` met the tokens' `P('sequence', None)` beside its own `P(None, None)`, a ShardingTypeError;
+    its review: activations kept whole left the map no axis, its banks' specs stripped of the experts' and
+    refused, then its output left split over the experts on an Auto mesh)."""
+    from jax.sharding import PartitionSpec as P
+
+    mesh = MeshSpec(sequence=1, expert=2, explicit=("sequence", "expert") if explicit else ()).build(
+        jax.devices()[:2])
+    with jax.enable_x64(new_val=True):
+        pairs, (output, _), _ = _exchanged_beside_global(mesh, P(None, "sequence", None),
+                                                          _activations_whole() if whole else None, (2, 16, 8))
+        for found, want, label in pairs:
+            assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
+    assert not whole or output.sharding.is_fully_replicated, output.sharding
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("explicit", ["expert", "data"])
+@pytest.mark.parametrize(("batch", "rows"), [(2, 4), (3, 4), (5, 8)])
+def test_a_spread_exchange_on_a_mixed_mesh_pads_once_and_lies_as_its_layout_places_its_tokens(
+        explicit, batch, rows):
+    """A combined exchange on a mixed mesh of four devices, its data and expert axes two each and one of them
+    Explicit, the other Auto, under a layout placing the batch on the data axis and the length whole: its
+    rows spread over the expert axis too, laid out at once from the batch's rows to the `rows` both splits
+    take (`expert_exchange.exchanged_rows`: an odd batch of three as an even one of two, five as eight, each
+    shard's four), no extent between; its loss and gradients the global dispatch's in float64, and its output
+    placed as the layout places the unpadded tokens, an odd batch's whole (row 19573's review: the Auto axis
+    went into the Explicit reshard, which refuses one; the rows padded to the batch's split, then again; the
+    output placed on the Explicit data axis as the padded rows were, which three rows do not divide)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+
+    rules = (("activation_batch", "data"), ("activation_length", None),
+             *(rule for rule in DEFAULT_RULES if rule[0] not in ("activation_batch", "activation_length")))
+    mesh = MeshSpec(expert=2, explicit=(explicit,)).build(jax.devices()[:4])
+    with jax.enable_x64(new_val=True):
+        pairs, (output, laid), program = _exchanged_beside_global(
+            mesh, P("data", None, None) if batch % 2 == 0 else P(), rules, (batch, 16, 8))
+        for found, want, label in pairs:
+            assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
+    maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"]
+    # The tokens', their routes' and their weights' rows, each `[rows, 16, ...]` as the map takes them.
+    taken = {var.aval.shape[0] for equation in maps for var in equation.invars
+             if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert maps and taken == {rows}, taken
+    # Outside the map, those rows are the batch's or the map's alone: no extent of a padding between.
+    outside = {var.aval.shape[0] for equation in equations(
+        program.jaxpr, skip=lambda equation: equation.primitive.name == "shard_map")
+        for var in equation.outvars if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert outside <= {batch, rows}, outside
+    # Its output lies as the global dispatch's on the mesh does, the layout's placement of the tokens.
+    assert output.sharding.is_equivalent_to(laid.sharding, 3), (output.sharding, laid.sharding)
+
+
+@pytest.mark.mesh(devices=8)
+def test_an_odd_batch_the_rules_place_on_another_axis_than_its_padded_rows_lies_as_they_place_it():
+    """A combined exchange on six devices (`MeshSpec(expert=2, explicit=("data",))`, its Explicit data axis
+    three, its Auto expert axis two) under a layout placing the batch on the expert axis, else the data axis,
+    the length whole: a batch of three, which the expert axis does not divide, the rules place on the data
+    axis, and its rows padded to four, which the data axis does not divide, on the expert axis, the map's
+    four; its loss and gradients the global dispatch's in float64 and its output placed on the data axis as
+    the global dispatch's lies (row 19573's review: the output placed on the data axis while it held the
+    four padded rows)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+
+    rules = (("activation_batch", "expert"), ("activation_batch", "data"), ("activation_length", None),
+             *(rule for rule in DEFAULT_RULES if rule[0] not in ("activation_batch", "activation_length")))
+    mesh = MeshSpec(expert=2, explicit=("data",)).build(jax.devices()[:6])  # Its data axis three.
+    with jax.enable_x64(new_val=True):
+        pairs, (output, laid), program = _exchanged_beside_global(mesh, P(), rules, (3, 16, 8))
+        for found, want, label in pairs:
+            assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
+    maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"]
+    taken = {var.aval.shape[0] for equation in maps for var in equation.invars
+             if var.aval.ndim == 3 and var.aval.shape[1] == 16}
+    assert maps and taken == {4}, taken
+    assert output.sharding.is_equivalent_to(laid.sharding, 3), (output.sharding, laid.sharding)
+
+
+@pytest.mark.mesh(devices=4)
+def test_an_exchange_whose_tokens_split_over_its_axis_by_their_length_pads_no_row():
+    """One long row a layout splits over the experts' axis by its length (activation_length on the expert
+    axis, the batch whole) over `MeshSpec(expert=4)`: its tokens already split over the exchange's axis, the
+    exchange's map takes that one row as it is, padding none, and computes the global dispatch's loss and
+    gradients in float64 (row 19573's review: an exchange padded every exchange axis onto the batch, one row
+    to four, three of them synthetic)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+
+    rules = (("activation_batch", None), ("activation_length", "expert"),
+             *(rule for rule in DEFAULT_RULES if rule[0] not in ("activation_batch", "activation_length")))
+    mesh = MeshSpec(expert=4).build(jax.devices()[:4])
+    with jax.enable_x64(new_val=True):
+        pairs, _, program = _exchanged_beside_global(mesh, P(None, "expert", None), rules, (1, 32, 8))
+        for found, want, label in pairs:
+            assert_computes_the_oracle(np.asarray(found), np.asarray(want), label, roundings=64)
+    maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"]
+    # The tokens', their routes' and their weights' rows, each `[rows, 32, ...]` as the map takes them.
+    rows = {var.aval.shape[0] for equation in maps for var in equation.invars
+            if var.aval.ndim == 3 and var.aval.shape[1] == 32}
+    assert maps and rows == {1}, rows
 
 
 @pytest.mark.mesh(devices=4)

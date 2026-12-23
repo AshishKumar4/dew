@@ -608,6 +608,36 @@ def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.
     return _summed_over(kept_axes(spec, held.__contains__), held)
 
 
+def held_manual(named: Collection[str]) -> set[str]:
+    """The axes a map splitting its operands over the `named` axes holds manual: those, and every Explicit
+    axis of size one the context leaves it (`_newly_manual_axes`). Such an axis splits nothing, so no spec
+    names it (`dew.mesh.logical_spec` drops it), yet an operand's type may: left to the map's context, the
+    values its body makes, typed off it, met its operands typed on it (row 19573: a combined exchange's
+    `jnp.where` met `P('sequence', None)` beside `P(None, None)` under `sequence=1`); held, the map takes
+    each operand off it (`placed_for_map`), splitting nothing."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return {*named, *(axis for axis in _newly_manual_axes(mesh)
+                      if axis in mesh.explicit_axes and mesh.shape[axis] == 1)}
+
+
+def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
+    """`x` placed as `spec` places it over the mesh's Explicit axes (`resharded_as`, its part off the Auto
+    axes, as `placed_for_map` splits it), then over its Auto ones (`constrained`, its Auto part), a mixed
+    mesh's both, the Auto constraint last so the reshard's own placement of them does not undo it: a map's
+    output returned as its caller lies."""
+    auto = frozenset(jax.sharding.get_abstract_mesh().auto_axes)
+    return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
+
+
+def rows_over(spec: jax.sharding.PartitionSpec, axes: tuple[str, ...]) -> jax.sharding.PartitionSpec:
+    """`spec` with its rows, its leading dimension, split over `axes` after its own."""
+    if not axes:
+        return spec
+    parts = spec_partitions(spec, 1)
+    leading = (*mesh_axes(parts[0]), *axes)
+    return jax.sharding.PartitionSpec(leading[0] if len(leading) == 1 else leading, *parts[1:])
+
+
 def placed_for_map[Operands](specs, operands: Operands, manual: Collection[str]) -> Operands:
     """`operands` placed as a map holding the `manual` axes takes them under `specs` (a spec, or None, at
     each operand's node; `manual_map`'s, `dew.nn.moe`'s dispatch's): where an axis it holds manual is

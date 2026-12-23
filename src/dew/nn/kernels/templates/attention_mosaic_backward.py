@@ -150,7 +150,7 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                 rows, logits = (folded[0], folded[0], folded[1], folded[1]), None
                 dkv_walk = dataclasses.replace(dkv_walk, folded=True, unscaled_logits=True)
             dq, dk, dv = _dkv_launch(query, key, value, dout, *rows, chosen, dkv_spans, score_params, drop,
-                                     logits, walk=dkv_walk, key_rotary=key_angles)
+                                     logits, walk=dkv_walk, query_rotary=query_angles, key_rotary=key_angles)
         else:
             row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
             folded = (None if tiles.shared_keys
@@ -161,11 +161,12 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                              unscaled_logits=folded is not None and prescale != 1.0)
             if tiles.shared_keys:
                 dq, dk, dv = _coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
-                                          chosen, spans, walk=fused_walk, key_rotary=key_angles)
+                                          chosen, spans, walk=fused_walk, query_rotary=query_angles,
+                                          key_rotary=key_angles)
             else:
                 dq, dk, dv = _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
                                            chosen, spans, drop, folded, walk=fused_walk,
-                                           key_rotary=key_angles)
+                                           query_rotary=query_angles, key_rotary=key_angles)
         mass = (jnp.ones_like(delta) if anchor_value is None
                 else gradient.split_mass(own, others_total, forward_total, shift))
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,

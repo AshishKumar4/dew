@@ -365,7 +365,8 @@ notebooks = ["nbclient", "nbformat", "ipykernel"]
 # The least uv: 0.13.4 is the first whose own CA store leaves out emSign's (GHSA-hq85-5cpj-mr62). uv refuses
 # to run older in this project, setup-uv installs a release at least this, and site/scripts/gen_install.py
 # writes it into the installers that bootstrap uv before any checkout (install.sh, tools/armada/setup.sh, dew
-# tpu setup's script) and into the installation advice.
+# tpu setup's script) and into the installation advice. train-gha.yml names the uv it installs, and main's copy of
+# it tests every head: to require a newer one, raise it there first, in a landing of its own.
 [tool.uv]
 required-version = ">=0.13.4"
 

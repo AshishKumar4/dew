@@ -1,5 +1,6 @@
 """The convolutional and embedding pieces the UNets and the DiT sandwich share."""
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection
@@ -22,7 +23,7 @@ from dew.nn.kernels.formats import CodedRows
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
-from .host_memory import fetched, host_added, rows_at
+from .host_memory import fetched, host_added, on_host, rows_at
 from .norms import GroupNorm, RMSNorm
 from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
@@ -456,6 +457,32 @@ class TokenEmbedding(nn.Embed):
         # placement holds padded, is read as it is held (`dense.lookup_table`), else the one `nn.Embed` draws.
         self.embedding = lookup_table(self, 'embedding', self.embedding_init,
                                       (self.num_embeddings, self.features), self.param_dtype)
+
+    def contracted(self) -> jax.Array:
+        """The table as a product over all its rows reads it (a tied head's, a soft lookup's), on the device:
+        its parameter itself; or, a frozen table held as its rows' codes (`CodedRows`, row 19592: a tied head
+        sliced the codes' holder as a table), its rows decoded where the product reads them
+        (`CodedRows.decoded`), so the product's operands, and the roundings of the logits and their
+        cotangents, are the decoded table's (row 19623: its rows' scales applied past a bf16 product's
+        rounding rounded them otherwise). One in host memory is brought to the device whole, as such a
+        product reads every row."""
+        def read(held: jax.Array | np.ndarray) -> jax.Array:
+            # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
+            if not isinstance(held, jax.Array):
+                return jnp.asarray(held)
+            return fetched(held) if on_host(held) else held
+
+        table = self.embedding
+        if isinstance(table, CodedRows):
+            return dataclasses.replace(table, codes=read(table.codes), scales=read(table.scales)).decoded()
+        return read(table)
+
+    @property
+    def rows_dtype(self) -> jnp.dtype:
+        """The dtype its lookup reads its rows in where the module states none: float32 for a table held as
+        its rows' codes (`rows_at` decodes them so), the table's own otherwise."""
+        table = self.embedding
+        return jnp.dtype(jnp.float32 if isinstance(table, CodedRows) else table.dtype)
 
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):

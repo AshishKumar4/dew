@@ -142,6 +142,22 @@ def sow_selection(module: nn.Module, scores, agreements, visible, budget: int, *
     module.sow(SELECTIONS, "selection",
                {**record, **{name: jnp.asarray(value) for name, value in pooled.items()}})
 
+
+def sow_selection_bounds(module: nn.Module, kept_min, rejected_max, max_score, zero_gap,
+                         max_agreement) -> None:
+    """Sow bounded per-query selection margin statistics under SELECTIONS as `selection_bounds`, for chunked
+    selectors (`qsa.decode_slots`, `qsa.piece_bits`) that rank live windows without materializing full-width
+    score/agreement tables. Never at initialization."""
+    if module.is_initializing():
+        return
+    module.sow(SELECTIONS, "selection_bounds", {
+        "kept_min": kept_min,
+        "rejected_max": rejected_max,
+        "max_score": max_score,
+        "zero_gap": zero_gap,
+        "max_agreement": max_agreement,
+    })
+
 INDEXER_EPS = 1e-8
 """MaxText's `EPS` (src/maxtext/utils/globals.py at 538fe7a3), which its
 `calculate_indexer_loss` adds to the target's normaliser and inside both

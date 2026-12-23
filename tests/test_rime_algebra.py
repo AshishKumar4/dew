@@ -1,14 +1,9 @@
-"""Behavioral and formal-certificate tests for Rime Stage 2b (`rime-algebra`).
-
-Verifies the native Rust e-graph engine, proof analyzer, binary `RIMEDER1` derivation store,
-panic-free PyO3 ingress, typed PRNG/`float0` boundaries, GELU `±FLT_MAX` finite tails, and
-complete elimination of Python `egglog`. (Compiler-only Z3 SMT-LIB2 rewrite proofs live in
-`AshishKumar4/rime/tests/test_smt_audit.py`.)
-"""
+"""Dew's programs through Rime's algebra engine: traced regions priced and rewritten, their proofs, and the
+store that keeps their derivations. What the engine does with no traced program (its rewrites' proofs, the
+calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`, `tests/`)."""
 
 from __future__ import annotations
 
-import hashlib
 import sys
 
 import jax
@@ -73,48 +68,15 @@ def test_algebra_runs_end_to_end_without_python_egglog():
     assert "egglog" not in sys.modules
 
 
-def test_rimeder1_unified_store_roundtrip_and_tamper_rejection(tmp_path):
-    """One unified `RIMEDER1` atomic file store powers `dew.algebra.stored` and rejects any bit flip."""
-    key = hashlib.blake2b(b"rime-stage2b-entry", digest_size=32).hexdigest()
-    payload = b"derived-region-payload-v1\x00\xff\x10"
-    encoded = _rime.algebra_store_encode(key, payload)
-    assert encoded.startswith(b"RIMEDER1")
-    assert _rime.algebra_store_decode(key, encoded) == payload
-
-    wrong_key = hashlib.blake2b(b"wrong-key", digest_size=32).hexdigest()
-    with pytest.raises(_rime.StoreTornError):
-        _rime.algebra_store_decode(wrong_key, encoded)
-
-    for offset in (0, 8, 12, 44, len(encoded) - 1):
-        corrupted = bytearray(encoded)
-        corrupted[offset] ^= 0x01
-        with pytest.raises(_rime.StoreTornError):
-            _rime.algebra_store_decode(key, bytes(corrupted))
-
-    primary = tmp_path / "primary"
-    shipped = tmp_path / "shipped"
-    entry_name = "entry.json"
-    _rime.algebra_store_write_file(str(shipped / entry_name), key, payload)
-    found = _rime.algebra_store_read_from_dirs([str(primary), str(shipped)], entry_name, key)
-    assert found is not None and found[1] == payload
-    assert _rime.algebra_store_read_file(str(primary / entry_name), key) is None
-
-    updated = b"updated-primary-payload"
-    _rime.algebra_store_write_file(str(primary / entry_name), key, updated)
-    found_primary = _rime.algebra_store_read_from_dirs([str(primary), str(shipped)], entry_name, key)
-    assert found_primary is not None and found_primary[1] == updated
-
-    # Production `dew.algebra.stored` uses the exact same `RIMEDER1` file codec.
-    sample_name = "a" * 40
-    framed = stored._framed(sample_name, {"format": stored.FORMAT, "ok": True})
-    assert framed.startswith(b"RIMEDER1")
-    assert stored._record(sample_name, framed)["ok"] is True
-    tampered = bytearray(framed)
-    tampered[-1] ^= 0x01
-    with pytest.raises(stored.Torn):
-        stored._record(sample_name, bytes(tampered))
-    assert len(_rime.RIME_ALGEBRA_SOURCE_DIGEST) == 64
-    assert len(_rime.RIME_SOURCE_DIGEST) == 64
+def test_a_stored_derivation_reads_back_under_its_own_name_alone():
+    """A derivation's record, framed for its name, reads back whole; under another name, or with a bit
+    changed, it is torn."""
+    name, record = "a" * 40, {"format": stored.FORMAT, "ok": True}
+    framed = stored._framed(name, record)
+    assert stored._record(name, framed) == record
+    for held, raw in (("b" * 40, framed), (name, framed[:-1] + bytes([framed[-1] ^ 1]))):
+        with pytest.raises(stored.Torn):
+            stored._record(held, raw)
 
 
 def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
@@ -196,22 +158,6 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         1, 1, 1, 1, "float8_e8m0fnu", [], asks_default=True, dot_arith=None, target=target_h100
     )
     assert pw_e8m0.kept_bytes == 2.0
-    with pytest.raises(ValueError):
-        _rime.algebra_product_work(
-            1, 1, 1, 1, "unknown_fake_dtype", [], asks_default=True, dot_arith=None, target=target_h100
-        )
-    tb_bad_dt = TypedJobBuilder()
-    tb_bad_dt.emit_root("main", Term.bundle((Term.leaf(0),)))
-    bd_nodes, bd_seeds, bd_roots = tb_bad_dt.build()
-    with pytest.raises(ValueError):
-        _rime.native_algebra_price_traced_region(
-            bd_nodes, bd_seeds, bd_roots,
-            target_h100,
-            "fused",
-            {0: {"shape": [4], "dtype": "unknown_fake_dtype"}},
-            [],
-            root_name="main",
-        )
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert (
         planned.extent == (16, 32, 8)
@@ -519,123 +465,15 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     assert terms.analyze(closed_vjp) is not None
 
 
-def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
-    """Invalid domains/arities/ranks raise `ValueError` (never panic/hang); bad queries fail distinctly."""
-    nowhere = _rime.ALGEBRA_NOWHERE
-    for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValueError):
-            _rime.algebra_floor_log2(bad)
-    for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValueError):
-            _rime.algebra_log2_ceil(bad)
-    with pytest.raises(ValueError):
-        _rime.algebra_extremes("clamp", [nowhere, nowhere], [None, None])
-    with pytest.raises(ValueError):
-        _rime.algebra_shared_sign([nowhere], [None, None])
-    with pytest.raises(ValueError):
-        _rime.algebra_apart_bound("div", [None], [nowhere, nowhere], "float32")
-    with pytest.raises(ValueError):
-        _rime.algebra_reshape_kept([0], [2, 3], [6])
-    with pytest.raises(ValueError):
-        _rime.algebra_broadcast_kept([0], [2], [2, 3], [5])
-    with pytest.raises(ValueError):
-        _rime.algebra_broadcast_kept([0, 1], [2, 2], [2, 2], [0, 0])
-    with pytest.raises(ValueError):
-        _rime.algebra_plan_contraction_sums([5], [0], [], [], [16, 32], [32, 8])
-    with pytest.raises(ValueError):
-        _rime.algebra_plan_contraction_sums([0], [0], [0], [1], [16, 16], [16, 16])
-    with pytest.raises(ValueError):
-        _rime.algebra_plan_contraction_sums([1], [0], [], [], [16, 32], [64, 8])
-
-    norm = _rime.NormTrack()
-    with pytest.raises(ValueError):
-        norm.record_reduce_sum(0, 1, 2, [5], -126)
-    with pytest.raises(ValueError):
-        norm.propagate_layout(0, 1, [-1], [1], None)
-
-    # Boundary arithmetic & sign validation: invalid signs, i64::MIN bounds, huge saturation limits.
-    for bad_sign in (-128, -2, 2, 127):
-        with pytest.raises(ValueError):
-            _rime.Apart(sign=bad_sign)
-        with pytest.raises(ValueError):
-            _rime.ALGEBRA_WHOLE._replace(sign=bad_sign)
-    pos_fin = _rime.Apart(floor=0, sign=1, number=True, finite=True)
-    assert _rime.algebra_apart_bound("sqrt", [-(1 << 63)], [pos_fin], "float32") == -(1 << 62)
-    assert _rime.algebra_transcendental_apart("rsqrt", pos_fin, -(1 << 63)).floor == (1 << 62) - 1
-    with pytest.raises(ValueError):
-        _rime.algebra_lag_cancels([], [], [], [], [], [], -1.0)
-    # Duplicate/out-of-range reduction axes and cyclic LagGraph MUST raise ValueError (never panic/wrap).
-    with pytest.raises(ValueError):
-        _rime.algebra_axis_moves("reduce_sum", kind="reduction", reduce_axes=[0, 0], layout=[2])
-    with pytest.raises(ValueError):
-        _rime.algebra_axis_moves("reduce_sum", kind="reduction", reduce_axes=[5], layout=[2])
-    with pytest.raises(ValueError):
-        _rime.algebra_lag_cancels(
-            [{
-                "op": "TermUnary",
-                "children": [0],
-                "text_arg": "neg",
-                "int_arg": 0,
-                "int_vec_arg": [],
-                "shape": [4],
-                "dtype": "float32",
-            }],
-            [],
-            [None],
-            [0],
-            [],
-            [],
-            1.0,
-        )
-    # Deep lag term chain beyond Python's recursion limit serializes iteratively without RecursionError.
-    closed_deep_lag = jax.make_jaxpr(lambda x: jnp.sum(x, axis=-1))(
-        jax.ShapeDtypeStruct((4,), jnp.float32)
-    )
-    deep_region = terms.region(closed_deep_lag)
-    deep_term: Term = Term.leaf(0)
+def test_a_lag_term_deeper_than_pythons_recursion_is_read_whole():
+    """A region whose output is a chain of terms past Python's recursion limit crosses to the engine whole."""
+    region = terms.region(jax.make_jaxpr(lambda x: jnp.sum(x, axis=-1))(
+        jax.ShapeDtypeStruct((4,), jnp.float32)))
+    deep: Term = Term.leaf(0)
     for _ in range(sys.getrecursionlimit() + 200):
-        deep_term = deep_term.unary("neg", 0)
-    deep_region.outputs = [deep_term]
-    assert derive._lag_cancels(deep_region, (), 1.0) is True
-    tb_lim = TypedJobBuilder()
-    tb_lim.emit_root("main", Term.bundle((Term.leaf(0),)))
-    ln, ls, lr = tb_lim.build()
-    with pytest.raises(ValueError):
-        _rime.native_algebra_saturate_and_extract(
-            ln, ls, lr,
-            4,
-            1,
-            ["identities"],
-            setting.target("sm90"),
-            "fused",
-            {0: {"shape": [4], "dtype": "float32"}},
-            [],
-            root_name="main",
-            growth=(1 << 63) - 1,
-        )
-
-    sm = _rime.SoftmaxTrack()
-    with pytest.raises(ValueError):
-        sm.record_reduce_max(0, 1, 2, [3])
-
-    # Unknown rel/func id or missing named root fails loudly with `ValueError`.
-    with _rime.RimeNativeSession() as session:
-        tb_q = TypedJobBuilder()
-        leaf_id = tb_q.bind(Term.leaf(0))
-        tb_q.emit_root("main", Term.bundle((Term.leaf(0),)))
-        qn, qs, qr = tb_q.take_delta()
-        session.ingest_delta(qn, qs, qr)
-        assert session.check_rel(rel_id("positive"), [leaf_id]) is False
-        with pytest.raises(ValueError):
-            session.check_rel(255, [leaf_id])
-        target = setting.target("sm90")
-        with pytest.raises(ValueError):
-            session.lookup_i64(255, [leaf_id])
-        with pytest.raises(ValueError):
-            _rime.native_algebra_price_traced_region(
-                qn, qs, qr, target, "fused", {0: {"shape": [4], "dtype": "float32"}}, [],
-                root_name="missing_root",
-            )
+        deep = deep.unary("neg", 0)
+    region.outputs = [deep]
+    assert derive._lag_cancels(region, (), 1.0) is True
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
@@ -653,217 +491,10 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     assert float(dy_np[2]) == 0.5
 
 
-def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
-    """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced chains
-    outside Walk's monotone domain (a negative exposed latency) and return the exact same optimal
-    price with or without them; a chain of no stages is no chain."""
-    target = setting.target("sm90")
-    with pytest.raises(ValueError):
-        _rime.Chain(exposed=1.0, stages=0)
-    non_monotone_chain = _rime.Chain(exposed=-1.0)
-    leaves_clean = {
-        0: {
-            "shape": [64],
-            "dtype": "float32",
-            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0),
-        },
-        1: {
-            "shape": [64],
-            "dtype": "float32",
-            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0),
-        },
-    }
-    leaves_chained = {
-        0: {
-            "shape": [64],
-            "dtype": "float32",
-            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0, chains=(non_monotone_chain,)),
-        },
-        1: {
-            "shape": [64],
-            "dtype": "float32",
-            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(non_monotone_chain,)),
-        },
-    }
-    tb = TypedJobBuilder()
-    lx, ly = Term.leaf(0), Term.leaf(1)
-    tb.emit_union(lx, ly)
-    tb.emit_root("main", Term.bundle((lx,)))
-    nodes, seeds, root_refs = tb.build()
-
-    for schedule in ("fused", "carry"):
-        out_clean = _rime.native_algebra_saturate_and_extract(
-            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_clean, [],
-            root_name="main", exact=True, exact_step_budget=0,
-        )
-        out_chained = _rime.native_algebra_saturate_and_extract(
-            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_chained, [],
-            root_name="main", exact=True, exact_step_budget=0,
-        )
-        node_clean, cost_clean, work_clean, _, _ = extract.resolve_native_outcome(out_clean)
-        node_chained, cost_chained, work_chained, _, _ = extract.resolve_native_outcome(out_chained)
-        assert cost_clean == cost_chained
-        assert node_clean == node_chained
-        assert work_clean.operations == 1024.0
-        assert work_chained.operations == 1024.0
-        active_level = 2 if schedule == "carry" else 0
-        assert sum(cost_clean[active_level]["summed"]) > 0.0
-
-
-def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_isolated():
-    """Distinct interleaved jobs stay strictly isolated and `CheckedDag` rejects malformed
-    `TermDot`/leaf/literal/root outputs at the Rust boundary before returning to Python."""
-    target = setting.target("sm90")
-    leaves_a = {
-        **{i: {"shape": [8, 6, 16], "dtype": "float32"} for i in range(6)},
-        6: {"shape": [16, 8], "dtype": "float32"},
-    }
-    params_a = [
-        {"prim_name": "mul", "reduce_axes": [], "convert_new_dtype": None, "product": None},
-        {
-            "prim_name": "dot_general",
-            "reduce_axes": [],
-            "convert_new_dtype": None,
-            "product": {
-                "lhs_contracted": [2],
-                "rhs_contracted": [0],
-                "lhs_batch": [],
-                "rhs_batch": [],
-                "lhs_dtype": "float32",
-                "rhs_dtype": "float32",
-                "made_dtype": "float32",
-            },
-        },
-    ]
-
-    def build_valid_a():
-        tb = TypedJobBuilder()
-        t1, t10, t13 = Term.leaf(6), Term.leaf(1), Term.leaf(2)
-        t14 = t10.binary("mul", t13, 0)
-        t15 = t14.dot(t1, 1)
-        tb.emit_set("reach", (), 126)
-        tb.emit_relation("plain", 0)
-        typed_shapes = (
-            (t1, (16, 8)), (t10, (8, 6, 16)), (t13, (8, 6, 16)), (t14, (8, 6, 16)), (t15, (8, 6, 8)),
-        )
-        for node, shp in typed_shapes:
-            tb.emit_set("shape", (node,), shp)
-            tb.emit_set("dtype", (node,), "float32")
-        tb.emit_root("main", Term.bundle((t15,)))
-        return tb.build()
-
-    a_nodes, a_seeds, a_roots = build_valid_a()
-    expected_ok = [([8, 6, 8], "float32")]
-
-    # Distinct A -> B -> A semantic isolation across different shapes, params, and rulesets.
-    reg_b, _, leaves_b, params_b, lits_b, exp_b, b_nodes, b_seeds, b_roots = _pack_traced_region(
-        lambda a, b, c: (a * c) + (b * c),
-        tuple(jax.ShapeDtypeStruct((16, 32), jnp.bfloat16) for _ in range(3)),
-        target,
-    )
-
-    res_a1 = _rime.native_algebra_saturate_and_extract(
-        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
-        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
-    )
-    res_b = _rime.native_algebra_saturate_and_extract(
-        b_nodes, b_seeds, b_roots, reg_b.equations, reg_b.depth, ["identities", "linear"], target, "fused",
-        leaves_b, params_b, root_name="main", literals=lits_b, expected_roots=exp_b,
-    )
-    res_a2 = _rime.native_algebra_saturate_and_extract(
-        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
-        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
-    )
-    assert decode_checked_dag(res_a1["dag"]) == decode_checked_dag(res_a2["dag"])
-    assert decode_checked_dag(res_b["dag"]) != decode_checked_dag(res_a1["dag"])
-
-    # Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
-    tb_bad_dot = TypedJobBuilder()
-    t1_bad = Term.leaf(6)
-    tb_bad_dot.emit_set("shape", (t1_bad,), (16, 8))
-    tb_bad_dot.emit_set("dtype", (t1_bad,), "float32")
-    tb_bad_dot.emit_root("main", Term.bundle((t1_bad.dot(t1_bad, 1),)))
-
-    tb_bad_leaf = TypedJobBuilder()
-    tb_bad_leaf.emit_root("main", Term.bundle((Term.leaf(99),)))
-
-    tb_bad_lit = TypedJobBuilder()
-    tb_bad_lit.emit_root("main", Term.bundle((Term.literal(0),)))
-
-    for bad_tb in (tb_bad_dot, tb_bad_leaf, tb_bad_lit):
-        bn, bs, br = bad_tb.build()
-        with pytest.raises(ValueError):
-            _rime.native_algebra_saturate_and_extract(
-                bn, bs, br, 2, 1, [], target, "fused", leaves_a, params_a, root_name="main", literals=[]
-            )
-    for bad_expected in ([([8, 6, 16], "float32")], [([8, 6, 8], "bfloat16")]):
-        with pytest.raises(ValueError):
-            _rime.native_algebra_saturate_and_extract(
-                a_nodes, a_seeds, a_roots, 4, 3, [], target, "fused", leaves_a, params_a,
-                root_name="main", literals=[], expected_roots=bad_expected,
-            )
-
-
-def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
-    """`CheckedDag` accepts JAX mixed-dtype `lax.pow(f32, i32)` and bool/int `TermSelect` while
-    rejecting param/op mismatches, unregistered primitives, float predicates, and unbound `TermState`."""
-    target = setting.target("sm90")
-    closed_pow = jax.make_jaxpr(lambda x, n: jax.lax.pow(x, n))(
-        ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32)
-    )
-    priced_pow = program.priced(closed_pow, target)
-    assert np.isfinite(priced_pow.value)
-
-    typed_leaves = {
-        0: {"shape": [16, 8], "dtype": "float32"},
-        1: {"shape": [16, 8], "dtype": "bool"},
-        2: {"shape": [16, 8], "dtype": "int32"},
-    }
-    typed_params = [
-        {
-            "prim_name": "add",
-            "prim_kind": "binary",
-            "prim_symbol": "add",
-            "reduce_axes": [],
-            "convert_new_dtype": None,
-            "product": None,
-        },
-        {
-            "prim_name": "add",
-            "prim_kind": None,
-            "prim_symbol": None,
-            "reduce_axes": [],
-            "convert_new_dtype": None,
-            "product": None,
-        },
-    ]
-
-    def bundle_job(expr: Term):
-        tb = TypedJobBuilder()
-        tb.emit_root("main", Term.bundle((expr,)))
-        return tb.build()
-
-    lx, lp = Term.leaf(0), Term.leaf(1)
-    bad_cases = (
-        (lx.compare("lt", lx, 0), [([16, 8], "bool")]),
-        (lx.binary("add", lx, 1), [([16, 8], "float32")]),
-        (Term.select(lx, lx, lx), [([16, 8], "float32")]),
-        (Term.select(lp, Term.state(999, 7), lx), [([16, 8], "float32")]),
-    )
-    for bad_expr, exp in bad_cases:
-        bn, bs, br = bundle_job(bad_expr)
-        with pytest.raises(ValueError):
-            _rime.native_algebra_saturate_and_extract(
-                bn, bs, br, 2, 1, [], target, "fused", typed_leaves, typed_params,
-                root_name="main", literals=[], expected_roots=exp,
-            )
-    for pred_leaf in (1, 2):
-        ok_n, ok_s, ok_r = bundle_job(Term.select(Term.leaf(pred_leaf), lx, lx))
-        ok_res = _rime.native_algebra_saturate_and_extract(
-            ok_n, ok_s, ok_r, 2, 1, [], target, "fused", typed_leaves, typed_params,
-            root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
-        )
-        assert decode_checked_dag(ok_res["dag"]) == Term.bundle((Term.select(Term.leaf(pred_leaf), lx, lx),))
+def test_a_float_raised_to_an_integer_prices():
+    """`jax.lax.pow` of a float by an integer, whose operands' dtypes differ, prices as it is traced."""
+    closed = jax.make_jaxpr(jax.lax.pow)(ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
+    assert np.isfinite(program.priced(closed, setting.target("sm90")).value)
 
 
 def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
@@ -1069,179 +700,35 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
         _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
 
 
-def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
-    return (
-        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
-        {"format": True, "optimum": 1.0, "chosen": [1.0]},
-        {"format": fmt, "optimum": True, "chosen": [1.0]},
-        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
-        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
-        {"format": fmt, "optimum": 1.0, "chosen": [False]},
-        {"format": fmt, "optimum": 1.0, "chosen": "x"},
-        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
-        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
-    )
-
-
-def _assert_bin_verdict_and_linked_dir(tmp_path):
-    """Produces a real `RIMEMLP1` `.bin` verdict and verifies linked store roots and linked
-    `verdicts/` subdirectories stay refused and untouched."""
-    store_root = tmp_path / "store"
-    verdicts_dir = store_root / stored.VERDICTS
-    target = setting.target("sm90")
-    reg, _, leaves, params, lits, exp, nodes, seeds, roots = _pack_traced_region(
-        lambda a, b, c, d: (a + b) + (c + d),
-        tuple(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)),
-        target,
-    )
-    solved = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
-        leaves, params, root_name="main", exact=True, exact_step_budget=0,
-        literals=lits, expected_roots=exp, verdict_writable_dir=str(store_root),
-    )
-    assert solved["verdict_telemetry"]["solved"] >= 1
-    assert solved["verdict_telemetry"]["write_failed"] == 0
-    bin_files = sorted(verdicts_dir.glob("*.bin"))
-    assert len(bin_files) == solved["verdict_telemetry"]["solved"]
-    assert all(_rime.algebra_store_verify_verdict_file(p.stem, str(p)) for p in bin_files)
-    bin_path = bin_files[0]
-    bin_stem, bin_raw = bin_path.stem, bin_path.read_bytes()
-    assert len(bin_stem) == 64
-    assert _rime.algebra_store_verify_verdict_bytes(bin_stem, bin_raw)
-    assert _rime.algebra_store_verify_verdict_file(bin_stem, str(bin_path))
-    assert not _rime.algebra_store_verify_verdict_bytes("0" * 64, bin_raw)
-    tampered_bin = bytearray(bin_raw)
-    tampered_bin[-1] ^= 0x01
-    bad_bin_path = verdicts_dir / f"{'1' * 64}.bin"
-    bad_bin_path.write_bytes(bytes(tampered_bin))
-    assert not _rime.algebra_store_verify_verdict_bytes(bin_stem, bytes(tampered_bin))
-    # 1) Linked `verdicts/` under a real store root refuses reads/CLI and leaves target untouched.
-    sentinel_store = tmp_path / "external_store"
-    sentinel_dir = sentinel_store / stored.VERDICTS
-    sentinel_dir.mkdir(parents=True)
-    sentinel_file = sentinel_dir / bin_path.name
-    sentinel_file.write_bytes(bin_raw)
-    linked_sub_root = tmp_path / "linked_sub_root"
-    linked_sub_root.mkdir()
-    linked_verdicts = linked_sub_root / stored.VERDICTS
-    linked_verdicts.symlink_to(sentinel_dir)
-    linked_bin = linked_verdicts / bin_path.name
-    res_linked_sub = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
-        leaves, params, root_name="main", exact=True, exact_step_budget=0,
-        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_sub_root),
-    )
-    assert res_linked_sub["verdict_telemetry"]["refused"] >= 1
-    assert res_linked_sub["verdict_telemetry"]["write_failed"] >= 1
-    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
-    # 2) Linked configured store root ABOVE a real `verdicts/` subdir is also refused consistently.
-    linked_store_root = tmp_path / "linked_store_root"
-    linked_store_root.symlink_to(sentinel_store)
-    linked_root_bin = linked_store_root / stored.VERDICTS / bin_path.name
-    res_linked_root = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
-        leaves, params, root_name="main", exact=True, exact_step_budget=0,
-        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_store_root),
-    )
-    assert res_linked_root["verdict_telemetry"]["refused"] >= 1
-    assert res_linked_root["verdict_telemetry"]["write_failed"] >= 1
-    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_root_bin))
-    assert sentinel_file.read_bytes() == bin_raw
-    assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]
-    return verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin
-
-
-def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
-    """`_rime` verifies both `RIMEMLP1` `.bin` and legacy `.json` `RIMEDER1` verdicts and
-    `python -m _rime_store verify` runs without importing `jax`, `numpy`, or `dew`."""
-    import os
+def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):
+    """`python -m _rime_store verify -z` answers for each path of a batch: a verdict under its own name in a
+    `verdicts` directory is ok; one torn, misnamed, missing or anywhere else is bad, with why. A path that
+    would break its lines ends the batch; `limit` prints the most bytes a verdict holds. The command imports
+    neither JAX nor NumPy nor Dew."""
     import subprocess
 
-    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
-    probe_code = (
-        "import _rime_store, sys; "
-        "assert not [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; print('ok')"
-    )
-    probe = subprocess.run(
-        [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
-    )
-    assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
-    verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin = (
-        _assert_bin_verdict_and_linked_dir(tmp_path)
-    )
-    good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
-    good_path = verdicts_dir / f"{good_name}.json"
-    good_raw = stored._framed(
-        good_name, {"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25},
-    )
-    good_path.write_bytes(good_raw)
-    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
-    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
-    assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
-    float_fmt_id = "c" * 40
-    float_fmt_path = verdicts_dir / f"{float_fmt_id}.json"
-    float_fmt_raw = stored._framed(float_fmt_id, {"format": float(fmt), "optimum": 1.0, "chosen": [1.0]})
-    float_fmt_path.write_bytes(float_fmt_raw)
-    assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
-    for bad_num, rec in enumerate(_bad_verdict_records(fmt)):
-        bad_id = f"{bad_num:040x}"
-        assert not _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)), rec
-    sym_id, sym_target = "d" * 40, tmp_path / "real_verdict.json"
-    sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
-    sym_path = verdicts_dir / f"{sym_id}.json"
-    sym_path.symlink_to(sym_target)
-    assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
-    oversized_id = "e" * 40
-    oversized_payload = (
-        f'{{"format":{fmt},"optimum":1.0,"chosen":[1.0]' + (" " * _rime.ALGEBRA_MAX_VERDICT_BYTES) + "}"
-    ).encode()
-    oversized_raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(oversized_id), oversized_payload)
-    oversized_path = verdicts_dir / f"{oversized_id}.json"
-    oversized_path.write_bytes(oversized_raw)
-    assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
-    bad_ver_id = "9" * 40
-    bad_ver_path = verdicts_dir / f"{bad_ver_id}.json"
-    bad_ver_body = (
-        b"RIMEDER1" + (99).to_bytes(4, "little") + bytes.fromhex(_rime.algebra_store_key_hex(bad_ver_id))
-        + (2).to_bytes(8, "little") + b"{}"
-    )
-    bad_ver_path.write_bytes(bad_ver_body)
-    bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
-    assert not _rime.algebra_store_verify_verdict_file(bad_ver_id, str(bad_ver_path))
-    wrong_ext = verdicts_dir / f"{good_name}.bin"
-    wrong_ext.write_bytes(good_raw)
-    batch = [
-        str(oversized_path), str(sym_path), str(linked_bin), str(linked_root_bin), str(bad_ver_path),
-        str(float_fmt_path), str(bin_path), str(bad_bin_path), str(good_path), str(wrong_ext),
-    ]
-    cli = subprocess.run(
-        [sys.executable, "-m", "_rime_store", "verify", "-z"],
-        input=b"\0".join(p.encode() for p in batch) + b"\0", capture_output=True, check=False, env=env,
-    )
-    assert cli.returncode == 0, cli.stderr.decode(errors="replace")
-    dispositions: dict[str, str] = {}
-    for line in cli.stdout.decode().splitlines():
-        parts = line.split("\t")
-        assert parts[0] in ("ok", "bad") and len(parts) == (2 if parts[0] == "ok" else 3), line
-        if parts[0] == "bad":
-            assert parts[2].strip(), line
-        assert parts[1] not in dispositions, line
-        dispositions[parts[1]] = parts[0]
-    assert set(dispositions) == set(batch)
-    assert {p for p, status in dispositions.items() if status == "ok"} == {str(bin_path), str(good_path)}
-    assert subprocess.run(
-        [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
-        capture_output=True, text=True, check=False, env=env,
-    ).returncode != 0
-    limit_cli = subprocess.run(
-        [sys.executable, "-m", "_rime_store", "limit"],
-        capture_output=True, text=True, check=False, env=env,
-    )
-    assert limit_cli.returncode == 0 and limit_cli.stdout == f"{_rime.ALGEBRA_MAX_VERDICT_BYTES}\n"
-    assert subprocess.run(
-        [sys.executable, "-m", "_rime_store", "limit", "extra"],
-        capture_output=True, text=True, check=False, env=env,
-    ).returncode != 0
+    def ran(*arguments, given: bytes = b""):
+        return subprocess.run([sys.executable, *arguments], input=given, capture_output=True, check=False)
+
+    alone = ran("-c", "import _rime_store, sys; print(*{'jax', 'numpy', 'dew'} & {*sys.modules})")
+    assert alone.returncode == 0 and not alone.stdout.strip(), alone
+    name, other = "0" * 39 + "1", "0" * 39 + "2"
+    verdicts = tmp_path / "verdicts"
+    verdicts.mkdir()
+    raw = stored._framed(name, {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.5, "chosen": [0.0, 1.0]})
+    good, *written = (verdicts / f"{name}.json", verdicts / f"{other}.json", verdicts / f"{name}.bin",
+                      tmp_path / f"{name}.json")
+    for path in (good, *written):
+        path.write_bytes(raw)
+    asked = [str(path) for path in (*written, verdicts / f"{'3' * 40}.json", good)]
+    answered = ran("-m", "_rime_store", "verify", "-z",
+                   given=b"".join(each.encode() + b"\0" for each in asked))
+    assert answered.returncode == 0, answered.stderr
+    lines = [line.split("\t") for line in answered.stdout.decode().splitlines()]
+    assert [line[:2] for line in lines] == [*(["bad", each] for each in asked[:-1]), ["ok", str(good)]]
+    assert all(len(line) == 3 and line[2].strip() for line in lines[:-1]), lines
+    assert ran("-m", "_rime_store", "verify", f"{good}\n").returncode == 2
+    assert ran("-m", "_rime_store", "limit").stdout == b"%d\n" % _rime.ALGEBRA_MAX_VERDICT_BYTES
 
 
 def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_ids():
