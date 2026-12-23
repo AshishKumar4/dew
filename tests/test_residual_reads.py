@@ -2058,13 +2058,14 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
 def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_ran(reads):
     """A loop whose passes are recomputed (`Loop.remat`), plain, or reading residuals and drawing dropout
     masks, its forward run inside `jax.vjp` under a caller's Flax method interceptor scaling its layers'
-    feed-forwards by a trainable coefficient the loss is differentiated in, its pullback run after the
-    interceptor's block closed: its reverse applies each span's sub-blocks again in the run's own scope
-    (`scoped.applied_in_scope`), drawing its forward's masks, by the program its forward staged, intercepted,
-    what that program closes over (the coefficient) an operand of the span's rule (`spanned._staged`). So its
-    logits, every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
-    residuals (check 1; row 17115 and its review: the reverse applied them under whatever was installed where
-    it ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
+    feed-forwards by trainable coefficients, one a feature, that the loss is differentiated in, its
+    pullback run after the interceptor's block closed: its reverse applies each span's sub-blocks again in
+    the run's own scope (`scoped.applied_in_scope`), drawing its forward's masks, by the program its
+    forward staged, intercepted, what that program closes over (the coefficients) an operand of the span's
+    rule (`spanned._staged`). So its logits, every parameter's gradient and the coefficients' are those of
+    the same loop keeping its forward's residuals (check 1; row 17115 and its review: the reverse applied
+    them under whatever was installed where it ran, here none, and closed over the coefficients again,
+    taking no cotangent of them)."""
     from model_support import with_logit_cotangent
     from test_loop import VOCAB, drawn, tiny
 
@@ -2091,8 +2092,9 @@ def test_a_recomputed_loops_reverse_runs_the_masks_and_interceptors_its_forward_
     plain = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
 
     def draw(seed):
-        # The coefficient drawn beside the variables, widened with them for the truth.
-        return (*plain(seed), np.float32(1.25 + seed / 64))
+        # A coefficient a feature, drawn beside the variables and widened with them for the truth.
+        scale = np.random.default_rng([17115, seed]).uniform(1.0, 2.0, kept.emb_features)
+        return (*plain(seed), scale.astype(np.float32))
     assert_as_exact(run(recomputed), dew_path(run(kept)), draw,
                     "a recomputed loop's reverse, its forward masked and intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
