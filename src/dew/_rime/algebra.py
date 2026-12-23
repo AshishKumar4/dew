@@ -21,7 +21,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from typing import ClassVar, NamedTuple, Protocol, Self, SupportsIndex, TypedDict
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, Self, SupportsIndex, TypedDict
 
 import jax
 import numpy as np
@@ -31,6 +31,9 @@ from jax.extend import core as jcore
 from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
 from dew.nn.kernels.targets import GpuTarget
+
+if TYPE_CHECKING:
+    from rime._rime import CheckedDagDict
 
 type ScalarArg = (
     int | float | str | bool | SupportsIndex | tuple[SupportsIndex, ...] | tuple[AlgebraNode, ...]
@@ -82,11 +85,6 @@ class ParamPricePayload(TypedDict):
     shaped_kind: str | None
     shaped_dims: list[int]
     shaped_axes: list[int]
-
-
-class CheckedDagPayload(TypedDict):
-    root: int
-    nodes: list[tuple[object, ...]]
 
 
 class _Schema(NamedTuple):
@@ -859,51 +857,32 @@ class TypedJobBuilder:
         return self._nodes, self._seeds, self._roots
 
 
-def decode_checked_dag(payload: CheckedDagPayload | Mapping[str, object]) -> ArenaValue:
+def decode_checked_dag(payload: CheckedDagDict) -> ArenaValue:
     """Iterative O(V+E) postorder decoder turning a validated Rust `CheckedDag` payload directly
-    into a hash-consed `AlgebraNode`, tuple, or scalar with zero regex or JSON atom parsing."""
-    raw_nodes = payload["nodes"]
-    root_index = payload["root"]
-    if not isinstance(raw_nodes, list) or not isinstance(root_index, int):
-        raise TypeError("malformed CheckedDag payload")
+    into a hash-consed `AlgebraNode`, tuple, or scalar with zero regex or JSON atom parsing: each entry by
+    its form (children before parents, as Rust validated them)."""
     dt = _schema().dag_tags
     scalar_tags = (dt["Int"], dt["Float"], dt["Str"])
     tag_empty, tag_vec, tag_ctor, tag_prim = dt["VecEmpty"], dt["VecOf"], dt["Ctor"], dt["PrimCtor"]
-    decoded: list[ArenaValue] = [0] * len(raw_nodes)
-    for node_pos, entry in enumerate(raw_nodes):
-        if not isinstance(entry, tuple) or not entry:
-            raise TypeError(f"malformed CheckedDag entry at index {node_pos}: {entry!r}")
-        tag = entry[0]
-        if tag in scalar_tags:
-            atom = entry[1]
-            if not isinstance(atom, (int, float, str)):
-                raise TypeError(f"malformed CheckedDag atom at index {node_pos}: {atom!r}")
-            decoded[node_pos] = atom
-        elif tag == tag_empty:
-            decoded[node_pos] = ()
-        elif tag == tag_vec:
-            child_ids = entry[1]
-            if not isinstance(child_ids, list):
-                raise TypeError(f"malformed CheckedDag VecOf children at index {node_pos}: {child_ids!r}")
-            decoded[node_pos] = tuple(decoded[int(c)] for c in child_ids)
-        elif tag == tag_ctor:
-            op = entry[1]
-            child_ids = entry[2]
-            if not isinstance(op, str) or not isinstance(child_ids, list):
-                raise TypeError(f"malformed CheckedDag ctor at index {node_pos}: {entry!r}")
-            decoded[node_pos] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(c)]) for c in child_ids))
-        elif tag == tag_prim:
-            op = entry[1]
-            prim = entry[2]
-            child_ids = entry[3]
-            if not isinstance(op, str) or not isinstance(prim, str) or not isinstance(child_ids, list):
-                raise TypeError(f"malformed CheckedDag prim ctor at index {node_pos}: {entry!r}")
-            args: list[NodeArg] = [_as_node_arg(decoded[int(c)]) for c in child_ids]
-            args.insert(1, prim)
-            decoded[node_pos] = _OP_TO_CLS[op](op, tuple(args))
-        else:
-            raise ValueError(f"unknown CheckedDag node tag {tag!r} at index {node_pos}")
-    return decoded[root_index]
+    decoded: list[ArenaValue] = [0] * len(payload["nodes"])
+    for node_pos, entry in enumerate(payload["nodes"]):
+        match entry:
+            case (tag, int() | float() | str() as atom) if tag in scalar_tags:
+                decoded[node_pos] = atom
+            case (tag, *_) if tag == tag_empty:
+                decoded[node_pos] = ()
+            case (tag, list() as children) if tag == tag_vec:
+                decoded[node_pos] = tuple(decoded[int(child)] for child in children)
+            case (tag, str() as op, list() as children) if tag == tag_ctor:
+                decoded[node_pos] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(child)])
+                                                             for child in children))
+            case (tag, str() as op, str() as prim, list() as children) if tag == tag_prim:
+                args: list[NodeArg] = [_as_node_arg(decoded[int(child)]) for child in children]
+                args.insert(1, prim)
+                decoded[node_pos] = _OP_TO_CLS[op](op, tuple(args))
+            case _:
+                raise ValueError(f"unknown CheckedDag node {entry!r} at index {node_pos}")
+    return decoded[payload["root"]]
 
 
 def _as_node_arg(value: ArenaValue) -> NodeArg:
@@ -945,132 +924,61 @@ class _PriceableRegion(Protocol):
     @property
     def leaves(self) -> int: ...
     @property
-    def literals(self) -> Sequence[object]: ...
+    def literals(self) -> Sequence[jax.typing.ArrayLike]: ...
     @property
     def products(self) -> Mapping[int, _ProductMeta]: ...
     @property
-    def params(self) -> Sequence[tuple[jcore.Primitive, Mapping[str, object]]]: ...
-
-
-def _req_int(raw: object) -> int:
-    if isinstance(raw, (int, np.integer)):
-        return int(raw)
-    raise TypeError(f"expected integer parameter, got {type(raw).__name__}: {raw!r}")
-
-
-def _req_int_list(raw: object) -> list[int]:
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        return [_req_int(entry) for entry in raw]
-    raise TypeError(f"expected integer sequence parameter, got {type(raw).__name__}: {raw!r}")
-
-
-def _req_dim_numbers(raw: object) -> tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]:
-    if isinstance(raw, tuple) and len(raw) == 2:
-        contract, batch = raw
-        if (
-            isinstance(contract, tuple)
-            and len(contract) == 2
-            and isinstance(batch, tuple)
-            and len(batch) == 2
-        ):
-            return (
-                (_req_int_list(contract[0]), _req_int_list(contract[1])),
-                (_req_int_list(batch[0]), _req_int_list(batch[1])),
-            )
-    raise TypeError(f"expected dot_general dimension_numbers, got {raw!r}")
-
-
-def _as_proof_dtype(raw: object) -> _rime_proofs.ProofDType:
-    if isinstance(raw, (str, np.dtype, type, jax.dtypes.extended)):
-        return raw
-    raise TypeError(f"expected dtype parameter, got {type(raw).__name__}: {raw!r}")
-
-
-def _as_precision_like(raw: object) -> jax.lax.PrecisionLike:
-    if raw is None or isinstance(
-        raw, (str, jax.lax.Precision, jax.lax.DotAlgorithm, jax.lax.DotAlgorithmPreset)
-    ):
-        return raw
-    if isinstance(raw, tuple) and len(raw) == 2:
-        left, right = raw
-        if isinstance(left, str) and isinstance(right, str):
-            return (left, right)
-        if isinstance(left, jax.lax.Precision) and isinstance(right, jax.lax.Precision):
-            return (left, right)
-    raise TypeError(f"expected PrecisionLike parameter, got {raw!r}")
+    def params(self) -> Sequence[tuple[jcore.Primitive, Mapping]]: ...
 
 
 def _pack_param_payload(
     param_index: int,
     primitive: jcore.Primitive,
-    params: Mapping[str, object],
+    params: Mapping,
     products: Mapping[int, _ProductMeta],
     operations: Mapping[jcore.Primitive, _LanguageOp],
 ) -> ParamPricePayload:
-    conv_dtype: str | None = None
-    if "new_dtype" in params:
-        conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["new_dtype"]))
-    elif params.get("out_dtype") is not None:
-        conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["out_dtype"]))
+    terms = _rime_proofs.equation_terms(primitive, params)
     shaped_kind: str | None = None
     shaped_dims: list[int] = []
     shaped_axes: list[int] = []
-    if primitive is jax.lax.broadcast_in_dim_p and "shape" in params and "broadcast_dimensions" in params:
+    if primitive is jax.lax.broadcast_in_dim_p:
         shaped_kind = "broadcast_in_dim"
-        shaped_dims = _req_int_list(params["shape"])
-        shaped_axes = _req_int_list(params["broadcast_dimensions"])
-    elif primitive is jax.lax.transpose_p and "permutation" in params:
-        shaped_kind = "transpose"
-        shaped_axes = _req_int_list(params["permutation"])
-    elif primitive is jax.lax.reshape_p and "new_sizes" in params:
-        shaped_kind = "reshape"
-        shaped_dims = _req_int_list(params["new_sizes"])
+        shaped_dims, shaped_axes = list(params["shape"]), list(params["broadcast_dimensions"])
+    elif primitive is jax.lax.transpose_p:
+        shaped_kind, shaped_axes = "transpose", list(params["permutation"])
+    elif primitive is jax.lax.reshape_p:
+        shaped_kind, shaped_dims = "reshape", list(params["new_sizes"])
         if params.get("dimensions") is not None:
-            shaped_axes = _req_int_list(params["dimensions"])
-    elif primitive is jax.lax.squeeze_p and "dimensions" in params:
-        shaped_kind = "squeeze"
-        shaped_axes = _req_int_list(params["dimensions"])
+            shaped_axes = list(params["dimensions"])
+    elif primitive is jax.lax.squeeze_p:
+        shaped_kind, shaped_axes = "squeeze", list(params["dimensions"])
     registered = operations.get(primitive)
-    prim_kind = registered.kind if registered is not None else None
-    prim_symbol = (
-        (registered.monoid if registered.monoid is not None else registered.symbol)
-        if registered is not None
-        else None
-    )
     entry: ParamPricePayload = {
         "prim_name": primitive.name,
-        "prim_kind": prim_kind,
-        "prim_symbol": prim_symbol,
-        "reduce_axes": _req_int_list(params["axes"]) if "axes" in params else [],
-        "convert_new_dtype": conv_dtype,
-        "reduce_precision_bits": (
-            (_req_int(params["exponent_bits"]), _req_int(params["mantissa_bits"]))
-            if "exponent_bits" in params and "mantissa_bits" in params
-            else None
-        ),
-        "int_pow_exponent": (
-            _req_int(params["y"]) if primitive is jax.lax.integer_pow_p and "y" in params else None
-        ),
+        "prim_kind": None if registered is None else registered.kind,
+        "prim_symbol": None if registered is None else (registered.monoid or registered.symbol),
+        "reduce_axes": list(terms.axes),
+        "convert_new_dtype": terms.new_dtype or terms.out_dtype,
+        "reduce_precision_bits": terms.precision_bits,
+        "int_pow_exponent": terms.power,
         "product": None,
         "shaped_kind": shaped_kind,
         "shaped_dims": shaped_dims,
         "shaped_axes": shaped_axes,
     }
-    if primitive is jax.lax.dot_general_p and param_index in products:
+    if terms.contracted is not None and terms.batched is not None and param_index in products:
         prod = products[param_index]
-        lhs_dt = prod.operands[0] if len(prod.operands) > 0 else None
-        rhs_dt = prod.operands[1] if len(prod.operands) > 1 else None
-        if lhs_dt is not None and rhs_dt is not None:
-            (lhs_c, rhs_c), (lhs_b, rhs_b) = _req_dim_numbers(params["dimension_numbers"])
-            precision = _as_precision_like(params.get("precision"))
+        if len(prod.operands) > 1 and prod.operands[0] is not None and prod.operands[1] is not None:
+            lhs_dt, rhs_dt = prod.operands[0], prod.operands[1]
             dot_arith, dot_tpu_preset, prec_names, asks_default = _rime_op_work._dot_mode_inputs(
-                precision, lhs_dt, rhs_dt
+                terms.precision, lhs_dt, rhs_dt
             )
             entry["product"] = {
-                "lhs_contracted": lhs_c,
-                "rhs_contracted": rhs_c,
-                "lhs_batch": lhs_b,
-                "rhs_batch": rhs_b,
+                "lhs_contracted": list(terms.contracted[0]),
+                "rhs_contracted": list(terms.contracted[1]),
+                "lhs_batch": list(terms.batched[0]),
+                "rhs_batch": list(terms.batched[1]),
                 "lhs_dtype": _rime_proofs._dtype_name(lhs_dt),
                 "rhs_dtype": _rime_proofs._dtype_name(rhs_dt),
                 "made_dtype": _rime_proofs._dtype_name(prod.made),
@@ -1149,23 +1057,10 @@ def build_region_contract(
         lit_term = Term.literal(lit_idx)
         ext = extents.get(lit_term)
         dt = dtypes.get(lit_term)
-        if ext is not None:
-            shape = [int(d) for d in ext]
-        elif isinstance(lit_val, (np.ndarray, np.generic, jax.Array)):
-            shape = [int(d) for d in lit_val.shape]
-        elif isinstance(lit_val, (int, float, bool, complex)):
-            shape = []
-        else:
-            shape = _req_int_list(getattr(lit_val, "shape", ()))
-        if dt is not None:
-            raw_dt: _rime_proofs.ProofDType = dt
-        elif isinstance(lit_val, (np.ndarray, np.generic, jax.Array)):
-            raw_dt = _as_proof_dtype(lit_val.dtype)
-        elif isinstance(lit_val, (int, float, bool, complex)):
-            raw_dt = np.asarray(lit_val).dtype
-        else:
-            raw_dt = _as_proof_dtype(getattr(lit_val, "dtype", None))
-        dt_name, _ = _rime_proofs.dtype_name_and_bytes(raw_dt)
+        # A literal's own shape and dtype where the region states none: an array's (`np.shape` and
+        # `np.result_type` read its own, no transfer), a Python scalar's as NumPy types it.
+        shape = [int(d) for d in (ext if ext is not None else np.shape(lit_val))]
+        dt_name, _ = _rime_proofs.dtype_name_and_bytes(dt if dt is not None else np.result_type(lit_val))
         literals_out.append((shape, dt_name))
 
     expected_out: list[tuple[list[int] | None, str | None]] | None = None

@@ -18,6 +18,7 @@ from jax import lax
 from jax._src import ad_util, core as jax_core
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
+from dew._rime.algebra_proofs import equation_terms
 from dew._rime.facts import IEEE_DIVISION, MOSAIC_DIVISION, SOFTWARE_DIVISION, TPU_PASSES, Work
 from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
@@ -44,12 +45,6 @@ TPU_ALGORITHMS = {
     )
     if (precision_name := _rime.facts_tpu_algorithm_precision(preset.name)) is not None
 }
-
-TPU_UNTAKEN = frozenset({
-    jax.lax.DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3,
-    jax.lax.DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X4,
-})
-
 
 def _dot_mode_inputs(
     precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype
@@ -109,12 +104,6 @@ APPROXIMATED = frozenset(_resolve_primitive(name) for name in _rime.facts_specia
 SPECIAL_FUNCTIONS = APPROXIMATED
 _FORM_PRIMITIVES = tuple((name, _resolve_primitive(name)) for name in _rime.facts_form_prim_names())
 
-POLYNOMIAL_FORMS: Mapping = {
-    prim: work
-    for name, prim in _FORM_PRIMITIVES
-    if (work := _rime.facts_polynomial_form(name)) is not None
-}
-
 APPROXIMATE_FORMS: Mapping = {
     prim: work
     for name, prim in _FORM_PRIMITIVES
@@ -125,27 +114,6 @@ ACCURATE_FORMS: Mapping = {
     prim: work
     for name, prim in _FORM_PRIMITIVES
     if (work := _rime.facts_kernel_form("accurate", name)) is not None
-}
-
-XLA_FORMS: Mapping = {
-    prim: work
-    for name, prim in _FORM_PRIMITIVES
-    if (work := _rime.facts_xla_form(name)) is not None
-}
-
-_CONV_DTYPES = (
-    ("float32", np.dtype(jnp.float32)),
-    ("bfloat16", np.dtype(jnp.bfloat16)),
-    ("float16", np.dtype(jnp.float16)),
-    ("float8_e4m3fn", np.dtype(jnp.float8_e4m3fn)),
-    ("int32", np.dtype(jnp.int32)),
-)
-
-CONVERSION_FORMS: Mapping = {
-    (src_dt, dst_dt): work
-    for src_name, src_dt in _CONV_DTYPES
-    for dst_name, dst_dt in _CONV_DTYPES
-    if (work := _rime.facts_conversion_form(src_name, dst_name)) is not None
 }
 
 KERNEL_FORMS: Mapping = {"approximate": APPROXIMATE_FORMS, "accurate": ACCURATE_FORMS}
@@ -232,29 +200,19 @@ def operation_work(
     out_elements = [float(elements_of(aval)) for aval in outputs]
     forms_kind, custom_override = _classify_forms(forms, primitive)
 
-    reduce_precision_bits: tuple[int, int] | None = None
-    int_pow_exponent: int | None = None
-    convert_new_dtype: str | None = None
+    terms = equation_terms(primitive, params)
+    reduce_precision_bits = terms.precision_bits if primitive is lax.reduce_precision_p else None
+    convert_new_dtype = terms.new_dtype if primitive is lax.convert_element_type_p else None
     dot_contracted_elements: float | None = None
     dot_arith: tuple[bool, int, int, int] | None = None
     dot_tpu_preset: str | None = None
     dot_precision_names: list[str] = []
     dot_asks_default = False
-
-    if primitive is lax.reduce_precision_p:
-        reduce_precision_bits = (int(params["exponent_bits"]), int(params["mantissa_bits"]))
-    elif primitive is lax.integer_pow_p:
-        int_pow_exponent = int(params["y"])
-    elif primitive is lax.convert_element_type_p:
-        new_dtype = params.get("new_dtype")
-        if new_dtype is not None:
-            convert_new_dtype = str(jnp.dtype(new_dtype))
-    elif primitive is lax.dot_general_p:
-        (contracted, _), _ = params["dimension_numbers"]
+    if terms.contracted is not None:
         lhs, rhs = inputs[:2]
-        dot_contracted_elements = float(math.prod(lhs.shape[dim] for dim in contracted))
+        dot_contracted_elements = float(math.prod(lhs.shape[dim] for dim in terms.contracted[0]))
         dot_arith, dot_tpu_preset, dot_precision_names, dot_asks_default = _dot_mode_inputs(
-            params.get("precision"), lhs.dtype, rhs.dtype
+            terms.precision, lhs.dtype, rhs.dtype
         )
 
     return _rime.facts_operation_work(
@@ -268,7 +226,7 @@ def operation_work(
         custom_form_override=custom_override,
         fp32_override=fp32,
         reduce_precision_bits=reduce_precision_bits,
-        int_pow_exponent=int_pow_exponent,
+        int_pow_exponent=terms.power,
         convert_new_dtype=convert_new_dtype,
         dot_contracted_elements=dot_contracted_elements,
         dot_arith=dot_arith,
@@ -325,20 +283,16 @@ __all__ = [
     "ACCURATE_FORMS",
     "APPROXIMATED",
     "APPROXIMATE_FORMS",
-    "CONVERSION_FORMS",
     "ELEMENTWISE",
     "IEEE_DIVISION",
     "KERNEL_FORMS",
     "MOSAIC_DIVISION",
     "OPERATIONS",
-    "POLYNOMIAL_FORMS",
     "REDUCTIONS",
     "SOFTWARE_DIVISION",
     "SPECIAL_FUNCTIONS",
     "TPU_ALGORITHMS",
     "TPU_PASSES",
-    "TPU_UNTAKEN",
-    "XLA_FORMS",
     "eight",
     "elements_of",
     "is_free_primitive",
