@@ -45,7 +45,7 @@ def _compiles_natively(step, operands) -> None:
     pytest.param(FORMED[0], 'the gated delta rule', 16, False, id='gated_delta_rule-one',
                  marks=pytest.mark.check1_shards(seeds=16, per_task=8)),
     pytest.param(FORMED[0], 'the gated delta rule', 16, True, id='gated_delta_rule-packed',
-                 marks=pytest.mark.check1_shards(seeds=16, per_task=4)),
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=2)),
     pytest.param(FORMED[4], 'the rated scan', 32, False, id='rated_scan-one',
                  marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
     pytest.param(FORMED[4], 'the rated scan', 32, True, id='rated_scan-packed',
@@ -64,7 +64,9 @@ def test_a_decayed_recurrence_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
     the rounding of what the row sums (row 16484). The rated scan's keys' gradient summed its scores'
     products from each pair's own token on lay 1.82 times the reference's distance (ledger 17126); its packed
     rate's gradient's draws spread past 16 seeds' interval (`dew.parity.Inconclusive`), 32 its own. The gated
-    delta rule's packed draws four a task: eight took a task 521 s, past a group's 480 (row 17452)."""
+    delta rule's packed draws two a task, each its interpreted forward and backward of about 19 s on a
+    quiet host: eight took a task 521 s, past a group's 480 (row 17452), and four 525 s on a busy one (row
+    19590)."""
     bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
     (sample,) = hooked_draw(hooks, packed, 0)
     leaves, tree = jax.tree.flatten(sample)
