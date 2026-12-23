@@ -1054,7 +1054,8 @@ def _typed(backward, parameters: int = 0, *, choice: Choice = Choice.RMS_NORM):
     return typed
 
 
-def _realized(forward, backward, *, hooking: bool = False, forming: bool = False) -> Realization:
+def _realized(forward, backward, *, hooking: bool = False, forming: bool = False,
+              parts: bool = False) -> Realization:
     """A fused kernel's launch as the binder takes it (`derivatives.Realization`): its value and what its
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
@@ -1062,10 +1063,11 @@ def _realized(forward, backward, *, hooking: bool = False, forming: bool = False
     meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
     (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue). With
     `hooking`, its pullback hooked too (`Realization.hooked`): `backward` takes a hook on its first operand's
-    cotangent, whose consumers the algebra pass fuses into the reverse launch. With `forming`, its pullback
-    with its first operand formed in the launch (`Realization.formed`): `backward` takes `formed`, a `Hook`
-    making that operand's tiles from its sides, which the algebra pass fills with the program making it, the
-    operand itself handed as a zero never read."""
+    cotangent, whose consumers the algebra pass fuses into the reverse launch; with `parts`, a hook taking
+    every part of a collapsed cotangent's tile at once (`Realization.hooked_parts`). With `forming`, its
+    pullback with its first operand formed in the launch (`Realization.formed`): `backward` takes `formed`, a
+    `Hook` making that operand's tiles from its sides, which the algebra pass fills with the program making
+    it, the operand itself a zero never read."""
     def pulled(saved, operands, cotangents, live, **formed):
         leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents, **formed),
                                                         operands, strict=True) if operand is not None]
@@ -1086,7 +1088,8 @@ def _realized(forward, backward, *, hooking: bool = False, forming: bool = False
         return forward(*operands)[0]
 
     return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value,
-                       hooked=hooked if hooking else None, formed=pulled if forming else None)
+                       hooked=hooked if hooking else None, formed=pulled if forming else None,
+                       hooked_parts=parts)
 
 
 class _Norm(NamedTuple):
@@ -1353,8 +1356,8 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
         injected = None if branch is None else jnp.sum(
             dx.astype(jnp.float32) * branch.astype(jnp.float32)[..., None, :], axis=-1)
         return dx, *zeros, injected
-    if hook is not None and hook.fn is None:
-        raise ValueError("a hook of no function fuses nothing into a norm's reverse")
+    if hook is not None and (hook.fn is None or isinstance(hook.fn, formed_rows.AtOnce)):
+        raise ValueError(f"a norm's reverse fuses a hook on a row's own cotangent, not {hook.fn!r}")
     if hook is None and norm.kernel == 'rime' and norm.epilogue is None:
         return _rime_rows.rime_rms_bwd(stream, scale, gate, mean_square, dy, ds, norm, branch)
     sides = () if hook is None else _laid_sides(hook, stream.shape)[0]
@@ -1408,11 +1411,11 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     `_laid_sides`' with parts), its outputs in `stored_as`'s dtypes, each the streams' shape, formed in the
     launch a stream's tile each (or a hook of named sides' summed over the streams, `[..., width]`, or along
     each stream's row, `[..., parts]`: `formed_rows.Row`, `RowSums`), the streams' own cotangent then None
-    (its consumers' outputs replace it); none without. A hook whose sides all follow named axes
-    (`formed_rows.laid`) takes every stream's tile at once, each side read across the parts
-    (`formed_rows.Cotangent`'s `kinds`): a mix of the streams' cotangents formed in the launch from its
-    weights and the cotangents it mixes, never written (row 15739). Refused (`KernelRefused`) where some of
-    its sides follow named axes and some dimensions. With `formed` (a `Hook` forming the streams from its
+    (its consumers' outputs replace it); none without. A hook of a `formed_rows.AtOnce` takes every stream's
+    tile at once, each side following named axes read across the parts (`formed_rows.laid`): a mix of the
+    streams' cotangents formed in the launch from its weights and the cotangents it mixes, never written (row
+    15739). Refused (`KernelRefused`) where its sides follow other axes than its form's. With `formed` (a
+    `Hook` forming the streams from its
     sides, `formed_rows.formed_sides`), `streams` None: the launch forms each tile of them as it reads it,
     none written or read whole, and the cotangent is the formed streams' (the caller's pullback of `formed`
     takes it to its sides)."""
@@ -1432,12 +1435,10 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         return dstreams, dpre, None if scale is None else jnp.zeros_like(scale), ()
     if hook is None and formed is None and norm.kernel == 'rime' and norm.epilogue is None:
         return _rime_rows.rime_collapsed_bwd(streams, pre, scale, mean_square, dy, dread, norm)
-    named = {isinstance(axis, str) for side in (() if hook is None else hook.sides) for axis in side.axes}
-    if named == {True, False}:
-        raise refused("a hook's sides follow named axes or the cotangent's dimensions, not both")
+    parted = hook is not None and isinstance(hook.fn, formed_rows.AtOnce)
     if hook is None:
         kinds, sides, roles = (), (), ()
-    elif True in named:
+    elif parted:
         kinds = formed_rows.kinds_of(hook, refused)
         sides = tuple(itertools.chain.from_iterable(formed_rows.laid(hook, kinds, tuple(lead), parts, width,
                                                                      refused)))
@@ -1446,7 +1447,7 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         kinds, (sides, roles) = (), _laid_sides(hook, shape, parts=True)
     cotangent = None if hook is None or hook.fn is None else formed_rows.Cotangent(
         hook.fn, dtype.name, tuple(jnp.dtype(side.dtype).name for side in sides), kinds,
-        parts if kinds else 1)
+        parts if parted else 1)
     # Bound once (`RmsBackward.bind` states its outputs' layouts), its launch and its outputs' logical shapes
     # reading the one tuple it states (row 17736).
     op = _RMS_BACKWARD.moded()
@@ -1601,7 +1602,7 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 2, collapsed=True)),
-                 _realized(forward, _typed(backward, parameters=1), hooking=True, forming=True))
+                 _realized(forward, _typed(backward, parameters=1), hooking=True, forming=True, parts=True))
     return _per_shard(local, _parted_axes(axes), (streams, pre, scale), (False, False, True), 2, kept=1)
 
 
