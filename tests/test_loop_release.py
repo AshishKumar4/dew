@@ -69,6 +69,18 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
         np.testing.assert_array_equal(np.asarray(pushed[name]).view(np.uint8),
                                       np.asarray(saved[name]).view(np.uint8), err_msg=name)
 
+    # A release missing one of its loop's tensors is refused as it loads, not at its first call.
+    from safetensors.numpy import save_file
+
+    lacking = tmp_path / "lacking"
+    lacking.mkdir()
+    (lacking / "config.json").write_text((tmp_path / "release" / "config.json").read_text())
+    dropped = sorted(own)[0]
+    save_file({name: np.asarray(tensor) for name, tensor in saved.items() if name != dropped},
+              str(lacking / "model.safetensors"))
+    with pytest.raises(ValueError):
+        Pretrained.load(lacking, dtype="float32")
+
 
 @pytest.mark.parametrize(("lost", "reads", "loop"), [
     ("loop.rule.step_gate", dataclasses.replace(READS, step_gate=True), {}),
