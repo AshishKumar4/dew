@@ -138,7 +138,7 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
 def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype):
     """Each piece's output (`rime.depthwise_conv1d_fwd`)."""
     out = _rime_composites.depthwise_conv1d_fwd(
-        x, taps.astype(jnp.float32), bias=None if bias is None else bias.astype(jnp.float32), valid=valid,
+        x, taps, bias=bias, valid=valid,
         documents=documents, pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps,
         accurate=generation.numerics().forms == "accurate")
     return (out,) if isinstance(out, jax.Array) else tuple(out)
@@ -147,14 +147,13 @@ def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: floa
 def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float, dtype):
     """Every gradient (`rime.depthwise_conv1d_bwd`): the input's, the taps' and the bias's."""
     dx, dw, *rest = _rime_composites.depthwise_conv1d_bwd(
-        x, taps.astype(jnp.float32), [jnp.asarray(cotangent, dtype) for cotangent in cotangents],
-        bias=None if bias is None else bias.astype(jnp.float32), valid=valid, documents=documents,
+        x, taps, [jnp.asarray(cotangent, dtype) for cotangent in cotangents],
+        bias=bias, valid=valid, documents=documents,
         pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps,
         accurate=generation.numerics().forms == "accurate")
-    # The taps' and bias's gradients formed in their dtypes before the input's cotangent, written in its dtype,
+    # The taps' and bias's gradients, each written in its operand's dtype, formed before the input's cotangent
     # leaves (row 6027).
-    dx, (d_taps, d_bias) = with_gradients_formed(
-        dx, (dw.astype(taps.dtype), None if bias is None else rest[0].astype(bias.dtype)))
+    dx, (d_taps, d_bias) = with_gradients_formed(dx, (dw, None if bias is None else rest[0]))
     return dx, d_taps, d_bias
 
 
