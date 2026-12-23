@@ -116,9 +116,10 @@ site map tasks at up to 1.21 times what the plan weighed them (test_linear_atten
 timings held no cold run of ran long cold."""
 
 
-PARAM_ID = re.compile(r"[\w-]+")
+PARAM_ID = re.compile(r"[\w-]+", re.ASCII)
 """A marked parameter's id (`pytest.param(..., id=...)`), as a site's name carries it (`SITE`): letters,
-digits, `_` and `-`, so its node id, its rows' names and its tasks' split hold it whole."""
+digits, `_` and `-`, so its node id, where pytest escapes any but ASCII's, its rows' names and its tasks'
+split hold it whole."""
 
 
 class Unplannable(SystemExit):
@@ -150,6 +151,19 @@ def test_name(node: str) -> str:
     """Test node `node`'s test's name in its file: its function's, or a class's method's
     `Class.test_name`, its parameters' ids aside."""
     return node.partition("::")[2].split("[")[0].replace("::", ".")
+
+
+def arm_id(arm: ast.expr) -> str | None:
+    """The id pytest gives `arm` of a parametrize list, where the source states it: its own, or that of its
+    constants; None for one of values the plan does not evaluate."""
+    values = arm.elts if isinstance(arm, (ast.List, ast.Tuple)) else [arm]
+    if isinstance(arm, ast.Call) and ast.unparse(arm.func) == "pytest.param":
+        own = next((keyword.value for keyword in arm.keywords if keyword.arg == "id"), None)
+        if own is not None:
+            return own.value if isinstance(own, ast.Constant) and isinstance(own.value, str) else None
+        values = arm.args
+    stated = [str(value.value) for value in values if isinstance(value, ast.Constant)]
+    return "-".join(stated) if len(stated) == len(values) else None
 
 
 def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int], int]]:
@@ -195,13 +209,15 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
             continue
         given = parametrized[0].args[1] if len(parametrized[0].args) > 1 else next(
             (keyword.value for keyword in parametrized[0].keywords if keyword.arg == "argvalues"), None)
-        for value in given.elts if isinstance(given, (ast.List, ast.Tuple)) else ():
+        arms = given.elts if isinstance(given, (ast.List, ast.Tuple)) else ()
+        ids = [arm_id(arm) for arm in arms]
+        for value in arms:
             if not (isinstance(value, ast.Call) and ast.unparse(value.func) == "pytest.param"):
                 continue
             keywords = {keyword.arg: keyword.value for keyword in value.keywords}
             named, marks = keywords.get("id"), keywords.get("marks")
             if not (isinstance(named, ast.Constant) and isinstance(named.value, str)
-                    and PARAM_ID.fullmatch(named.value)):
+                    and PARAM_ID.fullmatch(named.value) and ids.count(named.value) == 1):
                 continue
             for mark in marks.elts if isinstance(marks, (ast.List, ast.Tuple)) else [marks]:
                 if isinstance(mark, ast.Call) and test not in found:
@@ -215,8 +231,8 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
                           f"with conditioning=C, conditioning_per_task=Q where it declares a weighed check, "
                           f"or @pytest.mark.shards(units=N, per_task=P), of literal counts above zero, or a "
                           f"parameter of its one literal parametrize list once, as pytest.param(..., "
-                          f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of letters, "
-                          f"digits, _ and -, which the plan reads from the source "
+                          f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of ASCII "
+                          f"letters, digits, _ and -, its list's only one, which the plan reads from the source "
                           f"(tools/armada/ci.py `sites`)", unread[0])
     return found
 
