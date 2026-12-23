@@ -123,19 +123,13 @@ def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tm
     the start holds them, then that place at other options, which no schedule prices, and refuses where both
     miss, naming them (`refused_at_closest`), where a refusal on the price alone would refuse whenever the
     price erred, and the climb compiled every rung one after another (row 19633; row 16533: a large MoE step
-    far past its devices' memory compiled every rung of its ladder for hours before it refused). Two devices,
-    which compile at XLA's effort O1 (`memory.pipelines`), its split the search's, which a closest place's
-    compile keeps (row 19658), each hold the decoder's arguments and half the temporaries of the least
-    place: recomputing everything, its head tiled, a row a microbatch."""
+    far past its devices' memory compiled every rung of its ladder for hours before it refused). A device
+    holds the decoder's arguments and not one tile of its logits."""
     from dew.training.planning import PlanRefused
 
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "least"))
-    least = decoder(ROOMY, "full", tiled=True, split=ROWS // 2, devices=2)
-    need = need_ahead(least, TEXT)
-    held = least.plan["probes"][0]["argument"]
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     with pytest.raises(PlanRefused) as refused:
-        planned(decoder((need + held) // 2, split="auto", devices=2), TEXT)
+        planned(decoder(2**28), TEXT)
     refused_at_closest(refused.value)
 
 
@@ -148,8 +142,8 @@ def refused_at_closest(refused) -> None:
     effort)."""
     asked, jump = refused.probes, refused.jump
     assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
-    assert all(asked[1].rung.get(key) == asked[0].rung.get(key) for key in ("pipelined", "xla_defaults")
-               ) and asked[0].rung.get("pipelined"), asked
+    assert all(asked[1].rung.get(key) == asked[0].rung.get(key)
+               for key in ("pipelined", "xla_defaults")), asked
     twins = jump.get("defaults", [])
     last = asked[-1 - len(twins):]
     assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
@@ -461,30 +455,35 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     compile at XLA's effort O1 (`memory.pipelines`): its start, on devices holding its step at the context
     rung and not at the rung that recomputes its delta rule's memory alone, misses, and its second compile,
     priced off the start's whole schedule, is the context rung, its narrow copies, effort and split as the
-    start's, and fits (row 19657: the second compile was the start at XLA's default effort); on devices short
-    of every rung by more than recomputing everything frees, the search asks the place priced nearest fitting
-    and refuses (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full'
-    without its copies, recomputing every expert's products, where the context rung fit with 28 GiB to
-    spare)."""
+    start's, and fits (row 19657: the second compile was the start at XLA's default effort); its split the
+    search's, on devices holding half the temporaries of the least place (recomputing everything, a row a
+    microbatch), the search asks the place priced nearest fitting at the split it priced alone and refuses
+    (`refused_at_closest`; row 19658: that place's walk compiled further splits; row 19633: the 35B's start
+    read no rung as fitting and compiled 'full' without its copies, recomputing every expert's products,
+    where the context rung fit with 28 GiB to spare)."""
     from dew.nn.kernels.generation import chosen
     from dew.training.planning import PlanRefused
 
-    def cut(limit: int, remat: str | None = None) -> Trainer:
-        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)), devices=2)
+    def cut(limit: int, remat: str | None = None, split: int | str = 1) -> Trainer:
+        return hybrid(limit, remat, split, layers=8, routed=tuple(range(8)), devices=2)
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
                                     for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
+        least = cut(ROOMY, "full", len(HYBRID_TEXT["text"]) // 2)
+        need = need_ahead(least, HYBRID_TEXT)
+        held = least.plan["probes"][0]["argument"]
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
         plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
         with pytest.raises(PlanRefused) as refused:
-            planned(cut(2 * full - recurrent), HYBRID_TEXT)
+            planned(cut((need + held) // 2, split="auto"), HYBRID_TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
-    assert all(probes[1].get(key) == probes[0].get(key)
-               for key in ("narrow", "split", "pipelined", "xla_defaults")), probes
+    kept = ("narrow", "split", "pipelined", "xla_defaults")
+    assert probes[0].get("pipelined") and all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
+    assert refused.value.probes[0].rung.get("pipelined"), refused.value.probes
     refused_at_closest(refused.value)
