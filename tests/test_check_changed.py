@@ -15,7 +15,7 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 GATE = ("check.sh", "check_gates", "lint_inputs.sh", "base_history.sh", "lint_slop.py", "lint_scopes.py",
         "lint_assertions.py", "lint_texts.py", "lint_tolerances.py", "lint_promotions.py",
         "lint_derivatives.py", "lint_logged.py", "lint_precisions.py", "lint_owned.py", "duplicates.py",
-        "forked.py", "test_types.py", "check_tool_types.py")
+        "forked.py", "test_types.py", "check_tool_types.py", "armada/session.py", "armada/invocation.py")
 # Twenty lines beside the comparison, so a copy with its comparison gone is still the same file to Git.
 CLOSE = ("import numpy as np\n\n" + "".join(f"WIDTH_{index} = {index}\n" for index in range(20))
          + "\n\ndef test_close():\n    np.testing.assert_allclose(np.ones(2), np.ones(2), rtol=1e-6)\n")
@@ -30,7 +30,7 @@ def checkout(tmp_path: Path) -> Path:
     """A checkout whose main holds one test comparing floats within a tolerance, held by the inventory, with
     main as origin/main, so tools/base_history.sh fetches nothing, and a head branch checked out."""
     root = tmp_path / "checkout"
-    for name in ("src/dew", "src/_dew_torch", "tools", "tests", "examples", "site"):
+    for name in ("src/dew", "src/_dew_torch", "tools/armada", "tests", "examples", "site"):
         (root / name).mkdir(parents=True)
     for name in GATE:
         shutil.copy(TOOLS / name, root / "tools" / name)

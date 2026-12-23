@@ -585,7 +585,7 @@ def test_a_sleep_a_poll_or_a_retry_is_reported_where_nothing_leaves_the_process(
 
 
 def test_an_exception_a_logging_call_takes_whole_is_reported(tmp_path):
-    """SLOP037: an exception given to a logging call as an argument, bound by an `except`, by a future's
+    """SLOP038: an exception given to a logging call as an argument, bound by an `except`, by a future's
     `exception()`, by its annotation or an `isinstance`, or either side of a choice, whatever the logger is
     read from; and its traceback, by `exc_info` or a logger's `exception`. Its text, its type's name and a
     name that is one in another function or the other branch are not."""
@@ -620,7 +620,7 @@ def test_an_exception_a_logging_call_takes_whole_is_reported(tmp_path):
         "    if not isinstance(made, Exception):\n"
         "        _log.info('%s', made)\n"
         "    else:\n"
-        "        _log.info('%s', made)\n"), "SLOP037", (7, 9, 13, 14, 15, 21, 24, 25, 32))
+        "        _log.info('%s', made)\n"), "SLOP038", (7, 9, 13, 14, 15, 21, 24, 25, 32))
 
 
 def test_a_feature_detected_by_its_exception_is_reported(tmp_path):

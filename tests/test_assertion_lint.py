@@ -118,6 +118,28 @@ BANNED_ASSERTION_LINTS = {
             "    chosen = tiles.derived(8)\n"
             "    assert chosen.dtype_bits == 16\n"),
     }, "tests/test_tiles.py", (4, 6, 9, 12)),
+    "SLOP037": ({
+        "src/sparx/cells.py": "CELLS = ('a', 'b')\n",
+        "tests/test_cells.py": (
+            "import pytest\n"
+            "from sparx.cells import CELLS\n"
+            "MARKS = {'a': pytest.mark.slow}\n"
+            "@pytest.mark.check1_shards(seeds=64, per_task=16)\n"
+            "@pytest.mark.shared_setup('cells')\n"
+            "def test_marked_as_the_plan_reads():\n"
+            "    pass\n"
+            "@pytest.mark.parametrize('cell', [pytest.param(cell, marks=MARKS.get(cell, ()))\n"
+            "                                  for cell in CELLS])\n"
+            "def test_a_mark_the_plan_does_not_read(cell):\n"
+            "    pass\n"
+            "@pytest.mark.parametrize('cell', [pytest.param(cell, marks=pytest.mark.shards(units=len(CELLS), "
+            "per_task=1))\n"
+            "                                  for cell in CELLS])\n"
+            "def test_counts_the_plan_cannot_read(cell):\n"
+            "    pass\n"
+            "class TestCells:\n"
+            "    pytestmark = pytest.mark.shared_setup('cells')\n"),
+    }, "tests/test_cells.py", (12, 17)),
 }
 """CONTRIBUTING's banned assertions the slop lint enforces, a case each, by code: the files
 linted, the file the findings are in, their lines. SLOP008 (class 3): a private attribute of an object the
@@ -130,7 +152,9 @@ own, or that a process ran (exit 0, its own checks inside it), is not.
 SLOP033 (class 2): a choice the package derives (a config a call named for choosing returns, bound,
 annotated or iterated, or the call's own) pinned to a number beside it by its stages, consumers or a block
 size; a legality bound computed against the choice, a name bound again to the test's own config, and
-another field are not."""
+another field are not.
+SLOP037: a mark CI's plan reads from the source, of counts that are no literal or on a class; one on its
+test's own decorator, and a mark the plan reads nothing of, are not."""
 
 
 COMPILE_WIDTH_LINTS = {

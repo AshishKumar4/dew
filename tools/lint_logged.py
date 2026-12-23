@@ -1,4 +1,4 @@
-"""SLOP037's reading of a file, for tools/lint_slop.py: an exception or a traceback a log's record keeps."""
+"""SLOP038's reading of a file, for tools/lint_slop.py: an exception or a traceback a log's record keeps."""
 
 from __future__ import annotations
 
