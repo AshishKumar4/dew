@@ -29,7 +29,7 @@ import numpy as np
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.precision import at_least_fp32, broadcast_summed, l2_normed
+from dew.nn.precision import L2NORM_EPS, at_least_fp32, broadcast_summed, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -177,7 +177,7 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
 
     def portable(x, taps, bias, valid, documents):
         return xla_conv1d(x, taps, activation, bias, valid=valid, segments=documents, parts=parts,
-                          dtype=dtype)
+                          dtype=dtype, eps=eps)
 
     convolved = bind(Statement("test_the_short_conv_holds_every_order", meaning=portable),
                      Realization(value, launch=True, forward=forward, pulled=pulled, primal=value))
@@ -226,9 +226,10 @@ def with_whole_sequence(x, seq_operands: tuple, body):
 
 
 def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
-               parts: Sequence[tuple[int, int | None]] | None = None,
-               dtype=None) -> jax.Array | tuple[jax.Array, ...]:
-    """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels."""
+               parts: Sequence[tuple[int, int | None]] | None = None, dtype=None,
+               eps: float = L2NORM_EPS) -> jax.Array | tuple[jax.Array, ...]:
+    """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels, a
+    normalised piece's heads at `eps`."""
     def run(x_in, valid_in, segments_in):
         out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
         _, taps_width = kernel.shape
@@ -252,15 +253,16 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
             windows = silu(windows)
         if valid_in is not None:
             windows = jnp.where(valid_in[:, :, None], windows, 0)
-        return conv_pieces(windows, parts, out_dtype)
+        return conv_pieces(windows, parts, out_dtype, eps)
 
     return with_whole_sequence(x, (valid, segments), run)
 
 
-def conv_pieces(convolved, parts, dtype):
+def conv_pieces(convolved, parts, dtype, eps: float = L2NORM_EPS):
     """`convolved` `[B, S, D]` as `causal_conv1d` returns it for `parts` (the whole, where None), in `dtype`:
-    each piece split off in order and the `head`-wide groups of a normalised one l2-normalised, rounded once
-    to `dtype` (`l2_normed`, its tangent free of cancellation under a checkpointed scanned backward)."""
+    each piece split off in order and the `head`-wide groups of a normalised one l2-normalised at `eps`,
+    rounded once to `dtype` (`l2_normed`, its tangent free of cancellation under a checkpointed scanned
+    backward)."""
     if parts is None:
         return convolved.astype(dtype)
     pieces, first = [], 0
@@ -268,6 +270,6 @@ def conv_pieces(convolved, parts, dtype):
         piece = convolved[..., first:first + width]
         first += width
         if head is not None:
-            piece = l2_normed(piece.reshape(*piece.shape[:-1], -1, head), dtype).reshape(piece.shape)
+            piece = l2_normed(piece.reshape(*piece.shape[:-1], -1, head), dtype, eps).reshape(piece.shape)
         pieces.append(piece.astype(dtype))
     return tuple(pieces)

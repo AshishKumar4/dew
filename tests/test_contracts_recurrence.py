@@ -427,11 +427,10 @@ def test_the_short_conv_holds_every_order():
 
 
 def _short_conv_kernel(x, taps, bias):
-    """The short conv on Rime's route at an H100's facts (`generation.assumed`'s `interpreted`), its
-    composites their decompositions off a GPU: a module function, so the order programs `contract_support`
-    makes once a function (`_mesh_program`) serve every edge."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(short_conv="rime")):
+    """The short conv on Rime's route, lowered for an H100 off a GPU (`generation.assumed`), its composites
+    their decompositions there: a module function, so the order programs `contract_support` makes once a
+    function (`_mesh_program`) serve every edge."""
+    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(short_conv="rime"):
         return causal_conv1d(x, taps, activation=True, bias=bias)
 
 

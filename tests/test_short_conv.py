@@ -235,7 +235,7 @@ def test_rimes_planner_takes_every_conv_a_model_asks(taps):
              short_conv.ConvCase(whole=True, shape=(1, 4096, 8192), dtype=bf16, out=bf16, taps=taps,
                                  parts=((8192, None),), documents=True)]
     kernel = short_conv.CONV.kernel("rime")
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         assert [kernel.refused(case) for case in cases] == [None, None]
 
 

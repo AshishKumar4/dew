@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from .common import AttrInput, CompositeOut, _emit, _silu_f32, _take_optional
+from .common import AttrInput, CompositeOut, _emit, _take_optional
 
 
 def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
@@ -372,53 +372,32 @@ def whole_conv(x: jax.Array) -> ConvPieces:
     return ((x.shape[-1], 0, jnp.dtype(x.dtype).name),)
 
 
-def _conv1d_fwd_core(x: jax.Array, w: jax.Array, bias: jax.Array | None, state_in: jax.Array | None,
-                     documents: jax.Array | None, *, has_silu: bool) -> tuple[jax.Array, jax.Array]:
-    """The conv's activation `[B, T, C]` fp32 and its state out `[B, W - 1, C]`: `x [B, T, C]`, taps
-    `w [C, W]` summed tap by tap from the oldest, then the bias and the SiLU; the inputs before the call
-    `state_in`'s (zero without one), of the row's first document; a window's input of another document
-    than its token's zero (`documents [B, T]`)."""
-    bsz, seq, channels = x.shape
+def _conv_meaning(x: jax.Array, w: jax.Array, bias: jax.Array | None, state_in: jax.Array | None,
+                  valid: jax.Array | None, documents: jax.Array | None, *, pieces: ConvPieces, has_silu: bool,
+                  norm_eps: float) -> tuple[list[jax.Array], jax.Array]:
+    """The conv's meaning, Dew's XLA conv's (`short_conv.xla_conv1d`, the one statement of its arithmetic):
+    each piece's output and the state out `[B, W - 1, C]`, `state_in` convolved as the row's tokens before its
+    first, of its first document (zero without one), `valid` and `documents` `[B, T]`. A conv whose pieces
+    differ in dtype is computed in float32 (at least) and each rounded once to its own."""
+    from dew.nn.kernels.short_conv import xla_conv1d
+
     hist = w.shape[1] - 1
-    wf = w.astype(jnp.float32)
-    prefix = (state_in.astype(jnp.float32) if state_in is not None
-              else jnp.zeros((bsz, hist, channels), dtype=jnp.float32))
-    padded = jnp.concatenate([prefix, x.astype(jnp.float32)], axis=1)  # [B, T + W - 1, C]
-    held = None if documents is None else jnp.concatenate(
-        [jnp.repeat(documents[:, :1], hist, axis=1), documents], axis=1)
-
-    def window(tap: int) -> jax.Array:
-        inputs = padded[:, tap:tap + seq, :]
-        if held is None:
-            return inputs
-        return jnp.where((held[:, tap:tap + seq] == documents)[..., None], inputs, 0.0)
-
-    acc = window(0) * wf[:, 0][None, None, :]
-    for tap in range(1, hist + 1):
-        acc = acc + window(tap) * wf[:, tap][None, None, :]
-    if bias is not None:
-        acc = acc + bias.astype(jnp.float32)[None, None, :]
-    if has_silu:
-        acc = _silu_f32(acc)
-    return acc, padded[:, seq:, :]
-
-
-def _conv_outputs(convolved: jax.Array, valid: jax.Array | None, pieces: ConvPieces,
-                  norm_eps: float) -> list[jax.Array]:
-    """Each piece's output from the conv's activation: its heads each l2-normalized over their channels
-    (`y / sqrt(sum y^2 + eps)`), an invalid token's zero (`valid [B, T]`), in its dtype."""
-    outputs, start = [], 0
-    for width, head, dtype in pieces:
-        values = convolved[..., start:start + width]
-        if head:
-            heads = values.reshape(*values.shape[:-1], width // head, head)
-            inverse = 1.0 / jnp.sqrt(jnp.sum(heads * heads, axis=-1, keepdims=True) + jnp.float32(norm_eps))
-            values = (heads * inverse).reshape(values.shape)
-        if valid is not None:
-            values = jnp.where((valid != 0)[..., None], values, 0.0)
-        outputs.append(values.astype(dtype))
-        start += width
-    return outputs
+    prefix = (jnp.zeros((x.shape[0], hist, x.shape[2]), x.dtype) if state_in is None
+              else state_in.astype(x.dtype))
+    full = jnp.concatenate([prefix, x], axis=1)
+    if state_in is not None:
+        x = full
+        valid = None if valid is None else jnp.concatenate([jnp.ones_like(valid[:, :hist]), valid], axis=1)
+        documents = None if documents is None else jnp.concatenate(
+            [jnp.repeat(documents[:, :1], hist, axis=1), documents], axis=1)
+    dtypes = {jnp.dtype(dtype) for _, _, dtype in pieces}
+    common = dtypes.pop() if len(dtypes) == 1 else jnp.promote_types(x.dtype, jnp.float32)
+    outputs = xla_conv1d(x, w, has_silu, bias, valid=None if valid is None else valid != 0,
+                         segments=documents, parts=tuple((width, head or None) for width, head, _ in pieces),
+                         dtype=common, eps=norm_eps)
+    held = 0 if state_in is None else hist
+    return ([piece[:, held:].astype(dtype) for piece, (_, _, dtype) in zip(outputs, pieces, strict=True)],
+            full[:, full.shape[1] - hist:])
 
 
 def _depthwise_conv1d_fwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_bias: bool, has_silu: bool,
@@ -430,10 +409,10 @@ def _depthwise_conv1d_fwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
     x, w = operands[:2]
     (bias, state_in, valid, documents), _ = _take_optional(
         operands, 2, has_bias, has_state_in, has_valid, has_documents)
-    convolved, state_out = _conv1d_fwd_core(x, w, bias, state_in, documents, has_silu=has_silu)
-    outputs = _conv_outputs(convolved, valid, pieces, norm_eps)
+    outputs, state_out = _conv_meaning(x, w, bias, state_in, valid, documents, pieces=pieces,
+                                       has_silu=has_silu, norm_eps=norm_eps)
     if has_state_out:
-        return (*outputs, state_out.astype(x.dtype))
+        return (*outputs, state_out)
     return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
 
@@ -473,19 +452,20 @@ def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
     dys = operands[2:2 + len(pieces)]
     (bias, state_in, dstate_out, valid, documents), _ = _take_optional(
         operands, 2 + len(pieces), has_bias, has_state_in, has_state_out, has_valid, has_documents)
-    wide = tuple((width, head, "float32") for width, head, _ in pieces)
 
     def conv(xi: jax.Array, wi: jax.Array, bi: jax.Array | None,
              si: jax.Array | None) -> tuple[list[jax.Array], jax.Array]:
-        convolved, state_out = _conv1d_fwd_core(xi, wi, bi, si, documents, has_silu=has_silu)
-        return _conv_outputs(convolved, valid, wide, norm_eps), state_out
+        return _conv_meaning(xi, wi, bi, si, valid, documents, pieces=pieces, has_silu=has_silu,
+                             norm_eps=norm_eps)
 
-    _, pulled = jax.vjp(conv, x.astype(jnp.float32), w.astype(jnp.float32),
-                        None if bias is None else bias.astype(jnp.float32),
-                        None if state_in is None else state_in.astype(jnp.float32))
-    state_cotangent = (jnp.zeros((x.shape[0], w.shape[1] - 1, x.shape[2]), jnp.float32) if dstate_out is None
-                       else dstate_out.astype(jnp.float32))
-    dx, dw, db, dsin = pulled(([dy.astype(jnp.float32) for dy in dys], state_cotangent))
+    # The gradients in float32, as the kernel writes them: its input's at the conv's own arithmetic, which
+    # reads every input at least in float32.
+    wide = (x.astype(jnp.float32), w.astype(jnp.float32), None if bias is None else bias.astype(jnp.float32),
+            None if state_in is None else state_in.astype(jnp.float32))
+    (outputs, state_out), pulled = jax.vjp(conv, *wide)
+    state_cotangent = jnp.zeros_like(state_out) if dstate_out is None else dstate_out.astype(state_out.dtype)
+    dx, dw, db, dsin = pulled(([dy.astype(out.dtype) for dy, out in zip(dys, outputs, strict=True)],
+                               state_cotangent))
     return tuple(grad for grad in (dx, dw, db, dsin) if grad is not None)
 
 
