@@ -791,7 +791,7 @@ class Server:
         # No copy of the weights is formed first: a run's rows are stacked (`Stacked`, row 19581) and a packed
         # group's members joined (`Members`, row 19308), each cast, in the one write that places the leaf, on
         # the served placement (`reloaded`, row 10822), straight into the layout the step reads it in
-        # (`parameter_formats`); a prefill mesh's copy is placed from it on its own.
+        # (`depth_formats`); a prefill mesh's copy is placed from it on its own.
         # Both lie before either is served, on every process, so a reload that fails leaves the server on the
         # weights, the rows and the cache it had (row 19428).
         packed = pack_projections(incoming, self._weight_groups, Members)
