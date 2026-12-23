@@ -17,7 +17,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from lane_environment import outside_suite
-from diffusion_stubs import RES, TOKENS
 from model_support import attending
 from PIL import Image
 from test_inference import make_run
@@ -117,20 +116,6 @@ def test_landing_snippet_runs(section, tmp_path):
     result = json.loads((tmp_path / "result.json").read_text())
     assert result
     assert result["bit_exact"] and result["resumed_step"] == 3
-
-
-def _batches(batch, classes=None, size=RES):
-    """Endless captioned batches of noise images; labels when `classes` is set."""
-    def stream():
-        rng = np.random.RandomState(0)
-        while True:
-            record = {"image": rng.randint(0, 256, (batch, size, size, 3), np.uint8),
-                      "text": {"input_ids": np.ones((batch, TOKENS), np.int32),
-                               "attention_mask": np.ones((batch, TOKENS), np.int32)}}
-            if classes is not None:
-                record["label"] = rng.randint(0, classes, (batch,), np.int32)
-            yield record
-    return stream
 
 
 # ---------------------------------------------------------------------------------

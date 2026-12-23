@@ -23,19 +23,6 @@ from truths_ahead import compiled_truths
 from dew.nn.kernels import generation
 
 
-def _routes(program, *, reference: bool = False) -> list:
-    """The routes `program` (of the flow's `programs_of`) takes traced for this process's assumed target, as
-    the reference arm's where `reference` (`model_flows.reference_kernels`)."""
-    flat, shapes = program
-    with generation.routes() as found:
-        if reference:
-            with generation.chosen(**model_flows.reference_kernels()):
-                jax.jit(flat).trace(*shapes)
-        else:
-            jax.jit(flat).trace(*shapes)
-    return found
-
-
 @pytest.fixture
 def store():
     """A tier's store for one test, removed as the test ends: a flow's store holds every draw's float64

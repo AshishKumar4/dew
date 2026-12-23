@@ -15,20 +15,17 @@ The pipeline flattens its latent row-major, one token per position, so these
 tests reshape between that and NHWC with numpy's own reshape.
 """
 
-import json
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 import tool_support
-from interop_support import assert_transformer_exports, extract_fixture, fixture_arrays, source_transformer
+from interop_support import assert_transformer_exports, extract_fixture, source_transformer
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
 from dew.interop.autoencoders.flux2 import load_flux2_vae
-from dew.nn.inputs import DenoisingCondition
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("dev", "rect", "unguided", "narrow")
@@ -38,27 +35,8 @@ def source(tmp_path_factory):
                            tmp_path_factory.mktemp("flux2-source"))
 
 
-@pytest.fixture(scope="module")
-def record(source):
-    return json.loads((source / "flux2_transformer.json").read_text())
-
-
-@pytest.fixture(scope="module")
-def arrays(source):
-    return fixture_arrays(source / "flux2_transformer.npz")
-
-
 def load(source, name):
     return source_transformer(source, name, "flux2")
-
-
-def walk(name, arrays, record):
-    rows, columns = record["cases"][name]["grid"]
-    latent = arrays[f"{name}.latent"].reshape(-1, rows, columns, arrays[f"{name}.latent"].shape[-1])
-    guidance = arrays[f"{name}.guidance"]
-    condition = DenoisingCondition(jnp.asarray(arrays[f"{name}.context"]),
-                                   guidance=jnp.asarray(guidance) if guidance.size else None)
-    return jnp.asarray(latent), jnp.asarray(arrays[f"{name}.times"]), condition, (rows, columns)
 
 
 @attending("xla")
@@ -135,13 +113,3 @@ def test_the_published_autoencoder_matches_the_source(monkeypatch):
                         "published FLUX.2 VAE", seeds=PIPELINE_SEEDS, truth_fn=truth)
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = held
-
-
-WORDS = ("a", "red", "green", "blue", "cat", "bird", "on", "mat", "tiny", "photo", "of", "tree")
-"""The words a drawn prompt is made of."""
-
-
-def words(*rows) -> list[str]:
-    return [" ".join(WORDS[index] for index in row) for row in rows]
-
-

@@ -15,34 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from tool_support import FIXTURES, REPO_ROOT, linted, load
-
-CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
-
-
-# ---------------------------------------------------------------------------
-# tools/moe_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/clip_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/t5_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/vae_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# tools/flaxdiff_reference.py
-# ---------------------------------------------------------------------------
+from tool_support import REPO_ROOT, linted, load
 
 
 # ---------------------------------------------------------------------------
@@ -116,19 +89,6 @@ def test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_w
 
 
 # ---------------------------------------------------------------------------
-# tools/benchmark_step.py
-# ---------------------------------------------------------------------------
-
-def owners(monkeypatch):
-    """tools/benchmark_cases.py and tools/benchmark_models.py, the cases and the trainer, batches and
-    compiled step the step benchmark measures (benchmark_models imports benchmark_cases by name)."""
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
-    import benchmark_cases
-    import benchmark_models
-    return benchmark_cases, benchmark_models
-
-
-# ---------------------------------------------------------------------------
 # tools/timing_cases.py
 # ---------------------------------------------------------------------------
 
@@ -151,11 +111,6 @@ def test_the_delta_gates_timing_cells_run_each_arm_on_its_route():
 
 
 # ---------------------------------------------------------------------------
-# tools/trace_window.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # tools/benchmark_host_offload.py
 # ---------------------------------------------------------------------------
 
@@ -169,15 +124,6 @@ def test_the_host_offload_benchmark_counts_each_parameter_in_the_memory_space_it
     compiled = jax.jit(lambda banked, x: x + 1.0, in_shardings=(host, resident), keep_unused=True).lower(
         jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.float32)).compile()
     assert tool.entry_spaces(compiled) == {"pinned_host": 1, "device": 1}
-
-
-# ---------------------------------------------------------------------------
-# tools/check_distribution.py
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# tools/torch_optim_reference.py
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------

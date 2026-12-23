@@ -298,13 +298,6 @@ def test_a_lora_run_under_bf16_parameters_keeps_its_factors_float32_and_its_base
         assert stored == {jnp.dtype(dtype)}, collection
 
 
-class Started(LMRunConfig):
-    """A run that hands back the objective it would train, rather than training it."""
-
-    def train(self, objective, dataset, **settings):
-        return objective
-
-
 def test_a_scratch_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     """From scratch, `--lora.rank 2 --lora.modules q_proj v_proj`
     binds the adapter to a fresh draw of the model from the run's key and
@@ -339,9 +332,6 @@ def test_a_scratch_run_trains_a_lora_that_saves_from_the_run_alone(tmp_path):
     rebuilt.save(rebuilt.variables, tmp_path / "from-run")
     for name in ("adapter_config.json", "adapter_model.safetensors"):
         assert (tmp_path / "from-run" / name).read_bytes() == (tmp_path / "in-process" / name).read_bytes()
-
-
-DIFFUSION_GEMMA = REPO_ROOT / "tests/fixtures/hf/diffusion-gemma-sft"
 
 
 @attending("xla")

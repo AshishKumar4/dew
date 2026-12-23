@@ -104,10 +104,6 @@ def inputs(seed: int = 0):
     return hidden, valid
 
 
-MARGIN = 1e-3
-"""The least selection margin a draw admits (`boundary_gap`): four orders above the scores' fp32
-rounding, so float64 and fp32 select the same pools."""
-
 SEEDS = {'output': 8, 'biased': 8, 'dense': 8, 'gradients': 64, 'parallel': 8, 'decode': 8,
          'padded decode': 8, 'hole': 8, 'gated layer': 8, 'ordinary step': 32, 'reordered draft': 32,
          'parallel chain': 8}
@@ -207,13 +203,6 @@ def test_a_gated_layer_gates_its_heads_context_as_latent_attention_does():
     assert_as_exact(jax.jit(partial(gated.apply, {"params": params})), jax.jit(partial(composed, params)),
                     lambda seed: inputs(1 + seed)[:1], 'gated layer', seeds=SEEDS['gated layer'],
                     truth_fn=partial(composed, widened(params)))
-
-
-def selection_step(block, variables, cache, x, valid, phase):
-    return jax.jit(lambda state, values, active: block.apply(
-        {**variables, "cache": state}, values,
-        MixerCall(AttentionMetadata(coordinates=coordinates(valid=active)), decode=True),
-        prediction_phase=phase, mutable=["cache"]))(cache, x, valid)
 
 
 def drafts(block, variables, hidden, valid):

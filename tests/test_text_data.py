@@ -7,7 +7,6 @@ that no test needs the network.
 """
 
 import hashlib
-import itertools
 import json
 import os
 import subprocess
@@ -225,55 +224,8 @@ def test_mixed_integer_tokens_keep_their_table_bounds_when_packed(width, rows):
 # A validation pass that never ends scores the same windows again and again;
 # the tests carrying this reason are the contract a validation stream meets.
 # ---------------------------------------------------------------------------------
-# Packed windows under adversity: the mask the backbone builds, the loss it counts
-# ---------------------------------------------------------------------------------
-
-# Documents are closed by this id and padding is 0, so a row's documents can be
-# read back off the ids alone, without asking the segment ids the test is there
-# to check.
-PACK_EOS = 1
-
-
-# ---------------------------------------------------------------------------------
-# Worker counts and restarts on the token paths
-# ---------------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------------
 # One corpus, three stores
 # ---------------------------------------------------------------------------------
-
-CORPUS = np.concatenate([np.asarray([*document, PACK_EOS], np.int64) for document in
-                         ([10, 11, 12], [20, 21], [30, 31, 32, 33, 34], [40], [50, 51])])
-
-
-def _pieces(tokens, sizes):
-    """`tokens` cut into consecutive pieces of `sizes`, the last taking the rest."""
-    edges = np.cumsum([0, *sizes])
-    return [*(tokens[start:stop] for start, stop in itertools.pairwise(edges)), tokens[edges[-1]:]]
-
-
-@pytest.fixture
-def stores(tmp_path):
-    """The same corpus in three committed token stores: its records its documents, cut into
-    pieces of other lengths, or those pieces under a field of their own.
-
-    The pieces are deliberately unequal, so a window that crosses a record
-    boundary has to be joined out of two of them; identical windows then say
-    the stream view is the stream, not the chunking.
-    """
-    from dew.data.sinks import export
-
-    def exported(name, sizes, field):
-        rows = [{field: piece.astype(np.int32)} for piece in _pieces(CORPUS, sizes)]
-        stated = {"token_store": True, "tokenizer": "byte", "vocab_size": 256, "dtype": "int32",
-                  "eos_id": PACK_EOS}
-        export(Memory(rows), str(tmp_path / name), format="array_record", length_field=field, metadata=stated)
-        return TokenFiles(str(tmp_path / name), field=field)
-
-    documents = write_token_corpus(tmp_path / "documents", CORPUS, eos_id=PACK_EOS)
-    return {"documents": TokenFiles(documents.train),
-            "records": exported("records", [4, 3], "text"),
-            "packed_records": exported("packed_records", [2, 9], "ids")}
 
 
 @pytest.mark.parametrize("path", ["../../saved_runs/victim/run.json", "/saved_runs/victim/run.json",
@@ -304,5 +256,3 @@ def test_a_saved_runs_tokenizer_record_naming_a_file_out_of_its_directory_is_ref
         tokenizer_for("org/name", files=files, held=str(run)).dependencies()
     assert victim.read_text() == "the host's own run"
     assert not (cache / "dew" / "tokenizers").exists() or not any((cache / "dew" / "tokenizers").iterdir())
-
-

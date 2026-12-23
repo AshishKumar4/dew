@@ -30,7 +30,6 @@ from dew.training import MeshSpec, TrainerAdvanced
 from dew.training.transaction import example_fields
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures/hf/diffusion-gemma-sft"
-REFERENCES = FIXTURE / "reference"
 
 
 @pytest.fixture(scope="module")

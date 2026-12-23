@@ -84,7 +84,3 @@ def test_each_path_that_sets_an_option_sets_the_same_run(kind, path, index, tmp_
         assert type(run) is type(python), name
         assert held_at(run, path) == held, name
         assert run.record() == record, name
-
-
-SET = {"optim.lr": 0.0123, "data_seed": 3, "trainer.key": 5}
-"""Options a run trained both ways is set with, each beside its default."""

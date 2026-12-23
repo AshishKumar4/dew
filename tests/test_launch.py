@@ -179,14 +179,6 @@ def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
     assert stalls == [(0, 390), (0, 390), (1, 394), (1, 394)], stalls
 
 
-# ssh -tt as the launcher runs it, to a host that is this machine: the remote command runs under a
-# terminal of its own whose input is ssh's, and closing the connection, as ssh exiting does, hangs that
-# terminal up.
-def launched(*arguments: str, env: dict) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-m", "dew._cli.main", "launch", *arguments],
-                          cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
-
-
 
 
 def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):

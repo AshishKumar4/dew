@@ -6,7 +6,6 @@ that steps the level by `rate` times its window's summed weighted gradient, writ
 the scan, on par with it by check 1 against its own float64 run."""
 
 import functools
-from pathlib import Path
 
 import jax
 import jax.flatten_util
@@ -32,7 +31,6 @@ FEATURES = 8
 LENGTH = 12
 ROWS = 64
 LEVEL = ContinuumLevel(hidden=4)
-FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 
 ADAPTATION_SEEDS = {(1, 0.5, 0.25): 8, (3, 0.5, 0.5): 128, (3, 0.5, 0.25): 8, (3, 0.1, 0.5): 8,
                     (3, 0.0, 0.5): 8, (32, 0.5, 0.5): 8}
@@ -447,55 +445,6 @@ def _replayed():
     """The batch for each step of a run, its position the stream's checkpointed state."""
     return Replaying(lambda position: {TEXT_KEY: np.random.default_rng(position).integers(
         0, VOCAB, (8, LENGTH + 1)).astype(np.int32)})
-
-
-def _checkpointed(objective, directory):
-    """A trainer of `objective` checkpointing under `directory`."""
-    return Trainer(objective, optax.adam(3e-3), key=jax.random.key(0),
-                   checkpoints=Checkpoints(str(directory)))
-
-
-def _steep(variables):
-    """`variables` whose tied head's Gram has the ones direction and a leading one orthogonal to it as exact
-    eigenvectors: 8 a (u_0 - u_1) / sqrt(2), u_k the k-th basis vector, beside 0.01 b ones / sqrt(F), its
-    vocabulary vectors a and b orthogonal, so a power iteration from the ones vector stays on the small
-    eigenvalue (the first review's P1)."""
-    rng = np.random.default_rng(1)
-    leading = np.zeros(FEATURES)
-    leading[0], leading[1] = 2 ** -0.5, -(2 ** -0.5)
-    a = rng.standard_normal(VOCAB)
-    b = rng.standard_normal(VOCAB)
-    b -= (a @ b) / (a @ a) * a
-    steep = 8.0 * np.outer(a, leading) + 0.01 * np.outer(b, np.full(FEATURES, FEATURES ** -0.5))
-    table = {"embedding": steep.astype(np.float32)}
-    return {**variables, "params": {**variables["params"], "embed_tokens": table}}
-
-
-def _scaled(variables, scale: float = 0.37):
-    """`variables` with each checkpoint input quantizer's scale at `scale`, a positive one, where a draw
-    holds N(0, 1) values."""
-    from dew.quantization import QUANTIZATION
-
-    return {**variables, QUANTIZATION: jax.tree.map(lambda leaf: np.full_like(leaf, scale),
-                                                    variables[QUANTIZATION])}
-
-
-def _checkpoint(site: str, **options) -> CausalTransformer:
-    """The test decoder built with `options`, computing under a checkpoint's FP8 quantizer of `site`'s
-    input."""
-    from dew.quantization import InputQuantization
-
-    return InputQuantization(format="modelopt", sites=((site, "fp8"),)).apply(decoder(**options))
-
-
-MOVES = 1e-6
-"""The least fraction of the optimal stable step, 1 / L for L the window loss's largest curvature, a
-damped step takes at every head and part (`test_a_damped_rate_holds_below_one_over_its_windows_curvature_
-along_its_step`): a requirement, that the step moves the level. Where the bound read the plain step's reach
-and a head transform's norm at its epsilon, these draws' steps took 5e-14 to 3e-9 of it with both parts
-stepping, and 2e-10 to 7e-9 under the transform (main 62a555f17, armada job 20261102181903-215d5dc6); its
-own fixed point and the window's states take 5.5e-6 to 2.2e-2 (fix/t67a-review, job
-20261102182705-facdb322)."""
 
 
 @attending("xla")
@@ -990,37 +939,3 @@ def _check_multiproc_local_holder_recovery(mp_pers, mp_local, timestamps, weight
         assert sr.bound_adaptation_weighted(
             str(mp_pers), 2, sr.adaptation_generation_id(r1_custom, fresh_ns)) is None
         assert weighted_key not in ck_fresh.training(2)
-
-
-def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options
-          ) -> CausalTransformer:
-    """The test decoder built with `options`, its products at modules `pattern` selects trained in int8
-    (Qwix's quantization) under the weight `calibration`, their backward quantized to `bwd_qtype`."""
-    from dew.quantization import Quantization
-
-    return Quantization(patterns=(pattern,), calibration=calibration, bwd_qtype=bwd_qtype).apply(
-        decoder(**options))
-
-
-ROUNDED = {
-    "checkpoint-lm_head": (lambda: _checkpoint("lm_head", tie_embeddings=False), ("up",), True),
-    "checkpoint-head_dense": (lambda: _checkpoint("head_dense", head_transform="gelu"), ("up",), True),
-    "checkpoint-trunk": (lambda: _checkpoint("layers_0/self_attn/q_proj", tie_embeddings=False), (), False),
-    "checkpoint-up-up": (lambda: _checkpoint("continuum/up"), ("up",), False),
-    "checkpoint-up-down": (lambda: _checkpoint("continuum/up"), ("down",), False),
-    "checkpoint-up-both": (lambda: _checkpoint("continuum/up"), (), False),
-    "checkpoint-down-both": (lambda: _checkpoint("continuum/down"), (), False),
-    "qwix-everything": (lambda: _qwix(".*", head_transform="gelu"), (), False),
-    "qwix-lm_head": (lambda: _qwix("lm_head", tie_embeddings=False), ("up",), False),
-    "qwix-tied": (lambda: _qwix("^$"), ("up",), False),
-    "qwix-lookup": (lambda: _qwix("embed_tokens"), ("up",), False),
-    "qwix-up-up": (lambda: _qwix("continuum/up"), ("up",), False),
-    "qwix-down-up": (lambda: _qwix("continuum/down"), ("up",), False),
-    "qwix-down-down": (lambda: _qwix("continuum/down"), ("down",), False),
-    "qwix-clipped": (lambda: _qwix("continuum/up", "absmax,0.8"), ("up",), False),
-    "qwix-rms": (lambda: _qwix("continuum/up", "rms,3"), ("up",), True),
-    "qwix-backward": (lambda: _qwix("continuum/up", bwd_qtype="int8"), ("up",), True),
-
-}
-"""Models whose head or level rounds a product, the parts a damped step steps through them, and whether
-it is refused (`test_a_damped_step_bounds_what_rounds_where_it_steps`)."""
