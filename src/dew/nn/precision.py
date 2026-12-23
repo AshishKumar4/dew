@@ -379,9 +379,10 @@ def _spread(value, shape, out_sharding):
 
 
 def _spread_block(count: int) -> int:
-    """The positions a blocked spread sums together first (`_blocked_spread`): the power of two nearest the
-    square root of `count`, a function of the count alone, so every program and every site sums one count of
-    positions in one order; one where there are none."""
+    """The positions a CPU sums together first where Dew states a sum over a call's positions: a bias's
+    gradient (`_blocked_spread`) and a layer's parameter's (`accumulated`'s `parameter`): the power of two
+    nearest the square root of `count`, a function of the count alone, so every program, every site and
+    every host sums one count of positions in one order; one where there are none."""
     return 2 ** max(0, round(math.log2(math.sqrt(max(count, 1)))))
 
 
@@ -836,11 +837,16 @@ def float64_summed(product: Callable[..., jax.Array], *operands) -> jax.Array:
 
 
 def accumulated(product: Callable[..., jax.Array], *operands,
-                preferred_element_type: DTypeLike | None = None) -> jax.Array:
+                preferred_element_type: DTypeLike | None = None, parameter: int | None = None) -> jax.Array:
     """Run the product at its requested precision. Under `WIDE_CPU_ARITHMETIC`, a test
     process sums float32 products on the CPU in float64, rounding once to the output dtype.
     The same rule applies to tangents and cotangents. Leave custom derivatives, quantized
     products and explicit `FP32_SUMS` scopes to the caller.
+
+    Otherwise a CPU sums the gradient of a layer's `parameter` (the operand at that index, its kernel)
+    over the product's positions in Dew's blocks (`_parameter_blocked`), not in the blocks XLA:CPU's
+    library sizes by the host's cache: its forward and its other operands' cotangents are the product's
+    own.
 
     The lowering platform chooses the sum. A CPU compiling for an accelerator must still
     emit its native contraction. A declaration being inlined needs only that default arm.
@@ -848,8 +854,81 @@ def accumulated(product: Callable[..., jax.Array], *operands,
     if _ragged(product):
         return ragged(product, *operands, preferred_element_type=preferred_element_type, summed_wide=True)
     if not sums_in_float64(*operands):
+        if parameter is not None and (blocked := _parameter_blocked(
+                product, preferred_element_type, operands, parameter)) is not None:
+            return blocked
         return product(*operands, preferred_element_type=preferred_element_type)
     return _wide(product, preferred_element_type, *operands)
+
+
+def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type, operands: tuple,
+                       parameter: int) -> jax.Array | None:
+    """`accumulated`'s product of a layer's float32 `parameter` (`jax.lax.dot_general`'s right operand, a
+    kernel contracted with the input's last axes) whose cotangent a CPU sums over the input's positions in
+    blocks of `_spread_block(N)` consecutive ones, each block's positions first and then the blocks' sums in
+    order, as a bias's gradient sums (`_blocked_spread`): about `N / B + B` float32 roundings, every host
+    alike. XLA:CPU's library splits the positions' sum into blocks it sizes by the host's L1 data cache at
+    run time (a 320-position sum two of 160 on a 32 KB cache, one of 320 on a 48 KB one), so a layer's
+    gradient over one layout of a call's positions moved against another's with the host (rows 19046,
+    16770, 16924: a Mamba layer over forks, 1.83 times its own rows' error on a 48 KB host). The forward and
+    the input's cotangent are the product's own, their sums over the model's widths. None where the product
+    is no such kernel's: another contraction, a placed output, a parameter on the left, an input whose
+    positions are not its leading axes, a sum still to take."""
+    if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
+        return None
+    if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
+        return None
+    lhs, rhs = operands
+    keywords = product.keywords if isinstance(product, functools.partial) else {}
+    numbers = keywords.get("dimension_numbers")
+    if (numbers is None or set(keywords) - {"dimension_numbers", "precision"} or holds_sum(lhs)
+            or holds_sum(rhs)):
+        return None
+    (contracted, against), (lhs_batch, _) = numbers
+    positions = lhs.ndim - len(contracted)
+    if lhs_batch or sorted(contracted) != list(range(positions, lhs.ndim)) or not positions:
+        return None
+    written = functools.partial(product, preferred_element_type=preferred_element_type)
+    count = math.prod(lhs.shape[:positions])
+    block = _spread_block(count)
+    blocks = -(-count // block)
+    # The input's positions one axis, contracted as the product contracts it, padded with zeros to whole
+    # blocks; the cotangent's alike (its leading axes are the input's positions).
+    flat = (((*(axis - positions + 1 for axis in contracted),), tuple(against)), ((), ()))
+    rows = functools.partial(jax.lax.dot_general, dimension_numbers=flat, precision=keywords.get("precision"),
+                             preferred_element_type=preferred_element_type)
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        lhs, rhs = operands
+
+        def kernel_cotangent() -> jax.Array:
+            padding = blocks * block - count
+            laid = jnp.reshape(lhs, (count, *lhs.shape[positions:]))
+            summed = jnp.reshape(cotangent, (count, *cotangent.shape[positions:]))
+            laid, summed = (jnp.pad(x, ((0, padding),) + ((0, 0),) * (x.ndim - 1)) for x in (laid, summed))
+
+            def block_sum(index):
+                # One block's positions' products summed as one sum, as every host's library sums so few.
+                start = index * block
+                taken, given = (jax.lax.dynamic_slice_in_dim(x, start, block) for x in (laid, summed))
+                (part,) = jax.linear_transpose(functools.partial(rows, taken), rhs)(given)
+                return part
+
+            # The blocks' sums in order, each added to the sum of those before it.
+            return jax.lax.fori_loop(1, blocks, lambda index, total: total + block_sum(index), block_sum(0))
+
+        def transposed(index: int) -> jax.Array:
+            if index == 1:
+                return kernel_cotangent().astype(rhs.dtype)
+            (part,) = jax.linear_transpose(lambda operand: written(operand, rhs), lhs)(cotangent)
+            return part
+
+        return tuple(transposed(index) for index in live)
+
+    blocked = bind(Statement("test_a_cpu_sum_of_products_holds_every_order", meaning=written),
+                   Realization(written, pulled=pulled))
+    return jax.lax.platform_dependent(lhs, rhs, cpu=blocked, default=written)
 
 
 def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) -> jax.Array:
@@ -1026,7 +1105,7 @@ def _summed_wide(product: Callable, preferred_element_type, *operands, counts: i
             return tuple(transposed(index) for index in live)
 
     # Forward mode differentiates `summed` as it traces, inside its scope; reverse mode runs `pulled`.
-    wide = bind(Statement("test_a_wide_cpu_sum_of_products_holds_every_order", meaning=summed),
+    wide = bind(Statement("test_a_cpu_sum_of_products_holds_every_order", meaning=summed),
                 Realization(summed, pulled=pulled))
 
     def scoped(*operands):
@@ -1116,7 +1195,7 @@ def float32_dot_general(lhs, rhs, dimension_numbers, precision: jax.lax.Precisio
         kwargs = kwargs if placed is None else {**kwargs, "out_sharding": placed}
     return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=dimension_numbers,
                                          precision=precision, **kwargs),
-                       lhs, rhs, preferred_element_type=preferred_element_type)
+                       lhs, rhs, preferred_element_type=preferred_element_type, parameter=1)
 
 
 def float32_einsum(subscripts: str, *operands, precision: jax.lax.PrecisionLike = None,

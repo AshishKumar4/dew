@@ -1820,7 +1820,7 @@ class Certifying:
         branch's own operands (`_sole_product`), taken whole: that branch run natively, its result what
         every later equation reads and held to that product's contract (`_held`), which its sum rounded
         once is within, the sum's float64 arithmetic held by its own contract
-        (test_a_wide_cpu_sum_of_products_holds_every_order). None for any other choice, a default of any
+        (test_a_cpu_sum_of_products_holds_every_order). None for any other choice, a default of any
         other program among them (no product's contract to hold the result to), whose platform's branch
         the walk certifies equation by equation."""
         from dew.nn import programs
