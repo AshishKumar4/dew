@@ -983,9 +983,10 @@ def test_a_head_tiled_by_columns_distills_as_its_whole_logits_do(gate, tile):
 
 def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_at_every_order():
     """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher
-    (`chunked.head_distillation`'s KL of a non-finite row): the KL's second order at unit temperature, the
-    meaning's (`derivatives.bind`), on par with the uniform teacher's written out (row 19818: the row's finite
-    logits read at the uniform peak of 0 overflowed, and the KL's discarded branch differentiated to NaN)."""
+    (`chunked.head_distillation`'s KL of a non-finite row): the KL's second order at unit temperature,
+    forward over reverse and reverse over forward, the meaning's (`derivatives.linear_tangent`), on par with
+    the uniform teacher's written out (row 19818: the row's finite logits read at the uniform peak of 0
+    overflowed, and the reverse of the KL's discarded branch read them as NaN)."""
     rows, positions, vocab = 2, 4, 37
     keys = jax.random.split(jax.random.key(5), 3)
     states, table = (0.4 * jax.random.normal(key, shape) for key, shape in zip(
@@ -1007,9 +1008,12 @@ def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_
         return jnp.sum(categorical.kl_divergence(logits, jnp.zeros_like(logits)))
 
     def second(loss):
-        return jax.grad(lambda at: jax.jvp(loss, (at,), (0.1 * states[::-1],))[1])(states)
+        move = 0.1 * states[::-1]
+        return (jax.jvp(jax.grad(loss), (states,), (move,))[1],
+                jax.grad(lambda at: jax.jvp(loss, (at,), (move,))[1])(states))
 
-    np.testing.assert_allclose(second(tiled), second(uniform), rtol=1e-4, atol=1e-6)
+    for found, held in zip(second(tiled), second(uniform), strict=True):
+        np.testing.assert_allclose(found, held, rtol=1e-4, atol=1e-6)
 
 
 def bf16_heads():
