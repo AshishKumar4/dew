@@ -163,18 +163,19 @@ def _side_count(program: str | None) -> int:
 
 
 def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prologue_a: str | None,
-                       prologue_b: str | None, first: bool
+                       prologue_b: str | None, first: bool, scatter: bool = False
                        ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...],
-                                  jax.Array | None]:
+                                  jax.Array | None, jax.Array | None]:
     """The operands past a GEMM's own the kernel reads after them, in their order: the epilogue program's
-    sides, A's, B's (`dew._rime.hooks`), then a bank's `first` (`grouped_gmm`)."""
+    sides, A's, B's (`dew._rime.hooks`), then a bank's `first` and the rows' `scatter` (`grouped_gmm`)."""
     counts = (_side_count(hook), _side_count(prologue_a), _side_count(prologue_b))
-    tail = len(operands) - sum(counts) - int(first)
+    tail = len(operands) - sum(counts) - int(first) - int(scatter)
     split, at = [], tail
     for count in counts:
         split.append(operands[at:at + count])
         at += count
-    return split[0], split[1], split[2], operands[at] if first else None
+    bank_first = operands[at] if first else None
+    return split[0], split[1], split[2], bank_first, operands[at + int(first)] if scatter else None
 
 
 def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array, ...],
@@ -228,7 +229,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  out_tensor_scale: float | None = None, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None) -> CompositeOut:
     del persistent, uses_clc, uses_pdl, accurate
-    e_sides, a_sides, b_sides, _ = _programs_operands(operands, hook, prologue_a, prologue_b, False)
+    e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
@@ -338,14 +339,18 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                         uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
                         b_layout: str = "nk", output_dtype: str | None = None, hook: str | None = None,
                         prologue_a: str | None = None, prologue_b: str | None = None,
-                        first: bool = False) -> CompositeOut:
+                        first: bool = False, scatter: bool = False) -> CompositeOut:
     del tiled_scales, persistent, uses_clc, uses_pdl, accurate
     offsets = operands[2]
-    e_sides, a_sides, b_sides, bank_first = _programs_operands(operands, hook, prologue_a, prologue_b, first)
+    e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
+        operands, hook, prologue_a, prologue_b, first, scatter)
     a_eff, w, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 3, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
     groups = offsets.shape[0] - 1
+    if accum is not None and rows_at is not None:
+        # The output a scattered row accumulates into lies where it lands.
+        accum = accum[rows_at]
     if bank_first is not None:
         # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`, with its own bias.
         w = lax.dynamic_slice_in_dim(w, bank_first[0], groups, axis=0)
@@ -366,14 +371,31 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     )
     if hook is not None:
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
-        # A row outside every group is zero in each output, as the kernel writes it.
-        made = tuple(jnp.where(routed[:, None], value, jnp.zeros((), value.dtype)) for value in made)
+        # A row outside every group runs no program: its output is the one it accumulates into, or zero, and
+        # each further output zero, as the kernel writes them.
+        outside = [jnp.zeros((), value.dtype) for value in made]
+        if accum is not None:
+            outside[0] = accum.astype(made[0].dtype)
+        made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in zip(made, outside))
+        made = _scattered(made, rows_at)
         return made if len(made) > 1 else made[0]
     if bias is not None:
         bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
-    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
+    made = _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
+    if rows_at is None:
+        return made
+    (made,) = _scattered((made,), rows_at)
+    return made
+
+
+def _scattered(outputs: tuple[jax.Array, ...], rows_at: jax.Array | None) -> tuple[jax.Array, ...]:
+    """`outputs`, each product row `r` at row `rows_at[r]` (`grouped_gmm`'s `scatter`, a permutation), as the
+    kernel stores them."""
+    if rows_at is None:
+        return outputs
+    return tuple(jnp.zeros_like(value).at[rows_at].set(value, unique_indices=True) for value in outputs)
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
@@ -382,22 +404,26 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
                 round_pre_act: bool = False, b_layout: str = "nk",
                 output_dtype: jnp.dtype | None = None, hook: str | None = None, prologue_a: str | None = None,
-                prologue_b: str | None = None, first: jax.Array | None = None) -> CompositeOut:
+                prologue_b: str | None = None, first: jax.Array | None = None,
+                scatter: jax.Array | None = None) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`) or `W[G, K, N]` (`'kn'`): its element programs
-    as `gemm`'s, and, where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g`
-    multiplies, after every other operand."""
+    as `gemm`'s; where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g`
+    multiplies; where `scatter` (an `int32[rows]` permutation) is given, the product's row `r` at the output's
+    row `scatter[r]`, every output alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     return _emit(
         "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
+        *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
         b_layout=("kn" if b_layout == "kn" else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
-        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, first=True if first is not None else None)
+        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, first=True if first is not None else None,
+        scatter=True if scatter is not None else None)
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: bool,
