@@ -64,7 +64,9 @@ grep -qE "No matching distribution found for (jax|flax|rime)" "$work/plain.txt" 
 indexes=$(sed -n 's/^--extra-index-url /--extra-index-url=/p' constraints.txt)
 wheel=$(realpath "$dist"/*.whl)
 for extras in cuda12,quantization,profile cuda13,quantization,profile tpu,quantization,profile; do
+  # uv ends 1 where the requirements do not resolve, and 2 where it could not read an index (one answered 502):
+  # that grades no package, and ends 75.
   echo "dewml[$extras] @ file://$wheel" | uv pip compile - $indexes --python-version "$python" \
-    --python-platform x86_64-manylinux_2_31 --quiet > /dev/null
+    --python-platform x86_64-manylinux_2_31 --quiet > /dev/null || { [ $? -ne 2 ] || exit 75; exit 1; }
 done
 echo "package: green"
