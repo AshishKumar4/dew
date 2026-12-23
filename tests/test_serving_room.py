@@ -91,8 +91,10 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     the second process alone, then one on both with the widest on the second, serves every request what one
     process serving them all draws, over a dense cache and a hybrid stack's paged one sharing prompt pages and
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
-    ring may, so neither's lie together in it, and where its prompts prefill on a second mesh over the same
-    processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
+    ring may, so neither's lie together in it, and so again once it reloads weights a trainer lays over other
+    meshes, whose parts lie with the other process (row 19632), and where its prompts prefill on a second mesh
+    over the same processes; and an engine, which steps one process's kinds, refuses the pooled server (ledger
+    1423)."""
     from pathlib import Path
 
     from process_support import run_pools
@@ -103,9 +105,11 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
          {"script": worker, "devices": 4 if prefill else 2, "fsdp_size": 4, "paged": paged or None,
           "interleaved": interleaved or None, "prefill": prefill or None}),
         ("pooled_server", tmp_path / "single", 1,
-         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None,
+          "interleaved": interleaved or None}),
         timeout=300)
-    assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
+    for drawn in ("drawn", *(["reloaded"] if interleaved else [])):
+        assert {**reports[0][drawn], **reports[1][drawn]} == single[drawn], drawn
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
     assert (reports[1]["shared"] > 0) == paged
@@ -141,14 +145,16 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     one process makes the move while the other takes no part (each such array was sent to every device and
     every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
     every device to check that they agree); an array whose parts lie with the other process, and one its
-    server laid out for its own steps, arrive with both moving them."""
+    server laid out for its own steps, arrive with both moving them, as do a leaf, a bank's rows and a packed
+    leaf's members a trainer lays over other meshes than the server's (row 19632)."""
     from pathlib import Path
 
     from process_support import run_pool
 
     first, last = run_pool("moved", tmp_path, 2, timeout=300,
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
-    both = dict.fromkeys(("across processes", "laid by columns"), True)
+    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf", "a trainer's bank",
+                          "a trainer's packed"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                                    "in host memory", "reloaded from the host", "held beside a mesh's"),
                                   True) | both

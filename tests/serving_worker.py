@@ -31,7 +31,9 @@ def mode_pooled_server(args) -> dict:
     stack, whose rows keep recurrent state beside their pages, over a cache that shares prompt pages and
     the states at them; with `prefill` its prompts prefill on a mesh of the other half of each process's
     devices; with `store` its prefixes go to a store beside --out as well, and a second server over that
-    store serves the same rounds `again`. One process serves every prompt in both rounds."""
+    store serves the same rounds `again`; with `interleaved` it serves them again `reloaded`, with weights a
+    trainer lays over two meshes, neither its own, one of them the processes' devices in reverse. One process
+    serves every prompt in both rounds."""
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
@@ -95,6 +97,16 @@ def mode_pooled_server(args) -> dict:
                 for index, generation in drawn}
 
     found = {"drawn": served(server), "shared": server.prefix_hits}
+    if args.interleaved:
+        fresh = initialized(bound.model, key=5)
+        if processes > 1:
+            with boxed(decoder_axes(bound.model)):
+                laid = [jax.tree.leaves(place(fresh, MeshSpec(fsdp=args.fsdp_size).build(order), Layout(
+                    min_shard=1, tolerance=1.0))) for order in (jax.devices(), jax.devices()[::-1])]
+            fresh = jax.tree.unflatten(jax.tree.structure(fresh), [
+                pair[index % 2] for index, pair in enumerate(zip(*laid, strict=True))])
+        server.reload(fresh)
+        found["reloaded"] = served(server)
     if args.store:
         assert isinstance(server.rows, PagedRows)
         store = server.rows.pages[0].store
@@ -146,9 +158,10 @@ def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`serving_moves.moved`): by the first process alone those of which each process holds what the move
     places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
-    axes exchanged. The first process alone lands a host array over the pool too, as a reload and a task's
-    weights do. Records of each whether its shards here lie as asked, in the default layout, and hold their
-    parts."""
+    axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
+    other meshes than the served ones, one of them with the processes' devices exchanged. The first process
+    alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
+    its shards here lie as asked, in the default layout, and hold their parts."""
     import jax
     import numpy as np
     from jax.experimental.layout import Format, Layout
@@ -157,6 +170,8 @@ def mode_moved(args) -> dict:
     from dew.inference.engine import reloaded
     from dew.inference.serving_moves import moved
     from dew.inference.tasks import held
+    from dew.nn.backbones.layer_names import Stacked
+    from dew.nn.projections import Members
 
     source, target = (Mesh(np.asarray(devices).reshape(jax.process_count(), -1), ("process", "device"))
                       for devices in halves())
@@ -187,6 +202,21 @@ def mode_moved(args) -> dict:
         found[name] = arrived.sharding == placement and all(
             axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
             for shard in arrived.addressable_shards)
+
+    def laid(mesh, spec, values):
+        return jax.make_array_from_callback(values.shape, NamedSharding(mesh, spec),
+                                            lambda part: values[part])
+
+    trainer = Mesh(source.devices[::-1], source.axis_names)
+    one, other = laid(trainer, rows, values), laid(source, P(), 2 * values)
+    trained = {"leaf": one, "bank": Stacked([one, other], (2,)), "packed": Members([one, other])}
+    whole = {"leaf": values, "bank": np.stack([values, 2 * values]),
+             "packed": np.concatenate([values, 2 * values], axis=-1)}
+    serving = {"leaf": rows, "bank": P(None, *rows), "packed": rows}
+    served = {name: laid(target, serving[name], np.zeros_like(value)) for name, value in whole.items()}
+    for name, leaf in reloaded(trained, served).items():
+        found[f"a trainer's {name}"] = leaf.sharding == served[name].sharding and all(
+            np.array_equal(shard.data, whole[name][shard.index]) for shard in leaf.addressable_shards)
     if not jax.process_index():
         split = jax.make_array_from_callback(values.shape, NamedSharding(source, rows),
                                              lambda part: values[part])

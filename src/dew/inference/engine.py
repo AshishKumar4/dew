@@ -36,6 +36,7 @@ from dew import _cache
 from dew._coordination import agreed, agreeing_apart, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
+from dew.inference.serving_moves import moved, on_every_host
 from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
@@ -179,7 +180,7 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
             whole = drop_leading(target, making.leading) if isinstance(target, NamedSharding) else target
             arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
         if len(arrays) < len(held) or (spread and target is None):
-            made = _made_on_host([np.asarray(leaf) for leaf in held], making, dtype)
+            made = _made_on_host(on_every_host(held, phase="reloaded weights"), making, dtype)
             written = _placed(made, old, borrowed=True, form=form)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
             written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, form=form)
@@ -201,12 +202,11 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
         landed = put(host, target)
         return landed if placement is target else jax.device_put(landed, placement)
     if _apart(new, target):
-        # Across device sets, or orders of one: the transfer moves the leaf in the served dtype, cast where it
-        # lies, and its layout is taken on its devices. Both may hold a device, where only a forced copy never
-        # shares the caller's buffer.
+        # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies, and
+        # its layout is taken on its devices.
         cast = new if new.dtype == old.dtype else new.astype(old.dtype)
-        moved = jax.device_put(cast, target, may_alias=None if borrowed or cast is not new else False)
-        return moved if placement is target else jax.device_put(moved, placement)
+        there = moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
+        return there if placement is target else jax.device_put(there, placement)
     if new.dtype == old.dtype:
         return jax.device_put(new, placement, may_alias=None if borrowed else False)
     return _cast_into(jnp.dtype(old.dtype), placement)(new)
@@ -230,7 +230,8 @@ def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sha
             axes if size == whole else None
             for axes, size, whole in zip(split, leaf.shape[leading:], row, strict=False))),
             memory_kind=target.memory_kind)
-    return jax.device_put(leaf if leaf.dtype == dtype else leaf.astype(dtype), target)
+    cast = leaf if leaf.dtype == dtype else leaf.astype(dtype)
+    return moved(cast, target, phase="reloaded weights")
 
 
 def _read_by(sharding: jax.sharding.Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh | None]:
