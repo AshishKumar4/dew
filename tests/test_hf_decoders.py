@@ -116,14 +116,7 @@ from interop_support import (
     transformers_arms,
     transformers_model,
 )
-from model_support import (
-    attending,
-    compiled_apply,
-    flat_tree,
-    llada_draw,
-    llada_fields,
-    prediction_logits,
-)
+from model_support import attending, compiled_apply, flat_tree, llada_draw, llada_fields, prediction_logits
 from reference_error import ahead_arm, as_given, assert_as_exact, declared_seeds, recording
 
 from dew.interop import Pretrained, PretrainedDecoder
