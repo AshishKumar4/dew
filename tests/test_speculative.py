@@ -600,7 +600,8 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     """A gated delta net's staged call (a speculative block's one verify) and the commit keeping a part of
     its tokens, lowered for an sm103: each steps every token in one launch a layer, as one decode token
     takes (a lone token Rime's staged step of it where Rime takes it, `recurrence._rime_staged`), not a launch
-    a token, the verify over the whole call's tokens; the state and the conv's history
+    a token, that launch reading the state, the conv's history and its taps together and no conv launched
+    apart, the verify over the whole call's tokens; the state and the conv's history
     written once, after the last token, by the verify, and alone, with no output, by the commit's fold (row
     19341); and the verify runs every other launch a decode token runs, the same kernel over the same arrays
     (row 17289's review). So with the fused token named, over a conv of four taps or of one, whose history
@@ -640,17 +641,26 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     cache = jax.tree.leaves(state.cache)
     states, histories = ({leaf.shape for leaf in cache if leaf.ndim == ndim} for ndim in (4, 3))
     # The conv's taps `[width, taps]`, which a lone token's conv reads in a launch of its own beside its step.
-    taps = {(width, held + 1) for _, held, width in histories}
+    filters = {(width, held + 1) for _, held, width in histories}
+    # A stage's one launch reads the state, the conv's history and its taps together; a one-tap conv's holds no
+    # history, its tokens scaled first (`recurrence._one_tap`).
+    stage_reads = (states, histories, filters) if taps > 1 else (states,)
 
     def reading(calls, shapes) -> list:
         return [call for call in calls.elements() if any(shape in shapes for shape, _ in call[2][0])]
 
     def stepping(calls) -> list:
-        return reading(calls, states)
+        return [call for call in calls.elements()
+                if all(any(shape in shapes for shape, _ in call[2][0]) for shapes in stage_reads)]
+
+    def convolving(calls) -> list:
+        # A conv of its own: its taps read apart from the state.
+        return [call for call in reading(calls, filters) if call not in reading(calls, states)]
 
     listed = [[(name, signature) for name, _, signature in calls] for calls in (token, staged, folded)]
     layers = model.num_layers
     assert [len(stepping(calls)) for calls in (staged, folded)] == [layers] * 2, listed
+    assert not convolving(staged) and not convolving(folded), listed
     assert named is None or len(stepping(token)) == layers, listed
     for _, _, (reads, writes) in stepping(staged):
         assert any(shape[:2] == (rows, block) for shape, _ in reads), listed
@@ -658,7 +668,7 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    assert staged >= token - collections.Counter(reading(token, states | histories | taps)), listed
+    assert staged >= token - collections.Counter(reading(token, states | histories | filters)), listed
 
 
 @pytest.mark.parametrize("valid, segments", [
