@@ -414,9 +414,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     share compilation and judge their own binaries against the same modules and caller list."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
-    lowering, compiling = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
-                           else (None, None))
-    for dumped in (lowering, compiling):
+    lowering, compile_dump = ((Path(directory, "lowering"), Path(directory, "compiling")) if directory
+                              else (None, None))
+    for dumped in (lowering, compile_dump):
         if dumped is not None:
             dumped.mkdir()
     dumping = _dumped(str(lowering)) if lowering is not None else contextlib.nullcontext()
@@ -461,13 +461,13 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         named = {kernel_names.launch_name(call.name, call.launch): bodies[call.ir] for call in calls}
         record["scratch"] = {name: [launch.scratch, launch.columns] for name, launch in named.items()}
         record["allocated"] = {name: launch.allocated for name, launch in named.items()}
-    printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
+    printing = _dumped(str(compile_dump)) if compile_dump is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
     def compiled() -> compile_records.Compile:
         executable = lowered.compile()
-        if compiling is not None:
-            _held_printed(compiling, modules)
+        if compile_dump is not None:
+            _held_printed(compile_dump, modules)
         proto = None
         if mesh is not None:
             (module,) = executable.runtime_executable().hlo_modules()
@@ -490,8 +490,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         return None
     finally:
-        if compiling is not None:
-            _read_printed(compiling.glob("*.ptx"), modules)
+        if compile_dump is not None:
+            _read_printed(compile_dump.glob("*.ptx"), modules)
     if mesh is not None and made.module is not None:
         record["route"] = _route(lowered, made.module, mesh)
     record["thunks"] = [name for name, _ in made.thunks]
