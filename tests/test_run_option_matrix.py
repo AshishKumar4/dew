@@ -35,17 +35,13 @@ example is a document, many windows long; the other kinds' are a batch's rows. A
 batch, its steps seconds on a CPU (row 13576), then four, past its 25 source examples into a second pass,
 which an example bound repeats its source for (`bounds`)."""
 
-GLOBAL_ORDER = {"lm", "diffusion", "jepa"}
-"""The kinds whose training data is compiled to one global record order, which a batch ramp cuts
-its growing batches out of; a decision run's shares cut their own."""
-
 STAGED = {"lm", "decision"}
 """The kinds whose models run in pipeline stages: a decoder's layers, an LM's built and a decision's
 loaded backbone's."""
 
 # Each option is a trainer's, apart from the kind it trains: a test of one runs it on one kind, the kinds
 # taken in turn, and on a kind on each side of a class of kinds it reads (`COUNTED`, `COUNTED_RECORDS`,
-# `GLOBAL_ORDER`, `STAGED`); a step compiled for other devices was refused on every kind at once
+# `STAGED`); a step compiled for other devices was refused on every kind at once
 # (Nov 6 to Dec 3), as one event.
 MESH = {"tensor": 2}
 """Eight devices, two a tensor and four row shards of a batch of eight (`MeshSpec`'s data axis takes

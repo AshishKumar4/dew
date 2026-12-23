@@ -17,7 +17,7 @@ from dew.decision import DecisionObjective, Specials
 from dew.decision.layout import SegmentLayout
 from dew.diffusion.discrete import MDLM
 from dew.nn.backbones import CausalTransformer
-from dew.objectives.base import HELD, UNKEYED, Objective, frozen_value, stated_trace
+from dew.objectives.base import Objective, frozen_value, stated_trace
 from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.lm.objective import LMObjective
 from dew.objectives.rl.grpo import GRPOObjective
@@ -137,20 +137,6 @@ def rolled_out(name: str, batch, objective):
     times = np.asarray([1.0, 0.5, 0.25], np.float32)
     densities, stochastic = np.zeros((rows, 2), np.float32), np.ones((rows, 2), bool)
     return {**batch, **transition_rows(states, times, densities, stochastic, np.zeros((rows,), np.float32))}
-
-
-def unvalued(objective) -> list[str]:
-    """The attributes of an objective that state no value, the ones of an objective it holds by its name."""
-    left = type(objective)._untraced()
-    found = []
-    for held, value in sorted(vars(objective).items()):
-        if held in left or held in HELD:
-            continue
-        if isinstance(value, Objective):
-            found += [f"{held}.{inner}" for inner in unvalued(value)]
-        elif frozen_value(value) is UNKEYED:
-            found.append(held)
-    return found
 
 
 FITTED = sorted({*cases(None), *(f"run {kind}" for kind in RUN_KINDS)} - KEYLESS)
@@ -573,16 +559,3 @@ def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
     finally:
         sys.setswitchinterval(switching)
     assert [len(owner.draws) for owner in owners] == [1] * 128
-
-
-def walk_programs(jaxpr) -> list:
-    """Every forked walk's program (`recurrence_chunk._walk_once`'s nested `recurrence_walk`) a traced
-    program calls, at any depth, as its calls hold them."""
-    found = []
-    for eqn in jaxpr.eqns:
-        inner = [value for value in eqn.params.values() if isinstance(value, jax.extend.core.ClosedJaxpr)]
-        if eqn.params.get("name") == "recurrence_walk":
-            found.extend(inner)
-        for program in inner:
-            found.extend(walk_programs(program.jaxpr))
-    return found

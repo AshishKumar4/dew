@@ -18,9 +18,6 @@ BATCH, RATE = 8, 0.25
 FEATURES = test_run_budgets.FEATURES
 ROWS = np.random.default_rng(0).normal(size=(BATCH, FEATURES)).astype(np.float32)
 STATISTICS = ("mean", "rms", "abs_max")
-QUARTERS = (np.random.default_rng(0).integers(-8, 9, size=(BATCH, FEATURES)) / 4).astype(np.float32)
-"""Rows of quarters, over which every sum a summary of the step takes is exact in float32: no order of
-summation moves it, so the step's summaries are NumPy's, bit for bit."""
 
 
 class Pulled(test_run_budgets.Pulled):
@@ -100,15 +97,6 @@ def watched_run(model, inspection):
                            inputs=InputSpec(Field("x", (FEATURES,))))
     return Trainer(objective, optax.sgd(RATE), key=jax.random.key(0),
                    advanced=TrainerAdvanced(inspection=inspection))
-
-
-class Headed(nn.Module):
-    """A module with a child named `output`, as a DiT's head is."""
-
-    @nn.compact
-    def __call__(self, x):
-        x = x.astype(jnp.float32)
-        return nn.Dense(1, name="output")(jnp.tanh(nn.Dense(x.shape[-1], name="hidden")(x)))
 
 
 def accumulating(inspection, tracker=None, checkpoints=None, split=1, accumulation=2):

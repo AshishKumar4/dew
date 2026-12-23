@@ -30,7 +30,6 @@ from reference_error import as_given, assert_as_exact, with_gradients
 from residual_orders import order
 from sharded import collectives
 
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.precision import capped_logits, rounded_to, scaled_logits
 from dew.nn.protocols import OutputTable
 from dew.objectives.lm.chunked import chunked_cross_entropy
@@ -293,12 +292,6 @@ def eighths(*values):
 
 # --- against the real backbone ---------------------------------------------
 
-def head_matrix(model, variables):
-    """The `[features, vocab]` matrix `model`'s head contracts (`output_table`)."""
-    table = model.apply(variables, method="output_table")
-    return table.matrix.T if table.vocab_major else table.matrix
-
-
 # --- the chunk arithmetic itself -------------------------------------------
 
 
@@ -481,12 +474,6 @@ def a_gemma_sized_vocabulary_is_as_exact_as_the_whole_logits(softcap):
 def softmax(rows: np.ndarray) -> np.ndarray:
     """NumPy's softmax over the last axis, in the rows' own dtype (`log_softmax`)."""
     return np.exp(log_softmax(rows))
-
-
-PROJECTED = CausalTransformer(vocab_size=97, emb_features=32, num_layers=1, num_heads=2, mlp_features=32,
-                              max_seq_len=8, embedding_features=16, qk_norm=False)
-"""A decoder whose embedding has a width of its own (OPT-350m's `word_embed_proj_dim`): its final states
-reach the vocabulary matrix through `project_out` (`OutputTable.projection`)."""
 
 
 @pytest.mark.parametrize("tile", [None, (512, 1024)], ids=["whole", "tiled"])

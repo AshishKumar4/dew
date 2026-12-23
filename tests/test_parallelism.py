@@ -66,21 +66,6 @@ class Decoder(nn.Module):
         return nn.Dense(8, use_bias=False, name="readout")(x)
 
 
-class Readouts(nn.Module):
-    """A top-level `readout` whose module boxes its kernel's axes, a plain
-    `readout` of the same shape under `decoder`, and a kernel boxed with names
-    no rule mentions."""
-
-    @nn.compact
-    def __call__(self, x):
-        def boxed(name, names):
-            return nn.Dense(8, use_bias=False, name=name, kernel_init=nn.with_logical_partitioning(
-                nn.initializers.lecun_normal(), names))(x)
-
-        return boxed("readout", (None, "vocab")) + Decoder(name="decoder")(x) + boxed(
-            "foreign", ("foreign_a", "foreign_b"))
-
-
 # --------------------------------------------------------------------------
 # Batch placement and prefetch
 # --------------------------------------------------------------------------
@@ -120,4 +105,3 @@ def moved(before, after):
 # --------------------------------------------------------------------------
 # Sharding invariants at every fsdp width
 # --------------------------------------------------------------------------
-
