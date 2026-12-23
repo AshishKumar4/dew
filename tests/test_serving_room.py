@@ -9,7 +9,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import allocated_cache, decoder, initialized, serving_task as task
-from serving_support import admission_bytes, assert_same_draws, paged_rows
+from serving_support import (
+    admission_bytes,
+    assert_drawn_alone,
+    assert_same_draws,
+    paged_rows,
+    served,
+    submitted,
+)
 from test_serving import PROMPTS
 
 from dew.inference import TextGeneration
@@ -46,11 +53,31 @@ def test_a_server_prepares_its_prefills_on_a_mesh_of_their_own_running_none():
     server.prepare([len(PROMPTS[0])])
     assert not runs
     with compiled_while(Server, "step") as compiled:
-        ticket = server.submit(PROMPTS[0], 8, key=0)
-        server.run()
+        tickets = served(server, [(PROMPTS[0], 8)])
     assert len(runs) == 1
     assert not [name for name in compiled if "step" in name or "prefill" in name], compiled
-    assert_same_draws(ticket.result(), lone(PROMPTS[0], 8, key=0))
+    assert_drawn_alone(tickets, lone, [(PROMPTS[0], 8)])
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_prefill_compiled_behind_the_steps_holds_none_of_its_mesh_weights():
+    """A server that prefills on a mesh of its own compiles that prefill over its weights' shapes: a compile
+    behind the steps holds no array, so a release frees the mesh's copy of the weights at once (row 19583:
+    the compile kept them until it ended)."""
+    server = Server.from_task(task(capacity=64), slots=1, capacity=64,
+                              prefill_mesh=MeshSpec().build(jax.devices()[1:2]))
+    apart = server.programs.apart
+    assert apart is not None
+    prepared, handed = apart.program.prepared, []
+
+    def watched(*arguments):
+        handed.append(arguments)
+        return prepared(*arguments)
+
+    apart.program.prepared = watched
+    server.prepare([8])
+    assert handed
+    assert not [leaf for leaf in jax.tree.leaves(handed) if isinstance(leaf, jax.Array)]
 
 
 @pytest.mark.distributed
@@ -212,12 +239,10 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     begun = pool.count
     server.prepare([len(prompt) for prompt, _ in requests])
     with compiled_while(Server, "step") as compiled:
-        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-        server.run()
+        tickets = served(server, requests)
     assert begun < pool.count and not server.preempted
     assert not compiled, compiled
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
     recurrent = decoder("recurrent").clone(max_seq_len=SHARED_PAGES_FROM)
     laid = served_layout(TextGeneration(recurrent, initialized(recurrent)), SHARED_PAGES_FROM)
     assert laid is not None and laid.page_size is None
@@ -248,8 +273,7 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     with compiled_while(Server, "step") as compiled:
         for lengths in rounds:
             requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
-            tickets = [server.submit(prompt, budget, key=key)
-                       for key, (prompt, budget) in enumerate(requests)]
+            tickets = submitted(server, requests)
             # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
             # row then takes its pages of the larger pool.
             server.step()
@@ -258,8 +282,7 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
                 server.programs.ahead[1].join()
             server.run()
             grown.append(pool.count)
-            for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-                assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+            assert_drawn_alone(tickets, lone, requests)
     assert tuple(grown) == sizes and not server.preempted
     assert not prepared or not compiled, compiled
 
@@ -290,8 +313,7 @@ def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
     server.programs.compile_ahead(2 * paged_rows(server).pages[0].count)
     assert server.programs.ahead is not None and compiling.wait(60)
     _, behind, _ = server.programs.ahead
-    ticket = server.submit(requests[0][0][:200], 4, key=0)
-    server.run()
+    (ticket,) = served(server, [(requests[0][0][:200], 4)])
     ticket.result()
     server.release()
     gc.collect()
@@ -300,10 +322,7 @@ def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():
     behind.join()
     assert not alive, alive
     server.reload(lone.variables)
-    prompt, budget = requests[0]
-    ticket = server.submit(prompt, budget, key=0)
-    server.run()
-    assert_same_draws(ticket.result(), lone(prompt, budget, key=0))
+    assert_drawn_alone(served(server, requests[:1]), lone, requests[:1])
 
 
 def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_waits_for_it():
@@ -320,7 +339,7 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     requests.append(("3" * 300, 8))
     (pool,) = paged_rows(server).pages
     begun = pool.count
-    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+    tickets = submitted(server, requests)
     # Both rows seated, one a step: the pool is held whole.
     server.step()
     server.step()
@@ -331,14 +350,11 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
         server.run()
     assert begun < pool.count and not server.preempted
     assert not [name for name in compiled if "step" in name or "grown" in name], compiled
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
     lone, server, _ = long_rows(1)
-    prompt = "12" * (SHARED_PAGES_FROM // 2 + 32)
-    ticket = server.submit(prompt, 4, key=0)
-    server.run()
-    assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+    outgrowing = [("12" * (SHARED_PAGES_FROM // 2 + 32), 4)]
+    assert_drawn_alone(served(server, outgrowing), lone, outgrowing)
 
 
 def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
@@ -357,10 +373,8 @@ def test_a_row_reaching_further_waits_on_no_decoding_step_to_compile():
 
     server.sizes.read_to = watched
     prompt, budget = requests[0]
-    for key, text in enumerate((prompt, prompt[:100])):
-        ticket = server.submit(text, budget, key=key)
-        server.run()
-        assert_same_draws(ticket.result(), lone(text, budget, key=key))
+    for text in (prompt, prompt[:100]):
+        assert_drawn_alone(served(server, [(text, budget)]), lone, [(text, budget)])
         if server.programs.behind is not None:
             server.programs.behind[1].result()
     assert not waited
@@ -387,7 +401,7 @@ def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_
     limit = sum(admission_bytes(roomy, rows, 141) for rows in (1, 2)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         server = seating()
-        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        tickets = submitted(server, requests)
         server.step()
         assert server.occupancy == 3 and server.rows.chunk is None
         server.cancel(tickets[1])
@@ -408,19 +422,16 @@ def test_a_server_admits_what_its_devices_have_room_for_and_cuts_a_prompt_too_lo
     lone = task(Sampling(temperature=0.0), capacity=1024)
     requests = [("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5))]
 
-    def served() -> Server:
+    def serving() -> Server:
         server = Server.from_task(lone, slots=8, capacity=1024, cache=cache)
-        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-        server.run()
-        for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-            assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+        assert_drawn_alone(served(server, requests), lone, requests)
         return server
 
-    whole = served()
+    whole = serving()
     assert whole.rows.chunk is None
     limit = sum(admission_bytes(whole, 1, width) for width in (560, 64)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
-        tight = served()
+        tight = serving()
     sizes = {call.size for call in tight.programs.calls.values() if call.size is not None}
     assert max(size.piece.width for size in sizes) < 560
     assert all(sum(tight.programs.over.placed[size][0]) <= limit for size in sizes)
@@ -439,11 +450,9 @@ def test_a_server_cuts_its_pieces_below_a_tile_where_its_devices_have_room_for_n
     whole = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
     with stand_in_gpus(jax.devices()[:1], admission_bytes(whole, 1, 64) - 1, share=1.0):
         server = Server.from_task(lone, slots=2, capacity=1024, cache=cache)
-        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-        server.run()
+        tickets = served(server, requests)
     assert max(call.size.piece.width for call in server.programs.calls.values() if call.size is not None) < 64
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_server_reads_its_devices_room_at_each_admission():
@@ -459,11 +468,8 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     def together() -> int:
         """The most prompts one step admitted of four that wait."""
         server.programs.calls.clear()
-        prompts = [str(digit) * 40 for digit in range(1, 5)]
-        tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
-        server.run()
-        for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-            assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+        requests = [(str(digit) * 40, 4) for digit in range(1, 5)]
+        assert_drawn_alone(served(server, requests), lone, requests)
         return max(call.size.rows for call in server.programs.calls.values() if call.size is not None)
 
     assert together() == 4
@@ -477,9 +483,7 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     def widest() -> int:
         """The widest piece one long prompt went in."""
         server.programs.calls.clear()
-        ticket = server.submit(prompt, 4, key=0)
-        server.run()
-        assert_same_draws(ticket.result(), lone(prompt, 4, key=0))
+        assert_drawn_alone(served(server, [(prompt, 4)]), lone, [(prompt, 4)])
         return max(call.size.piece.width for call in server.programs.calls.values() if call.size is not None)
 
     limit = sum(admission_bytes(server, 1, width) for width in (64, len(prompt))) // 2
@@ -499,19 +503,17 @@ def test_a_prepared_server_compiles_nothing_to_learn_that_its_prompts_do_not_fit
     from dew.training.ahead import stand_in_gpus
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
-    prompts = [str(1 + at % 9) * 40 for at in range(slots)]
+    requests = [(str(1 + at % 9) * 40, 4) for at in range(slots)]
     roomy = Server.from_task(lone, slots=slots, capacity=1024)
     limit = sum(admission_bytes(roomy, rows, 40) for rows in (fits, more)) // 2
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         server = Server.from_task(lone, slots=slots, capacity=1024)
         server.prepare([40])
         with compiled_while(Server, "step") as compiled:
-            tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
-            server.run()
+            tickets = served(server, requests)
     assert not compiled, compiled
     assert max(call.size.rows for call in server.programs.calls.values() if call.size is not None) == fits
-    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
@@ -565,8 +567,7 @@ def test_a_prompt_no_cut_makes_room_for_beside_a_prefill_mesh_fails_after_few_st
     shortest = sum(serving().programs.terms(AdmittedSize(1, Piece(1, 1)))[1])
     with stand_in_gpus(jax.devices()[:1], shortest - 1, share=1.0):
         server = serving()
-        ticket = server.submit("7" * 500, 4, key=0)
-        server.run()
+        (ticket,) = served(server, [("7" * 500, 4)])
         with pytest.raises(MemoryError):
             ticket.result()
     assert len({size.piece.width for size in server.programs.over.placed}) <= 3
@@ -623,16 +624,13 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
 
     capacity = 2 * SHARED_PAGES_FROM
     lone = task(Sampling(temperature=0.0), capacity=capacity)
-    short = "3" * 40
+    short = ("3" * 40, 4)
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
         server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4)
         (pool,) = paged_rows(server).pages
         opened = pool.count
-        for key in range(2):
-            server.submit(str(key + 1) * 40, 4, key=key)
-        server.run()
-        for key in range(2):
-            server.submit(str(key + 1) * (SHARED_PAGES_FROM - 8), 24, key=key)
+        served(server, [(str(key + 1) * 40, 4) for key in range(2)])
+        submitted(server, [(str(key + 1) * (SHARED_PAGES_FROM - 8), 24) for key in range(2)])
         # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
         while server.programs.ahead is None:
             server.step()
@@ -641,13 +639,9 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had():
         server.run()
         assert pool.count > opened
         with compiled_on_this_thread() as compiled:
-            tickets = []
-            for keys in ((0, 1), (2,)):
-                tickets += [server.submit(short, 4, key=key) for key in keys]
-                server.run()
+            tickets = served(server, [short] * 2) + served(server, [short], first=2)
     assert not [name for name in compiled if "step" in name], compiled
-    for key, ticket in enumerate(tickets):
-        assert_same_draws(ticket.result(), lone(short, 4, key=key))
+    assert_drawn_alone(tickets, lone, [short] * 3)
 
 
 @pytest.mark.mesh(devices=2)
@@ -678,18 +672,16 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
     from dew.training.ahead import stand_in_gpus
 
     lone = task(Sampling(temperature=0.0), capacity=1024)
-    prompts = [str(1 + at) * 40 for at in range(4)]
+    requests = [(str(1 + at) * 40, 4) for at in range(4)]
     serving = functools.partial(beside_a_prefill_device, lone, slots=4)
     roomy = serving()
     one, four = (sum(roomy.programs.terms(AdmittedSize(rows, Piece(64, 64)))[1]) for rows in (1, 4))
     assert one < four
     with stand_in_gpus(jax.devices()[:1], four - 1, share=1.0):
         server = serving()
-        tickets = [server.submit(prompt, 4, key=key) for key, prompt in enumerate(prompts)]
-        server.run()
+        tickets = served(server, requests)
     assert max(call.size.rows for call in server.programs.calls.values() if call.size is not None) < 4
-    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, 4, key=key))
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_cut_that_falls_in_a_block_ends_the_piece_before_it():
@@ -727,8 +719,7 @@ def test_a_prepared_server_compiles_nothing_wherever_its_requests_keys_lie(meshe
         tickets = [server.submit(prompt, 5, key=key) for key, prompt in zip(keys, PROMPTS[:3], strict=True)]
         server.run()
     assert not compiled, compiled
-    for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS[:3], strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, 5, key=key))
+    assert_drawn_alone(tickets, lone, [(prompt, 5) for prompt in PROMPTS[:3]])
 
 
 @pytest.mark.mesh(devices=3)
@@ -755,7 +746,7 @@ def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_ha
     new = lone.bind(jax.tree.map(jnp.zeros_like, lone.variables))
     mesh = MeshSpec(fsdp=2).build(jax.devices()[1:3])
     server = Server.from_task(lone, slots=4, capacity=64, prefill_mesh=mesh)
-    running = server.submit(PROMPTS[0], 12, key=0)
+    running = submitted(server, [(PROMPTS[0], 12)])
     for _ in range(4):
         server.step()
     held, full = server.programs.apart, Full(mesh, None, server.variables)
@@ -764,16 +755,13 @@ def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_ha
     with pytest.raises(MemoryError):
         server.reload(new.variables)
     server.programs.apart = held
-    after = [server.submit(prompt, 6, key=key) for key, prompt in enumerate(PROMPTS[1:3], 1)]
-    server.run()
-    assert_same_draws(running.result(), lone(PROMPTS[0], 12, key=0))
-    for key, (ticket, prompt) in enumerate(zip(after, PROMPTS[1:3], strict=True), 1):
-        assert_same_draws(ticket.result(), lone(prompt, 6, key=key))
+    requests = [(PROMPTS[0], 12), *((prompt, 6) for prompt in PROMPTS[1:3])]
+    after = served(server, requests[1:], first=1)
+    assert_drawn_alone(running + after, lone, requests)
     server.reload(new.variables)
-    fresh = server.submit(PROMPTS[1], 6, key=1)
-    server.run()
-    assert_same_draws(fresh.result(), new(PROMPTS[1], 6, key=1))
-    assert not np.array_equal(fresh.result().host().tokens, after[0].result().host().tokens)
+    fresh = served(server, requests[1:2], first=1)
+    assert_drawn_alone(fresh, new, requests[1:2], first=1)
+    assert not np.array_equal(fresh[0].result().host().tokens, after[0].result().host().tokens)
 
 
 def test_a_server_prepared_as_a_larger_pool_compiles_takes_that_pool():
@@ -791,8 +779,97 @@ def test_a_server_prepared_as_a_larger_pool_compiles_takes_that_pool():
     server.prepare([len(prompt) for prompt, _ in requests])
     assert server.programs.ahead is None and server.programs.ready[part] is ahead.result()
     with compiled_while(Server, "step") as compiled:
-        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-        server.run()
+        tickets = served(server, requests)
     assert not compiled, compiled
-    for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):
-        assert_same_draws(ticket.result(), lone(prompt, budget, key=key))
+    assert_drawn_alone(tickets, lone, requests)
+
+
+def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
+    """A server's program (`serving_kernel.Dispatched`), compiled for an A100, launches the config stored for
+    one of its launches where its server tunes (`read_picks`), alone or as one of a pool, as a program with
+    that config pinned does, and its launches' own where it does not, before and after (row 18968: a tuned
+    lowering was dropped for the untuned program's executable; row 19117: a pool's steps read none)."""
+    import re
+
+    import tokamax
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+    from test_tuning import _shapes, loss
+
+    from dew import _cache
+    from dew.inference.serving_kernel import Dispatched
+    from dew.nn.kernels import generation, options, tuning, tuning_run
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm80")), ("data",))
+    arguments = [jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
+                 for arg in _shapes(15)]
+
+    def step(x, branch, scale, gate, up, settled):
+        del settled
+        return jax.grad(loss, argnums=(0, 1, 2, 3, 4))(x, branch, scale, gate, up)
+
+    program = options.program(step, static_argnums=(5,))
+
+    def compiled(**tuned) -> list[str]:
+        """The kernels the program launches, each named by the digest of the config it was made for."""
+        text = Dispatched(program, varying=(), **tuned).prepared(*arguments)[0].as_text()
+        return sorted(set(re.findall(r"\w+__l[0-9a-f]+", text)))
+
+    def timed(config) -> tuning.Timings:
+        return tuning.Timings({config: tokamax.BenchmarkData(
+            compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(1.0,), metadata={})})
+
+    with compiling_for("sm80", mesh):
+        with tuning.seen() as found:
+            own = compiled()
+        launch, pick = next((each, held) for each in found for config in each.keyed.autotuning_configs
+                            if config != each.config
+                            and (held := tuning_run._usable(timed(config), [each])) is not None)
+        with tuning.pinned({type(launch.op): next(iter(pick))}):
+            pinned = compiled()
+        stored = launch.op.get_autotuning_cache(tuning_run._mesh_kind(launch.placed))
+        key = launch.keyed.autotuning_cache_key
+        stored[key] = pick
+        _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+        try:
+            read = [compiled(read_picks=True, pooled=pooled) for pooled in (False, True)]
+            assert compiled() == own != pinned
+        finally:
+            del stored[key]
+            _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+    assert read == [pinned, pinned]
+
+
+def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
+    """The launches a pool's compile lowers again are every process's spills together (`_agreed_refusals`, row
+    19211): one that found none takes the launch its peer reports, of the two configs its program launches
+    alike the one the peer names, with the roles that spilled; a spill either process's program launches
+    nowhere is refused on both; and a process compiling alone keeps its own list."""
+    import itertools
+
+    from kernel_compile import lowered_for
+    from test_tuning import _shapes, step
+
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.templates import refusals, report
+
+    def twice(*given):
+        own = step()(*given)
+        with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1)}):
+            return own, step()(*given)
+
+    lowered = lowered_for(twice, _shapes(15), "sm80")
+    spilled = next(first for first, second in itertools.permutations(refusals._launches(lowered), 2)
+                   if first[0] == second[0])
+    vote = [spilled[0], tuning.encoded(spilled[1]), "kernel", ["consumer"]]
+
+    def beside(peer, lost=False):
+        """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
+        return lambda ours: [ours, peer if isinstance(ours, list) else lost]
+
+    monkeypatch.setattr(jax, "process_count", lambda: 2)
+    assert report._agreed_refusals([], lowered, beside([vote])) == [(spilled, ("kernel", ("consumer",)))]
+    assert report._agreed_refusals([], lowered, None) == []
+    for pool in (beside([["another launch", *vote[1:]]]), beside([vote], lost=True)):
+        with pytest.raises(RuntimeError):
+            report._agreed_refusals([], lowered, pool)

@@ -374,10 +374,11 @@ def stored_at(bank: jax.Array, value: jax.Array, index: Index | tuple[Index, ...
                         lambda bank: bank, bank)
 
 
-def _empty_for_aval(aval: ShapedArray) -> jax.Array:
-    """Allocate an inactive-branch placeholder matching `aval` (shape, dtype, Explicit sharding, memory space,
-    Manual varying axes, and layout): `device_put(lax.empty(...), Space.Host)` for host residuals so XLA's
-    `HostOffloader` colors every conditional branch `:S(5)`, and `jnp.zeros` for device residuals."""
+def empty_for(aval: ShapedArray) -> jax.Array:
+    """Allocate an array to write into, or an inactive branch's placeholder, matching `aval` (shape, dtype,
+    Explicit sharding, memory space, Manual varying axes, and layout): `device_put(lax.empty(...),
+    Space.Host)` for host residuals so XLA's `HostOffloader` colors every conditional branch `:S(5)`, and
+    `jnp.zeros` for device residuals."""
     from jax._src import pjit
 
     placed = explicit_placement(aval) if isinstance(aval.sharding, jax.sharding.NamedSharding) else None
@@ -485,7 +486,7 @@ def _host_switch_forward(staged: _StagedSwitch, branch_selector, ops, hoisted):
             for leaf, slot in zip(res_leaves, staged.slot_maps[branch_index], strict=True):
                 placed[slot] = leaf
             packed = tuple(
-                _empty_for_aval(aval) if entry is None else entry
+                empty_for(aval) if entry is None else entry
                 for entry, aval in zip(placed, staged.pool_avals, strict=True))
             return out_i, packed
         return branch
@@ -616,7 +617,7 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
             (branch_td,) = branch_treedefs[branch_index]
 
             def _probe_bwd(cot_d, _pos=branch_index, _td=branch_td):
-                pool = tuple(_empty_for_aval(aval) for aval in pool_avals)
+                pool = tuple(empty_for(aval) for aval in pool_avals)
                 it_d, it_i = iter(cot_d), iter(cot_inert)
                 full_cot = unflat_out.unflatten(
                     [next(it_d) if is_float else next(it_i) for is_float in cot_flags])
