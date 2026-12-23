@@ -484,10 +484,10 @@ def _decode_dot(case: GroupedCase) -> bool:
 
 
 def _rime_gemv(case: GroupedCase) -> bool:
-    """A draw's decode rows (`_decode_dot`) by one plain matrix lying depth-contiguous (`trans_rhs`, a
-    server's `readers_layout`), no hook on either side: Rime's decode GEMV (`rime.splitk_gemv`) reads
-    the matrix where it lies, every width unpadded, one launch, where XLA's program merges sibling products
-    by copying their matrices side by side."""
+    """A draw's decode rows (`_decode_dot`) by one plain matrix lying depth-contiguous (`trans_rhs`), no hook
+    on either side: Rime's decode GEMV (`rime.splitk_gemv`) reads the matrix where it lies, every width
+    unpadded, one launch, where XLA's program merges sibling products by copying their matrices side by
+    side."""
     if not _decode_dot(case) or case.paired:
         return False
     args = case.call.bound[MosaicGmm.name][1].arguments
@@ -501,10 +501,9 @@ _RIME_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 def _rime_product(case: GroupedCase) -> bool:
     """A plain 16-bit product Rime's GEMMs take where its operands lie: a dense product's rows times its
-    matrix lying depth-contiguous (`trans_rhs`: an input gradient's `[K, N]` weight read as `[N, K]`, a laid
-    weight's forward, `rime.gemm`); no hook, table, pair, side matrix or promoted sum, every operand whole
-    on a GPU, and no tile a caller pinned for the template's launch (`tuning.pinned`). A matrix lying
-    `[K, N]` in a forward waits on Rime's `b_layout`; a kernel gradient on its `rime.grouped_tgmm` writing
+    matrix (`rime.gemm`), as a layer stores it or with its depth contiguous (`_rime_launch`); no hook, table,
+    pair, side matrix or promoted sum, every operand whole on a GPU, and no tile a caller pinned for the
+    template's launch (`tuning.pinned`). A kernel gradient waits on Rime's `rime.grouped_tgmm` writing
     `[G, N, K]` whatever its split (v0.1.6): v0.1.4's declines every split one, its f32 decomposition
     inlined in its place."""
     if (not case.placed or not case.whole or case.product.refusal is not None or case.paired or case.gathered
@@ -523,7 +522,7 @@ def _rime_product(case: GroupedCase) -> bool:
     # A grouped product's Rime launch leaves the rows past its groups unwritten (v0.1.4), where Dew's zeros
     # them: a dense product's, or a grouped one whose groups hold every row (`_routes_every_row`: a folded
     # vmap's uniform whole-row groups), until Rime's zero-fills them.
-    return (plain and options['trans_rhs'] and not any(args[4]) and len(args) == 5
+    return (plain and not any(args[4]) and len(args) == 5
             and (case.kind.dense or _routes_every_row(args[2], tokens.shape[0])))
 
 
@@ -546,58 +545,49 @@ def _rime_plan(case: GroupedCase) -> Callable | None:
 
 def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     """`plan`'s launch at `case`'s operands, ready to call: a grouped GEMM's at its host-known sizes' running
-    offsets (`[G, N, K]` matrices), every other's at its one matrix."""
+    offsets, every other's at its one matrix. A GEMM reads a matrix where it lies, `[K, N]` as a layer stores
+    it or `[N, K]`, its depth contiguous (`trans_rhs`, Rime's `b_layout`), as which alone the GEMV takes
+    one."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
+    if plan is _rime_composites.splitk_gemv:
+        return functools.partial(plan, tokens, other[0], output_dtype=out_dtype)
+    layout = 'nk' if options['trans_rhs'] else 'kn'
     if plan is _rime_composites.grouped_gmm:
         offsets = jnp.asarray(np.concatenate([[0], np.cumsum(args[2])]), jnp.int32)
-        return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
-    return functools.partial(plan, tokens, other[0], output_dtype=out_dtype)
+        return functools.partial(plan, tokens, other, offsets, b_layout=layout, output_dtype=out_dtype)
+    return functools.partial(plan, tokens, other[0], b_layout=layout, output_dtype=out_dtype)
 
 
 def _rime_direction(case: GroupedCase) -> bool:
     """A primal's product, or a derivative's Rime's GEMMs take (`_rime_plan`): a reverse pass's other
-    products (`GroupedCase.derived`, its dispatch's role: a laid forward's input gradient, reading its matrix
-    the other way, and every kernel gradient) are the ordinary products' where a call names Rime, as a
-    vector's transpose is (`_drawn`); a primal's product Rime does not take still refuses."""
+    products (`GroupedCase.derived`, its dispatch's role: every kernel gradient) are the ordinary products'
+    where a call names Rime, as a vector's transpose is (`_drawn`); a primal's product Rime does not take
+    still refuses."""
     return not case.derived or _rime_plan(case) is not None
 
 
 def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, product: Product,
-                  whole: bool, laid: bool) -> tuple[GroupedCase, GroupedCase, GroupedCase]:
+                  whole: bool) -> tuple[GroupedCase, GroupedCase, GroupedCase]:
     """A layer's product of `rows` (`[rows, depth]`) by `matrix` (`[depth, width]`, a bank
-    `[groups, depth, width]`) as its launches read it: its forward, its input gradient and its kernel
-    gradient, the matrix transposed where it lies depth-contiguous (`laid`, `projections.presented`) and the
-    input gradient reading it the other way; a dense one as `gemm` runs it, never a stack of one group (row
+    `[groups, depth, width]`) as its launches read it: its forward, its input gradient, which reads the matrix
+    the other way, and its kernel gradient; a dense one as `gemm` runs it, never a stack of one group (row
     9707)."""
     width = matrix.shape[-1]
     abstract = functools.partial(jax.ShapeDtypeStruct, dtype=rows.dtype)
     dense = matrix.ndim == 2
     held = matrix.shape if matrix.ndim == 3 else (1, *matrix.shape)
-    matrices = abstract((*held[:-2], held[-1], held[-2]) if laid else held)
+    matrices = abstract(held)
     sizes = jax.ShapeDtypeStruct((matrices.shape[0],), jnp.int32)
-    calls = (gmm_call(rows, matrices, sizes, out_dtype=out_dtype, trans_rhs=laid, interpret=False,
+    calls = (gmm_call(rows, matrices, sizes, out_dtype=out_dtype, trans_rhs=False, interpret=False,
                       promoted=product.promoted, dense=dense),
              gmm_call(abstract((rows.shape[0], width)), matrices, sizes, out_dtype=rows.dtype,
-                      trans_rhs=not laid, interpret=False, promoted=product.promoted, dense=dense),
+                      trans_rhs=True, interpret=False, promoted=product.promoted, dense=dense),
              tgmm_call(rows, abstract((rows.shape[0], width)), sizes, out_dtype=matrix.dtype, interpret=False,
                        promoted=product.promoted, dense=dense))
     forward, gradient, kernel = (grouped_case(*call, product=product, whole=whole) for call in calls)
     return forward, gradient, kernel
-
-
-def read_route(rows, matrix, out_dtype, precision, *, laid: bool, whole: bool = True) -> str | None:
-    """The kernel a layer's product of `rows` (`[rows, depth]`) by `matrix` (`[depth, width]`, a bank
-    `[groups, depth, width]`) routes to with the matrix lying depth-contiguous or as stored (`laid`), seen
-    `whole` or split by a mesh's axes; None where the kernel a block names refuses it so (row 19336)."""
-    from .templates.product import declared
-
-    product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    forward, _, _ = product_cases(rows, matrix, jnp.dtype(out_dtype), product, whole, laid)
-    if selection.named_refusal(GROUPED, forward) is not None:
-        return None
-    return selection.decided(GROUPED, forward).kernel
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
@@ -605,9 +595,9 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
     if _decode_dot(case):
-        # A matrix presented with its depth contiguous (`projections.presented`, its program's product
-        # naming that view) is reduced along that depth where it lies: Rime's GEMV where the runtime
-        # lowers it and it takes the call (`_rime_gemv`), else XLA's, its consumers' hooks in XLA's.
+        # A matrix read with its depth contiguous (`trans_rhs`) is reduced along that depth where it lies:
+        # Rime's GEMV where the runtime lowers it and it takes the call (`_rime_gemv`), else XLA's, its
+        # consumers' hooks in XLA's.
         if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
             native = _rime_composites.rime_composites_supported() and _rime_gemv(case)
             return RIME.name if native else XLA.name
@@ -694,17 +684,17 @@ RIME = selection.Kernel[GroupedCase]('rime', (
     _Need('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
           "the active JAX build does not support Rime composites across vmap/checkify", row=INHERENT),
     _Need('direction', _rime_direction,
-          "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
-          "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
+          "a derivative Rime's GEMMs do not take (a kernel gradient) uses the ordinary derivative products",
+          row=INHERENT, kind='handoff'),
     *SUPPORTS,
     _Need('rime', lambda case: _rime_plan(case) is not None,
-          "Rime's GEMMs read plain 16-bit operands where they lie: a matrix lying depth-contiguous, no hook, "
-          "table or pair", row=INHERENT),
+          "Rime's GEMMs read plain 16-bit operands where they lie: no hook, table or pair", row=INHERENT),
 ), generic=True)
 """Rime's GEMMs (`dew._rime.composites`, `_rime_plan`) where the active JAX lowers its composites
-(`rime_composites_supported`, as every Rime selector reads it): a draw's decode GEMV (`rime.splitk_gemv`),
-a product of a matrix lying depth-contiguous (`rime.gemm`), read where it lies, its width unpadded; a
-kernel gradient none of them until Rime's `rime.grouped_tgmm` writes every split's (`_rime_product`)."""
+(`rime_composites_supported`, as every Rime selector reads it): a draw's decode GEMV (`rime.splitk_gemv`)
+of a matrix lying depth-contiguous, or a product (`rime.gemm`) whose matrix it reads where it lies, its
+width unpadded; a kernel gradient none of them until Rime's `rime.grouped_tgmm` writes every split's
+(`_rime_product`)."""
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),

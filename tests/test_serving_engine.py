@@ -27,7 +27,7 @@ from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_sing
 from process_support import REPO_ROOT, fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
-from dew.inference.engine import checked, laid_formats, reloaded, zero_padded
+from dew.inference.engine import checked, reloaded, zero_padded
 
 
 @dataclass(frozen=True)
@@ -709,13 +709,11 @@ def test_a_dropped_server_frees_its_cache_at_once():
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("lies, serves", [((0,), (0,)), ((1,), (0,)), ((1, 0), (0, 1)), ((1, 0), (0,))],
                          ids=["here", "on another device", "in another order", "on fewer devices"])
-def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, serves):
+def test_a_reloaded_leaf_is_cast_once_onto_its_server(lies, serves):
     """A trainer's leaves whole on some devices, reloaded onto the server's: each lands in the served dtype
-    and placement, a kernel in the layout its server reads (`formats`), written once and owned, so the
-    trainer's arrays, one of the served dtype on the same devices among them, may go as soon as `reloaded`
-    returns. Borrowed, a leaf that lies so already stays where it lies, no second copy made."""
-    from jax.experimental.layout import Format, Layout
-
+    and placement, written once and owned, so the trainer's arrays, one of the served dtype on the same
+    devices among them, may go as soon as `reloaded` returns. Borrowed, a leaf that lies so already stays
+    where it lies, no second copy made."""
     source, target = (NamedSharding(Mesh(np.asarray([jax.devices()[at] for at in held]), ("rows",)),
                                     PartitionSpec()) for held in (lies, serves))
     values = {"kernel": np.arange(32, dtype=np.float32).reshape(4, 8) / 3,
@@ -725,15 +723,13 @@ def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, ser
                for name, value in values.items()}
     served = {name: jax.device_put(jnp.zeros(value.shape, kinds.get(name)), target)
               for name, value in values.items()}
-    formats = {"kernel": Format(Layout((0, 1)), target), "same": None, "bias": None}
-    owned = reloaded(checked(trained, served), served, formats=formats)
+    owned = reloaded(checked(trained, served), served)
     for leaf in trained.values():
         leaf.delete()
-    assert owned["kernel"].format.layout.major_to_minor == (0, 1)
     for name, leaf in owned.items():
         assert (leaf.dtype, leaf.sharding) == (served[name].dtype, target), name
         np.testing.assert_array_equal(leaf, jnp.asarray(values[name]).astype(leaf.dtype))
-    again = reloaded(owned, served, borrowed=True, formats=laid_formats(owned, formats))
+    again = reloaded(owned, served, borrowed=True)
     assert again["kernel"] is owned["kernel"]
 
 

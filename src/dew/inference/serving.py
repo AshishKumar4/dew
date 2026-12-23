@@ -322,7 +322,7 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            self.variables = self.programs.open(model, shapes, variables, self._scanned[0])
+            self.programs.open(model, shapes, variables)
             self._open()
             self.programs.open_movers(self._state_shapes)
 
@@ -866,14 +866,13 @@ class Server:
         incoming = admitted(laid, pooled=self.programs.pooled)
         # No copy of the weights is formed first: a run's rows are stacked (`Stacked`, row 19581) and a packed
         # group's members joined (`Members`, row 19308), each cast, in the one write that places the leaf, on
-        # the served placement (`reloaded`, row 10822), straight into the layout the step reads it in
-        # (`depth_formats`); a prefill mesh's copy is placed from it on its own.
+        # the served placement (`reloaded`, row 10822); a prefill mesh's copy is placed from it on its own.
         # Both lie before either is served, on every process, so a reload that fails leaves the server on the
         # weights, the rows and the cache it had (row 19428).
         packed = pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables | None]:
-            held = reloaded(packed, self.variables, borrowed=borrowed, formats=self.programs.weight_formats)
+            held = reloaded(packed, self.variables, borrowed=borrowed)
             return held, None if self.programs.apart is None else self.programs.apart.copied(held)
 
         (served, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)

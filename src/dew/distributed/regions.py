@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
-from jax.experimental.layout import Format, Layout
 from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, Sharding, make_single_device_sharding
 
 from dew.collective import collective_host
@@ -105,22 +104,21 @@ def read_by(sharding: Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh
 
 def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, phase: str,
              borrowed: bool = True) -> T:
-    """`tree` placed by `sharding`, one for every leaf or each leaf's, in the default layout, which a program
-    compiled for no other reads (a server lays its own weights out for its steps,
-    `dew.inference.serving_kernel.depth_formats`); a leaf that lies so already, where one program reads it
-    beside the others (`read_by`), as it is. Within one process's devices, or between two orders of the same
-    ones, JAX moves it (`jax.device_put`). Between other meshes over several processes each process makes its
-    shards of those it holds, where every one holds all it needs (`held_where_placed`), nothing sent between
-    them; else the leaf is gathered to every process's host (`on_every_host`, every process calling it) and
-    its shards made of it. JAX moves some such arrays directly (matching shard layouts over a supported
-    transport); the gather serves every placement until a two-slice witness qualifies that arm. Without
-    `borrowed`, no leaf moved shares a buffer with the one it was, on a device both placements hold."""
+    """`tree` placed by `sharding`, one for every leaf or each leaf's; a leaf that lies so already, where one
+    program reads it beside the others (`read_by`), as it is. Within one process's devices, or between two
+    orders of the same ones, JAX moves it (`jax.device_put`). Between other meshes over several processes each
+    process makes its shards of those it holds, where every one holds all it needs (`held_where_placed`),
+    nothing sent between them; else the leaf is gathered to every process's host (`on_every_host`, every
+    process calling it) and its shards made of it. JAX moves some such arrays directly (matching shard layouts
+    over a supported transport); the gather serves every placement until a two-slice witness qualifies that
+    arm. Without `borrowed`, no leaf moved shares a buffer with the one it was, on a device both placements
+    hold."""
     leaves, structure = jax.tree.flatten(tree)
     targets = [sharding if isinstance(sharding, Sharding) else sharding(leaf) for leaf in leaves]
-    # A leaf placed as its target is, in the default layout, stays as it is: none of it moves, nor is gathered
-    # to every host. Every process finds the same, its leaves' global placements its peers'.
+    # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
+    # process finds the same, its leaves' global placements its peers'.
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if _reordered(leaf.format.layout) or not leaf.sharding.is_equivalent_to(target, leaf.ndim)
+              if not leaf.sharding.is_equivalent_to(target, leaf.ndim)
               or read_by(leaf.sharding) != read_by(target)]
     if not moving:
         return tree
@@ -132,12 +130,6 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
                   or leaf.sharding.device_set == target.device_set)
         if not by_jax and not held_where_placed(leaf.sharding, leaf.shape, target, leaf.shape):
             crossing.append(index)
-        elif _reordered(leaf.format.layout):
-            # A copy between devices keeps the layout its source lies in: the default one is made first, a
-            # leaf at a time, each gone once it has arrived.
-            plain = jax.device_put(leaf, Format(None, leaf.sharding))
-            placed[index] = jax.block_until_ready(
-                jax.device_put(plain, target) if by_jax else _placed_here(plain, target, borrowed=True))
         elif by_jax:
             direct.append(index)
         else:
@@ -173,11 +165,6 @@ def on_every_host(held: Sequence[jax.Array | np.ndarray], *, phase: str) -> Sequ
 def _within_one_process(*placements: Sharding) -> bool:
     """Whether one process's devices hold every one of `placements`."""
     return len({device.process_index for placement in placements for device in placement.device_set}) == 1
-
-
-def _reordered(layout: Layout | None) -> bool:
-    """Whether an array of `layout` lies with its axes in another order than their own."""
-    return layout is not None and layout.major_to_minor != tuple(range(len(layout.major_to_minor)))
 
 
 def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool) -> jax.Array:

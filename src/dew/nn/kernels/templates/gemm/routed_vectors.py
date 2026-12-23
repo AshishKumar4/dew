@@ -225,10 +225,9 @@ def dense(x, matrix, *, dtype, contiguous: bool = False):
 
 
 def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, dropped: bool, dtype,
-         precision, contiguous: bool = False, kept=None):
+         precision, kept=None):
     """Bind the local rows and split the hidden dimension over a remaining
     tensor axis. Return the launch without running it, or None for grouped dispatch.
-    `contiguous` banks are read where they lie, each expert's depth contiguous.
     `kept`, an adapter's own experts (`kept_slices.KeptSite`) and their matrices
     `[selected, in, out]` for each of `banks`, whose routes read those in the banks' place."""
     from dew.nn.kernels.generation import Choice
@@ -268,8 +267,7 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, 
         def rows(values, at, **read):
             """Each route's product with its expert's matrices `at`: of the banks and of an adapter's own
             experts, each skipping the other's routes, whose rows it leaves zero."""
-            out, = _contract(values, matrices[at], routes, index, dropped=dropped or own is not None,
-                             contiguous=contiguous, **read)
+            out, = _contract(values, matrices[at], routes, index, dropped=dropped or own is not None, **read)
             if own is None:
                 return out
             return out + _contract(values, own[at], own_routes, None, dropped=True, **read)[0]

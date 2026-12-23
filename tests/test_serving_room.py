@@ -126,27 +126,6 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     assert (first, last) == (alone | both, both)
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("target", [1, 0], ids=["another device", "the same device"])
-def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(target):
-    """A weight its server laid with its depth contiguous, copied onto a prefill mesh, arrives with its axes
-    in order, as the prefill, compiled over the weights before they were laid, reads it (a copy between
-    devices keeps its source's layout), a weight never laid beside it."""
-    from jax.experimental.layout import Format, Layout
-
-    from dew.inference.serving_moves import on_mesh
-
-    lies = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    values = {"laid": np.arange(32, dtype=np.float32).reshape(8, 4), "plain": np.ones((3, 5), np.float32)}
-    held = {"laid": jax.device_put(values["laid"], Format(Layout((1, 0)), lies)),
-            "plain": jax.device_put(values["plain"], lies)}
-    assert held["laid"].format.layout.major_to_minor == (1, 0)
-    for name, leaf in on_mesh(held, MeshSpec().build([jax.devices()[target]])).items():
-        assert leaf.format.layout.major_to_minor == (0, 1), name
-        assert leaf.devices() == {jax.devices()[target]}
-        np.testing.assert_array_equal(leaf, values[name])
-
-
 @pytest.mark.mesh(devices=4)
 def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
     """The programs that copy a paged server's prefix pages and row states off the devices and back, restore

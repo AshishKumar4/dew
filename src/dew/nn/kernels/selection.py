@@ -249,15 +249,6 @@ def _named(op: Op, named: str | None) -> str | None:
                 None)
 
 
-def named_refusal[C](op: Op[C], case: C) -> Refusal | None:
-    """The refusal of `case` by the kernel a block names for `op` (`generation.chosen`) that `select` raises
-    (`_resolved`'s: its first, unless it hands the call on); None where none is named or it takes the call."""
-    if (insisted := _named(op, None)) is None:
-        return None
-    first = next(op.kernel(insisted).refusals(case, forced=True), None)
-    return None if first is None or first.kind == "handoff" else first
-
-
 def select[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()) -> Route:
     """The kernel `op` runs for `case` on the target, reported as its route: `named` (or the kernel
     `chosen` names) where it takes the case, else the op's preference (`preferred`, or the first of its
