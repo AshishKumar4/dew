@@ -236,7 +236,8 @@ def test_unused_chain_cancellation_does_not_open_its_grain_reader(host, operatio
         if operation == "request_stop":
             reader.request_stop()
         else:
-            with DevicePrefetchIterator(reader, MeshSpec().build()):
+            # Recording where its batches begin, as a run that rolls back does: read only where it reads.
+            with DevicePrefetchIterator(reader, MeshSpec().build(), records_start=True):
                 pass
         assert source.opened == source.reads == source.states == source.closed == []
 

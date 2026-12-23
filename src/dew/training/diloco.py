@@ -6,8 +6,8 @@ A run of DiLoCo has a mesh whose outermost axis, `diloco` (`MeshSpec.diloco`), c
 group holds its own inner state (`dew.state.Replicas`), stacked on a first axis that axis splits, and reads
 its own share of every batch's rows (`dew.mesh.batch_axes`). Its step is the run's own transaction over
 that share, run under `jax.shard_map` over the diloco axis alone (`DiLoCo.step`): each group's conditions
-stay its own, and the collectives the model takes inside it never cross groups. Every `every` windows of
-updates the groups meet (`DiLoCo.synced`): the outer gradient is the outer parameters less the groups'
+stay its own, and the collectives the model takes inside it never cross groups. Every `every` updates the
+run commits the groups meet (`DiLoCo.synced`): the outer gradient is the outer parameters less the groups'
 mean, the outer optimizer steps the outer parameters in float32, and every group starts again from them,
 each keeping its inner optimizer's state.
 
@@ -49,7 +49,9 @@ class DiLoCo:
     axis (`MeshSpec.diloco`)."""
 
     every: int
-    """Windows of updates between the groups' meetings (MaxText's `diloco_sync_period`)."""
+    """Updates the run commits between the groups' meetings (MaxText's `diloco_sync_period`): each window's
+    closing commit, a shortened one ending a run among them; a window none of whose microbatches the first
+    group accepted, or whose input its optimizer holds back, commits none."""
     rate: float = 0.7
     momentum: float = 0.9
 
@@ -88,12 +90,14 @@ class DiLoCo:
         return dataclasses.replace(state, variables={**state.variables, "params": params},
                                    opt_state=self.outer.init(params), deferred=None, inner=inner)
 
-    def step(self, body: Callable, mesh: Mesh, split: int) -> Callable:
+    def step(self, body: Callable, mesh: Mesh) -> Callable:
         """`body`, a step over one group's state and rows (`step_program`), run by every group on its
         own share of the batch under `jax.shard_map` over the diloco axis alone, then the groups met where
-        the step closes their `every`th window (`synced`). Its loss, floating metrics and commit telemetry
-        are the groups' mean, the rest the first group's (`_agreed`): its commits' count and tokens, which
-        each group counts of the whole batch."""
+        the step commits the run's `every`th update since they last met (`synced`): the run's updates, its
+        first group's, count each window's closing commit, a shortened one ending a run among them, and a
+        checkpoint holds them, so a resume meets where the windows close. Its loss, floating metrics and
+        commit telemetry are the groups' mean, the rest the first group's (`_agreed`): its commits' count and
+        tokens, which each group counts of the whole batch."""
         groups = mesh.shape[DILOCO_AXIS]
 
         def replica(inner, shared, batch, part, tokens, closes, whole, admitted):
@@ -124,8 +128,7 @@ class DiLoCo:
             first = jax.tree.map(lambda leaf: leaf[0], inner)
             advanced = dataclasses.replace(current, inner=inner, microstep=first.microstep,
                                            updates=first.updates, scale=first.scale)
-            attempt = current.step * split + part
-            meets = (attempt + 1) % (current.window_size * self.every) == 0
+            meets = (advanced.updates != current.updates) & (advanced.updates % self.every == 0)
             if admitted is not None:
                 meets = meets & admitted
             return jax.lax.cond(meets, self.synced, lambda state: state, advanced), loss, aux, committed

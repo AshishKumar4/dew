@@ -26,8 +26,9 @@ class _Hold(NamedTuple):
     name: str
     applied: Callable[[Any, Any], jax.Array]
     taken: Callable[[Any, Any], jax.Array]
-    holding: Callable[[Any], jax.Array]
-    """Whether the wrapper's state holds an input it took but has applied no update of yet."""
+    clock: Callable[[Any], jax.Array]
+    """The inputs the wrapper's state holds taken since it last applied an update, 0 where it holds none: a
+    scalar, which the host reads without its held sums (`held_clocks`)."""
 
 
 @functools.cache
@@ -42,9 +43,9 @@ def _holds() -> Mapping[type, _Hold]:
         optax.MultiStepsState: _Hold(
             "optax.MultiSteps", lambda before, after: after.gradient_step != before.gradient_step,
             lambda before, after: (after.gradient_step != before.gradient_step)
-            | (after.mini_step != before.mini_step), lambda state: state.mini_step != 0),
+            | (after.mini_step != before.mini_step), lambda state: state.mini_step),
         every: _Hold("optax.apply_every", lambda before, after: after.count == 0,
-                     lambda before, after: jnp.asarray(a=True), lambda state: state.count != 0),
+                     lambda before, after: jnp.asarray(a=True), lambda state: state.count),
     }
 
 
@@ -86,13 +87,19 @@ def update_applied(before: optax.OptState, after: optax.OptState) -> jax.Array:
     return update_status(before, after)[0]
 
 
+def held_clocks(opt_state: optax.OptState) -> list[jax.Array]:
+    """The inputs each wrapper that holds updates back in `opt_state` holds since it last applied one
+    (`_Hold.clock`), none where no wrapper holds updates back."""
+    table = _holds()
+    return [table[type(state)].clock(state) for state in _outermost(opt_state)]
+
+
 def input_held(opt_state: optax.OptState) -> jax.Array:
     """Whether the optimizer whose state is `opt_state` holds an input it took but has applied no update of
     yet: an `optax.MultiSteps` window part filled; false where none holds updates back."""
-    table = _holds()
     held = jnp.asarray(a=False)
-    for state in _outermost(opt_state):
-        held = held | table[type(state)].holding(state)
+    for clock in held_clocks(opt_state):
+        held = held | (clock != 0)
     return held
 
 

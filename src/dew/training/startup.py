@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 import jax
 
 from dew._cache import carried
+from dew._coordination import agreed_same
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.data.compile import fitted
@@ -22,7 +23,7 @@ from dew.data.plan import DataResume
 from dew.mesh import bound_rules
 from dew.telemetry.compiles import Costs, owning
 from dew.telemetry.instrumentation import count_compilation_cache
-from dew.training._fit import data_resumed
+from dew.training._fit import Resumed, admitted, opened_at
 from dew.training.budget import Horizon, run_steps, run_tokens
 from dew.training.evaluation import EvalSuite, Split
 from dew.training.policy import UpdateBatch
@@ -261,16 +262,15 @@ def run_data(objective: DataObjective, dataset: Dataset | Loader | Handed,
 
 
 def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader: Loader,
-                                     step: int) -> tuple[bytes | None, tuple[str, ...]]:
-    """Check the selected position against the stream before replacing the run record.
-    The fit receives the original cursor and makes the same relaxed restart on its own stream."""
-    from dew.training.restoring import cursor
+                                     resumed: Resumed) -> Resumed:
+    """`resumed` admitted on a stream of the run's data (`admitted`) by every process of the pool alike,
+    before its record is replaced: the fit's own streams are restored to the position it settles."""
+    def admission() -> Resumed:
+        share = trainer._stream_partition(loader)
+        with bound_rules(trainer.layout.axis_rules), opened_at(loader, share, None) as stream:
+            return admitted(stream, resumed)
 
-    position, differs = cursor(trainer, step)
-    with bound_rules(trainer.layout.axis_rules):
-        data_resumed(loader, trainer._stream_partition(loader), lambda: position,
-                     resume=trainer.data_resume, step=step)
-    return position, differs
+    return agreed_same("run data", admission, lambda settled: list(settled.differs))
 
 
 def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "Resume") -> int | None:
@@ -278,8 +278,6 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
     or None where it starts afresh: refused, under "auto" too, where its directory holds steps none of which
     resumes and the newest trained another computation (`computation_differs`): another run's model alone,
     beside which a fresh run would write (row 9019). The one check of it, every site's (row 9632)."""
-    from dew._coordination import agreed_same
-
     checkpoints = trainer.checkpoints
     if checkpoints is None:
         return None

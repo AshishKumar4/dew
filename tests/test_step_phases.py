@@ -1160,11 +1160,12 @@ class _RejectedOn(phase_device_worker.Pooled):
 
 
 @pytest.mark.parametrize("second", ["other steps", "the same steps"])
-def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_begins(second):
+def test_a_window_a_rejection_emptied_still_closes_where_a_ramped_phase_begins(second):
     """Two phases of one batch under a batch ramp, the second beginning at step 2 while the ramp still reads
     eight rows, through other device steps or the first's own: a rejected step 0 leaves step 1 alone in its
-    window, which the second phase's first step drops as a stage of its own begins there, so steps 2 and 3
-    make one update and 4 and 5, of sixteen rows, the next, none pooling two phases' microbatches."""
+    window, which still closes there (`Accumulation.spanned`), an update of its own, so the second phase
+    begins where an update ends: steps 2 and 3 make the next update and 4 and 5, of sixteen rows, the third,
+    none pooling two phases' microbatches."""
     scaled = phase_device_worker.Scaled()
     later = phase_device_worker.Shifted() if second == "other steps" else scaled
 
@@ -1188,10 +1189,10 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_begins(sec
                        accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
                                                                 layout=Layout(min_shard=1, tolerance=1.0)))
 
-    # Through step 2, no update: step 1's window was dropped where the second phase began.
-    assert int(trainer().fit(data(), steps=3, log_every=100).updates) == 0
+    # Through step 2, one update: step 1's, alone in the window the rejection emptied.
+    assert int(trainer().fit(data(), steps=3, log_every=100).updates) == 1
     state = trainer().fit(data(), steps=6, log_every=100)
-    assert (int(state.step), int(state.updates)) == (6, 2)
+    assert (int(state.step), int(state.updates)) == (6, 3)
 
 
 def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_whatever_its_rows():

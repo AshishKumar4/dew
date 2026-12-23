@@ -19,7 +19,7 @@ import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from itertools import accumulate, pairwise
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import grain.python as pygrain
 import jax
@@ -30,15 +30,7 @@ from flax.training.early_stopping import EarlyStopping
 from jax.sharding import Mesh
 
 from dew import _position
-from dew._coordination import (
-    agree_process_phase,
-    agreed,
-    agreed_next,
-    agreed_reads,
-    agreed_same,
-    from_every_process,
-    pool_size,
-)
+from dew._coordination import agreed, agreed_next, agreed_reads, from_every_process, pool_size
 from dew._records import JSON, integers
 from dew.batch import (
     CLOSES_WINDOW,
@@ -77,7 +69,7 @@ from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
 from dew.optim import OptimConfig
 from dew.optim_schedules import reclocked
 from dew.scores import Summary
-from dew.state import TrainState, occupied
+from dew.state import Open, TrainState, last_commit, local_count, update_open
 from dew.telemetry.profile import Profiler, region
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
@@ -89,7 +81,7 @@ from dew.training.memory import CodeBounded, code_bytes
 from dew.training.model_flops import model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
-from dew.training.rollout import Rollout, rolled_out
+from dew.training.rollout import Rewinding, Rollout, rolled_out
 from dew.training.runtime import PreemptionNotice
 from dew.training.selection import Best, HeldBest
 
@@ -157,6 +149,18 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
 
 EVAL_AT_CHECKPOINT = "checkpoint"
 """Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
+
+
+class WindowStart(NamedTuple):
+    """Where a run's open window began (`FitRun.window_start`): the step its last commit stands at, the data
+    position after it, the examples consumed and microbatches dispatched there, and the call putting a
+    rewinding rollout back there (`dew.training.rollout.Rewinding`), None for none."""
+
+    step: int
+    position: _position.Place
+    consumed: int
+    microbatches: int | None
+    rewind: Callable[[], None] | None
 
 
 class Scoring(NamedTuple):
@@ -227,7 +231,7 @@ class FitPlan:
     def finished(self, step: int, real: int, consumed: int = 0) -> bool:
         """Whether a run-length cap has been reached, after `real` tokens and `consumed` examples: its
         steps, its tokens, or its bound in examples, which the run's own count reaches (`Loader.examples`;
-        where its data started again, before its stream runs out: `data_resumed`)."""
+        where its data started again, before its stream runs out: `admitted`)."""
         bound = self.dataset.examples
         return ((self.steps is not None and step >= self.steps)
                 or (self.tokens is not None and real >= self.tokens)
@@ -534,6 +538,25 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
     if not _FULL or blocks - _FULL[0] > _FULL[0] // 4:
         gc.collect()
 
+
+@dataclasses.dataclass(frozen=True)
+class Asked:
+    """The work a step's cadences ask for that reads or saves the run's state between updates: its checkpoint,
+    its local copy, the `suites` due and whether any evaluation is, and a cooldown `branch`."""
+
+    checkpoint: bool = False
+    local: bool = False
+    suites: tuple[str, ...] = ()
+    evaluation: bool = False
+    branch: Branch | None = None
+
+    def joined(self, later: Asked) -> Asked:
+        """This work and what a `later` step of the same update asks, each once."""
+        return Asked(self.checkpoint or later.checkpoint, self.local or later.local,
+                     tuple(dict.fromkeys((*self.suites, *later.suites))),
+                     self.evaluation or later.evaluation, self.branch or later.branch)
+
+
 @dataclasses.dataclass
 class FitRun:
     """One `Trainer.fit` call's progress: what its loop carries from step
@@ -561,6 +584,9 @@ class FitRun:
     checkpoint_due: bool = False
     local_due: bool = False
     """Whether the local checkpoint cadence falls on the run's latest step (`FitPlan.local_every`)."""
+    asked: Asked = Asked()
+    """The work asked inside the run's open update, which waits for its commit, or at its last step for the
+    step it ends on (`Asked`, `dew.state.update_open`)."""
     clock: TokenClock = dataclasses.field(default_factory=TokenClock)
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
@@ -575,18 +601,15 @@ class FitRun:
     committed: int = 0
     """The step the latest of `updates` committed at, as the run last read it (`committed_updates`): where
     each update after it commits a window of microbatches on."""
-    places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
-    """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
-    them, and the rows its batch held, by its count of steps (`placed`): what a save inside an update writes
-    as they stood where the update began, and the rows its replay reads
-    (`dew.training._written.window_started`)."""
-    replay_rows: dict[int, int] = dataclasses.field(default_factory=dict)
-    """The rows each step a replay runs (`replays_to`) held as the run that saved it read them, by its count
-    of steps, which its batches are held to (`placed`)."""
-    replays_to: int | None = None
-    """The step a resume from a save inside an update replays the update's steps to (its control's
-    `dew.checkpoints._step_records.WINDOW_FROM`), which
-    log, score and save nothing: what the run did at them stands. None past it."""
+    primed_from: _position.Place = None
+    """Where the stream the run's start read its first batch from stood before that read, read there where a
+    rollback can use it (`dew.distributed.batches.DevicePrefetchIterator`'s `started`)."""
+    handed_window: int | None = None
+    """The step at which the update a state handed to the fit stands inside began (`window_handed`), until
+    the fit's first window opens."""
+    window_start: WindowStart | None = None
+    """Where the run's open window began (`window_opening`), the one record a run that ends inside an update
+    rolls back to (`last_commit`), dropped where the window commits (`window_stepped`)."""
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
     update_flops: float | None = None
@@ -639,9 +662,15 @@ class FitRun:
     """The step this fit's latest checkpoint saved between steps and the scores it recorded, which a stream
     ending past it publishes the rest of at the run's last step (`Checkpoints.scored`, row 15994); None
     before its first, a resumed step among them."""
-    ahead: tuple[Batch | None] | None = None
+    ahead: tuple[Batch | None, _position.Place] | None = None
     """The next batch, or None for the stream's end, read before the step that takes it, where a
-    save had to know whether the run ends there (`ends_here`)."""
+    save had to know whether the run ends there (`ends_here`), with the stream's position before it."""
+    read_from: _position.Place = None
+    """The stream's position before the batch the run read last (`waited_read`), which its prefetcher
+    carries with it where a rollback can use it (`rolls_back`, `DevicePrefetchIterator.before`)."""
+    rolls_back: bool = False
+    """Whether a run that ends inside an update rolls back to where its window began (`window_start`): one
+    with checkpoints whose update spans more than one step (`Trainer._rolls_back`)."""
     pooled: bool = False
     """Whether the run is on the examples clock in a pool, whose shares end apart: each reads on, a share
     that ran out with a batch of the pool's tree emptied (`emptied`), until every one has, the examples
@@ -693,6 +722,10 @@ class FitRun:
     """The cooldown branch the run is to run at its current step before it reads on, resolved
     (`dew.training.cooldown.Pending`): one its checkpoints kept unfinished, as the pool agreed it, or
     one due at its last step, which runs after the step's final save (`Trainer._wind_down`)."""
+    branched: int | None = None
+    """The step this fit last ran a cooldown branch from to its end (`dew.training._cooling.cooled`): a point
+    its last update asks again, resolved at the step the run ends on (`Trainer._wind_down`), branches there
+    once, a resume's pending branch there among them."""
     warmed: JSON = None
     """The last rung a warm of its scoring programs was asked at (`Trainer._warmed`), beside training or
     not."""
@@ -712,42 +745,53 @@ class FitRun:
         held = self.scoring[1] if self.scoring is not None and self.scoring[0] == rung else frozenset()
         self.scoring = (rung, held | suites)
 
-    def replaying(self, current: int, taken: Callable[[], None]) -> bool:
-        """Whether the run's step `current` is one a resume from a save inside an update replays
-        (`replays_to`): what the run logged, recorded, scored and saved at it stands, so its loop does none of
-        it again, the interval the replay ran taken unlogged (`taken`) where it reaches the step saved."""
-        if self.replays_to is None:
-            return False
-        if current >= self.replays_to:
-            taken()
-            self.replays_to = None
-        return True
+    def window_handed(self, state: TrainState) -> None:
+        """Note the step at which the update a state handed to the fit stands inside began
+        (`handed_window`, `dew.state.update_open`): in the fit that made the state, whose data this one never
+        read, so the fit's first window opens as begun there."""
+        if update_open(state, phase="handed window").attempts:
+            assert state.window is not None and state.window.started is not None
+            self.handed_window = local_count(state.window.started.step)
 
-    def replayable(self) -> None:
-        """Refuse a replay (`replays_to`) whose data started again on any process: its steps are the batches
-        the run that saved it read, which no other reads."""
-        if self.replays_to is not None and agree_process_phase(
-                None, phase="replayed data", available=self.restarted is not None) > 0:
-            raise ValueError(f"the save of step {self.replays_to} holds the start of an update, whose steps "
-                             "its resume replays over the batches the run read, and its data started again")
+    def window_opening(self, interval: Interval, rollout: Rollout | None, *, restarts: bool) -> None:
+        """Note where the window the step about to train begins (`window_start`), as it consumes the batch it
+        read: where none is open, or where the step `restarts` one (a stage's start drops a part-filled
+        window, `Trainer._staged`). Its data where the stream stood before that batch (`read_from`), its
+        clocks and a rewinding rollout as they stand before the step; the fit's first window, inside an
+        update a handed state left, as begun where that update did (`handed_window`)."""
+        if self.window_start is not None and not restarts:
+            return
+        step = self.current if restarts or self.handed_window is None else self.handed_window
+        self.handed_window = None
+        self.window_start = WindowStart(step, self.read_from, interval.consumed, interval.microbatches,
+                                        _rewinder(rollout))
 
-    def replayed(self) -> None:
-        """Refuse a run that ended before its replay reached the step its save holds (`replays_to`): its data
-        or budget reads otherwise than the run that saved it."""
-        if self.replays_to is not None:
-            raise ValueError(f"the run ended at step {self.current}, inside the update its save of step "
-                             f"{self.replays_to} holds the start of, whose steps its resume replays: its "
-                             "data or its budget reads otherwise than the run that saved it")
+    def window_stepped(self, steps: int) -> None:
+        """Drop `window_start` where the run's step committed its window: a window closes `steps` steps after
+        it opens, a rejected attempt's among them (`Accumulation.spanned`)."""
+        start = self.window_start
+        if start is not None and self.current - start.step == steps:
+            self.window_start = None
 
-    def placed(self, interval: Interval, position, steps: int, rows: int | None = None) -> None:
-        """Note where the run's current step leaves its data and clocks, and the `rows` its batch held
-        (`places`), the latest `steps` kept: an update's, beside the one it began after. A replayed step whose
-        batch held other rows than the run that saved it read (`replay_rows`) is refused."""
-        if (held := self.replay_rows.pop(self.current, rows)) != rows:
-            raise ValueError(f"the replay of step {self.current} read a batch of {rows} rows, and the run "
-                             f"that saved it read {held}: its data reads otherwise than that run's")
-        self.places[self.current] = (position, interval.consumed, interval.microbatches, rows)
-        self.places.pop(self.current - steps - 1, None)
+    def last_commit(self, state: TrainState, position: _position.Place, interval: Interval
+                    ) -> tuple[TrainState, _position.Place, int]:
+        """The state and data position a run that ends inside an update saves (`dew.state.update_open`): its
+        window rolled back to its last update's (`dew.state.last_commit`), each DiLoCo group's, the run and
+        its clocks counted back to the step that committed it, so a longer run reads the batches after it
+        again as one never stopped does; and the steps let go. A window opens at a step's first part and
+        spans its update's steps (`Accumulation.spanned`), a rejected attempt's among them, from where
+        `window_start` notes it began, a rewinding rollout put back there (`dew.training.rollout.Rewinding`).
+        An input the optimizer holds stays in its state, saved whole with the position the run stands at."""
+        if not update_open(state, phase="run end window").attempts:
+            return state, position, 0
+        ended, stands, start = last_commit(state), self.current, self.window_start
+        assert start is not None and start.step == int(ended.step), "a window opens at the last commit's step"
+        position, interval.consumed = start.position, start.consumed
+        interval.microbatches = start.microbatches
+        if start.rewind is not None:
+            start.rewind()
+        self.current = start.step
+        return ended, position, stands - start.step
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm
@@ -808,13 +852,15 @@ class FitRun:
         if stopped:
             self.profiled = (self.traced, self.current, str(profiler.directory), self.signature)
 
-    def started_updates(self, state: TrainState, *, listed: bool) -> None:
+    def started_updates(self, state: TrainState, *, listed: bool, split: int) -> None:
         """At the run's start where an explicit step list is `listed`, the committed updates it falls past
-        and the step the latest of them committed at (`committed`, the microbatches a restored window holds
-        counted back from the start), read once: a run extended past a shortened update commits its next a
-        window past that update, not on the update clock's multiples (row 19676)."""
+        and the step the latest of them committed at (`committed`: the steps a handed state's open window has
+        spanned, `split` attempts a step, counted back from the start), read once: a run extended past a
+        shortened update commits its next a window past that update, not on the update clock's multiples
+        (row 19676)."""
         if listed:
-            self.updates, self.committed = int(state.updates), self.current - occupied(state.window)
+            self.updates = int(state.updates)
+            self.committed = self.current - update_open(state, phase="started updates").attempts // split
 
     def committed_updates(self, listed: Sequence[int], state: TrainState, window: int, *,
                           last: bool) -> tuple[int, int]:
@@ -822,9 +868,9 @@ class FitRun:
         an explicit step list falls on (`AtSteps`): read off the state only where a `listed` update lies
         past the last read and the run's steps reach where it commits, a window of `window` batches for each
         update past the step the last read one committed at (`committed`: a run extended past a shortened
-        update counts from it, row 19676; a window its rejected microbatches hold longer commits later, read
-        at each step until it has), or the step is the run's `last`, where a window its batches end inside
-        commits shortened (row 19434), so the loop waits on no other step."""
+        update counts from it, row 19676; a window a rejection left nothing to commit commits no update at
+        its end, read at each step until one has), or the step is the run's `last`, where a window its
+        batches end inside commits shortened (row 19434), so the loop waits on no other step."""
         before = self.updates
         if any(before < step and (last or self.committed + (step - before) * window <= self.current)
                for step in listed):
@@ -833,16 +879,16 @@ class FitRun:
                 self.committed = self.current
         return self.updates, before
 
-    def committed_examples(self, interval: Interval, points: Sequence[int], state: TrainState,
-                           window: int) -> tuple[int, int]:
-        """Where the state's update window of `window` microsteps has just committed (read off `state`
-        only while one of the cooldown `points` of examples lies past the last commit), the consumed
+    def committed_examples(self, interval: Interval, points: Sequence[int], opened: Callable[[], Open]
+                           ) -> tuple[int, int]:
+        """Where the run stands at an update's end (`opened`, its step's read of `dew.state.update_open`,
+        asked only while one of the cooldown `points` of examples lies past the last commit), the consumed
         examples now and at that commit, which a point is crossed between
-        (`dew.training.cooldown.Branch.due`), so its branch starts where an update has committed, a
-        rejected microbatch's window included; none crossed otherwise."""
+        (`dew.training.cooldown.Branch.due`), so its branch starts where an update has committed; none
+        crossed otherwise."""
         if not any(interval.consumed_committed < point <= interval.consumed for point in points):
             return 0, 0
-        if occupied(state.window):
+        if opened():
             return 0, 0
         crossed = interval.consumed, interval.consumed_committed
         interval.consumed_committed = interval.consumed
@@ -858,7 +904,7 @@ class FitRun:
         if self.ends == "never":
             return False
         if self.ahead is None:
-            self.ahead = (waited_read(self, interval, agree=self.agrees(first=False)),)
+            self.ahead = (waited_read(self, interval, agree=self.agrees(first=False)), self.read_from)
         return self.ahead[0] is None
 
     @property
@@ -879,7 +925,7 @@ class FitRun:
             return batch, None
         position = None if self.train is None else self.train.place
         # Its last where its stream runs out, or where the run's count reaches its bound with it (a stream
-        # started again holds the bound's examples whole: `data_resumed`), its rows all trained.
+        # started again holds the bound's examples whole: `admitted`), its rows all trained.
         last = self.ends_here(interval) or interval.consumed + counted(batch).examples >= examples
         if self.ran_out:
             batch = drained(batch, interval.consumed, examples)
@@ -887,12 +933,21 @@ class FitRun:
 
     def restarting(self, differs: tuple[str, ...]) -> None:
         """Note a resume whose data starts again, its saved plan differing in `differs` (`DataRestarted`)."""
-        if not differs:
+        if not differs or differs == self.restarted:
             return
         self.restarted = differs
         _log.warning("the saved data position's plan differs from this run's in %s, so its data starts "
                      "again from the beginning of its order while its state resumes (data_resume='relaxed'; "
                      "'exact' refuses it)", ", ".join(differs))
+
+    def admit(self, stream: Iterator[Batch] | Checkpointable) -> bytes | None:
+        """Bring `stream`, just opened, to the position the run's data reads on from (`resumed`, `admitted`),
+        noting a restart, and return it."""
+        if self.resumed is None:
+            return None
+        self.resumed = admitted(stream, self.resumed)
+        self.restarting(self.resumed.differs)
+        return self.resumed.position
 
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
@@ -1116,7 +1171,7 @@ def waited_read(run: FitRun, interval: Interval, *, agree: bool, peek: bool = Fa
     is this read's. Where `peek`, an agreed read of the stream's first batch as its source gives it, on
     the host, placed at the run's first read (`DevicePrefetchIterator.peek`)."""
     if run.ahead is not None:
-        (batch,), run.ahead = run.ahead, None
+        (batch, run.read_from), run.ahead = run.ahead, None
         return batch
     assert run.train is not None
     # The prefetcher's peek, as a stream of one batch that ends where the source holds none.
@@ -1130,6 +1185,8 @@ def waited_read(run: FitRun, interval: Interval, *, agree: bool, peek: bool = Fa
         waited = time.perf_counter() - asked
         interval.waited += waited
         run.waits += waited
+    if not peek:
+        run.read_from = run.train.before
     return batch
 
 
@@ -1240,7 +1297,7 @@ def emptied(batch: Batch) -> Batch:
 
 def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainState, rollout: Rollout | None,
                                 mesh: Mesh, marked, examples: int | None, *, agree: bool,
-                                phase: str = "training read", branch: bool = False,
+                                phase: str = "training read", branch: bool = False, restarts: bool = False,
                                 objective: Callable[[Batch], Objective[LossT, EffectsT]] | None = None,
                                 device_steps: Callable[[Batch], Sequence] | None = None
                                 ) -> tuple[Batch, Batch, _position.Place] | None:
@@ -1253,6 +1310,8 @@ def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainSta
     batch = waited_read(run, interval, agree=agree, phase=phase)
     if batch is None:
         return None
+    if run.rolls_back and not branch:
+        run.window_opening(interval, rollout, restarts=restarts)
     trains = None if rollout is None or objective is None else objective(batch)
     has_device = bool(device_steps(batch)) if device_steps is not None else False
     batch, ahead = rolled_out(rollout, state, batch, mesh, marked, interval, run, objective=trains,
@@ -1401,7 +1460,7 @@ def _pooled_first(loader: Loader, partition: DataPartition, *, kept: bool = Fals
 
 
 @contextlib.contextmanager
-def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None) -> Iterator[Iterator[Batch]]:
+def opened_at(loader: Loader, partition: DataPartition, position: bytes | None) -> Iterator[Iterator[Batch]]:
     """`loader`'s training stream of `partition`'s share, restored to `position` where given, which
     refuses a position its plan does not read on from (`dew.data.plan.Plan.check`), closed after."""
     stream = loader.train(partition)
@@ -1413,57 +1472,44 @@ def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None)
         closed(stream)
 
 
-def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None],
-                 *, resume: DataResume, step: int) -> tuple[bytes | None, tuple[str, ...]]:
-    """Check the cursor before replacing the run record. The actual fit owns a separate stream."""
-    with _opened_at(loader, partition, None) as stream:
-        return resumed_on(stream, position, resume=resume, step=step)
-
-
-def resumed_first(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None], *,
-                  resume: DataResume, step: int, placed: Callable[[bytes], bytes]) -> Batch:
-    """Seek and read the resumed input for ahead compilation on one stream.
-    Seek again only for a changed plan or a phase boundary crossed by committed tokens."""
-    with _opened_at(loader, partition, None) as stream:
-        held, differs = resumed_on(stream, position, resume=resume, step=step)
-        if held is not None and ((moved := placed(held)) != held or differs):
+def resumed_first(loader: Loader, partition: DataPartition, resumed: Resumed, *,
+                  placed: Callable[[bytes], bytes]) -> Batch:
+    """The first batch `resumed` reads on to, for ahead compilation: admitted, sought and read on one stream,
+    sought again only past a phase boundary its committed tokens crossed (`placed`)."""
+    with opened_at(loader, partition, None) as stream:
+        at = admitted(stream, resumed).position
+        if at is not None and (moved := placed(at)) != at:
             restore_position(_positioned(stream), moved)
         batch = next(iter(stream), None)
     return _available(loader, partition, batch)
 
 
-def resumed_on(stream: Iterator[Batch] | Checkpointable, position: Callable[[], bytes | None], *,
-               resume: DataResume, step: int, agree: bool = True) -> tuple[bytes | None, tuple[str, ...]]:
-    """Apply this share's cursor. A relaxed plan change returns a replacement cursor to apply.
-    Only the foreground admission coordinates ranks. A worker never enters a collective here."""
-    saved: bytes | None = None
+def admitted(stream: Iterator[Batch] | Checkpointable, resumed: Resumed) -> Resumed:
+    """`resumed` with the position its data reads on from as `stream` takes it, just opened and left there:
+    the saved one, or, its plan changed under a relaxed resume, the one the data starts again at
+    (`restarted`). A run admits its position once, on the first stream that reads it, and every later stream
+    is restored to that one. A pool's processes each admit their own, entering no
+    collective: the caller agrees the outcome."""
+    saved, differs = resumed.position, resumed.differs
+    if resumed.admitted or (saved is None and not differs):
+        if saved is not None:
+            restore_position(_positioned(stream), saved)
+        return dataclasses.replace(resumed, admitted=True)
     fresh = stream.get_state() if isinstance(stream, Checkpointable) else None
-
-    def seek() -> tuple[str, ...]:
-        nonlocal saved
+    if not differs:
+        assert saved is not None
         try:
-            saved = position()
-            if saved is not None:
-                restore_position(_positioned(stream), saved)
-            return ()
+            restore_position(_positioned(stream), saved)
+            return dataclasses.replace(resumed, admitted=True)
         except PlanChanged as changed:
-            if resume == "exact":
+            if resumed.resume == "exact":
                 raise
-            return tuple(changed.differs)
-
-    differs = agreed_same("data resume", seek) if agree else seek()
-    if differs:
-        saved = restarted(stream, fresh, saved, step, differs)
-    return saved, differs
-
-
-def restored_or_restarted(stream: Checkpointable, saved: bytes, *, resume: DataResume, step: int
-                          ) -> tuple[str, ...]:
-    """Restore on the thread reading the stream, including a relaxed restart at the new cursor."""
-    at, differs = resumed_on(stream, lambda: saved, resume=resume, step=step, agree=False)
-    if differs and at is not None:
-        restore_position(stream, at)
-    return differs
+            differs = tuple(changed.differs)
+    if saved is not None or isinstance(stream, StepPhases | PhasedStream | RampedStream):
+        assert resumed.step is not None
+        saved = restarted(stream, fresh, saved, resumed.step, differs)
+        restore_position(_positioned(stream), saved)
+    return dataclasses.replace(resumed, position=saved, differs=differs, admitted=True)
 
 
 def restarted(stream: object, fresh: Position | None, saved: bytes | None, step: int,
@@ -1499,7 +1545,7 @@ def _first_read(loader: Loader, partition: DataPartition, position: bytes | None
     """The first batch `loader`'s training stream gives `partition`'s share, from `position` where given,
     the stream then closed; None where it holds none. A batch `kept` holds copies of its arrays, which
     outlive the stream, as a batch a stream yields does only until its next read (`Loader`)."""
-    with _opened_at(loader, partition, position) as stream:
+    with opened_at(loader, partition, position) as stream:
         batch = next(iter(stream), None)
         if kept and batch is not None:
             batch = jax.tree.map(lambda leaf: np.array(leaf) if isinstance(leaf, np.ndarray) else leaf, batch)
@@ -1684,46 +1730,38 @@ def committed_place(loader: Loader, partition: DataPartition, position: bytes, c
     return position if reached is None else reached[1]
 
 
-def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed, committed: int, *,
-                     exact: bool) -> Resumed:
-    """`resumed` reading on from the position `partition`'s stream of `loader` restores (admitted as its
-    worker restores it, `restore_position`), or starts again at where its plan changed (`restarted`, at the
-    stage its step stands in, past the phases its saved position finished; refused where it resumes
-    `exact`), with the phases `committed` tokens, its checkpoint's, reached ended (`committed_place`), as the
-    loop ends them before its next read: one transition, before the start reads, checks or compiles
-    anything (`Trainer._starting`)."""
-    position, differs = resumed.position, resumed.differs
-    if position is not None:
-        try:
-            with _opened_at(loader, partition, None) as stream:
-                restore_position(_positioned(stream), position)
-            return dataclasses.replace(resumed,
-                                       position=committed_place(loader, partition, position, committed))
-        except PlanChanged as changed:
-            if exact:
-                raise
-            differs = tuple(changed.differs)
-    if not differs:
+def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed, committed: int) -> Resumed:
+    """`resumed` admitted on `partition`'s stream of `loader` (`admitted`), with the phases `committed`
+    tokens, its checkpoint's, reached ended (`committed_place`), as the loop ends them before its next read:
+    one transition, before the start reads, checks or compiles anything (`Trainer._starting`)."""
+    if not resumed.admitted:
+        with opened_at(loader, partition, None) as stream:
+            resumed = admitted(stream, resumed)
+    if resumed.position is None:
         return resumed
-    with _opened_at(loader, partition, None) as stream:
-        start = restarted(stream, None, position, resumed.step or 0, differs)
-    return dataclasses.replace(resumed, position=committed_place(loader, partition, start, committed),
-                               differs=differs)
+    return dataclasses.replace(resumed,
+                               position=committed_place(loader, partition, resumed.position, committed))
 
 
 @dataclasses.dataclass(frozen=True)
 class Resumed:
     """What a fit resumes, read once for its start. The step every process agrees it continues
-    (`dew.training.startup.resumed_step`), None for a fresh run, and the saved data position this process's
-    share reads on from, None where it saved none or its plan changed under a relaxed resume, which starts
-    the data again (`differs`, what changed). A configured run hands its fit (`Trainer._fit`) the step it
-    chose and admitted before it replaced its record, its data's position read and its numerics compared
-    among what it admitted (`RunConfig.train`, row 13708), which its start then neither
-    chooses, reads nor checks again."""
+    (`dew.training.startup.resumed_step`), None for a fresh run, and the data position this process's share
+    reads on from (None, the start of its data): the saved one, until a stream of the run's data takes it
+    (`admitted`), which replaces it with the one the data starts again at where its plan changed under a
+    relaxed resume (`differs`, what changed). A configured run hands its fit (`Trainer._fit`) the step and the
+    position it admitted before it replaced its record, its numerics compared among them (`RunConfig.train`,
+    row 13708), which its start then neither chooses, reads nor checks again."""
 
     step: int | None
     position: bytes | None = None
     differs: tuple[str, ...] = ()
+    resume: DataResume = "exact"
+    """How a stream that refuses `position` goes on: started again (`relaxed`) or refused (`exact`)."""
+    control: Mapping[str, JSON] = dataclasses.field(default_factory=dict)
+    """The step's control record (`Checkpoints.control`), which the run's clocks go on from."""
+    admitted: bool = False
+    """Whether `position` is settled: every stream is restored to it as it is."""
     training: JSON = None
     """The training record its run admitted the step by (`RunConfig._trained_record`: a checkpoint's own,
     the passes of a checkpoint's phases that records none its run's), which its restore takes the phases
@@ -1845,6 +1883,11 @@ def _rollout_admitted(rollout: Rollout | None) -> Rollout | None:
                          f"{pool_size()} processes holds one of a process, and a checkpoint holds the "
                          "pool's; train it on one process")
     return rollout
+
+
+def _rewinder(rollout: Rollout | None) -> Callable[[], None] | None:
+    """The call putting a rewinding `rollout` back where it stands now (`Rewinding`), None for another."""
+    return rollout.rewinder() if isinstance(rollout, Rewinding) else None
 
 
 def _rollout_saved(rollout: Rollout | None) -> Mapping[str, object] | None:

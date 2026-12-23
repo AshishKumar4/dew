@@ -1302,8 +1302,11 @@ class Transaction:
                 "muonclip's): its attention would train unclipped")
         previous = state.accumulation
         fill = occupancy(previous)
-        # A window committed apart closes in its own program (`commit_window`), no microbatch here.
-        due = jnp.asarray(a=False) if self.apart else (fill + 1) == self.size
+        # A window spans `size` attempts, a rejected one's among them, and closes at its last with what it
+        # holds (`Accumulation.spanned`); one committed apart closes in its own program (`commit_window`), no
+        # microbatch here.
+        spanned = jnp.zeros((), jnp.int32) if previous is None else previous.spanned
+        due = jnp.asarray(a=False) if self.apart else (spanned + 1) == self.size
         if closing is not None:
             if self.apart:
                 raise ValueError("a window committed apart is closed by its step's last microbatch alone, "
@@ -1683,6 +1686,19 @@ class Transaction:
         logged = kept(aux.inspected, self.watched.modules)
         return {**found, **cotangent_summaries(probed, self.watched.histogram, logged)}
 
+    @staticmethod
+    def _spanned(state: TrainState, acc: Accumulation, previous: Accumulation, *, closes) -> Accumulation:
+        """`acc`, the window an attempt on `previous` leaves, one attempt further into its span
+        (`Accumulation.spanned`), begun again where the attempt `closes` it; its start
+        (`Accumulation.started`) the state as the attempt found it where the attempt opened it, a step's
+        first part, whatever a rejection then drops of the window (`finish_attempt`)."""
+        assert previous.spanned is not None and previous.started is not None
+        opened = previous.spanned == 0
+        now = started_fields(state, previous.started.mutable)
+        return dataclasses.replace(
+            acc, spanned=jnp.where(closes, 0, previous.spanned + 1),
+            started=jax.tree.map(lambda held, value: jnp.where(opened, value, held), previous.started, now))
+
     def _retained_window(self, state: TrainState, batch: Batch, pending: PendingAttempt, attempt,
                          read: jax.Array) -> Accumulation:
         """`pending.candidate` cleared when due, else retaining this microbatch's slot, with `gradient`
@@ -1693,19 +1709,11 @@ class Transaction:
         held_stamp = candidate.statistics_stamp
 
         def retain(acc):
-            if acc.started is not None:
-                # The state as the window's first microbatch found it, which a save inside the window writes:
-                # unknown (its step below 0) where that microbatch was not its step's first part (a window
-                # dropped inside a step), whose step's replay would train the parts before it again.
-                first = pending.fill == 0
-                now = started_fields(state, acc.started.mutable)
-                now = dataclasses.replace(now, step=jnp.where(attempt % self.split == 0, now.step, -1))
-                acc = dataclasses.replace(acc, started=jax.tree.map(
-                    lambda held, value: jnp.where(first, value, held), acc.started, now))
-            acc = dataclasses.replace(acc, fill=occupancy(acc) + 1)
+            acc = dataclasses.replace(self._spanned(state, acc, acc, closes=False), fill=occupancy(acc) + 1)
             if acc.tokens is not None:
                 acc = dataclasses.replace(acc, tokens=TokenCount.add(acc.tokens, read))
             if not self.shared:
+                assert acc.attempts is not None, "a replayed window holds its microbatches' attempts"
                 acc = dataclasses.replace(
                     acc,
                     batches=jax.tree.map(
@@ -1882,10 +1890,14 @@ class Transaction:
         if previous is not None:
             numerical = dataclasses.replace(
                 numerical, accumulation=self._retained_window(state, batch, pending, attempt, tokens))
-        # A rejected attempt drops its window (`dropped_window`): the update it would have closed is
-        # skipped whole, its accepted microbatches with it. The resting fields changed only where the
-        # step committed and an optimizer holding updates back took it (`committed_resting`).
+        # A rejected attempt drops what its window held (`dropped_window`), its accepted microbatches with it,
+        # and is still one of the window's attempts: the window closes at its last with the microbatches it
+        # holds by then, a shortened commit (`Accumulation.spanned`). The resting fields changed only where
+        # the step committed and an optimizer holding updates back took it (`committed_resting`).
         dropped = dropped_window(dataclasses.replace(state, **dict.fromkeys(rest)))
+        if previous is not None:
+            dropped = dataclasses.replace(dropped, accumulation=self._spanned(
+                state, dropped.accumulation, previous, closes=pending.due))
         advanced = dataclasses.replace(_chosen(accepted, numerical, dropped), **rest)
         if self.size == 1 and advanced.compute is not None:
             # The copies are the cast of whichever parameters were chosen, so

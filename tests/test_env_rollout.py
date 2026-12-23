@@ -34,14 +34,17 @@ class Walk:
         return x, TimeStep(x[None], -jnp.square(x), jnp.abs(x) > self.limit, jnp.zeros((), bool))
 
 
-@pytest.mark.parametrize("where", ["persistent", "local"])
-def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped(tmp_path, where):
+@pytest.mark.parametrize(("where", "accumulation"), [("persistent", 1), ("local", 1), ("persistent", 2)])
+def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped(tmp_path, where,
+                                                                                      accumulation):
     """A PPO run on walks, checkpointed every update to its run's directory or to its local one, stopped at
-    its third update and resumed from that checkpoint by a fresh rollout over fresh environments: the
+    its third step and resumed from that checkpoint by a fresh rollout over fresh environments: the
     checkpoint holds the rollout's walks mid episode, the collection it serves and its minibatches' order
     (`ControlRollout.saved`), so the resumed run's last state is the uninterrupted run's, every leaf bit
-    for bit, the key's as its raw bits; a run whose checkpoints were written without the rollout's state
-    resumes to another state, its walks begun again."""
+    for bit, the key's as its raw bits. Two steps to an update, saved only where it ends, the third step
+    stands inside one: the run ends and saves at the second, its rollout as it stood there
+    (`dew.training.rollout.Rewinding`), and serves the third step's minibatch again. A run whose checkpoints
+    were written without the rollout's state resumes to another state, its walks begun again."""
     from dew.checkpoints import Checkpoints, Keep
     from dew.config.env import idle
     from dew.training import Trainer
@@ -54,11 +57,13 @@ def test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_st
 
     def trained(directory, steps, rollout):
         local = {"local_directory": str(directory / "local"), "local_every": 1} if where == "local" else {}
-        trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5),
+        trainer = Trainer(objective, optax.adam(3e-3), key=jax.random.key(5), accumulation=accumulation,
                           advanced=TrainerAdvanced(rollout=rollout),
                           checkpoints=Checkpoints(str(directory / "run"), keep=Keep(latest=8), **local))
-        # A local run keeps its local checkpoint alone, so the resume reads it.
-        every = {"checkpoint_every": 1} if where == "persistent" else {"checkpoint_final": False}
+        # A local run keeps its local checkpoint alone, so the resume reads it; a run of two steps to an
+        # update saves where it ends alone, at the update before the step it stops inside.
+        every = ({"checkpoint_every": 1} if accumulation == 1 else {}) if where == "persistent" else {
+            "checkpoint_final": False}
         return trainer.fit(data, steps=steps, log_every=1, **every)
 
     def resumed(directory, made):

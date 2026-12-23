@@ -1391,11 +1391,11 @@ def test_a_ramp_stage_begins_where_an_update_does_and_an_update_pools_one_stage(
 
 
 @pytest.mark.parametrize("route", ["resident", "host", "host-frozen", "resumed"])
-def test_a_window_a_rejection_shifted_is_dropped_where_a_ramp_stage_begins(route, tmp_path):
-    """A rejected step drops its window, so the next begins a step later than the ramp's stages, which begin
-    where unrejected windows do: rejecting step 0 of two eight-record steps, then sixteen, two to an update,
-    step 1 alone in its window is dropped at step 2, which with step 3 makes the run's one update, the
-    variables on the devices or the host, and in a run resumed at the stage's start."""
+def test_a_window_a_rejection_emptied_still_closes_where_a_ramp_stage_begins(route, tmp_path):
+    """A rejected step drops what its window held, and the window still closes where it would have, so the
+    ramp's stages begin where updates end (`Accumulation.spanned`): rejecting step 0 of two eight-record
+    steps, then sixteen, two to an update, step 1 alone commits the first update and steps 2 and 3 the
+    second, the variables on the devices or the host, and in a run resumed at the stage's start."""
     data = ramped(indexed_data(RECORDS, 16, SEED), Ramp(start=8, increment=8, samples=16))
     with positioned(data.train, DataPartition(window=2)) as stream:
         rejected = int(next(stream)["id"][0])
@@ -1409,7 +1409,7 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramp_stage_begins(route
     if route == "resumed":
         trainer().fit(data, steps=2, log_every=100, checkpoint_every=2)
     state = trainer().fit(data, steps=4, log_every=100)
-    assert (int(state.step), int(state.microstep), int(state.updates)) == (4, 2, 1)
+    assert (int(state.step), int(state.microstep), int(state.updates)) == (4, 3, 2)
 
 
 def test_a_resumed_runs_step_compiled_ahead_reads_the_batch_its_resume_reads(tmp_path):

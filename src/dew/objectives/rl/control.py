@@ -360,14 +360,23 @@ class ControlRollout:
         it: its environments mid episode, the collection it serves and their order. Nothing it carries is
         donated, so what the run left is kept as it is; a begun `Simulator` keeps its own environments
         (`dew.rl.simulator.branched`)."""
-        env = self.env
-        kept = (self._carry, self._returns, self._collected, self._order, self._ended, self._served)
+        env, rewind = self.env, self.rewinder()
         try:
             with (branched(env) if isinstance(env, Simulator) and self._carry is not None
                   else contextlib.nullcontext()):
                 yield
         finally:
+            rewind()
+
+    def rewinder(self) -> Callable[[], None]:
+        """A call putting the rollout back where it stands now (`dew.training.rollout.Rewinding`): its
+        environments mid episode, the collection it serves, their order, its mean ended return and how many it
+        served, none of which a later call donates or changes in place."""
+        kept = self._carry, self._returns, self._collected, self._order, self._ended, self._served
+
+        def rewound() -> None:
             self._carry, self._returns, self._collected, self._order, self._ended, self._served = kept
+        return rewound
 
     def saved(self) -> Saved | None:
         """What the rollout carries between calls, for the run's checkpoint (`Rollout`'s `saved`): every

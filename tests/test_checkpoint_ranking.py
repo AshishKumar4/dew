@@ -377,9 +377,9 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     its evaluations fall at the batch each listed update commits at and at the run's end, never on a batch
     an update has not committed (row 19388), beside its periodic saves at their own cadence; and a run paused
     after its second update and resumed evaluates where the run straight through does and ends on its weights
-    (row 19371). A list an earlier Dew recorded (`steps:a,b`) falls on the run's steps, one written now names
-    its clock and reads back as written (rows 19461, 19485), and one of neither is refused until it is stated
-    (row 19531)."""
+    (row 19371). A list an earlier Dew recorded (`steps:a,b`) falls on the run's steps, one inside an update
+    at the step that commits it, one written now names its clock and reads back as written (rows 19461,
+    19485), and one of neither is refused until it is stated (row 19531)."""
     def run(directory: str, listed: AtSteps | None = None, **fit) -> Ran:
         return trained(tmp_path / directory, Keep(latest=5, ranked=False), **{
             "eval_every": listed or AtSteps((2, 3)), "accumulation": 2, "steps": 8, "checkpoint_every": 4,
@@ -395,7 +395,7 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     assert parse_step_list("steps:2,3") == legacy
     assert parse_step_list(AtSteps((2, 3)).literal) == AtSteps((2, 3))
     for listed, steps, clock in ((AtSteps((1,)), [2, 8], {"updates": [1]}),
-                                 (legacy, [2, 3, 8], {"steps": [2, 3]})):
+                                 (legacy, [2, 4, 8], {"steps": [2, 3]})):
         ran = run(f"listed {listed}", listed)
         assert (ran.scored["near"], ran.started.cadences["eval_every"]) == (steps, clock)
     with pytest.raises(ValueError):

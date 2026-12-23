@@ -33,12 +33,9 @@ def branch_resumed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, int
                          state: TrainState, shardings: Placement[TrainState], position
                          ) -> tuple[bool, TrainState, Position]:
     """The cooldown branch a preemption cut short (`FitRun.cooling`), run again where the run stands on
-    its step: at its start, or where a resume's replay (`FitRun.replaying`) reached the step a save
-    inside an update holds, from the state and data position it rebuilt (row 16688); at the run's last
-    step after its final save (`Trainer._wind_down`). Whether a preemption cut it short again, and the
-    place."""
-    if run.cooling is None or run.replays_to is not None or plan.ended(run.current, run.clock.read,
-                                                                        interval.consumed):
+    its step: at its start, or at the run's last step after its final save (`Trainer._wind_down`). Whether a
+    preemption cut it short again, and the place."""
+    if run.cooling is None or plan.ended(run.current, run.clock.read, interval.consumed):
         return False, state, position
     with run.outside_window():
         state, cut = cooled(trainer, plan, run, interval, state, shardings, position, run.cooling)
@@ -116,6 +113,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                 closed(branched.source)
     counted.check_finite(branched.current, trainer._display)
     run.cooling = pending if cut else None
+    run.branched = None if cut else run.current
     if cut:
         trainer._display.note(f"Preempted inside the cooldown from step {run.current}, which a resume runs")
     elif done < steps:

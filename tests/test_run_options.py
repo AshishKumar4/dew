@@ -53,36 +53,38 @@ pytestmark = pytest.mark.mesh
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("kind", list(KINDS))
 def test_a_kinds_run_set_on_the_command_line_pools_logs_scores_and_keeps_as_set(kind, tmp_path):
-    """`dew train` over a kind's run.json with its options set in it (`run_kinds.set_record`): four steps
-    pooled two to an update commit at the second's and the fourth's end (`train/grad_norm`), under a dynamic
-    loss scale (`train/loss_scale`) and the learning rate set (`train/learning_rate`); every step is
-    logged and scored on the held split, with no metric the kind would score by default and the
-    summary named formed from the scores; and every step's checkpoint is kept, four, where the
-    default keeps the latest two and the best, in the directory named."""
+    """`dew train` over a kind's run.json with its options set in it (`run_kinds.set_record`): six steps
+    pooled two to an update commit at every second's end (`train/grad_norm`), under a dynamic loss scale
+    (`train/loss_scale`) and the learning rate set (`train/learning_rate`); every step is logged, and each
+    that commits, asked at every step, is scored on the held split, with no metric the kind would score by
+    default and the summary named formed from the scores, and saved, the three checkpoints kept where the
+    default keeps the latest two and the best, in the directory named. An attempt rejected drops what its
+    update's window held, and the window still closes at its update's end, which alone is scored."""
     record = saved_record(KINDS[kind](tmp_path, drawn=False), tmp_path, "set")
     run = trained_record(record, cli_settings(tmp_path, "set", {
-        "trainer.steps": "4", "trainer.accumulation": "2", "trainer.log_every": "1",
-        "trainer.eval_every": "1", "trainer.checkpoint_every": "1", "trainer.keep.latest": "4",
+        "trainer.steps": "6", "trainer.accumulation": "2", "trainer.log_every": "1",
+        "trainer.eval_every": "1", "trainer.checkpoint_every": "1", "trainer.keep.latest": "3",
         "model.dtype": "float16",
         "optim.lr": str(RATE), "val_metrics": "[]",
         "val_summaries": json.dumps([{"name": "board", "weights": {"val/loss": 1}, "better": "lower"}])}))
     logged = scalars(run)
-    assert {step for step, row in logged.items() if "train/loss" in row} == {1, 2, 3, 4}
+    assert {step for step, row in logged.items() if "train/loss" in row} == set(range(1, 7))
     committed = sorted(step for step, row in logged.items() if "train/grad_norm" in row)
     # Its model computes in float16, which scales the loss (`DynamicScale`): a commit whose gradients
     # overflow skips its update and lowers the scale, as a loaded backbone's first may.
-    assert set(committed) <= {2, 4} and 4 in committed
+    assert {4, 6} <= set(committed) <= {2, 4, 6}
     if 2 not in committed:
         assert logged[2]["train/loss_scale"] < logged[1]["train/loss_scale"]
-    for step in (1, 2, 3, 4):
+    for step in range(1, 7):
         row = logged[step]
         # The optimizer holds its rate in float32, which the log reads back.
         assert row["train/learning_rate"] == float(np.float32(RATE))
         assert "train/loss_scale" in row
-        assert row[f"{Summary.SPLIT}/board"] == row["val/loss"]
+        assert row.get(f"{Summary.SPLIT}/board") == row.get("val/loss")
+        assert ("val/loss" in row) == (step % 2 == 0)
         if kind in DEFAULT_METRICS:
             assert DEFAULT_METRICS[kind] not in row
-    assert sorted(path.name for path in run.iterdir() if path.name.isdigit()) == ["1", "2", "3", "4"]
+    assert sorted(path.name for path in run.iterdir() if path.name.isdigit()) == ["2", "4", "6"]
 
 
 @pytest.mark.mesh(devices=8)

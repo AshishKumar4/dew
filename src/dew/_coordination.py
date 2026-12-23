@@ -212,13 +212,13 @@ def agreed_count[T](phase: str, operation: Callable[[], T], counted: Callable[[T
     return held[0], count
 
 
-def agreed_same[T](phase: str, find: Callable[[], T]) -> T:
+def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] | None = None) -> T:
     """What each rank finds for itself, refused when the ranks differ.
 
     For what every process reads or looks up on its own and the pool must
     share, such as its data, its newest checkpoint or the plan of a gather.
-    `find` returns a JSON value, and the ranks compare a digest of it, so a
-    large one costs no more to agree than a small one. A failure in `find`
+    `find` returns a JSON value, or `said` one of what it found, and the ranks compare a digest of it, so
+    a large one costs no more to agree than a small one. A failure in `find`
     is agreed as in `agreed`; a rank that found something else than process
     0 is refused on every rank, both values named, which takes a second
     round. On one process this is a plain call.
@@ -234,7 +234,7 @@ def agreed_same[T](phase: str, find: Callable[[], T]) -> T:
             raise error
         assert held is not None
         return held[0]
-    found = "" if held is None else json.dumps(held[0], sort_keys=True)
+    found = "" if held is None else json.dumps(held[0] if said is None else said(held[0]), sort_keys=True)
     digests = _agree(phase, error, hashlib.sha256(found.encode()).hexdigest())
     other = next((rank for rank, digest in enumerate(digests) if digest != digests[0]), None)
     if other is not None:
