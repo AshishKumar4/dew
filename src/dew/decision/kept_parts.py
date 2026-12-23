@@ -15,10 +15,12 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import jax
+import numpy as np
 
 from dew.batch import Variables
 from dew.decision.layout import per_question
@@ -31,6 +33,10 @@ from dew.nn.protocols import Decoding, Layered, Looped, Serving
 if TYPE_CHECKING:
     from dew.decision.passes import PassShape, PassTokens, PlannedPass
     from dew.decision.task import Decide
+
+
+type _Leaf = jax.Array | np.ndarray | bool | int | float | None
+"""A weights leaf as `KeptParts` reads it back: an array, a scalar, or None for an array gone."""
 
 
 def keeping_refusal(decide: Decide) -> str | None:
@@ -59,13 +65,16 @@ def keeping_refusal(decide: Decide) -> str | None:
 class KeptParts:
     """At most `most` shared parts' decode caches on the devices, by the part itself, the least lately read
     giving way, all under the weights that computed them: a pass of other weights (a server's reload) keeps
-    none of them. `decide` is the task over a cache as wide as its layout's window, one window a pass."""
+    none of them. The weights are held by weak references to their arrays alone (`weights`), so weights a
+    reload let go are freed with it, not held until the next pass, and no other weights' arrays are taken
+    for theirs. `decide` is the task over a cache as wide as its layout's window, one window a pass."""
 
     decide: Decide
     most: int
     caches: collections.OrderedDict[SharedPart, Variables] = dataclasses.field(
         default_factory=collections.OrderedDict)
-    weights: Variables | None = None
+    weights: tuple[Callable[[], _Leaf], ...] = ()
+    structure: jax.tree_util.PyTreeDef | None = None
     reads: int = 0
     computed: int = 0
 
@@ -94,9 +103,11 @@ class KeptParts:
     def read(self, variables: Variables, shared: SharedPart, *, counted: PassTokens) -> Variables:
         """The cache after `shared` under `variables`: the one held, or computed now, in a call of the
         shortest pass length that holds it, `counted` as a pass."""
-        if self.weights is not variables:
+        leaves, structure = jax.tree.flatten(variables)
+        if structure != self.structure or len(leaves) != len(self.weights) or any(
+                held() is not leaf for held, leaf in zip(self.weights, leaves, strict=False)):
             self.caches.clear()
-            self.weights = variables
+            self.weights, self.structure = tuple(map(_held, leaves)), structure
         self.reads += 1
         cache = self.caches.pop(shared, None)
         if cache is None:
@@ -139,6 +150,11 @@ class KeptParts:
             return {}
         return {"served/kept_parts/reads": float(self.reads),
                 "served/kept_parts/computed": float(self.computed)}
+
+
+def _held(leaf: _Leaf) -> Callable[[], _Leaf]:
+    """A weights leaf as `KeptParts` holds it: an array weakly, another leaf (a scalar) as it is."""
+    return weakref.ref(leaf) if isinstance(leaf, (jax.Array, np.ndarray)) else lambda: leaf
 
 
 def rows_placed(cache: Variables, plan: RowPlan) -> Variables:

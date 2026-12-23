@@ -533,6 +533,31 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
         _task(shared=False).scoring(kept_parts=1)
 
 
+def test_kept_parts_hold_no_weights_a_reload_let_go():
+    """The parts a server keeps (`KeptParts`) hold the weights that computed them weakly: weights let go, as
+    a reload lets the served ones go, are freed before the next pass, which computes the part again under the
+    weights it reads."""
+    import gc
+    import weakref
+
+    from dew.decision.passes import PassTokens
+    from dew.decision.shared_state import shared_part
+
+    task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
+    scoring, variables = task.scoring(kept_parts=1)
+    [rows] = task.rows([(TICKET, {"team": TEAM, "urgent": URGENT})])
+    shared = shared_part(rows[0])
+    assert scoring.kept is not None and shared is not None
+    fresh = jax.tree.map(jnp.copy, variables)
+    held = weakref.ref(jax.tree.leaves(fresh)[0])
+    scoring.kept.read(fresh, shared, counted=PassTokens())
+    del fresh
+    gc.collect()
+    assert held() is None
+    scoring.kept.read(variables, shared, counted=PassTokens())
+    assert scoring.kept.computed == 2
+
+
 @attending("xla")
 def test_a_loop_whose_exit_gate_pools_a_row_is_asked_a_question_a_row():
     """An exit gate that pools each row's tokens would read a question's own part without its state, so a
