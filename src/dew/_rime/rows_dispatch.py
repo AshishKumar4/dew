@@ -281,6 +281,7 @@ class StagedStepAttrs(TypedDict, closed=True):
     norm_round_in: bool
     stochastic_bf16_state: bool
     accurate: bool
+    last_only: bool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -312,6 +313,9 @@ class StagedStep:
     gate_first: bool = False
     norm_eps: float = 1e-6
     norm_round_in: bool = False
+    last_only: bool = False
+    """Whether it keeps the state and the history after the call's last token alone, not after each: the form
+    whose state its launch may write over the one it reads (`inplace`)."""
 
     def attrs(self) -> StagedStepAttrs:
         """Its composite's attributes: each but its operands' dtype tags."""
@@ -321,7 +325,8 @@ class StagedStep:
                 "qk_l2norm": self.qk_l2norm, "q_scale": self.q_scale,
                 "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
                 "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
-                "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate}
+                "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate,
+                "last_only": self.last_only}
 
 
 @functools.lru_cache(maxsize=512)
