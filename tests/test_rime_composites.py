@@ -1389,11 +1389,13 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
 @COMPILES_ON_CPU
 def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
-    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, as a staged
-    call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to Rime's
-    native kernel, unspilled; a staged call keeping its last state alone (a verify's and a commit's,
-    `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's staged step writes
-    the state after each token where that call writes it once (row 19341)."""
+    `rime.recurrence_step_staged` launch of that token, its gates, conv, update and gated norm in it, as a
+    staged call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to
+    Rime's native kernel, unspilled, and to no other GPU launch: its gates formed from their pre-activations
+    in it (row 19765: formed before it, they took launches of their own); a staged call keeping its last
+    state alone (a verify's and a commit's, `last`) steps its tokens in the template's one launch
+    (`recurrence_steps`), as Rime's staged step writes the state after each token where that call writes it
+    once (row 19341)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence
@@ -1402,6 +1404,13 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
     def staged(calls) -> list:
         return [call.signature for call in calls
                 if call.kind == "rime" and call.name == "recurrence_step_staged"]
+
+    def launches(compiled) -> list[str]:
+        """Each GPU launch the compiled program's entry makes: every instruction of its entry computation but
+        those that run nothing (its parameters, constants, tuples and their elements, bitcasts)."""
+        quiet = {"parameter", "constant", "tuple", "get-tuple-element", "bitcast"}
+        return [f"{each.opcode} {each.name}" for module in hlo.compiled_modules(compiled)
+                for each in hlo.instructions(module) if each.entry and each.opcode not in quiet]
 
     hooks, token = _fused_decode_operands(None)
     _, call = _fused_decode_operands(3)
@@ -1415,9 +1424,11 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
         assert ((rows, count, channels), "bf16") in reads, reads
         assert (count, *token.state.shape) in {shape for shape, _ in writes}, writes
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
-        native = [each for each in assembled.binaries(lowered.compile())
+        compiled = lowered.compile()
+        native = [each for each in assembled.binaries(compiled)
                   if each.kind == "rime" and "rec_staged" in each.kernel]
         assert native and all(each.spills == 0 for each in native), native
+        assert len(launched := launches(compiled)) == 1, launched
 
     kept = kernel_calls(lowered_for(lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True),
                                     (call,), "sm103"))
@@ -1430,12 +1441,13 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
 @COMPILES_ON_CPU
 def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
     """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
-    lowered for an sm103 over two rows of two value heads 128 wide: an fp32 state's in
-    `rime.recurrence_step`, a bf16 state's, which that step does not hold, in Rime's staged step of the one
-    token (`recurrence.rime_token_plan`), compiled to its native kernel; neither in the template's step
-    (`templates.recurrence.step`). Mixed streams step in the value's and state's working dtype, fp32, the
-    output in the value's dtype: bf16 queries and keys beside fp32 values, which the selector priced from the
-    values alone and the staged step then refused, and fp32 queries and keys beside bf16 values."""
+    lowered for an sm103 over two rows of two value heads 128 wide: in Rime's staged step of the one token
+    (`recurrence.rime_token_plan`), its gates formed in its launch, whatever its state's dtype (row 19765:
+    `rime.recurrence_step` took an fp32 state's gates formed in launches of their own), compiled to its
+    native kernel; never in the template's step (`templates.recurrence.step`). Mixed streams step in the
+    value's and state's working dtype, fp32, the output in the value's dtype: bf16 queries and keys beside
+    fp32 values, which the selector priced from the values alone and the staged step then refused, and fp32
+    queries and keys beside bf16 values."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import assembled
@@ -1447,10 +1459,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         return jax.ShapeDtypeStruct(shape, dtype)
 
     f32, bf16 = jnp.float32, jnp.bfloat16
-    for held, keyed, valued, name in ((f32, f32, f32, "recurrence_step"),
-                                      (bf16, f32, f32, "recurrence_step_staged"),
-                                      (bf16, bf16, f32, "recurrence_step_staged"),
-                                      (bf16, f32, bf16, "recurrence_step_staged")):
+    for held, keyed, valued in ((f32, f32, f32), (bf16, f32, f32), (bf16, bf16, f32), (bf16, f32, bf16)):
         def token(state, query, key, value, g, beta):
             return decode_step(STEP, state, query, key, value, g, beta, None)
 
@@ -1460,7 +1469,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         lowered = lowered_for(token, operands, "sm103")
         assert lowered.out_info[0].dtype == valued, lowered.out_info
         calls = kernel_calls(lowered)
-        assert [each.name for each in calls if each.kind == "rime"] == [name], calls
+        assert [each.name for each in calls if each.kind == "rime"] == ["recurrence_step_staged"], calls
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
         assert native and all(each.spills == 0 for each in native), native

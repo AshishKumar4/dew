@@ -497,7 +497,7 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
 def test_gated_decode_fuses_only_while_the_local_heads_fit_one_wave():
     """A decode token over a bf16 state on a B300 fuses its conv, gates and norm in one launch while its
     heads fit a wave, else steps alone between them: on Rime's staged step of the one token where Rime runs
-    (`recurrence.rime_token_plan`, `rime.recurrence_step` holding fp32 states alone), else the template's."""
+    (`recurrence.rime_token_plan`), else the template's."""
     from dew._rime import composites as rime_composites
     from dew.nn.linear import decode_kernel
 
