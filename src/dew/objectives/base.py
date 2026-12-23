@@ -1977,7 +1977,19 @@ class Objective(ABC, Generic[Loss, Effects]):
     """One validation batch's loss statistics and the artifacts `evaluate` returns for it, from one scoring of
     the batch: a pure function of the evaluation weights, the batch and the pass's step in evaluation mode.
     None when the objective scores the two apart. An objective that declares it returns what `validation_loss`
-    and `evaluate` return, so a subclass that changes either declares its own."""
+    and `evaluate` return, so a subclass that changes either declares its own (`scores_jointly`)."""
+
+    @property
+    def scores_jointly(self) -> bool:
+        """Whether one scoring of a validation batch gives its loss and what `evaluate` returns
+        (`_validation_scores`): declared by a class whose `evaluate` it reproduces, its own or a base's. A
+        subclass overriding `evaluate` beneath it scores the two apart, its artifacts its own, until it
+        declares joint scores of its own (row 19757)."""
+        if self._validation_scores is None:
+            return False
+        mro = type(self).__mro__
+        declared = next(klass for klass in mro if "_validation_scores" in vars(klass))
+        return mro.index(next(klass for klass in mro if "evaluate" in vars(klass))) >= mro.index(declared)
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool) -> tuple[Loss | None, Artifacts | None]:
@@ -1986,11 +1998,11 @@ class Objective(ABC, Generic[Loss, Effects]):
 
         `variables` are the weights `evaluate` takes; the loss reads their
         `evaluation_variables`. Where both are asked for and the objective
-        scores them together (`_validation_scores`), the batch is scored once.
+        scores them together (`scores_jointly`), the batch is scored once.
         `step` is the evaluation's, no training step (`Step.training`).
         """
         weights = self.evaluation_variables(variables, step)
-        if loss and evaluate and self._validation_scores is not None:
+        if loss and evaluate and self.scores_jointly:
             report = self.program('report', self._validation_scores)
             return report(weights, batch, step)
 
@@ -2003,10 +2015,10 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         """Whether `_validation_report` with these flags runs the objective's programs alone (`program`):
-        its loss, or its loss and scores together (`_validation_scores`), which a run compiled ahead
-        compiles over shapes (`dew.training.evaluation.warmed_ahead`); an `evaluate` of its own may read
-        the batch on the host."""
-        return not evaluate or (loss and self._validation_scores is not None)
+        its loss, or its loss and scores together (`scores_jointly`), which a run compiled ahead compiles
+        over shapes (`dew.training.evaluation.warmed_ahead`); an `evaluate` of its own may read the batch on
+        the host."""
+        return not evaluate or (loss and self.scores_jointly)
 
     def evaluation_variables(self, variables: Variables, step: Step) -> Variables:
         """Return the weights a validation pass and a preview score: the

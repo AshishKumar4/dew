@@ -1232,6 +1232,34 @@ def test_a_validation_scores_each_depth_it_names_and_reads_its_primary_one(scori
         assert compiled
 
 
+def test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them():
+    """A student whose `evaluate` is its own (an LM's subclass, its scores its own) keeps them where a mixed
+    distillation's validation asks its loss and its metrics together: the two scored apart, the loss the
+    distillation's at the student's primary depth and the metrics off the student's `evaluate`; only an
+    `evaluate` its joint scores reproduce shares its prediction with the loss (`Objective.scores_jointly`,
+    row 19757: the joint scores replaced the subclass's)."""
+    from dew.artifacts import TokenScores
+
+    class OwnScores(LMObjective):
+        def evaluate(self, params, batch, step):
+            scores = super().evaluate(params, batch, step)
+            scores = scores[0] if isinstance(scores, tuple) else scores
+            return TokenScores(jnp.full_like(scores.losses, 7.0), scores.weights, scores.correct)
+
+    student = OwnScores(models()[0].clone(loop=depth_loop(4)), SEQ, loss_role=Role.ASSISTANT,
+                        ema_decay=None, head_tile=(4, VOCAB), val_passes=(1, 2, 4), val_primary_pass=2)
+    objective, batch = gated(student, "entropy_top20", (4, VOCAB), alpha=0.5), assistant_batch()
+    assert (student.scores_jointly, deep_student().scores_jointly) == (False, True)
+    params = nn.unbox(objective.init(jax.random.key(3)))
+    mesh = MeshSpec().build(jax.devices()[:1])
+    found = Evaluation.run(objective, params, replayed(lambda _: iter([batch])), key=4,
+                           metrics=(Perplexity(),), step=0, mesh=mesh, split="val", loss=True).scalars
+    given = {**batch, LOOP_PASSES: jnp.int32(student.val_primary_pass)}
+    loss = objective.reduce_loss(objective.validation_loss(params, given, step_at(0, key=4))[0])[0]
+    trees_near([float(found["val/loss"]), float(found["val/perplexity"])], [float(loss), math.exp(7.0)],
+               "a student's own scores beside the mixed loss", scaled=1e-5)
+
+
 @pytest.mark.parametrize(("changes", "settings"), [
     ({"loop": Loop(3, layers=(0, 2), exit_gate=True, exit_threshold=0.6)}, {}),
     ({"num_layers": 4, "kv_shared_layers": (3,), "loop": Loop(2, layers=(1, 3), step_norm=False)}, {}),

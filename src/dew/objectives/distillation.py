@@ -1279,23 +1279,28 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
-        if loss and self._scores_passes():
+        if loss and self._scores_passes(evaluate=evaluate):
             # The loss alone, or both off one prediction of the student a depth.
             name, report = (("val_pass_scores", self._validation_pass_scores) if evaluate else
                             ("val_pass_losses", self._validation_pass_losses))
             return self.program(name, report)(self.evaluation_variables(variables, step), batch, step)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
-    def _scores_passes(self) -> bool:
-        """Whether its validation scores its student's LM's `val_passes` depths
-        (`_validation_pass_scores`)."""
+    def _scores_passes(self, *, evaluate: bool) -> bool:
+        """Whether its validation scores its student's LM's `val_passes` depths in its own programs: their
+        losses (`_validation_pass_losses`), and the student's scores beside them off the same prediction
+        (`_validation_pass_scores`) where those are what the student's `evaluate` returns
+        (`Objective.scores_jointly`); a student whose `evaluate` is its own scores apart, its artifacts kept
+        (row 19757)."""
         student_lm = self._student_lm()
-        return student_lm is not None and bool(student_lm.val_passes)
+        return (student_lm is not None and bool(student_lm.val_passes)
+                and (not evaluate or student_lm.scores_jointly))
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:
             return self.student._reports_by_program(loss=loss, evaluate=evaluate)
-        return (loss and self._scores_passes()) or super()._reports_by_program(loss=loss, evaluate=evaluate)
+        return ((loss and self._scores_passes(evaluate=evaluate))
+                or super()._reports_by_program(loss=loss, evaluate=evaluate))
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))
