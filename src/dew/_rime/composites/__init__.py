@@ -39,6 +39,7 @@ from .recurrence import (
     recurrence_chunk_bwd_wy_key,
     recurrence_step,
     recurrence_step_pool,
+    recurrence_step_staged,
 )
 from .rows import (
     block_quantize,
@@ -89,6 +90,7 @@ __all__ = [
     "recurrence_chunk_bwd_wy_key",
     "recurrence_step",
     "recurrence_step_pool",
+    "recurrence_step_staged",
     "reduction",
     "rime_composites_supported",
     "router",

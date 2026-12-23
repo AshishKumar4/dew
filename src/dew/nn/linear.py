@@ -1871,7 +1871,8 @@ class GatedDeltaNet(nn.Module):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`), `held_scan`'s
         `token` over a token's own operands (its `sides`): the layer's gate pre-activations and output gate
         a row's, its decay's rate and bias a head's, its output read back in `operand` before the norm, as
-        the unfused token's."""
+        the unfused token's, and written in `operand`, the dtype its out projection reads it in (`__call__`),
+        so the launch rounds it once (Rime's staged step writes it in its tokens' dtype alone)."""
         hooks, taps = self._fused_hooks(operand), self.conv1d()[0]
 
         def built(sides, valid, starts):
@@ -1881,7 +1882,7 @@ class GatedDeltaNet(nn.Module):
                 widths=(self.head_k_dim, self.head_k_dim, self.head_v_dim),
                 per_row={'gate': sides['a'], 'beta': sides['b'], 'z': sides['z']},
                 per_head={'log_a': self.A_log, 'bias': self.dt_bias},
-                weight=lambda: self.norm.variables['params']['weight'], valid=valid, dtype=self.norm.dtype)
+                weight=lambda: self.norm.variables['params']['weight'], valid=valid, dtype=operand)
         return built
 
     @nn.compact

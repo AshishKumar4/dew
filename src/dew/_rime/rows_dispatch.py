@@ -262,6 +262,15 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
         has_skip=has_skip, has_state_in=True, has_state_out=True)
 
 
+@functools.lru_cache(maxsize=512)
+def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int, key_dim: int, value_dim: int,
+                                   **form: bool | int | float | str) -> bool:
+    """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm`, its
+    attributes and its operands' dtype tags `form` (`dew.nn.kernels.recurrence._rime_staged_form`)."""
+    return _accepts(_rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim,
+                    value_dim, **form)
+
+
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
 
 

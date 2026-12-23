@@ -1172,3 +1172,70 @@ def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
         jax.jit(jax.vmap(step, in_axes=(0, None, 0))).trace(lanes[0], w, lanes[2]).lower()
         jax.jit(jax.vmap(step)).trace(*lanes).lower()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+
+
+
+def _fused_decode_operands(tokens: int | None) -> tuple:
+    """A gated delta net's fused decode form (`linear.GatedDeltaNet._fused_hooks`': its conv and silu, the
+    queries' and keys' l2 norm, the gates from their pre-activations, the delta rule and the silu-gated
+    norm read back in bf16) over two rows of a key head's two value heads 128 wide, and its operands'
+    shapes, a decode token's or, with `tokens`, a staged call's of that many."""
+    from dew.nn.kernels import recurrence
+    from dew.nn.norms import OutputNorm
+
+    rows, heads, width, taps = 2, 2, 128, 4
+    channels = 2 * width + heads * width
+    lead = (rows,) if tokens is None else (rows, tokens)
+
+    def shaped(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    hooks = recurrence.Hooks(conv=recurrence.Conv("silu"), l2norm=True, decay="scalar",
+                             gates=recurrence.Gates(), output=OutputNorm(1e-6, "silu", read_in="bfloat16"))
+    return hooks, recurrence.Step(
+        shaped((rows, heads, width, width), jnp.float32), token=shaped((*lead, channels)),
+        held=shaped((rows, taps - 1, channels)), taps=shaped((channels, taps), jnp.float32),
+        gate=shaped((*lead, heads)), beta=shaped((*lead, heads)), log_a=shaped((heads,), jnp.float32),
+        bias=shaped((heads,), jnp.float32), z=shaped((*lead, heads, width)),
+        weight=shaped((width,), jnp.float32))
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
+    """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
+    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, as a staged
+    call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to Rime's
+    native kernel, unspilled; a staged call keeping its last state alone (a verify's and a commit's,
+    `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's staged step writes
+    the state after each token where that call writes it once (row 19341)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import recurrence
+    from dew.nn.kernels.templates import assembled
+
+    def staged(calls) -> list:
+        return [call.signature for call in calls
+                if call.kind == "rime" and call.name == "recurrence_step_staged"]
+
+    hooks, token = _fused_decode_operands(None)
+    _, call = _fused_decode_operands(3)
+    rows, channels = token.token.shape
+    for stepped, operands, count in (
+            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1),
+            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3)):
+        lowered = lowered_for(stepped, (operands,), "sm103")
+        calls = kernel_calls(lowered)
+        ((reads, writes),) = staged(calls)
+        assert ((rows, count, channels), "bf16") in reads, reads
+        assert (count, *token.state.shape) in {shape for shape, _ in writes}, writes
+        assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
+        native = [each for each in assembled.binaries(lowered.compile())
+                  if each.kind == "rime" and "rec_staged" in each.kernel]
+        assert native and all(each.spills == 0 for each in native), native
+
+    kept = kernel_calls(lowered_for(lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True),
+                                    (call,), "sm103"))
+    assert not staged(kept), kept
+    templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
+    assert "recurrence_steps" in templated, kept
