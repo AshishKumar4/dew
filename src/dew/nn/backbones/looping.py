@@ -103,6 +103,7 @@ from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from ..scoped import drawn_streams, split_rng, with_rngs
+from ..sharding import over_replicas
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
@@ -491,9 +492,12 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
         # Every slot's key, as every source's bias below is padded to every slot.
         tables = site.read_parameters(loop_keys(module, reads))
         slots = list(reads.source_slots(span, layer, mid=mid))
-        if (bias := tables.bias) is not None:
-            tables = tables._replace(
-                bias=jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias))
+        if tables.bias is not None:
+            # Held as copies where the passes hold them (`sharding.over_replicas`), each copy padded alike.
+            def padded(bias):
+                return jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias)
+
+            tables = tables._replace(bias=over_replicas(padded, tables.bias))
         starts = np.zeros(count, np.float64)
         starts[slots] = site.anchored
         partial = jnp.asarray(float(mid or (layer - first) % reads.block_size > 0), wide)

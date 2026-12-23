@@ -35,12 +35,15 @@ from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import rms_statistics
 from dew.nn.sharding import (
+    Replicas,
     automatic_axes,
     explicit_spec,
     manual_map,
+    replica_operand,
     spec_partitions,
     typed_mesh,
     whole_first,
+    whole_of,
 )
 
 KINDS = ("anchored", "mixture")
@@ -160,18 +163,23 @@ def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, kn
     the public read, and a read composing it (`attention_residuals.anchored_departure`) take them first."""
     if kind not in KINDS:
         raise ValueError(f"a read is one of {KINDS}, not {kind!r}")
-    if (kind == "anchored") != (bias is not None and bias.ndim == 3):
+    if (kind == "anchored") != (bias is not None and whole_of(bias).ndim == 3):
         raise ValueError("an anchored read takes a bias a row a source `[r, n, D]`, a mixture none")
     values = tuple(values)
     if shifted and not isinstance(values[-1], Partial):
         raise ValueError("a read hands on a shifted stream of its partial source alone: its last source is "
                          "a Partial")
-    operands = (values, jnp.asarray(at), queries, jnp.asarray(starts),
-                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
+    operands = (values, jnp.asarray(at), queries, jnp.asarray(starts), *map(_table, (bias, known, valid)))
     walked = walks(values, interpret)
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
-    return rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
+    return (rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked
+            else read(*whole_of(operands)))
+
+
+def _table(table):
+    """A read's table operand: None, a table held as copies (`sharding.Replicas`) as it is, an array."""
+    return table if table is None or isinstance(table, Replicas) else jnp.asarray(table)
 
 
 mixed_sources = whole_first(whole_mixed_sources)
@@ -191,13 +199,12 @@ def whole_adapter_inputs(values, at, queries, *, starts, bias=None, known=None, 
     kind = "mixture" if bias is None else "anchored"
     operands = (tuple(values), jnp.asarray(at),
                 None if fixed_scores is None else jnp.asarray(fixed_scores),
-                queries, jnp.asarray(starts),
-                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
+                queries, jnp.asarray(starts), *map(_table, (bias, known, valid)))
     mapped = walks(values, interpret) or any(explicit_spec(leaf) is not None for leaf in _rowed(values))
     read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype))
     # Its shares a value a row a source, its normalized stream a row's features.
     shares, normed = (rows_per_shard(read, operands, axes, (False, True), rowed=1) if mapped
-                      else read(*operands))
+                      else read(*whole_of(operands)))
     return shares, normed
 
 
@@ -593,7 +600,9 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and the rowed operands
     placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or
     gathered), the row weights as those rows where they hold a row's own and whole along a unit axis, each
-    table whole on every shard (its gradient summed over the shards, the map's transpose). Its outputs placed
+    table whole on every shard (its gradient summed over the shards, the map's transpose), a table held as one
+    copy a device (`sharding.Replicas`, a loop's read's) each device's own, its gradient left in that copy
+    (`replica_operand`, row 19614). Its outputs placed
     back by the role `featured` states each: a row's features (`[..., D]`) as the sources were given, else a
     value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
     by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes. Its
@@ -604,7 +613,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
         if not automatic_axes():
-            return read(*operands)
+            return read(*whole_of(operands))
         given = explicit_spec(leaf)
         placed, lead, _ = whole_rows(leaf, axes, 1)
         first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
@@ -613,7 +622,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
             entry if extent == placed.shape[axis] else None
             for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
         rows_of = place(*lead, None)
-        tables = len(operands) - 2 - rowed
+        tables = [replica_operand(table) for table in operands[2 + rowed:]]
         rowed_ops = operands[2:2 + rowed]
         if given is not None and rowed:
             target_sharding = jax.sharding.NamedSharding(given.mesh, rows_of)
@@ -621,9 +630,14 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
                 op if (op is None or (spec := explicit_spec(op)) is None or spec.spec == rows_of)
                 else jax.sharding.reshard(op, target_sharding)
                 for op in rowed_ops)
-        mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
+        def own(*held):
+            # Each table of copies its device's own copy, every other operand as the map hands it.
+            return read(*held[:2 + rowed], *(local(table) for (_, _, local), table
+                                             in zip(tables, held[2 + rowed:], strict=True)))
+
+        mapped = manual_map(own, (rows_of, weighed, *(rows_of,) * rowed, *(specs for _, specs, _ in tables)),
                             (rows_of,) * len(featured))((first, *sources[1:]), operands[1], *rowed_ops,
-                                                        *operands[2 + rowed:])
+                                                        *(taken for taken, _, _ in tables))
         if given is None:
             return mapped
         valued = jax.sharding.NamedSharding(given.mesh, place(*spec_partitions(given.spec)[:-1], None))

@@ -63,7 +63,16 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum
-from .sharding import constrained, declared, residual_axes, whole_first
+from .sharding import (
+    REPLICAS,
+    Replicas,
+    constrained,
+    declared,
+    over_replicas,
+    residual_axes,
+    whole_first,
+    whole_of,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -353,17 +362,29 @@ class DepthAttention(nn.Module):
         two projections of `adapter_rank`."""
         return num_sources + 2 * self.rows * self.adapter_rank
 
-    def read_parameters(self, keys: jax.Array | None = None) -> ReadTables:
+    def read_parameters(self, keys: jax.Array | Replicas | None = None) -> ReadTables:
         """An anchored site's tables, beside the loop's `keys` of its sources where it reads them
         (`identity_keys`). Keep these small tables whole before contracting with row-sharded token weights.
-        Splitting the width over the same axes would exchange a vector at every token."""
-        adapters = (self.adapter_a, self.adapter_b) if self.adapter_rank else (None, None)
-        identities = jnp.stack(self.identities) if self.identity_keys else None
+        Splitting the width over the same axes would exchange a vector at every token. Where the loop's
+        passes hold its parameters as copies (`sharding.REPLICAS`), each table is held so (`Replicas`),
+        a map's read taking its device's own copy (row 19614)."""
+        def held(name: str, value: jax.Array) -> jax.Array | Replicas:
+            whole = constrained(value, jax.sharding.PartitionSpec())
+            return (Replicas(self.get_variable(REPLICAS, name), whole) if self.has_variable(REPLICAS, name)
+                    else whole)
+
+        def stacked(prefix: str, values) -> jax.Array | Replicas:
+            return over_replicas(lambda *each: jnp.stack(each),
+                                 *(held(f'{prefix}_{row}', value) for row, value in enumerate(values)))
+
+        adapters = ((held('adapter_a', self.adapter_a), held('adapter_b', self.adapter_b))
+                    if self.adapter_rank else (None, None))
+        identities = stacked('identity_query', self.identities) if self.identity_keys else None
         if (identities is None) != (keys is None):
             raise ValueError("a site with identity queries reads the loop's keys of its sources, and one "
                              "without reads none")
-        tables = ReadTables(jnp.stack(self.queries), self.bias, *adapters, identities, keys)
-        return jax.tree.map(lambda table: constrained(table, jax.sharding.PartitionSpec()), tables)
+        bias = None if self.bias is None else held('bias', self.bias)
+        return ReadTables(stacked('query', self.queries), bias, *adapters, identities, keys)
 
     def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
@@ -948,9 +969,10 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
                                             rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
+        # XLA's arithmetic, no map: the tables whole (`sharding.whole_of`).
         formed = tuple(_formed(value) for value in values)
-        departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
-                                      valid=valid, fixed_scores=fixed_scores)
+        departure = _formed_departure(formed, starts, at, whole_of(tables), norm_eps=norm_eps,
+                                      scaled=scaled, valid=valid, fixed_scores=fixed_scores)
         if state is None:
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
@@ -1121,6 +1143,8 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 
     if not fixed or tables.adapter_a is None or tables.adapter_b is None:
         return None
+    # Its tables whole (`sharding.whole_of`): a precompute over every site's layer stack, no read's map.
+    tables = whole_of(tables)
     leaf = _leaf(fixed[0])
     wide = at_least_fp32(leaf.dtype)
     at_w = jnp.asarray(weights, wide)
@@ -1224,4 +1248,6 @@ def _known(tables: ReadTables, wide) -> jax.Array | None:
     if tables.identities is None:
         return None
     assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
-    return jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    return over_replicas(lambda identities, keys: jnp.einsum('rd,nd->rn', identities.astype(wide),
+                                                             keys.astype(wide)),
+                         tables.identities, tables.keys)
