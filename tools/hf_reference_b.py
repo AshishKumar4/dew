@@ -80,10 +80,7 @@ What lands in tests/fixtures/hf:
   branch beside every layer's dense MLP under Gemma4TextRouter, global
   layers reading their values off the keys with fewer key/value heads and
   a wider head, and the per-layer output scalar.
-- gpt-oss-20b/, deepseek-v2-lite/, deepseek-v4-flash/, kimi-k2/, kimi-k25/,
-  glm-4.5-air/, glm-5/, glm-5.3/, llama-4-scout/, gemma4-26b-a4b/: released
-  configs only. Llama-4-Scout and gemma-4-26B-A4B are gated, so their
-  configs come from mirrors and drop the mirror's own marker key.
+- gpt-oss-20b/ and kimi-k25/: released configs only.
 
 What lands in tests/fixtures/llama4, the block-level references the
 primitive tests read before the family loads:
@@ -1111,7 +1108,6 @@ def write_qwen3_next() -> None:
     qwen3_next = tiny_qwen3_next()
     write_tiny("qwen3-next-tiny", qwen3_next)
     write_qwen3_next_mtp("qwen3-next-tiny", qwen3_next, "Qwen/Qwen3-Next-80B-A3B-Instruct")
-    write_released_config("qwen3-next-80b-a3b", "Qwen/Qwen3-Next-80B-A3B-Instruct")
 
 
 def write_glm5_next() -> None:
@@ -1119,7 +1115,6 @@ def write_glm5_next() -> None:
     write_tiny("glm5-next-tiny", glm5_next, seed=GLM5_NEXT_SEED)
     write_glm5_next_mtp("glm5-next-tiny", glm5_next, glm5_next_mtp(glm5_next_tiny_config()))
     write_glm5_next_config("glm5-next-tiny", "zai-org/GLM-5.3-Flash")
-    write_released_config("glm-5.3-flash", "zai-org/GLM-5.3-Flash")
 
 
 def write_glm_moe_dsa() -> None:
@@ -1139,8 +1134,6 @@ def write_deepseek_v4() -> None:
 def write_llama4() -> None:
     write_tiny("llama4-tiny", tiny_llama4())
     write_llama4_blocks(FIXTURES.parent / "llama4")
-    write_released_config("llama-4-scout", "unsloth/Llama-4-Scout-17B-16E")
-    write_released_config("gemma4-26b-a4b", "unsloth/gemma-4-26B-A4B-it")
 
 
 def write_gemma4_moe() -> None:
@@ -1159,14 +1152,7 @@ def write_kimi_k2() -> None:
 
 def write_released_configs() -> None:
     write_released_config("gpt-oss-20b", "openai/gpt-oss-20b")
-    write_released_config("deepseek-v2-lite", "deepseek-ai/DeepSeek-V2-Lite")
-    write_released_config("kimi-k2", "moonshotai/Kimi-K2-Instruct")
     write_released_config("kimi-k25", "moonshotai/Kimi-K2.5")
-    write_released_config("glm-4.5-air", "zai-org/GLM-4.5-Air")
-    write_released_config("glm-5", "zai-org/GLM-5")
-    write_released_config("glm-5.3", "zai-org/GLM-5.3")
-    write_released_config("deepseek-v4-flash", "deepseek-ai/DeepSeek-V4-Flash")
-    write_released_config("gemma-3n-e2b", "unsloth/gemma-3n-E2B")
 
 
 WRITERS = {
