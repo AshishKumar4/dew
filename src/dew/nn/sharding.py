@@ -675,7 +675,7 @@ def whole_tables(tree: jax.Array | Replicas) -> jax.Array: ...
 def whole_tables[T](tree: T) -> T: ...
 
 
-def whole_tables(tree):
+def whole_tables[T](tree: T | jax.Array | Replicas) -> T | jax.Array:
     """`tree` with each table held as copies (`Replicas`) its whole table: what a read outside a map takes."""
     return jax.tree.map(lambda leaf: leaf.whole if _replicas(leaf) else leaf, tree, is_leaf=_replicas)
 
@@ -693,7 +693,9 @@ def replica_operand(operand: jax.Array | Replicas
 def replica_operand[T](operand: T) -> tuple[T, SpecTree, Callable[[T], T]]: ...
 
 
-def replica_operand(operand: object) -> tuple[object, SpecTree, Callable[..., object]]:
+def replica_operand[T](
+        operand: T | jax.Array | Replicas,
+) -> tuple[T | jax.Array, SpecTree, Callable[[T], T] | Callable[[jax.Array], jax.Array]]:
     """A map's operand `operand` as the map takes it (`manual_map` over every automatic axis): each table
     held as copies (`Replicas`) its stack, split over those axes, every other leaf whole; its specs; and
     what the map's body reads of its shard of it, each device's own copy (its stack's one row there)."""
