@@ -1,7 +1,7 @@
 name: Keep the test shards' compiled programs
 
 # A train's test shards (train-gha.yml) only read the caches of compiled programs: an unlanded or red commit writes none.
-# The commit a train tested is main's next tip as it is, so this push finds the shards run whose receipt names it and
+# The commit a train tested is main's next tip as it is, so this push finds the shards run whose archives name it and
 # joins the programs its shards left to their CPU classes' caches (tools/armada/compiled.py).
 on:
   push:
@@ -68,7 +68,7 @@ jobs:
         with:
           run-id: ${{ needs.find.outputs.run }}
           github-token: ${{ github.token }}
-          pattern: compiled-${{ matrix.class }}-*
+          pattern: compiled-${{ matrix.class }}-${{ github.sha }}-*
           path: ${{ runner.temp }}/left
       - name: Join them to the class's programs
         shell: bash

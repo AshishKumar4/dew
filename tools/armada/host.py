@@ -2,6 +2,7 @@
 bundles key it: a tool, not Dew's library, which keys nothing by its host."""
 
 import functools
+import hashlib
 import importlib.util
 import os
 import platform
@@ -13,6 +14,8 @@ _X86 = ("vendor_id", "cpu family", "model")
 _ARM = ("CPU implementer", "CPU architecture", "CPU part")
 CPUINFO = Path("/proc/cpuinfo")
 """Linux's description of the host's processors."""
+_FLOATS = re.compile("sse|avx|amx|fma|f16c")
+"""The x86 instruction sets floats are computed with, among `CPUINFO`'s flags."""
 
 
 @functools.cache
@@ -76,6 +79,28 @@ def state() -> str:
     return "\n".join([*lines, "--- ps", processes])
 
 
+def described(cpuinfo: str | None) -> dict[str, str]:
+    """The first processor `cpuinfo` (/proc/cpuinfo's text, the host's own by default) describes."""
+    if cpuinfo is None:
+        cpuinfo = CPUINFO.read_text() if CPUINFO.is_file() else ""
+    fields: dict[str, str] = {}
+    for line in cpuinfo.splitlines():
+        key, _, value = line.partition(":")
+        fields.setdefault(key.strip(), value.strip())
+    return fields
+
+
+def arithmetic(cpuinfo: str | None = None) -> str:
+    """What one commit's float results depend on here: this host's `cpu_class` and a digest of the
+    instruction sets its kernel offers for floats (on Arm all it lists). A virtual machine may mask some of
+    its model's, and XLA:CPU then tunes the same program for another CPU: of GitHub's runners of
+    AuthenticAMD-25-17, one computed other digits than the rest."""
+    fields = described(cpuinfo)
+    offered = [name for name in fields.get("flags", "").split() if _FLOATS.search(name)]
+    sets = " ".join(sorted({*offered, *fields.get("Features", "").split()}))
+    return f"{cpu_class(cpuinfo)}-{hashlib.sha256(sets.encode()).hexdigest()[:8]}"
+
+
 def cpu_class(cpuinfo: str | None = None) -> str:
     """This host's CPU microarchitecture: on x86 its vendor, family and model (`AuthenticAMD-25-17`),
     on Arm its implementer, architecture and part, read from `cpuinfo` (/proc/cpuinfo's text, the
@@ -83,12 +108,7 @@ def cpu_class(cpuinfo: str | None = None) -> str:
     for the features of the host that compiles it, so a program compiled on one class need not link
     or run on another; and hardware estimate instructions (vrsqrtps) differ between classes, so
     float32 results, and thus numerical verdicts, belong to the class that produced them."""
-    if cpuinfo is None:
-        cpuinfo = CPUINFO.read_text() if CPUINFO.is_file() else ""
-    fields: dict[str, str] = {}
-    for line in cpuinfo.splitlines():
-        key, _, value = line.partition(":")
-        fields.setdefault(key.strip(), value.strip())
+    fields = described(cpuinfo)
     if "vendor_id" in fields:
         return "-".join(fields.get(key, "unknown") for key in _X86)
     if "CPU implementer" in fields:
