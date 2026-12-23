@@ -1395,7 +1395,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         rungs = [start, *self.recomputing(start, start.narrow, start.ns_group)]
         offers = []
         for at, rung in enumerate(rungs):
-            if (policy := keeping.stated(rung.modules)) is None:
+            if (policy := keeping.stated(rung.trained)) is None:
                 continue
             held = sum(size for name, (size, _) in named.items()
                        if not policy.drops(policy.scope, (name,)))
@@ -1412,7 +1412,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Try the cold trace forecast or the saved start, then use each miss's buffer assignment.
         A failed forecast leaves the original ladder intact."""
         start = self.rung_now()
-        stated = keeping.stated(start.modules)
+        stated = keeping.stated(start.trained)
         if cold and not self.remat_set and not self.loop_gathered and stated is not None:
             picked = self.prospective(start, candidates)
             if picked is not None:
@@ -1519,7 +1519,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if rung in self.asked:
                 continue
             split = ask(rung, "the step does not fit the devices; compiling it again recomputing more at %s")
-            said = keeping.stated(rung.modules)
+            said = keeping.stated(rung.trained)
             if split is None and rung == read and missed is not None and said is not None:
                 self.moved(named[-1], None, missed[1].frees(said.drops), missed[0])
             if split is None:
@@ -1577,9 +1577,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.at(fit)
         at = next((at for at, place in enumerate(places) if place.modules == keeping.unkept(fit.modules)), 0)
         heavier = [] if coarse is None else places[at + 1:]
-        dropped = keeping.recurrent_drops(fit.modules)
+        dropped = keeping.recurrent_drops(fit.trained)
         lighter = [place for place in places[:at] if finer and dropped
-                   and (kept := keeping.recurrent_drops(place.modules)) is not None and kept < dropped]
+                   and (kept := keeping.recurrent_drops(place.trained)) is not None and kept < dropped]
         if not heavier and not lighter:
             return split
         target = device_target(device)
@@ -2254,7 +2254,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         _log.info("the start's schedule reads as %s the place recomputing %s, its head's tile %s, %s narrow "
                   "copies, at %d microbatches: %s", "nearest fitting" if closest else "fitting",
-                  keeping.stated(jump.modules), jump.tile, "with" if jump.narrow else "without",
+                  keeping.stated(jump.trained), jump.tile, "with" if jump.narrow else "without",
                   candidates[index], json.dumps(self.jump, sort_keys=True))
         # The closest place as the ladder holds it at each other options setting, unasked: XLA's default
         # effort first (its options but the effort), then XLA's defaults.
@@ -2334,7 +2334,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                      ) -> tuple[list[Rung], Rung | None]:
         """Start with the lightest remat whose named drops cover the measured deficit on every rank.
         Use the original order if any rank lacks evidence. A miss still leaves lighter rungs available."""
-        stated = [keeping.stated(rung.modules) for rung in rungs]
+        stated = [keeping.stated(rung.trained) for rung in rungs]
         dropped = ([] if missed is None or None in stated
                    else [missed[1].frees(said.drops) for said in stated if said is not None])
         local = next((at for at, freed in enumerate(dropped) if missed is not None and freed >= missed[0]),

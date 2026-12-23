@@ -32,7 +32,8 @@ class Rung:
     once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one its ladder
     names (`FitSearch.gathered_beside`, `FitSearch.jumped`); and whether its own options compile at XLA's
     effort (`pipelined`, `memory.EFFORT`), which a step over several GPUs reads first and without it next, at
-    each place before XLA's defaults (`FitSearch.own_defaults`)."""
+    each place before XLA's defaults (`FitSearch.own_defaults`); and which of its modules no backward reads
+    (`frozen`, a teacher's)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
@@ -42,6 +43,17 @@ class Rung:
     gathered: bool = False
     loop_gathered: bool = False
     pipelined: bool = True
+    frozen: frozenset[int] = frozenset()
+    """The places among `modules` of those whose parameters the step moves not (`ProgramModule.trained`: a
+    frozen teacher's or reference's), whose forward keeps no residual for a backward, so their remat says
+    nothing of what the step holds (`trained`)."""
+
+    @property
+    def trained(self) -> tuple[nn.Module, ...]:
+        """Its modules a backward reads (`frozen`'s others): those whose remat statement prices its places
+        (`keeping.stated`; row 19703: a distillation's frozen teacher, stating none, left every place
+        unpriced beside the student's rung)."""
+        return tuple(module for at, module in enumerate(self.modules) if at not in self.frozen)
 
     @staticmethod
     def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
@@ -49,9 +61,10 @@ class Rung:
         """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining its
         Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or not,
         reading its looped block gathered or not, and its options at XLA's effort or not."""
-        return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
+        entries = objective.program_key()
+        return Rung(tuple(entry.module for entry in entries), head_tile_of(objective),
                     head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered,
-                    pipelined)
+                    pipelined, frozenset(at for at, entry in enumerate(entries) if not entry.trained))
 
     @property
     def options(self) -> tuple[bool, bool]:
@@ -100,7 +113,7 @@ def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[
     none (`COPIES_SCOPE`; the copies themselves are arguments, `priced`'s bank). None where `rung` changes
     what no buffer's name tells: a remat no statement names, another tile or fusion of a tiled head, XLA's
     other options or another stacks' group."""
-    said = None if rung.modules == start.modules else keeping.stated(rung.modules)
+    said = None if rung.modules == start.modules else keeping.stated(rung.trained)
     tiles = start.tile is None and rung.tile is not None
     if ((said is None and rung.modules != start.modules) or rung.options != start.options
             or rung.ns_group != start.ns_group or (rung.narrow and not start.narrow)
@@ -145,7 +158,7 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
     if kept is None:
         return None
     keeps, recomputed = kept
-    said = keeping.stated(rung.modules)
+    said = keeping.stated(rung.trained)
     # Each value once, however many recomputed buffers its maker reads: made where its forward last reads the
     # first of them, held as long as that buffer was.
     made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
