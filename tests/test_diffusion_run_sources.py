@@ -18,7 +18,7 @@ import numpy as np
 import optax
 import pytest
 from diffusion_stubs import PROMPTS, batch_for
-from diffusion_support import images_of
+from diffusion_support import assert_rebuilds_without_weights, images_of, pipeline_run, precision, value
 from interop_support import extract_fixture, tiny_pipeline
 from model_support import attending
 
@@ -52,12 +52,6 @@ def pipelines(tmp_path_factory):
     (root / "sd").mkdir()
     tiny_pipeline(root / "unet", "sd").rename(root / "sd" / "pipeline")
     return root
-
-
-def precision() -> ModelConfig:
-    """The default model record at float32 on the XLA kernel."""
-    model = DiffusionRunConfig().model
-    return model.with_fields(dtype="float32")
 
 
 @attending("xla")
@@ -111,17 +105,6 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, t
     assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
 
 
-def value(objective, params, batch) -> float:
-    """The objective's loss on `batch` at a fixed key, one compiled program as a run's step compiles it:
-    run op by op, a pipeline's loss compiled each of its thousand operations apart (row 3984). Two
-    objectives that trace one program score alike, bit for bit."""
-    def scored(tree, rows):
-        step = Step(jnp.asarray(0), jax.random.PRNGKey(5), None)
-        loss, _ = objective.loss(tree, rows, step)
-        return loss.total / loss.mass
-    return float(objective.program("source verification loss", scored)(params, batch))
-
-
 @attending("xla")
 @pytest.mark.parametrize("family", ["sd3", "qwen_image"])
 def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
@@ -136,13 +119,7 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     save writes nothing."""
     directory = pipelines / family / "pipeline"
     size = 16 if family != "qwen_image" else 32
-    config = DiffusionRunConfig(pretrained=str(directory), preset=None, model=precision(),
-                                data=images_of("tfds://oxford_flowers102", size),
-                                    val_metrics=(),
-                                objective=ObjectiveConfig(
-                                    functools.partial(DiffusionObjective, solver=Euler(),
-                                                      guidance=None, steps=2, unconditional_prob=0.0,
-                                                      ema_decay=None)))
+    config = pipeline_run(directory, size)
     objective = config.build()
     assert set(objective.inputs.conditions) == {"conditioning"}
     batch = batch_for(objective, size)
@@ -154,10 +131,7 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     trained = value(objective, state.variables, batch)
     assert trained < before
 
-    metadata = tmp_path / "metadata"
-    shutil.copytree(directory, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
-    rebuilt = dataclasses.replace(config, pretrained=str(metadata)).build(variables=state.variables)
-    assert value(rebuilt, state.variables, batch) == trained
+    assert_rebuilds_without_weights(config, size, state.variables, batch, trained, tmp_path)
 
     # The saved tree rebound over the published pipeline writes its trained
     # weights back by the layouts the source's headers give, and the tensors
@@ -165,16 +139,10 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
     from dew.interop.pretrained import load_diffusion_source
     from dew.interop.safetensors_io import read_weights
 
-    def rebound(source: Path):
-        return load_diffusion_source(str(source), dtype="float32", size=(size, size),
-                                     variables=state.variables)
-
-    with pytest.raises(ValueError):
-        rebound(metadata).save(tmp_path / "refused")
-    assert not (tmp_path / "refused").exists()
     published = load_diffusion_source(str(directory), dtype="float32",
                                       size=(size, size))
-    pipeline = rebound(directory)
+    pipeline = load_diffusion_source(str(directory), dtype="float32", size=(size, size),
+                                     variables=state.variables)
     assert sorted(pipeline.weight_layouts, key=lambda layout: layout.name) == sorted(
         published.weight_layouts, key=lambda layout: layout.name)
     pipeline.save(tmp_path / "export")

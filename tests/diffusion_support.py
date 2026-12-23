@@ -2,14 +2,18 @@
 and its batch, a student stepped once and saved as a run, and a trainer's update held to its
 objective's gradient by check 1 (`moved_weights`, `applied`, `objective_gradient`)."""
 
+import dataclasses
 import functools
+import shutil
 from collections.abc import Mapping
+from pathlib import Path
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 from flax import linen as nn
 from model_support import moved
 from recorded_inputs import normals
@@ -303,6 +307,56 @@ def source_objective(source):
     return loaded, DiffusionObjective(loaded.model, loaded.process, loaded.inputs,
                                       autoencoder=loaded.autoencoder, variables=loaded.variables,
                                       unconditional_prob=0.0, ema_decay=None, steps=2)
+
+
+def precision():
+    """The default model record at float32 on the XLA kernel."""
+    from dew.config.diffusion import DiffusionRunConfig
+
+    return DiffusionRunConfig().model.with_fields(dtype="float32")
+
+
+def pipeline_run(directory: Path, size: int):
+    """A run that fine-tunes the pipeline published at `directory` on squares of `size`: its own transformer
+    under its own text conditioning, two steps, nothing dropped or averaged."""
+    from dew.config import ObjectiveConfig
+    from dew.config.diffusion import DiffusionRunConfig
+    from dew.objectives.diffusion import DiffusionObjective
+    from dew.sampling import Euler
+
+    return DiffusionRunConfig(
+        pretrained=str(directory), preset=None, model=precision(), val_metrics=(),
+        data=images_of("tfds://oxford_flowers102", size),
+        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None,
+                                                    steps=2, unconditional_prob=0.0, ema_decay=None)))
+
+
+def value(objective, params, batch) -> float:
+    """The objective's loss on `batch` at a fixed key, one compiled program as a run's step compiles it:
+    run op by op, a pipeline's loss compiled each of its thousand operations apart (row 3984). Two
+    objectives that trace one program score alike, bit for bit."""
+    from dew.objectives import Step
+
+    def scored(tree, rows):
+        loss, _ = objective.loss(tree, rows, Step(jnp.asarray(0), jax.random.PRNGKey(5), None))
+        return loss.total / loss.mass
+    return float(objective.program("source verification loss", scored)(params, batch))
+
+
+def assert_rebuilds_without_weights(run, size: int, variables, batch, scored: float, directory: Path) -> None:
+    """`run` (`pipeline_run`) rebuilds over `variables` from its pipeline's metadata alone, a copy with every
+    weight file deleted: the rebuilt objective scores `batch` at `scored`, exactly; and the pipeline bound to
+    them over that copy, which has no weight headers to export through, refuses its save, nothing written."""
+    from dew.interop.pretrained import load_diffusion_source
+
+    metadata, refused = directory / "metadata", directory / "refused"
+    shutil.copytree(run.pretrained, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
+    rebuilt = dataclasses.replace(run, pretrained=str(metadata)).build(variables=variables)
+    assert value(rebuilt, variables, batch) == scored
+    with pytest.raises(ValueError):
+        load_diffusion_source(str(metadata), dtype="float32", size=(size, size),
+                              variables=variables).save(refused)
+    assert not refused.exists()
 
 
 def trained_step(objective, batch, checkpoints=None):
