@@ -592,8 +592,8 @@ class Assignment:
         fusion's root to the parameter it binds and on to the fusion's operand, to the first maker stating
         an op name, its names beside it (dataflow, never a guess: row 19633's peak held 91 buffers of 2.02 GiB
         no name read). "" and none where the walk reaches an op making a value of its own unnamed."""
-        value, at = instruction, tuple(index)
-        seen: set[tuple[int, tuple[int, ...]]] = set()
+        at: tuple[int, ...] = tuple(index)
+        value, seen = instruction, set()
         while (value.id, at) not in seen:
             seen.add((value.id, at))
             if value.metadata.op_name:
@@ -601,14 +601,14 @@ class Assignment:
             moved = self.moved_from(value, at)
             if moved is None:
                 return "", ()
-            value, at = moved
+            value, at = self.instructions[moved[0]], moved[1]
         return "", ()
 
-    def moved_from(self, value, at: tuple[int, ...]) -> tuple[Any, tuple[int, ...]] | None:
-        """The value `value`'s output at `at` holds as it is, moved or laid out anew (`_VIEWS`, an async
-        copy, a tuple's element, a fusion's root over its parameters), with its index there; None where
-        `value` computes a value of its own."""
-        operands = [self.instructions[each] for each in value.operand_ids]
+    def moved_from(self, value, at: tuple[int, ...]) -> tuple[int, tuple[int, ...]] | None:
+        """The id of the instruction whose value `value`'s output at `at` holds as it is, moved or laid out
+        anew (`_VIEWS`, an async copy, a tuple's element, a fusion's root over its parameters), with its
+        index there; None where `value` computes a value of its own."""
+        operands = value.operand_ids
         if value.opcode in _VIEWS and not at:
             return operands[0], ()
         # An async copy's start holds its operand and its copy, its done the copy (`copy-start`, `copy-done`).
@@ -621,9 +621,9 @@ class Assignment:
         if value.opcode == "tuple" and at:
             return operands[at[0]], at[1:]
         if value.opcode == "parameter" and (fusion := self.fused_by(value)) is not None:
-            return self.instructions[fusion.operand_ids[value.parameter_number]], at
+            return fusion.operand_ids[value.parameter_number], at
         if value.opcode == "fusion":
-            return self.instructions[self.computations[value.called_computation_ids[0]].root_id], at
+            return self.computations[value.called_computation_ids[0]].root_id, at
         return None
 
     def fused_by(self, parameter):
@@ -651,7 +651,7 @@ class Assignment:
             return None
         buffer = self.buffers[buffer_id]
         instruction = self.instructions[buffer.defined_at.instruction_id]
-        index = tuple(buffer.defined_at.shape_index)
+        index: tuple[int, ...] = tuple(buffer.defined_at.shape_index)
         shape, dims = instruction.shape, self.descended.get(instruction.id)
         for position in index:
             shape = shape.tuple_shapes[position]
