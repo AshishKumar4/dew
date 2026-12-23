@@ -51,35 +51,7 @@ from dew.parity import (
 from dew.parity_stages import staged_units
 
 __all__ = ["merge_shards", "provenance", "record_case", "record_distances", "record_logits",
-           "record_reference", "record_shard", "record_truths", "save", "with_pilots"]
-
-
-def record_reference(label: str, draw, evaluate, *, package: str, repo: str, tool: str, out: Path,
-                     description: str | None = None, argv: list[str] | None = None, **constants) -> Path:
-    """A parity tool's whole command line: `label`'s recording over its seeds (`record_case`), the release
-    of `package` (`repo`'s) pinned (`reference_releases.require`) and run on one CPU thread, saved to
-    `out` or the `--out` given, with `constants` beside it and the provenance `tool` reproduces it by
-    (`save`). Returns the file written."""
-    import argparse
-    import importlib
-
-    import torch
-    from reference_releases import require
-
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--out", type=Path, default=out)
-    out = parser.parse_args(argv).out
-    require(package)
-    torch.set_num_threads(1)
-    version = importlib.import_module(package).__version__
-    recorded = record_case(label, draw, evaluate)
-    written = save(out, {**recorded, **{name: np.asarray(value) for name, value in constants.items()},
-                         "provenance": provenance(package, version, "cpu", f"python {tool}",
-                                                  torch=torch.__version__)},
-                   reference=f"{repo} {version}", license="Apache-2.0")
-    print(f"{written}: {int(recorded[f'{label}.seeds'])} seeds, {package} {version}, "
-          f"torch {torch.__version__}")
-    return written
+           "record_shard", "record_truths", "save", "with_pilots"]
 
 
 class _Kept:

@@ -58,6 +58,7 @@ from dew.config.trainer import (
     SourceOptionsKeywords,
     TrainerConfig as TrainerConfig,
     _artifact_name,
+    cadence,
     local_records,
 )
 from dew.data import records
@@ -184,9 +185,9 @@ class Suite:
     every: int | str | AtSteps | None = None
 
     def __post_init__(self):
-        # A step list held as its clocked record (`AtSteps`), as `TrainerConfig` holds one (row 19499).
-        if isinstance(self.every, str) and (listed := parse_step_list(self.every)) is not None:
-            object.__setattr__(self, "every", listed)
+        # Read as `trainer.eval_every` is (`cadence`): a step list held as its clocked record (`AtSteps`, row
+        # 19499), any string no validation cadence spells refused (row 19678: `update:2,4` ran on the passes).
+        object.__setattr__(self, "every", cadence(self.every, "a suite's every", "eval"))
         # A record carries every sequence as a JSON list; the field is a tuple of metrics' configs.
         if self.metrics is not None:
             object.__setattr__(self, "metrics", tuple(self.metrics))

@@ -619,11 +619,14 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def admit_device(self, batch: Batch) -> jax.Array | None:
         """The post-`DeviceStep` verdict on the batch's values (`Objective.admit_device`), whose host
         admission the step's `DeviceStep`s pass by (`compiler.admit_batch`): the student's, and where the
-        batch carries the teacher's own view (`teacher_view`) the teacher's of it and each student
-        position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
+        batch carries the teacher's own view (`teacher_view`) the teacher's of it, its ids within the
+        teacher's table (`InputSpec.within`, row 19675: a prefix only the teacher reads went unchecked), and
+        each student position's pairing with it, as `admit` checks them (`_misaligned`, row 19426)."""
         verdicts = [self.student.admit_device(batch)]
         if (view := teacher_view(batch)) is not None:
-            verdicts += [self.teacher.admit_device(view), ~jnp.any(_misaligned(batch, view)[1])]
+            inputs = self.teacher.inputs
+            verdicts += [self.teacher.admit_device(view), None if inputs is None else inputs.within(view),
+                         ~jnp.any(_misaligned(batch, view)[1])]
         held = [verdict for verdict in verdicts if verdict is not None]
         return functools.reduce(jnp.logical_and, held) if held else None
 
