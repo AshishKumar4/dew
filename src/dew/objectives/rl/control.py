@@ -342,6 +342,8 @@ class ControlRollout:
     _order: np.ndarray | None = field(default=None, init=False, repr=False)
     _ended: float = field(default=float("nan"), init=False, repr=False)
     _served: int | None = field(default=None, init=False, repr=False)
+    _collections: int = field(default=0, init=False, repr=False)
+    """The collections the rollout has made, each a start or a stepping of its environments (`rewinder`)."""
     """The minibatches of the collection served; None before a call that set it: a run's first, or the
     first of a run resumed from a checkpoint written before the rollout counted them, which reads it off
     the updates as that run did."""
@@ -373,16 +375,19 @@ class ControlRollout:
         environments mid episode, the collection it serves, their order, its mean ended return and how many it
         served, none of which a later call donates or changes in place; a begun `Simulator`'s environments
         with them (`dew.rl.simulator.Rewindable`), so each observation it carries meets the simulator's state
-        it came from, and over one that cannot be put back, its episodes started afresh with the carry's."""
-        kept, env = self._kept(), self.env
+        it came from, and over one that cannot be put back, its episodes started afresh with the carry's; a
+        simulator no collection stepped since is left as it stands."""
+        kept, env, collections = self._kept(), self.env, self._collections
         begun = isinstance(env, Simulator) and self._carry is not None
         simulated = rewinder_of(env) if isinstance(env, Simulator) and begun else None
 
         def rewound() -> None:
+            # The simulator stands where the carry does unless a collection since stepped it.
+            stepped = begun and self._collections != collections
             kept()
-            if simulated is not None:
+            if stepped and simulated is not None:
                 simulated()
-            elif begun:
+            elif stepped:
                 self._carry, self._returns = None, None
         return rewound
 
@@ -507,8 +512,10 @@ class ControlRollout:
         carry, returns = self._carry, self._returns
         if carry is None or returns is None:
             carry, returns = self._started(key)
+            self._collections += 1
         collected, order = self._collected, self._order
         if served >= passes or collected is None or order is None:
+            self._collections += 1
             carry, returns, dev_collected, dev_ended, dev_order = self._collect(
                 state.variables, carry, returns, key)
             collected, ended_val, order = jax.device_get((dev_collected, dev_ended, dev_order))
