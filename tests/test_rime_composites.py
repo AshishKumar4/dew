@@ -1167,7 +1167,7 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     (`Kernels(grouped_matmul="rime")`, a B300 compile-only): its forward, its input gradient, which reads the
     matrix the other way (`rime.gemm`'s `b_layout`), and its kernel gradient (`rime.grouped_tgmm`'s one group)
     are each Rime's, as its planner takes them, each composite the step emits compiled to Rime's kernel."""
-    from dew.nn.kernels import gemm, generation, selection
+    from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.templates import assembled
 
     step, specs = _laid_step(384, 512, 768)
@@ -1182,15 +1182,15 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
     assert emitted == ["gemm", "gemm", "grouped_tgmm"] and len(natives) == 3, (emitted, natives)
 
-    # A primal's product Rime does not read, its matrix `[depth, width]` as it lies, still refuses the name.
+    # A primal's product of a matrix lying `[depth, width]` is Rime's too, read the other way (`b_layout`).
     def plain(x, w):
         return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
 
-    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
-          pytest.raises(selection.KernelRefused) as refused):
-        jax.jit(plain).trace(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-                               for shape in ((384, 512), (512, 768))))
-    assert refused.value.first.code == "rime", refused.value
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        lowered = jax.jit(plain).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                                         for shape in ((384, 512), (512, 768))))
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
 
 
 def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
