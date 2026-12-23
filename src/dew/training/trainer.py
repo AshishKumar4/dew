@@ -1452,8 +1452,12 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        # The committed updates an explicit step list falls past, read once at the start where one is listed.
-        run.updates = int(state.updates) if plan.listed_updates else 0
+        # The committed updates an explicit step list falls past, and the step the latest of them committed at
+        # (the microbatches a restored window holds counted back from the start), read once at the start where
+        # one is listed: a run extended past a shortened update commits its next a window past that update,
+        # not on the update clock's multiples (row 19676).
+        run.updates, run.committed = ((int(state.updates), run.current - occupied(state.window))
+                                      if plan.listed_updates else (0, 0))
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)

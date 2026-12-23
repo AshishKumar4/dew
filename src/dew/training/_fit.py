@@ -572,6 +572,9 @@ class FitRun:
     updates: int = 0
     """The run's committed updates as it last read them off its state (`committed_updates`), the clock its
     explicit step lists fall on."""
+    committed: int = 0
+    """The step the latest of `updates` committed at, as the run last read it (`committed_updates`): where
+    each update after it commits a window of microbatches on."""
     places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
     """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
     them, and the rows its batch held, by its count of steps (`placed`): what a save inside an update writes
@@ -809,12 +812,17 @@ class FitRun:
                           last: bool) -> tuple[int, int]:
         """The run's committed updates after its latest step and before it (`TrainState.updates`), the clock
         an explicit step list falls on (`AtSteps`): read off the state only where a `listed` update lies
-        past the last read and the run's steps reach where an update of `window` batches commits it, or the
-        step is the run's `last`, where a window its batches end inside commits shortened (row 19434), so the
-        loop waits on no other step."""
+        past the last read and the run's steps reach where it commits, a window of `window` batches for each
+        update past the step the last read one committed at (`committed`: a run extended past a shortened
+        update counts from it, row 19676; a window its rejected microbatches hold longer commits later, read
+        at each step until it has), or the step is the run's `last`, where a window its batches end inside
+        commits shortened (row 19434), so the loop waits on no other step."""
         before = self.updates
-        if any(before < step and (last or step * window <= self.current) for step in listed):
+        if any(before < step and (last or self.committed + (step - before) * window <= self.current)
+               for step in listed):
             self.updates = int(state.updates)
+            if self.updates > before:
+                self.committed = self.current
         return self.updates, before
 
     def committed_examples(self, interval: Interval, points: Sequence[int], state: TrainState,

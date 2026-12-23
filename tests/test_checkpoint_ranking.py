@@ -648,9 +648,16 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     from dew.data import Memory
     from dew.data.pipeline import Pipeline
 
-    count = 5 * BATCH
+    count = 13 * BATCH
     columns = {"x": np.zeros((count, 3), np.float32), "y": np.zeros((count, 2), np.float32),
                "index": np.arange(count), "validation": np.zeros(count, bool)}
-    run("short", listed=(2,), accumulation=4, steps=None, examples=count, checkpoint_every=AtSteps((2,)),
+    run("short", listed=(2,), accumulation=4, steps=None, examples=5 * BATCH, checkpoint_every=AtSteps((2,)),
         checkpoint_final=False, data=Pipeline(Memory(columns)).read("streamed").batch(BATCH))
     assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5]
+    # Extended from that save to thirteen batches, its third update commits a window past it, at batch 9,
+    # where a step list naming it saves, and its fourth at the run's end (row 19676: the update clock's gate
+    # read the third at batch 12, three windows from the run's start, and saved there).
+    streamed = Pipeline(Memory(columns)).read("streamed").batch(BATCH)
+    run("short", listed=(3,), accumulation=4, steps=None, examples=count, checkpoint_every=AtSteps((3,)),
+        checkpoint_final=False, resume="require", data=streamed)
+    assert [record.step for record in Checkpoints(str(tmp_path / "short")).kept()] == [5, 9]

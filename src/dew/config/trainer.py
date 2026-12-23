@@ -78,26 +78,48 @@ _AT_END = "100%"
 """What `PASSES` resolves to where the data counts no pass: the run's end, a share of its planned length."""
 
 
-def _cadence_argument(*, timed: bool = True, names: tuple[str, ...] = _BASE_CADENCES,
-                      step_list: bool = False):
-    """A cadence's command-line form: steps, `names` (`epoch`, `passes`, and `checkpoint` for `eval_every`
-    alone), a share of the run such as `5%`, optional `updates:a,b,...` list of committed updates or
-    `steps:a,b,...` of the run's steps (`step_list`, `AtSteps`), None, and with `timed` a duration such as
-    `30m`."""
-    def read(given):
-        value = given[0]
-        if value == 'None':
-            return None
+type CadenceKind = Literal["log", "eval", "checkpoint"]
+"""Which cadence a value states (`cadence`): the log's, validation's (a split's suite's too) or saves'."""
+
+_CADENCE_FORMS: dict[str, tuple[tuple[str, ...], bool, bool]] = {
+    "log": ((), False, False), "eval": (_EVAL_CADENCES, False, True),
+    "checkpoint": (_BASE_CADENCES, True, True)}
+"""Each cadence's names, whether it takes a duration and whether a list of updates or steps (`cadence`)."""
+
+
+def cadence(value, option: str, kind: CadenceKind) -> int | str | AtSteps | datetime.timedelta | None:
+    """A cadence of `kind` as `option` states it, the one parse of every reader of one (the command line,
+    `TrainerConfig`'s fields, a split's `Suite.every` and `TrainerConfig.interval`, row 19678): steps; a name
+    (`epoch` and `passes`, and `checkpoint` for validation); a share of the run such as 5%; for validation and
+    saves a list of committed updates or of the run's steps (`updates:a,b`, `steps:a,b`) held as its
+    clocked record (`AtSteps`, row 19499); for saves a duration such as 30m; or None. Any other string is
+    refused, where one read as a pass's end ran on another cadence than the one it named."""
+    names, timed, listed = _CADENCE_FORMS[kind]
+    if (value is None or isinstance(value, int) or (listed and isinstance(value, AtSteps))
+            or (timed and isinstance(value, datetime.timedelta))):
+        return value
+    if isinstance(value, str):
         if value in names or is_share(value):
             return value
-        if step_list and parse_step_list(value) is not None:
-            return value
-        return int(value) if value.isdecimal() or not timed else duration(value)
-    named = "|".join((*names, *(("updates:a,b", "steps:a,b") if step_list else ())))
+        if listed and (steps := parse_step_list(value)) is not None:
+            return steps
+        if value.isdecimal():
+            return int(value)
+        if timed and value[-1:] in ("s", "m", "h"):
+            return duration(value)
+    forms = ("steps", *names, *(("updates:a,b", "steps:a,b") if listed else ()), "a share such as 5%",
+             *(("a duration such as 30m",) if timed else ()))
+    raise ValueError(f"{option} is {', '.join(forms)} or None, not {value!r}")
+
+
+def _cadence_argument(kind: CadenceKind, option: str):
+    """A cadence's command-line form (`cadence`'s), None as `None`."""
+    names, timed, listed = _CADENCE_FORMS[kind]
+    named = "|".join((*names, *(("updates:a,b", "steps:a,b") if listed else ())))
     return tyro.constructors.PrimitiveConstructorSpec(
         nargs=1,
         metavar=f"STEPS|DURATION|SHARE%|{named}" if timed else f"STEPS|SHARE%|{named}",
-        instance_from_str=read,
+        instance_from_str=lambda given: None if given[0] == "None" else cadence(given[0], option, kind),
         is_instance=lambda value: value is None or isinstance(value, (int, str, datetime.timedelta, AtSteps)),
         str_from_instance=lambda value: [
             recorded_duration(value) if isinstance(value, datetime.timedelta)
@@ -256,11 +278,10 @@ class TrainerConfig:
     cooldowns: Annotated[Cooldowns, tyro.conf.subcommand("cooldowns")] | None = None
     """Branch the run into cooldowns, each scored by its validation and discarded (`Cooldowns`):
     `--trainer.cooldowns.at 20% 40% --trainer.cooldowns.length 20%`."""
-    log_every: Annotated[int | str, _cadence_argument(timed=False)] = 100
+    log_every: Annotated[int | str, _cadence_argument("log", "--trainer.log-every")] = 100
     """The steps between logs, or a share of the run such as "1%" (`eval_every`)."""
     eval_every: Annotated[
-        int | str | AtSteps | None, _cadence_argument(timed=False, names=_EVAL_CADENCES, step_list=True)
-    ] = PASSES
+        int | str | AtSteps | None, _cadence_argument("eval", "--trainer.eval-every")] = PASSES
     """The steps between validation passes.
 
     It is a number of steps, "epoch" for one pass over the data, "passes" (the default) for each pass's
@@ -271,7 +292,7 @@ class TrainerConfig:
     ValueError, since the run can find no pass's end.
     """
     checkpoint_every: Annotated[int | str | AtSteps | datetime.timedelta | None,
-                                _cadence_argument(step_list=True)] = PASSES
+                                _cadence_argument("checkpoint", "--trainer.checkpoint-every")] = PASSES
     """The steps between checkpoints, with the same choices as `eval_every` but `checkpoint`, or a duration
     such as 30m.
 
@@ -406,21 +427,9 @@ class TrainerConfig:
         if self.wandb is not None and self.wandb.publish and self.wandb.offline:
             raise ValueError("trainer.wandb.publish links the final checkpoint into W&B's registry, which an "
                              "offline W&B run cannot reach; track online to publish")
-        if isinstance(self.log_every, str) and not is_share(self.log_every):
-            raise ValueError(f"--trainer.log-every is steps or a share such as 1%, not {self.log_every!r}")
-        if (isinstance(self.eval_every, str) and self.eval_every not in _EVAL_CADENCES
-                and not is_share(self.eval_every) and parse_step_list(self.eval_every) is None):
-            raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint, updates:a,b, "
-                             f"steps:a,b or a share such as 5%, not {self.eval_every!r}")
-        if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in _BASE_CADENCES
-                and not is_share(self.checkpoint_every) and parse_step_list(self.checkpoint_every) is None):
-            object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
-        # A step list held as its clocked record (`AtSteps`), which a saved run states its clock in
-        # (row 19499).
-        for name in ("eval_every", "checkpoint_every"):
-            value = getattr(self, name)
-            if isinstance(value, str) and (listed := parse_step_list(value)) is not None:
-                object.__setattr__(self, name, listed)
+        for name, kind in (("log_every", "log"), ("eval_every", "eval"), ("checkpoint_every", "checkpoint")):
+            option = f"--trainer.{name.replace('_', '-')}"
+            object.__setattr__(self, name, cadence(getattr(self, name), option, kind))
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
             # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
             # full budget, neither paused nor stopped (row 12115).
@@ -581,12 +590,11 @@ class TrainerConfig:
         the source examples a pass holds where the run reads its epochs as passes over them
         (`Loader.epochs`, `Loader.pass_examples`); for `passes`, the same where the run counts its data's
         passes, and the run's end (`_AT_END`) where it counts none, which it logs; steps, a share of the
-        run (which `fit` resolves) or None as given."""
+        run (which `fit` resolves) or None as given; any other value refused (`cadence`)."""
+        value = cadence(value, option, "eval")
         if (value is None or isinstance(value, int | AtSteps)
                 or value == CHECKPOINT_CADENCE or is_share(value)):
             return value
-        if isinstance(value, str) and (explicit := parse_step_list(value)) is not None:
-            return explicit
         # A pass of a read with no record count, as a run of its epochs or one counting its passes reads it
         # (`dew.data.compile`'s `count_passes`).
         passed = dataset.pass_examples
