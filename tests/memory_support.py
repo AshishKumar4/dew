@@ -17,6 +17,7 @@ from dew.layout import coordinates
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.memory import Gate, InContextMemory, LinearMemory, MLPMemory, Objective, ResidualMemory
 from dew.nn.mlp import GatedMLP
+from dew.nn.precision import L2NORM_EPS
 
 WIDTH, HEADS, FEATURES, LENGTH, CHUNK, ROWS = 32, 2, 16, 12, 4, 8
 MEMORY_SEEDS = 8
@@ -199,6 +200,13 @@ def written(module: InContextMemory, *, dtype, segments=None, gradient=None, inp
         return reads @ p["o_proj"]["kernel"] if module.output else reads
 
     return run
+
+
+def unit(view):
+    """`view` over its length on its last axis, eps under the root (FLA's l2norm), in at least float32
+    and rounded once to its dtype."""
+    wide = view.astype(jnp.promote_types(view.dtype, jnp.float32))
+    return (wide / jnp.sqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + L2NORM_EPS)).astype(view.dtype)
 
 
 def drawn(module: InContextMemory):

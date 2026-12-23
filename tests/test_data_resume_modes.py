@@ -3,6 +3,7 @@ the default, reads on where the saved plan makes the same rows and starts the da
 named in the run's records, its state resuming either way; exact refuses the difference."""
 
 import dataclasses
+import json
 
 import jax.numpy as jnp
 import numpy as np
