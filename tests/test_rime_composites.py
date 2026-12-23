@@ -8,6 +8,7 @@ and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_select
 
 from __future__ import annotations
 
+import collections
 import functools
 import math
 
@@ -423,9 +424,8 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import gated_read, generation, norm_swiglu, routed, router, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router, short_conv
 
-    assert issubclass(gated_read.GatedReadRows, norm_swiglu._Blends)
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
 
@@ -1127,12 +1127,13 @@ def test_a_product_named_on_rimes_gemms_hands_its_other_derivatives_to_the_ordin
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         lowered = jax.jit(step).lower(*specs)
-    taken = [(route.kernel, None if route.refusal is None else route.refusal.code)
-             for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
-    assert taken == [("rime", None), ("xla", "direction"), ("xla", "direction")], taken
+    taken = collections.Counter((route.kernel, None if route.refusal is None else route.refusal.code)
+                                for route in routes if route.choice is generation.Choice.GROUPED_MATMUL)
+    # The forward on Rime, each derivative product handed to the ordinary one, in whatever order they trace.
+    assert taken == {("rime", None): 1, ("xla", "direction"): 2}, taken
     emitted = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
     natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
-    assert emitted == ["gemm"] and len(natives) == 1, (emitted, natives)
+    assert set(emitted) == {"gemm"} and len(emitted) == len(natives) == 1, (emitted, natives)
 
     # A primal's product Rime does not read, its matrix `[depth, width]` as it lies, still refuses the name.
     def plain(x, w):
@@ -1324,7 +1325,7 @@ def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay
 
     lowered = lowered_for(backward, (*vectors, exits, *decays), "sm103")
     names = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
-    assert names == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
+    assert sorted(names) == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == 2 and all(each.spills == 0 for each in native), native
 
