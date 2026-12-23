@@ -1,62 +1,47 @@
 """Save and restore a run's training state and data position with Orbax.
 
-A checkpoint holds every train-state field `TrainState` marks checkpointed
-(`dew.state.CHECKPOINTED`): the clocks, the variables, the optimizer
-state, the EMA, the key, the loss scaler and a partial accumulation window,
-and, when the data iterator can report one, `position`. The narrow compute
-copies derive from the variables and are rebuilt on resume. A position
-is either global, which any partition of the data can read, or one share's own
-offset, which only a reader of that same share can read; `dew._position` marks
-the difference and `read_position` acts on it. A state that is not a training
-run's, such as a simulation's, is saved as a mapping of arrays and restored
-through a mapping template, with the same asynchronous writes, retention and
+A checkpoint holds every train-state field `TrainState` marks checkpointed (`dew.state.CHECKPOINTED`): the
+clocks, the variables, the optimizer state, the EMA, the key, the loss scaler and a partial accumulation
+window, and, when the data iterator can report one, `position`. The narrow compute copies derive from the
+variables and are rebuilt on resume. A position is either global, which any partition of the data can read, or
+one share's own offset, which only a reader of that same share can read; `dew._position` marks the difference
+and `read_position` acts on it. A state that is not a training run's, such as a simulation's, is saved as a
+mapping of arrays and restored through a mapping template, with the same asynchronous writes, retention and
 step index.
 
-The EMA copy is stored as its difference from the weights, the run's and each
-DiLoCo group's (`_averages_held`). Each EMA leaf with
-its weight's floating dtype and shape is stored as the XOR of the two, split
-into byte planes (a leading uint8 axis, least significant byte first). An
-average agrees with the weights it follows in its leading bits, and the zstd
-compression Orbax applies to every array stores the resulting runs of zeros
-cheaply: the EMA of a 176M-parameter DiT at step 1.35M takes 25% fewer bytes.
-The step's custom metadata records which leaves are stored this way, so
-`restore` and `stored` return them bit for bit as they were trained, and a
-checkpoint that records none reads as it was written.
+The EMA copy is stored as its difference from the weights, the run's and each DiLoCo group's
+(`_averages_held`). Each EMA leaf with its weight's floating dtype and shape is stored as the XOR of the two,
+split into byte planes (a leading uint8 axis, least significant byte first). An average agrees with the
+weights it follows in its leading bits, and the zstd compression Orbax applies to every array stores the
+resulting runs of zeros cheaply: the EMA of a 176M-parameter DiT at step 1.35M takes 25% fewer bytes. The
+step's custom metadata records which leaves are stored this way, so `restore` and `stored` return them bit for
+bit as they were trained, and a checkpoint that records none reads as it was written.
 
-Each kept step stores its weights whole; a best step is not a delta of the
-latest. Measured on a 1.8M-parameter byte-level decoder trained 3,000 steps
-on Tiny Shakespeare (AdamW, warmup and cosine decay), with each step written
-through these same Orbax writes: an earlier step's parameters stored as XOR
-planes against the latest take 8% fewer bytes 2,700 steps back, 15% fewer
-1,000 back, 23% fewer 100 back and 30% fewer 10 back, and its Adam moments
-7% to 17% fewer. Over a best and a latest step that is 4% to 15% of their
-parameters' bytes. Storing one step against another would make retention keep
-a base alive while any delta reads it, or re-encode the best step at every
-save, which that saving does not pay for.
+Each kept step stores its weights whole; a best step is not a delta of the latest. Measured on a
+1.8M-parameter byte-level decoder trained 3,000 steps on Tiny Shakespeare (AdamW, warmup and cosine decay),
+with each step written through these same Orbax writes: an earlier step's parameters stored as XOR planes
+against the latest take 8% fewer bytes 2,700 steps back, 15% fewer 1,000 back, 23% fewer 100 back and 30%
+fewer 10 back, and its Adam moments 7% to 17% fewer. Over a best and a latest step that is 4% to 15% of their
+parameters' bytes. Storing one step against another would make retention keep a base alive while any delta
+reads it, or re-encode the best step at every save, which that saving does not pay for.
 
-Besides the persistent directory, a run can keep a local checkpoint on every
-host, written more often, so a preempted pod resumes from its own disks rather
-than from remote storage. This is Orbax's emergency checkpointing
-(orbax.checkpoint.experimental.emergency). The local checkpoints are built here
-from the same pieces it uses, an `ArrayHandler` with no primary host and no
-replica dedup, so every process writes every shard it holds. Orbax's manager
-itself is not used, for two reasons: it takes over the persistent directory
-with a single fixed-shape state item (no metrics, so no best step, and no room
-for the per-process data position), and it restores a local checkpoint only
-where each data-parallel replica is a whole set of hosts, which is not true
-when the fsdp axis spans hosts. The semantics match Orbax's: two directories,
-and the newest checkpoint every process can read wins.
+Besides the persistent directory, a run can keep a local checkpoint on every host, written more often, so a
+preempted pod resumes from its own disks rather than from remote storage. This is Orbax's emergency
+checkpointing (orbax.checkpoint.experimental.emergency). The local checkpoints are built here from the same
+pieces it uses, an `ArrayHandler` with no primary host and no replica dedup, so every process writes every
+shard it holds. Orbax's manager itself is not used, for two reasons: it takes over the persistent directory
+with a single fixed-shape state item (no metrics, so no best step, and no room for the per-process data
+position), and it restores a local checkpoint only where each data-parallel replica is a whole set of hosts,
+which is not true when the fsdp axis spans hosts. The semantics match Orbax's: two directories, and the newest
+checkpoint every process can read wins.
 
-A host that lost its local copy (replaced, its disk wiped, or killed before its
-write landed) recovers it from the replicas that hold it, as Orbax's emergency
-manager restores a slice from a surviving one: where every shard such a process
-held has a copy on a process that still holds the newest local step (the
-data-parallel replicas of a layout whose fsdp axis stays within hosts), the
-newest local step is still the pool's (`_local_latest`), the others restore it
-from their disks, and each shard reaches the process that lost it from one
-replica, over the mesh's own collectives (`_from_replicas`). A layout whose
-shards have no replica on another host sends the pool to the persistent
-checkpoint, as before.
+A host that lost its local copy (replaced, its disk wiped, or killed before its write landed) recovers it from
+the replicas that hold it, as Orbax's emergency manager restores a slice from a surviving one: where every
+shard such a process held has a copy on a process that still holds the newest local step (the data-parallel
+replicas of a layout whose fsdp axis stays within hosts), the newest local step is still the pool's
+(`_local_latest`), the others restore it from their disks, and each shard reaches the process that lost it
+from one replica, over the mesh's own collectives (`_from_replicas`). A layout whose shards have no replica on
+another host sends the pool to the persistent checkpoint, as before.
 """
 
 from __future__ import annotations
@@ -965,7 +950,7 @@ class Checkpoints:
         self._provisional: int | None = None
         self._planned: tuple[Sequence[preservation.PolicyCheckpointInfo],
                              preservation.PreservationContext] | None = None
-        self._metadata: tuple[bool, int, str, _StepFacts] | None = None
+        self._metadata: tuple[bool, int, str, _StepFacts, dict] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
         self._local_written: tuple[int, str] | None = None
         self._recovery: _Recovery | None = None
@@ -1229,13 +1214,14 @@ class Checkpoints:
         return self._manager
 
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
-        """Share Orbax's array metadata across reads until a save or close while the step's stored generation
-        holds (`_planes.step_generation`), its planes validated as it is read (row 19176); a missing local
-        copy's, its first surviving holder's for every rank (`_from_holder`), every holder's planes validated
-        first, read anew each time."""
+        """Share Orbax's array metadata and each plane item's one descriptor, validated as it opens (rows
+        19176, 19692), across reads until a save or close while the step's stored generation holds; a missing
+        local copy's, its first surviving holder's for every rank (`_from_holder`), every holder's validated
+        first."""
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
         stored: str | None = None
+        opened: dict = {}
         if recovery is not None:
             # Every surviving holder's copy validated under one agreement before any restores from its own, a
             # refusal the pool's (row 19321: a second holder's alone, raised in its restore while its peers
@@ -1255,15 +1241,20 @@ class Checkpoints:
             held = self._metadata
             if held is not None and held[:3] == (local, step, stored):
                 return held[3]
-            _planes.validate_step_planes(root, use_zarr3=local)
-            metadata = _facts(self._open_local().metadata(step)) if local else _facts(
-                self._open().metadata(step), self._payloads(step))
+            with _planes.reading(opened):
+                metadata = _facts(self._open_local().metadata(step)) if local else _facts(
+                    self._open().metadata(step), self._payloads(step))
         selected = None if self._reading_resume is None else self._reading_resume[0]
         if selected is not None and step == selected.step and (
                 (metadata.custom_metadata or {}).get("save") != selected.custom.get("save")):
             raise ValueError(f"checkpoint {step} in {self.directory} was replaced during resume")
-        self._metadata = None if stored is None else (local, step, stored, metadata)
+        self._metadata = None if stored is None else (local, step, stored, metadata, opened)
         return metadata
+
+    def _reading(self, step: int, *, local: bool):
+        """`step`'s arrays read through the plane descriptors its metadata opened (`_step_metadata`)."""
+        held = self._metadata
+        return _planes.reading(held[4] if held is not None and held[:2] == (local, step) else None)
 
     @property
     def local_path(self) -> str:
@@ -2181,20 +2172,15 @@ class Checkpoints:
                 share: DataPartition | None = None):
         """Restore the state at `step` and the data position of `share`.
 
-        `template` is a pytree of `jax.ShapeDtypeStruct` naming the state
-        leaves to restore. When a leaf has a sharding, the array is placed
-        there, so a checkpoint written on one mesh restores onto whatever mesh
-        this run uses. `None` restores every leaf as a host array. A template
-        leaf that the checkpoint lacks raises an error naming it, unless the
-        template holds it as a concrete array, which is then kept as it is.
+        `template` is a pytree of `jax.ShapeDtypeStruct` naming the state leaves to restore. A leaf's sharding
+        places its array there, so a checkpoint written on one mesh restores onto whatever mesh this run uses.
+        `None` restores every leaf as a host array. A template leaf the checkpoint lacks raises, named, unless
+        the template holds it as a concrete array, which is then kept as it is.
 
-        A step that is the local one every process holds is read from the
-        local directory, a pool's onto the placement it was written with
-        (`_check_placement`); any other step is read from the persistent
-        directory. The data position is
-        returned as the bytes the reader of `share` resumes from (see
-        `read_position`). Without a share, as for a caller that reads weights
-        and no data, it is None.
+        A step that is the local one every process holds is read from the local directory, a pool's onto the
+        placement it was written with (`_check_placement`); any other step is read from the persistent
+        directory. The data position is returned as the bytes the reader of `share` resumes from (see
+        `read_position`). Without a share, as for a caller that reads weights and no data, it is None.
         """
         resumes = template is not None and not isinstance(template, Mapping)
         step = self._pinned(step, RESUME if resumes else MODEL)
@@ -2360,12 +2346,14 @@ class Checkpoints:
         payloads, by name, as they are. A read that needs an item the step does not hold, which its
         retention cut (`_project`), is refused naming what the step holds."""
         if local:
-            return dict(self._open_local().restore(step, args=ocp.args.PyTreeRestore(
-                item=asked, restore_args=restore_args, partial_restore=partial)))
-        facts = self._step_metadata(step)
+            with self._reading(step, local=True):
+                return dict(self._open_local().restore(step, args=ocp.args.PyTreeRestore(
+                    item=asked, restore_args=restore_args, partial_restore=partial)))
+        facts, reading = self._step_metadata(step), self._reading(step, local=False)
         if ONE_ITEM in facts.payloads:
             one = ocp.args.PyTreeRestore(item=asked, restore_args=restore_args, partial_restore=partial)
-            return dict(self._open().restore(step, args=ocp.args.Composite(**{ONE_ITEM: one}))[ONE_ITEM])
+            with reading:
+                return dict(self._open().restore(step, args=ocp.args.Composite(**{ONE_ITEM: one}))[ONE_ITEM])
         at, node = _profile_path(facts.custom_metadata), _profile_node(facts.custom_metadata)
         args = restore_args if by_payload else _in_payloads(restore_args, at, node)
         trees = {} if asked is None else _in_payloads(asked, at, node)
@@ -2379,8 +2367,9 @@ class Checkpoints:
                              f"snapshot); it holds no {_payload(missing)}: read a step that holds them")
         if not wanted:
             return {}
-        restored = self._open().restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore(
-            item=trees.get(name), restore_args=args[name], partial_restore=partial) for name in wanted}))
+        with reading:
+            restored = self._open().restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore(
+                item=trees.get(name), restore_args=args[name], partial_restore=partial) for name in wanted}))
         read = {name: dict(restored[name]) for name in wanted}
         return read if by_payload else _from_payloads(read, at, node)
 

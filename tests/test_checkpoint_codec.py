@@ -109,7 +109,9 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     """bf16, fp16 and fp32 arrays split over two devices, one all zero, one bf16's values in fp32, one whose
     name holds another's (row 19133: a leaf `weights`' planes were its sibling `weights/exp`), read back bit
     for bit on the host and split the other way (row 17534); a lower plane is compressed where it is worth
-    it, and a leaf under the codec's least is stored whole."""
+    it, and a leaf under the codec's least is stored whole. A cold reader opens each plane store once,
+    validating it, which both reads read through (row 19692: a prescan, the item metadata, the exponent's
+    metadata and each read opened them)."""
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
     rows, columns, whole = (NamedSharding(mesh, spec) for spec in (P("fsdp", None), P(None, "fsdp"), P()))
     split = {"bf16": normal(256, 256, dtype=jnp.bfloat16), "fp16": normal(256, 256, dtype=jnp.float16),
@@ -123,12 +125,24 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     [manifest] = manifests(tmp_path)
     assert len(manifest) == len(split)
     assert {entry["compressed"].get("lo") for entry in manifest.values()} >= {True, False}
+    planes = {f"{entry.get('prefix', key)}/{plane}" for key, entry in manifest.items()
+              for plane in entry["planes"]}
+    opened, real_open = [], ts.open
+
+    def counted(spec, *args, **kwargs):
+        stated = spec.to_json() if isinstance(spec, ts.Spec) else spec
+        opened.append(stated.get("kvstore", {}).get("path") if isinstance(stated, dict) else None)
+        return real_open(spec, *args, **kwargs)
+
     reopened = Checkpoints(str(tmp_path))
-    same(reopened.restore(None, 1)[0], tree)
     template = {name: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
                                            sharding=columns if leaf.ndim == 2 else whole)
                 for name, leaf in tree.items()}
-    read = reopened.restore(template, 1)[0]
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ts, "open", counted)
+        host, read = reopened.restore(None, 1)[0], reopened.restore(template, 1)[0]
+    assert sorted(path for path in opened if path in planes) == sorted(planes), (sorted(planes), opened)
+    same(host, tree)
     same(read, tree)
     assert all(read[name].sharding == template[name].sharding for name in tree)
 
