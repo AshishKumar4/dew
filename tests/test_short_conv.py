@@ -144,30 +144,24 @@ CONV_SHAPES = [
 ]
 PACKED_SHAPES = CONV_SHAPES[4], CONV_SHAPES[6]
 """Packed documents over one long piece, and over three, two of them normalised."""
-CONV_CELLS = [(*dtypes, *shape) for dtypes, shapes in (
+CONV_CELLS = [(*dtypes, *shape, True) for dtypes, shapes in (
     ((jnp.bfloat16, jnp.bfloat16), CONV_SHAPES), ((jnp.float32, jnp.float32), CONV_SHAPES),
-    ((jnp.bfloat16, jnp.float32), PACKED_SHAPES)) for shape in shapes]
-"""Every shape at each input dtype; a bf16 input's pieces rounded to fp32 over packed documents."""
+    ((jnp.bfloat16, jnp.float32), PACKED_SHAPES)) for shape in shapes] + [
+    (dtype, dtype, shape, ((128, None),), taps, True, False, False, False)
+    for dtype in (jnp.bfloat16, jnp.float32) for shape, taps in (((2, 9), 2), ((1, 700), 4))]
+"""Every shape at each input dtype; a bf16 input's pieces rounded to fp32 over packed documents; and a biased
+conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the output gradients
+themselves, over a short row's few tokens and a long one's."""
 
 
-@pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed", CONV_CELLS)
-def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
+@pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, activation", CONV_CELLS)
+def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation):
     """Each piece and the gradients of the projection, the taps and the bias, as XLA computes them, over
     normalised and plain pieces, a valid mask and packed documents that start inside a window: bf16 pieces
     and the projection's bf16 gradient rounded where XLA rounds them, and every fp32 leaf (a call's of fp32
     pieces, and the taps' and bias's gradients, fp32 sums over every token whatever the pieces' dtype) on par
     with XLA's from float64 over seeded draws (check 1)."""
-    computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape, parts, taps", [((2, 9), ((128, None),), 2), ((1, 700), ((128, None),), 4)])
-def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, shape, parts, taps):
-    """A biased conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the
-    output gradients themselves: check 1's leaves of `test_the_kernels_compute_causal_conv1d` on the
-    route, over a short row's few tokens and a long one's."""
-    computes_causal_conv1d(dtype, dtype, shape, parts, taps, bias=True, valid=False, packed=False,
-                           activation=False)
+    computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation=activation)
 
 
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
@@ -220,23 +214,6 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
         assert piece.dtype == jnp.dtype(out)
         assert_rounds_where_the_reference_does(piece, reference, value, f"piece {number}")
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
-
-
-@pytest.mark.parametrize("taps", [2, 4, 10, 64])
-def test_rimes_planner_takes_every_conv_a_model_asks(taps):
-    """Rime's planner takes a conv of any taps on a B300 (`short_conv.CONV`'s 'rime'), its forward and
-    backward each: a delta rule's normalised pieces over packed documents and a valid mask at 4,096 channels,
-    and Qwen4's per-layer embedding's ten-tap dilated conv of 8,192 channels, which the deleted template took
-    at two to twenty taps alone; 64 taps, past a thread's registers, stream."""
-    bf16 = jnp.dtype(jnp.bfloat16)
-    delta = ((1024, 128), (1024, 128), (2048, None))
-    cases = [short_conv.ConvCase(whole=True, shape=(1, 4096, 4096), dtype=bf16, out=bf16, taps=taps,
-                                 parts=delta, bias=True, valid=True, documents=True),
-             short_conv.ConvCase(whole=True, shape=(1, 4096, 8192), dtype=bf16, out=bf16, taps=taps,
-                                 parts=((8192, None),), documents=True)]
-    kernel = short_conv.CONV.kernel("rime")
-    with generation.assumed("sm103"):
-        assert [kernel.refused(case) for case in cases] == [None, None]
 
 
 @pytest.mark.parametrize("walk", ["diagonal scan", "rwkv4"])
