@@ -1958,7 +1958,6 @@ class Seen:
         return {"id": np.int64(self.corpus * 1000 + index)}
 
 
-@pytest.mark.parametrize("members", [300, 4])
 @pytest.mark.parametrize("read", ["memory", "streamed"])
 def test_a_mixs_position_lists_its_members_in_the_order_it_declares_them(read):
     """A streamed mix's position holds each member's state, and each member's counts, in the order the mix
@@ -1987,6 +1986,7 @@ def test_a_mixs_position_lists_its_members_in_the_order_it_declares_them(read):
     assert found and all(order == names for order in found), found
 
 
+@pytest.mark.parametrize("members", [300, 4])
 def test_a_mix_of_hundreds_of_corpora_reads_with_one_read_budget_and_only_the_corpora_it_draws(members):
     """A mix of 300 corpora, or of 4 each with threads of its own, each shuffled, repeated and filtered
     as a run's sources are, read with Loading's 16 threads and 16-batch read-ahead: its reader holds

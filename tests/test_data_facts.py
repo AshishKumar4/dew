@@ -7,6 +7,8 @@ import itertools
 import json
 import threading
 
+import pytest
+
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
