@@ -287,11 +287,12 @@ jobs:
 
           # Each collection on its own Python and fixtures; the other slow gates grouped, so the lint's jobs stay
           # few beside the test shards under GitHub's cap on concurrent jobs (each job pays minutes of setup
-          # before its gates): tools/ type checks in two shards, pyright with duplicate-structure, the rest fast.
+          # before its gates): tools/ type checks in three shards, pyright with duplicate-structure, the tests'
+          # types with the copied text, the rest fast, which slop makes 4 of its 5 minutes.
           tool_types = [gate for gate in requested if re.fullmatch(r"tool-types-[0-9]+", gate)]
           grouped = {"collect-3.12": "collect-3.12", "collect-3.14": "collect-3.14", "pyright": "pyright",
-                     "duplicate-structure": "pyright",
-                     **{gate: f"tool-types-{'ab'[2 * index // len(tool_types)]}"
+                     "duplicate-structure": "pyright", "test-types": "copies", "duplicate-text": "copies",
+                     **{gate: f"tool-types-{'abc'[3 * index // len(tool_types)]}"
                         for index, gate in enumerate(tool_types)}}
           held = {}
           fast = []
