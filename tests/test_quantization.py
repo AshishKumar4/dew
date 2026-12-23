@@ -881,7 +881,8 @@ def test_an_int8_decision_task_answers_as_the_host_does():
 
 
 def decision_flow():
-    from test_decision_objective import EXAMPLES, INTENT, LAYOUT, SPECIALS, TOKENIZER
+    from decision_support import INTENT
+    from test_decision_objective import EXAMPLES, LAYOUT, SPECIALS, TOKENIZER
 
     from dew.decision import Decide, DecisionObjective
     from dew.decision.model import DecisionModel

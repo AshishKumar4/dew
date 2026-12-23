@@ -930,7 +930,7 @@ def test_legacy_ramp_provenance_handles_malformed_sidecars_direct_save_local_tie
 
 
 def fitted(directory, chain: Pipeline, steps: int, data_resume: str, tier: type[Checkpoints] = Checkpoints):
-    """A run of `Pulled` over `chain` to `steps`, saved in `directory` after each and resumed from its last."""
+    """A run of `Pulled` over `chain` to `steps`, saved in `directory` after each, resumed from its last."""
     from dew.data.compile import compile
 
     trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=tier(str(directory)),

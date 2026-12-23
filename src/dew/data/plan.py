@@ -1111,8 +1111,8 @@ def staged_by(rule: str | None) -> None:
     neither steps nor pools its updates here as it did."""
     if rule != STAGES:
         raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only "
-                                       "where their batch or device steps changed, and this Dew begins one at "
-                                       f"every phase: {_RESUMED}")
+                                       "where their batch or device steps changed, and this Dew begins one "
+                                       f"at every phase: {_RESUMED}")
 
 
 def streams_parquet(source: JSON) -> bool:
