@@ -564,8 +564,8 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
             patched.setattr(jax, "block_until_ready", watched)
             server.reload(*handed)
         assert written or stages is None
-        # A leaf lives beside the fp32 rows it is made of, twice its bytes, and one more cast of it.
-        assert all(lives <= before + sum(sizes) + 3 * max(sizes) for lives in written)
+        # A leaf lives beside the fp32 rows it is made of, twice its bytes.
+        assert all(lives <= before + sum(sizes) + 2 * max(sizes) for lives in written)
 
     reloaded(server, changed)
     built = served(params)
