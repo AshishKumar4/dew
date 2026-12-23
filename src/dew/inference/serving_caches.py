@@ -142,6 +142,13 @@ class PagedKV:
             raise ValueError("prefix_store is a directory of a mounted disk, read as a request waits for its "
                              f"seat; got {os.fspath(self.prefix_store)}")
 
+    def check_repeatable(self) -> None:
+        """Refuse a cache whose prompts read what earlier runs left to a server whose batches repeat
+        (`Server.from_task`'s `repeatable`, `EpisodeCollector.repeatable`)."""
+        if self.prefix_store is not None:
+            raise ValueError("prefix_store serves a prompt the pages earlier runs left, which changes the "
+                             "bits of its likelihoods from run to run: set repeatable=False to use the store")
+
 
 type ServedCache = DenseKV | PagedKV
 """How a server lays its rows' cache (`Server.from_task`'s `cache`)."""
@@ -347,13 +354,16 @@ def _rounded(capacity: int, ceiling: int, page_size: int | None) -> int:
 
 
 def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strategy, chunk: int | None,
-                slots: int, capacity: int, groups: int, decode_steps: int, *, apart: bool = False
-                ) -> tuple[nn.Module, Rows, int]:
+                slots: int, capacity: int, groups: int, decode_steps: int, *, apart: bool = False,
+                repeatable: bool = False) -> tuple[nn.Module, Rows, int]:
     """The task's model sized to the cache `Server.from_task` serves it over (`_laid`), the host side of
     its rows (`_cache_rows`) and the capacity rounded to whole tiles and pages: a paged cache's prefix cache
     as it names it, none where the server pages its rows itself, for their memory alone, a caller naming one
-    where its requests share. Rows that prefill `apart`, on a mesh of their own, name no page another writes
-    in the same step (`PagedRows.seat`)."""
+    where its requests share, and none in files where the server is `repeatable`
+    (`PagedKV.check_repeatable`). Rows that prefill `apart`, on a mesh of their own, name no page another
+    writes in the same step (`PagedRows.seat`)."""
+    if repeatable and isinstance(cache, PagedKV):
+        cache.check_repeatable()
     layout = _laid(task, cache, capacity, strategy, chunk)
     own = task.model.kv_cache if isinstance(task.model, Layered) else None
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)

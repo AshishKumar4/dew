@@ -1,11 +1,9 @@
 """The decode cache's storage keeps what attention reads from it.
 
-A quantized store keeps the logits of a checkpoint whose keys carry outlier
-channels, within its format's rounding; a paged pool is read by the Pallas
-kernel as the gather reads it; and a pool nobody hands out refuses to alias
-rows.
+What a store reads back is its format's own rounding of what was written, wherever a page table lays it; each
+paged kernel reads a pool as attention reads the same rows gathered; and a pool nobody hands out refuses to
+alias rows.
 """
-
 
 import contextlib
 
@@ -16,14 +14,22 @@ import pytest
 from arm_store import ShapedAlike
 from flax import linen as nn
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from model_support import TINY_DECODER
-from reference_error import as_given, assert_as_exact
+from model_support import TINY_DECODER, allocated_cache
+from reference_error import as_given, assert_as_exact, equations
 
+from dew.nn import kv_cache, kv_formats
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, gpu_paged
-from dew.nn.paged_entries import gather_pages
+from dew.nn.paged_entries import GroupedRows, gather_pages
+
+PAGED_DERIVATIVE_SEEDS = 8
+"""The native paged kernel's declared seeds, each width, window, softcap and sinks alike: sized 8 on an A100
+and on an H100 by paired `seeds_for`."""
+
+SOFTCAP_PAGED_SEEDS = 8
+"""The softcapped paged decode's declared draws (check 1)."""
 
 
 def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, softcap):
@@ -83,325 +89,6 @@ def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, so
                     truth_fn=every(wide))
 
 
-def greedy(layout):
-    """The tokens a one-layer decoder draws greedily for two prompts and 40 new tokens through a cache of
-    `layout`, from the same weights whatever the layout."""
-    from dew.inference import TextGeneration
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.sampling import Sampling
-
-    def model(cache):
-        return CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
-                                 mlp_features=32, max_seq_len=128, dtype="float32", kv_cache=cache)
-
-    params = model(KVCache()).init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    prompts = np.array([[1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1]])
-    return TextGeneration(model(layout), params, sampling=Sampling(temperature=0))(prompts, 40, key=0).tokens
-
-
-def test_a_pool_draws_what_the_dense_cache_draws_and_one_too_small_for_every_row_is_refused():
-    """Outside a server nobody hands out pages, so a pool that cannot give every row its default block is
-    refused before anything runs, rather than dropping the writes of the rows past it. A pool whole, or in
-    two parts, one per row (each row's table counting pages from the start of its own part, every read and
-    write mapped over the parts), draws what the dense cache draws."""
-    with pytest.raises(ValueError):
-        greedy(KVCache(page_size=16, pages=10))
-    dense = greedy(KVCache())
-    for layout in (KVCache(page_size=16), KVCache(page_size=16, groups=2)):
-        np.testing.assert_array_equal(greedy(layout), dense)
-
-
-class Decoder(nn.Module):
-    """One attention module's paged store of `capacity` slots a row: its keys and values written at their
-    slots, then one query a row decoded over the first `lengths` slots of that row (`KVStore.decode`), through
-    the paged kernel the store's selection gives the step (`KVStore.paged_kernel`)."""
-
-    layout: KVCache
-    capacity: int
-
-    @nn.compact
-    def __call__(self, key, value, positions, query, lengths):
-        rows, _, heads, width = key.shape
-        store = KVStore.open(self, KVSpec(self.layout, rows, self.capacity, heads, width, key.dtype))
-        if not self.has_variable("cache", "written"):
-            self.variable("cache", "written", lambda: True)
-            return None
-        store.write(key, value, positions)
-        kernel = store.paged_kernel(query, softcap=None, arithmetic=False, named="auto")
-        return store.decode(query, lengths, kernel, None)
-
-
-
-def _decode_drawn(rows: int, capacity: int, kv_heads: int, width: int):
-    """A decode step's draws by seed: a cache's keys and values `[rows, capacity, kv_heads, width]` and a
-    query a row of twice the key heads, unit Gaussians in bf16."""
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 3)
-        key, value = (jax.random.normal(stream, (rows, capacity, kv_heads, width), jnp.bfloat16)
-                      for stream in streams[:2])
-        return key, value, jax.random.normal(streams[2], (rows, 2 * kv_heads, width), jnp.bfloat16)
-
-    return draw
-
-
-
-@INTERPRETS
-def test_a_grouped_pools_decode_reads_each_group_s_pages_through_the_template_interpreted():
-    """A bf16 pool split between two groups of rows (`KVCache.groups`), which the GPU's Pallas paged kernel
-    turns down, decoded on an H100 by the attention template's decode over the pages (`PAGED`'s template
-    kernel), each row through its own group's part of the pool (`KVStore._absolute`): on par with the
-    reference path over the rows written dense (check 1)."""
-    from dew.nn.kernels.templates import attention as template
-
-    rows, capacity, kv_heads, width = 4, 128, 2, 64
-    lengths = jnp.asarray([128, 70, 9, 101], jnp.int32)
-    decoder = Decoder(KVCache(page_size=64, groups=2), capacity)
-    positions = jnp.broadcast_to(jnp.arange(capacity), (rows, capacity))
-
-    def ours(key, value, query):
-        with generation.assumed("sm90"):
-            cache = decoder.init(jax.random.key(0), key, value, positions, query, lengths)["cache"]
-            return decoder.apply({"cache": cache}, key, value, positions, query, lengths,
-                                 mutable=["cache"])[0]
-
-    def reference(key, value, query):
-        spans = template.spans(1, capacity, rows, lengths=lengths)
-        return template.reference(query[:, None], key, value, spans)[:, 0]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), _decode_drawn(rows, capacity, kv_heads, width),
-                    "grouped pool's template decode", seeds=8)
-
-
-
-class Keeper(nn.Module):
-    """One attention module's paged store of 96 slots a row, two queries a row each decoded over slots of its
-    own (`KVStore.decode`'s `at`), or one over its row's first where `at` is None, through the paged
-    `kernel`."""
-
-    layout: KVCache
-    kernel: str
-
-    @nn.compact
-    def __call__(self, query, at, lengths):
-        rows, width = (query if at is None else at).shape[0], query.shape[-1]
-        store = KVStore.open(self, KVSpec(self.layout, rows, 96, 2, width, query.dtype))
-        return store.decode(query, lengths, self.kernel, None, at=at)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("kernel, quantized", [("template", None), ("template", "float8_e4m3fn"),
-                                               ("triton", None)])
-def test_a_query_of_its_own_slots_reads_them_where_the_pool_keeps_them(kernel, quantized):
-    """Two queries a row, each over slots of its own (a sparse layer's kept keys): scattered over its row's
-    pages, whose places in the pool are drawn, as many as each keeps (one a lone slot's), the rest of its
-    slots 0's. The attention template's decode and Dew's Pallas kernel, interpreted, read them from the pool
-    of 16-slot pages itself, a float8 one's codes too: on par with the reference over the slots read out one
-    by one (check 1)."""
-    from dew.nn.kernels.templates import attention as template
-
-    rows, queries, capacity, page, kv_heads, width, kept = 3, 2, 96, 16, 2, 64, 37
-    rng = np.random.default_rng(19335)
-    table = rng.permutation(rows * capacity // page).reshape(rows, -1).astype(np.int32)
-    counts = np.array([[37, 1], [12, 30], [36, 5]], np.int32)
-    at = np.zeros((rows, queries, kept), np.int32)
-    for row, query in np.ndindex(rows, queries):
-        at[row, query, :counts[row, query]] = np.sort(rng.permutation(capacity)[:counts[row, query]])
-    pages = table[np.arange(rows)[:, None, None], at // page].reshape(rows * queries, kept)
-    places, lengths = (at % page).reshape(rows * queries, kept), jnp.asarray(counts.reshape(-1))
-    layout = KVCache(page_size=page, quantized=quantized)
-    keeper = Keeper(layout, kernel)
-
-    def drawn(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 5)
-        pool = (kv_heads, table.size, page)
-        query = jax.random.normal(streams[0], (rows * queries, 2 * kv_heads, width), jnp.bfloat16)
-        key, value = (jax.random.normal(stream, (*pool, width), jnp.bfloat16).astype(
-            layout.storage(jnp.bfloat16)) for stream in streams[1:3])
-        scales = () if quantized is None else tuple(
-            jax.random.uniform(stream, pool, jnp.float32, 0.5, 2.0) for stream in streams[3:])
-        return query, key, value, *scales
-
-    def ours(query, key, value, *scales):
-        cache = {"cached_key": key, "cached_value": value, "page_table": jnp.asarray(table),
-                 **dict(zip(("key_scale", "value_scale"), scales, strict=False))}
-        with generation.assumed("sm90") if kernel == "template" else contextlib.nullcontext():
-            return keeper.apply({"cache": cache}, query, jnp.asarray(at), lengths, mutable=["cache"])[0]
-
-    def reference(query, key, value, *scales):
-        if scales:
-            key, value = (codes.astype(scale.dtype) * scale[..., None]
-                          for codes, scale in zip((key, value), scales, strict=True))
-        key, value = (jnp.moveaxis(held[:, pages, places], 0, 2).astype(query.dtype) for held in (key, value))
-        spans = template.spans(1, kept, rows * queries, lengths=lengths)
-        return template.reference(query[:, None], key, value, spans)[:, 0]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), drawn, f"kept slots over pages, {kernel}, {quantized}",
-                    seeds=8)
-
-
-@INTERPRETS
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("own", [False, True], ids=["row-slots", "own-slots"])
-@pytest.mark.parametrize("quantized", [None, "float8_e4m3fn"])
-def test_a_grouped_pools_decode_on_a_mesh_hands_each_device_its_own_groups_pages(quantized, own):
-    """A pool of two groups of rows over the two devices whose rows they are, decoded by the attention
-    template, each query over its row's first slots or over slots of its own (a sparse layer's kept keys):
-    each device reads its own group's pages through its rows' own tables, the compiled step gathering no pool
-    (row 19335's review: the tables indexed the pool whole, so each device was handed every group's pages at
-    every layer of every step), on par with the reference over the slots read out one by one (check 1)."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels.templates import attention as template
-
-    rows, groups, capacity, page, kv_heads, width, kept = 4, 2, 96, 16, 2, 64, 37
-    rng = np.random.default_rng(19335)
-    each = rows // groups * capacity // page
-    table = np.concatenate([rng.permutation(each).reshape(rows // groups, -1) for _ in range(groups)]
-                           ).astype(np.int32)
-    queries = 2 if own else 1
-    slots = np.tile(np.arange(capacity, dtype=np.int32), (rows, queries, 1))
-    if own:
-        slots = np.sort(rng.permuted(slots, axis=-1)[..., :kept], axis=-1)
-    lengths = rng.integers(1, slots.shape[-1] + 1, rows * queries).astype(np.int32)
-    whole = table + (np.arange(rows, dtype=np.int32) // (rows // groups) * each)[:, None]
-    pages = whole[np.arange(rows)[:, None, None], slots // page].reshape(rows * queries, -1)
-    places = (slots % page).reshape(rows * queries, -1)
-    layout = KVCache(page_size=page, groups=groups, quantized=quantized)
-    keeper, mesh = Keeper(layout, "template"), Mesh(np.array(jax.devices()[:2]), ("data",))
-    texts = []
-
-    def drawn(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 5)
-        pool = (kv_heads, groups * each, page)
-        query = jax.random.normal(streams[0], (rows * queries, 2 * kv_heads, width), jnp.bfloat16)
-        key, value = (jax.random.normal(stream, (*pool, width), jnp.bfloat16).astype(
-            layout.storage(jnp.bfloat16)) for stream in streams[1:3])
-        scales = () if quantized is None else tuple(
-            jax.random.uniform(stream, pool, jnp.float32, 0.5, 2.0) for stream in streams[3:])
-        return query, key, value, *scales
-
-    @jax.jit
-    def step(cache, query, at, lengths):
-        return keeper.apply({"cache": cache}, query, at, lengths, mutable=["cache"])[0]
-
-    @as_given
-    def ours(query, key, value, *scales):
-        by_row, by_page = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in (("data",), (None, "data")))
-        cache = {name: jax.device_put(leaf, by_page) for name, leaf in zip(
-            ("cached_key", "cached_value", "key_scale", "value_scale"), (key, value, *scales), strict=False)}
-        given = ({**cache, "page_table": jax.device_put(table, by_row)},
-                 *jax.device_put((query, slots if own else None, lengths), by_row))
-        with nn.logical_axis_rules(DEFAULT_RULES), jax.set_mesh(mesh), generation.assumed("sm90"):
-            if not texts:
-                texts.append(step.lower(*given).compile().as_text())
-            return np.asarray(step(*given))
-
-    def reference(query, key, value, *scales):
-        if scales:
-            key, value = (codes.astype(scale.dtype) * scale[..., None]
-                          for codes, scale in zip((key, value), scales, strict=True))
-        key, value = (jnp.moveaxis(held[:, pages, places], 0, 2).astype(query.dtype) for held in (key, value))
-        spans = template.spans(1, slots.shape[-1], rows * queries, lengths=jnp.asarray(lengths))
-        return template.reference(query[:, None], key, value, spans)[:, 0]
-
-    assert_as_exact(ours, jax.jit(reference), drawn, f"a grouped pool on a mesh, {quantized}, {own}", seeds=8)
-    gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
-    assert not gathers, gathers
-
-
-def _paged_decoder() -> CausalTransformer:
-    """A bf16 decoder of two layers whose cache is paged 16 slots a page, its heads 128 wide (the TPU paged
-    kernel's lanes)."""
-    return CausalTransformer(vocab_size=29, emb_features=32, num_layers=2, num_heads=4, num_kv_heads=2,
-                             head_dim=128, mlp_features=64, max_seq_len=64, dtype="bfloat16",
-                             kv_cache=KVCache(page_size=16))
-
-
-def _kernel_branches(text: str, kind: str) -> tuple[list[tuple[bool, ...]], bool]:
-    """For each conditional of the lowered module `text` (`stablehlo.case`, in a called function too),
-    whether each of its branches launches a kernel of `kind` (`instrumentation.custom_call_kind`); and
-    whether one launches outside every conditional."""
-    from jax._src.interpreters import mlir
-    from jax.extend.mlir import ir
-
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    found: list[tuple[bool, ...]] = []
-    outside: list[bool] = []
-    with mlir.make_ir_context():
-        module = ir.Module.parse(text)
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in module.body.operations if op.operation.name == "func.func"}
-
-        def called(operation):
-            return functions[ir.FlatSymbolRefAttr(operation.attributes["callee"]).value]
-
-        def held(region) -> list:
-            return [operation.operation for block in region.blocks for operation in block.operations]
-
-        def kernel(operation) -> bool:
-            if operation.name != "stablehlo.custom_call":
-                return False
-            return custom_call_kind(ir.StringAttr(operation.attributes["call_target_name"]).value) == kind
-
-        def nested(operation) -> list:
-            # The operations an operation holds: its regions', or a called function's body.
-            if operation.name == "func.call":
-                return held(called(operation).regions[0])
-            return [each for region in operation.regions for each in held(region)]
-
-        def launches(operations) -> bool:
-            return any(kernel(operation) or launches(nested(operation)) for operation in operations)
-
-        def walk(operations, *, conditional: bool) -> None:
-            for operation in operations:
-                if operation.name == "stablehlo.case":
-                    found.append(tuple(launches(held(region)) for region in operation.regions))
-                if kernel(operation) and not conditional:
-                    outside.append(True)
-                walk(nested(operation), conditional=conditional or operation.name == "stablehlo.case")
-
-        walk(held(functions["main"].regions[0]), conditional=False)
-    return found, bool(outside)
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.mesh(devices=2)
-def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mesh_splitting_rows():
-    """A paged decode step's choice between the TPU's paged kernel, for rows each holding one document, and
-    the gathered rows a row's own document narrows (`CausalSelfAttention._plain_step`) stays a conditional,
-    which runs one branch, under the layers' scanned stack and on a v6e mesh splitting the rows (a select
-    under a vectorizing map would run both): lowered for that mesh, each Mosaic TPU kernel lies in one branch
-    of a conditional, and none outside one."""
-    from sharded import placed, tpu_lowering, tpu_mesh
-
-    mesh = tpu_mesh(data=2)
-    decoder = _paged_decoder().clone()
-    tokens = jax.ShapeDtypeStruct((2, 1), jnp.int32)
-    params = jax.eval_shape(decoder.init, jax.random.key(0), tokens)
-    cache = jax.eval_shape(lambda params: decoder.apply(params, 2, method=CausalTransformer.init_cache,
-                                                        mutable=["cache"])[1]["cache"], params)
-
-    def step(params, cache, tokens):
-        return decoder.apply({**params, "cache": cache}, tokens, decode=True, mutable=["cache"])
-
-    with jax.default_matmul_precision("default"):
-        text = tpu_lowering(step, (placed(params, mesh), placed(cache, mesh), placed(tokens, mesh, "data")),
-                            mesh)
-    found, outside = _kernel_branches(text, "mosaic_tpu")
-    holding = [branches for branches in found if any(branches)]
-    assert holding and all(sum(branches) == 1 for branches in holding) and not outside, (found, outside)
-
-
-PAGED_DERIVATIVE_SEEDS = 8
-"""The native paged kernel's declared seeds, each width, window, softcap and sinks alike: sized 8 on an A100
-and on an H100 by paired `seeds_for` (receipts ig-size1931@a100 and @h100 at 0ba9b5312; the test runs only
-on a GPU)."""
-
-SOFTCAP_PAGED_SEEDS = 8
-"""The softcapped paged decode's declared draws (check 1)."""
-
 def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
     """A bf16 decoder with a logit softcap decodes a paged cache on a GPU (where the step used to raise),
     its logits step by step on par with the compact cache's (check 1), the compact cache's reference
@@ -416,162 +103,248 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
     assert_paged_decode_on_par(model, "softcapped paged decode", seeds=SOFTCAP_PAGED_SEEDS)
 
 
-@COMPILES_ON_CPU
-def test_mxfp8_kv_format_and_paged_decode_kernel_match_decoded_reference_with_zero_spills():
-    """Row 19379: typed `kv_formats.KVFormat` (`mxfp8` block-32 E8M0) round-trips code/scale shapes and
-    canonical E8M0 edge bytes (`0x00` exponent `-127` and `0xFF` OCP NaN), allows `int8` unequal value width
-    without allocating Hadamard matrices in `KVSpec.leaves`, routes both `bf16` and `fp16` (and grouped
-    `groups=2`) `mxfp8` pools to Triton `attend_paged` matching decoded float32 attention (multi-slot and
-    `page_size=1`), and compiles on `sm103` with `ptxas` zero spills and zero frame."""
-    from kernel_compile import lowered_for
-    from reference_error import assert_rows_near
+def greedy(layout: KVCache) -> np.ndarray:
+    """What one decoder draws greedily after two prompts, 40 tokens each, through a cache of `layout`."""
+    from dew.inference import TextGeneration
+    from dew.sampling import Sampling
 
-    from dew.nn import kv_cache, kv_formats
-    from dew.nn.kernels import decode_attention, formats
-    from dew.nn.kernels.templates import assembled, product
+    model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=128, dtype="float32")
+    params = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    prompts = np.array([[1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1]])
+    task = TextGeneration(model.with_kv_cache(layout), params, sampling=Sampling(temperature=0))
+    return np.asarray(task(prompts, 40, key=0).tokens)
 
-    rng = np.random.default_rng(19379)
-    fmt = kv_formats.format_of("mxfp8")
-    assert fmt.code_dtype == jnp.dtype(jnp.float8_e4m3fn)
-    assert fmt.scale_dtype == jnp.dtype(product.MXFP8.scale) and fmt.block_size == product.MXFP8.depth
-    assert fmt.scale_shape((2, 8, 16, 128), paged=True) == (2, 8, 16, 4)
-    assert fmt.scale_shape((2, 64, 2, 128), paged=False) == (2, 2, 64, 4)
+
+def test_a_pool_draws_what_the_dense_cache_draws_and_one_too_small_for_every_row_is_refused():
+    """A pool whole, or in two parts of a row each, draws what the dense cache draws; one that cannot give
+    every row its pages, which nobody hands out outside a server, is refused before anything runs."""
     with pytest.raises(ValueError):
-        fmt.validate_width(48)
-    # INT8 rotates keys alone: unequal value width (128/96) and keys_as_values=True validate cleanly in
-    # shape-only `KVSpec.leaves()` without constructing a Hadamard matrix. Intercept `kv_cache.hadamard`
-    # directly (what `KVCache.key_rotation` calls) and verify that `key_rotation` itself trips the guard.
-    orig_hadamards = (kv_cache.hadamard, kv_formats.hadamard)
-
-    def _no_hadamard(_size: int) -> jax.Array:
-        raise AssertionError("KVSpec.leaves() must not allocate a Hadamard matrix")
-
-    kv_cache.hadamard = kv_formats.hadamard = _no_hadamard
-    try:
-        with pytest.raises(AssertionError):
-            KVCache(quantized="int8", page_size=16).key_rotation(128)
-        unequal_leaves = KVSpec(KVCache(quantized="int8", page_size=16), 2, 32, 2, 128, jnp.bfloat16,
-                                value_dim=96).leaves()
-        assert unequal_leaves["cached_value"].shape[-1] == 96
-        shared_int8 = KVSpec(KVCache(quantized="int8", page_size=16), 2, 32, 2, 128, jnp.bfloat16,
-                             keys_as_values=True).leaves()
-        assert "cached_key" in shared_int8 and "cached_value" in shared_int8
-    finally:
-        kv_cache.hadamard, kv_formats.hadamard = orig_hadamards
-    # Canonical E8M0 decode edge bytes: 0x00 (exponent -127) and 0xFF (OCP NaN scale).
-    edge_codes = jnp.ones((2, 64), jnp.float8_e4m3fn)
-    edge_u8 = jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)
-    edge_scales = jax.lax.bitcast_convert_type(edge_u8, jnp.float8_e8m0fnu)
-    got_edge = np.asarray(formats.decode_mx_tile(edge_codes, edge_u8, jnp.float32))
-    ref_edge = np.asarray(formats.MxFp8(edge_codes, edge_scales).decoded(jnp.float32))
-    np.testing.assert_array_equal(np.isnan(got_edge), np.isnan(ref_edge))
-    np.testing.assert_array_equal(got_edge[~np.isnan(ref_edge)], ref_edge[~np.isnan(ref_edge)])
-
-    rows, heads, kv_heads, width = 2, 4, 2, 128
-    q = jnp.asarray(rng.normal(size=(rows, heads, width)) * 0.25, jnp.bfloat16)
-    for page_size, pages_per_row, lengths_np in ((16, 4, [27, 52]), (1, 32, [19, 31])):
-        total_pages = rows * pages_per_row + 4
-        k_raw = jnp.asarray(rng.normal(size=(kv_heads, total_pages, page_size, width)) * 0.5, jnp.bfloat16)
-        v_raw = jnp.asarray(rng.normal(size=(kv_heads, total_pages, page_size, width)) * 0.5, jnp.bfloat16)
-        k_codes, k_scales = fmt.encode(k_raw)
-        v_codes, v_scales = fmt.encode(v_raw)
-        k_dec = fmt.decode(k_codes, k_scales, jnp.bfloat16)
-        v_dec = fmt.decode(v_codes, v_scales, jnp.bfloat16)
-        table = jnp.asarray(rng.permutation(total_pages)[:rows * pages_per_row].reshape(rows, pages_per_row),
-                            jnp.int32)
-        lengths = jnp.asarray(lengths_np, jnp.int32)
-        got = decode_attention.attend_paged(
-            q, k_codes, v_codes, table, lengths, scales=kv_formats.ScalePair(k_scales, v_scales),
-            interpret=True)
-        ref = decode_attention.attend_paged(q, k_dec, v_dec, table, lengths, interpret=True)
-        assert_rows_near(got.reshape(-1, width), ref.reshape(-1, width),
-                         f"mxfp8 paged decode page={page_size}", scaled=2e-2)
-
-    s_q = jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16)
-    s_kv = jax.ShapeDtypeStruct((2, 16, 16, 128), jnp.float8_e4m3fn)
-    s_sc = jax.ShapeDtypeStruct((2, 16, 16, 4), jnp.float8_e8m0fnu)
-    s_tab = jax.ShapeDtypeStruct((2, 8), jnp.int32)
-    s_len = jax.ShapeDtypeStruct((2,), jnp.int32)
-
-    def compiled_paged(q_in, kc, vc, tab, ln, ks, vs):
-        return decode_attention.attend_paged(
-            q_in, kc, vc, tab, ln, scales=kv_formats.ScalePair(ks, vs))
-
-    compiled = lowered_for(compiled_paged, (s_q, s_kv, s_kv, s_tab, s_len, s_sc, s_sc), "sm103").compile()
-    bins = [b for b in assembled.binaries(compiled) if b.kernel.startswith("paged_decode_attention")]
-    assert bins and not any(b.spills or b.frame for b in bins), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in bins]
-
-    _check_mxfp8_kvstore_end_to_end(rng, rows, heads, kv_heads, width)
+        greedy(KVCache(page_size=16, pages=10))
+    dense = greedy(KVCache())
+    for layout in (KVCache(page_size=16), KVCache(page_size=16, groups=2)):
+        np.testing.assert_array_equal(greedy(layout), dense)
 
 
-def _check_mxfp8_kvstore_end_to_end(rng, rows: int, heads: int, kv_heads: int, width: int) -> None:
-    """Verify `KVStore` with `KVCache(quantized='mxfp8')` in dense, paged (`bf16` and `fp16`), and grouped
-    (`groups=2`) layouts: write, mixed `write_tokens`, reach-bounded `read`, sparse `gather`, and
-    `KVStore.decode` routing to `'triton'`."""
-    from reference_error import assert_rows_near
+ROWS, CAPACITY, PAGE, KV_HEADS, WIDTH = 4, 96, 16, 2, 64
+"""The stores below: their rows, a row's slots and a page's, and their key heads, 64 wide."""
 
-    from dew.nn import kv_cache, kv_formats
-    from dew.nn.kernels import generation
-    from dew.nn.paged_entries import GroupedRows
 
-    cap = 64
-    pos = jnp.broadcast_to(jnp.arange(cap, dtype=jnp.int32), (rows, cap))
-    lengths = jnp.asarray([27, 52], jnp.int32)
-    fmt = kv_formats.format_of("mxfp8")
+class Store(nn.Module):
+    """One attention module's store of `layout`: `keys` and `values` `[rows, slots, heads, width]` written,
+    slot 5 by a serving step's own write (`write_tokens`), and read back to a reach of 32 and at `slots`; or,
+    given a `query`, decoded by the paged `kernel`, the store's own choice where None."""
 
-    class Probe(nn.Module):
-        layout: KVCache
+    layout: KVCache
+    kernel: str | None = None
 
-        @nn.compact
-        def __call__(self, key, value, positions, query, lens):
-            store = KVStore.open(self, KVSpec(self.layout, rows, cap, kv_heads, width, key.dtype))
-            if not self.has_variable("cache", "init"):
-                self.variable("cache", "init", lambda: True)
-                return None
-            store.write(key, value, positions)
-            tok_rows = GroupedRows(
-                jnp.tile(jnp.arange(rows // self.layout.groups, dtype=jnp.int32), self.layout.groups),
-                groups=self.layout.groups)
-            store.write_tokens(key[:, 0], value[:, 0], tok_rows, jnp.asarray([0, 0], jnp.int32))
-            with kv_cache.reaching(32):
-                rk, rv = store.read(cut=True)
-            gk, gv = store.gather(jnp.asarray([[0, 5, 19], [1, 17, 51]], jnp.int32))
-            if self.layout.page_size is not None:
-                with generation.assumed("sm103"):
-                    kernel = store.paged_kernel(query, softcap=None, arithmetic=False, named="auto")
-                    assert kernel == "triton", kernel
-                    out = store.decode(query, lens, kernel, None)
-            else:
-                out = None
-            return rk, rv, gk, gv, out
+    @nn.compact
+    def __call__(self, keys, values, slots=None, *, query=None, lengths=None, at=None):
+        store = KVStore.open(self, KVSpec(self.layout, ROWS, CAPACITY, KV_HEADS, WIDTH, keys.dtype,
+                                          value_dim=values.shape[-1]))
+        if query is not None:
+            kernel = self.kernel or store.paged_kernel(query, softcap=None, arithmetic=False, named="auto")
+            assert kernel is not None
+            return store.decode(query, lengths, kernel, None, at=at)
+        store.write(keys.at[:, 5].set(0), values.at[:, 5].set(0),
+                    jnp.broadcast_to(jnp.arange(CAPACITY), keys.shape[:2]))
+        groups = self.layout.groups
+        rows = GroupedRows(jnp.tile(jnp.arange(ROWS // groups), groups), groups=groups)
+        store.write_tokens(keys[:, 5], values[:, 5], rows, jnp.full(ROWS, 5))
+        with kv_cache.reaching(32):
+            reached = store.read(cut=True)
+        return reached, store.gather(slots)
 
-    for layout, run_dt in (
-        (KVCache(quantized="mxfp8"), jnp.bfloat16),
-        (KVCache(quantized="mxfp8", page_size=16), jnp.bfloat16),
-        (KVCache(quantized="mxfp8", page_size=16), jnp.float16),
-        (KVCache(quantized="mxfp8", page_size=16, groups=2), jnp.bfloat16),
-    ):
-        k_in = jnp.asarray(rng.normal(size=(rows, cap, kv_heads, width)) * 0.5, run_dt)
-        v_in = jnp.asarray(rng.normal(size=(rows, cap, kv_heads, width)) * 0.5, run_dt)
-        q_in = jnp.asarray(rng.normal(size=(rows, heads, width)) * 0.25, run_dt)
-        k_ref = fmt.decode(*fmt.encode(k_in), run_dt)
-        v_ref = fmt.decode(*fmt.encode(v_in), run_dt)
-        probe = Probe(layout)
-        cache = probe.init(jax.random.key(0), k_in, v_in, pos, q_in, lengths)["cache"]
-        key_scale = cache["key_scale"]
-        assert isinstance(key_scale, jax.Array) and key_scale.dtype == jnp.dtype(jnp.float8_e8m0fnu)
-        rk, rv, gk, gv, out = probe.apply({"cache": cache}, k_in, v_in, pos, q_in, lengths,
-                                          mutable=["cache"])[0]
-        assert rk.shape == (rows, 32, kv_heads, width)
-        np.testing.assert_array_equal(np.asarray(rk), np.asarray(k_ref[:, :32]))
-        np.testing.assert_array_equal(np.asarray(rv), np.asarray(v_ref[:, :32]))
-        np.testing.assert_array_equal(np.asarray(gk[0]), np.asarray(k_ref[0, [0, 5, 19]]))
-        np.testing.assert_array_equal(np.asarray(gv[1]), np.asarray(v_ref[1, [1, 17, 51]]))
-        if out is not None:
-            from dew.nn.kernels.templates import attention as template
 
-            ref_out = template.reference(
-                q_in[:, None], k_ref, v_ref, template.spans(1, cap, rows, lengths=lengths))[:, 0]
-            assert_rows_near(out.reshape(-1, width), ref_out.reshape(-1, width),
-                             "kvstore mxfp8 paged decode", scaled=2e-2)
+def filled(layout: KVCache, keys, values, slots):
+    """A store of `layout` holding `keys` and `values`, its pages drawn within each group, and what it reads
+    back of them (`Store`)."""
+    store = Store(layout)
+    cache = store.init(jax.random.key(0), keys, values, slots)["cache"]
+    if layout.page_size is not None:
+        each = ROWS // layout.groups * CAPACITY // PAGE
+        rng = np.random.default_rng(19335)
+        cache = {**cache, "page_table": jnp.asarray(np.concatenate(
+            [rng.permutation(each).reshape(-1, CAPACITY // PAGE) for _ in range(layout.groups)]), jnp.int32)}
+    read, written = store.apply({"cache": cache}, keys, values, slots, mutable=["cache"])
+    return read, written["cache"]
+
+
+def stored(values, quantized: str | None):
+    """`values` as a cache of `quantized` holds them."""
+    if quantized is None:
+        return values
+    form = kv_formats.format_of(quantized)
+    return form.decode(*form.encode(values), values.dtype)
+
+
+@pytest.mark.parametrize("layout, dtype, value_width", [
+    (KVCache(quantized="int8"), "float32", 48),
+    (KVCache(quantized="float8_e4m3fn", page_size=PAGE), "float32", 64),
+    (KVCache(quantized="mxfp8"), "bfloat16", 64),
+    (KVCache(quantized="mxfp8", page_size=PAGE, groups=2), "float16", 64)],
+    ids=["int8", "float8 paged", "mxfp8", "mxfp8 grouped"])
+def test_a_store_reads_back_its_formats_rounding_of_what_was_written(layout, dtype, value_width):
+    """Keys and values written to a quantized store by a call and by a serving step, read back to a reach
+    and at slots of each row's own: the codes and scales of the format, to the bit, at the slots they were
+    written at. An int8 store turns its keys alone, so its values may be of any width. The per-head formats
+    round as NumPy does in IEEE arithmetic: the scale the largest magnitude over the code's, the code the
+    nearest."""
+    draws = np.random.default_rng(19379)
+    keys, values = (jnp.asarray(draws.normal(size=(ROWS, CAPACITY, KV_HEADS, width)), dtype)
+                    for width in (WIDTH, value_width))
+    slots = jnp.asarray(np.sort(draws.permuted(np.tile(np.arange(CAPACITY), (ROWS, 1)), axis=1)[:, :3]))
+    (reached, gathered), _ = filled(layout, keys, values, slots)
+    basis = layout.key_rotation(WIDTH)
+    turned = keys if basis is None else kv_formats.rotated(keys, basis)
+    for whole, read, taken in zip((turned, values), reached, gathered, strict=True):
+        held = np.asarray(stored(whole, layout.quantized))
+        np.testing.assert_array_equal(read, held[:, :32])
+        np.testing.assert_array_equal(taken, held[np.arange(ROWS)[:, None], slots])
+    form = kv_formats.format_of(layout.quantized)
+    if form.block_size is None:
+        wide, most = np.asarray(values, np.float32), {"int8": 127, "float8_e4m3fn": 448}[layout.quantized]
+        codes, scales = form.encode(values)
+        scale = np.abs(wide).max(axis=-1) / np.float32(most)
+        np.testing.assert_array_equal(scales, scale)
+        near = wide * (np.float32(1) / scale)[..., None]
+        np.testing.assert_array_equal(codes, (np.rint(near) if layout.quantized == "int8" else near).astype(
+            form.code_dtype))
+
+
+@INTERPRETS
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("target, kernel, quantized, groups, own, devices", [
+    ("sm90", None, None, 2, False, 1), ("sm90", "template", "float8_e4m3fn", 1, True, 1),
+    (None, "triton", None, 1, True, 1), ("sm103", None, "mxfp8", 1, False, 1),
+    ("sm103", None, "mxfp8", 2, True, 1), ("sm90", "template", None, 2, False, 2),
+    ("sm90", "template", "float8_e4m3fn", 2, True, 2)])
+def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target, kernel, quantized, groups,
+                                                                          own, devices):
+    """A decode over a pool whose pages are drawn, by the attention template and by Dew's Pallas kernel, each
+    interpreted: on par with the reference over the same rows gathered (check 1). A query reads its row's
+    first slots, or, two a row, slots of its own (a sparse layer's kept keys), one of them a lone slot's; a
+    quantized pool's codes where they lie; a pool of two groups of rows through each group's own part. Over
+    the two devices whose rows the groups are, each device reads its own group's pages and the compiled step
+    gathers no pool (row 19335: every device was handed every group's pages at every layer of every step)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.templates import attention as template
+
+    layout = KVCache(page_size=PAGE, groups=groups, quantized=quantized)
+    queries, kept = (2, 37) if own else (1, CAPACITY)
+    rng = np.random.default_rng(19335)
+    slots = np.tile(np.arange(CAPACITY, dtype=np.int32), (ROWS, queries, 1))
+    if own:
+        slots = np.sort(rng.permuted(slots, axis=-1)[..., :kept], axis=-1)
+    lengths = rng.integers(2, kept + 1, ROWS * queries).astype(np.int32)
+    lengths[:2] = kept, 1
+    slots = np.where(np.arange(kept) < lengths.reshape(ROWS, queries, 1), slots, 0)
+    mesh, texts = Mesh(np.array(jax.devices()[:devices]), ("data",)), []
+
+    def drawn(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 3)
+        return (*(jax.random.normal(stream, (ROWS, CAPACITY, KV_HEADS, WIDTH), jnp.bfloat16)
+                  for stream in streams[:2]),
+                jax.random.normal(streams[2], (ROWS * queries, 2 * KV_HEADS, WIDTH), jnp.bfloat16))
+
+    fill = jax.jit(lambda keys, values: filled(layout, keys, values, jnp.zeros((ROWS, 1), jnp.int32))[1])
+
+    @jax.jit
+    def step(cache, keys, values, query, lengths, at):
+        return Store(layout, kernel).apply({"cache": cache}, keys, values, query=query, lengths=lengths,
+                                           at=at, mutable=["cache"])[0]
+
+    @as_given
+    def ours(keys, values, query):
+        cache = fill(keys, values)
+        by_row, by_page = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in (("data",), (None, "data")))
+        cache = {name: jax.device_put(leaf, by_row if name == "page_table" else by_page)
+                 for name, leaf in cache.items()}
+        given = cache, *jax.device_put((keys, values, query, lengths, slots if own else None), by_row)
+        placed = contextlib.nullcontext() if devices == 1 else jax.set_mesh(mesh)
+        assumed = contextlib.nullcontext() if target is None else generation.assumed(target)
+        with nn.logical_axis_rules(DEFAULT_RULES), placed, assumed:
+            if not texts:
+                texts.append(step.lower(*given).compile().as_text())
+            return np.asarray(step(*given))
+
+    def reference(keys, values, query):
+        read = (stored(held, quantized)[np.arange(ROWS)[:, None, None], slots].reshape(
+            ROWS * queries, kept, KV_HEADS, WIDTH) for held in (keys, values))
+        spans = template.spans(1, kept, ROWS * queries, lengths=jnp.asarray(lengths))
+        return template.reference(query[:, None], *read, spans)[:, 0]
+
+    assert_as_exact(ours, jax.jit(reference), drawn, f"a pool decoded, {target}, {kernel}, {quantized}, "
+                    f"{groups}, {own}, {devices}", seeds=8)
+    gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
+    assert not gathers, gathers
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=2)
+def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mesh_splitting_rows():
+    """A paged decode step's choice between the TPU's paged kernel, for rows each holding one document, and
+    the gathered rows a row's own document narrows stays a conditional, which runs one branch, under the
+    layers' scanned stack and on a v6e mesh splitting the rows, where a select would run both."""
+    from sharded import placed, tpu_mesh
+
+    mesh = tpu_mesh(data=2)
+    # Heads 128 wide, the kernel's lanes.
+    decoder = CausalTransformer(vocab_size=29, emb_features=32, num_layers=2, num_heads=4, num_kv_heads=2,
+                                head_dim=128, mlp_features=64, max_seq_len=64, dtype="bfloat16",
+                                kv_cache=KVCache(page_size=16))
+    tokens = jax.ShapeDtypeStruct((2, 1), jnp.int32)
+    params = jax.eval_shape(decoder.init, jax.random.key(0), tokens)
+    cache = jax.eval_shape(lambda params: allocated_cache(decoder, params, 2), params)
+
+    def step(params, cache, tokens):
+        return decoder.apply({**params, "cache": cache}, tokens, decode=True, mutable=["cache"])
+
+    with generation.assumed("v6e"), jax.set_mesh(mesh), jax.default_matmul_precision("default"):
+        traced = jax.jit(step).trace(placed(params, mesh), placed(cache, mesh), placed(tokens, mesh, "data"))
+
+    def conditional(equation) -> bool:
+        return equation.primitive.name == "cond"
+
+    def launches(graph, **within) -> bool:
+        return any(equation.primitive.name == "pallas_call"
+                   for equation in equations(graph, platform="tpu", **within))
+
+    holding = [[launches(branch) for branch in equation.params["branches"]]
+               for equation in equations(traced.jaxpr, platform="tpu")
+               if conditional(equation) and launches(equation.params)]
+    assert holding and all(sum(branches) == 1 for branches in holding), holding
+    assert not launches(traced.jaxpr, prune=conditional)
+
+
+@COMPILES_ON_CPU
+def test_the_paged_kernel_over_block_scaled_codes_spills_nothing():
+    """Dew's paged kernel over an MXFP8 pool (`KVCache(quantized="mxfp8")`, a scale of a power of two a
+    block of 32), assembled for an sm103: no register spilled and no frame. The tile its loads decode holds
+    the format's edge scales, 2^-127 and the NaN of 0xFF, as the format's own decode does; and a width no
+    block divides is refused (row 19379)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import decode_attention, formats
+    from dew.nn.kernels.templates import assembled
+
+    with pytest.raises(ValueError):
+        kv_formats.format_of("mxfp8").validate_width(48)
+    codes, edges = jnp.ones((2, 64), jnp.float8_e4m3fn), jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)
+    np.testing.assert_array_equal(
+        formats.decode_mx_tile(codes, edges, jnp.float32),
+        formats.MxFp8(codes, jax.lax.bitcast_convert_type(edges, jnp.float8_e8m0fnu)).decoded(jnp.float32))
+
+    def attend(query, keys, values, table, lengths, key_scales, value_scales):
+        return decode_attention.attend_paged(query, keys, values, table, lengths,
+                                             scales=kv_formats.ScalePair(key_scales, value_scales))
+
+    held = jax.ShapeDtypeStruct((2, 16, 16, 128), jnp.float8_e4m3fn)
+    scales = jax.ShapeDtypeStruct((2, 16, 16, 4), jnp.float8_e8m0fnu)
+    given = (jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16), held, held,
+             jax.ShapeDtypeStruct((2, 8), jnp.int32), jax.ShapeDtypeStruct((2,), jnp.int32), scales, scales)
+    ours = [each for each in assembled.binaries(lowered_for(attend, given, "sm103").compile())
+            if each.kernel.startswith("paged_decode_attention")]
+    assert ours and not any(each.spills or each.frame for each in ours), ours

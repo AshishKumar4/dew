@@ -2,10 +2,12 @@
 GEMM's own portable branch (`kernels.gemm`): its products as the call's precision multiplies them
 (`as_multiplied`), dense (`xla_dot`) and ragged (`xla_ragged_dot`, its rows placed past the groups,
 `ragged_placement`), a step-scaled one (`step_scaled`), a projection differentiated by its own products
-(`portable_projection`), and the platform choice between a kernel and them (`_on_platform`)."""
+(`portable_projection`), the small product a decode step forms as its reduction (`small_product`), and the
+platform choice between a kernel and them (`_on_platform`)."""
 
 import contextlib
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -19,7 +21,19 @@ from dew._rime.op_work import eight
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import Realization, Statement, bind, held_together
-from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
+from ..precision import (
+    accumulated,
+    at_least_fp32,
+    computed_einsum,
+    exact_products,
+    float32_einsum,
+    fp32_sum,
+    ragged,
+    rounded_operand,
+    scaled_partial,
+    stated_algorithm,
+)
+from ..sharding import explicit_spec
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
 
@@ -505,3 +519,38 @@ _decoded_ragged_dot = bind(Statement("test_a_window_product_holds_every_order", 
 past the groups masked), bound by its meaning, the fp32 rows' ragged dot at the configured precision
 (`derivatives.bind`): its rows' tangent the ragged dot of the whole fp32 direction, whose transpose
 multiplies the whole cotangent; a frozen matrix moves nothing."""
+
+
+TERMS = 16
+"""The most terms a small product under a tile's rows sums one by one (a read's knots, an adapter's rank)."""
+
+
+def small_product(subscripts: str, rows: jax.Array, matrix: jax.Array, *, precision: PrecisionLike = None,
+                  dtype=None, tokens: int | None = None) -> jax.Array:
+    """`jnp.einsum(subscripts, rows, matrix)` of a small matrix no layer projects (a router's, a loop read's
+    adapter's), one or a stack the same rows read (`'...d,rdk->...rk'`), the contracted axes in one order in
+    both. Under a tile's rows on a GPU (`grouped_matmul.under_a_tile`; `tokens` of them where a table's rows
+    are fewer) it is the reduction it means, summed in at least float32, into which XLA fuses what forms its
+    operands, or its few `TERMS`' sum: a launch reads them written and pads its rows. Elsewhere, and where the
+    call or its run states a dot algorithm that rounds the operands (`exact_products`) or an Explicit axis
+    splits the matrix, which may split the rows too and only a contraction takes on two axes, it is that
+    einsum, at `precision` or in the compute `dtype` a layer names (`computed_einsum`)."""
+    from .grouped_matmul import under_a_tile
+
+    first, second = subscripts.split("->")[0].replace("...", "").split(",")
+    extents = dict(zip(second, matrix.shape[-len(second):], strict=True))
+    depth = math.prod(extents[name] for name in second if name in first)
+    compute = jnp.result_type(rows, matrix) if dtype is None else jnp.dtype(dtype)
+    if not (under_a_tile(rows.size // depth if tokens is None else tokens)
+            and exact_products(precision, compute) and explicit_spec(matrix) is None):
+        return (float32_einsum(subscripts, rows, matrix, precision=precision) if dtype is None
+                else computed_einsum(subscripts, rows, matrix, dtype=dtype))
+    # The rows beside the matrix, one of each of its own axes.
+    rows = rows.reshape(*rows.shape[:rows.ndim - len(first)],
+                        *(extents[name] if name in first else 1 for name in second))
+    rows, matrix = (each.astype(compute).astype(at_least_fp32(compute)) for each in (rows, matrix))
+    axes = tuple(at - len(second) for at, name in enumerate(second) if name in first)
+    if len(axes) == 1 and depth <= TERMS:
+        return functools.reduce(jnp.add, map(jnp.multiply, *(
+            jnp.moveaxis(each, axes[0], 0) for each in (rows, matrix))))
+    return fp32_sum(rows * matrix, axes)

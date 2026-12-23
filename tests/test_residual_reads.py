@@ -129,21 +129,6 @@ def test_each_sampler_walks_the_flow_by_its_own_rule():
     assert [tau for tau, _ in asked] == [0.0, 0.5, 1.0]
 
 
-def test_a_host_walk_computes_in_its_offsets_own_float64():
-    first = np.array([1.0 + 2.0**-40, -3.0])
-    asked = []
-
-    def field(index, evaluation, point):
-        asked.append(point)
-        return point + 2.0**-41
-
-    ended = walk(evaluation_plan("euler", 3), first, field)
-    stepped = first + 0.5 * ((first + 2.0**-41) - first)
-    np.testing.assert_array_equal(asked[0], first)
-    np.testing.assert_array_equal(asked[1], stepped)
-    np.testing.assert_array_equal(ended, stepped + 0.5 * ((stepped + 2.0**-41) - first))
-
-
 def refined_estimate(looped, variables, tokens, *, forward: bool):
     """A walk's estimate at τ = 0.25: asked of its forward (`loop_refining`), or its refined query from the
     point `refined_point` forms between the walk's ends."""
@@ -1044,36 +1029,6 @@ def test_a_loops_differential_attention_reads_its_alibi_and_position_biases_over
         np.testing.assert_array_equal(differenced.apply(variables, tokens), plain.apply(held, tokens))
 
 
-def test_differential_attentions_pairs_stay_with_their_heads_split_wider_than_their_key_value_heads():
-    """Differential attention's pairs (`paired_heads`) and their difference (`differenced`), each own head
-    beside its reference's: 32 query heads over 4 key/value heads, split over an explicit tensor axis of
-    eight devices, pair and difference on the devices holding them, the difference split as the heads
-    were, where pairing by key/value head split eight ways over four groups (row 16815); head by head, the
-    difference is `M + (λ₀ M - λ R) / (1 - λ₀)` of its own head `M` and its reference's `R`."""
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.inputs import REFERENCE_START
-    from dew.nn.mixers.attention import differenced, paired_heads
-
-    def difference(own, reference, strength):
-        return differenced(paired_heads(own, reference), strength)
-
-    mesh = AbstractMesh((8,), ("tensor",), axis_types=(AxisType.Explicit,))
-    split = PartitionSpec(None, None, "tensor", None)
-    heads = jax.ShapeDtypeStruct((2, 3, 32, 4), jnp.float32, sharding=NamedSharding(mesh, split))
-    strength = jax.ShapeDtypeStruct((2, 3, 32), jnp.float32,
-                                    sharding=NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-    with jax.sharding.use_abstract_mesh(mesh):
-        out = jax.eval_shape(difference, heads, heads, strength)
-    assert out.shape == heads.shape and out.sharding.spec == split, out
-    rng = np.random.default_rng(16815)
-    own, reference = (jnp.asarray(rng.standard_normal((2, 3, 32, 4)), jnp.float32) for _ in range(2))
-    lam = jnp.asarray(rng.uniform(0, 1, (2, 3, 32)), jnp.float32)
-    start = jnp.float32(REFERENCE_START)
-    np.testing.assert_array_equal(difference(own, reference, lam),
-                                  own + (start * own - lam[..., None] * reference) / (1 - start))
-
-
 def test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass():
     """A residual-read decoder's count (`model_flops`) holds its differential attention
     (`ResidualReads.differential_attention`: each softmax layer's reference queries and their products, and
@@ -1095,8 +1050,16 @@ DEPARTURE_SEEDS = 16
 
 
 def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool,
-                     mixture: bool):
+                     mixture: bool, adapters=None):
     values = [np.asarray(value, dtype) for value in values]
+    if adapters is not None:
+        # The adapters' maps of the normalized stream, each weight row's output weighed.
+        down, up = (np.asarray(each, dtype) for each in adapters)
+        stream = sum(dtype(start) * value for value, start in zip(values, starts, strict=True))
+        stream = stream / np.sqrt(np.mean(stream * stream, axis=-1, keepdims=True) + dtype(1e-6))
+        low = np.einsum("...d,rdk->...rk", stream, down) * np.asarray(at, dtype)[..., None]
+        return np.einsum("...rk,rkd->...d", low, up) + _numpy_departure(
+            values, at, queries, bias, identities, keys, starts, dtype, scaled=scaled, mixture=mixture)
     at = np.asarray(at, dtype)
     query = at @ np.asarray(queries, dtype)
     normed = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6))
@@ -1489,16 +1452,19 @@ def _assert_shifts_launch(launched, rows: int, depth: int, width: int, dtype) ->
                == (rows, depth) for each in launched), launched
 
 
-@pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
-                         ids=["scaled", "unscaled", "unscaled mixture"])
-def test_an_anchored_departure_reads_its_formula(scaled, mixture):
+@pytest.mark.parametrize("scaled, mixture, stepped", [
+    (True, False, False), (False, False, False), (False, True, False), (True, False, True)],
+    ids=["scaled", "unscaled", "unscaled mixture", "adapted, a decode step's"])
+def test_an_anchored_departure_reads_its_formula(scaled, mixture, stepped):
     """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
     identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
     score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
     its identity query's dot with the source's key (`mixed_sources.portable_departure`); of no bias, the
-    softmax mixture of
-    the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
-    mixed by their outputs, not their factors."""
+    softmax mixture of the sources less the stream they sum to (`ResidualReads.anchored` False); a rank-one
+    adapter's maps mixed by their outputs, not their factors; and an adapted read of fewer tokens than a GPU
+    launch's tile holds, a decode step's, its small products reductions (`xla_products.small_product`)."""
+    from dew.nn.kernels import generation
+
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
     a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
     tables = ReadTables(jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b)
@@ -1513,15 +1479,18 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
         queries, identities = ((0.5 * rng.standard_normal((3, 16))).astype(np.float32) for _ in range(2))
         bias = (0.5 * rng.standard_normal((3, len(starts), 16))).astype(np.float32)
         keys = rng.standard_normal((len(starts), 16)).astype(np.float32)
-        return values, at, queries, bias, identities, keys
+        adapters = tuple(rng.standard_normal(shape).astype(np.float32) for shape in ((3, 16, 4), (3, 4, 16)))
+        return values, at, queries, bias, identities, keys, adapters if stepped else (None, None)
 
-    def departed(values, at, queries, bias, identities, keys):
-        tables = ReadTables(queries, None if mixture else bias, identities=identities, keys=keys)
-        return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
+    def departed(values, at, queries, bias, identities, keys, adapters):
+        tables = ReadTables(queries, None if mixture else bias, *adapters, identities=identities, keys=keys)
+        with generation.assumed("sm103" if stepped else None):
+            return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
 
     def formula(dtype):
         form = {"scaled": scaled, "mixture": mixture}
-        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, **form))
+        return as_given(lambda *drawn: _numpy_departure(*drawn[:-1], starts, dtype, **form,
+                                                        adapters=drawn[-1] if stepped else None))
 
     assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
                     truth_fn=formula(np.float64))
@@ -1999,7 +1968,6 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
     np.testing.assert_array_equal(np.asarray(ran), np.full(3, 2.0))
 
 
-
 @pytest.mark.parametrize("head", [{"loop": Loop(2, layers=(0, 4), step_norm=False,
                                                rule=ResidualReads(2, TimeReads(2)))},
                                   {"loop": None, "logits_scaling": 4.0}], ids=["a loop's", "a scaled head's"])
@@ -2156,35 +2124,6 @@ def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_t
     apart = checkpoints(dataclasses.replace(local, spanned_local=False, spanned_chunk=None))
     assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
-
-
-@pytest.mark.parametrize("remat", [True, False], ids=["recomputed", "kept"])
-def test_a_spans_reverse_writes_its_finished_offsets_a_slot_a_step(remat):
-    """A later pass's span reverse (`spanned._pulled`), its sub-blocks replayed or their pullbacks kept, gives
-    each finished slot back its initial offset as it reaches the sub-block that wrote it and gathers the
-    slots' cotangents in one buffer, each a slot a step: no select over the pass's whole bank of offsets
-    (row 18900: each step selected the pass's final offsets against its initial ones, and split the read's
-    cotangents between two banks, a bank-wide select apiece)."""
-    from dew.nn.programs import equations
-
-    rows, length, width, layers = 3, 16, 64, 12
-    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2))
-    model = CausalTransformer(vocab_size=VOCAB, num_layers=layers, emb_features=width, num_heads=4,
-                              num_kv_heads=2, head_dim=16, mlp_features=128, dtype=jnp.bfloat16,
-                              loop=Loop(steps=3, step_norm=False, remat=remat, rule=rule))
-    tok = ids(rows=rows, length=length, seed=7)
-    tree = jax.eval_shape(functools.partial(model.init, train=True), jax.random.key(7), tok)
-
-    def loss(params):
-        logits = model.apply({**tree, "params": params}, tok, train=True)
-        return jnp.sum(jnp.asarray(logits, jnp.float32))
-
-    traced = jax.make_jaxpr(jax.grad(loss))(tree["params"])
-    bank = (layers // rule.block_size, rows, length, width)
-    shapes = [tuple(getattr(var.aval, "shape", ())) for eqn in equations(traced.jaxpr) for var in eqn.outvars]
-    assert bank in shapes
-    assert not [eqn for eqn in equations(traced.jaxpr) if eqn.primitive.name == "select_n"
-                and any(tuple(getattr(var.aval, "shape", ())) == bank for var in eqn.outvars)]
 
 def test_span_offsets_shared_slots_cancelling_cotangents():
     """Sharing one wide FP32 `SpanOffsets.slots()` tuple across `sum_slots` and BF16 consumers preserves

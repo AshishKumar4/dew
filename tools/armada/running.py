@@ -476,9 +476,12 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
 
 
 def write_verdict(out: Path, rows: list[dict]) -> None:
-    """Atomically replace `out` with verdict `rows` so readers never see torn JSON."""
+    """Atomically replace `out` with verdict `rows` so readers never see torn JSON, each row that ran naming
+    what computed it (host.py's `arithmetic`): a check of rounding red on one is no red of another's."""
+    here = ci.digests.host().arithmetic()
     tmp = out.with_name(f"{out.name}.tmp")
-    tmp.write_text(json.dumps({"rows": rows}))
+    tmp.write_text(json.dumps({"rows": [found if "cached" in found else {**found, "arithmetic": here}
+                                        for found in rows]}))
     tmp.replace(out)
 
 

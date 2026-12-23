@@ -27,7 +27,7 @@ from typing import NamedTuple, Protocol
 import jax
 
 from dew import _environment
-from dew._builds import dew_cache_dir
+from dew._builds import dew_cache_dir, rime_compiler_identity
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
 from dew._files import is_uri, publisher, write_atomically, written_once
@@ -429,12 +429,17 @@ def uncached() -> Iterator[None]:
 @functools.cache
 def plugin_builds() -> str:
     """The build of each CUDA PJRT plugin installed, in order of the builds' names (an order any other reader
-    of the installed wheels can take): `-<build>-<version>` each. The GPU compile, XLA's, Triton's and Mosaic
-    GPU's, runs in the plugin, and Dew builds its plugins again under one jax and jaxlib, a version each
+    of the installed wheels can take): `-<build>-<version>` each, followed by `-rime-<version>-<digest>`
+    identifying both the installed `rime` planner wheel and the active `librime_xla.so` DSO
+    (`dew._builds.rime_compiler_identity`). The GPU compile, XLA's, Triton's, Mosaic GPU's and Rime's, runs
+    in the plugin and Rime, and Dew builds its plugins again under one jax and jaxlib, a version each
     (row 3560). Read once: a process installs none while it runs, and each read scans the installed
     distributions' metadata (row 11803: a kernel pick's every store and read named its file through it)."""
-    return "".join(f"-{build}-{importlib.metadata.version(f'jax-{build}-pjrt')}"
-                   for build in sorted(cuda_builds()))
+    builds = sorted(cuda_builds())
+    suffix = "".join(f"-{build}-{importlib.metadata.version(f'jax-{build}-pjrt')}" for build in builds)
+    rime_ver, rime_digest = rime_compiler_identity()
+    parts = [part for part in (rime_ver, rime_digest[:16] if rime_digest else None) if part]
+    return f"{suffix}-rime-{'-'.join(parts)}" if parts else suffix
 
 
 def cuda_libraries() -> tuple[tuple[str, int | None], ...]:
@@ -881,11 +886,6 @@ def bind_again(bound: tuple) -> None:
     if (held := _held_by(KERNEL_BOUND)) is not None:
         held.found.extend(bound)
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
-keys its trace caches on their values' identities so a cached trace records again, and the program is the
-same under any of them, as the persistent cache's key reads none."""
-
 
 READ_AS_FACTS: set[contextvars.ContextVar] = set()
 """The context variables of Dew's a trace reads only through a traced fact (`read_as_fact`), which the key of
@@ -1288,10 +1288,22 @@ shift."""
 
 DEPTH_CONTIGUOUS = _context(default_value=frozenset(), priced=False)
 """The stored paths (key names) of the weights the program traced reads with their depth contiguous
-(`dew.inference.serving_kernel.parameter_formats`), keyed on as `GATHERED` is: each projection reading one
+(`dew.inference.serving_kernel.depth_formats`), keyed on as `GATHERED` is: each projection reading one
 presents that matrix as it lies (`dew.nn.kernels.projections.depth_contiguous`), so no launch relayouts a
 weight, and a program traced over one physical order is never run over another; registered after
 `OFFLOADED` so existing context labels never shift."""
+
+KERNEL_READS = _context(None)
+"""The collection `dew.nn.kernels.readers.readers_layout` has each served weight's read recorded into, as data
+(`readers.laid`): JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a
+step traced before (a server's second layout over the same model) traces, and records, again; a held trace
+keys on whether one collects, and collects its reads again (`collecting`); registered after `DEPTH_CONTIGUOUS`
+so existing context labels never shift."""
+
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND, KERNEL_READS)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
+keys its trace caches on their values' identities so a cached trace records again, and the program is the
+same under any of them, as the persistent cache's key reads none."""
 
 
 def keeps_picks() -> bool:

@@ -34,10 +34,10 @@ from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32, widened_reduction
 
 __all__ = ["TokenGate", "brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence",
-           "label_derivative", "label_entry", "label_logit", "label_terms", "log_probs", "partition",
-           "probabilities", "ranked_probability", "rescaled", "segment_log_partition", "segment_partition",
-           "smoothed", "soft_cross_entropy", "softmax_tangent", "spherical", "supported_likelihoods",
-           "tangent_at_logits", "target_loss", "token_gate", "token_log_probs"]
+           "label_derivative", "label_entry", "label_logit", "label_terms", "likeliest", "log_probs",
+           "partition", "probabilities", "ranked_probability", "rescaled", "segment_log_partition",
+           "segment_partition", "smoothed", "soft_cross_entropy", "softmax_tangent", "spherical",
+           "supported_likelihoods", "tangent_at_logits", "target_loss", "token_gate", "token_log_probs"]
 
 TokenGate = Literal["none", "entropy_top20", "entropy_full", "probability"]
 """Per-token detached cross-entropy gate: uniform (`none`), EAFT top-20 normalized entropy (`entropy_top20`,
@@ -326,6 +326,19 @@ def token_log_probs(logits: jax.Array, tokens: jax.Array) -> jax.Array:
     `tokens` is `logits.shape[:-1]` of ids and the result has that shape.
     """
     return -cross_entropy(logits, tokens)
+
+
+def likeliest(logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Each row's likeliest token over the last axis (int32), its log probability as `token_log_probs` takes
+    it, and whether the row holds a distribution (`dew._distributions.wellformed`): two walks of the row, the
+    argmax, whose logit is the row's maximum, and the sum of exponentials scaled to it."""
+    logits = widened(logits)
+    token = jnp.argmax(logits, axis=-1).astype(jnp.int32)
+    peak = jnp.take_along_axis(logits, token[..., None], axis=-1)
+    held = jnp.isfinite(peak)
+    mass, = widened_reduction(lambda rows, peak: (jnp.log(jnp.sum(jnp.exp(rows - peak), axis=-1)),),
+                              logits, jnp.where(held, peak, 0))
+    return token, -mass, held[..., 0]
 
 
 def partition(logits: jax.Array, over=None) -> tuple[jax.Array, jax.Array, jax.Array]:

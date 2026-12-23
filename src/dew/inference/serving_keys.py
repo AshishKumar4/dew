@@ -45,9 +45,9 @@ def row_seed(key: int | jax.Array, impl: str) -> int | jax.Array:
     return jax.random.key_data(typed)
 
 
-@functools.partial(outer_program, static_argnums=(5,))
+@functools.partial(outer_program, static_argnums=(5, 6))
 def row_keys(keys: tuple[jax.Array, ...], seeds: jax.Array, seeded: jax.Array, folds: jax.Array,
-             continuations: jax.Array, impl: str) -> jax.Array:
+             continuations: jax.Array, impl: str, groups: int) -> tuple[jax.Array, ...]:
     """One fixed-width admission's key data, without a device-to-host read: each row's key, its data in `keys`
     or `key(seed)` where it came as an integer seed, folded by the row's index in the batch it came in, all of
     the server's PRNG implementation (`impl`, a static argument, as no trace context holds the default one). A
@@ -56,19 +56,22 @@ def row_keys(keys: tuple[jax.Array, ...], seeds: jax.Array, seeded: jax.Array, f
     steps). A row that is a request's continuation `c` past its first (`TextGeneration.n`) folds its key by
     `c` again, as `continuation_keys` folds a call's row's. The server lays every key on one device first
     (`Programs.row_keys`), so one executable takes each admission of as many rows, whichever came with
-    keys."""
+    keys, and gives the keys of each of its `groups` equal runs of rows apart, which a copy alone takes to
+    its group's devices."""
     def folded(row: jax.Array, fold: jax.Array, continuation: jax.Array) -> jax.Array:
         key = jax.random.fold_in(jax.random.wrap_key_data(row, impl=impl), fold)
         again = jax.random.key_data(jax.random.fold_in(key, continuation))
         return jnp.where(continuation > 0, again, jax.random.key_data(key))
 
     made = jax.vmap(lambda seed: jax.random.key_data(jax.random.key(seed, impl=impl)))(seeds)
-    return jax.vmap(folded)(jnp.where(seeded[:, None], made, jnp.stack(keys)), folds, continuations)
+    drawn = jax.vmap(folded)(jnp.where(seeded[:, None], made, jnp.stack(keys)), folds, continuations)
+    return tuple(jnp.split(drawn, groups))
 
 
-def no_rows(count: int, impl: str) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """What `row_keys` takes for an admission of `count` rows of no request: what it is compiled on ahead of
-    the first."""
-    key, folds = key_data(impl), np.zeros((count,), np.int32)
-    return ([np.zeros(key.shape, key.dtype)] * count, np.zeros((count,), np.int64), np.zeros((count,), bool),
-            folds, folds)
+def compile_row_keys(count: int, impl: str, groups: int, lies: jax.sharding.Sharding) -> None:
+    """Compile `row_keys` for an admission of `count` rows in `groups`, their keys placed by `lies`, ahead of
+    the first: over those keys' shapes and the host's arrays a call hands it, nothing sent and nothing run."""
+    key = key_data(impl)
+    seeds, seeded, folds = (np.zeros(count, dtype) for dtype in (np.int64, bool, np.int32))
+    row_keys.executable((jax.ShapeDtypeStruct(key.shape, key.dtype, sharding=lies),) * count, seeds, seeded,
+                        folds, folds, impl, groups)

@@ -106,7 +106,7 @@ from .expert_routes import (
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
 from .kept_slices import BankReads, Kept, KeptSite, beside_kept, stated_updates
-from .kernels import formats, gemm, generation, projections
+from .kernels import formats, gemm, generation, projections, readers, xla_products
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -116,7 +116,6 @@ from .precision import (
     capped_logits,
     exact_float32,
     float32_dot_general,
-    float32_einsum,
     fp32_sum,
     rounded_operand,
     softplus,
@@ -223,11 +222,11 @@ def pass_change(wide: jax.Array, delta: jax.Array, weights: jax.Array, *,
     `ResidualReads.row_weights`), or its row's over each of its tokens (`[B, 1, rows]`, a refined query's row
     times), each row's change of the logits summed in fp32."""
     if weights.ndim == 1:
-        kernel = jnp.einsum('r,rde->de', weights, delta)
-        return float32_einsum('...d,de->...e', wide, kernel, precision=precision)
-    changes = float32_einsum('...d,rde->...re', wide, delta, precision=precision)
+        kernel = xla_products.small_product('r,rde->de', weights, delta, tokens=math.prod(wide.shape[:-1]))
+        return xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
+    changes = xla_products.small_product('...d,rde->...re', wide, delta, precision=precision)
     rows = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
-    return jnp.einsum('...r,...re->...e', rows, changes)
+    return xla_products.small_product('...r,...re->...e', rows, changes)
 
 
 @contextlib.contextmanager
@@ -736,8 +735,9 @@ class Router(nn.Module):
         kernel = self.kernel
         if weights is not None and weights.ndim == 1:
             # A pass's rows alike over its tokens: its change of the kernel, one product.
-            kernel = kernel + jnp.einsum('r,rde->de', weights, self.pass_delta)
-        logits = float32_einsum('...d,de->...e', wide, kernel, precision=precision)
+            kernel = kernel + xla_products.small_product('r,rde->de', weights, self.pass_delta,
+                                            tokens=math.prod(wide.shape[:-1]))
+        logits = xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
         if weights is not None and weights.ndim > 1:
             logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)
         return capped_logits(logits, self.logit_softcap)
@@ -2283,8 +2283,12 @@ class ExpertMLP(nn.Module):
         # whole that run apart, their matrices last (`BankReads`).
         reads = BankReads.of(self._projections(), kernels, self.num_experts)
         kernels = reads.kernels
-        contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
-                         for name in names)
+        # Each bank's read by the routed rows, recorded where a server asks what reads it (`readers.laid`).
+        shapes = [jnp.shape(each.stack if isinstance(each, Layered) else each)[-3:] for each in kernels]
+        laid = [readers.laid(projections.kernel_path(getattr(self, name)), x, jax.ShapeDtypeStruct(
+            bank, compute), compute, self.precision, routed=indices.shape[-1])
+            for name, bank in zip(names, shapes, strict=True)]
+        contiguous = all(laid)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
                                    compute, tuple(history is not None for history in histories), reads.sites,
                                    reads.site, contiguous, reads.each)
