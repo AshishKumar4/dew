@@ -737,6 +737,7 @@ def _paired_rows(paired: np.ndarray, factor: float) -> float:
     an extreme of two heavy-tailed samples and no measure of either (ledger 2469)."""
     from scipy import stats
 
+    # An example of no sized row (not a number, `example_worst`) lies past `factor` neither way.
     above, below = int(np.sum(paired > math.log(factor))), int(np.sum(paired < -math.log(factor)))
     return float(stats.binom.sf(above - 1, above + below, 0.5)) if above else 1.0
 
@@ -1393,19 +1394,21 @@ def example_mse(arm, truth) -> np.ndarray | None:
 def example_worst(arm, truth) -> np.ndarray | None:
     """An arm's worst sized row on each of a leaf's independent examples: the log of its RMS error from its
     float64 `truth` over the row's size, the rows those of the leaf's last axis, sized by their truth's RMS,
-    rows under RESOLUTION of their example's size left out. None for a leaf under rank two (no rows), or
-    one with an example of no sized row."""
+    rows under RESOLUTION of their example's size left out; not a number on an example of no sized row,
+    which holds no worst row (its rows, of float64 zero, `pooled_zero_rows` judges), so the paired test reads
+    the examples that hold one (`_paired_rows`). None for a leaf under rank two (no rows). An example of no
+    sized row once took the whole leaf's to the maximum's rule: a window that reads a gradient on its later
+    passes alone, zero on a window of fewer, left the leaf's every example to one extreme against another,
+    red on some CPUs' roundings alone (row 19642)."""
     original, truth = truth, np.asarray(truth, _wide(truth))
     if truth.ndim < 2:
         return None
     rows = truth.reshape(truth.shape[0], -1, truth.shape[-1])
     sizes = _scaled_rms(rows)
     sized = sizes > RESOLUTION * np.sqrt(np.mean(np.square(np.abs(rows)), axis=(1, 2)))[:, None]
-    if not sized.any(axis=1).all():
-        return None
     errors = residual(arm, original).reshape(rows.shape)
     logs = log_over(_scaled_rms(errors), np.where(sized, sizes, 1.0))
-    return np.max(np.where(sized, logs, LOG_ZERO), axis=1)
+    return np.where(sized.any(axis=1), np.max(np.where(sized, logs, LOG_ZERO), axis=1), np.nan)
 
 
 def _theirs(reference, truth, evidence, field: str):
@@ -1817,9 +1820,10 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
         if paired is not None and (found_rows := _paired_rows(paired, factor)) < tails[0]:
             # A site that stacks examples: each example's worst row against the reference's on it.
             over.append(Finding(
-                leaf, "row", float(np.quantile(paired, 1 - tails[0])),
+                leaf, "row", float(np.nanquantile(paired, 1 - tails[0])),
                 f"{leaf}: dew's worst row is past {factor} times the reference's on the same example on "
-                f"{int(np.sum(paired > math.log(factor)))} of {len(paired)} examples, the reference's past "
+                f"{int(np.sum(paired > math.log(factor)))} of {int(np.sum(np.isfinite(paired)))} examples of "
+                f"a sized row, the reference's past "
                 f"it on {int(np.sum(paired < -math.log(factor)))} (p {found_rows:.1e}; `_paired_rows`)"))
         my_row, their_row = float(np.max(draws.worst[:, index, 0])), float(np.max(draws.worst[:, index, 1]))
         factor = draws.factor(index) ** power
