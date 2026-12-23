@@ -64,7 +64,7 @@ from dew.data import records
 from dew.data.compile import fitted
 from dew.data.dataset import Closeable, Loader, Reader
 from dew.data.pipeline import Dataset, ObjectiveData
-from dew.data.plan import PLAN_VERSIONS, SCHEDULE, PlanOrderChanged, read_by
+from dew.data.plan import PLAN_VERSION, SCHEDULE, PlanOrderChanged, read_by
 from dew.distributed.placement import MeshSpec
 from dew.interop.weights import AUTO
 from dew.lora import AdapterRecord, LoRA, rewrapped
@@ -854,10 +854,10 @@ class RunConfig:
     """What the run pins of how its programs run where it diagnoses or measures (`Diagnostics`): each op's
     kernel, its axes' links, the measuring of its launches and extra XLA flags; each derived unset."""
     data_plan_version: int | None = None
-    """The data plan version the run's positions are saved under (`dew.data.plan.PLAN_VERSIONS`), which
+    """The data plan version the run's positions are saved under (`dew.data.plan.PLAN_VERSION`), which
     `resumed` resolves on every path a run trains by and its record holds (`BUILT`): this Dew's, where the
-    run resumes none or one of a version it reads; a version it reads none of is refused resumed exactly
-    and started again relaxed. A saved run that recorded none read by version 8, and one that recorded a
+    run resumes none or one of its version; another version is refused resumed exactly and started again
+    relaxed. A saved run that recorded none read by version 8, and one that recorded a
     `data_plan` of None by 9 (`earlier_data_plan`)."""
     source: SourceOptions = dataclasses.field(default_factory=SourceOptions)
     """What the run builds of the source it starts from (`--source.text-only`,
@@ -1090,11 +1090,9 @@ class RunConfig:
         changed += _model_changes(recorded.model, before.get("model"), now.get("model"))
         if "objective" in changed and _learns_alike(recorded.objective, self.objective):
             changed.remove("objective")
-        # A relaxed resume reads by this Dew's data plan where the saved run's is none it reads, its data
-        # started again (`resumed`), and any resume of a version it reads reads it as its own (`read_by`):
-        # its state resumes as it trained.
-        if "data_plan_version" in changed and (self.trainer.data_resume == "relaxed" or (
-                recorded.data_plan_version in PLAN_VERSIONS and self.data_plan_version in PLAN_VERSIONS)):
+        # A relaxed resume reads by this Dew's data plan where the saved run's is another, its data started
+        # again (`resumed`): its state resumes as it trained.
+        if "data_plan_version" in changed and self.trainer.data_resume == "relaxed":
             changed.remove("data_plan_version")
         if recorded.trainer.quantization != self.trainer.quantization:
             changed.append("trainer.quantization")
@@ -1283,10 +1281,8 @@ class RunConfig:
     def resumed(self, paths: Sequence[str] | None = None) -> Self:
         """This run with each field it leaves None for its build to resolve (`BUILT`, or those of them
         `paths` names) at the value the saved run it resumes under its name recorded, and its data plan
-        version this Dew's
-        (`PLAN_VERSIONS`), where it resumes no run that recorded one, one that recorded a version this Dew
-        reads, which it reads as its own (`dew.data.plan.read_by`), or, relaxed
-        (`TrainerConfig.data_resume`), any: the one place a run's version is resolved,
+        version this Dew's (`PLAN_VERSION`), where it resumes no run that recorded one or, relaxed
+        (`TrainerConfig.data_resume`), one that recorded another: the one place a run's version is resolved,
         on each path a run trains by (`prepare`, and `readied`, which a run trained in Python reaches
         alone), before its data compiles or its record is written; and, resolving every field (no
         `paths`), as `prepare` does before it builds them, each class it names, its model's and its
@@ -1312,13 +1308,11 @@ class RunConfig:
                 run = run.override({path: _recorded_at(recorded, path) for path in unset
                                     if _holds(recorded, path)})
                 run = run._defaulted_as(recorded) if defaulting else run
-        # A relaxed resume of a run saved under a version this Dew reads none of reads by this Dew's, its
-        # data started again (`dew.training.Trainer._data_resumed`); an exact one is refused by it.
-        # A version this Dew reads it reads as its own (`read_by`), so the run's record states the version its
-        # positions are saved under.
-        if "data_plan_version" in built and (run.data_plan_version in (None, *PLAN_VERSIONS) or (
-                trainer.data_resume == "relaxed")):
-            run = dataclasses.replace(run, data_plan_version=PLAN_VERSIONS[-1])
+        # A relaxed resume of a run saved under another version reads by this Dew's, its data started again
+        # (`dew.training.Trainer._data_resumed`); an exact one is refused by it (`read_by`).
+        if "data_plan_version" in built and (
+                run.data_plan_version is None or trainer.data_resume == "relaxed"):
+            run = dataclasses.replace(run, data_plan_version=PLAN_VERSION)
         return run
 
     def _timed_as(self, read: ResumeRead) -> Self:
