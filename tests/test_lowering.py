@@ -370,7 +370,8 @@ PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "
 lane adds its ops here."""
 
 
-PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv")}
+PER_SHARD_KERNELS = {"selective scan": ("selective_scan",),
+                     "packed recurrence": ("recurrence", "depthwise_conv1d")}
 """The name prefixes of an op's own kernels, where its step launches others too (a layer's projections, the
 GEMM's)."""
 

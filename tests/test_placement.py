@@ -906,6 +906,22 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
         g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
         assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]), label, scaled=1e-5)
 
+    # Row 19664: over a mesh that splits only the rows (data x fsdp), each device reads its own rows'
+    # histories: the compiled call holds no collective.
+    rows_mesh = MeshSpec(fsdp=2).build(jax.devices()[:4])  # its data axis the other two
+
+    split = NamedSharding(rows_mesh, P(("data", "fsdp")))
+
+    def rows(a):
+        return jax.device_put(jnp.asarray(np.concatenate([a, a])), split)
+
+    with jax.set_mesh(rows_mesh):
+        compiled = jax.jit(entered_conv1d).lower(rows(x_np), jnp.asarray(k_np), rows(valid_np), rows(docs_np),
+                                                 rows(eh_np), rows(ent_np)).compile()
+    moved = {i.op for i in hlo_instructions(compiled).values()} & {
+        "all-gather", "all-reduce", "collective-permute", "all-to-all", "reduce-scatter"}
+    assert not moved, moved
+
     # Row 19014: divisible `ModelInputs.slice_tokens` / `slice_sequence` preserves Explicit `sequence=2`
     # directly without gathering (indivisible slices still fall back via `whole_along`).
     seq_mesh = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")).build(jax.devices()[:4])

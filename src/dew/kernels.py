@@ -74,7 +74,7 @@ class Kernels:
     router: Literal['fused', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
-    short_conv: Literal['mosaic_gpu', 'rime', 'xla'] | None = None
+    short_conv: Literal['rime', 'xla'] | None = None
     sinkhorn: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['template', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None

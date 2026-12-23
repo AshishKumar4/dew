@@ -26,16 +26,18 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.extend.mlir.dialects import vector as vector_dialect
 
 from dew import _cache
 from dew._rime import facts as cost
 from dew.nn import norms, sharding
 from dew.nn.kernels import generation, recurrence, recurrence_algebra, short_conv, targets, tuning
 from dew.nn.kernels.templates import mosaic, resources, scan
-from dew.nn.kernels.templates.recurrence.conv import read_taps
 from dew.nn.precision import (
     L2NORM_EPS,
     accurate_exp,
@@ -44,6 +46,42 @@ from dew.nn.precision import (
     rms_of_total,
     softplus_series,
 )
+
+
+def read_taps(ref, columns, count: int, lanes_: int, *, interpret: bool) -> tuple:
+    """The taps `[lanes, count]` of `columns` (`ref` `[C, K]`, the checkpoint's order, `DepthwiseConv1d`'s), a
+    vector `[lanes]` a tap in the scan's layout (`scan.blocked`), the short conv's and the fused decode step's
+    (`step._Conv`) alike: each lane's taps read whole once, a thread `width` lanes' `count` taps side by side,
+    and split in its registers (`_split_taps`, a shuffle a tap). Read a tap at a time down `[K, C]`, the call
+    transposed its weight first, a launch a layer a decode step (row 14174: 12 of an LM_HYBRID B8 step's,
+    weight-only work)."""
+    width = lanes_ // scan.THREADS
+    side_by_side = plgpu.Layout.WG_STRIDED((lanes_, count), vec_size=width * count)
+    weights = plgpu.load(ref.at[columns, :], layout=side_by_side, optimized=False).astype(jnp.float32)
+    if interpret:
+        return tuple(weights[:, tap] for tap in range(count))
+    tap_vector = plgpu.ShapeDtypeStruct((lanes_,), jnp.dtype(jnp.float32), layout=scan.blocked(lanes_))
+    inline = plgpu.inline_mgpu(arg_types=(side_by_side,), return_type=(tap_vector,) * count)
+    return inline(SplitTaps(lanes_, count))(weights)
+
+
+@dataclasses.dataclass(frozen=True)
+class SplitTaps:
+    """`read_taps`' body (`plgpu.inline_mgpu`'s): a thread's register of its lanes' `count` taps side by side,
+    a vector of its lanes a tap (`vector.shuffle` of every `count`-th element from the tap's). A form of its
+    own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    lanes: int
+    count: int
+
+    def __call__(self, ctx, held) -> tuple:
+        del ctx
+        width, count = self.lanes // scan.THREADS, self.count
+        (register,) = held.registers.flat
+        lane = fa.WGStridedFragLayout((self.lanes,), vec_size=width)
+        return tuple(fa.FragmentedArray(_registers=np.array([vector_dialect.shuffle(
+            register, register, list(range(tap, width * count, count)))], dtype=object), _layout=lane,
+            _is_signed=None) for tap in range(count))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -550,7 +588,7 @@ def _key_entry(vectors, token: _Token, which: int, k: int):
 @dataclasses.dataclass(frozen=True)
 class _Conv:
     """A program's view of the prologue's conv (`recurrence.Conv`): a token's channels `[C]`, its row's
-    history `[rows, K - 1, C]`, taps `[C, K]` (the checkpoint's order, `conv.read_taps`) and bias `[C]`, in
+    history `[rows, K - 1, C]`, taps `[C, K]` (the checkpoint's order, `read_taps`) and bias `[C]`, in
     the conv's order of queries, keys and values
     (`recurrence.conv_pieces`); its streams the block's heads' values, contiguous, then each block head's key
     head's queries and keys; the moved history it writes, the queries' and keys' by their key head's first
