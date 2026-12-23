@@ -799,10 +799,10 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
 def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
     """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
     context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
-    kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
-    where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with the kernel's rows and the input's
-    features it contracts split over the tensor axis alike, whose product lands where it says it does, the
-    same (row 19758: the stated placement kept the host's sum); with its positions split over an
+    kernel's columns split over an Explicit tensor axis, each device's columns' program's bits, placed as the
+    kernel is, where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with the kernel's rows and
+    the input's features it contracts split over the tensor axis alike, whose product lands where it says it
+    does, the same (row 19758: the stated placement kept the host's sum); with its positions split over an
     Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
     gradient, its output stated whole too (row 19758: its cotangent, whole, met half the positions), and its
     kernel an FSDP shard gathered whole and `reduced` over the data axis (`sharding.gathered_over`,
@@ -863,8 +863,18 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
             *(jax.device_put(x, jax.sharding.NamedSharding(mesh, placed))
               for x, placed in zip((lhs, rhs, cotangent), specs, strict=True)))
     assert split.sharding.is_equivalent_to(jax.sharding.NamedSharding(mesh, specs[1]), split.ndim)
-    expected = (whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:])
-                if split_positions else whole(lhs, rhs, cotangent))
+    # Each device's share computed alone at its own shapes, which XLA:CPU lowers alike: its columns' or
+    # features' half of the whole program's products vectorizes otherwise on a host of 256-bit vectors
+    # (AVX2), whose lanes hold three columns' one way and six's another.
+    halves = (slice(0, 3), slice(3, 6)) if placement == "columns" else (slice(0, 8), slice(8, 16))
+    if split_positions:
+        expected = whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:])
+    elif placement == "columns":
+        expected = jnp.concatenate(
+            [whole(lhs, rhs[:, half], cotangent[..., half]) for half in halves], axis=1)
+    else:
+        expected = jnp.concatenate([whole(lhs[..., half], rhs[half], cotangent) for half in halves],
+                                   axis=0)
     np.testing.assert_array_equal(np.asarray(split), np.asarray(expected))
 
 
