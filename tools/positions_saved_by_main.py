@@ -23,11 +23,12 @@ from dew.data.plan import PUBLISHED_FORMS
 def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
     """Each read whose position a test resumes, and the steps it reads before it is saved."""
     from saved_positions_support import SAVED
-    from test_decision_packing import packed_read
+    from test_decision_packing import packed_read, phased_read
     from test_step_phases import READ, compile, reused_unnamed_phases
 
-    return {**SAVED, "decision_packed": (packed_read, 1), "reused_unnamed_phases": (
-        lambda: compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ), 3)}
+    return {**SAVED, "decision_packed": (packed_read, 1), "decision_phases": (phased_read, 3),
+            "reused_unnamed_phases": (
+                lambda: compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ), 3)}
 
 
 def positions(name: str, loader: Callable[[], Loader], steps: int) -> dict[str, bytes]:
