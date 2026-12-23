@@ -543,20 +543,19 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
 
 LOOP_SHAPES = {
-    "a block's later reads one bank, its passes gathered": ("sharded", 8, 2, 9, 1),
-    "three sub-blocks one scan a pass, its passes sharded": (False, 4, 4, 13, 2),
-    "three sub-blocks one scan a pass, its passes gathered": ("sharded", 4, 4, 13, 2)}
+    "a block's later reads one bank, its passes gathered": ("sharded", 8),
+    "two sub-blocks one scan a pass, its passes sharded": (False, 4),
+    "two sub-blocks one scan a pass, its passes gathered": ("sharded", 4)}
 """A residual-read loop's shapes (`test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step`): how its
-passes read their block, its block size, its passes, the end of its looped layers (from the second) and the
-passes it differentiates."""
+passes read their block of eight layers, and its sub-blocks' size."""
 
 
 @pytest.mark.parametrize("shape", list(LOOP_SHAPES))
 def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
-    batch and every weight, its passes reading their block sharded or gathered (`LOOP_SHAPES`): its eight
-    looped layers' later reads one bank's scan (a block of eight), or each pass's three sub-blocks one scan
-    over two passes it differentiates, whose reads a B300 takes in XLA's arithmetic
+    batch and every weight, its passes reading their block sharded or gathered (`LOOP_SHAPES`), its batch two
+    microbatches: its eight looped layers' later reads one bank's scan (a block of eight), or each pass's two
+    sub-blocks one scan, whose reads a B300 takes in XLA's arithmetic
     (`attention_residuals.scalar_time_prefers_xla`): no all-reduce runs more than once a step. Each read's
     tables are held as one copy a device (`sharding.Replicas`), so each read, a row walk's map or XLA's
     arithmetic on each shard's rows, leaves its device's partial gradient in its copy and the
@@ -574,17 +573,16 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
     from dew.training.ahead import compile_ahead
 
-    gathered, block, steps, end, backprop = LOOP_SHAPES[shape]
+    gathered, block = LOOP_SHAPES[shape]
     rule = ResidualReads(block_size=block, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
                          adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
-    loop = Loop(steps=steps, layers=(1, end), backprop_steps=backprop, remat=False, gathered=gathered,
-                step_norm=False, rule=rule)
-    model = CausalTransformer(vocab_size=256, num_layers=end + 1, emb_features=128, num_heads=2,
-                              num_kv_heads=1, head_dim=64, mlp_features=256, max_seq_len=64, dtype="bfloat16",
-                              loop=loop)
+    loop = Loop(steps=2, layers=(1, 9), backprop_steps=1, remat=False, gathered=gathered, step_norm=False,
+                rule=rule)
+    model = CausalTransformer(vocab_size=256, num_layers=10, emb_features=128, num_heads=2, num_kv_heads=1,
+                              head_dim=64, mlp_features=256, max_seq_len=64, dtype="bfloat16", loop=loop)
     # Every weight split over the fsdp axis, however small (`Layout.min_shard`): a weight the layout keeps
     # whole is read whole by its projection's map, whose sum is its own.
-    trainer = Trainer(LMObjective(model, 64), optax.adam(1e-3), key=jax.random.key(0),
+    trainer = Trainer(LMObjective(model, 64), optax.adam(1e-3), key=jax.random.key(0), split=2,
                       mesh=MeshSpec(fsdp=2).build(gpus("sm103", 2)), checkpoints=None, tracker=None,
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
     with generation.chosen(layer_scan="scanned"):
