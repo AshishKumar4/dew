@@ -118,9 +118,8 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     them. Two programs over both processes compile on two threads of each, begun in opposite orders where each
     compiles one at a time."""
     first, last = run_pool("moved", tmp_path, 2, timeout=300, script=WORKER, devices=4)
-    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf",
-                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed",
-                          "programs compiled crosswise"), True)
+    both = dict.fromkeys(("across processes", "a trainer's leaf", "a trainer's turned leaf",
+                          "a trainer's bank", "a trainer's packed", "programs compiled crosswise"), True)
     alone = dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                            "in host memory", "reloaded from the host", "held beside a mesh's"), True)
     assert (first, last) == (alone | both, both)

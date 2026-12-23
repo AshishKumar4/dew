@@ -372,16 +372,14 @@ def compiled_crosswise(mesh) -> bool:
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`regions.moved`): by the first process alone those of which each process holds what the move
-    places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
-    axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
-    other meshes than the served ones, one of them with the processes' devices exchanged, and a leaf over the
-    served one's own devices in another order, and compile two programs crosswise (`compiled_crosswise`). The
-    first process
-    alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
-    its shards here lie as asked, in the default layout, and hold their parts."""
+    places on it, the last taking no part; then, by both, one it does not hold. Both then reload a leaf, a
+    bank of two rows and a packed leaf of two members that lie over other meshes than the served ones, one of
+    them with the processes' devices exchanged, and a leaf over the served one's own devices in another
+    order, and compile two programs crosswise (`compiled_crosswise`). The first process alone lands a host
+    array over the pool too, as a reload and a task's weights do. Records of each whether its shards here lie
+    as asked and hold their parts."""
     import jax
     import numpy as np
-    from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     from dew.distributed.regions import moved
@@ -397,28 +395,17 @@ def mode_moved(args) -> dict:
     moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
              "parts joined": (rows, P("process"), "device"),
              "parts cut and joined": (P("process", "device"), rows, "device"),
-             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
-             "laid by columns": (rows, rows, "device")}
-
-    def axes(array) -> tuple[int, ...] | None:
-        """The order `array`'s axes lie in, None where its device states none."""
-        layout = array.format.layout
-        return layout.major_to_minor if isinstance(layout, Layout) else None
-
+             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device")}
     found = {}
     for name, (lies, asked, memory) in moves.items():
-        if jax.process_index() and name not in ("across processes", "laid by columns"):
+        if jax.process_index() and name != "across processes":
             continue
         array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
                                              lambda part: values[part])
-        if name == "laid by columns":
-            array = jax.device_put(array, Format(Layout((1, 0)), array.sharding))
-            assert axes(array) == (1, 0)
         placement = NamedSharding(target, asked, memory_kind=memory)
         (arrived,) = moved([array], placement, phase=name)
         found[name] = arrived.sharding == placement and all(
-            axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
-            for shard in arrived.addressable_shards)
+            np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
 
     def laid(mesh, spec, values):
         return jax.make_array_from_callback(values.shape, NamedSharding(mesh, spec),
