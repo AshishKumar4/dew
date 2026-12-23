@@ -11,6 +11,7 @@ import functools
 import json
 import sys
 import tempfile
+import traceback
 from dataclasses import replace
 from pathlib import Path
 
@@ -283,32 +284,21 @@ def train_and_reload(task, source, reference, key, given, noise):
     return {"loss_before": float(value), "loss_after": float(after)}
 
 
-PARTS = ("walk", "update")
-"""What a pipeline's check holds (`check_pipeline`): a call that names no `--part` runs both in one
-process, over one load of each pipeline, as the suite runs them."""
-
-
-def check_pipeline(directory, parts: tuple[str, ...] = PARTS, streamed: bool = False):
-    """The saved pipeline against the source: its trajectory ('walk' in `parts`) and its update, reload
-    and export ('update'), the parts sharing each load (no part changes a pipeline it reads). With
-    `streamed`, the pipeline streamed onto a mesh a leaf at a time loads the same tree, placed on the mesh,
+def check_pipeline(directory, streamed: bool = False):
+    """The saved pipeline against the source: its trajectory, then its update, reload and export over the
+    same load (neither changes a pipeline it reads). With `streamed`, the pipeline streamed onto a mesh a leaf at a time loads the same tree, placed on the mesh,
     its walk is held to the source as the whole load's is (`streamed_parity`), and it is the pipeline the
     update, reload and export run on, under the conditions its public `prepare` builds."""
     directory = Path(directory)
     reference = dict(np.load(directory / "reference.npz"))
     meta = json.loads((directory / "reference.json").read_text()) if (directory / "reference.json").exists() else {}
     key = jax.random.PRNGKey(17)
-    source = None
-    if "walk" in parts:
-        source = bundle(directory)
-        qualified(directory.name, source, reference, meta, key)
-        if streamed:
-            # The streamed load, the update's: the whole one released here, one pipeline held at a time.
-            source = streamed_parity(directory, source, reference, meta, key)
-        print(json.dumps({"directory": str(directory), "walk": "held"}))
-    if "update" not in parts:
-        return
-    source = source if source is not None else bundle(directory, streamed=streamed)
+    source = bundle(directory)
+    qualified(directory.name, source, reference, meta, key)
+    if streamed:
+        # The streamed load, the update's: the whole one released here, one pipeline held at a time.
+        source = streamed_parity(directory, source, reference, meta, key)
+    print(json.dumps({"directory": str(directory), "walk": "held"}))
     given, null, process, times = selection(source, meta)
     prepared = public_start(source.text_to_image(), source, reference, meta, key, given, null, process, times)
     given, _ = walked(prepared, given, null)
@@ -676,28 +666,44 @@ def check_model(directory):
     print(json.dumps({"model": directory.name, "held": True}))
 
 
-if __name__ == "__main__":
-    import sys
-
-    # tools.* and the tests' reference_error, as the test suite imports them.
-    ROOT = Path(__file__).resolve().parents[1]
-    sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+def checked(arguments: list[str]) -> None:
+    """The one check a command line states, which raises where it is off its source."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory")
     parser.add_argument("--grids", action="store_true", help="the source schedulers' grids, on the SD pipeline")
     parser.add_argument("--case")
     parser.add_argument("--model", action="store_true")
     parser.add_argument("--streamed", action="store_true", help="load the pipeline streamed onto a mesh")
-    parser.add_argument("--part", choices=PARTS, help="the pipeline check's part; both where none is named")
-    args = parser.parse_args()
+    args = parser.parse_args(arguments)
+    if args.model:
+        check_model(args.directory)
+    elif args.grids:
+        assert check_grids(args.directory, args.case), "a grid is off its source"
+    elif args.case:
+        regress(args.directory, args.case)
+    else:
+        check_pipeline(args.directory, args.streamed)
+
+
+if __name__ == "__main__":
+    # tools.* and the tests' reference_error, as the test suite imports them.
+    ROOT = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+    # The checks `--then` parts, in one process: one start, and the programs they share compiled once. Each
+    # is reported apart, and one off its source leaves the rest to run.
+    checks, off = [[]], []
+    for word in sys.argv[1:]:
+        if word == "--then":
+            checks.append([])
+        else:
+            checks[-1].append(word)
     # Every attention the checks run is XLA's (`attention_impl="xla"`'s, which the run's chosen kernel took
     # the place of).
     with generation.chosen(attention="xla"):
-        if args.model:
-            check_model(args.directory)
-        elif args.grids:
-            sys.exit(0 if check_grids(args.directory, args.case) else 1)
-        elif args.case:
-            regress(args.directory, args.case)
-        else:
-            check_pipeline(args.directory, PARTS if args.part is None else (args.part,), args.streamed)
+        for check in checks:
+            try:
+                checked(check)
+            except Exception:
+                traceback.print_exc()
+                off.append(" ".join(check))
+    sys.exit(f"off their source: {off}" if off else 0)
