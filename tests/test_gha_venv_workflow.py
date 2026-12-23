@@ -216,6 +216,12 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
         ran[int(number)].append(runner)
         return int(number)
 
+    # A run of other runners than its bundles were cut for ends before it takes one.
+    for numbers in ([], [0], [0, 1, 2, 3]):
+        monkeypatch.setenv("INPUT_RUNNERS", json.dumps(numbers))
+        with pytest.raises(SystemExit):
+            shard_task.main(["pythons"])
+    monkeypatch.setenv("INPUT_RUNNERS", "[0, 1, 2]")
     shard_task.main(["pythons"])
     assert capfd.readouterr().out == "3.12\n"
     # Each runner takes one as it is free and tries once more where it got none; a claim past 500 s cannot be
