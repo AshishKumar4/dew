@@ -177,6 +177,29 @@ def indexer_margins(scores: np.ndarray, agreements: np.ndarray, candidates: np.n
     return np.where(tied, best if stable else 0.0, np.where(np.isfinite(rejected), gap, np.inf))
 
 
+def bounded_indexer_margins(kept_min, rejected_max, max_score, zero_gap, max_agreement, *,
+                            relative: bool = True, stable: bool = True) -> np.ndarray:
+    """Each query's margin `[..., S]` from bounded per-query statistics sown by `mla.sow_selection_bounds`
+    (`kept_min` = k-th visible score, `rejected_max` = max rejected visible score or `-inf`, `max_score` =
+    max visible `|score|`, `zero_gap` = min `|max_h(agreements)|` over visible zero-score entries,
+    `max_agreement` = max visible `|agreements|`), matching `indexer_margins` without full-table buffers."""
+    tiny = np.finfo(np.float32).tiny
+    kept_v = np.asarray(kept_min, np.float64)
+    rejected = np.asarray(rejected_max, np.float64)
+    max_s = np.asarray(max_score, np.float64)
+    zg = np.asarray(zero_gap, np.float64)
+    max_a = np.asarray(max_agreement, np.float64)
+    tied = np.isfinite(rejected) & (kept_v == 0) & (rejected == 0)
+    with np.errstate(invalid="ignore"):
+        gap = kept_v - rejected
+    if relative:
+        gap = gap / np.maximum(max_s, tiny)
+        best = zg / np.maximum(max_a, tiny)
+    else:
+        best = zg
+    return np.where(tied, best if stable else 0.0, np.where(np.isfinite(rejected), gap, np.inf))
+
+
 def pool_margins(scores: np.ndarray, visible: np.ndarray, blocks: int, block_size: int) -> np.ndarray:
     """Each query's margin `[..., S]` of a candidate pool's block choice (`dew.nn.sparse_selection.
     candidate_pool`) over its `scores` of the entries `visible` to it: the pool always holds the block of
@@ -222,6 +245,7 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
     mixture = config.get("mixture") or {}
     routers: dict[tuple[str, ...], dict[str, np.ndarray]] = {}
     indexers: dict[tuple[str, ...], dict[str, np.ndarray]] = {}
+    bounded_indexers: dict[tuple[str, ...], dict[str, np.ndarray]] = {}
     held = {"intermediates": captured.get("intermediates", {}), "selections": captured.get("selections", {})}
     for path, values in jax.tree_util.tree_flatten_with_path(held)[0]:
         seen += 1
@@ -229,6 +253,11 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
         if names[0] == "selections" and len(names) >= 3 and names[-3] == "selection":
             # A selection sown whole (`dew.nn.mla.sow_selection`), keyed by its module and its call.
             indexers.setdefault(tuple(names[:-1]), {})[names[-1]] = np.asarray(values)
+            continue
+        if names[0] == "selections" and len(names) >= 3 and names[-3] == "selection_bounds":
+            # Bounded per-query selection statistics (`dew.nn.mla.sow_selection_bounds`), never impersonating
+            # raw per-key score/agreement tensors.
+            bounded_indexers.setdefault(tuple(names[:-1]), {})[names[-1]] = np.asarray(values)
             continue
         if names[-2] in ("selection", "group_scores", "group_mask"):
             # Keyed by the router and its call: a looped layer's router selects once a pass, each call's
@@ -269,6 +298,10 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
         if "blocks" in operands:
             smallest = min(smallest, float(np.min(pool_margins(scores, visible, int(operands["blocks"]),
                                                                int(operands["block_size"])))))
+    for operands in bounded_indexers.values():
+        smallest = min(smallest, float(np.min(bounded_indexer_margins(
+            operands["kept_min"], operands["rejected_max"], operands["max_score"],
+            operands["zero_gap"], operands["max_agreement"], stable=stable))))
     # A model that selects shows its selections here, or the draw would pass unfiltered.
     for operands in routers.values():
         # A Router chooses its best groups by their scores, then its experts among the groups kept.
