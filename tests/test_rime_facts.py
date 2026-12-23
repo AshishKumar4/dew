@@ -694,17 +694,12 @@ def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[st
         _clear_caches()
 
 
-def test_a_code_digest_covers_rimes_source_and_the_packaged_calibration(monkeypatch) -> None:
-    """`dew._code.code_digest` moves with rime's source and the packaged calibrations for code that reaches
-    them, and for no other."""
-    import rime as _rime
-
+def test_a_code_digest_covers_the_rime_names_it_takes_and_the_packaged_calibration(monkeypatch) -> None:
+    """`dew._code.code_digest` moves with the sources of the rime names its code takes (its wheel's
+    `rime/parts.json`) and the packaged calibrations for code that reaches them, and with no other: a release
+    of rime that changed neither keeps what a store holds (row 19743)."""
     from dew import _code
     from dew.algebra.stored import DERIVING
-
-    assert len(_rime.RIME_SOURCE_DIGEST) == 64
-    int(_rime.RIME_SOURCE_DIGEST, 16)
-    assert len(_rime.RIME_ALGEBRA_SOURCE_DIGEST) == 64
 
     targets_mods = _code.closure("dew.nn.kernels.targets")[0]
     stored_mods = [
@@ -713,12 +708,24 @@ def test_a_code_digest_covers_rimes_source_and_the_packaged_calibration(monkeypa
         if any(m == name or m.startswith(f"{name}.") for name in DERIVING)
     ]
     pure_mods = _code.closure("dew._records")[0]
-    alt_digest = "0" * 64
+    parts = _code._rime_parts()
+
+    def moved(name: str) -> list[bool]:
+        def digests() -> list[str]:
+            _code.whole_digest.cache_clear()
+            return [*map(_code._digest, (targets_mods, stored_mods, pure_mods)), _code.whole_digest()]
+
+        before = digests()
+        with monkeypatch.context() as released:
+            released.setattr(_code, "_rime_parts", lambda: parts | {name: "0" * 64})
+            after = digests()
+        _code.whole_digest.cache_clear()
+        return [one != other for one, other in zip(before, after, strict=True)]
+
     assert _code.code_digest("dew.nn.kernels.targets") == _code._digest(targets_mods)
-    assert _code._digest(targets_mods, rust_digest=alt_digest) != _code._digest(targets_mods)
-    assert _code._digest(stored_mods, rust_digest=alt_digest) != _code._digest(stored_mods)
-    assert _code._whole_digest(rust_digest=alt_digest) != _code.whole_digest()
-    assert _code._digest(pure_mods, rust_digest=alt_digest) == _code._digest(pure_mods)
+    assert moved("TargetHandle") == [True, True, False, True]
+    assert moved("algebra_store_encode") == [False, True, False, True]
+    assert moved("inspect_cubin_bytes") == [False, False, False, True]
     _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods)
 
 

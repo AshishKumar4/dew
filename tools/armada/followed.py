@@ -240,6 +240,8 @@ def read(event: str, args: tuple, root: str) -> str | None:
         return None
     if (installed := metadata_of(name)) is not None:
         return installed
+    if event == "open" and name.endswith(RIME_LIBRARY):
+        return f"{RIME}{os.path.basename(name)}"
     # A cgroup's CPU quota or memory limit read: the run keys the limit that binds it (host.py's `limit`).
     cgroup = os.environ.get("DEW_CGROUP_ROOT", "/sys/fs/cgroup")
     if os.path.basename(name) in LIMITS and name.startswith(cgroup.rstrip(os.sep) + os.sep):
@@ -364,9 +366,52 @@ def distributions(items: Collection[str], owners: Mapping[str, Sequence[str]]) -
     (importlib.metadata's `packages_distributions`, read by its own interpreter: the supervisor runs
     another): what a run imported of a distribution, its native extensions too, goes through an import of
     its top-level module, and a module a test reached without importing it was imported earlier in the
-    process, whose record is every later file's."""
-    imported = {item.removeprefix(SHADOWED) for item in items if item.startswith(SHADOWED)}
+    process, whose record is every later file's. Rime's names stand for its import (`RIME`)."""
+    imported = {item.removeprefix(SHADOWED) for item in items if item.startswith(SHADOWED)} - {"rime"}
     return {DIST + normalized(owner) for top in imported for owner in owners.get(top, ())}
+
+
+RIME = "rime:"
+"""What a run took of the `rime` package is recorded under (`watched`): each public name, whose sources its
+wheel digests (digests.py's `rime_part`), so a release reruns the runs that took a name it changed and no
+other (row 19743: a pin of rime ran the whole suite again); and no name, which is all of it, where the run
+listed the module (`WHOLE_RIME`) or took a private one."""
+WHOLE_RIME = ("__dict__", "__all__", "__version__")
+"""The module's own names that show what it holds: its `vars` or `dir`, a star import's, its release. The rest
+(`__spec__`, `__file__`) are the import system's and say nothing of it."""
+
+
+RIME_LIBRARY = os.path.join("site-packages", "rime", "librime_xla.so")
+"""The library of Rime's that XLA's GPU builds call, which a run that loads it reads first to name it."""
+
+
+def watched(write: Callable[[str], None], path) -> object:
+    """The spec `rime` is imported by from `path`, whose loader, once it has run it, gives the package and its
+    extension a class that passes each name taken of either to `write` (`RIME`): the modules a run holds are
+    the ones it would, whichever way it reaches a name (an attribute, `from`, `getattr`, a pickle's)."""
+
+    class Watched(type(sys)):
+        def __getattribute__(self, name):
+            if not name.startswith("_"):
+                write(f"{RIME}{name}")
+            elif name in WHOLE_RIME or (not name.startswith("__") and name != "_rime"):
+                write(RIME)
+            return super().__getattribute__(name)
+
+    spec = importlib.machinery.PathFinder.find_spec("rime", path)
+    if spec is None or spec.loader is None:
+        return spec
+    loader = spec.loader
+    run = loader.exec_module
+
+    def executed(module):
+        del loader.exec_module
+        run(module)
+        for each in (module, sys.modules["rime._rime"]):
+            each.__class__ = Watched
+
+    loader.exec_module = executed
+    return spec
 
 
 def shadowing(name: str) -> str:
@@ -679,12 +724,13 @@ def closed_imports(seen: set[str], root: str):
 def imports(write: Callable[[str], None]):
     """The import system's first finder that passes each module imported by name, a statement's or
     `importlib.import_module`'s, to `write` as the lookup a helper under tests/ would shadow it at
-    (`shadowing`); it finds nothing itself."""
+    (`shadowing`); it finds `rime` alone (`watched`)."""
 
     class Imports:
         @staticmethod
         def find_spec(name, path=None, target=None):
             write(shadowing(name))
+            return watched(write, path) if name == "rime" else None
 
     return Imports
 

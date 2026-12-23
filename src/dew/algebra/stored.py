@@ -133,8 +133,8 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
     each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
-    types (`terms.unsized`), and Rime's, JAX's, NumPy's and Python's versions and the code a derivation
-    runs (`derive`'s closure within `DERIVING`, `dew._code.code_digest`), so a store shared across
+    types (`terms.unsized`), and JAX's, NumPy's and Python's versions and the code a derivation runs
+    (`derive`'s closure within `DERIVING`, Rime's with it, `dew._code.code_digest`), so a store shared across
     machines reads an entry only where every input of its derivation is the reader's, and an edit of other
     code (a model's, a training loop's, a product's traced again) keeps it; None where a primitive cannot be
     identified by name, a captured constant lives on a device or in an outer trace, or any part is held by
@@ -169,14 +169,9 @@ def written_digest(*written: list) -> str:
 
 
 @functools.cache
-def versions() -> tuple[str, str, str, tuple[int, ...]]:
-    """Rime's version + Rust algebra source digest, JAX's, NumPy's and Python's versions (`key`)."""
-    return (
-        f"{_rime.RIME_CORE_VERSION}+{_rime.RIME_ALGEBRA_SOURCE_DIGEST[:16]}",
-        jax.__version__,
-        np.__version__,
-        tuple(sys.version_info[:2]),
-    )
+def versions() -> tuple[str, str, tuple[int, ...]]:
+    """JAX's, NumPy's and Python's versions (`key`)."""
+    return jax.__version__, np.__version__, tuple(sys.version_info[:2])
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,

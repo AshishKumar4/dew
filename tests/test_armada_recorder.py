@@ -119,6 +119,9 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     and the one that read its installed version alone (importlib.metadata, which imports none of it, from a
     wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest,
     the one that imported JAX among them, whose search for a plugin opens every installed one's metadata.
+    A bump of rime's reruns the file that took a name whose sources it changed (its wheel's `rime/parts.json`),
+    by an attribute or by `getattr`, and the one that listed the module, no other that imported it (row 19743:
+    each reran the suite); a wheel that carries no table, every file that imported it.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -127,8 +130,17 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     (tmp_path / ".armada.json").write_text('{"environment": {"key": ["locks/cpu.txt"]}}\n')
     lock = tmp_path / "locks/cpu.txt"
     lock.parent.mkdir()
-    pinned = "einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
-    lock.write_text(pinned.format(1, 1))
+    pinned = ("einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
+              "rime=={} \\\n    --hash=sha256:dd\n")
+    lock.write_text(pinned.format(1, 1, 1))
+    names = {"SoftmaxTrack": "a", "blake3_domain_bytes": "a"}
+    table = tmp_path / ".venv-3.12/lib/python3.12/site-packages/rime/parts.json"
+    table.parent.mkdir(parents=True)
+
+    def released(**moved):
+        table.write_text(json.dumps({"format": 1, "names": names | moved, "files": {}}))
+
+    released()
     # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
     egg = tmp_path / "site-packages/vendored.egg-info"
     egg.mkdir(parents=True)
@@ -140,18 +152,34 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
                        "from importlib.metadata import version\n"
                        "def test_egg():\n    assert version('vendored') == '1'\n",
         "test_jax.py": "import jax\ndef test_jax():\n    assert jax.numpy\n",
+        "test_named.py": "import rime\ndef test_named():\n    assert getattr(rime, 'Softmax' + 'Track')\n",
+        "test_rime.py": "import rime\ndef test_rime():\n    assert rime.blake3_domain_bytes('a', b'a')\n",
+        "test_vars.py": "import rime\ndef test_vars():\n    assert vars(rime)['SoftmaxTrack']\n",
         "test_version.py": "from importlib.metadata import version\n"
                            "def test_version():\n    assert version('einops')\n"}, {})
-    assert reused() == [True, True, True, True, True]
-    lock.write_text(pinned.format(2, 1))
-    assert reused() == [False, True, True, True, False]
-    lock.write_text(pinned.format(1, 2))
-    assert reused() == [True, True, False, True, True]
-    lock.write_text(pinned.format(1, 1))
+
+    def rerun():
+        return [name for name, kept in zip(("array", "b", "egg", "jax", "named", "rime", "vars", "version"),
+                                           reused(), strict=True) if not kept]
+
+    assert rerun() == []
+    lock.write_text(pinned.format(2, 1, 1))
+    assert rerun() == ["array", "version"]
+    lock.write_text(pinned.format(1, 2, 1))
+    assert rerun() == ["egg"]
+    lock.write_text(pinned.format(1, 1, 2))
+    released(SoftmaxTrack="b")
+    assert rerun() == ["named", "vars"]
+    released(blake3_domain_bytes="b")
+    assert rerun() == ["rime", "vars"]
+    table.unlink()
+    assert rerun() == ["named", "rime", "vars"]
+    released()
+    lock.write_text(pinned.format(1, 1, 1))
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
-    assert reused() == [True, True, True, True, True]
+    assert rerun() == []
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
-    assert reused() == [False, False, False, False, False]
+    assert len(rerun()) == 8
 
 
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,
