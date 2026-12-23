@@ -123,7 +123,8 @@ def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_
     position whose paired teacher position's next token is not the student's target, naming the row and
     position; a position paired with none, or whose target is padding of no document, is not read. A step
     whose `DeviceStep`s pass the host's admission by checks the same in its own (`admit_device`, row 19426:
-    it read the student's verdict alone)."""
+    it read the student's verdict alone), and refuses a teacher-only prefix id past the teacher's table as
+    the teacher's host admission does (row 19675: the step read the pairing alone)."""
     from dew.batch import TEACHER_POSITIONS, TEACHER_TEXT
 
     objective, _ = paired_distillation(tiled=False)
@@ -139,10 +140,15 @@ def test_a_teacher_view_whose_paired_position_predicts_another_token_is_refused_
     unread = batch[TEACHER_POSITIONS].copy()
     unread[1, 5] = -1
     objective.admit({**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread})
+    outside = batch[TEACHER_TEXT].copy()
+    outside[0, 0] = 1 << 20
+    with pytest.raises(ValueError):
+        objective.admit({**batch, TEACHER_TEXT: outside})
     verdict = jax.jit(objective.admit_device)
     verdicts = [bool(verdict(held)) for held in (batch, {**batch, TEACHER_TEXT: wrong},
-                                                 {**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread})]
-    assert verdicts == [True, False, True], verdicts
+                                                 {**batch, TEACHER_TEXT: wrong, TEACHER_POSITIONS: unread},
+                                                 {**batch, TEACHER_TEXT: outside})]
+    assert verdicts == [True, False, True, False], verdicts
 
 
 def test_a_packed_pair_reading_another_documents_view_is_refused_on_the_host_and_device():

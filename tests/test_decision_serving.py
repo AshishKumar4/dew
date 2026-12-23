@@ -131,12 +131,14 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
     row (a tiny Qwen3.5's letter readout), serves a request's questions over one copy of its state
     (`Decide.of`, `shared_for`): the rows a task built in code lays, answered bit for bit as a release
     stating that sharing; saved and loaded again it states no sharing still, the sharing derived again by
-    each reader, not pinned at the server's window; one that states a question a row keeps it (row 15393)."""
+    each reader, not pinned at the server's window; one that states a question a row keeps it (row 15393).
+    The layout stating four questions over one state, over a head reading one question a row, is refused,
+    where it was read a question a row (row 19674)."""
     from dataclasses import replace
 
     from real_tokenizers import backbone_reading, real_tokenizer
 
-    from dew.decision.head import LabelReadout
+    from dew.decision.head import DecisionHead, LabelReadout
     from dew.decision.layout import Labels, Specials, default_layout
     from dew.decision.model import DecisionModel
     from dew.decision.sources import PretrainedDecision
@@ -148,6 +150,10 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
     layout = replace(default_layout(causal=True, one_question=True), labels=Labels(), max_len=256)
     objective = DecisionObjective(source, tokenizer=tokenizer, specials=Specials.of(tokenizer), layout=layout,
                                   head=LabelReadout(features=width, label_ids=(), dtype=dtype, count=3))
+    stated = replace(layout, labels=None, shared_state=4)
+    with pytest.raises(ValueError):
+        DecisionObjective(source, tokenizer=tokenizer, specials=Specials.of(tokenizer), layout=stated,
+                          head=DecisionHead(width, dtype=dtype))
     given = replace(objective.layout, shared_state=None)
     built = Decide(objective.model, objective.init(jax.random.key(0)), given, objective.tokenizer,
                    objective.specials)
