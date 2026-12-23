@@ -947,9 +947,11 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     (a 320-position sum two of 160 on a 32 KB cache, one of 320 on a 48 KB one), so a layer's gradient over
     one layout of a call's positions moved against another's with the host (rows 19046, 16770, 16924: a
     Mamba layer over forks, 1.83 times its own rows' error on a 48 KB host). The forward and the input's
-    cotangent are the product's own. The kernel's cotangent is JAX's transpose of the product for it
-    (`lax._dot_general_transpose_rhs`), its contraction bound as `positions_dot_p`, placed where the kernel
-    is (a tensor mesh's columns kept, row 19736); positions an Explicit axis splits are each device's own
+    cotangent are the product's own, the product placed where it states (`out_sharding`: a contraction
+    Explicit axes split on both sides, `contracted_alike`'s, row 19758). The kernel's cotangent is JAX's
+    transpose of the product for it (`lax._dot_general_transpose_rhs`), its contraction bound as
+    `positions_dot_p`, placed where the kernel is (a tensor mesh's columns or features kept, rows 19736,
+    19758); positions an Explicit axis splits are each device's own
     blocks, summed over the devices (`shard_map`, `psum`). Chosen by the platform a program lowers for, an
     accelerator's the plain product, its program a `dot_general` to every reader of it (flops, the fuser,
     GEMM routing): the CPU's choice stages the transpose's one equation there, its blocks traced by a CPU's
@@ -962,8 +964,7 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     lhs, rhs = operands
     keywords = product.keywords if isinstance(product, functools.partial) else {}
     numbers = keywords.get("dimension_numbers")
-    if (numbers is None or set(keywords) - {"dimension_numbers", "precision"} or holds_sum(lhs)
-            or holds_sum(rhs)):
+    if numbers is None or holds_sum(lhs) or holds_sum(rhs):
         return None
     written = functools.partial(product, preferred_element_type=preferred_element_type)
     # The kernel cotangent's parameters as JAX's dot wrapper canonicalizes the product's at its call: a named

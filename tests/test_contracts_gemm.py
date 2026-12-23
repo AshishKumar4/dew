@@ -794,13 +794,15 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("placement", ["no positions", "columns", "positions", "named precision",
+@pytest.mark.parametrize("placement", ["no positions", "columns", "features", "positions", "named precision",
                                        "configured precision"])
 def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
     """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
     context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
     kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
-    where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with its positions split over an
+    where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with the kernel's rows and the input's
+    features it contracts split over the tensor axis alike, whose product lands where it says it does, the
+    same (row 19758: the stated placement kept the host's sum); with its positions split over an
     Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
     gradient; its tangent (forward over reverse) at a precision the layer names (`highest`); and the gradient
     at the precision the run configured where it was traced (F16_F16_F32, its operands rounded to fp16),
@@ -836,17 +838,18 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
         exact = np.einsum("btk,btn->kn", *rounded)
         assert_rows_near(found, exact, placement, scaled=1e-5)
         return
-    axis = "tensor" if placement == "columns" else "data"
+    axis = "data" if placement == "positions" else "tensor"
     mesh = jax.make_mesh((2,), (axis,), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
     spec = jax.sharding.PartitionSpec
-    specs = ((spec(), spec(None, axis), spec(None, None, axis)) if placement == "columns"
-             else (spec(axis), spec(), spec(axis)))
+    specs = {"columns": (spec(), spec(None, axis), spec(None, None, axis)),
+             "features": (spec(None, None, axis), spec(axis), spec()),
+             "positions": (spec(axis), spec(), spec(axis))}[placement]
     with jax.set_mesh(mesh):
         split = jax.jit(kernel_gradient)(*(jax.device_put(x, jax.sharding.NamedSharding(mesh, placed))
                                            for x, placed in zip((lhs, rhs, cotangent), specs, strict=True)))
     assert split.sharding.is_equivalent_to(jax.sharding.NamedSharding(mesh, specs[1]), split.ndim)
-    expected = (whole(lhs, rhs, cotangent) if placement == "columns"
-                else whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:]))
+    expected = (whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:])
+                if placement == "positions" else whole(lhs, rhs, cotangent))
     np.testing.assert_array_equal(np.asarray(split), np.asarray(expected))
 
 
