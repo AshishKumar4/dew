@@ -498,8 +498,15 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
         if value.is_fully_addressable and target.is_fully_addressable:
             return jax.device_put(value, target)
         # Onto other devices over several processes, by its parts: each process's shards made of the parts
-        # its devices hold, the rest sent device to device, whatever the two meshes (row 19766).
+        # its devices hold, the rest sent device to device, whatever the two meshes (row 19766); a key array
+        # as its data, its bits a trailing axis.
         from dew.distributed.regions import moved
 
-        return moved(value, target, phase=f"placing {jax.tree_util.keystr(path)}")
+        phase = f"placing {jax.tree_util.keystr(path)}"
+        if not jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+            return moved(value, target, phase=phase)
+        data = jax.random.key_data(value)
+        bits = P(*target.spec, *(None,) * (data.ndim - len(target.spec)))
+        placed = moved(data, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind), phase=phase)
+        return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
     return jax.tree_util.tree_map_with_path(leaf, tree, placement)
