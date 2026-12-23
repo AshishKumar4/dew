@@ -463,8 +463,8 @@ def standing(name: str, recorded: Mapping[str, float]) -> dict[str, float]:
 def rewritten(name: str, recorded: Mapping[str, float]) -> bool:
     """Whether test file `name` holds tests its `recorded` ones do not name, and most of their seconds are of
     tests it holds no more (`standing`): what is left of its record then says nothing of what the file takes
-    (2026-12-23: tests/test_distillation.py, 19 of its 21 tests new, read as 49 s of tests and 170 s of setup a
-    group, ran whole for 1,707 s)."""
+    (2026-12-23: tests/test_distillation.py, 19 of its 21 tests new, read as 49 s of tests and 170 s of setup
+    a group, ran whole for 1,707 s)."""
     kept = standing(name, recorded)
     if 2 * sum(kept.values()) >= sum(recorded.values()):
         return False
