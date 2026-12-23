@@ -1290,11 +1290,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         """Whether its validation scores its student's LM's `val_passes` depths in its own programs: their
         losses (`_validation_pass_losses`), and the student's scores beside them off the same prediction
         (`_validation_pass_scores`) where those are what the student's `evaluate` returns
-        (`Objective.scores_jointly`); a student whose `evaluate` is its own scores apart, its artifacts kept
+        (`Objective.joint_scores`); a student whose `evaluate` is its own scores apart, its artifacts kept
         (row 19757)."""
         student_lm = self._student_lm()
         return (student_lm is not None and bool(student_lm.val_passes)
-                and (not evaluate or student_lm.scores_jointly))
+                and (not evaluate or student_lm.joint_scores is not None))
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:

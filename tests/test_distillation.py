@@ -1236,7 +1236,7 @@ def test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_
     """A student whose `evaluate` is its own (an LM's subclass, its scores its own) keeps them where a mixed
     distillation's validation asks its loss and its metrics together: the two scored apart, the loss the
     distillation's at the student's primary depth and the metrics off the student's `evaluate`; only an
-    `evaluate` its joint scores reproduce shares its prediction with the loss (`Objective.scores_jointly`,
+    `evaluate` its joint scores reproduce shares its prediction with the loss (`Objective.joint_scores`,
     row 19757: the joint scores replaced the subclass's)."""
     from dew.artifacts import TokenScores
 
@@ -1244,12 +1244,13 @@ def test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_
         def evaluate(self, params, batch, step):
             scores = super().evaluate(params, batch, step)
             scores = scores[0] if isinstance(scores, tuple) else scores
+            assert isinstance(scores, TokenScores)
             return TokenScores(jnp.full_like(scores.losses, 7.0), scores.weights, scores.correct)
 
     student = OwnScores(models()[0].clone(loop=depth_loop(4)), SEQ, loss_role=Role.ASSISTANT,
                         ema_decay=None, head_tile=(4, VOCAB), val_passes=(1, 2, 4), val_primary_pass=2)
     objective, batch = gated(student, "entropy_top20", (4, VOCAB), alpha=0.5), assistant_batch()
-    assert (student.scores_jointly, deep_student().scores_jointly) == (False, True)
+    assert (student.joint_scores, deep_student().joint_scores is not None) == (None, True)
     params = nn.unbox(objective.init(jax.random.key(3)))
     mesh = MeshSpec().build(jax.devices()[:1])
     found = Evaluation.run(objective, params, replayed(lambda _: iter([batch])), key=4,
