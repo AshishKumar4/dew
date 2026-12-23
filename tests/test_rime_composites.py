@@ -512,6 +512,21 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
 
 
 @COMPILES_ON_CPU
+def test_a_grouped_gemm_reads_its_matrices_where_they_lie_either_way():
+    """`rime.grouped_gmm`'s meaning multiplies each group's rows by its matrix lying `[K, N]`
+    (`b_layout='kn'`) or `[N, K]` alike, as `gemm.gemm` hands a forward's matrices (`[G, K, N]`)."""
+    rng = np.random.default_rng(19777)
+    rows = jnp.asarray(rng.integers(-3, 4, (12, 16)), jnp.bfloat16)
+    matrices = jnp.asarray(rng.integers(-3, 4, (2, 16, 8)), jnp.bfloat16)
+    offsets = jnp.asarray([0, 5, 12], jnp.int32)
+    want = np.concatenate([np.asarray(rows[:5], np.float64) @ np.asarray(matrices[0], np.float64),
+                           np.asarray(rows[5:], np.float64) @ np.asarray(matrices[1], np.float64)])
+    laid_kn = composites.grouped_gmm(rows, matrices, offsets, b_layout="kn", output_dtype=jnp.float32)
+    laid_nk = composites.grouped_gmm(rows, jnp.swapaxes(matrices, 1, 2), offsets, output_dtype=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(laid_kn, np.float64), want)
+    np.testing.assert_array_equal(np.asarray(laid_nk, np.float64), want)
+
+
 def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_backward():
     """Row 19640's consumer: the projection after a hyper-connection seam reads its rows scaled by each
     stream's inverse RMS (a `[rows, 4]` side in blocks of 128 depths, `axes.depth_blocks`) times the norm's

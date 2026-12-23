@@ -357,17 +357,14 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         bias = None if bias is None else lax.dynamic_slice_in_dim(bias, bank_first[0], groups, axis=0)
     group_ids, routed = _row_groups(offsets, a_eff.shape[0])
     a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None])
+    # Each group's matrix as `[N, K]` rows, as a program reads them (`_read_through`), whichever way it lies.
     w = _read_through(jnp.swapaxes(w, 1, 2) if b_layout == "kn" else w, prologue_b, b_sides)
-    b_layout = "nk" if prologue_b is not None else b_layout
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
-    rhs = w if b_layout == "kn" else jnp.swapaxes(w, 1, 2)
     acc = lax.ragged_dot(
-        a_eff, rhs, sizes,
+        a_eff, jnp.swapaxes(w, 1, 2), sizes,
         preferred_element_type=jnp.float32,
-        out_sharding=_ragged_out_sharding(
-            a_eff, w, sizes, w_col_axis=(2 if b_layout == "kn" else 1),
-        ),
+        out_sharding=_ragged_out_sharding(a_eff, w, sizes, w_col_axis=1),
     )
     if hook is not None:
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
