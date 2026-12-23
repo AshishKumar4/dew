@@ -119,9 +119,10 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     and the one that read its installed version alone (importlib.metadata, which imports none of it, from a
     wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest,
     the one that imported JAX among them, whose search for a plugin opens every installed one's metadata.
-    A bump of rime's reruns the file that took a name whose sources it changed (its wheel's `rime/parts.json`),
-    by an attribute or by `getattr`, and the one that listed the module, no other that imported it (row 19743:
-    each reran the suite); a wheel that carries no table, every file that imported it.
+    A bump of rime's reruns the file that took a name whose sources it changed (its wheel's
+    `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that imported it (row 19743:
+    each reran the suite); of its library for XLA, the one that compiled for a GPU, not one that listed JAX's
+    devices, which loads it too; a wheel that carries no table, every file that imported it.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -133,7 +134,7 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     pinned = ("einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
               "rime=={} \\\n    --hash=sha256:dd\n")
     lock.write_text(pinned.format(1, 1, 1))
-    names = {"SoftmaxTrack": "a", "blake3_domain_bytes": "a"}
+    names = {"SoftmaxTrack": "a", "blake3_domain_bytes": "a", "librime_xla.so": "a"}
     table = tmp_path / ".venv-3.12/lib/python3.12/site-packages/rime/parts.json"
     table.parent.mkdir(parents=True)
 
@@ -151,7 +152,9 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
         "test_egg.py": f"import sys\nsys.path.insert(0, {str(egg.parent)!r})\n"
                        "from importlib.metadata import version\n"
                        "def test_egg():\n    assert version('vendored') == '1'\n",
-        "test_jax.py": "import jax\ndef test_jax():\n    assert jax.numpy\n",
+        "test_gpu.py": "from jax.experimental import topologies\n"
+                       "def test_gpu():\n    assert topologies.get_topology_desc('', 'cuda').devices\n",
+        "test_jax.py": "import jax\ndef test_jax():\n    assert jax.devices('cpu')\n",
         "test_named.py": "import rime\ndef test_named():\n    assert getattr(rime, 'Softmax' + 'Track')\n",
         "test_rime.py": "import rime\ndef test_rime():\n    assert rime.blake3_domain_bytes('a', b'a')\n",
         "test_vars.py": "import rime\ndef test_vars():\n    assert vars(rime)['SoftmaxTrack']\n",
@@ -159,8 +162,8 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
                            "def test_version():\n    assert version('einops')\n"}, {})
 
     def rerun():
-        return [name for name, kept in zip(("array", "b", "egg", "jax", "named", "rime", "vars", "version"),
-                                           reused(), strict=True) if not kept]
+        names = ("array", "b", "egg", "gpu", "jax", "named", "rime", "vars", "version")
+        return [name for name, kept in zip(names, reused(), strict=True) if not kept]
 
     assert rerun() == []
     lock.write_text(pinned.format(2, 1, 1))
@@ -172,14 +175,16 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     assert rerun() == ["named", "vars"]
     released(blake3_domain_bytes="b")
     assert rerun() == ["rime", "vars"]
+    released(**{"librime_xla.so": "b"})
+    assert rerun() == ["gpu", "vars"]
     table.unlink()
-    assert rerun() == ["named", "rime", "vars"]
+    assert rerun() == ["gpu", "named", "rime", "vars"]
     released()
     lock.write_text(pinned.format(1, 1, 1))
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
     assert rerun() == []
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
-    assert len(rerun()) == 8
+    assert len(rerun()) == 9
 
 
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,

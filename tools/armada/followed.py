@@ -82,6 +82,9 @@ jaxlib 0.11.2 announces no backend's opening in public: jax.monitoring records n
 jax.extend.backend's `backends()` and `get_backend()` open every backend they report, so asking them
 would itself take a pool. This private function's name and its `platform` argument are the one private
 use of another library in tools/armada; the pool is then read through `jax.devices()`."""
+COMPILE_ONLY = {"make_pjrt_topology": OPENED[1],
+                "deserialize": os.path.join("jax", "experimental", "topologies.py")}
+"""Where jax makes a GPU's topology, or reads one back, whose devices hold no pool and compile alone."""
 FRACTION = "XLA_PYTHON_CLIENT_MEM_FRACTION"
 SHARED = ""
 """The owner of what runs for every file: before the first test, around them, and after the last."""
@@ -240,8 +243,6 @@ def read(event: str, args: tuple, root: str) -> str | None:
         return None
     if (installed := metadata_of(name)) is not None:
         return installed
-    if event == "open" and name.endswith(RIME_LIBRARY):
-        return f"{RIME}{os.path.basename(name)}"
     # A cgroup's CPU quota or memory limit read: the run keys the limit that binds it (host.py's `limit`).
     cgroup = os.environ.get("DEW_CGROUP_ROOT", "/sys/fs/cgroup")
     if os.path.basename(name) in LIMITS and name.startswith(cgroup.rstrip(os.sep) + os.sep):
@@ -381,8 +382,20 @@ WHOLE_RIME = ("__dict__", "__all__", "__version__")
 (`__spec__`, `__file__`) are the import system's and say nothing of it."""
 
 
-RIME_LIBRARY = os.path.join("site-packages", "rime", "librime_xla.so")
-"""The library of Rime's that XLA's GPU builds call, which a run that loads it reads first to name it."""
+RIME_LIBRARY = f"{RIME}librime_xla.so"
+"""The library of Rime's that XLA's GPU compiler calls, taken by a run that gives a process that compiler
+(`gpu`): JAX's CUDA plugin loads it into every process that lists its backends, a CPU's among them, where
+nothing calls it."""
+
+
+def gpu(code: types.CodeType, platform: object) -> str | None:
+    """What jax's function `code`, entered with `platform`, gives its process of a GPU: "pool" where it opens
+    one, "compiler" where it makes a topology's devices (`COMPILE_ONLY`), "" where it opens another platform's
+    backend; None where `code` is no such function."""
+    if code.co_name == OPENED[0] and code.co_filename.endswith(OPENED[1]):
+        return "pool" if platform in GPUS else ""
+    made = COMPILE_ONLY.get(code.co_name)
+    return "compiler" if made is not None and code.co_filename.endswith(made) else None
 
 
 def watched(write: Callable[[str], None], path) -> object:
@@ -789,9 +802,11 @@ def follow() -> None:
         write("file", shadowing(name))
 
     def started(code, offset):
-        if code.co_name == OPENED[0] and code.co_filename.endswith(OPENED[1]):
-            # Registered after jax's own clean-up, so it reads the pool before the backend closes.
-            if sys._getframe(1).f_locals.get("platform") in GPUS:
+        if (given := gpu(code, sys._getframe(1).f_locals.get("platform"))) is not None:
+            if given:
+                write("file", RIME_LIBRARY)
+            if given == "pool":
+                # Registered after jax's own clean-up, so it reads the pool before the backend closes.
                 atexit.register(held)
             return None
         name = code.co_filename
