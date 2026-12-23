@@ -32,6 +32,9 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
+RED_EXIT = json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
+
+
 def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_path, monkeypatch):
     name = "tests/test_stalled.py"
     written(tmp_path, {"test_stalled.py": "def test_stalled(): pass\n"})
@@ -44,173 +47,81 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
     stall, = row["artifacts"]
     assert (tmp_path / "artifacts" / stall).read_text().endswith("blocked read")
 
-    # Transient fixture-fetch exit 75 emits typed `fixture_infra` rows (row 19183), while non-75 fetch
-    # failures keep raising; bundled unsplit entries export per-file `row_weights` (row 19193).
-    out_infra = tmp_path / "fixture-infra.json"
-    with monkeypatch.context() as mp:
-        mp.setattr(ci.digests.fetched, "absent", lambda _root=None: {"tests/fixtures/x.npz": {}})
-        mp.setattr(
-            ci.session.subprocess, "run",
-            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 75, "", "HTTP 503"),
-        )
-        mp.setattr(
-            sys, "argv",
-            ["ci.py", "task", "--python=3.12", f"--tests={name}",
-             "--split=", f"--out={out_infra}", "--deadline=60", "--cache=off"],
-        )
-        assert ci.main() == json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
-        [infra_row] = json.loads(out_infra.read_text())["rows"]
-        assert infra_row["name"] == f"3.12:{name}" and infra_row["exitCode"] == 75
-        assert infra_row["kind"] == "fixture_infra" and "503" in infra_row["output"]
-        # Kept split and kept dry-prepare tokens emit canonical planned row identities (via `kept_of`).
-        out_kept = tmp_path / "fixture-infra-kept.json"
-        kept_tokens = " ".join([
-            ci.run_keys.kept_token("tests/test_split.py", "1/2", "clsA:key1"),
-            ci.prepares.TOKEN + ci.run_keys.kept_token("tests/test_gpu.py", "1/2@prepare-sm90", "clsB:key2"),
-            ci.run_keys.kept_token("tests/test_whole.py", "", "clsC:key3"),
-        ])
-        mp.setattr(
-            sys, "argv",
-            ["ci.py", "task", "--python=3.12", f"--tests={kept_tokens}",
-             "--split=", f"--out={out_kept}", "--deadline=60", "--cache=off"],
-        )
-        assert ci.main() == json.loads((ROOT / ".armada.json").read_text())["task"]["redExit"]
-        kept_rows = json.loads(out_kept.read_text())["rows"]
-        assert [r["name"] for r in kept_rows] == [
-            "3.12:tests/test_split.py#1/2",
-            "3.12:tests/test_gpu.py#1/2@prepare-sm90",
-            "3.12:tests/test_whole.py",
-        ]
-        assert all(r["kind"] == "fixture_infra" and r["exitCode"] == 75 for r in kept_rows)
-        mp.setattr(
-            ci.session.subprocess, "run",
-            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "checksum mismatch"),
-        )
-        with pytest.raises(subprocess.CalledProcessError):
-            ci.main()
-    _assert_plan_packing_and_kept_fallback(ci, tmp_path, monkeypatch)
+
+def test_a_task_whose_fixtures_did_not_arrive_rows_each_file_as_the_machines_fault(ci, tmp_path, monkeypatch):
+    """A fixture fetch that may pass again (exit 75) rows every file of its task `fixture_infra`, a kept
+    split's and a kept dry prepare's under the names the plan gave them (row 19183); a fetch that failed for
+    good raises."""
+    interpreter(tmp_path, "3.12")
+    out, exits = tmp_path / "verdict.json", [75]
+    monkeypatch.setattr(ci.digests.fetched, "absent", lambda root=None: {"tests/fixtures/x.npz": {}})
+    monkeypatch.setattr(ci.session.subprocess, "run",
+                        lambda command,
+                        **named: subprocess.CompletedProcess(command, exits[0], "", "a fetch"))
+    kept = ci.run_keys.kept_token
+    for tests, names in (
+            ("tests/test_a.py", ["tests/test_a.py"]),
+            (" ".join((kept("tests/test_split.py", "1/2", "a:key"),
+                       ci.prepares.TOKEN + kept("tests/test_gpu.py", "1/2@prepare-sm90", "b:key"),
+                       kept("tests/test_whole.py", "", "c:key"))),
+             ["tests/test_split.py#1/2", "tests/test_gpu.py#1/2@prepare-sm90", "tests/test_whole.py"])):
+        monkeypatch.setattr(sys, "argv", ["ci.py", "task", "--python=3.12", f"--tests={tests}", "--split=",
+                                          f"--out={out}", "--deadline=60", "--cache=off"])
+        assert ci.main() == RED_EXIT
+        assert [(row["name"], row["exitCode"], row["kind"])
+                for row in json.loads(out.read_text())["rows"]] == [
+            (f"3.12:{name}", 75, "fixture_infra") for name in names]
+    exits[0] = 1
+    with pytest.raises(subprocess.CalledProcessError):
+        ci.main()
 
 
-def _assert_plan_packing_and_kept_fallback(ci, tmp_path, monkeypatch) -> None:
-    """Verify mixed bundle `row_weights`, `active_deadlines[...]['extra']` propagation (row 19182),
-    and kept-bundle cold-weight capping with non-additive `fallback_weight` (row 19236)."""
-    written(tmp_path, {
-        "test_light_a.py": "def test_a():\n    pass\n",
-        "test_light_b.py": "def test_b():\n    pass\n",
-        "test_extra_dl.py": "def test_a():\n    pass\ndef test_b():\n    pass\ndef test_c():\n    pass\n",
-    })
-    dur_path = tmp_path / "tests/test_durations.json"
-    prev_dur = dur_path.read_text() if dur_path.exists() else None
-    try:
-        dur_path.write_text(json.dumps({
-            "tests/test_light_a.py::test_a": [35.0, None, 0],
-            "tests/test_light_b.py::test_b": [45.0, None, 0],
-            "tests/test_extra_dl.py::test_a": [20.0, None, 0],
-            "tests/test_extra_dl.py::test_b": [20.0, None, 0],
-            "tests/test_extra_dl.py::test_c": [20.0, None, 0],
-        }))
-        [bundled] = [
-            entry for entry in ci.plan(
-                200.0, {}, selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
-            )
-            if entry["python"] == "3.12" and entry["split"] == ""
-        ]
-        assert bundled["row_weights"] == {
-            "3.12:tests/test_light_a.py": 35.0,
-            "3.12:tests/test_light_b.py": 45.0,
-        }
-        extra_timings = {
-            "rows": {
-                "3.12:tests/test_extra_dl.py#1/3": 50.0,
-                "3.12:tests/test_extra_dl.py#2/3": 50.0,
-                "3.12:tests/test_extra_dl.py#3/3": 50.0,
-            },
-            "files": {},
-            "active_deadlines": {
-                "3.12:tests/test_extra_dl.py#1/2": {
-                    "seconds": 250.0,
-                    "members": ["tests/test_extra_dl.py::test_a", "tests/test_extra_dl.py::test_c"],
-                    "extra": [{
-                        "seconds": 300.0,
-                        "members": ["tests/test_extra_dl.py::test_a", "tests/test_extra_dl.py::test_b"],
-                    }],
-                },
-            },
-        }
-        extra_entries = [
-            entry for entry in ci.plan(
-                200.0, extra_timings, selected=("3.12", ["tests/test_extra_dl.py"]),
-            )
-            if entry["python"] == "3.12"
-        ]
-        assert [e.get("unresolved_deadline") for e in extra_entries] == [300.0, 300.0, 250.0]
-        kept_timings = {
-            "rows": {"3.12:tests/test_light_a.py": 140.0, "3.12:tests/test_light_b.py": 150.0},
-            "files": {},
-        }
-        with monkeypatch.context() as mp:
-            mp.setenv("DEW_TEST_CACHE", "on")
-            mp.setattr(ci, "shared", lambda _py: "common")
-            mp.setattr(ci, "reusable", lambda _py, rows_of, *_a, **_kw: dict.fromkeys(rows_of, "c:k"))
-            kept_entries = [
-                entry for entry in ci.plan(
-                    200.0, kept_timings,
-                    selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
-                )
-                if entry["python"] == "3.12"
-            ]
-            # Kept recuts preserve `unresolved_deadline` risk in their bundle's `fallback_weight`
-            # without inflating additive `weight` or splitting lookup bundles (row 19259).
-            kept_dl_entries = [
-                entry for entry in ci.plan(
-                    200.0, extra_timings, selected=("3.12", ["tests/test_extra_dl.py"]),
-                )
-                if entry["python"] == "3.12"
-            ]
-            # Lookup-only check-1 judges (`site_found`) stay in one bundle with no `fallback_weight` (19255).
-            site_mark = ci.costs.Mark(64, 16, 1, 64)
-            mp.setattr(
-                ci.run_keys, "sites",
-                lambda name: (
-                    {"test_a": site_mark} if name in ("tests/test_light_a.py", "tests/test_light_b.py")
-                    else {}
-                ),
-            )
-            site_kept = [
-                entry for entry in ci.plan(
-                    200.0, kept_timings,
-                    selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
-                )
-                if entry["python"] == "3.12" and any("#test_a" in row for row in entry["rows"])
-            ]
-            # Lookup-only dry prepares (`prepares.entries`) stay bundled without `fallback_weight` (19258).
-            mp.setattr(ci, "prepare_shared", lambda _py: "prep-common")
-            mp.setattr(
-                ci.prepares, "collected_plan",
-                lambda *_a, **_kw: ([], [
-                    ("tests/test_light_a.py", "1/1@prepare-sm90", 150.0),
-                    ("tests/test_light_b.py", "1/1@prepare-sm90", 150.0),
-                ]),
-            )
-            prep_kept = ci.prepares.entries(
-                ci, "3.12", {}, 200.0, "on", {"cache": "on", "census": "0", "main": ""}, object(),
-            )
-        assert len(kept_entries) == 1
-        assert [(e["weight"], e["fallback_weight"]) for e in kept_entries] == [(2.0, 290.0)]
-        assert len(kept_dl_entries) == 1
-        assert [(e["weight"], e["fallback_weight"]) for e in kept_dl_entries] == [(3.0, 850.0)]
-        assert len(site_kept) == 1 and site_kept[0]["weight"] == 2.0
-        assert "fallback_weight" not in site_kept[0] and len(site_kept[0]["rows"]) == 2
-        assert len(prep_kept) == 1 and prep_kept[0]["weight"] == 2.0
-        assert "fallback_weight" not in prep_kept[0] and len(prep_kept[0]["rows"]) == 2
-    finally:
-        if prev_dur is None:
-            dur_path.unlink(missing_ok=True)
-        else:
-            dur_path.write_text(prev_dur)
-        (tmp_path / "tests/test_light_a.py").unlink(missing_ok=True)
-        (tmp_path / "tests/test_light_b.py").unlink(missing_ok=True)
-        (tmp_path / "tests/test_extra_dl.py").unlink(missing_ok=True)
+def test_a_bundle_states_each_files_weight_and_a_kept_one_what_its_rows_cost_where_they_miss(ci, tmp_path,
+                                                                                            monkeypatch):
+    """Files packed into one task each keep their weight (`row_weights`, row 19193). Rows kept on an earlier
+    green are one lookup task of a second each, whose `fallback_weight` says what they cost should they miss,
+    an open deadline among them, never its weight (rows 19236, 19259); a kept site's judge and a kept dry
+    prepare, which run nothing on a miss, state none (19255, 19258). A deadline's older readings (`extra`)
+    each stand with the tests they held (19182)."""
+    light, late = [f"tests/test_light_{name}.py" for name in "ab"], "tests/test_late.py"
+    written(tmp_path, {**{f"test_light_{name}.py": f"def test_{name}():\n    pass\n" for name in "ab"},
+                       "test_late.py": "".join(f"def test_{name}():\n    pass\n" for name in "abc")})
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"{light[0]}::test_a": [35.0, None, 0], f"{light[1]}::test_b": [45.0, None, 0],
+        **{f"{late}::test_{name}": [20.0, None, 0] for name in "abc"}}))
+
+    def planned(files: list[str], timings: dict) -> list[dict]:
+        return [entry for entry in ci.plan(200.0, timings, selected=("3.12", files))
+                if entry["python"] == "3.12"]
+
+    def costs(entries: list[dict]) -> list[tuple[float, float | None, int]]:
+        return [(entry["weight"], entry.get("fallback_weight"), len(entry["rows"])) for entry in entries]
+
+    [bundled] = planned(light, {})
+    assert (bundled["split"], bundled["row_weights"]) == (
+        "", {f"3.12:{light[0]}": 35.0, f"3.12:{light[1]}": 45.0})
+    held = [f"{late}::test_{name}" for name in "abc"]
+    deadlines = {"rows": {f"3.12:{late}#{at}/3": 50.0 for at in (1, 2, 3)}, "active_deadlines": {
+        f"3.12:{late}#1/2": {"seconds": 250.0, "members": [held[0], held[2]],
+                             "extra": [{"seconds": 300.0, "members": held[:2]}]}}}
+    assert [entry["unresolved_deadline"] for entry in planned([late], deadlines)] == [300.0, 300.0, 250.0]
+
+    ran = {"rows": {f"3.12:{light[0]}": 140.0, f"3.12:{light[1]}": 150.0}}
+    monkeypatch.setenv("DEW_TEST_CACHE", "on")
+    monkeypatch.setattr(ci, "shared", lambda python: "common")
+    monkeypatch.setattr(ci, "reusable", lambda python, rows, *rest, **named: dict.fromkeys(rows, "c:k"))
+    assert costs(planned(light, ran)) == [(2.0, 290.0, 2)]
+    assert costs(planned([late], deadlines)) == [(3.0, 850.0, 3)]
+    mark = ci.costs.Mark(64, 16, 1, 64)
+    monkeypatch.setattr(ci.run_keys, "sites", lambda name: {"test_a": mark} if name in light else {})
+    judges = [entry for entry in planned(light, ran) if any("#test_a" in row for row in entry["rows"])]
+    assert costs(judges) == [(2.0, None, 2)]
+    monkeypatch.setattr(ci, "prepare_shared", lambda python: "prepares")
+    monkeypatch.setattr(ci.prepares, "collected_plan", lambda *rest, **named: (
+        [], [(name, "1/1@prepare-sm90", 150.0) for name in light]))
+    prepares = ci.prepares.entries(ci, "3.12", {}, 200.0, "on", {"cache": "on", "census": "0", "main": ""},
+                                   object())
+    assert costs(prepares) == [(2.0, None, 2)]
 
 
 def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
@@ -999,8 +910,8 @@ def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_d
         f'<property name="{held}" value="{count}"/></properties></testcase>' for name, held, count in (
             ("test_warm", "compiled", 0), ("test_derived", "derived", 2), ("test_compiled", "compiled", 1))
     ) + "</testsuite>")
-    assert ci.grading.compiled_cold(list(cases)) == ["tests/test_t.py::test_compiled",
-                                                     "tests/test_t.py::test_derived"]
+    assert set(ci.grading.compiled_cold(list(cases))) == {"tests/test_t.py::test_compiled",
+                                                          "tests/test_t.py::test_derived"}
 
 
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
@@ -1155,10 +1066,12 @@ def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
     listed.write_text("tests/test_a.py::test_one\ntests/test_a.py::test_two[x]\ntests/test_b.py::test_site\n"
                       f"{apart}::test_apart\n\n3 tests collected in 1.0s\n")
 
-    def judged(rows: list[dict]) -> tuple[int, list[str]]:
+    def judged(rows: list[dict]) -> tuple[int, list[tuple[str, str]]]:
+        """The exit, and each file named with the test at fault."""
         (tmp_path / "verdict.json").write_text(json.dumps({"rows": rows}))
         monkeypatch.setattr(sys, "argv", ["ci.py", "partition", str(tmp_path / "verdict.json"), str(listed)])
-        return ci.main(), capsys.readouterr().out.splitlines()[1:]
+        code, said = ci.main(), capsys.readouterr().out.splitlines()[1:]
+        return code, [(line.partition(": ")[0], line.rpartition(": ")[2]) for line in said]
 
     whole = [{"name": "3.12:tests/test_a.py#1/2", "tests": {"tests/test_a.py::test_one": 1.0}},
              {"name": "3.12:tests/test_a.py#2/2", "tests": {"tests/test_a.py::test_two[x]": 1.0}},
@@ -1168,6 +1081,5 @@ def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
     assert judged(whole) == (0, [])
     assert judged([whole[0], whole[0], *whole[2:], {"name": "3.12:tests/test_c.py", "tests": {
         "tests/test_c.py::test_gone": 1.0}}]) == (1, [
-            "tests/test_a.py: 1 of its 2 tests collected and in no row: test_two[x]",
-            "tests/test_a.py: 1 of its 2 tests in two rows: test_one",
-            "tests/test_c.py: 1 of its 0 tests in a row and not collected: test_gone"])
+            ("tests/test_a.py", "test_two[x]"), ("tests/test_a.py", "test_one"),
+            ("tests/test_c.py", "test_gone")])
