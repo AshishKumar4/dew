@@ -237,7 +237,7 @@ def _activated(pre, activation: bool, approx_math: bool):
 def _fast_logistic(pre):
     """`1 / (1 + e^-pre)` under `approx_math`: the exp `ex2.approx`, the reciprocal `rcp.approx.ftz`
     (`FastReciprocal`). Mosaic GPU lowers an fp32 division to `div.full.f32` whatever `approx_math`
-    (`operation_work.MOSAIC_DIVISION`: a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
+    (a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
     B300's conv forward compiled 764 instructions an eight-token turn of a normalised piece dividing, 915
     without `approx_math`, and 678 as the square of `rsqrt.approx` (its MUFU.RSQ beside a subnormal's FSETP
     and two FMULs). The sum `1 + e^-pre` is at least one, its infinity (`pre` below -88) the sigmoid's zero; a

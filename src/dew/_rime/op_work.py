@@ -18,7 +18,7 @@ from jax import lax
 from jax._src import ad_util, core as jax_core
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
-from dew._rime.facts import IEEE_DIVISION, MOSAIC_DIVISION, SOFTWARE_DIVISION, TPU_PASSES, Work
+from dew._rime.facts import IEEE_DIVISION, Work
 from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import targets
@@ -329,14 +329,11 @@ __all__ = [
     "ELEMENTWISE",
     "IEEE_DIVISION",
     "KERNEL_FORMS",
-    "MOSAIC_DIVISION",
     "OPERATIONS",
     "POLYNOMIAL_FORMS",
     "REDUCTIONS",
-    "SOFTWARE_DIVISION",
     "SPECIAL_FUNCTIONS",
     "TPU_ALGORITHMS",
-    "TPU_PASSES",
     "TPU_UNTAKEN",
     "XLA_FORMS",
     "eight",
