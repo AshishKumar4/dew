@@ -139,7 +139,7 @@ class Kept(NamedTuple):
     (`dew.nn.backbones.decoder_stack.Loop.share_selection`)."""
 
     slots: jax.Array | None = None
-    count: jax.Array | None = None
+    counts: jax.Array | None = None
     runs: KeyBits | None = None
     mask: jax.Array | None = None
 

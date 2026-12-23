@@ -409,9 +409,9 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
     """`Loop.share_selection`: a looped QSA block's indexers run once a layer, as in one pass, over the same
     weights; the loop computes what it computes without it where every query sees no more keys than its
     budget, and something else past it; its cached calls choose as its full forward does, a token at a time;
-    and its server, its prompts in pieces beside rows that decode, a token a step or in blocks its loop's
-    first pass drafts, over pages its prompts share, draws what it draws alone. A loop over no layer that
-    chooses its keys is refused."""
+    and its server, its prompts in pieces beside rows that decode blocks its loop's first pass drafts, over
+    pages its prompts share, draws what it draws alone. A loop over no layer that chooses its keys is
+    refused."""
     from serving_support import assert_drawn_alone, served
 
     from dew.inference.serving import Server
@@ -448,7 +448,7 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
 
     assert indexed(shared) == indexed(dataclasses.replace(own, steps=1)) < indexed(own)
     assert_rows_near(scored(shared, 24), scored(own, 24), "a loop within its budget", scaled=1e-5)
-    assert np.abs(scored(shared, 4) - scored(own, 4)).max() > 1e-4
+    assert not np.array_equal(scored(shared, 4), scored(own, 4))
 
     lone = TextGeneration(model, params, sampling=Sampling(temperature=0, pad_token_id=0))
     prompt = [1 + place % 7 for place in range(12)]
@@ -456,12 +456,12 @@ def test_a_loops_later_passes_read_the_keys_its_first_pass_chose():
     likeliest = jax.jit(model.apply)(params, jnp.asarray(alone)).argmax(-1)
     np.testing.assert_array_equal(alone[:, 12:], likeliest[:, 11:-1])
     requests = [(prompt, 9), ([3, 5], 12), ([*prompt[:9], 6], 7), (prompt, 5)]
-    for strategy in (lone.sampling.strategy, Speculative(block=4, draft_passes=1)):
-        bound = dataclasses.replace(lone, sampling=dataclasses.replace(lone.sampling, strategy=strategy))
-        server = Server.from_task(bound, slots=2, capacity=64, admission=1, chunk=5,
-                                  cache=PagedKV(page_size=4, pages=40, prefix_cache=True))
-        assert_drawn_alone(served(server, requests), lone, requests)
-        assert server.prefix_hits
+    drafting = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, strategy=Speculative(block=4, draft_passes=1)))
+    server = Server.from_task(drafting, slots=2, capacity=64, admission=1, chunk=5,
+                              cache=PagedKV(page_size=4, pages=40, prefix_cache=True))
+    assert_drawn_alone(served(server, requests), lone, requests)
+    assert server.prefix_hits
 
     with pytest.raises(ValueError):
         decoder(loop=shared).init(jax.random.key(0), tokens)

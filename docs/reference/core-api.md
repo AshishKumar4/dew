@@ -295,7 +295,7 @@ drafted = generate(model, variables, prompts, 32, key=0,
 print(drawn.tokens.shape, nudged.tokens.shape, searched.tokens.shape, drafted.tokens.shape)
 ```
 
-With `Speculative(price=...)` each row drafts as deep as its own accepted drafts have paid for. The price is what one more token of a block costs, as a share of a block of one token, and `Server.draft_price()` reads it off a server's compiled steps.
+With `Speculative(price=...)` each row drafts as deep as its own accepted drafts have paid for. The price is what one more token of a block costs, as a share of a block of one token, and `Server.draft_price()` times it on an idle server's own steps.
 
 The transforms port `transformers/generation/logits_process.py` from Transformers 5.16.1, with each row reading its own unpadded history instead of the batch's padded width.
 

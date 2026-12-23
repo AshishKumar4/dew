@@ -23,6 +23,7 @@ from dew.collective import collective_host
 from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
 from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Entry, Kind, PrefixStore
+from dew.inference.serving_kernel import Held
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
@@ -348,7 +349,6 @@ def abstract(tree):
                                                           sharding=getattr(leaf, "sharding", None)), tree)
 
 
-def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[tuple[int, int]]:
-    """The steps every process has compiled, of what each says it has: the slots and tokens one reads and
-    feeds a row."""
-    return set.intersection(*({(slots, tokens) for slots, tokens in held} for held in compiled))
+def held_by_all(compiled: Iterable[Iterable[Sequence[int]]]) -> set[Held]:
+    """The steps every process has compiled, of what each says it has (`Held`)."""
+    return set.intersection(*({Held(*step) for step in held} for held in compiled))

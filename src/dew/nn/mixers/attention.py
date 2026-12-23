@@ -1115,9 +1115,8 @@ class CausalSelfAttention(nn.Module):
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
-            gathers = (not self.alibi and self.relative_bias is None
-                       and reference is None and not self._sows
-                       and not (self.ctx.attention_dropout_rate and train)
+            gathers = (not self.alibi and self.relative_bias is None and reference is None
+                       and not self._sows and not (self.ctx.attention_dropout_rate and train)
                        and (attention_metadata is None or attention_metadata.position_bias is None))
             kept_keys = self._pass_kept(kv_store, lambda: self._selected(
                 masking, x, rotary_positions, counted, append, decode,
@@ -1549,7 +1548,7 @@ class CausalSelfAttention(nn.Module):
         its choice counted them: each query's own slots of its cache (`_kept_alone`), or every key its cache's
         rows hold through its bits or its mask."""
         if kept.slots is not None:
-            return self._kept_alone(masking, kept.slots, kept.count)
+            return self._kept_alone(masking, kept.slots, kept.counts)
         if kept.mask is None and append is None:
             # A training call's bits beside its own causal, document and validity operands.
             return masking if kept.runs is None else masking._replace(runs=kept.runs)
@@ -1643,9 +1642,6 @@ class CausalSelfAttention(nn.Module):
             return Kept(runs=qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn,
                                       self.indexer, kept=x.size * x.dtype.itemsize))
 
-        # The call as it came where every window is visible: its decode route tells its mask by identity
-        # (`_attended`).
-        whole = masking
         if store is not None:
             # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
             # weights are observed or biased), as wide as the slots its keys are read at.
@@ -2140,7 +2136,7 @@ class CausalSelfAttention(nn.Module):
         pieces', each query's read alone where they lie or its row's through its selection's bits."""
         def read(query, kept: Kept, places, owners: GroupedRows | None) -> jax.Array:
             if kept.slots is not None:
-                return self._kept_read(store, query, kept.slots, kept.count, self.sinks)
+                return self._kept_read(store, query, kept.slots, kept.counts, self.sinks)
             assert isinstance(kept.runs, KeyBits)
             keys, values = store.read(owners)
             real = filled_slots(held if owners is None else owners.of(held), keys.shape[1])

@@ -119,6 +119,7 @@ from dew.inference.serving_kernel import (
     Admission,
     AdmittedSize,
     Draws,
+    Held,
     Piece,
     entry_shapes,
     joined,
@@ -129,7 +130,15 @@ from dew.inference.serving_kernel import (
     split_donated,
 )
 from dew.inference.serving_keys import row_seed
-from dew.inference.serving_moves import Places, abstract, by_group, held_here, row_groups, without
+from dew.inference.serving_moves import (
+    Places,
+    abstract,
+    by_group,
+    held_by_all,
+    held_here,
+    row_groups,
+    without,
+)
 from dew.inference.serving_programs import Programs
 from dew.inference.serving_requests import own_passes, request_context
 from dew.inference.serving_room import cut_piece, shorter
@@ -249,7 +258,9 @@ class Server:
         """Whether the last step had nothing to run while a waiting request read its prefix (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
-        self._pending: tuple[checkify.Error, Draws | None] | None = None
+        self._pending: tuple[checkify.Error, Draws | None, list[tuple[int, Row, int]]] | None = None
+        """The call in flight: its device checks, its draws, and each row it ran by its place in them, with
+        the seat it ran in, as a row may move or be seated again before they are read (`_settle`)."""
         self.rows = rows
         self.grammar = grammar
         self.prefix_hits = 0
@@ -260,7 +271,8 @@ class Server:
         self._seats = 0
         """Rows seated so far, each row's place among them its `Row.seat`."""
         self.sizes = StepSizes(rows, capacity, admission // self.groups, decode_steps,
-                               reaches=reads_to_reach(model, rows), apart=prefill_mesh is not None)
+                               reaches=reads_to_reach(model, rows), apart=prefill_mesh is not None,
+                               group=slots // self.groups)
         """The sizes its steps come in."""
         self.programs = Programs(
             model, variables, self.sizes, slots=slots, pad_id=self.pad_id, head=sampling.head,
@@ -314,10 +326,12 @@ class Server:
         """Compile now what serving would compile as it met it: the decoding step at every reach its rows'
         slots take (`Dense.reach`) and every width its blocks do (`Dense.width`), the admitting step for
         `prompts`, each a count of tokens or a prompt as `submit` takes it, at every number of them it seats a
-        step (`_sized`), and both over every size the server's pool grows to (`PagedKV.pages`), with the moves
-        between them. A served step of those then waits on no compile, however far its rows draw. What a step
-        compiles for is a prompt's length and whether it carries image or block groups: name one of each that
-        matters, a program each. A request with a count of passes of its own still compiles at its first step.
+        step (`_sized`), each over every row, and both over every size the server's pool grows to
+        (`PagedKV.pages`), with the moves between them. The step over fewer rows compiles behind the ones that
+        come to it (`Paged.rows`). A served step of those then waits on no compile, however far its rows draw.
+        What a step compiles for is a prompt's length and whether it carries image or block groups: name one
+        of each that matters, a program each. A request with a count of passes of its own still compiles at
+        its first step.
         Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
         over several processes every process prepares alike."""
         self.programs.drained()
@@ -326,7 +340,7 @@ class Server:
         rows = [self._prepared(prompt, 0, 0, 0) for prompt in named]
         # Each prompt's pieces as serving would cut them in the room the devices have now, beside rows that
         # draw and beside none, whose step runs them alone.
-        sizes: dict[AdmittedSize, set[tuple[int, int]]] = {}
+        sizes: dict[AdmittedSize, set[Held]] = {}
         for alone in {False, self.sizes.iterates}:
             for size, held in self.sizes.admitted(
                     [(row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
@@ -347,14 +361,26 @@ class Server:
 
     def draft_price(self) -> float:
         """What each token of a speculative block past its first adds to a step, as a share of a step of one
-        token a row: `Speculative.price` for a task served as this one is. Both steps of this server, its rows
-        read to every slot, are priced as its devices' roofline takes them (`dew.telemetry.instrumentation.
-        roofline`: a step held up by its weights' bytes pays little for another token, one held up by its
-        FLOPs nearly all of a step), or by their FLOPs where the devices state no rates."""
+        token a row: `Speculative.price` for a task served as this one is. It times both steps with every row
+        of this server drawing over a full cache, compiling the one it has not, so a step's launches count
+        beside its FLOPs and bytes. No request may wait or run while it does, on any process the server spans,
+        and every process prices together. Serialize it with `step`, as `prepare` is."""
         if self.sizes.block == 1:
             raise ValueError("a server whose rows sample a token a step drafts none to price; build it from "
                              "a task whose sampling's strategy is Speculative")
-        return self.programs.draft_price()
+        if self._released:
+            raise ValueError("a released server holds no cache to time a step over: reload its weights first")
+        if not self.idle():
+            raise ValueError("a server times its steps to price a draft while it serves nothing: ask it "
+                             "before its first request, or once its requests have ended")
+        took = []
+        for tokens in (1, self.sizes.block):
+            seconds, self._resident, self._carried = self.programs.seconds(
+                self.sizes.whole._replace(tokens=tokens), self.variables, self._resident, self._carried)
+            took.append(seconds)
+        self._stopped(list(range(self.slots)))
+        one, whole = took
+        return max(0.0, whole - one) / ((self.sizes.block - 1) * one)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -527,7 +553,7 @@ class Server:
             while True:
                 piece = self.sizes.piece([(begin, end, pad)])
                 size = AdmittedSize(1, piece, fields, row.passes is not None, alone and end < length)
-                fits, known = self.programs.fitting([size]) if fitted else (size, {})
+                fits, known, _ = self.programs.fitting([size]) if fitted else (size, {}, None)
                 if fits is not None:
                     return end, piece
                 if (cut := shorter(size, ends(cut=1) - begin, known)) is None:
@@ -979,11 +1005,19 @@ class Server:
             retired = sorted({slot for held in said for slot in held["retired"]})
             if retired:
                 self._stopped(retired)
+            if moves := [tuple(pair) for held in said for pair in held["moves"]]:
+                group = self.sizes.group
+                with self.programs.context():
+                    for sources, targets in by_group(moves, self.groups, group, group, group // 2, 1):
+                        self._resident, self._carried = self.programs.over.movers["moved"](
+                            self._resident, self._carried, sources, targets)
             if part := max(held["part"] for held in said):
                 # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
                 self._grow_pool(part, self._sizes_said(said))
                 continue
             self.programs.agreed_ready = all(held["ready"] for held in said)
+            steps = held_by_all(held["decodes"] for held in said)
+            self.programs.narrowest = min((step.rows for step in steps), default=self.sizes.group)
             if not any(held["busy"] for held in said):
                 # Nothing to run anywhere: the host reads the last call's draws, and the slots of rows
                 # withdrawn are free for the next seating (row 17650: held until a step that ran, an empty
@@ -993,7 +1027,7 @@ class Server:
                 return
             if any(held["running"] for held in said):
                 if (sized := self._sized(said)) is not None:
-                    size, admitting = sized
+                    size, admitting, waiting_step = sized
                     break
                 # A row's piece was cut to what its devices have room for, or fits none: seat again.
                 continue
@@ -1055,6 +1089,10 @@ class Server:
             call = self.programs.next_call(said, size, admission, self._resident, self._carried)
             for row in self._rows.values():
                 row.held = row.due
+            # Each row's place in the call's draws, which hold the rows of each group it runs.
+            count = call.placement.rows or self.sizes.group
+            ran = [(slot // self.sizes.group * count + slot % self.sizes.group, row, row.seat)
+                   for slot, row in self._rows.items()]
             error, (self._resident, self._carried, draws) = self.programs.run(
                 call, self.variables, self._resident, self._carried)
             self._capture(captures)
@@ -1062,13 +1100,13 @@ class Server:
         self.programs.extent = max(held["reach"] for held in said)
         if ahead := max(held["ahead"] for held in said):
             self.programs.compile_ahead(ahead, self._sizes_said(said))
-        self.programs.call_ahead(said, call.size)
+        self.programs.call_ahead(said, call.size, waiting_step)
         self.steps += 0 if call.placement.alone else self.decode_steps
         self._settle()
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
         # been read: the slot is free for the next seating.
         self._retiring.clear()
-        self._pending = (error, draws)
+        self._pending = error, draws, ran
 
     def _finished_said(self) -> JSON:
         """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
@@ -1257,10 +1295,11 @@ class Server:
             if row.ticket.admitted is None:
                 row.ticket.admitted = now
             self._seats += 1
-            row.seat = self._seats
+            row.seat, row.slot = self._seats, slot
             self._rows[slot] = row
             if row.restore is not None:
                 self._restores.append((slot, row.restore))
+        moves = self._compacted()
         pending: list[list[tuple[int, Row]]] = [[] for _ in range(self.groups)]
         for slot, row in self._rows.items():
             waiting = pending[slot // size]
@@ -1286,10 +1325,44 @@ class Server:
                          "draws": bool(drawing),
                          "decodes": [list(held) for held in sorted(self.programs.over.decodes)],
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
-                                     for size, compiled in self.programs.over.admits.items()}
+                                     for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
-                         "calls_behind": self.programs.compiles_behind,
-                         "reach": max(reach, default=0)}
+                         "calls_behind": self.programs.compiles_behind, "moves": moves,
+                         "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
+
+    def _highest(self) -> int:
+        """How many slots of its group the highest of this process's rows takes, which a step runs
+        (`StepSizes.run`)."""
+        return max((slot % self.sizes.group + 1 for slot in self._rows), default=0)
+
+    def _fullest(self) -> int:
+        """The most rows a group of this process's holds, whose highest takes that many slots once moved down
+        (`_compacted`)."""
+        return max(Counter(slot // self.sizes.group for slot in self._rows).values(), default=0)
+
+    def _compacted(self) -> list[list[int]]:
+        """Move rows down to their groups' lowest free slots where the steps then run fewer (`StepSizes.run`),
+        and say which, `[from, to]` each, for every process to move on its devices (`serving_kernel._moved`),
+        once a step that runs fewer than they take is compiled (`Programs.narrowest`), and the move with it.
+        New rows take the lowest slots, so rows sit high only as those below them end, and moving them once
+        their count halves moves no more rows than ended since. A slot a call in flight or a capture still
+        reads (`_retiring`, `_holding`) takes none."""
+        size = self.sizes.group
+        fits = self.sizes.run(self._fullest())
+        if max(fits, self.programs.narrowest) >= self.sizes.run(self._highest()):
+            return []
+        taken = {*self._rows, *self._retiring, *self._holding}
+        moved: dict[int, int] = {}
+        for group in {slot // size for slot in self._rows}:
+            free = [slot for slot in range(group * size, group * size + fits) if slot not in taken]
+            above = [slot for slot in self._rows if slot // size == group and slot % size >= fits]
+            moved.update(zip(above, free, strict=False))
+        # In the order they were, which says which row's piece goes first.
+        self._rows = {moved.get(slot, slot): row for slot, row in self._rows.items()}
+        for slot, row in self._rows.items():
+            row.slot = slot
+        self._restores = [(moved.get(slot, slot), entry) for slot, entry in self._restores]
+        return [list(pair) for pair in moved.items()]
 
     def _due(self, row: Row, end: int) -> int:
         """The slots `row` holds once a call prefills its prompt to `end`: the piece's, and where it ends the
@@ -1298,7 +1371,8 @@ class Server:
         fed = call_writes(self.decode_steps, placement.plan, admitting=True, mixed=placement.mixed)
         return end if end < len(row.prompt) else min(row.most, end + fed)
 
-    def _sized(self, said: Sequence[Mapping]) -> tuple[AdmittedSize, tuple[int, ...]] | None:
+    def _sized(self, said: Sequence[Mapping]
+               ) -> tuple[AdmittedSize, tuple[int, ...], AdmittedSize | None] | None:
         """The size of this step's admission of the pieces every process said wait (`_seated`), and the groups
         whose rows it takes: as many of each group's as the devices have room for the step's workspace beside
         what lies there (`Programs.fitting`), the oldest first, the rest a later step's; where one a group is
@@ -1306,7 +1380,11 @@ class Server:
         the room, its piece is cut to what fits, for this step alone (`Row.cut`), or where there is none
         shorter its request fails (`_cut`), and None: the rows are to be seated again. The next step reads its
         own room from the server's `chunk` on. No step known to pass its devices' room is launched, and no row
-        pays for another's piece."""
+        pays for another's piece.
+
+        No row that draws waits on a compile either: beside one, a step takes the prompts a compiled one
+        does, none where there is none, and the size given last is the step to compile behind the others for
+        those left waiting in their slots (`Programs.fitting`, None for none)."""
         waiting = {group: [NextPiece(*piece) for piece in pieces] for held in said
                    for group, pieces in held["pieces"]}
         counted, draws = (any(held[name] for held in said) for name in ("counted", "draws"))
@@ -1321,19 +1399,24 @@ class Server:
 
         groups: tuple[int, ...] = tuple(sorted(waiting))
         if not groups:
-            return sized(0, groups), groups
+            return sized(0, groups), groups, None
         candidates = [sized(rows, groups) for rows in admission_counts(
             max(map(len, waiting.values())), self.admission // self.groups)]
-        size, known = self.programs.fitting(candidates)
+        beside = said if draws else ()
+        if not beside:
+            self.programs.awaited(candidates)
+        size, known, lacking = self.programs.fitting(candidates, beside)
         first = min(groups, key=lambda group: (waiting[group][0].seat, group))
-        if size is None and len(groups) > 1:
+        if size is None and lacking is None and len(groups) > 1:
             groups, candidates = (first,), [sized(1, (first,))]
-            size, known = self.programs.fitting(candidates)
+            size, known, lacking = self.programs.fitting(candidates, beside)
+        if size is None and lacking is not None:
+            return sized(0, ()), (), lacking
         if size is None:
             piece = waiting[first][0]
             self._cut(first, piece, shorter(candidates[-1], piece.least - piece.start, known))
             return None
-        return size, groups
+        return size, groups, lacking
 
     def _cut(self, group: int, piece: NextPiece, most: int | None) -> None:
         """Cut the next piece of `group`'s oldest waiting row, `piece`, to `most` tokens for this step
@@ -1633,7 +1716,8 @@ class Server:
         over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
-        error, draws = jax.tree.map(held_here, self._pending)
+        *read, ran = self._pending
+        error, draws = jax.tree.map(held_here, tuple(read))
         self._pending = None
         try:
             error.throw()
@@ -1643,28 +1727,32 @@ class Server:
         now = time.perf_counter()
         drew: dict[int, Row] = {}
         for step in range(0 if draws is None else draws.drawn.shape[0]):
-            for slot, row in list(self._rows.items()):
-                kept = np.flatnonzero(draws.drawn[step, slot])
+            for place, row, seat in ran:
+                slot = row.slot
+                # A row that left its seat since, or was seated again, draws these tokens again itself.
+                if row.seat != seat or self._rows.get(slot) is not row:
+                    continue
+                kept = np.flatnonzero(draws.drawn[step, place])
                 if not len(kept):
                     continue
                 if row.ticket.first is None:
                     row.ticket.first = now
-                row.tokens.extend(int(token) for token in draws.token[step, slot, kept])
-                row.unfed = row.tokens[-1] if draws.pending is not None and draws.pending[step, slot] else -1
-                row.acceptance = None if draws.acceptance is None else draws.acceptance[step, slot]
-                row.behavior.extend(float(value) for value in draws.behavior[step, slot, kept])
-                row.raw.extend(float(value) for value in draws.raw[step, slot, kept])
+                row.tokens.extend(int(token) for token in draws.token[step, place, kept])
+                row.unfed = row.tokens[-1] if draws.pending is not None and draws.pending[step, place] else -1
+                row.acceptance = None if draws.acceptance is None else draws.acceptance[step, place]
+                row.behavior.extend(float(value) for value in draws.behavior[step, place, kept])
+                row.raw.extend(float(value) for value in draws.raw[step, place, kept])
                 if draws.head_ids is not None:
-                    row.head_ids.extend(draws.head_ids[step, slot, kept])
-                    row.head_log_probs.extend(draws.head_log_probs[step, slot, kept])
+                    row.head_ids.extend(draws.head_ids[step, place, kept])
+                    row.head_log_probs.extend(draws.head_log_probs[step, place, kept])
                 drew[slot] = row
-                if draws.stopped[step, slot] or len(row.tokens) >= row.budget:
+                if draws.stopped[step, place] or len(row.tokens) >= row.budget:
                     del self._rows[slot]
                     self._kept_history(slot, row)
                     self.rows.release(row)
                     del drew[slot]
                     row.streamed()
-                    self._finish(row, terminated=bool(draws.ended[step, slot]))
+                    self._finish(row, terminated=bool(draws.ended[step, place]))
         for row in drew.values():
             row.held = min(row.held, len(row.asked) + len(row.tokens) + self.sizes.written)
             row.streamed()

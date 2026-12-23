@@ -151,6 +151,40 @@ def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(
     assert counted is not None and counted.unsized == 0 == record["unsized"], (counted, record["unsized"])
 
 
+def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
+    """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
+    product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
+    neither of (it counts a custom call as -1); and looped, in either branch of a conditional, the launch
+    counts once, as that analysis counts what lies beside it."""
+    from dew.nn.dense import Dense
+
+    layer = Dense(1024, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+
+    def looped(params, x):
+        def either(x, _):
+            return jax.lax.cond(x[0, 0] > 0, lambda x: layer.apply(params, x),
+                                lambda x: layer.apply(params, 2 * x), x), None
+
+        return jax.lax.scan(either, x, length=4)[0]
+
+    def seconds(function, rows: int) -> float:
+        x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
+        params = jax.eval_shape(layer.init, jax.random.key(0), x)
+        with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+            lowered = jax.jit(function).trace(params, x).lower(lowering_platforms=("cuda",))
+            taken = instrumentation.roofline(lowered, gpu_target())
+        assert taken is not None and custom_calls(lowered)
+        return taken
+
+    target = gpu_target("sm90")
+    many, few = 1 << 16, 64
+    product = 2 * many * 1024 * 1024 / target.bf16_peak
+    for function in (layer.apply, looped):
+        assert product <= seconds(function, many) < 2 * product
+    assert seconds(layer.apply, few) >= 2 * 1024 * 1024 / target.memory_rate
+
+
 def _stated_doubled():
     """A Pallas-Triton launch (`launches.pallas_call`) stating its cost, 7 FLOPs a call."""
     from jax.experimental import pallas as pl
