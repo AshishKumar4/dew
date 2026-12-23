@@ -517,12 +517,13 @@ def _rime_product(case: GroupedCase) -> bool:
 
 
 def _rime_unfit(case: GroupedCase) -> str | None:
-    """What `case` carries that Rime's launch does not take, None where nothing: on a GPU, every operand whole, no
-    pair, FP8 scales or promoted sum, no tile a caller pinned for the template's launch (`tuning.pinned`), hooks its
-    programs say, and no side matrices, joined rows or chained products. Its dtypes, its matrix's orientation
-    (`b_layout`) and its groups' rows, routed or not, are the planner's to judge: Rime zero-fills the rows past its
-    groups. A kernel gradient is `rime.grouped_tgmm`'s, its rows' groups summed apart (a dense one's one group,
-    `[1, K, N]` as the template's), the cotangent's rows gathered where a table reads them (`gathered_steps`)."""
+    """What `case` carries that Rime's launch does not take, None where nothing: on a GPU, every operand
+    whole, no pair, FP8 scales or promoted sum, no tile a caller pinned for the template's launch
+    (`tuning.pinned`), hooks its programs say, and no side matrices, joined rows or chained products. Its
+    dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the planner's to
+    judge: Rime zero-fills the rows past its groups. A kernel gradient is `rime.grouped_tgmm`'s, its rows'
+    groups summed apart (a dense one's one group, `[1, K, N]` as the template's), the cotangent's rows
+    gathered where a table reads them (`gathered_steps`)."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if not case.placed or targets.tpu(case.call.target):
         return "no CUDA GPU of sm80 or later runs the call"
@@ -549,9 +550,9 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     hooks = options['hooks']
     if prologue is None and any(args[3]):
         return "prologue operands without a prologue hook"
-    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's its
-    # side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has them, and
-    # no pair, joined rows, matrices beside or chained products (`gmm_call`).
+    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's
+    # its side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has
+    # them, and no pair, joined rows, matrices beside or chained products (`gmm_call`).
     if gradient:
         tables = args[4] if len(args) > 4 else None
         if len(args) > 5 or (tables is not None and tables[0] is not None):
@@ -562,16 +563,17 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     if hooks.epilogue is None and any(args[4]):
         return "epilogue operands without an epilogue hook"
     if len(optional) > 4 or (optional and optional[0] is not None):
-        return f"matrices beside the product, or joined or chained products ({len(optional)} further operands)"
+        return f"matrices beside the product, or joined or chained products ({len(optional)} more operands)"
     if case.kind.dense and (banked or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
     return None
 
 def _rime_epilogue(case: GroupedCase) -> str | None:
-    """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the lanes, its
-    side operands the call's epilogue operands over the output's rows and columns, its outputs the call's), or None
-    where it has none; `hooks.Untranslatable` where Rime's programs do not say it (a broadcast or formed output, a
-    kernel gradient's, or an operation they lack), so a call never runs without its hook."""
+    """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the
+    lanes, its side operands the call's epilogue operands over the output's rows and columns, its outputs the
+    call's), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say it (a
+    broadcast or formed output, a kernel gradient's, or an operation they lack), so a call never runs without
+    its hook."""
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
@@ -579,17 +581,18 @@ def _rime_epilogue(case: GroupedCase) -> str | None:
     if hooks.epilogue is None:
         return None
     if hooks.epilogue_broadcast or hooks.out_forms is not None or case.kind.made is Made.KERNEL_GRADIENT:
-        raise rime_hooks.Untranslatable("an epilogue broadcast over its outputs, storing formed outputs, or a kernel "
-                                        "gradient's")
+        raise rime_hooks.Untranslatable(
+            "an epilogue broadcast over its outputs, storing formed outputs, or a kernel gradient's")
     sides = [(jnp.dtype(side.dtype), axes) for side, axes in zip(args[4], hooks.epilogue_axes, strict=True)]
     return rime_hooks.program(hooks.epilogue, hooks.accumulators, sides, ('rows', 'columns'), jnp.float32,
                               hooks.out_dtypes or (options['out_dtype'],))
 
 
 def _rime_prologue(case: GroupedCase) -> str | None:
-    """`case`'s prologue hook as Rime's element program on its rows (`prologue_a`: each element of A widened, its
-    side operands the call's prologue operands over its rows and depth, its one output the element the product
-    multiplies), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say it."""
+    """`case`'s prologue hook as Rime's element program on its rows (`prologue_a`: each element of A widened,
+    its side operands the call's prologue operands over its rows and depth, its one output the element the
+    product multiplies), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say
+    it."""
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
@@ -605,8 +608,8 @@ def _rime_prologue(case: GroupedCase) -> str | None:
 
 
 def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
-    """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's programs
-    do not say one of them, which its refusal states (`RIME`)."""
+    """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
+    programs do not say one of them, which its refusal states (`RIME`)."""
     from dew._rime import hooks as rime_hooks
 
     args, _ = case.stated
@@ -649,12 +652,12 @@ def _rime_plan(case: GroupedCase) -> Callable | None:
 
 
 def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
-    """`plan`'s launch at `case`'s operands, ready to call: its matrix where it lies (`[N, K]` read transposed,
-    `trans_rhs`, else `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running offsets, on the
-    device (`[G, N, K]` or `[G, K, N]` matrices, or a bank's from its `first`), its rows gathered where the call
-    reads them (`gather_mode`) and scattered where it lands them (`scatter`); a kernel gradient's each group's
-    rows of `tokens` transposed times its rows of the cotangent (`[G, K, N]`); every other's at its one
-    matrix."""
+    """`plan`'s launch at `case`'s operands, ready to call: its matrix where it lies (`[N, K]` read
+    transposed, `trans_rhs`, else `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running
+    offsets, on the device (`[G, N, K]` or `[G, K, N]` matrices, or a bank's from its `first`), its rows
+    gathered where the call reads them (`gather_mode`) and scattered where it lands them (`scatter`); a kernel
+    gradient's each group's rows of `tokens` transposed times its rows of the cotangent (`[G, K, N]`); every
+    other's at its one matrix."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
@@ -665,7 +668,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     if isinstance(programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {programs}")
     hook, prologue_a = programs
-    sides = (*(tuple(args[4]) if hook is not None else ()), *(tuple(args[3]) if prologue_a is not None else ()))
+    epilogue_sides = tuple(args[4]) if hook is not None else ()
+    sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
     if plan is _rime_composites.gemm:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
         return functools.partial(plan, tokens, other[0], *sides, output_dtype=out_dtype, b_layout=b_layout,
@@ -673,8 +677,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     sizes = jnp.asarray(args[2], jnp.int32)
     offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes)])
     if plan is _rime_composites.grouped_tgmm:
-        # Each group's rows of `tokens` transposed times its rows of the cotangent, those at its table's rows where
-        # it has one (`gathered_steps`): `[G, K, N]`.
+        # Each group's rows of `tokens` transposed times its rows of the cotangent, those at its table's rows
+        # where it has one (`gathered_steps`): `[G, K, N]`.
         tables = args[4] if len(args) > 4 else None
         if tables is None:
             return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)

@@ -211,8 +211,8 @@ def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[
     from dew._rime import hooks
 
     half = acc.shape[-1] // 2
-    lanes = ([acc[..., :half], acc[..., half:]] if _is_swiglu_epilogue(epilogue) or _is_geglu_epilogue(epilogue)
-             else [acc])
+    gated = _is_swiglu_epilogue(epilogue) or _is_geglu_epilogue(epilogue)
+    lanes = [acc[..., :half], acc[..., half:]] if gated else [acc]
     rows = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None]
     cols = jnp.arange(lanes[0].shape[1], dtype=jnp.int32)[None, :]
     made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
@@ -275,10 +275,10 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None, hook: str | None = None, prologue_a: str | None = None,
          prologue_b: str | None = None) -> CompositeOut:
-    """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): its element
-    programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its further
-    outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which lie as
-    their own types; each program's sides its operands after the product's own, in that order."""
+    """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): its
+    element programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its
+    further outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which
+    lie as their own types; each program's sides its operands after the product's own, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
@@ -403,10 +403,10 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 output_dtype: jnp.dtype | None = None, hook: str | None = None, prologue_a: str | None = None,
                 prologue_b: str | None = None, first: jax.Array | None = None,
                 scatter: jax.Array | None = None) -> CompositeOut:
-    """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`) or `W[G, K, N]` (`'kn'`): its element programs
-    as `gemm`'s; where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g`
-    multiplies; where `scatter` (an `int32[rows]` permutation) is given, the product's row `r` at the output's
-    row `scatter[r]`, every output alike; both after every other operand, in that order."""
+    """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`) or `W[G, K, N]` (`'kn'`): its element
+    programs as `gemm`'s; where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group
+    `g` multiplies; where `scatter` (an `int32[rows]` permutation) is given, the product's row `r` at the
+    output's row `scatter[r]`, every output alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
@@ -634,11 +634,11 @@ def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax
 
 
 def greedy(states: jax.Array, table: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A greedy draw at each row of `states` (`[rows, width]`) by the vocabulary `table` (`[vocab, width]`, as it
-    lies): its best token (the first of equal peaks, a NaN logit taking it, as `jnp.argmax` takes it), that
-    token's log-likelihood (`-log(mass)` at the peak) and whether the row was sound (its peak and mass finite).
-    Two launches (`linear_ce`, `linear_ce_merge`), the logits rounded to bf16 before the softmax as a bf16
-    product rounds them, none written."""
+    """A greedy draw at each row of `states` (`[rows, width]`) by the vocabulary `table` (`[vocab, width]`, as
+    it lies): its best token (the first of equal peaks, a NaN logit taking it, as `jnp.argmax` takes it), that
+    token's log-likelihood (`-log(mass)` at the peak) and whether the row was sound (its peak and mass
+    finite). Two launches (`linear_ce`, `linear_ce_merge`), the logits rounded to bf16 before the softmax as a
+    bf16 product rounds them, none written."""
     targets = jnp.zeros((states.shape[0],), jnp.int32)
     peaks, masses, picked, rests, bests = linear_ce(states, table, targets, round_logits=True, emit_best=True)
     _, peak, mass, _, best = linear_ce_merge(peaks, masses, picked, rests, targets, vocab_size=table.shape[0],

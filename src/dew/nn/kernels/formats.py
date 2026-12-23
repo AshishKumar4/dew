@@ -24,8 +24,8 @@ from dew.nn.precision import at_least_fp32, rounded_operand
 from dew.nn.sharding import whole_first
 
 NVFP4_STAGE = 256
-"""The depths an `NvFp4`'s words and scales are held to whole multiples of: each column's block scales a 16-byte
-row (a copy's least)."""
+"""The depths an `NvFp4`'s words and scales are held to whole multiples of: each column's block scales a
+16-byte row (a copy's least)."""
 
 TERNARY_GROUP = 256
 """Dew: the depths a BitNet b1.58 ternary weight matrix's staged order groups (`ternary_staged_depth`,
@@ -142,14 +142,15 @@ def _staged_rows(depth: int, group: int, code_width: int, depth_fn, label: str) 
 
 
 def natural_depth(group, word, code):
-    """The depth word `word`'s code `code` of 16-deep block `group` holds in OCP's natural order (`NvFp4`): its
-    own, a word's eight codes eight consecutive depths, code `i` at bits `4i`, as Blackwell's block-scaled MMA and
-    every exporter read them."""
+    """The depth word `word`'s code `code` of 16-deep block `group` holds in OCP's natural order (`NvFp4`):
+    its own, a word's eight codes eight consecutive depths, code `i` at bits `4i`, as Blackwell's block-scaled
+    MMA and every exporter read them."""
     return group * formats_of.NVFP4.depth + word * 8 + code
 
 
 def staged_rows(depth: int) -> np.ndarray:
-    """The depth each code of an `NvFp4`'s words holds, word `w`'s code `j` at depth `8w + j`: its own order."""
+    """The depth each code of an `NvFp4`'s words holds, word `w`'s code `j` at depth `8w + j`: its own order.
+    """
     return _staged_rows(depth, formats_of.NVFP4.depth, bits.E2M1.width, natural_depth, "NVFP4")
 
 def form_version(encoder: str, order: np.ndarray) -> bytes:
@@ -159,10 +160,10 @@ def form_version(encoder: str, order: np.ndarray) -> bytes:
 
 
 FORM = form_version(hashlib.sha256(b"dew:nvfp4:natural-nibbles").hexdigest()[:16], staged_rows(NVFP4_STAGE))
-"""The version of the form an `NvFp4`'s words are packed by (`form_version`: OCP's natural nibble order and its
-depth order, `staged_rows`), as the bytes a matrix states beside its words (`NvFp4.form`): words packed by another
-form (an earlier Dew's staged, bit-scrambled one) decode wrong by this one, so a load refuses them and asks for
-them repacked from the source weights (`NvFp4.checked`; rows 6101, 8662)."""
+"""The version of the form an `NvFp4`'s words are packed by (`form_version`: OCP's natural nibble order and
+its depth order, `staged_rows`), as the bytes a matrix states beside its words (`NvFp4.form`): words packed by
+another form (an earlier Dew's staged, bit-scrambled one) decode wrong by this one, so a load refuses them and
+asks for them repacked from the source weights (`NvFp4.checked`; rows 6101, 8662)."""
 
 
 def _checked_form(found: set[bytes], expected: bytes, label: str, factory: str) -> None:
@@ -411,8 +412,8 @@ def _codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Array:
 
 
 def _natural_codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Array:
-    """Each word's eight E2M1 codes (`[words, width]` uint32, code `i` at bits `4i`) as their values in `dtype`,
-    `[8 * words, width]`, a word's codes its consecutive depths."""
+    """Each word's eight E2M1 codes (`[words, width]` uint32, code `i` at bits `4i`) as their values in
+    `dtype`, `[8 * words, width]`, a word's codes its consecutive depths."""
     shifts = (4 * jnp.arange(8, dtype=jnp.uint32))[None, :, None]
     nibbles = (jnp.asarray(words, jnp.uint32)[:, None, :] >> shifts) & jnp.uint32(15)
     return _e2m1_values(nibbles.reshape(-1, words.shape[-1])).astype(dtype)

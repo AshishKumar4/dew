@@ -1,12 +1,12 @@
-"""Dew's hooks (`templates.hooks.Hook`) as Rime's element programs: a hook's traced function, entrywise over its
-site's tile and its side operands' tiles, built through Rime's one hook Builder (`rime.HookBuilder`) into the
-program a GEMM composite's `hook`, `prologue_a` or `prologue_b` attribute carries (its canonical text).
+"""Dew's hooks (`templates.hooks.Hook`) as Rime's element programs: a hook's traced function, entrywise over
+its site's tile and its side operands' tiles, built through Rime's one hook Builder (`rime.HookBuilder`) into
+the program a GEMM composite's `hook`, `prologue_a` or `prologue_b` attribute carries (its canonical text).
 
-A site's tile is its lanes (an epilogue's accumulators, a prologue's operand element); each side is a value read
-at the element's place, by the axes it lies on (its rows', its columns' or depth's, its group's); every primitive
-of the function is one of the program's entrywise operations. A function that reads anything else (a reduction,
-a product, a slice across its tile, an integer) has no program: `Untranslatable` names what it read, and its call
-keeps XLA's route for it, reported where its route is chosen."""
+A site's tile is its lanes (an epilogue's accumulators, a prologue's operand element); each side is a value
+read at the element's place, by the axes it lies on (its rows', its columns' or depth's, its group's); every
+primitive of the function is one of the program's entrywise operations. A function that reads anything else (a
+reduction, a product, a slice across its tile, an integer) has no program: `Untranslatable` names what it
+read, and its call keeps XLA's route for it, reported where its route is chosen."""
 
 from collections.abc import Callable, Sequence
 
@@ -17,7 +17,8 @@ import numpy as np
 import rime as _rime
 
 TILE = (2, 3)
-"""The extent a hook's tile is traced at: any extent of two or more along each axis traces the same program."""
+"""The extent a hook's tile is traced at: any extent of two or more along each axis traces the same program.
+"""
 
 _UNARY = {
     "neg": "neg", "abs": "abs", "exp": "exp", "exp2": "exp2", "log": "log", "sqrt": "sqrt", "rsqrt": "rsqrt",
@@ -49,15 +50,16 @@ def tag(dtype) -> str:
 
 def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple[bool, str, str]:
     """How a side lying on `axes` spans the element's place: by its group, each of its rows, each of its
-    columns (`*`), a block of `span` of its depths (`/span`, a `templates.axes.depth_blocks` axis), or one value
-    for all of them (`-`)."""
+    columns (`*`), a block of `span` of its depths (`/span`, a `templates.axes.depth_blocks` axis), or one
+    value for all of them (`-`)."""
     from dew.nn.kernels.templates.axes import blocks_of
 
     row, col = tile_axes
     spans = [span for axis in axes if (span := blocks_of(axis)) is not None]
     unknown = {axis for axis in axes if blocks_of(axis) is None} - {None, "groups", row, col}
     if unknown or (spans and col != "depth") or len(spans) > 1:
-        raise Untranslatable(f"a side lying on {sorted(map(str, axes))}, which an element's place does not name")
+        raise Untranslatable(
+            f"a side lying on {sorted(map(str, axes))}, which an element's place does not name")
 
     def along(name: str) -> str:
         if name in axes:
@@ -117,8 +119,8 @@ def _walk(builder, jaxpr, env: dict) -> None:
         name = eqn.primitive.name
         args = [_read(builder, env, var) for var in eqn.invars]
         if name in _INLINED:
-            inner = next((eqn.params[key] for key in ("jaxpr", "call_jaxpr", "fun_jaxpr") if key in eqn.params),
-                         None)
+            keys = ("jaxpr", "call_jaxpr", "fun_jaxpr")
+            inner = next((eqn.params[key] for key in keys if key in eqn.params), None)
             if inner is None:
                 raise Untranslatable(f"a call {name} whose body the program cannot read")
             # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
@@ -238,8 +240,8 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
             dtype, row, col = fields[1], fields[2], fields[3]
             grouped = row.startswith("g")
             row = row[1:] if grouped else row
-            at = tuple(index for index in (groups if grouped else None, _spanned(rows, row), _spanned(cols, col))
-                       if index is not None)
+            indices = (groups if grouped else None, _spanned(rows, row), _spanned(cols, col))
+            at = tuple(index for index in indices if index is not None)
             side = sides[side_index].astype(jnp.float32) if dtype != "pred" else sides[side_index]
             side_values.append(side[at] if at else jnp.broadcast_to(side, jnp.broadcast_shapes(rows.shape,
                                                                                                cols.shape)))
