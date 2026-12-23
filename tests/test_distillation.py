@@ -302,8 +302,9 @@ def test_the_loss_its_terms_and_the_students_gradient_match_the_maxtext_referenc
 
 TABLE_VIEWS = frozenset({"slice", "dynamic_slice", "convert_element_type", "transpose", "reshape", "squeeze",
                          "expand_dims", "copy", "copy_p", "pad", "concatenate", "reduce_precision",
-                         "optimization_barrier"})
-"""What a head's table is read through on its way to a product: its tiles, casts, layouts and paddings."""
+                         "optimization_barrier", "stop_gradient"})
+"""What a head's table is read through on its way to a product: its tiles, casts, layouts and paddings, and a
+frozen teacher's held from its gradient."""
 
 
 def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
