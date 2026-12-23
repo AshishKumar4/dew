@@ -820,7 +820,6 @@ def remat_policy(
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_recurrence_memory'],
-    REMAT_POLICIES['minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory'],
     REMAT_POLICIES['minimal_with_context_mixer_normed_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_mixer_normed_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_normed_delta_proj_scan_and_conv'],
@@ -834,15 +833,15 @@ backward always does, and log-linear attention's level reads a level at a
 time (a call's peak a level's reads, for each level's formed twice), the one
 recurrence rung, so a model with either takes it where its step does not fit
 unrecomputed;
-'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory' keeps every
-projection's output, the attention's context, the norms' outputs, a recurrence's
-scan, conv and its delta rule's memory and chunk inverse by name, the rest of a
-layer recomputed: its backward recomputes no product and no recurrence, the
-values it drops a layer's elementwise ones (row 19633: a 35B-A3B hybrid step
-that fit at it with 28 GiB to spare took 'full' for want of it, recomputing
-every expert's products);
-'minimal_with_context_mixer_normed_delta_proj_scan_and_conv' recomputes the
-delta rule's memory and inverse besides;
+'minimal_with_context_mixer_normed_delta_proj_scan_and_conv' keeps every
+projection's output, the attention's context, the norms' outputs and a
+recurrence's scan and conv by name, the rest of a layer recomputed: its backward
+recomputes no product, the values it drops a layer's elementwise ones and the
+memory the rung above recomputes (row 19633: a 35B-A3B hybrid step that fit at
+it with 28 GiB to spare took 'full' for want of it, recomputing every expert's
+products). Each rung recomputes all the one above it does, so a rung keeping
+the delta rule's memory, which 'all_but_recurrence_memory' recomputes, has no
+place on it;
 'minimal_with_mixer_normed_delta_proj_scan_and_conv' keeps a mixer's own
 norm's output (a gated delta net's gated norm) beside the next rung's saves,
 so its backward forms that norm again for no out projection's weight gradient;

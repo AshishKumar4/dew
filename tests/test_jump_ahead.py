@@ -444,11 +444,9 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     assert settled["work"]["passes"] > 0, settled["work"]
 
 
-CONTEXT = ("minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory",
-           "minimal_with_context_mixer_normed_delta_proj_scan_and_conv")
-"""The ladder's rungs keeping every product's output, the attention's context, the norms' outputs and the
-delta rule's scan and conv, its memory and inverse too, then not: their backwards recompute no product, the
-first no recurrence either; a decoder marking neither of those two values stands on the second alone."""
+CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"
+"""The ladder's rung keeping every product's output, the attention's context, the norms' outputs and the
+delta rule's scan and conv: its backward recomputes no product."""
 
 
 def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
@@ -472,7 +470,7 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
         recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
-                                    for remat in ("all_but_recurrence_memory", CONTEXT[0], "full"))
+                                    for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
         plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
@@ -481,7 +479,7 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
             planned(cut(2 * full - recurrent), HYBRID_TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
-    assert probes[1]["remat"] in CONTEXT and plan["remat"] == probes[1]["remat"], (probes, plan.get("jump"))
+    assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
     assert all(probes[1].get(key) == probes[0].get(key)
                for key in ("narrow", "split", "pipelined", "xla_defaults")), probes
     refused_at_closest(refused.value)

@@ -250,7 +250,8 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     last forward read to its end in its place, so its price frees the projection less the value; where it
     saves none, the value is recomputed too (row 15547). At a finer split the value is held at its share
     where the rows scale it by its own provenance, and whole where they do not (a batch reduction's), however
-    the projection it is made from shrinks."""
+    the projection it is made from shrinks. Either rung's backward replays the projection, its one layer's
+    recomputed buffer, at its share (`ladder._replayed`, row 19633), charged against what the rung frees."""
     from dew.nn.protocols import RUNG_SCOPE
     from dew.training.live_buffers import Fused
     from dew.training.memory import Held, LiveProfile, MemoryMiss
@@ -272,14 +273,14 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
 
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
-    # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), None) == 600
+    # the projection's last forward read (position 1) and held to its end: 1900; the projection replayed.
+    assert priced(keeping, start, profile(scaled=True), None) == 2500 - 1900 - 1000
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 2500 - 1500 - 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
-    # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
+    # scale it, whole where they do not; the projection replayed at its share.
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700 - 500
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900 - 500
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
