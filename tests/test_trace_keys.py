@@ -281,7 +281,7 @@ def test_a_fit_lets_go_its_objective_and_the_executables_its_programs_compiled()
     objective = LMObjective(tiny(max_seq_len=16), 16)
     Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0)).fit(data, steps=2, log_every=1, eval_every=1)
     # The executables of the objective's own programs, by their modules' names.
-    names = {f"jit_{program.function.__name__}" for _, program in objective._program_cache[1].values()}
+    names = {f"jit_{program.function.__name__}" for _, program in objective._program_cache[-1].values()}
     compiled = live()
     assert names and all(compiled[name] > before[name] for name in names), (names, compiled)
     gone = weakref.ref(objective)

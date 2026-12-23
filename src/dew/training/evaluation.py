@@ -417,7 +417,7 @@ class _LossSums:
         if self._total is None:
             return None
         with jax.set_mesh(mesh):
-            return objective._validation_reduction(self._total)
+            return objective.program('reduction', objective.reduce_loss)(self._total)
 
 
 @program
