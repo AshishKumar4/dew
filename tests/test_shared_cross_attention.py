@@ -293,7 +293,7 @@ def test_a_decision_run_reads_its_context_through_a_deepseek_backbones_own_atten
     V4 one reads its rows' context, each question and its lettered options, through the context layer's
     own attention behind the gate it adds (ledger 2678): parsed from the command line, it trains two
     steps, its loss finite and the gate moved off zero, the context's signal reaching it."""
-    from test_decision_letters_context import LABELS, SEGMENTS, examples
+    from test_decision_streams import LABELS, SEGMENTS, examples
 
     from dew.data import Memory
     from dew.decision import Segment, decisions

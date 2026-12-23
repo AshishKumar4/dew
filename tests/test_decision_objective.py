@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import optax
 import pytest
-from decision_support import TICKETS as EXAMPLES, decision_rows
+from decision_support import TICKETS as EXAMPLES, brief_joint_row, decision_rows, fitted
 from model_support import attending
 
 from dew.checkpoints import Checkpoints
@@ -76,10 +76,14 @@ def test_a_saved_one_question_head_refuses_multi_question_requests(tmp_path):
     nor the saved task may read several question types as one question's embedding."""
     from dew.decision import DecisionHead, Score
 
-    layout = SegmentLayout.joint_row(max_len=1024)
     pick = Choice("x", ["0", "1"])
     examples = [Example(state, {"q0": pick}, {"q0": label})
                 for state, label in (("first", "0"), ("second", "1"))]
+    score = Score("rate", ["low", "high"])
+    several = [Example("first", asked, {}) for asked in ({"pick": pick, "score": score},
+                                                         {"score": score, "flag": Noul("x")})]
+    # A window with room for the requests of several questions too, so their type alone refuses them.
+    layout = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [*examples, *several], 2)
     objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
                                   specials=SPECIALS, layout=layout, head=DecisionHead(32, layers=1),
                                   shuffle_options=False)
@@ -103,8 +107,9 @@ def test_a_saved_one_question_head_refuses_multi_question_requests(tmp_path):
         np.testing.assert_array_equal(live(*request)["q0"].probabilities,
                                       reloaded(*request)["q0"].probabilities)
         assert usage == restored_usage
-    score = Score("rate", ["low", "high"])
     for task in (live, reloaded):
-        for questions in ({"pick": pick, "score": score}, {"score": score, "flag": Noul("x")}):
+        for asked in several:
+            [row] = layout.rows(TOKENIZER, SPECIALS, asked.state, asked.questions)
+            assert layout.fits(row)
             with pytest.raises(ValueError):
-                task("first", questions)
+                task(asked.state, asked.questions)

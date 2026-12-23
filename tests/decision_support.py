@@ -1,11 +1,16 @@
-"""Decision training and held-only windows, through their respective public data entry points."""
+"""Decision training and held-only windows, through their respective public data entry points, and layouts no
+longer than their rows."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import itertools
+import math
+from collections.abc import Sequence
 
 from dew.decision import Choice, Example
+from dew.decision.layout import Framing, SegmentLayout
 
 INTENT = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
 TICKETS = [Example(state, {"team": INTENT}, {"team": label})
@@ -14,6 +19,26 @@ TICKETS = [Example(state, {"team": INTENT}, {"team": label})
                                 ("error 500", "technical"), ("upgrade cost", "sales"),
                                 ("double charge", "billing"), ("cannot log in", "technical"))]
 """Eight support tickets, each a state and the team its intent question (`INTENT`) routes it to."""
+
+
+def brief_joint_row(**fields) -> SegmentLayout:
+    """A joint row framed in two words: its window computes its state and schema, not the prompt of 150
+    characters its release frames every row in."""
+    return SegmentLayout.joint_row(**{"framing": Framing("Decide.", "DECISIONS:"), **fields})
+
+
+def room(lengths: Sequence[int], rows: int = 1) -> int:
+    """The fewest tokens, of 32, that hold any `rows` of `lengths` in turn."""
+    return 32 * math.ceil(max(sum(lengths[at:at + rows]) for at in range(len(lengths) - rows + 1)) / 32)
+
+
+def fitted(layout: SegmentLayout, tokenizer, specials, examples: Sequence[Example], rows: int = 1
+           ) -> SegmentLayout:
+    """`layout` with a window no longer than any `rows` of `examples` in turn need: every token a window pads
+    is computed too."""
+    return dataclasses.replace(layout, max_len=room([
+        sum(len(row.tokens) for row in layout.rows(tokenizer, specials, each.state, each.questions))
+        for each in examples], rows))
 
 
 def _chain(examples, batch, tokens):

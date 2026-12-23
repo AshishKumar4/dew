@@ -10,9 +10,9 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from decision_support import decision_rows
+from decision_support import brief_joint_row, decision_rows, fitted
 from model_support import attending
-from test_decision_objective import SPECIALS, TOKENIZER, tiny_backbone
+from test_decision_objective import EXAMPLES, SPECIALS, TOKENIZER, tiny_backbone
 
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Rejected
@@ -23,9 +23,6 @@ from dew.decision.task import laid_out, whole_blocks_of
 from dew.objectives.base import Step
 from dew.training import TrainerAdvanced
 
-LAYOUT = SegmentLayout.joint_row(max_len=1024)
-
-
 NEGATED = Example("the customer was charged twice",
                   {"billing": Noul("Is this about billing?"), "other": Noul("Is this about something else?"),
                    "team": Choice("Which team?", ["billing", "tech", "sales"])},
@@ -33,6 +30,7 @@ NEGATED = Example("the customer was charged twice",
                   groups=(Group("billing", {"billing": {"true": "yes", "false": "no"},
                                             "other": {"true": "no", "false": "yes"}}),))
 """Two nouls of one question, one negated, in a group; and a question of no group."""
+LAYOUT = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [NEGATED, *EXAMPLES])
 
 
 @attending("xla")
@@ -144,7 +142,6 @@ def test_a_decision_run_training_an_exit_gate_steps_at_one_pass_of_a_sampled_cou
     metrics are its cap's tree, `exit_ce` the one pass's label loss and `exit_entropy` none, one pass
     exiting surely."""
     import optax
-    from test_decision_objective import EXAMPLES
 
     from dew.nn.backbones.decoder_stack import Loop
     from dew.training import Trainer

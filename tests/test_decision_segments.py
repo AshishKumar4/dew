@@ -7,6 +7,7 @@ package of a run's own reloads, and a record of an earlier run, which names its 
 too."""
 
 import dataclasses
+import functools
 
 import pytest
 from model_support import attending
@@ -21,27 +22,24 @@ TOKENIZER = ByteTokenizer()
 
 HEADERS = dict.fromkeys(("choice", "noul", "score"), "Q: {}\n")
 """A question row's header of each kind, its instructions in its place."""
+QUESTION_ROW = (Instructions(HEADERS), OptionLines(), State(render="state"), AnswerCue())
 
 
-@pytest.mark.parametrize("part", [Instructions(HEADERS), OptionLines(), AnswerCue()],
-                         ids=lambda part: type(part).__name__)
-def test_a_joint_row_refuses_a_part_it_cannot_render(part):
-    """A joint row writes its questions, their instructions and options, in its schema and reads no cue:
-    a question row's part among its segments is refused when the layout is built, never rendered as
-    nothing (row 1943)."""
+@pytest.mark.parametrize(("joint", "refused"), [
+    *((True, {"segments": (Schema(), State(), part)})
+      for part in (Instructions(HEADERS), OptionLines(), AnswerCue())),
+    *((False, {"segments": (*QUESTION_ROW, part)}) for part in (Schema(), Media())),
+    (True, {"option_text": "described"})], ids=repr)
+def test_a_row_refuses_what_only_the_other_row_writes(joint, refused):
+    """A joint row writes its questions, their instructions and options, in its schema and reads no cue, and
+    a question row holds no schema and no images: a part of the other's among its segments, or a question
+    row's described option text on a joint row, is refused when the layout is built, never rendered as
+    nothing or otherwise; each of its own parts alone builds."""
+    row = SegmentLayout.joint_row if joint else functools.partial(
+        SegmentLayout.state_first_row, max_len=256, labels=Labels(variants=("{}",)))
+    row(segments=(Schema(), State()) if joint else QUESTION_ROW)
     with pytest.raises(ValueError):
-        SegmentLayout.joint_row(segments=(Schema(), State(), part))
-
-
-@pytest.mark.parametrize("part", [Schema(), Media()], ids=lambda part: type(part).__name__)
-def test_a_question_row_refuses_a_part_it_cannot_render(part):
-    """A question row holds no schema and no images: a joint row's part among its segments is refused
-    when the layout is built, its own parts alone built (row 1943)."""
-    own = (Instructions(HEADERS), OptionLines(), State(render="state"), AnswerCue())
-    labels = Labels(variants=("{}",))
-    SegmentLayout.state_first_row(max_len=256, labels=labels, segments=own)
-    with pytest.raises(ValueError):
-        SegmentLayout.state_first_row(max_len=256, labels=labels, segments=(*own, part))
+        row(**refused)
 
 
 @attending("xla")
@@ -62,8 +60,7 @@ def test_an_earlier_record_of_a_segmented_question_layout_loads_without_the_budg
     from dew.training import Trainer
 
     labels = Labels(names=("A", "B", "C"), variants=("{}",))
-    segments = (Instructions(HEADERS), OptionLines(), State(render="state"), AnswerCue())
-    layout = SegmentLayout.state_first_row(max_len=256, labels=labels, segments=segments)
+    layout = SegmentLayout.state_first_row(max_len=256, labels=labels, segments=QUESTION_ROW)
     head = LabelReadout(32, labels.ids(TOKENIZER, 3))
     objective = DecisionObjective(tiny_backbone().clone(max_seq_len=layout.max_len), tokenizer=TOKENIZER,
                                   specials=SPECIALS, layout=layout, head=head)
@@ -97,10 +94,3 @@ def test_copies_of_the_state_share_the_room_as_any_rows_segments_do():
     copies = [State(max_tokens=4), State(keep="all", max_tokens=2), State()]
     assert allocated([10, 6, 10], copies, 12, [4, 2, 5]) == share_tokens(
         [10, 6, 10], 12, caps=[4, 2, 5], whole=[False, True, False]) == [3, 6, 3]
-
-
-def test_the_joint_row_refuses_a_question_rows_option_text():
-    """The joint row refuses the described option text a row a question writes, which its schema writes
-    otherwise: it took it and wrote option ids beside descriptions."""
-    with pytest.raises(ValueError):
-        SegmentLayout.joint_row(option_text="described")
