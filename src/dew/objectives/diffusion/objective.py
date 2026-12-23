@@ -1105,6 +1105,11 @@ class DiffusionObjective(Objective[Ratio]):
                 break
         return self._grid(samples, captions)
 
+    def preview_programs(self, params, batch, step: Step, *, scored: bool) -> None:
+        """Its sampler's programs (`Objective.preview_programs`): its own preview's, which draws nothing while
+        they compile (`collected`), whatever a subclass's `preview` reads."""
+        DiffusionObjective.preview(self, params, batch, step)
+
 
 class FlowDistillationObjective(DiffusionObjective):
     """A few-step student of a flow teacher's model, trained on a loss of its own: rCM's and LADD's.

@@ -2199,6 +2199,15 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return scored if scored is not None else self.evaluate(params, batch, step)
 
+    def preview_programs(self, params: Variables, batch: Batch, step: Step, *, scored: bool) -> None:
+        """Compile the programs `preview` runs over `batch`, its leaves shapes (`jax.ShapeDtypeStruct`) under
+        Dew's compile point's `collecting`, which runs nothing: an evaluation's warm-up does, beside its
+        scores (`dew.training.evaluation.warmed_ahead`), and never calls `preview`, which reads a live batch's
+        values (row 19796). The default preview's: `evaluate`'s where it is handed no scores (`scored`); an
+        objective whose preview samples states its sampler's."""
+        if not scored:
+            self.evaluate(params, batch, step)
+
 
 M = TypeVar("M", bound="nn.Module", covariant=True)
 
