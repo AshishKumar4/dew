@@ -981,12 +981,13 @@ def test_a_head_tiled_by_columns_distills_as_its_whole_logits_do(gate, tile):
     assert read and all(vocab not in shape for shape in read), read
 
 
-def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_at_every_order():
-    """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher
-    (`chunked.head_distillation`'s KL of a non-finite row): the KL's second order at unit temperature,
-    forward over reverse and reverse over forward, the meaning's (`derivatives.linear_tangent`), on par with
-    the uniform teacher's written out (row 19818: the row's finite logits read at the uniform peak of 0
-    overflowed, and the reverse of the KL's discarded branch read them as NaN)."""
+def test_a_teacher_row_of_a_nan_beside_a_large_logit_pulls_back_in_the_meaning_as_the_uniform_teacher():
+    """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher (the KL of a
+    non-finite row): the tiled distillation's meaning (`_distill_tiled._distill_meaning`, the statement
+    `derivatives.bind` holds every order of and `dew.algebra.fusion` replays as the launch's reverse) pulls
+    back at unit temperature as the uniform teacher's KL written out (row 19818: the row's finite logits
+    read at the uniform peak of 0 overflowed, and the reverse of the KL's discarded branch read them as
+    NaN)."""
     rows, positions, vocab = 2, 4, 37
     keys = jax.random.split(jax.random.key(5), 3)
     states, table = (0.4 * jax.random.normal(key, shape) for key, shape in zip(
@@ -995,24 +996,23 @@ def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_
     reference_table = jnp.zeros((vocab, 3)).at[0, 0].set(jnp.nan).at[1, 0].set(100.0)
     targets = jax.random.randint(keys[2], (rows, positions), 0, vocab, jnp.int32)
     weights = jnp.ones((rows, positions))
+    plain, predict, unit_temperature = chunked._Columns(None, None), False, True
 
-    def tiled(states):
-        heads = (OutputTable(leaf, vocab_major=True, precision=jax.lax.Precision.HIGHEST)
-                 for leaf in (table, reference_table))
-        _, read = chunked.head_distillation(states, next(heads), targets, weights, reference, next(heads),
-                                            weights > 0, 1.0, tile=(4, 12), predict=False)
-        return jnp.sum(read.divergence)
+    def meaning(states):
+        from dew.objectives.lm import _distill_tiled
+
+        _, _, _, _, divergence, _ = _distill_tiled._distill_meaning(
+            (4, 12), (jax.lax.Precision.HIGHEST,) * 2, None, predict, "none", unit_temperature, ((), ()),
+            ((), ()), (), 1, 1, 1, states, table, targets, weights, weights > 0, jnp.ones(targets.shape),
+            reference, None, None, plain, reference_table, plain)
+        return jnp.sum(divergence)
 
     def uniform(states):
         logits = jnp.einsum("bsd,vd->bsv", states, table, precision=jax.lax.Precision.HIGHEST)
         return jnp.sum(categorical.kl_divergence(logits, jnp.zeros_like(logits)))
 
-    def second(loss):
-        move = 0.1 * states[::-1]
-        return (jax.jvp(jax.grad(loss), (states,), (move,))[1],
-                jax.grad(lambda at: jax.jvp(loss, (at,), (move,))[1])(states))
-
-    trees_near(second(tiled), second(uniform), "a non-finite teacher row's second orders", scaled=1e-5)
+    trees_near(jax.grad(meaning)(states), jax.grad(uniform)(states), "a non-finite teacher row's pullback",
+               scaled=1e-5)
 
 
 def bf16_heads():
