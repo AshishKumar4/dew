@@ -374,9 +374,9 @@ class ControlRollout:
         served, none of which a later call donates or changes in place; a begun `Simulator`'s environments
         with them (`dew.rl.simulator.Rewindable`), so each observation it carries meets the simulator's state
         it came from, and over one that cannot be put back, its episodes started afresh with the carry's."""
-        kept = self._kept()
-        begun = isinstance(self.env, Simulator) and self._carry is not None
-        simulated = rewinder_of(self.env) if begun else None
+        kept, env = self._kept(), self.env
+        begun = isinstance(env, Simulator) and self._carry is not None
+        simulated = rewinder_of(env) if isinstance(env, Simulator) and begun else None
 
         def rewound() -> None:
             kept()
