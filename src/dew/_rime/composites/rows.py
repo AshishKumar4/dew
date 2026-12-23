@@ -304,24 +304,29 @@ def _swiglu_decomp(*operands: jax.Array, layout: str, backward: bool, accurate: 
         g, u = operands[0][:, :half], operands[0][:, half:]
     else:
         g, u = operands[0], operands[1]
-    io_dtype = g.dtype
-    if not backward:
-        act = _silu_f32(g.astype(jnp.float32)).astype(io_dtype).astype(jnp.float32)
-        return (act * u.astype(jnp.float32)).astype(io_dtype)
-    dy = operands[1 if packed else 2].astype(jnp.float32)
+    # A gate and up of two dtypes multiply in the dtype they promote to (fp32), as XLA's product does.
+    product = jnp.result_type(g.dtype, u.dtype)
     gf, uf = g.astype(jnp.float32), u.astype(jnp.float32)
+    # The forward's coefficient: SiLU rounded to the gate's dtype, as the model rounds it.
+    rounded = _silu_f32(gf).astype(g.dtype).astype(jnp.float32)
+    if not backward:
+        return (rounded * uf).astype(product)
+    dy = operands[1 if packed else 2].astype(jnp.float32)
     act, slope = _gate_act_and_slope_f32(gf, "silu")
     dg = (jnp.where(jnp.abs(uf) > jnp.abs(slope), (dy * slope) * uf, (dy * uf) * slope)
           if accurate else (dy * uf) * slope)
-    du = dy * act
+    # The up's gradient takes the forward's rounded coefficient where the product is wider than the gate
+    # (a promoted product's), fp32 SiLU where it is the gate's dtype (Liger's contract).
+    du = dy * (rounded if product != g.dtype else act)
     if packed:
-        return jnp.concatenate([dg.astype(io_dtype), du.astype(io_dtype)], axis=-1)
-    return dg.astype(io_dtype), du.astype(io_dtype)
+        return jnp.concatenate([dg.astype(g.dtype), du.astype(u.dtype)], axis=-1)
+    return dg.astype(g.dtype), du.astype(u.dtype)
 
 
 def swiglu(*operands: jax.Array, layout: str = "apart", backward: bool = False,
            accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
-    """Emit `rime.swiglu` (`layout='apart'|'packed'`, forward or backward)."""
+    """Emit `rime.swiglu` (`layout='apart'|'packed'`, forward or backward): apart, a gate and up of any two
+    of fp32, bf16 and fp16, their product in the dtype they promote to and each gradient in its operand's."""
     return _emit("rime.swiglu", _swiglu_decomp, *operands, layout=layout, backward=backward,
                  accurate=accurate, uses_pdl=uses_pdl)
 

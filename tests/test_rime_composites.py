@@ -83,6 +83,24 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     np.testing.assert_array_equal(
         np.asarray(jnp.concatenate([dga, dua], axis=-1), np.float32), np.asarray(dgp, np.float32))
 
+    # A gate and up of two dtypes, either way round: their product in fp32, each gradient in its operand's
+    # dtype, the up's coefficient SiLU rounded to the gate's dtype (identity for an fp32 gate).
+    for gate, up in ((x.astype(jnp.float32), branch), (x, branch.astype(jnp.float32))):
+        cotangent = dy.astype(jnp.float32)
+        y, dg, du = _assert_emits_rime(
+            lambda g, u, d: (composites.swiglu(g, u, layout="apart", backward=False),
+                             *composites.swiglu(g, u, d, layout="apart", backward=True)),
+            gate, up, cotangent, expected_names={"swiglu"})
+        assert (y.dtype, dg.dtype, du.dtype) == (jnp.float32, gate.dtype, up.dtype)
+        g64, u64, d64 = (np.asarray(each, np.float64) for each in (gate, up, cotangent))
+        logistic = 1.0 / (1.0 + np.exp(-g64))
+        coefficient = np.asarray(jnp.asarray(g64 * logistic, jnp.float32).astype(gate.dtype), np.float64)
+        slope = logistic * (1.0 + g64 * (1.0 - logistic))
+        for found, expected, label in ((y, coefficient * u64, "y"), (dg, d64 * u64 * slope, "dgate"),
+                                       (du, d64 * coefficient, "dup")):
+            assert_rows_near(np.asarray(found, np.float32), expected.astype(np.float32),
+                             f"swiglu {gate.dtype}x{up.dtype} {label}", scaled=2e-2)
+
     st = jnp.asarray(rng.standard_normal((8, 4 * 32)), jnp.bfloat16)
     pre = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
     mix = jnp.asarray(rng.uniform(0.1, 0.5, (8, 16)), jnp.float32)
@@ -165,7 +183,8 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
 
 def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
     """Rows/pointwise family (13 composites + generic reduction): each emitted as StableHLO, the forward
-    values held to float64 where stated (the gated norm, quantization, GEMM). The backward's parity with a
+    values held to float64 where stated (the gated norm, quantization, GEMM; a SwiGLU of two dtypes, its
+    gradients and their dtypes too). The backward's parity with a
     drawn cotangent is the public check-1 flows': tests/norm_swiglu_matrix.py's norms (the gated and the
     collapsed hyper-connection read among them) on one device and sharded, tests/sinkhorn_matrix.py, and the
     memory blend's Rime launch against XLA's mix (`_check_recurrence_step_and_blend`)."""

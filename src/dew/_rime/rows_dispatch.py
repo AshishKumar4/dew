@@ -208,9 +208,10 @@ def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
 
 
 @functools.lru_cache(maxsize=256)
-def swiglu_planned(sm: str, io_dtype: str, packed: bool) -> bool:
-    """Whether Rime's native `swiglu` planner admits forward and backward for `(io_dtype, packed)`."""
-    return _accepts_dir(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, packed=packed)
+def swiglu_planned(sm: str, io_dtype: str, up_dtype: str, packed: bool) -> bool:
+    """Whether Rime's native `swiglu` planner admits forward and backward for a gate of `io_dtype` and an up
+    of `up_dtype` (the gate's where packed), apart or `packed`."""
+    return _accepts_dir(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, up_dtype=up_dtype, packed=packed)
 
 
 @functools.lru_cache(maxsize=512)
@@ -382,11 +383,9 @@ def plan_norm_case(case: _RimeNormCase, sm: str) -> bool:
 
 
 def plan_swiglu_case(case: _RimeSwigluCase, sm: str) -> bool:
-    """Query Rime's native planner for a `SwigluCase`."""
-    if len(set(case.dtypes)) != 1:
-        return False
-    tag = io_dtype_tag(case.dtypes[0])
-    return tag is not None and swiglu_planned(sm, tag, case.packed)
+    """Query Rime's native planner for a `SwigluCase`: its gate's dtype and its up's (a packed case's one)."""
+    gate, up = io_dtype_tag(case.dtypes[0]), io_dtype_tag(case.dtypes[-1])
+    return gate is not None and up is not None and swiglu_planned(sm, gate, up, case.packed)
 
 
 def plan_sinkhorn_case(case: _RimeSinkhornCase, sm: str) -> bool:

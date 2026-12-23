@@ -662,20 +662,20 @@ SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
                 "a mesh splits SwiGLU's operands by automatic axes the caller does not name, or an "
                 "interpreted call's in a shard map checking varying axes", row=INHERENT),
 )
-"""The fused SiLU products' requirements: fp32, bf16 or fp16 operands of one shape, apart or packed, placed
-as the kernel reads them; Rime's planner admits operands of one dtype (`plan_swiglu_case`)."""
+"""The fused SiLU products' requirements: fp32, bf16 or fp16 operands of one shape (mixed ones apart, their
+product promoted), apart or packed, placed as the kernel reads them (`plan_swiglu_case`)."""
 
 
 RIME_SWIGLU = _rime_rows.rime_kernel(
     SWIGLU_SUPPORTS, _rime_rows.plan_swiglu_case,
-    "rime.swiglu requires matching gate/up operand dtypes admitted by the native planner")
+    "rime.swiglu's native planner admits no launch of these gate and up dtypes")
 
 SWIGLU: Op[SwigluCase] = Op(
     Choice.SWIGLU, (RIME_SWIGLU, Kernel('xla', (), generic=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
 """The SwiGLU selector: Rime's launch (`rime.swiglu`) on a GPU, else XLA's product; a GPU's call Rime's launch
-refuses (a promoted product's operands of two dtypes, its planner's, or a jaxlib lowering no Rime composite)
-XLA's with that refusal on its route."""
+refuses (its planner's refusal, or a jaxlib lowering no Rime composite) XLA's with that refusal on its
+route."""
 
 
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
@@ -1769,9 +1769,9 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
 
 
 def swiglu(gate, up, portable, *, axes=None, implementation=None):
-    """The fused SiLU product, Rime's launch (`rime.swiglu`) of a gate and up of one dtype, where
-    `implementation` resolves it (`swiglu_kernel`; None, the launch itself), else `portable(gate, up)`, its
-    arithmetic in XLA."""
+    """The fused SiLU product, Rime's launch (`rime.swiglu`) of a gate and up (of two dtypes, their
+    product promoted and each gradient its operand's), where `implementation` resolves it (`swiglu_kernel`;
+    None, the launch itself), else `portable(gate, up)`, its arithmetic in XLA."""
     if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) == 'xla':
         return portable(gate, up)
 
