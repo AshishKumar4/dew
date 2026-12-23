@@ -21,7 +21,6 @@ import os
 import re
 import subprocess
 import tarfile
-import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -132,33 +131,22 @@ def listed(path: str, name: str) -> list[dict[str, Any]]:
     return [each for page in asked(path, "--paginate", "--slurp") for each in page[name]]
 
 
-def tested(landed: str) -> int | None:
-    """The run whose shards tested commit `landed`, or None: main's own train workflow, started by the
-    repository's owner as the land queue starts it, run to its end, its receipt naming that whole commit. A
-    commit lands past a red that does not repeat, whose shard left nothing here (`pack`). A run's title is
-    its starter's words, and one on another branch runs that branch's workflow: neither says what was tested
-    (row 19604)."""
+def tested(landed: str) -> tuple[int | str, list[str]]:
+    """The run whose shards tested commit `landed` and the CPU classes they left programs for, or neither:
+    main's own train workflow, started by the repository's owner as the land queue starts it, its archives
+    named by that whole commit. A run's title is its starter's words, and one on another branch runs that
+    branch's workflow: neither says what was tested (row 19604). A stopped run counts: a train takes the
+    shards that had finished, each of which left its programs only once every task of it was green
+    (`pack`)."""
     started = asked("actions/workflows/train-gha.yml/runs?event=workflow_dispatch&per_page=100")
     for run in started["workflow_runs"]:
-        nonce = run["display_title"].removeprefix("train-gha shards ")
-        if not (run["head_branch"] == "main" and run["conclusion"] in ("success", "failure")
-                and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
-                and nonce.startswith(landed[:9])):
-            continue
-        with tempfile.TemporaryDirectory() as place:
-            subprocess.run(["gh", "run", "download", str(run["id"]), "-R", os.environ["GITHUB_REPOSITORY"],
-                            "-n", f"gha-receipt-{nonce}", "-D", place], stdout=subprocess.DEVNULL, check=True)
-            receipt = json.loads((Path(place) / "receipt.json").read_text())
-        if (receipt["sha"], receipt["nonce"], receipt["gate"]) == (landed, nonce, "shards"):
-            return run["id"]
-    return None
-
-
-def left(run: int) -> list[str]:
-    """The CPU classes run `run`'s shards left programs for."""
-    names = (re.fullmatch(r"compiled-(.+)-\d+", each["name"])
-             for each in listed(f"actions/runs/{run}/artifacts?per_page=100", "artifacts"))
-    return sorted({name[1] for name in names if name})
+        if (run["head_branch"] == "main" and run["actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
+                and run["display_title"].startswith(f"train-gha shards {landed[:9]}")):
+            names = (re.fullmatch(f"compiled-(.+)-{landed}-\\d+", each["name"])
+                     for each in listed(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts"))
+            if classes := sorted({name[1] for name in names if name}):
+                return run["id"], classes
+    return "", []
 
 
 def landings(cpu_class: str, landed: str, ref: str) -> dict[str, list[int]]:
@@ -202,8 +190,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         case "pack":
             pack(given.root, given.held, given.archive, given.verdicts)
         case "find":
-            run = tested(os.environ["GITHUB_SHA"])
-            print(f"run={run or ''}\nclasses={json.dumps(left(run) if run else [])}")
+            run, classes = tested(os.environ["GITHUB_SHA"])
+            print(f"run={run}\nclasses={json.dumps(classes)}")
         case "superseded":
             later = landings(given.cpu_class, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"])["behind"]
             print(f"superseded={json.dumps(bool(later))}")

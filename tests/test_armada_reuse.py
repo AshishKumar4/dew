@@ -28,13 +28,25 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
+def computed_by(ci, place: Path, monkeypatch, *flags: str) -> list[str]:
+    """What machines of one CPU model whose kernels offer each of `flags` name as computing their rows, this
+    host left as the last."""
+    host, named = ci.digests.host(), []
+    monkeypatch.setattr(host, "CPUINFO", place / "cpuinfo")
+    for offered in flags:
+        host.CPUINFO.write_text(f"vendor_id : AuthenticAMD\ncpu family : 25\nmodel : 17\nflags : {offered}\n")
+        named.append(host.arithmetic())
+    return named
+
+
 def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time(
         ci, tmp_path, monkeypatch, cache_worker):
     """A row whose tests read their cgroup's limits is reused only on its actual placement: a planner,
     which reads no destination's limit, defers it (`placement_deferred`), a stale exact-token lookup finds
     none, and a task under another CPU quota runs it again, then reuses its new green. A runner declaring
     `DEW_UNIFORM_LIMITS=limit:memory` lets memory-only records hit at plan time while keeping `limit:cpu`
-    deferred and still invalidating if `memory.max` changes."""
+    deferred and still invalidating if `memory.max` changes. A row names what computed it: two machines of
+    one CPU model, one's vector instructions masked, are two, and a reused row is none of its reader's."""
     mem_file, cpu_file = "tests/test_mem_env.py", "tests/test_cpu_env.py"
     out, cgroup = cached_cgroup_checkout(
         ci, tmp_path, monkeypatch, cache_worker,
@@ -83,12 +95,14 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     # Under another CPU quota the task runs the row again, and reuses that green from then on.
     monkeypatch.delenv("DEW_UNIFORM_LIMITS")
     (cgroup / "cpu.max").write_text("139000 100000")
+    computed = computed_by(ci, tmp_path, monkeypatch, "fpu avx2 fma avx512f", "ibrs avx2 fma", "avx2 fma")
+    assert computed[0] != computed[1] == computed[2]
     ci.task("3.12", [cpu_file], "", out, 120)
     fresh, = json.loads(out.read_text())["rows"]
-    assert fresh["exitCode"] == 0 and not fresh.get("cached")
+    assert fresh["exitCode"] == 0 and not fresh.get("cached") and fresh["arithmetic"] == computed[2]
     ci.task("3.12", [cpu_file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
-    assert same["exitCode"] == 0 and same["cached"]
+    assert same["exitCode"] == 0 and same["cached"] and "arithmetic" not in same
     # Real ci.py task and ci.py pytest (running.targeted) both load shipped tools/armada/eligibility.py
     # and emit identical post-deselection cpu_eligible/device_only/skipped evidence (rows 18996, 19034).
     mix_file = "tests/test_skip_elig.py"
