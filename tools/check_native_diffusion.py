@@ -11,7 +11,6 @@ import functools
 import json
 import sys
 import tempfile
-import traceback
 from dataclasses import replace
 from pathlib import Path
 
@@ -689,9 +688,9 @@ if __name__ == "__main__":
     # tools.* and the tests' reference_error, as the test suite imports them.
     ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-    # The checks `--then` parts, in one process: one start, and the programs they share compiled once. Each
-    # is reported apart, and one off its source leaves the rest to run.
-    checks, off = [[]], []
+    # The checks `--then` parts, in one process: one start, and the programs they share compiled once. One
+    # off its source leaves the rest to run, and every failure is raised at the end, beside its check.
+    checks, failures = [[]], []
     for word in sys.argv[1:]:
         if word == "--then":
             checks.append([])
@@ -703,7 +702,8 @@ if __name__ == "__main__":
         for check in checks:
             try:
                 checked(check)
-            except Exception:
-                traceback.print_exc()
-                off.append(" ".join(check))
-    sys.exit(f"off their source: {off}" if off else 0)
+            except Exception as failure:
+                failure.add_note(f"off its source: {' '.join(check)}")
+                failures.append(failure)
+    if failures:
+        raise ExceptionGroup("checks off their source", failures)
