@@ -101,8 +101,7 @@ traces each surrogate's written bodies, not its pilot's generated functions.
     with no effects over arrays whose body holds no constant opens into the region around it, and any other is
     rewritten within its call, as a control-flow body is (its constants at hand, its inputs arrays). A span
     closing over an array opens nowhere, a top-level program's or a nested jit's included: opened, its
-    constants would be the enclosing program's, which a manual mesh's body and a checkpoint's bind none of
-    (`program._opening`).
+    constants would be the enclosing program's, which a manual mesh's body and a checkpoint's bind none of.
 - **Control flow:** the bodies of `scan`, `while`, `cond`, nested `jit` (`pjit`) and checkpoint (remat) are regions
   of their own, rewritten in place and recursively (a body whose constants are not all at hand, or one of
   whose inputs is no array, is left as traced). Bodies are never unrolled, so a step's program depth stays
@@ -208,9 +207,9 @@ as glue (§6.2). The dominance rule governs reorderings over its values (§6.3).
     Over the shipped step programs (bodies included) the only pattern of note was a divisor shared by
     several quotients, often in a suite's divisions. A shared or hoisted reciprocal unguarded overflows where `a / y` is finite (a subnormal `y`),
     makes a NaN of a zero `a`, and flushes to zero where a large `y`'s quotient keeps its value, so each rule
-    fires only where its divisor is held away from zero (its floor, `rules.log2_floor`: an epsilon's, or
+    fires only where its divisor is held away from zero (its floor, `log2_floor`: an epsilon's, or
     `_SoftmaxTrack`'s `sum(exp(x - max(x))) >= 1` for finite `x`) and bounded (`log2_bound`: the reciprocal a
-    normal float above the narrowest float's least normal power, `rules.least`) and either `|y| >= 1`
+    normal float above the narrowest float's least normal power, `least`) and either `|y| >= 1`
     (`floor >= 0`, so `0 < |1/y| <= 1` can never overflow any finite dividend, with positivity required for
     reciprocal-root reuse) or the dividend is bounded with the product under the reach (§6.3). Window
     formation (`program._window_clusters`) pulls sibling `rsqrt`, unit divisions and negative powers sharing
@@ -309,7 +308,7 @@ Each form is priced in time from the device facts Dew already owns, never from f
   (`joined`; `linear`'s shared operand out of two products), which the device price already prefers, so a
   collective's bytes over `dew.training.distributed.link_figure` would only agree with it. A rule that moves a
   reduction onto or off a sharded axis brings that price with it;
-- the kernel model is the templates' own (`dew.nn.kernels.templates.cost.walked`), a template kernel's work read
+- the kernel model is the templates' own (`dew._rime.facts.walked`), a template kernel's work read
   from its body (docs/design/kernel-templates.md §6);
 - a fact a price needs and no owner holds, such as a reduction's latency, is added to `GpuTarget` or its
   `Architecture`.
@@ -320,7 +319,7 @@ and a product's, each a fusion's root, as `cost.fused` restates XLA's fusion, wh
 compile: §6.5, whose table measures where the restatement over-counts) at the part's measured fixed latency (its launch and first byte; a part no measurement holds pays none, and
 its kernels are counted as work no rate prices, §6.5), so a
 chain of dependent reductions pays a kernel's latency a link, and the span of a loop XLA lowers at its
-iteration's latency (§6.5), combined as `templates.cost` combines a launch's. On a TPU, what XLA's fusion keeps on
+iteration's latency (§6.5), combined as `dew._rime.facts` combines a launch's. On a TPU, what XLA's fusion keeps on
 chip between its kernels moves through VMEM (`Work.kept_bytes`: a leaf read once into the vector registers, a
 reduction's and a product's result written once and read once, elementwise work fused into a kernel none), priced at
 the TPU's measured VMEM rate (`GpuTarget.vmem_rate`; a TPU no one measured leaves it work no rate prices); a GPU's
@@ -668,7 +667,7 @@ class Term(AlgebraNode):
 ### 6.3 Facts
 
 Each fact of a value is a function from `Term` to a primitive sort, and its rules derive it from
-its arguments' facts (`rules.FACTS`, the magnitudes' rules beside the reorderings they hold). Beside them the
+its arguments' facts (in Rime's `rime-algebra`, the magnitudes' rules beside the reorderings they hold). Beside them the
 rules read facts of an equation's parameters and layout, functions of a parameter index or an extent
 (`along`, `plain`, `lifted`), and each new reduction's length (`contracted_length`, `sum_length`, below).
 
@@ -697,7 +696,7 @@ constant's bound is its largest element's magnitude (a complex one's modulus), a
 range (`scan.Scan.ranges`, `derive.Reduction.ranges`, by input, the program's constants apart: l2-normalised
 keys 1, a sigmoid's gate 1, a recurrence's decays 1). An operand with no declared range, and an equation
 outside the language, has none. Each equation in the language composes its operands' bounds (today those whose
-transfer is stated here do, `terms._real_bound`; the others prove none, and a comparison or a bounded function
+transfer is stated here do; the others prove none, and a comparison or a bounded function
 proves its own): sums take twice
 the larger, products add their powers, contractions and sums along an axis add their length's, and a bounded
 function (`tanh`, `sin`, `logistic` of a real operand) is 2, one power past the reals' 1 because no native
@@ -714,7 +713,7 @@ there (`terms.Apart`). Beside each value's bound the region's trace carries four
 `terms.region`; the region keeps the bounds), each proven from the program's
 inputs taken as finite reals within their declared ranges: a floor `2**l <= |x|`, the side of zero `x` lies
 on, that `x` is no NaN, and that it is finite. They come from a constant's elements, a declared interval that
-holds no zero, and each equation's own (`terms._apart`): a sum of values on one side of zero keeps the largest
+holds no zero, and each equation's own: a sum of values on one side of zero keeps the largest
 floor, a product adds them, a quotient's is its dividend's less its finite divisor's bound, a square and an
 absolute value are at least 0, an exponential of a bounded value is at least its reciprocal bound, a layout, a
 conversion between floats and a maximum or minimum along an axis of at least one element keep theirs. Each
@@ -730,8 +729,7 @@ them (XLA saturates an infinity to an integer its bound says nothing of), whatev
 value is finite again where its operation bounds it whatever its operand is (a comparison, a zeroth power; a
 logistic of any number) or makes a zero of an infinity.
 The bounds these facts prove read an operand's magnitude of a finite one alone, and a divisor, a reciprocal
-root's operand and a negative power's base by their floor, which an infinite one holds too, its result a zero
-(`terms._apart_bound`): `x / y` is at most
+root's operand and a negative power's base by their floor, which an infinite one holds too, its result a zero: `x / y` is at most
 `2**(a - l)`, `sqrt` at most `2**ceil(a / 2)`, `rsqrt` at most `2**(1 - l // 2)`, a logarithm of
 `2**l <= x <= 2**a` at most `max(|l|, |a|)` and a power more, a power `x**y` at most
 `2**(2**b max(|l|, |a|) + 1)`, and an integer power of a negative exponent `2**(y l)` where the positive power
@@ -753,8 +751,8 @@ contract: IEEE rounding to nearest, a contraction's mode one that rounds each op
 or splits it into parts (bf16 x3 to x9, TF32 x3, `Precision.HIGH`: one more power), and none for a mode
 whose rounding no source states (FP8 fast accumulation). The mode is read once (`terms.contraction_slack`, from
 JAX's own lowering of a preset, `dew.nn.programs.dot_arithmetic`), for a traced product's bound and for every
-product a rule makes: a product's parameters state their mode's power (`rules.mode_power`), which
-`rules.contracted_length` holds beside a traced product's length's and which the rules that bound a new
+product a rule makes: a product's parameters state their mode's power (`mode_power`), which
+`contracted_length` holds beside a traced product's length's and which the rules that bound a new
 product from its operand's shape add (a scale lifted out of a product, the carried set's associations,
 distributions and factorings); a product of a mode with no stated rounding states neither, nor that it is
 plain or a matrix product, so no rule factors it or makes another in its mode.
@@ -762,7 +760,7 @@ plain or a matrix product, so no rule factors it or makes another in its mode.
 The dominance rule decides which reorderings fire. Its contract is the default form's (testing.md's fast and
 accurate forms): no infinity where the reference is finite. A reordering is admitted only when every new intermediate it makes, and the value it gives in the written one's place, has a number
 bound under the program's reach, the narrowest float's largest power of two, taken exactly (`math.frexp`: float64's `log2` of
-its largest rounds to 1024) (`rules.reach`; `rules.dominated`): a number bound
+its largest rounds to 1024) (`reach`): a number bound
 under the float's largest is a finite value's wherever the program's values are. A value no number bounds
 admits nothing: the reference's value may sit far below any bound over it while the new intermediate
 overflows: `0.5 x + 0.5 y` at `x = y = 3e38` is finite, and `0.5 (x + y)` is not. The value a rule gives is
@@ -773,9 +771,9 @@ so distributivity is admitted only where `a`'s bound and the sum's, `max(x, y) +
 window reads the bounds the program proves of the values it takes from outside it (`program._declared`, its
 inputs' declared ranges): a rule's operand made more than `WINDOW` equations below its head is bounded as the
 program bounds it. Each rule computes its new
-intermediates' bounds from its operands' (`rules.log2_bound`) and states them for the rules after it
-(`rules.made`); a new reduction bounds its new sum of terms and itself, its length's power above them
-(`rules.sum_length`): `sum(x) + sum(y)` of `x = [2**126, 2**126]` and `y = [2**126 - 2**102, 2**126 - 2**103]`
+intermediates' bounds from its operands' (`log2_bound`) and states them for the rules after it
+(`made`); a new reduction bounds its new sum of terms and itself, its length's power above them
+(`sum_length`): `sum(x) + sum(y)` of `x = [2**126, 2**126]` and `y = [2**126 - 2**102, 2**126 - 2**103]`
 is float32's largest, while `sum(x + y)` overflows. A scan's solve inverse, a prepared operand, is bounded by
 `(1 + a)^(C - 1)` over a chunk of `C` tokens, `a` an overlap's bound: the corrections' elementwise bounds'
 product times the keys' count it contracts (two tokens of 16 unit keys overlap by 16), or a declared overlap
@@ -876,7 +874,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   with each shared e-class counted once, and a span is the largest any chosen node states (`extract.Level`'s
   peak), extraction's composition being additive; a derivation that prices a path's length composes it itself
   (`linear_scan`'s candidates, their critical path). Seconds are computed once from the composed work, as
-  `templates.cost` combines a launch's, so a span stays a latency and never becomes a count.
+  `dew._rime.facts` combines a launch's, so a span stays a latency and never becomes a count.
 - A candidate is admitted at compile time where every rule set it drew on is (§6.4). At dev time
   `dew.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
   stable extractions, and each root's variants) and takes the first its caller's `admits(candidate,
@@ -928,11 +926,11 @@ actual capacity still governs which compiler and training plans fit; it is not c
   process prices with the same numbers. A fact no owner holds is
   added to `GpuTarget` or its `Architecture`, never to the engine. Prices are checked against measured profiles,
   never fitted to them; a form whose price and profile disagree is a finding against the cost model.
-- One cost vocabulary, two schedules. Every price is told in one vocabulary, the toolkit's `templates.cost.Work`,
+- One cost vocabulary, two schedules. Every price is told in one vocabulary, `dew._rime.facts.Work`,
   whose units kernel-templates.md §6 states. A term's arithmetic is priced by the rule the kernels' counter
-  prices a kernel body's equation by (`templates.operation_work.operation_work`, row 5901), its primitive's
+  prices a kernel body's equation by (`dew._rime.op_work.operation_work`, row 5901), its primitive's
   over its operands' shapes: a product's FLOPs in the mode and passes it multiplies in on the price's target
-  (`templates.product_modes.product_mode`, from its operands' dtypes and its precision as the product
+  (`dew._rime.op_work.product_mode`, from its operands' dtypes and its precision as the product
   declaration reads them, a dot algorithm's passes counted, a TPU's fp32 product its bfloat16 passes); a
   reduction's operations; a special function's exponentials, a conversion's conversions, any other
   elementwise operation's operations (a clamp's two), a layout change nothing; and a primitive no rule
@@ -942,7 +940,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   result keeps on chip, a contracted multiply nothing. A template kernel's issued work is read from its body
   into the same record (docs/design/kernel-templates.md §6; today stated by hand, row 5895). The one other per-operation price, a bit form's own, is kernel-templates.md §6's gap (row 5386).
 - A schedule turns summed work into seconds over `GpuTarget`'s facts, the one source of device facts, each
-  unit's rate from them (`templates.cost.rates`); a unit a target states no rate of (a TPU's vector and
+  unit's rate from them (`dew._rime.facts.rates`); a unit a target states no rate of (a TPU's vector and
   transcendental units, which no primary source states) is priced by none, and a form is cheaper only where it
   takes fewer seconds and no more of that work (`cost.cheaper`), so it is cheaper whatever the rate. A process
   of no accelerator prices as the interpreted templates' H100 (or the device an interpreted check assumes), a GPU no row names by its family's and its
@@ -974,7 +972,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
     | a row's sum, then a column sum of it; a row's sum and x's column sum; a row's max, then a column sum of x less it | 2 | 2 |
     | a row's sum, a product by it, a row sum of that | 3 | 3 |
     | the row means of x and of x·x, both outputs | 2 | 3 (kInput, kLoop, kLoop) |
-  - The template's tile walk (`cost.walk`, `templates.cost.walked`), for a form a template's algebra interface
+  - The template's tile walk (`cost.walk`, `dew._rime.facts.walked`), for a form a template's algebra interface
     takes (`derive`). A tile's work runs on its program with its units overlapped, the longest
     unit's time. Its operands are staged by the walk, so its device bytes are the launch's.
 - Either schedule's time is the work-span model's (Brent's): the larger of a form's work at its units'
@@ -1038,7 +1036,7 @@ class Saturation:
   benchmark_step's cpu-smoke steps) reached either of 64 and 4, the largest using under a quarter of each,
   and none priced lower at four times both (`SATURATION`'s receipt). At dev time they are measured on the
   declarations when the generator resumes. They are re-measured when a set changes.
-- A scan's two derivations stop at the same limits (`Saturation.sized`, `engine.run_within`): the token
+- A scan's two derivations stop at the same limits (`Saturation.sized`): the token
   programs' affine form and the chunk's forms each saturate within `growth` times the rows their e-graph holds
   as registered and `depth` times their longest chain. Measured over the shipped scans' declarations (the scan,
   join, recurrence and Kimi Linear tests' derivations, as this sizing landed): the fullest graph and the longest
@@ -1343,7 +1341,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   fresh process with the store alone warm, the step faster to its first run, its program the same.
 - A declaration's tiles of one class of sizes take one derivation: the class's canonical sizes'
   (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a
-  derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`rules.log2_of`) of each
+  derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`log2_of`) of each
   extent a reduction reduces or a product contracts (`derive._summed`, the only extents whose power a rule's
   fact reads), the order of all their values, each reduction's length's power and whether it counts exactly,
   each product's contracted length's power and whether it is at most 256 (`engine.reduced`,

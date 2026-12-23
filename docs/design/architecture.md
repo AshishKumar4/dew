@@ -61,7 +61,7 @@ A model is any Flax module. An objective connects it to the trainer: `init` make
 
 The same run can come from a config. A `RunConfig` records the model by its import path and fields, the objective, the optimizer and the trainer's settings, in a `run.json` or a Python file whose `run()` returns it. `dew train run.json` runs it as recorded; a run changes in its file or its record (`RunConfig.override` sets a field by its dotted path). The command holds the XLA flags the run needs, re-executing the process if they change; `RunConfig.run` turns on the persistent compilation cache, builds the model and the objective around it, and constructs the same `Trainer`. Both paths then meet in `Trainer.fit`, and from there the step is compiled at the same point and takes the same algebra pass.
 
-Which kernels run depends on the model, not on the path. Dew picks its templates inside its own layers: `dew.nn.Dense` and `DenseGeneral` send their product to the GEMM template (`nn/dense.py`), and Dew's attention, mixer and recurrence modules send theirs to the attention and recurrence templates. Nothing intercepts Flax's own ops, so a plain `flax.linen.Dense`, like the quickstart's, runs through XLA. A plain Flax model with any data gets the trainer, the pass and XLA; a model built from `dew.nn` layers gets the template kernels too.
+Which kernels run depends on the model, not on the path. Dew picks its templates inside its own layers: `dew.nn.dense.Dense` and `DenseGeneral` send their product to the GEMM template (`nn/dense.py`), and Dew's attention, mixer and recurrence modules send theirs to the attention and recurrence templates. Nothing intercepts Flax's own ops, so a plain `flax.linen.Dense`, like the quickstart's, runs through XLA. A plain Flax model with any data gets the trainer, the pass and XLA; a model built from `dew.nn` layers gets the template kernels too.
 
 Nothing in the user's code refers to kernels or the algebra engine. A model built from Dew's layers asks for attention, a projection or a norm through them, and which kernel runs, and in what algebraic form, is decided below that line. The few user-facing options that reach it are a run's precision (`trainer.precision` in its config: fast or accurate numerics), its kernel choices (`diagnostics.kernels`, the selectors' own by default) and the opt-in kernel tuner, `tune_kernels`, which is off by default.
 
@@ -135,7 +135,7 @@ The bundles are `templates/bundles.py`'s, each naming the roles, the loads and t
 
 Each template is a `Template`, Dew's launch protocol: its `derived(call, target)` returns the one config for the call from the device's facts, or None, and None refuses the call with its reason. What is legal, where the facts come from and how a compiled kernel is held to its derived config are [kernel-templates.md](kernel-templates.md)'s.
 
-*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `templates/cost.py`, `attention_algebra.py`, `attention_mosaic.py`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
+*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `dew._rime.facts`, `attention_algebra.py`, `attention_mosaic.py`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
 
 ## Derived forms
 
@@ -143,7 +143,7 @@ A template's algebra is derived from a declaration of what the operation compute
 
 *Where it lives: `dew.algebra.derive` (`Reduction`, `derive`), `dew.algebra.scan` (`Scan`, `derive_scan`),
 `dew.algebra.carry`, `dew.algebra.forms` (`Derived`, `derived`), `dew.algebra.cost` (`work`, `fused`,
-`walk`), `templates/cost.py` (`Work`, `walked`), `attention_algebra` (`declaration`, `plain_step`),
+`walk`), `dew._rime.facts` (`Work`, `walked`), `attention_algebra` (`declaration`, `plain_step`),
 `recurrence_chunk.xla_mainloop`.*
 
 ## Lowering to machine code
