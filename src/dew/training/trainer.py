@@ -1452,8 +1452,7 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        # The committed updates an explicit step list falls past, read once at the start where one is listed.
-        run.updates = int(state.updates) if plan.listed_updates else 0
+        run.started_updates(state, listed=bool(plan.listed_updates))
         cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)

@@ -401,11 +401,18 @@ def test_a_step_list_falls_on_committed_updates_and_resumes_its_evaluations_exac
     with pytest.raises(ValueError):
         run("unstated", AtSteps((2, 3), None))
     # A run on the examples clock whose last update its batches end inside commits that update shortened, at
-    # its last batch: a step list naming it saves there, no final save beside it (row 19434).
-    count = 5 * BATCH
+    # its last batch: a step list naming it saves there, no final save beside it (row 19434). Extended from
+    # that save to thirteen batches, its third update commits a window past it, at batch 9, where a step list
+    # naming it saves (row 19676: the update clock's gate read the third at batch 12, three windows from the
+    # run's start, and saved there).
+    count = 13 * BATCH
     columns = {"x": np.zeros((count, 3), np.float32), "y": np.zeros((count, 2), np.float32),
                "index": np.arange(count), "validation": np.zeros(count, bool)}
-    short = run("short", AtSteps((2,)), accumulation=4, steps=None, examples=count,
+    short = run("short", AtSteps((2,)), accumulation=4, steps=None, examples=5 * BATCH,
                 checkpoint_every=AtSteps((2,)), checkpoint_final=False,
                 data=Pipeline(Memory(columns)).read("streamed").batch(BATCH))
     assert [step for step, _ in short.kept] == [5]
+    extended = run("short", AtSteps((3,)), accumulation=4, steps=None, examples=count,
+                   checkpoint_every=AtSteps((3,)), checkpoint_final=False, resume="require",
+                   data=Pipeline(Memory(columns)).read("streamed").batch(BATCH))
+    assert [step for step, _ in extended.kept] == [5, 9]

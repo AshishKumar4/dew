@@ -200,25 +200,40 @@ def shared_for(layout: SegmentLayout, backbone: nn.Module | TokenModel, head: He
     none (`SegmentLayout.shared_state`); a row a question otherwise. Siblings are no sharing to derive
     but what a row's questions read (`SegmentLayout.siblings`): kept where the backbone runs forks, as it
     reads one row over one state in training too (its dropout drawn once, as the row's streams drew it),
-    and the head reads a row's questions apart; refused otherwise, by the backbone's reason."""
+    and the head reads a row's questions apart; refused otherwise, by the backbone's reason. A count the
+    layout states past one that the model cannot read so is refused with the reason (`_sharing_refusal`),
+    as a refinement's (each row its own walk) is: only an unstated count is derived (row 19674: a stated
+    count became one a row under a head reading one question a row)."""
     if independent_walks:
-        if layout.siblings and layout.shared_state is not None and layout.shared_state > 1:
-            raise ValueError("refinement needs an independent walk for each row; sibling questions "
-                             "read each other's states")
-        return dataclasses.replace(layout, shared_state=1) if layout.shares else layout
+        if layout.shares or (layout.siblings and layout.shared_state is not None and layout.shared_state > 1):
+            raise ValueError(f"refinement walks each row's question over its own state, where the layout "
+                             f"states {layout.shared_state} questions over one; state one, or none")
+        return layout
+    refusal = _sharing_refusal(backbone, head, train, siblings=layout.siblings and layout.shares)
     if layout.siblings and layout.shares:
-        refusal = (backbone.fork_refusal() if isinstance(backbone, ForkedCalls)
-                   else f"a {type(backbone).__name__} runs no forks (ForkedCalls)")
-        if refusal is None and not (head.reads_apart and not head.one_question):
-            refusal = "its head reads across a row's questions, or one question a row"
         if refusal is not None:
             raise ValueError(f"siblings read the questions before them in their row through its documents' "
                              f"forks, which this model cannot: {refusal}")
         return layout
-    reads = (head.reads_apart and not head.one_question and isinstance(backbone, ForkedCalls)
-             and backbone.prefix_sharing_refusal(train) is None)
-    if not reads:
-        return dataclasses.replace(layout, shared_state=1) if layout.shares else layout
+    if refusal is not None:
+        if layout.shares:
+            raise ValueError(f"the layout states {layout.shared_state} questions over one state, which this "
+                             f"model cannot read so: {refusal}; state one, or none for the model's own")
+        return layout
     if layout.shared_state is None and forkable(layout):
         return dataclasses.replace(layout, shared_state=layout.max_len)
     return layout
+
+
+def _sharing_refusal(backbone: nn.Module | TokenModel, head: Head, train: bool, *, siblings: bool
+                     ) -> str | None:
+    """Why `head` over `backbone` cannot read a row's questions over one state as each question's own row
+    (`shared_for`), None where it can: the head reading across a row's questions or one a row, the backbone
+    running no forks, or its own reason (`ForkedCalls.fork_refusal` for `siblings`, which read the
+    questions before them through their forks; `prefix_sharing_refusal` otherwise, a training step's
+    where `train`)."""
+    if not head.reads_apart or head.one_question:
+        return "its head reads across a row's questions, or one question a row"
+    if not isinstance(backbone, ForkedCalls):
+        return f"a {type(backbone).__name__} runs no forks (ForkedCalls)"
+    return backbone.fork_refusal() if siblings else backbone.prefix_sharing_refusal(train)
