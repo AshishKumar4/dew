@@ -628,6 +628,13 @@ where the live plan's store is one a memory read made (`earlier_described_fields
 keys alone, which any store's facts may hold."""
 
 
+def _removed_stated(described: Mapping[str, JSON]) -> Mapping[str, JSON]:
+    """The fields a digest states of a description beside those it holds: the ones its class lost since the
+    plan version began (`REMOVED_STATED`)."""
+    named = described.get("class")
+    return REMOVED_STATED.get(named, {}) if isinstance(named, str) else {}
+
+
 def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None,
                              spelled: Callable[[str], str | None] | None = None,
                              made: Mapping[int, int] = types.MappingProxyType({}),
@@ -648,10 +655,8 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
     that made a store ran into it, where the live plan's own store is one Dew's memory reads made (`made`:
     its place among the facts of the stores `value` names at its root, a manifest's or a member's, and the
     memory reads around the store's own facts, `dew.data.compile._made`); a declared identity, every other
-    store's facts (`STORE_FACTS`), whatever keys they hold, and every other string as written.
-
-    `hashed`, as a digest of it states it: each description with the fields its class lost since the plan
-    version began (`REMOVED_STATED`)."""
+    store's facts (`STORE_FACTS`), whatever keys they hold, and every other string as written. `hashed`,
+    as a digest of it states it, each description with the fields its class lost since (`_removed_stated`)."""
     removed = {path.replace(":", "."): fields for path, fields in REMOVED_FIELDS.items()}
     named = {field for fields in removed.values() for field in fields}
 
@@ -682,9 +687,8 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
                 return {"step": described(held["step"]), "configured": {
                     k: identity(v) if k == "factory" else v for k, v in binding.items()}}
-            name = held.get("class")
-            stated = REMOVED_STATED.get(name, {}) if hashed and isinstance(name, str) else {}
-            return {**classed({key: described(entry) for key, entry in kept(held).items()}), **stated}
+            return {**classed({key: described(entry) for key, entry in kept(held).items()}),
+                    **(_removed_stated(held) if hashed else {})}
         return held
 
     def memory_made(facts: JSON, reads: int) -> JSON:
