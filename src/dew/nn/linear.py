@@ -1414,8 +1414,12 @@ class DecodeCase:
 
 
 def _rime_decode_plan(case: DecodeCase, sm: str) -> bool:
-    return (case.tokens == 1
-            and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm))
+    """Whether Rime steps a decode token of `case` alone between its caller's conv and norm on `sm`:
+    `rime.recurrence_step` where it plans one, else the staged step of that one token (a bf16 state's,
+    `recurrence.rime_token_plan`)."""
+    return case.tokens == 1 and (
+        recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm)
+        or recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype))
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:
@@ -1477,7 +1481,8 @@ def _decode_preferred(case: DecodeCase) -> str:
 
 RIME_DECODE = _rime_rows.rime_kernel(
     (), _rime_decode_plan,
-    "rime.recurrence_step requires fp32 state admitted by the native recurrence planner")
+    "Rime's decode step (rime.recurrence_step, or rime.recurrence_step_staged of the one token) admitted "
+    "by its native planner")
 
 DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
     Kernel('fused', (*_LAUNCH, _widths(fused=True),

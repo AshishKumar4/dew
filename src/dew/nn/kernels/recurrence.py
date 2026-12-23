@@ -992,6 +992,19 @@ def _base2(log_decay: jax.Array) -> jax.Array:
     return (log_decay * jnp.float32(1.0 / math.log(2.0))).astype(jnp.float32)
 
 
+def rime_token_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype) -> bool:
+    """Whether Rime's staged step takes a decode token of `hooks` without a conv over a state of
+    `state_shape` and `state_dtype`, its queries, keys and values in `io_dtype` (`_rime_staged`, a call of
+    that one token): its form where `rime.recurrence_step` plans none (a bf16 state's)."""
+    rows, heads, key_width, value_width = state_shape
+    token = (rows, 1, heads)
+    return _rime_staged(hooks, Step(jax.ShapeDtypeStruct(state_shape, state_dtype),
+                                    query=jax.ShapeDtypeStruct((*token, key_width), io_dtype),
+                                    key=jax.ShapeDtypeStruct((*token, key_width), io_dtype),
+                                    value=jax.ShapeDtypeStruct((*token, value_width), io_dtype)),
+                        None, last=True) is not None
+
+
 def rime_step_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, sm: str) -> bool:
     """Single semantic and native-planner admission check for `rime.recurrence_step` on `sm`."""
     from dew._rime import rows_dispatch as _rime_rows
@@ -1196,20 +1209,21 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
 def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last: bool = False,
               outputs: bool = True, kernel: str | None = None):
     """`step`'s launch on its operands, or over `tokens` `steps`' (what the last alone leaves, `last`):
-    `rime.recurrence_step` when selected (or eligible on an unpinned single token with `outputs`), else
-    the recurrence template on Mosaic GPU (`templates.recurrence.step`, a state-only launch without
-    `outputs`), interpreted off a GPU, on each shard of the rows (`manual_map`): a launch left to the
-    partitioner gathers its operands to every device; a one-tap conv's token taken as a scale first."""
+    Rime's unless the template is named (`kernel` 'step'), `rime.recurrence_step` on a single token with
+    `outputs` where it plans one, else `rime.recurrence_step_staged` where its form admits the call
+    (`_rime_staged`; a token a call of one), else the recurrence template on Mosaic GPU
+    (`templates.recurrence.step`, a state-only launch without `outputs`), interpreted off a GPU, on each
+    shard of the rows (`manual_map`): a launch left to the partitioner gathers its operands to every
+    device; a one-tap conv's token taken as a scale first."""
     from .templates.recurrence import mainloop, step as template
 
     given = read(hooks, operands)
     if hooks.conv is not None and given['held'].shape[1] == 0:
         return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
-    use_rime = (not tokens and outputs
-                and (kernel == 'rime'
-                     or (kernel is None and _rime_step_eligible(hooks, operands))))
-    staged = (None if use_rime or kernel is not None
+    use_rime = not tokens and outputs and kernel != 'step' and _rime_step_eligible(hooks, operands)
+    staged = (None if use_rime or kernel == 'step'
               else _rime_staged(hooks, operands if tokens else _tokened(operands), dtype, last=last))
+    assert kernel != 'rime' or use_rime or staged is not None, "the decode selector's Rime step takes it"
     if use_rime:
         launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
     elif staged is not None:
