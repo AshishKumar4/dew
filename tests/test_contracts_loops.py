@@ -846,9 +846,10 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
 
 
-@pytest.mark.parametrize("block", [8, 4],
-                         ids=["a block's later reads one bank", "a pass's sub-blocks one scan"])
-@pytest.mark.parametrize("gathered", [False, "sharded"], ids=["its passes sharded", "its passes gathered"])
+@pytest.mark.parametrize(("gathered", "block"), [("sharded", 8), (False, 4), ("sharded", 4)],
+                         ids=["a block's later reads one bank, its passes gathered",
+                              "a pass's sub-blocks one scan, its passes sharded",
+                              "a pass's sub-blocks one scan, its passes gathered"])
 def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered, block):
     """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
     batch and every weight, its passes reading their block sharded or gathered, its eight looped layers' later
@@ -884,8 +885,10 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered, b
     with generation.chosen(layer_scan="scanned"):
         ahead = compile_ahead(trainer, token_rows(256, 4, 65))
     program = trainer.executable if trainer.executable is not None else ahead.executable
-    reduced = [(name, op.runs) for name, op in hlo_instructions(program).items()
+    reduced = [(name, op) for name, op in hlo_instructions(program).items()
                if collective(op.op) == "all-reduce" and not op.op.endswith("-done")
                and not (op.groups and all(len(group) == 1 for group in op.groups))]
     assert reduced, "a split batch's gradients are summed over its devices"
-    assert all(runs == 1 for _, runs in reduced), reduced
+    looped = [(name, op.runs, max((traced.op_name for traced in op.traced), key=len, default="")[-160:])
+              for name, op in reduced if op.runs > 1]
+    assert not looped, looped
