@@ -2079,7 +2079,7 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened, self._shares = list(readers), list(ends[:-1]), opened, shares
-        # Each phase's statement, read once a field rule and resolved balance dealing (`_statement`).
+        # Each phase's statement, read once a published form and resolved balance dealing (`_statement`).
         self._statements = list(stated)
         self._stated: dict[tuple[int, int, bool, str | None, str], tuple[str, Ends]] = {}
         self._phase_dealings: dict[int, str] = {}

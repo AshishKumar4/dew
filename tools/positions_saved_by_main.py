@@ -4,7 +4,9 @@ and `tests/saved_steps.py` beside it, whose code the positions hold:
 
     python tools/positions_saved_by_main.py <directory> [name ...]
 
-writes the position of each read named (all, where none is) after its steps into the directory."""
+writes the position of each read named (all, where none is) after its steps into the directory, and, where it
+holds a digest an earlier main of the version spelled otherwise (`dew.data.plan.PUBLISHED_FORMS`), the
+position so spelled beside it, `_earlier` after its name."""
 
 import contextlib
 import itertools
@@ -15,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, "tests")
 
 from dew.data.dataset import DataPartition, Loader
+from dew.data.plan import PUBLISHED_FORMS
 
 
 def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
@@ -27,10 +30,16 @@ def reads() -> dict[str, tuple[Callable[[], Loader], int]]:
         lambda: compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ), 3)}
 
 
-def position(loader: Callable[[], Loader], steps: int) -> bytes:
-    with contextlib.closing(loader().train(DataPartition())) as stream:
-        list(itertools.islice(stream, steps))
-        return stream.get_state()
+def positions(name: str, loader: Callable[[], Loader], steps: int) -> dict[str, bytes]:
+    """The position a read of `loader` saves after `steps`, by its file's name, in each published form."""
+    held: dict[str, bytes] = {}
+    for form, ending in zip(PUBLISHED_FORMS, ("", "_earlier"), strict=True):
+        with form(), contextlib.closing(loader().train(DataPartition())) as stream:
+            list(itertools.islice(stream, steps))
+            state = stream.get_state()
+        if state not in held.values():
+            held[f"{name}{ending}"] = state
+    return held
 
 
 if __name__ == "__main__":
@@ -38,4 +47,5 @@ if __name__ == "__main__":
     Path(out).mkdir(parents=True, exist_ok=True)
     held = reads()
     for name in names or held:
-        (Path(out) / f"{name}.position").write_bytes(position(*held[name]))
+        for file, state in positions(name, *held[name]).items():
+            (Path(out) / f"{file}.position").write_bytes(state)

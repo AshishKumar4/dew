@@ -611,23 +611,22 @@ def test_phases_of_elastic_reads_resume_on_another_share_count(shared):
                 assert sorted(i for share in shares for i in _ids(next(share))) == sorted(expected)
 
 
-@pytest.mark.parametrize(("main", "saved"), [
-    *(("3113005df", name) for name in ("step_phases", "step_phases_later", "bounded_mixture_strided",
-                                      "bounded_mixture_held", "conditioned_phases", "conditioned_mixture")),
-    ("9f3e2c4a8", "conditioned_phases"), ("9f3e2c4a8", "conditioned_mixture")])
-def test_a_position_main_saved_resumes_as_it_was_read(main, saved):
-    """A position a main saved under this Dew's plan version, of phases on their own streams, in the first or
-    past it, or of a bounded mixture read while its layout or its held shuffle holds counts, resumes, and
-    reads what a read of the same chain stopped where it stopped reads after it. So do a phased read past its
-    first phase and a mix keeping its member by a digest whose steps depend on a condition encoder, saved
-    where a plan's digests spelled the encoder's class by the path it had before it moved (9f3e2c4a8) and as
-    it has it (3113005df; `dew.data.plan.PUBLISHED_FORMS`, rows 17385 and 17465)."""
+@pytest.mark.parametrize("saved", ["step_phases", "step_phases_later", "bounded_mixture_strided",
+                                   "bounded_mixture_held", "conditioned_phases", "conditioned_phases_earlier",
+                                   "conditioned_mixture"])
+def test_a_position_main_saved_resumes_as_it_was_read(saved):
+    """A position main saved at 3113005df, of phases on their own streams, in the first or past it, or of a
+    bounded mixture read while its layout or its held shuffle holds counts, resumes, and reads what a read of
+    the same chain stopped where it stopped reads after it. So do a phased read past its first phase and a mix
+    keeping its member by a digest whose steps depend on a condition encoder, the phases' digests in either
+    form this Dew's plan version was published in (`dew.data.plan.PUBLISHED_FORMS`: `_earlier`, the encoder's
+    class by the path it had before it moved, as mains wrote it until December 17; rows 17385 and 17465)."""
     from resumed_support import resumed_as_read
     from saved_positions_support import SAVED
 
-    loader, steps = SAVED[saved]
+    loader, steps = SAVED[saved.removesuffix("_earlier")]
     # The rest of each read, the stopped one's and the restored one's, batch by batch, eight steps on.
-    position = (SAVED_BY_MAIN / f"main-{main}" / f"{saved}.position").read_bytes()
+    position = (SAVED_BY_MAIN / "main-3113005df" / f"{saved}.position").read_bytes()
     stopped, restored = resumed_as_read(loader, steps, position, _ids, 8)
     assert restored == stopped and stopped
 
