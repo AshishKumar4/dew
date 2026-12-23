@@ -1449,10 +1449,20 @@ class Evaluator[L, E]:
         agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
         process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
-        A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
+        A warm beside training runs off the loop's thread, which says nothing and runs no collective. It
+        measures nothing beside the run's steps (`compiling.picks_read`): a program holding a choice no
+        compile measured yet compiles where it first runs, its suites then held compiled at no rung (row
+        19705)."""
+        from dew.nn.kernels.templates import compiling
+
         try:
-            self.warm(plan, state, shardings, links, batches)
-            run.scored_compiled(rung, frozenset(batches))
+            with compiling.picks_read() as deferred:
+                self.warm(plan, state, shardings, links, batches)
+            if deferred:
+                _log.info("the validation warm leaves %s to compile where they first run: a choice of theirs "
+                          "no compile has measured yet", ", ".join(deferred))
+            else:
+                run.scored_compiled(rung, frozenset(batches))
         except Exception as failure:
             if not self.survives:
                 raise
