@@ -1396,8 +1396,9 @@ def expert_dispatch[Parameters](
     experts its slots' rows in one `ragged_all_to_all` and takes them back in another (`_exchange_shard`),
     keeping every slot; a combined dispatch's tokens each once to each shard holding any of its experts, its
     slots summed there and one row a token returned (`_exchange_combined`);
-    rows the batch axes do not divide are padded. Parameters enter in their stored shards and are
-    gathered inside, so gradients leave reduce-scattered.
+    rows the batch axes do not divide are padded. Its banks are read where they lie; any other parameter, and
+    a global dispatch's banks, enter in their stored shards and are gathered inside, so gradients leave
+    reduce-scattered.
 
     `capacity_factor` drops as GShard and MaxText do (`capacity_positions`),
     the same slots under either dispatch and placement, and bounds what a shard
