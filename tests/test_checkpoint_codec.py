@@ -93,7 +93,11 @@ def test_a_run_stores_its_arrays_byte_shuffled_and_resumes_one_saved_under_zstd_
 @pytest.mark.mesh(devices=2)
 def test_plane_codec_roundtrips_sharded_mixed_dtypes_and_reshards_on_restore(tmp_path):
     """Row 17534: `PlaneCodec` roundtrips bf16, fp16, fp32, all-zero, and bf16-in-fp32 arrays bit-exact
-    across sharded FSDP saves, host restores, resharded restores, and local checkpoints."""
+    across sharded FSDP saves, host restores, resharded restores, and local checkpoints. A cold reader opens
+    each plane store once, validating it, and its host read and resharded restore read through that
+    descriptor (row 19692: a prescan, the item metadata, the exponent's metadata and each read opened
+    them)."""
+    import tensorstore as ts
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     devs = jax.devices()[:2]
@@ -124,16 +128,29 @@ def test_plane_codec_roundtrips_sharded_mixed_dtypes_and_reshards_on_restore(tmp
     assert any(v["compressed"].get("lo") is True for v in by_name.values())
     assert any(v["compressed"].get("lo") is False for v in by_name.values())
 
+    planes = {f"{desc.get('prefix', key)}/{plane}" for key, desc in manifest.items()
+              for plane in desc["planes"]}
+    opened: list[str] = []
+    real_open = ts.open
+
+    def counted(spec, *args, **kwargs):
+        stated = spec.to_json() if isinstance(spec, ts.Spec) else spec
+        opened.append(stated.get("kvstore", {}).get("path") if isinstance(stated, dict) else None)
+        return real_open(spec, *args, **kwargs)
+
     reopened = Checkpoints(str(tmp_path / "sharded"))
-    host_read, _ = reopened.restore(None, 1)
-    for k, orig in tree.items():
-        np.testing.assert_array_equal(np.asarray(host_read[k]), np.asarray(orig))
     rep = NamedSharding(mesh, P())
     reshard_template = {
         k: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=sh_col if v.ndim == 2 else rep)
         for k, v in tree.items()
     }
-    resharded, _ = reopened.restore(reshard_template, 1)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ts, "open", counted)
+        host_read, _ = reopened.restore(None, 1)
+        resharded, _ = reopened.restore(reshard_template, 1)
+    assert sorted(path for path in opened if path in planes) == sorted(planes), (sorted(planes), opened)
+    for k, orig in tree.items():
+        np.testing.assert_array_equal(np.asarray(host_read[k]), np.asarray(orig))
     for k, orig in tree.items():
         assert resharded[k].sharding == reshard_template[k].sharding
         np.testing.assert_array_equal(np.asarray(resharded[k]), np.asarray(orig))
