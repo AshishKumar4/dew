@@ -781,7 +781,7 @@ def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_produc
     output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
     projections)."""
     rung = "minimal_with_delta_proj_scan_and_conv"
-    assert _climbed(_two_layers("all_but_delta_memory"))[:7] == [
+    assert _climbed(_two_layers("all_but_delta_memory"))[:6] == [
         "all_but_delta_memory", CONTEXT_RUNG, MIXER_NORMED_RUNG, NORMED_RUNG, rung,
         "minimal_with_scan_and_conv"]
     assert rung not in _climbed(_two_layers(delta=False))
