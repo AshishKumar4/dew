@@ -19,29 +19,18 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.algebra import bits
 from dew.nn.kernels.formats import (
+    NVFP4_GROUP,
     NVFP4_STAGE as NVFP4_STEP,
     TERNARY_GROUP,
     TERNARY_STAGE as TERNARY_STEP,
     WINDOW,
     WindowLayout,
+    nvfp4_staged_depth,
 )
 from dew.nn.kernels.templates import product as product_formats, swizzling
 
 if TYPE_CHECKING:
     from dew._rime.facts import Work
-
-NVFP4_GROUP = product_formats.NVFP4.depth * 32 // bits.E2M1.width
-"""Dew: the depths an NVFP4 matrix's staged order groups (`nvfp4_staged_depth`): a block's depth of word rows
-(sixteen), decoding code by code (eight a word) into as many block-deep slices, 128."""
-
-
-def nvfp4_staged_depth(group, word, code):
-    """Dew: the depth the staged order (`formats.staged_rows`, the stage decode's `stage_decoded`) gives word
-    `word`'s code `code` of group `group`: each code's sixteen-depth slice (an NVFP4 block's,
-    `product.NVFP4`) holds the group's words in order, the one layout the packer writes and the decode
-    reads."""
-    return NVFP4_GROUP * group + product_formats.NVFP4.depth * code + word
-
 
 def _decode_ternary_lanes(blocks: list[jax.Array], meta, group: int, active) -> list[jax.Array]:
     from dew.nn.kernels import formats
