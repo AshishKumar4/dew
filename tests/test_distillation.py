@@ -1079,13 +1079,15 @@ def test_an_additive_gated_distillation_matches_its_terms_written_out(gate, spli
             return (loss, {name: metrics[name] for name in GATED}), gradient
         return jax.jit(terms)
 
+    split_run = run(tiled)
+
     @as_given
     def over_two(params):
         with jax.set_mesh(mesh):
-            return run(tiled)(jax.device_put(params, NamedSharding(mesh, P())))
+            return split_run(jax.device_put(params, NamedSharding(mesh, P())))
 
     params = nn.unbox(whole.init(jax.random.key(0)))
-    assert_as_exact(over_two if split else run(tiled), as_given(run(whole)), drawn_parameters(params),
+    assert_as_exact(over_two if split else split_run, as_given(run(whole)), drawn_parameters(params),
                     f"gated additive {gate}", seeds=24, truth_fn=as_given(gated_truth(whole, batch, gate)))
 
 
