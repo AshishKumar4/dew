@@ -116,7 +116,8 @@ def test_the_towers_of_a_config_that_names_none_ride_along_unread(tmp_path):
 def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_path):
     """MiMo-V2.6 with its towers is a bundle its family reads whole (row 357): the decoder at the config's
     root, the ViT and its merger, the audio encoder over the codes of the tokenizer the release keeps in a
-    folder of its own, and the prediction layer vLLM drafts with. It saves back, and so does its language
+    folder of its own, and the prediction layer vLLM drafts with, here one of two (a decoder of two or
+    more was refused as its tree was checked). It saves back, and so does its language
     model alone (`text_only`), every tensor it read under its own name, the folder's in the folder beside
     the folder's config, the config as it was published, and loads again to the same variables; its
     language model alone (`text_only`) computes the bundle's logits over text bit for bit."""
@@ -124,18 +125,22 @@ def test_a_release_with_its_towers_loads_whole_and_saves_back_as_it_came(tmp_pat
 
     from dew.nn.multimodal import MultimodalTransformer
 
-    loaded = Pretrained.load(WHOLE, dtype='float32')
+    release = respelled(WHOLE, tmp_path / 'release', lambda config: {**config, 'num_nextn_predict_layers': 2})
+    held = load_file(release / 'model.safetensors')
+    save_file({**held, **{name.replace('.mtp.layers.0.', '.mtp.layers.1.'): tensor
+                          for name, tensor in held.items()}}, release / 'model.safetensors')
+    loaded = Pretrained.load(release, dtype='float32')
     model = loaded.model
     assert isinstance(model, MultimodalTransformer)
     assert None not in (model.vision, model.projection, model.audio)
-    assert model.num_nextn_predict_layers == 1
+    assert model.num_nextn_predict_layers == 2
     loaded.save(tmp_path / 'saved')
-    text = Pretrained.load(WHOLE, dtype='float32', text_only=True)
+    text = Pretrained.load(release, dtype='float32', text_only=True)
     # Its language model alone keeps every other tensor, the folder's among them, and writes it back.
     text.save(tmp_path / 'text')
     for folder, root in ((Path(), 'saved'), (Path('audio_tokenizer'), 'saved'), (Path(), 'text'),
                          (Path('audio_tokenizer'), 'text')):
-        saved, released = tmp_path / root / folder, WHOLE / folder
+        saved, released = tmp_path / root / folder, release / folder
         assert (json.loads((saved / 'config.json').read_text())
                 == json.loads((released / 'config.json').read_text()))
         written, read = load_file(saved / 'model.safetensors'), load_file(released / 'model.safetensors')

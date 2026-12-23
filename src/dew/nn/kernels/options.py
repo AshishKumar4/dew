@@ -471,7 +471,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
-    attempt: Future = Future()
+    attempt: Future = compiling.Behind()
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -488,8 +488,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         try:
             with enter():
                 def _run():
-                    with _facts.detached():
-                        return compiling.attempted(lowered, None, background=True)
+                    with _facts.detached(), compiling.behind(attempt):
+                        return compiling.attempted(lowered, None)
 
                 attempt.set_result(context.run(_run))
         except BaseException as error:

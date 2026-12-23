@@ -15,7 +15,7 @@ import contextlib
 import dataclasses
 import functools
 import logging
-from collections.abc import Callable, Collection, Hashable, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
 from typing import ClassVar, NamedTuple
 
 import jax
@@ -1471,6 +1471,14 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     return step
 
 
+@contextlib.contextmanager
+def _settling(contiguous: frozenset[tuple[str, ...]]) -> Iterator[None]:
+    """The scopes a server's step is traced and compiled in: its experts' tokens exchanged as inference does,
+    its projections reading the weights `contiguous` names where they lie (`depth_formats`)."""
+    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
+        yield
+
+
 def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
                        contiguous: frozenset[tuple[str, ...]] = frozenset()
                        ) -> tuple[jax.stages.Compiled, bool]:
@@ -1484,7 +1492,7 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     compiler's consumer rewrites after the model's trace among them."""
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
-    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
+    with _settling(contiguous):
         compiled = compiled_by(*stated)
         try:
             compiling.settled_reads(compiled)
@@ -1569,6 +1577,21 @@ def move_program(formats: Formats) -> OuterProgram:
     halves = split_donated(formats)
     return outer_program(_moved, donate_argnums=(0,), in_shardings=(*halves, None, None),
                          out_shardings=halves)
+
+
+def _halted(carried: Slots, stopped: jax.Array) -> Slots:
+    """The state's vectors with each slot `stopped` `[slots]` names drawing nothing more (`Slots.active`),
+    none of its row's tokens unfed (`DecoderState.pending`, a free slot's)."""
+    decoder = carried.decoder
+    if decoder.pending is not None:
+        decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
+    return dataclasses.replace(carried, decoder=decoder, active=carried.active & ~stopped)
+
+
+def halt_program(formats: Formats) -> OuterProgram:
+    """The program that stops rows (`_halted`) over the vectors of a server's state in `formats`."""
+    _, carried = split_donated(formats)
+    return outer_program(_halted, in_shardings=(carried, None), out_shardings=carried)
 
 
 def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: int, tokens: int
@@ -1846,19 +1869,38 @@ class Dispatched:
             held = self._executables[key] = self._compiled(arguments)
         return held
 
+    def lowered(self, *arguments) -> None:
+        """Within a block that compiles its calls at once (`options.compiled_together`), lower the step a call
+        with `arguments` runs, to compile beside the block's others, so `prepared` finds it compiled after.
+        Nothing where it is compiled already, or where a pool settles its picks, which every process does in
+        turn as it compiles."""
+        if self._key(arguments) in self._executables or (self.read_picks and self.pooled):
+            return
+        # Its weights stated settled, as `settled_executable` compiles it first.
+        settled = (*arguments, True)
+        with self._reading(), _settling(self.contiguous):
+            self.program(*settled)
+
+    def _reading(self) -> contextlib.AbstractContextManager[None]:
+        """The scope a server of one process lowers its steps in: under the picks stored for their launches,
+        where it reads them."""
+        from dew.nn.kernels import tuning
+
+        return tuning.reading() if self.read_picks else contextlib.nullcontext()
+
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
         failed to compile, so that every process holds the same (`Programs.drained`)."""
         self._executables.pop(self._key(arguments), None)
 
     def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
-        from dew.nn.kernels import tuning, tuning_run
+        from dew.nn.kernels import tuning_run
 
         if self.read_picks and self.pooled:
             return settled_executable(
                 functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments,
                 contiguous=self.contiguous)
-        with tuning.reading() if self.read_picks else contextlib.nullcontext():
+        with self._reading():
             return settled_executable(self.program.executable, arguments, contiguous=self.contiguous)
 
     def __call__(self, *arguments):
@@ -1936,6 +1978,9 @@ class PoolPrograms(NamedTuple):
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
+    halted: Callable[[Slots, jax.Array], Slots]
+    """The program that stops rows (`halt_program`), compiled as the pool's are made: a row cancelled or
+    preempted stops at the next step, whatever compiles behind it."""
 
     def taken(self, placement: Placement, admission: Admission | None) -> Step:
         """The step a call of `placement` and `admission` runs."""

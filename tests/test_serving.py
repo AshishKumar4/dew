@@ -91,6 +91,9 @@ FLOWS = {
     # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
     # drafter's keys and states.
     "pieces": Flow("depths", PREFIXED, {"chunk": 3}, idle=4, prepared=True),
+    # Its last piece as wide as the others only where each is cut as a step runs it.
+    "pieces, prepared for none": Flow("depths", ((((*SHARED, 9, 4), 12),),), {"cache": PAGES, "chunk": 2},
+                                      idle=6),
     "pieces of a token": Flow("depths", (APART[:2],), {"chunk": 1, "cache": unshared(32)}, slots=2),
     "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28),
     "prefix, pieces": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 2, "decode_steps": 2}, hits=28,

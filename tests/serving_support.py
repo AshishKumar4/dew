@@ -21,13 +21,14 @@ from dew.inference.loading import place
 from dew.inference.serving import Server
 from dew.inference.serving_rows import PagedRows
 from dew.inference.tasks import RunProcessor, TextGeneration
+from dew.interop.decoder_parts import decoder_axes
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation as kernels
 from dew.nn.kv_cache import KVCache
-from dew.nn.sharding import boxed, drawn_axes
+from dew.nn.sharding import boxed
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import Sampling, Speculative
 from dew.training import Layout, MeshSpec
@@ -179,7 +180,7 @@ two groups of rows' two devices, or a prompt's positions."""
 
 def placed(task: TextGeneration, mesh) -> TextGeneration:
     """`task` over its weights placed on `mesh`, every leaf split that its axes let."""
-    with boxed(drawn_axes(task.model.init, np.ones((1, 4), np.int32))):
+    with boxed(decoder_axes(task.model)):
         return task.bind(place(task.variables, mesh, Layout(min_shard=1, tolerance=1.0)))
 
 
@@ -241,7 +242,7 @@ def assert_flows(flow: Flow) -> Server:
     tokens it kept and of what the calls in flight and next write (row 19309); no piece of a prompt that
     shares no page is wider than the server's `chunk` (row 19438); and every row's slot comes back. The
     server, for what else a test asks of it."""
-    from process_support import compiled_while
+    from process_support import compiled_on_this_thread, compiled_while
 
     with kernels_of(flow.target), kernels.chosen(**flow.chosen):
         server, tickets, shared = flow.opened(), [], []
@@ -250,12 +251,17 @@ def assert_flows(flow: Flow) -> Server:
         with compiled_while(Server, "step") as compiled:
             for at, requests in enumerate(flow.rounds):
                 tickets += submitted(server, requests, first=len(tickets))
-                for _ in range(0 if at else flow.idle):
-                    server.step()
-                    assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
-                if not at and flow.idle:
-                    server.step()
+                if flow.idle and not at:
+                    with compiled_on_this_thread() as met:
+                        for step in range(flow.idle):
+                            server.step()
+                            assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
+                            if step == 0:
+                                met.clear()
+                        server.step()
                     assert server.steps == server.decode_steps
+                    # A server's first step compiles what every piece of its first prompt runs.
+                    assert not met, met
                 # A step that runs draws a token at least, some again after a preemption.
                 drawn = sum(budget for each in flow.rounds[:at + 1] for _, budget in each)
                 while server.busy:
@@ -263,9 +269,7 @@ def assert_flows(flow: Flow) -> Server:
                     assert_holds_what_it_writes(server)
                     assert server.steps <= 4 * server.decode_steps * drawn, "a request never ends"
                 shared.append(server.prefix_hits)
-        # A row stopped before its budget's end stops by a few operations of their own.
-        steps = [name for name in compiled if not flow.preempts or "step" in name]
-        assert not flow.prepared or not steps, steps
+        assert not flow.prepared or not compiled, compiled
     if flow.hits is not None:
         assert (shared[-1] if isinstance(flow.hits, int) else tuple(shared)) == flow.hits, shared
     assert bool(server.preempted) == flow.preempts, server.preempted

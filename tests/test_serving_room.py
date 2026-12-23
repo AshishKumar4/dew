@@ -210,7 +210,7 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
             server.step()
             server.step()
             if server.programs.ahead is not None:
-                server.programs.ahead[1].join()
+                server.programs.ahead[1].exception()
             server.run()
             grown.append(pool.count)
             drew.append([np.asarray(ticket.result().raw_log_probs) for ticket in tickets])
@@ -237,38 +237,51 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     assert server.prefix_hits
 
 
-def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles(crossover):
-    """`Server.release` frees the server's copy of its weights with the pool's next size still compiling
-    behind its steps, a compile that takes their shapes alone; and the server, handed weights again, serves
-    on."""
+def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compiles(crossover):
+    """A server whose pool's next size still compiles behind its steps, that size's steps lowered and none
+    done: rows withdrawn stop at the next step, which waits for no step's compile, though the program that
+    stops them is the larger pool's too; `Server.release` frees the server's copy of its weights, a compile
+    taking their shapes alone; and the server, handed weights again, serves on."""
     import gc
     import threading
     import weakref
 
     compiling, released = threading.Event(), threading.Event()
     lone, server, requests = long_rows(2, crossover)
-    made = server.programs.made
 
-    def paused(model, shapes, weights):
-        """The programs over a larger pool, whose compile, holding what it was given, waits for a release."""
-        if threading.current_thread().name == "serving-pool-ahead":
+    def held(event: str, seconds: float, **named: object) -> None:
+        """Keeps the thread that compiled a step of the larger pool until the release."""
+        if (event == "/jax/core/compile/backend_compile_duration" and "_stepped" in str(named.get("fun_name"))
+                and server.programs.ahead is not None
+                and threading.current_thread().name.startswith("dew-compile")):
             compiling.set()
             released.wait()
-        return made(model, shapes, weights)
 
-    server.programs.made = paused
     server.variables = jax.tree.map(jnp.copy, server.variables)
-    held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
-    server.programs.compile_ahead(2 * paged_rows(server).pages[0].count)
-    assert server.programs.ahead is not None and compiling.wait(60)
-    _, behind, _ = server.programs.ahead
-    (ticket,) = served(server, [(requests[0][0][:200], 4)])
-    ticket.result()
-    server.release()
-    gc.collect()
-    alive = [leaf().shape for leaf in held if leaf() is not None]
-    released.set()
-    behind.join()
+    weights = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.variables)]
+    jax.monitoring.register_event_duration_secs_listener(held)
+    # A step that waited for the compile held here ends once this lets it go, and is seen below.
+    overdue = threading.Timer(300, released.set)
+    overdue.start()
+    try:
+        tickets = submitted(server, requests)
+        while server.programs.ahead is None:
+            server.step()
+        _, larger = server.programs.ahead
+        assert compiling.wait(300)
+        for ticket in tickets:
+            server.cancel(ticket)
+        while server.busy:
+            server.step()
+        assert not released.is_set() and server.occupancy == 0
+        server.release()
+        gc.collect()
+        alive = [leaf().shape for leaf in weights if leaf() is not None]
+    finally:
+        overdue.cancel()
+        released.set()
+        jax.monitoring.unregister_event_duration_listener(held)
+    larger.result()
     assert not alive, alive
     server.reload(lone.variables)
     assert_drawn_alone(served(server, requests[:1]), lone, requests[:1])
@@ -291,7 +304,7 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     server.step()
     server.step()
     assert server.programs.ahead is not None
-    larger = server.programs.ahead[2].result()
+    larger = server.programs.ahead[1].result()
     # What the rows drew by, and what the request that waits comes to.
     assert {size.piece.width for size in larger.admits} == {128, 256}
     with compiled_on_this_thread() as compiled:
@@ -307,7 +320,7 @@ def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_wai
     lone, server, requests = long_rows(2, crossover)
     server.programs.compile_ahead(2 * begun)
     assert server.programs.ahead is not None
-    ahead = server.programs.ahead[2]
+    ahead = server.programs.ahead[1]
     server.prepare([len(prompt) for prompt, _ in requests])
     assert server.programs.ahead is None and server.programs.ready[2 * begun] is ahead.result()
     with compiled_while(Server, "step") as compiled:
@@ -331,7 +344,7 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had(crossov
         # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
         while server.programs.ahead is None:
             server.step()
-        server.programs.ahead[2].result()
+        server.programs.ahead[1].result()
         server.run()
         assert pool.count > opened
         with compiled_on_this_thread() as compiled:

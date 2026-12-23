@@ -395,8 +395,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         if behind is None:
             return
         thread, settled_by = behind
+        failure = settled_by.exception()
         thread.join()
-        if raising and (failure := settled_by.exception()) is not None:
+        if raising and failure is not None:
             raise failure
 
     def _selected(self, requests: Iterable[_Request[Row, Payload, Output, Answer]],
