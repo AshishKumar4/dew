@@ -347,15 +347,16 @@ def assert_rebuilds_without_weights(run, size: int, variables, batch, scored: fl
     """`run` (`pipeline_run`) rebuilds over `variables` from its pipeline's metadata alone, a copy with every
     weight file deleted: the rebuilt objective scores `batch` at `scored`, exactly; and the pipeline bound to
     them over that copy, which has no weight headers to export through, refuses its save, nothing written."""
-    from dew.interop.pretrained import load_diffusion_source
+    from dew.interop.pretrained import PretrainedPipeline, load_diffusion_source
 
     metadata, refused = directory / "metadata", directory / "refused"
     shutil.copytree(run.pretrained, metadata, ignore=shutil.ignore_patterns("*.safetensors"))
     rebuilt = dataclasses.replace(run, pretrained=str(metadata)).build(variables=variables)
     assert value(rebuilt, variables, batch) == scored
+    pipeline = load_diffusion_source(str(metadata), dtype="float32", size=(size, size), variables=variables)
+    assert isinstance(pipeline, PretrainedPipeline)
     with pytest.raises(ValueError):
-        load_diffusion_source(str(metadata), dtype="float32", size=(size, size),
-                              variables=variables).save(refused)
+        pipeline.save(refused)
     assert not refused.exists()
 
 
