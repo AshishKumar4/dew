@@ -187,8 +187,7 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
         g0 = composites.gemm(ai, bi)
         gg = composites.grouped_gmm(ai, wg, off)
         gt = composites.grouped_tgmm(atg, ai, off)
-        mv_p = composites.splitk_gemv(xmv, wg, rts, routed=True, requested_splits=2)
-        mv_o = composites.splitk_gemv_merge(mv_p, output_dtype=jnp.bfloat16, routed=True)
+        mv_o = composites.splitk_gemv(xmv, wg, rts, routed=True)
         m_t, l_t, t_t, r_t = composites.linear_ce(ai, wce, tg, requested_tile_n=32)
         loss, pk, ms, rs = composites.linear_ce_merge(m_t, l_t, t_t, r_t, tg, vocab_size=48)
         return g0, gg, gt, mv_o, loss, pk, ms, rs, m_t
@@ -197,7 +196,7 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
         run_gemm, a, b, w_g, offsets, routes, x_mv, w_ce, targets, a_tg,
         expected_names={
             "gemm", "grouped_gmm", "grouped_tgmm",
-            "splitk_gemv", "splitk_gemv_merge", "linear_ce", "linear_ce_merge",
+            "splitk_gemv", "linear_ce", "linear_ce_merge",
         })
     assert all(jnp.all(jnp.isfinite(o)) for o in gemm_outs)
     assert gemm_outs[8].shape == (2, 16)
