@@ -182,7 +182,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "router": {
         "generation": ("sm90", "sm80"),
-        "experts": ("60", "128", "512"),
+        "experts": ("60", "128", "512", "8192"),
         "top_k": ("2", "8"),
         "weights": ("normalized", "scored"),
     },

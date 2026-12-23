@@ -143,6 +143,9 @@ CASES = (
     ('sm90', '128', '8', 'normalized'),
     ('sm90', '512', '2', 'scored'),
     ('sm80', '512', '8', 'normalized'),
+    # 8192 experts, a width only Rime's router launch takes (row 19671).
+    ('sm90', '8192', '8', 'normalized'),
+    ('sm80', '8192', '2', 'scored'),
 ) if composites.rime_composites_supported() else ()
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
 (`kernel_matrix.covering("router")`, regenerated where the axes or the selector's support change)."""
@@ -163,12 +166,15 @@ def on_par(case: tuple[str, ...]) -> None:
     """`case`'s router over a decode step's tokens on the kernel, on par with XLA's router (check 1, the
     router in float64 the truth): the gates its tokens' experts take, every expert's score, the gradients
     of its kernel and its input, and a second order of the kernel's; its routes, read from one draw's trace,
-    the kernel's at the router."""
+    the kernel's at the router, and its step lowered to Rime's router launch."""
+    from dew.nn.kernels.lowered import kernel_calls
+
     named = dict(zip(AXES["router"], case, strict=True))
     draw = _drawn(named)
     with generation.routes() as found:
-        jax.eval_shape(_step(named, KERNEL), *draw(0))
+        lowered = jax.jit(_step(named, KERNEL)).lower(*draw(0))
     assert {route.kernel for route in found if route.choice == ROUTER.choice} == {KERNEL}, found
     label = "-".join(case)
+    assert "router" in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}, label
     assert_as_exact(_step(named, KERNEL), _step(named, "xla"), draw, label,
                     seeds=SEEDS.get(label, FEWEST_SEEDS))
