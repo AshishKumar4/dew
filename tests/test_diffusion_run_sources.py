@@ -123,7 +123,7 @@ def value(objective, params, batch) -> float:
 
 
 @attending("xla")
-@pytest.mark.parametrize("family", ["flux", "qwen_image"])
+@pytest.mark.parametrize("family", ["sd3", "qwen_image"])
 def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         family, pipelines, tmp_path):
     """The run trains the pipeline's own transformer under its own text
