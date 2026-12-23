@@ -2,7 +2,7 @@
 
 References run Diffusers 0.34.0 / Transformers 4.49.0 in isolation. Tests here
 run Dew-native models, preprocessing, Process and solvers on the current stack.
-Each worker process releases its JAX executable caches after the comparison.
+Each family's worker process releases its JAX executable caches after its comparisons.
 """
 import functools
 import json
@@ -17,7 +17,7 @@ from interop_support import extract_fixture
 from model_support import attending
 
 from dew import registry
-from tools.diffusers_scheduler_pipeline_reference import SCHEDULERS, scheduler as grid_scheduler
+from tools.diffusers_scheduler_pipeline_reference import scheduler as grid_scheduler
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,10 +28,13 @@ def saved_pipelines(tmp_path_factory):
                            tmp_path_factory.mktemp("saved-diffusion"))
 
 
-def run_check(*arguments, failing: bool = False) -> str:
-    """The checker's output; it must exit 0, or, where `failing` admits a reported failure, 1."""
+def run_checks(*checks: tuple[object, ...]) -> None:
+    """Every check of `checks`, each a command line of the checker's, in one process, which starts and
+    compiles what they share once: one off its source is reported by name and leaves the rest to run."""
+    words = [str(word) for index, check in enumerate(checks)
+             for word in (*(("--then",) * bool(index)), *check)]
     result = subprocess.run(
-        [sys.executable, str(ROOT / "tools/check_native_diffusion.py"), *map(str, arguments)],
+        [sys.executable, str(ROOT / "tools/check_native_diffusion.py"), *words],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -44,34 +47,26 @@ def run_check(*arguments, failing: bool = False) -> str:
             "OPENBLAS_NUM_THREADS": "1",
         },
     )
-    assert result.returncode in ((0, 1) if failing else (0,)), result.stdout + result.stderr
-    return result.stdout
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
-STREAMED = ("sd", "xl", "safety")
-"""The flows that also load their pipeline streamed onto a mesh a leaf at a time
-(tests/test_pipeline_streaming.py) and hold it to the source beside the whole load."""
+PIPELINES = {"sd": (("sd", "--streamed"), ("sd", "--grids")),
+             "xl": (("xl", "--streamed"), ("xl", "--case", "negative-policy")),
+             "safety": (("safety", "--streamed"),),
+             "sd-image": (("img2img",), ("inpaint",)),
+             "xl-image": (("xl-img2img",), ("xl-inpaint",)),
+             "refiner": (("refiner",),)}
+"""Each family's checks, one process over its pipelines: each pipeline's walk, update, reload and export,
+three of them loaded whole and streamed onto a mesh a leaf at a time (tests/test_pipeline_streaming.py);
+every source scheduler's own grid walked by the SD pipeline; and SDXL's policy for a negative prompt left
+out."""
 
 
-BUNDLE_CHECKS = [*((task, None) for task in ("sd", "xl", "img2img", "inpaint", "xl-img2img", "xl-inpaint",
-                                               "refiner")),
-                 ("safety", "walk"), ("safety", "update")]
-"""Each pipeline's check: both parts in one process over one load of each pipeline (None), but the safety
-pipeline's, whose parts together run past a group's 120 s, each part in its own. Measured on armada's large
-class (AMD EPYC, 8 CPUs), a task a pipeline, each running `.venv-3.12/bin/python -m pytest -q -p
-no:cacheprovider --durations=3` over the pipeline's nodes (both parts' at main 45131ca01, job
-20261120222129-ec6842f5; the one at 3e8cf35cb, job 20261120221427-f93ad5d3) and summing their call
-seconds: 852 s to 748 s over the eight, safety 137 s apart and 131 s together."""
-
-
-@pytest.mark.parametrize(("task", "part"), BUNDLE_CHECKS,
-                         ids=[task if part is None else f"{task}-{part}" for task, part in BUNDLE_CHECKS])
-def test_native_bundle_trajectory_update_and_source_roundtrip(saved_pipelines, task, part):
-    """A saved pipeline's walk held to the source's, and its update, reload and export
-    (tools/check_native_diffusion.py's `check_pipeline`): both in one process over one load of each
-    pipeline, or the `part` named (`BUNDLE_CHECKS`)."""
-    run_check(saved_pipelines / task, *(["--part", part] if part else []),
-              *(["--streamed"] if task in STREAMED else []))
+@pytest.mark.parametrize("family", list(PIPELINES))
+def test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source(saved_pipelines, family):
+    """Each saved pipeline's walk held to its source's, and its update, reload and export
+    (tools/check_native_diffusion.py's `check_pipeline`), beside its family's own checks (`PIPELINES`)."""
+    run_checks(*((saved_pipelines / name, *flags) for name, *flags in PIPELINES[family]))
 
 
 EVALUATION_SEEDS = 8
@@ -79,28 +74,11 @@ EVALUATION_SEEDS = 8
 armada."""
 
 
-@pytest.fixture(scope="module")
-def walked_grids(saved_pipelines) -> dict:
-    """Every source grid walked by the saved SD pipeline, loaded once in one process, each case's
-    errors and, where it is off the source, its failure (`check_grids`)."""
-    printed = run_check(saved_pipelines / "sd", "--grids", failing=True)
-    return json.loads(printed.strip().splitlines()[-1])["grids"]
-
-
-@pytest.mark.shared_setup("walked_grids")
-@pytest.mark.parametrize("solver", sorted(SCHEDULERS))
-def test_native_solver_consumes_the_complete_source_grid(walked_grids, solver):
-    assert "failed" not in walked_grids[solver], walked_grids[solver]["failed"]
-
-
-def test_checkpoint_policy_controls_omitted_negative_conditioning(saved_pipelines):
-    run_check(saved_pipelines / "xl", "--case", "negative-policy")
-
-
-@pytest.mark.parametrize("case", ["sd1", "sd2", "sdxl-inpaint", "refiner"])
-def test_multilevel_unet_geometry_and_input_gradient(tmp_path, case):
+def test_multilevel_unet_geometry_and_input_gradient(tmp_path):
+    """SD 1's, SD 2's, SDXL inpainting's and the refiner's UNet geometries, each one's prediction and its
+    inputs' gradients on par with Diffusers' own (`check_model`)."""
     extract_fixture(ROOT / "tests/fixtures/native_unet_geometry.tar.xz", tmp_path)
-    run_check(tmp_path / case, "--model")
+    run_checks(*((tmp_path / case, "--model") for case in ("sd1", "sd2", "sdxl-inpaint", "refiner")))
 
 
 @attending("xla")
