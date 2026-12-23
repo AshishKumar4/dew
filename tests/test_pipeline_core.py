@@ -275,8 +275,8 @@ def test_dependency_change_preserves_global_resume_only_when_derived_order_match
 
 
 def conditioned(facts):
-    """The step depending on an encoder (`conditioned_step.Conditioned`), configured from a store's facts."""
-    from conditioned_step import Conditioned
+    """The step depending on an encoder (`saved_steps.Conditioned`), configured from a store's facts."""
+    from saved_steps import Conditioned
 
     del facts
     return Conditioned()

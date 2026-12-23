@@ -1,19 +1,11 @@
 """The chains whose positions a main saved (`tools/positions_saved_by_main.py`, `tests/fixtures/positions`),
-each step declaring its identity or defined here, or in `conditioned_step` where a mix keeps its member by
-its code's file, so an edit elsewhere in the tests leaves the positions resumable: under the plan version
-before this Dew's, phases on their own streams, a bounded mixture laid out and shuffled, a shuffled chain
-through a configured step taken to a bound, streamed and read into memory, and a seeded mix of two named
-corpora; before the condition encoders moved to dew.interop (row 5996), phases and a mix whose steps depend
-on one (`Conditioned`); under plan 15, phases whose first runs a step with a field no repr shows (`Hidden`),
-which plan 16 on describes; and before an elastic ramped read moved its batches as they come, one whose
-shuffle moves them (`elastic_ramped_moved`)."""
-
-import dataclasses
+their steps declaring their identity or in `saved_steps`, so an edit elsewhere in the tests leaves the
+positions resumable: phases on their own streams; a bounded mixture laid out and shuffled; phases and a mix
+whose steps depend on a condition encoder (`Conditioned`); and an elastic ramped read whose shuffle moves its
+batches (`elastic_ramped_moved`)."""
 
 import numpy as np
-from conditioned_step import Conditioned
-from hidden_step import Hidden
-from test_chain_compile import Tokens
+from saved_steps import Conditioned, Tokens
 
 from dew.data import Memory, Phase, Steps, phases
 from dew.data.compile import compile
@@ -47,11 +39,6 @@ def step_phases(*steps):
     return compile(phases(Phase(first, Steps(3)), Phase(source(2))), read="indexed", loading=READ)
 
 
-def hidden_phases():
-    """`step_phases` with the first phase's rows through a step whose field no repr shows (`Hidden`)."""
-    return step_phases(Hidden())
-
-
 def bounded_mixture(layout: str):
     """Two corpora of documents mixed, laid out by `layout` (`strided` windows shuffled in a window, read
     streamed, or `held` packing shuffled whole, read into memory), read to two of each's examples."""
@@ -66,32 +53,10 @@ def bounded_mixture(layout: str):
     return compile(laid.read(read).batch(2), read=read, examples=2 * len(LENGTHS))
 
 
-@dataclasses.dataclass(frozen=True)
-class Scaled:
-    """A configured record step: each id times `factor`."""
-
-    factor: int
-
-    def __call__(self, row):
-        return {**row, "id": row["id"] * self.factor}
-
-
-def taken(count: int = 20, factor: int = 2, read: str = "streamed"):
-    """40 ids shuffled through a configured step (`Scaled`), taken to `count` records, in batches of two."""
-    rows = Memory({"id": np.arange(1, 41, dtype=np.int32)}, shard_rows=4)
-    chain = Pipeline(rows).shuffle(seed=3, window=8).map(Scaled(factor)).repeat().take(count).batch(2)
-    return compile(chain, read=read, loading=READ)
-
-
 def named(name: str, tag: int) -> Pipeline:
     """A corpus of 16 ids named `name`, each the `tag`th corpus's, read on without end."""
     return Pipeline(Memory({"id": np.arange(tag * 100, tag * 100 + 16, dtype=np.int32)}, shard_rows=4),
                     name=name).repeat()
-
-
-def mixture():
-    """Two named corpora mixed by a seed, streamed."""
-    return compile(mix([named("a", 1), named("b", 2)], seed=4).batch(2), read="streamed", loading=READ)
 
 
 def conditioned_phases():
@@ -100,8 +65,8 @@ def conditioned_phases():
 
 
 def conditioned_mixture():
-    """`mixture` with the first corpus's rows through a step that depends on an encoder: a member of a
-    streamed mix, kept by its digest."""
+    """Two named corpora mixed by a seed, streamed, the first's rows through a step that depends on an
+    encoder: a member of a streamed mix, kept by its digest."""
     return compile(mix([named("a", 1).map(Conditioned()), named("b", 2)], seed=4).batch(2), read="streamed",
                    loading=READ)
 
@@ -129,8 +94,7 @@ def elastic_ramped_moved():
 
 SAVED = {"step_phases": (step_phases, 2), "step_phases_later": (step_phases, 5),
          "bounded_mixture_strided": (lambda: bounded_mixture("strided"), 2),
-         "bounded_mixture_held": (lambda: bounded_mixture("held"), 3), "taken": (taken, 3),
-         "taken_in_memory": (lambda: taken(read="memory"), 3), "mixture": (mixture, 3),
+         "bounded_mixture_held": (lambda: bounded_mixture("held"), 3),
          "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3),
-         "hidden_phases": (hidden_phases, 5), "elastic_ramped_moved": (elastic_ramped_moved, 3)}
+         "elastic_ramped_moved": (elastic_ramped_moved, 3)}
 """Each saved position's loader and the steps read before it was saved."""

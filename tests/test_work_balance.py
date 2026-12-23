@@ -611,16 +611,6 @@ def _check_streamed_phased_legacy_dealing() -> None:
         sbad.set_state(json.dumps(tampered_env).encode())
     assert "phases" in ref_p.value.differs, ref_p.value.differs
 
-    # Earlier plan version (`PLAN_VERSIONS[-2]`) mismatched completed phase must raise `PlanChanged`, not
-    # `TypeError` when `Plan.under` invokes the zero-argument `rebuilt` callback on the legacy candidate.
-    from dew.data.plan import PLAN_VERSIONS
-
-    old_bytes = _position.replanned(
-        json.dumps(tampered_env).encode(), lambda plan: {**plan, "version": PLAN_VERSIONS[-2]})
-    with contextlib.closing(sdata.train(DataPartition())) as sold, pytest.raises(PlanChanged) as ref_old:
-        sold.set_state(old_bytes)
-    assert "phases" in ref_old.value.differs, ref_old.value.differs
-
 
 LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_legacy_split.json").read_text())
 """What a balance dealing a step's rows among 2 microbatches (`WorkBalance(split=2, steps=3)`) gave at the

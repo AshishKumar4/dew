@@ -200,7 +200,7 @@ def plan_dealing(plan: Mapping[str, object]) -> str:
 
 
 def matched_dealings(saved: bytes, phase: int,
-                     read_alike: Callable[[list[str], int, int | None, int | None], Mapping[int, str] | None]
+                     read_alike: Callable[[list[str], int, int | None], Mapping[int, str] | None]
                      ) -> dict[int, str]:
     """The dealings of the phases before `phase` a step-phases position `saved` completed, matched by their
     identities there (`read_alike`, `StepPhases._read_alike`); none where they read otherwise (row 19276)."""
@@ -208,13 +208,12 @@ def matched_dealings(saved: bytes, phase: int,
 
     from dew import _position
     from dew._records import record
-    from dew.data.plan import saved_identity, saved_version
+    from dew.data.plan import saved_identity
 
     place = _position.phased(record(record(json.loads(saved), "saved phases' position").get(
         _position.STEP_PHASES), "saved phases' position"))
-    own = None if place.position is None else _position.saved_plan(place.position)
     matched = read_alike([saved_identity(held) for held in place.identities], min(phase, place.phase),
-                         None if own is None else saved_version(own), place.shares)
+                         place.shares)
     return {} if matched is None else dict(matched)
 
 
@@ -236,13 +235,12 @@ def saved_phase_dealings(
 
 
 def match_completed_dealings(
-    saved: Sequence[str], phase: int, identity: Callable[[int, str], str],
-    version: int | None, shares: int | None,
+    saved: Sequence[str], phase: int, identity: Callable[[int, str], str], shares: int | None,
 ) -> dict[int, str] | None:
-    """Match saved completed-phase identities (`saved[:phase]`) under one `(version, unstated, published)`
-    form, admitting historical `WorkBalance.LEGACY_DEALING` per phase and returning each completed phase's
-    matched dealing rule, or None on mismatch (row 19267)."""
-    from dew.data.plan import PLAN_VERSIONS, PUBLISHED_FORMS, described_under, shares_unstated
+    """Match saved completed-phase identities (`saved[:phase]`) under one `(unstated, published)` form,
+    admitting historical `WorkBalance.LEGACY_DEALING` per phase and returning each completed phase's matched
+    dealing rule, or None on mismatch (row 19267)."""
+    from dew.data.plan import PUBLISHED_FORMS, shares_unstated
 
     if len(saved) < phase:
         return None
@@ -264,9 +262,8 @@ def match_completed_dealings(
                         return resolved
         return None
 
-    with described_under(PLAN_VERSIONS[-1] if version is None else version):
-        matched = match_form(None)
-        return matched if matched is not None or shares is None else match_form(shares)
+    matched = match_form(None)
+    return matched if matched is not None or shares is None else match_form(shares)
 
 
 def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
