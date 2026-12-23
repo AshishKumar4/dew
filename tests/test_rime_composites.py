@@ -859,8 +859,9 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
             ).trace(state_only).lower(lowering_platforms=("cuda",))
             fold_calls = kernel_calls(lowered_fold)
             fold_names = {call.name for call in fold_calls}
-            assert "recurrence_steps_state" in fold_names, fold_calls
-            assert "recurrence_step" not in fold_names, fold_calls
+            # A fold writes the last state alone and no output, in Rime's staged step (rows 19786, 19792).
+            assert "recurrence_step_staged" in fold_names, fold_calls
+            assert not [call for call in fold_calls if call.kind == "mosaic_gpu"], fold_calls
             fold_out_leaves = jax.tree.leaves(lowered_fold.out_info)
             assert len(fold_out_leaves) == 1 and fold_out_leaves[0].shape == fold_h.shape, fold_out_leaves
 
@@ -1355,15 +1356,15 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
 
 @NATIVE_RIME
 @COMPILES_ON_CPU
-def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
+def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_and_a_fold():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
     `rime.recurrence_step_staged` launch of that token, its gates, conv, update and gated norm in it, as a
     staged call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to
     Rime's native kernel, unspilled, and to no other GPU launch: its gates formed from their pre-activations
-    in it (row 19765: formed before it, they took launches of their own); a staged call keeping its last
-    state alone (a verify's and a commit's, `last`) steps its tokens in the template's one launch
-    (`recurrence_steps`), as Rime's staged step writes the state after each token where that call writes it
-    once (row 19341)."""
+    in it (row 19765: formed before it, they took launches of their own). A staged call keeping its last
+    state alone (a verify's, `last`) steps its tokens in Rime's launch too, its state and history written
+    once (`last_only`), and a commit's fold of them writes no output (`has_output`), each to no other GPU
+    launch (rows 19786, 19792)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence
@@ -1398,11 +1399,16 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
         assert native and all(each.spills == 0 for each in native), native
         assert len(launched := launches(compiled)) == 1, launched
 
-    kept = kernel_calls(lowered_for(lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True),
-                                    (call,), "sm103"))
-    assert not staged(kept), kept
-    templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
-    assert "recurrence_steps" in templated, kept
+    for outputs in (True, False):
+        def kept(o, outputs=outputs):
+            return recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True, outputs=outputs)
+
+        lowered = lowered_for(kept, (call,), "sm103")
+        calls = kernel_calls(lowered)
+        ((reads, writes),) = staged(calls)
+        assert token.state.shape in {shape for shape, _ in writes}, writes
+        assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
+        assert len(launched := launches(lowered.compile())) == 1, launched
 
     # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
     # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the

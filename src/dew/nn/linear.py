@@ -1420,12 +1420,12 @@ class DecodeCase:
 
 
 def _rime_decode_plan(case: DecodeCase, sm: str) -> bool:
-    """Whether Rime steps a decode token of `case` alone between its caller's conv and norm on `sm`: the
-    staged step of that one token where it plans one (`recurrence.rime_token_plan`), else
-    `rime.recurrence_step` (`recurrence._launched`'s order)."""
-    return case.tokens == 1 and (
-        recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype)
-        or recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm))
+    """Whether Rime steps the decode tokens of `case` between its caller's conv and norm on `sm`: the staged
+    step of its call's tokens where it plans one (`recurrence.rime_token_plan`, a verify's last state kept),
+    else `rime.recurrence_step` of a call's one token (`recurrence._launched`'s order)."""
+    return (recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype, tokens=case.tokens)
+            or (case.tokens == 1
+                and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm)))
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:

@@ -284,6 +284,8 @@ class StagedStepAttrs(TypedDict, closed=True):
     readout: str
     has_own: bool
     has_write_gate: bool
+    last_only: bool
+    has_output: bool
     gate_activation: str
     norm_rounded: bool
     gates: str
@@ -302,7 +304,9 @@ class StagedStep:
     it from their pre-activations (in `gate_dtype`) by the gate law (`recurrence.gate_law`: its `gate_bound`,
     the step's `gate_limit_lo` and `gate_limit_hi`, each where that end is closed, and `write_step`, the step
     its write gate); 'rated', a head's rate times the write gate. Its readout, own write's weight, write gate
-    without the delta rule and gated norm's activation and rounding are the hooks'."""
+    without the delta rule and gated norm's activation and rounding are the hooks'; `last_only` writes the
+    state and history once, after the last token (a verify's and a commit's), and without `has_output` it
+    writes no output (a fold's)."""
 
     io_dtype: str
     state_dtype: str
@@ -330,6 +334,8 @@ class StagedStep:
     readout: str = "after"
     has_own: bool = False
     has_write_gate: bool = False
+    last_only: bool = False
+    has_output: bool = True
     gate_activation: str = "silu"
     norm_rounded: bool = False
     gates: str = "given"
@@ -351,6 +357,7 @@ class StagedStep:
             "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
             "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate,
             "readout": self.readout, "has_own": self.has_own, "has_write_gate": self.has_write_gate,
+            "last_only": self.last_only, "has_output": self.has_output,
             "gate_activation": self.gate_activation, "norm_rounded": self.norm_rounded,
             "gates": self.gates, "write_step": self.write_step}
         for name in ("gate_bound", "gate_limit_lo", "gate_limit_hi"):
