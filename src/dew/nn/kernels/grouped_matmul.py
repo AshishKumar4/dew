@@ -508,9 +508,9 @@ def _rime_product(case: GroupedCase) -> bool:
     judge: Rime zero-fills the rows past its groups. A grouped kernel gradient is `rime.grouped_tgmm`'s, its
     rows' groups summed apart."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
-    if (not case.placed or not case.whole or case.product.refusal is not None or case.paired or case.gathered
-            or case.scattered or case.kind.fp8 or case.kind.promoted or targets.tpu(case.call.target)
-            or (gradient and case.kind.dense)):
+    if (not case.placed or not case.whole or case.product.refusal is not None or case.paired
+            or case.kind.fp8 or case.kind.promoted or targets.tpu(case.call.target)
+            or (gradient and case.kind.dense) or (gradient and (case.gathered or case.scattered))):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
     if binding is not None and binding[0].pinned(binding[1]) is not None:
@@ -518,9 +518,15 @@ def _rime_product(case: GroupedCase) -> bool:
     args, options = case.stated
     hooks = options['hooks']
     plain = hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes and not any(args[3])
-    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`), a product's its
-    # side matrices beside (`gmm_call`).
-    return plain and (len(args) == 4 if gradient else len(args) == 5 and not any(args[4]))
+    # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's its
+    # side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has them, and
+    # no pair, joined rows, matrices beside or chained products (`gmm_call`).
+    if gradient:
+        return plain and len(args) == 4
+    optional = args[5:]
+    banked = len(optional) > 1 and optional[1] is not None
+    return (plain and not any(args[4]) and len(optional) <= 4 and (not optional or optional[0] is None)
+            and not (case.kind.dense and (banked or case.gathered or case.scattered)))
 
 
 def _rime_plan(case: GroupedCase) -> Callable | None:
@@ -542,8 +548,10 @@ def _rime_plan(case: GroupedCase) -> Callable | None:
 def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     """`plan`'s launch at `case`'s operands, ready to call: its matrix where it lies (`[N, K]` read transposed,
     `trans_rhs`, else `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running offsets, on the
-    device (`[G, N, K]` or `[G, K, N]` matrices), a kernel gradient's each group's rows of `tokens` transposed
-    times its rows of the cotangent (`[G, K, N]`), every other's at its one matrix."""
+    device (`[G, N, K]` or `[G, K, N]` matrices, or a bank's from its `first`), its rows gathered where the call
+    reads them (`gather_mode`) and scattered where it lands them (`scatter`); a kernel gradient's each group's
+    rows of `tokens` transposed times its rows of the cotangent (`[G, K, N]`); every other's at its one
+    matrix."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
@@ -555,8 +563,12 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> Callable:
     offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(args[2], jnp.int32))])
     if plan is _rime_composites.grouped_tgmm:
         return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype)
-    b_layout = 'nk' if options['trans_rhs'] else 'kn'
-    return functools.partial(plan, tokens, other, offsets, output_dtype=out_dtype, b_layout=b_layout)
+    first, gather, scatter = (*args[6:9], None, None, None)[:3]
+    gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
+    return functools.partial(
+        plan, tokens, other, offsets, *gathered, output_dtype=out_dtype,
+        b_layout='nk' if options['trans_rhs'] else 'kn', gather_mode='gathered_rows' if gathered else 'none',
+        first=first, scatter=scatter)
 
 
 def _rime_direction(case: GroupedCase) -> bool:
