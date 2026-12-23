@@ -72,7 +72,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
-from dew.nn.sharding import explicit_spec, holds_sum, spec_partitions, summed_to
+from dew.nn.sharding import explicit_spec, holds_sum, resharded_as, spec_partitions, summed_to
 
 __all__ = [
     "EXACT_FLOAT32",
@@ -984,25 +984,40 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     placed = explicit_placement(jax.typeof(rhs))
     landed = None if placed is None else jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
         *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid)))
-    # The mesh axes an Explicit placement splits the positions over, in the mesh's order.
+    # The mesh axes an Explicit placement splits the positions over, in the mesh's order, and the batches' and
+    # positions' placement the output's cotangent is read at: the input's.
     split = explicit_placement(jax.typeof(lhs))
-    mesh, across = None, ()
+    mesh, across, read = None, (), ()
     if split is not None:
         entries = spec_partitions(split.spec, lhs.ndim)
         over = {name for position in positions for name in mesh_axes(entries[position])}
         mesh, across = split.mesh, tuple(axis for axis in split.mesh.axis_names if axis in over)
+        read = tuple(entries[axis] for axis in (*lhs_batch, *positions))
+
+    def aligned(cotangent: jax.Array) -> jax.Array:
+        """The output's cotangent placed as the input places its batches and positions, its columns on the
+        axes those leave it: a stated output's otherwise (`out_sharding`, row 19758: a replicated one beside
+        positions an Explicit axis splits), which the contraction over the positions could not read."""
+        given = explicit_placement(jax.typeof(cotangent))
+        if given is None:
+            return cotangent
+        taken = {name for entry in read for name in mesh_axes(entry)}
+        left = kept_axes(given.spec, lambda name: name not in taken)
+        columns = spec_partitions(left, cotangent.ndim)[len(read):]
+        return resharded_as(given.spec.update(partitions=(*read, *columns)), cotangent)
 
     def kernel_cotangent(lhs: jax.Array, rhs: jax.Array, cotangent: jax.Array) -> jax.Array:
         def local(cotangent, lhs, out_sharding):
             return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=stated,
                                         preferred_element_type=result_dtype, out_sharding=out_sharding)
 
-        if mesh is None or not across:
-            part = local(cotangent, lhs, landed)
-        else:
-            specs = tuple(kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)
-                          for x in (cotangent, lhs))
-            with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        with contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            cotangent = aligned(cotangent)
+            if mesh is None or not across:
+                part = local(cotangent, lhs, landed)
+            else:
+                specs = tuple(kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)
+                              for x in (cotangent, lhs))
                 part = jax.shard_map(lambda cotangent, lhs: jax.lax.psum(local(cotangent, lhs, None), across),
                                      mesh=mesh, in_specs=specs, out_specs=jax.sharding.PartitionSpec(),
                                      axis_names=frozenset(across), check_vma=False)(cotangent, lhs)
