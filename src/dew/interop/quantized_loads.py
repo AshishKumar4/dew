@@ -135,7 +135,7 @@ def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: So
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
-                  ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4]]:
+                  ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4], dict[str, unread.Compared]]:
     """`tensors` with each 4-bit weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken
     out of the source's decoding, and those weights by their source names as NVFP4 banks
     (`dew.nn.kernels.formats.NvFp4`, built on the host, exactly the values the source's codes state), each
@@ -146,24 +146,29 @@ def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuant
     MXFP4 weight, its experts' powers past one tensor scale's reach, a ModelOpt FP8 product) is decoded as
     the source states it, its values exactly, and named in the load's log with why, once a load.
     `quantization` is the source's (`source_quantization`), which `Pretrained.load` refuses a source of none
-    for."""
-    tensors, banks = dict(tensors), {}
-    for name in quantization.names(tensors):
-        packed = quantization.as_nvfp4(tensors, name)
-        if not isinstance(packed, str):
-            parts, shape = packed
-            # A load that reads no values holds the bank's shapes (`jax.eval_shape`), as it holds a weight's.
-            packing = (NvFp4.of if all(isinstance(part, np.ndarray) for part in parts)
-                       else lambda *parts: jax.eval_shape(NvFp4.of, *parts))
-            packed = packing(*parts), shape
+    for. Beside them, each packed weight as an alias check compares it before the unread leaf takes its
+    place (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never
+    decoded whole), or of a load reading no values its unread leaf."""
+    source, tensors, banks, compared = tensors, dict(tensors), {}, {}
+    for name in quantization.names(source):
+        packed = quantization.as_nvfp4(source, name)
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue
-        banks[name], shape = packed
+        parts, shape, rows = packed
+        placeholder = unread.Unread(shape, np.dtype(np.float32))
+        stored = tuple(source[part] for part in (name, *quantization.partners(name)) if part in source)
+        if all(isinstance(part, np.ndarray) for part in parts):
+            banks[name] = NvFp4.of(*parts)
+            compared[name] = unread.Sliced(shape, stored, rows)
+        else:
+            # A load that reads no values holds the bank's shapes (`jax.eval_shape`), as it holds a weight's.
+            banks[name] = jax.eval_shape(NvFp4.of, *parts)
+            compared[name] = placeholder
         for part in (name, *quantization.partners(name)):
             tensors.pop(part, None)
-        tensors[name] = unread.Unread(shape, np.dtype(np.float32))
-    return tensors, banks
+        tensors[name] = placeholder
+    return tensors, banks, compared
 
 
 def _kernel_of(layout: WeightLayout, bank: NvFp4) -> bool:

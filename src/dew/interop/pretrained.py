@@ -2252,10 +2252,12 @@ def _translated(config: Mapping[str, object],
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
+        packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
-        # alias's alike, before the banks take their places (`source_aliases`).
-        aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute))
-        tensors, banks = quantized_loads.packed_banks(tensors, codec)
+        # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
+        aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute),
+                                 packed=compared)
+        tensors = packing
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.

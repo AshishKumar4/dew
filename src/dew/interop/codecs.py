@@ -320,10 +320,15 @@ def quantize_mxfp4(weight: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
 
 
 
-NvFp4Parts = tuple[tuple[np.ndarray | jax.ShapeDtypeStruct, ...], tuple[int, ...]]
+type DecodedRows = Callable[[int, int], Stored]
+"""A weight's decoded rows `[start:stop]` along its first axis, as its format's `decode` gives them, read from
+its stored tensors' own rows: an expert's, or a matrix's output row's."""
+
+NvFp4Parts = tuple[tuple[np.ndarray | jax.ShapeDtypeStruct, ...], tuple[int, ...], DecodedRows]
 """A weight's NVFP4 parts as `dew.nn.kernels.formats.NvFp4.of` takes them (its codes `[..., in, out]`, its
-block scales `[..., in / 16, out]` and its tensor scale, one a matrix) and the shape the weight decodes to,
-which a load's layout binds (`SourceQuantization.as_nvfp4`)."""
+block scales `[..., in / 16, out]` and its tensor scale, one a matrix), the shape the weight decodes to,
+which a load's layout binds, and its decoded rows (`DecodedRows`, which an alias check reads a row at a
+time where the load reads values, `dew.interop.unread.Sliced`; `SourceQuantization.as_nvfp4`)."""
 
 @dataclass(frozen=True)
 class SourceQuantization:
@@ -362,7 +367,7 @@ class SourceQuantization:
     as_nvfp4: Callable[[Mapping[str, Stored], str], NvFp4Parts | str] = (
         lambda tensors, name: "its codec reads it as no NVFP4")
     """A weight's NVFP4 parts as `dew.nn.kernels.formats.NvFp4.of` packs them, read from its stored ones with
-    no value decoded, and the shape it decodes to (`NvFp4Parts`), which a load serves packed
+    no value decoded, the shape it decodes to and its decoded rows (`NvFp4Parts`), which a load serves packed
     (`Pretrained.load`'s `packed_weights`, `dew.interop.quantized_loads.packed_banks`, its one reader), of any
     depth (`NvFp4.of` holds one of no whole stages to the next in zeros); else why the weight stays dense,
     decoded as the format states it, read from its stored shape before any of its values. The one statement
@@ -502,7 +507,8 @@ def _mxfp4_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts | st
     powers = mxfp4_tensor_powers(blocks, scales)
     if powers is None:
         return "its experts' group powers span past one tensor scale's reach"
-    return mxfp4_as_nvfp4(blocks, scales, powers), (experts, groups * GROUP, outputs)
+    return (mxfp4_as_nvfp4(blocks, scales, powers), (experts, groups * GROUP, outputs),
+            lambda start, stop: dequantize_mxfp4(blocks[start:stop], scales[start:stop]))
 
 
 MXFP4 = SourceQuantization(
@@ -1869,14 +1875,20 @@ def _modelopt_as_nvfp4(tensors: Mapping[str, Stored], name: str, *, method: str 
     if packed.ndim != 2 or overall.size != 1:
         return "it is no matrix of one tensor scale"
     outputs, inputs = packed.shape[0], packed.shape[1] * 2
+    scale_name, overall_name = _modelopt_layer_parts(name, algo)[:2]
+
+    def rows(start: int, stop: int) -> Stored:
+        # Its output rows decoded as the whole is (`_modelopt_decode`), from its pairs' and scales' own rows.
+        return _modelopt_decode({name: packed[start:stop], scale_name: scale[start:stop],
+                                 overall_name: overall}, name, method=method, layers=layers)
     if not (unread.valued(packed) and unread.valued(scale) and unread.valued(overall)):
         return ((jax.ShapeDtypeStruct((inputs, outputs), np.uint8),
                  jax.ShapeDtypeStruct((inputs // 16, outputs), ml_dtypes.float8_e4m3fn),
-                 jax.ShapeDtypeStruct((), np.float32)), (outputs, inputs))
+                 jax.ShapeDtypeStruct((), np.float32)), (outputs, inputs), rows)
     nibbles = np.stack([packed & 15, packed >> 4], axis=-1).reshape(packed.shape[0], -1)
     nibbles = np.where(nibbles == 8, np.uint8(0), nibbles).astype(np.uint8)
     return ((np.ascontiguousarray(nibbles.T), np.ascontiguousarray(scale.astype(ml_dtypes.float8_e4m3fn).T),
-             overall.reshape(()).astype(np.float32)), (outputs, inputs))
+             overall.reshape(()).astype(np.float32)), (outputs, inputs), rows)
 
 
 def _modelopt_encode(name: str, weight: np.ndarray, *, grid: Mapping[str, Stored] | None,
@@ -2160,16 +2172,24 @@ def _inkling2_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts |
     if amax.size not in (1, experts) or denom.size not in (1, experts):
         raise ValueError(f"{name} NVFP4 outer scale expects 1 or {experts} entries, "
                          f"got amax {amax.shape} and denominator {denom.shape}")
+
+    def rows(start: int, stop: int) -> Stored:
+        # Its experts decoded as the whole is (`_decode_inkling2`), from their codes', scales' and factors'
+        # own rows, a factor one the bank's read whole by every expert.
+        own = {part: held if (held := tensors[name + part]).size == 1 else held[start:stop]
+               for part in ("_amax", "_outer_scale_denominator")}
+        return _decode_inkling2({name: stored[start:stop], name + "_scale": scales[start:stop],
+                                 **{name + part: held for part, held in own.items()}}, name)
     if not (unread.valued(codes) and unread.valued(scales) and unread.valued(amax) and unread.valued(denom)):
         return ((jax.ShapeDtypeStruct((experts, inputs, outputs), np.uint8),
                  jax.ShapeDtypeStruct((experts, inputs // 16, outputs), ml_dtypes.float8_e4m3fn),
-                 jax.ShapeDtypeStruct((experts,), np.float32)), (experts, outputs, inputs))
+                 jax.ShapeDtypeStruct((experts,), np.float32)), (experts, outputs, inputs), rows)
     factor = np.broadcast_to((np.asarray(amax, np.float32) / np.asarray(denom, np.float32)).reshape(-1),
                              (experts,)).copy()
     nibbles = np.stack([codes & 15, codes >> 4], axis=-1).reshape(experts, outputs, inputs)
     # Transposed views: the packing gathers the nibbles and lays the scales back out itself (`NvFp4.of`).
     return ((np.swapaxes(nibbles, -1, -2), np.swapaxes(np.asarray(scales, ml_dtypes.float8_e4m3fn), -1, -2),
-             factor), (experts, outputs, inputs))
+             factor), (experts, outputs, inputs), rows)
 
 
 def inkling2_experts(grid: Mapping[str, Stored] | None = None,
