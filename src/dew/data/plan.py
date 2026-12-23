@@ -1110,8 +1110,8 @@ def staged_by(rule: str | None) -> None:
     version: that Dew began a stage only at a phase of other batch or device steps (row 15638), so the run
     neither steps nor pools its updates here as it did."""
     if rule != STAGES:
-        raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only where "
-                                       "their batch or device steps changed, and this Dew begins one at "
+        raise PlanChanged(("stages",), "an earlier Dew staged this run's phases, beginning a stage only "
+                                       "where their batch or device steps changed, and this Dew begins one at "
                                        f"every phase: {_RESUMED}")
 
 
