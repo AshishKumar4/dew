@@ -2149,14 +2149,14 @@ def mode_overfull_straddled(args) -> dict:
     field sets its choice tried keeping in the host's memory, which the pool's one reading of the state's
     overflow decides (`Overfull`, agreed in `Layout.validate`)."""
     from model_support import memory_limited_to
-    from test_host_training import STREAMING_ADAM, assumed_on_cpu, streaming_data, streaming_decoder
+    from test_host_training import assumed_on_cpu, one_planned, streaming_data
 
     from dew.training.ahead import stand_in_gpus
 
     memory = memory_limited_to(2 * 2 ** 20) if args.process_id == 0 else 80 * 2 ** 30
     refused = None
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.local_devices(), memory):
-        trainer = streaming_decoder(optimizer=STREAMING_ADAM)
+        trainer = one_planned()
         try:
             trainer.fit(streaming_data(), steps=1, log_every=100)
         except Exception as error:  # The outcome each process reports, compared across them.
