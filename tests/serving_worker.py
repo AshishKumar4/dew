@@ -82,7 +82,7 @@ def mode_pooled_server(args) -> dict:
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
-    from test_serving import hybrid_task
+    from serving_support import hybrid_task
 
     from dew.inference import Engine
     from dew.inference.loading import place

@@ -10,8 +10,16 @@ them."""
 import jax
 import jax.numpy as jnp
 import pytest
-from serving_support import assert_same_generation, stacked_runs
-from test_serving import BUDGETS, DELTA_NET, PROMPTS, VOCAB, hybrid_model, hybrid_task
+from serving_support import (
+    BUDGETS,
+    DELTA_NET,
+    PROMPTS,
+    VOCAB,
+    assert_same_generation,
+    hybrid_model,
+    hybrid_task,
+    stacked_runs,
+)
 
 from dew.inference import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer

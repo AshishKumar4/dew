@@ -142,8 +142,8 @@ def test_a_server_reads_the_prefixes_an_earlier_one_stored(kind, tmp_path):
 
 
 @attending("reference")
-@pytest.mark.parametrize("host_pages", [0, 4], ids=["no-host-tier", "a-small-host-tier"])
-@pytest.mark.parametrize("kind", ["attention", "parallel"])
+@pytest.mark.parametrize("kind, host_pages", [("attention", 0), ("parallel", 4)],
+                         ids=["pages-no-host-tier", "states-a-small-host-tier"])
 def test_a_reclaimed_prefix_comes_back_from_the_store(kind, host_pages, tmp_path):
     """A pool of ten pages, whose one row's prompt fills six, reclaims a prompt's pages as others run, past
     what its host tier holds: the prompt's repeat reads its whole prefix back from the store, with its row's

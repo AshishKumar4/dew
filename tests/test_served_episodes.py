@@ -11,7 +11,7 @@ import pytest
 from flax import linen as nn
 from model_support import float64_twin
 from reference_error import as_given, assert_as_exact
-from test_serving import hybrid_model
+from serving_support import hybrid_model
 from upstream_support import digest
 
 from dew.inference.serving import Server

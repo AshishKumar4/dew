@@ -6,6 +6,7 @@ the same draft from a fresh prefill of each row's fed history: its emitted token
 block feeds first (`DecoderState.pending`)."""
 
 import dataclasses
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -17,8 +18,83 @@ from reference_error import as_given, assert_as_exact, widened
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sampling, Speculative, decoding, generate
 from dew.sampling.decoding import StepState
-from dew.sampling.strategies import block_step
-from dew.sampling.text import decode_ops, prefill_state
+from dew.sampling.strategies import block_step, drafting_state
+from dew.sampling.text import decode_ops, drafting_depths, prefill_state
+
+DSPARK = Path(__file__).parent / "fixtures" / "hf" / "deepseek-v4-dspark-tiny"
+
+
+def longrope_drafter():
+    """The tiny DeepSeek V4-Flash-0731 (`DSPARK`) with its DSpark block drafter over a trunk of plain
+    attention whose rotary switches tables past its sixth position (LongRoPE), the drafter's own sliding
+    V4 kind rotating under YaRN, which V4's attention takes where it refuses LongRoPE. Its trunk is the
+    three layers the drafter reads and one before them, where the checkpoint holds six: a rebuild
+    crosses every layer alike, and each fewer layer is less of the speculative program to compile
+    (ledger 4286)."""
+    from dew.interop import Pretrained
+    from dew.nn.backbones.layer_plan import LayerKind
+    from dew.nn.mixers.attention import AttentionMixer
+    from dew.nn.rope import LongRopeScaling, YarnScaling
+
+    model = Pretrained.load(DSPARK, weights=False, dtype="float32").model
+    drafter = model.dspark.layer_type
+    head = model.head_dim or model.emb_features // model.num_heads
+    pairs = int(head * (model.partial_rotary_factor or 1.0)) // 2
+    assert model.dspark is not None
+    layers = len(model.dspark.target_layers) + 1
+
+    def kept(indices: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        return None if indices is None else tuple(index for index in indices if index < layers)
+
+    mixture = model.mixture and dataclasses.replace(model.mixture, layers=kept(model.mixture.layers),
+                                                    hash_layers=kept(model.mixture.hash_layers))
+    return model.clone(
+        num_layers=layers, mixture=mixture,
+        dspark=dataclasses.replace(model.dspark, target_layers=tuple(range(1, layers))),
+        layer_types=("trunk",) * layers,
+        kinds={"trunk": LayerKind(mixer=AttentionMixer()),
+               drafter: dataclasses.replace(model.kinds[drafter], rope_scaling=YarnScaling(
+                   factor=4.0, original_max_position_embeddings=8))},
+        rope_scaling=LongRopeScaling(short_factor=(1.0,) * pairs,
+                                     long_factor=tuple(2.0 + pair for pair in range(pairs)),
+                                     original_max_position_embeddings=6))
+
+
+def opened(model, params, prompts, sampling: Sampling, budget: int, ops=None):
+    """A decode of `sampling` after `prompts`, each row to draw `budget` tokens, as its loop finds it: the
+    strategy, and what one takes, the prefill's state, the rows' step, `ops` (the model's own where None),
+    the chain and the rule that ends a row."""
+    transforms, finishing, plan = sampling.components()
+    if ops is None:
+        ops = decode_ops(model, params, 0, drafting_depths(model, plan))
+    state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+    rows, width = prompts.shape
+    step = StepState(tokens=jnp.pad(prompts, ((0, 0), (0, budget))),
+                     valid=jnp.pad(jnp.ones(prompts.shape, bool), ((0, 0), (0, budget))),
+                     step=jnp.zeros(rows, jnp.int32), active=real,
+                     keys=jax.random.split(jax.random.key(0), rows), prompt_width=width,
+                     budget=jnp.full(rows, budget, jnp.int32))
+    return plan, (drafting_state(state, plan), step, ops, decoding.chain(transforms),
+                  decoding.finish(finishing))
+
+
+def drawn(model, params, prompts, sampling: Sampling, budget: int, ops=None) -> jax.Array:
+    """The `budget` tokens a decode of `sampling` draws after each of `prompts`, traced (`opened`)."""
+    plan, given = opened(model, params, prompts, sampling, budget, ops)
+    return plan(*given, budget, 1).tokens
+
+
+def checked(program):
+    """`program` compiled, a call's device checks raised on the host, as a decode loop's caller runs it."""
+    compiled = jax.jit(checkify.checkify(program, errors=checkify.user_checks))
+
+    @as_given
+    def run(*inputs):
+        error, leaves = compiled(*inputs)
+        error.throw()
+        return leaves
+
+    return run
 
 
 def _draft(ops, state, first, fed):
@@ -62,39 +138,23 @@ def _arms(model, params, *, mask_on_host: bool):
     ops = decode_ops(model, params, 0, 0)
 
     def settled_draft(prompts, greedy, counts, fed):
-        rows, width = prompts.shape
-        block = greedy.shape[1] - 2
+        rows, block = prompts.shape[0], greedy.shape[1] - 2
         # The drafted candidates the walk's own, but where a row's count stops it: there a token the walk's
         # is not, which the target rejects, replacing it with its own.
         depth = jnp.arange(1, block)[None, :]
         walked = greedy[:, 1:block]
         proposals = jnp.where(depth == counts[:, None] - 1, jnp.where(walked == 0, 1, 0), walked)
-        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
-        start = StepState(tokens=jnp.concatenate([prompts, jnp.zeros((rows, block + 1), jnp.int32)], axis=1),
-                          valid=jnp.concatenate([jnp.ones(prompts.shape, bool),
-                                                 jnp.zeros((rows, block + 1), bool)], axis=1),
-                          step=jnp.zeros(rows, jnp.int32), active=real,
-                          keys=jax.random.split(jax.random.PRNGKey(0), rows), prompt_width=width,
-                          budget=jnp.full(rows, block + 1, jnp.int32))
         policy = Sampling(temperature=0.0, strategy=Speculative(block=block))
-        transforms, finishing, plan = policy.components()
-        settled = block_step(state, start, jnp.zeros(rows, bool), plan, _controlled(ops, proposals),
-                             decoding.chain(transforms), decoding.finish(finishing), block + 1)
+        plan, (state, start, *rules) = opened(model, params, prompts, policy, block + 1,
+                                              _controlled(ops, proposals))
+        settled = block_step(state, start, jnp.zeros(rows, bool), plan, *rules, block + 1)
         # The next token the settled block's own logits choose (greedy), which opens its next draft: a block
         # that kept stale logits opens it, and chooses it, apart from the fresh prefill's.
         first = jnp.argmax(settled.state.logits, axis=-1).astype(jnp.int32)
         return {**_draft(ops, settled.state, first, fed), "next": first,
                 "emitted": jnp.where(settled.kept, settled.tokens, -1)}
 
-    # A block's device checks discharged as a decode loop's are (`text._generate`) and raised on the host: run
-    # as given, the gate tracing none of it, as the loop's caller runs it.
-    checked = jax.jit(checkify.checkify(settled_draft, errors=checkify.user_checks))
-
-    @as_given
-    def replayed(prompts, greedy, counts, fed):
-        error, leaves = checked(prompts, greedy, counts, fed)
-        error.throw()
-        return leaves
+    replayed = checked(settled_draft)
 
     def history(prompts, greedy, counts):
         """Each row's fed history, the prompt and its emitted tokens but its last (`DecoderState.pending`),
