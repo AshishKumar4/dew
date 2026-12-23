@@ -373,15 +373,15 @@ def test_servers_built_under_other_numerics_or_kernels_share_no_directory(tmp_pa
 
 @pytest.mark.distributed
 def test_a_server_of_one_process_opens_its_store_asking_no_other(tmp_path):
-    """In a job of two processes the first alone serves over its own devices, with a store: it opens it,
-    reloads, draws and refuses weights the second's device holds, while the second takes part in nothing."""
+    """In a job of three processes the first alone serves over its own devices, with a store: it opens it,
+    reloads, draws and refuses weights that lie over the others' devices, while they take part in nothing."""
     from process_support import run_pools
 
-    (served_alone, idle), = run_pools(
-        ("lone_store", tmp_path / "pool", 2,
+    (served_alone, *idle), = run_pools(
+        ("lone_store", tmp_path / "pool", 3,
          {"script": Path(__file__).with_name("serving_worker.py"), "devices": 1}), timeout=300)
     assert served_alone["directories"] == 2 and served_alone["shared"] > 0 and served_alone["refused"]
-    assert idle == {}
+    assert idle == [{}, {}]
 
 
 def test_a_store_keeps_its_bytes_and_evicts_the_least_recently_read(tmp_path):

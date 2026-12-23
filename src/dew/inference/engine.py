@@ -145,7 +145,7 @@ def _reachable(variables: Variables) -> Variables:
     (a trainer's, left on another process's alone, which this one could take no part in moving)."""
     for leaf in jax.tree.leaves(variables):
         for array, _ in _lying(leaf, np.shape(leaf)):
-            if isinstance(array, jax.Array) and not array.addressable_shards:
+            if isinstance(array, jax.Array) and not array.sharding.addressable_devices:
                 raise ValueError("every process of a server takes part in its reload, and this one's devices "
                                  f"hold no part of a weight of {list(array.shape)} it is handed")
     return variables

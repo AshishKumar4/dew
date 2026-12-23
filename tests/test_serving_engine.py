@@ -559,14 +559,13 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
             written.append(live())
             return ready(leaf)
 
-        before, sizes, parts = live(), *([leaf.nbytes for leaf in jax.tree.leaves(tree)]
-                                         for tree in (server.variables, handed[-1]))
+        before, sizes = live(), [leaf.nbytes for leaf in jax.tree.leaves(server.variables)]
         with monkeypatch.context() as patched:
             patched.setattr(jax, "block_until_ready", watched)
             server.reload(*handed)
         assert written or stages is None
-        # A layer served apart is made of its stage's whole bank.
-        assert all(lives <= before + sum(sizes) + max(*sizes, *parts) for lives in written)
+        # A leaf lives beside the fp32 rows it is made of, twice its bytes, and one more cast of it.
+        assert all(lives <= before + sum(sizes) + 3 * max(sizes) for lives in written)
 
     reloaded(server, changed)
     built = served(params)

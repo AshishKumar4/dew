@@ -510,6 +510,15 @@ class Pages:
         self._holders = np.concatenate([self._holders, np.zeros(count - self.count, np.int32)])
         self.count = count
 
+    def restart(self, count: int) -> None:
+        """Begin again as a ledger of `count` pages none of which is held, each free in order, whatever was
+        read and written before."""
+        self.forget()
+        assert not self._holders.any(), "a pool is restarted with no row holding a page of it"
+        self.count = count
+        self._free = deque(range(NULL_PAGE + 1, count + 1))
+        self._holders = np.zeros(count + 1, np.int32)
+
     def _keep(self, page: int, digest: bytes) -> None:
         """Owe the prefix store the keys of `digest`'s `page`, where it keeps none of them yet."""
         if self.store is not None and self.store.wants("page", digest):

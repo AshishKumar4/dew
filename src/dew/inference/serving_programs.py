@@ -161,6 +161,9 @@ class Programs:
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.extent = 0
         """The most slots a row held once the last call ran, on any process."""
+        self._opened: tuple[PoolPrograms, dict[str, Callable]] | None = None
+        """A repeatable server's programs over the pool it opened with, and what moves that pool's pages and
+        states, which each of its batches begins with (`restarted`)."""
         self._stream = f"serving-pool-ahead/{next(_POOLED_SERVERS)}" if self.pooled else None
         """The stream its compiles behind the steps agree in, over several processes (`compile_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
@@ -232,7 +235,7 @@ class Programs:
             return made[0]
         each, *shape = made[0].shape
         whole = (each * self.groups, *shape)
-        groups = {device: (index[0].start or 0) // each
+        groups = {device: 0 if index is None else (index[0].start or 0) // each
                   for device, index in self._admitted.addressable_devices_indices_map(whole).items()}
         return jax.make_array_from_single_device_arrays(whole, self._admitted, [
             jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
@@ -359,6 +362,8 @@ class Programs:
         self.states = states
         self.movers = {name: Fetched(program)
                        for name, program in self._mover_programs(self.over.formats).items()}
+        if self.sizes.repeatable:
+            self._opened = self.over, dict(self.movers)
 
     def _arguments(self, over: PoolPrograms, call: Call, held: tuple[Variables, Slots, Slots] | None = None
                    ) -> tuple:
@@ -527,24 +532,27 @@ class Programs:
                             self.groups, joined(*held.state))
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
-        """Compile the decoding step at every reach and width a row takes and the admitting steps of `sizes`
-        (`admitting_calls`), each over every row, over every size the pool grows to, with the moves between
-        them."""
+        """Compile the decoding step at every reach and width a row takes and every count of rows
+        (`StepSizes.counts`), and the admitting steps of `sizes` (`admitting_calls`), over every size the
+        pool grows to, from the one a repeatable server's batches begin at, with the moves between them."""
         admitting = self.admitting_calls(sizes)
         with self.context():
-            calls = [*(self.decoding_call(Held(slots, fed, self.sizes.group))
+            calls = [*(self.decoding_call(Held(slots, fed, rows)) for rows in self.sizes.counts()
                        for slots in self.sizes.buckets() for fed in self.sizes.widths()), *admitting]
-            self.compile(self.over, calls)
+            first = self.over if self._opened is None else self._opened[0]
+            self.compile(first, calls)
             if not isinstance(self.rows, PagedRows):
                 return
-            self._compile_movers(self.over)
+            self._compile_movers(first)
             self.movers.update(self.over.movers)
-            smaller = {self.rows.pages[0].count: self.over}
+            smaller = {self.rows.pages[0].count if self._opened is None else self.rows.opened: first}
             while (part := self.rows.wanted(1, held=max(smaller))) > max(smaller):
                 if (over := self.ready.get(part)) is None:
                     over = self.ready[part] = self._compiled_over(part, calls, smaller)
                 else:
                     self.compile(over, calls)
+                    for count in smaller.keys() - over.grown.keys():
+                        over.grown[count] = self._move_onto(over, smaller[count])
                 smaller[part] = over
             self.agreed_ready = bool(self.ready)
 
@@ -805,16 +813,20 @@ class Programs:
                 return compiled.result()
         assert isinstance(self.rows, PagedRows)
         judged = dict.fromkeys((*sizes, *self.over.placed), ())
-        calls = [*self._foreseen_calls(), *self.admitting_calls(judged)]
+        # A repeatable server's steps compile as they come to it.
+        calls = [] if self.sizes.repeatable else [*self._foreseen_calls(), *self.admitting_calls(judged)]
         return self._compiled_over(part, calls, {self.rows.pages[0].count: self.over})
 
     def grown(self, part: int, sizes: Sequence[AdmittedSize]) -> tuple[int, Callable]:
         """Take over the programs over a pool of `part` pages a group or of the least size past it compiled
         already, every process together: that size, and the program that takes the weights and the state
-        over the pool held and moves it onto the larger (`grown_program`). The old pool's go with it."""
+        over the pool held and moves it onto the larger (`grown_program`). The old pool's go with it. A
+        repeatable server's pool grows to `part` itself, whatever has compiled, and keeps every size's
+        programs for the batches after (`restarted`)."""
         assert isinstance(self.rows, PagedRows)
         held, ahead = self.rows.pages[0].count, () if self.ahead is None else (self.ahead[0],)
-        part = min((size for size in (*self.ready, *ahead) if size >= part), default=part)
+        if not self.sizes.repeatable:
+            part = min((size for size in (*self.ready, *ahead) if size >= part), default=part)
         # One process that cannot compile them stops each here, none moving its state alone.
         over, _ = self.agreed("a larger pool's programs", lambda: self._taken_over(part, sizes),
                               lambda _: None)
@@ -822,9 +834,16 @@ class Programs:
             over.grown[held] = self._move_onto(over, self.over)
         self.over = over
         self.movers.update(over.movers)
-        self.ready = {size: larger for size, larger in self.ready.items() if size > part}
+        self.ready = {**self.ready, part: over} if self.sizes.repeatable else {
+            size: larger for size, larger in self.ready.items() if size > part}
         self.agreed_ready = bool(self.ready)
         return part, over.grown[held]
+
+    def restarted(self) -> None:
+        """Take back the programs over the pool a repeatable server opened with (`Server._anew`)."""
+        assert self._opened is not None, "a server whose steps are no batch's own keeps the pool it grew to"
+        self.over, movers = self._opened
+        self.movers = {**movers, **self.over.movers}
 
     @property
     def compiles_behind(self) -> bool:

@@ -95,7 +95,8 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     the recurrent states kept at them, and over a mesh that takes the processes' devices in turn, as a slice's
     ring may, so neither's lie together in it, and so again once it reloads weights a trainer lays over other
     meshes, whose parts lie with the other process (row 19632), weights one process alone holds refused on
-    both before either moves one, and where its prompts prefill on a second mesh over the same processes; and
+    both before either moves one, and where its prompts prefill on a second mesh over the same processes; the
+    paged one repeatable (`Server.from_task`), its rounds one batch and then a batch each; and
     an engine, which steps one process's kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
@@ -110,7 +111,7 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
          {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None,
           "interleaved": interleaved or None}),
         timeout=300)
-    for drawn in ("drawn", *(["reloaded"] if interleaved else [])):
+    for drawn in ("drawn", *(["reloaded"] if interleaved else ["anew"] if paged and not prefill else [])):
         assert {**reports[0][drawn], **reports[1][drawn]} == single[drawn], drawn
     assert all(report.get("refused") for report in reports) == interleaved
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
@@ -261,15 +262,21 @@ def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_
     assert laid is not None and laid.page_size is None
 
 
-@pytest.mark.parametrize("rounds, sizes, prepared",
-                         [([(300, 300), (800, 800)], (16, 32), True), ([(300, 800)], (32,), True),
-                          ([(300, 300), (800, 800)], (16, 32), False)],
-                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind"])
-def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, monkeypatch):
+@pytest.mark.parametrize("rounds, sizes, prepared, repeatable",
+                         [([(300, 300), (800, 800)], (16, 32), True, False),
+                          ([(300, 800)], (32,), True, False),
+                          ([(300, 300), (800, 800)], (16, 32), False, False),
+                          ([(200, 200), (800, 800), (200, 200), (800, 800)], (8, 32, 8, 32), True, True)],
+                         ids=["a-size-at-a-time", "past-a-size", "compiled-behind", "repeatable"])
+def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, repeatable, monkeypatch):
     """A pool of two rows that begins at eight pages and may hold 32 grows to 16 and then to 32 as its rounds'
     prompts lengthen, or to 32 at once where one round needs it, its rows' state moved from the size it held:
     each request draws what it draws alone. Prepared for its prompts (`Server.prepare`), no step compiles at
-    any size; prepared for none, each next size compiles behind the steps in turn."""
+    any size, over fewer rows as they end among a repeatable server's (row 19702); prepared for none, each
+    next size compiles behind the steps in turn. A repeatable server runs each round's requests again by the
+    same steps over the same pools to the same likelihoods, after a round that grew the pool and left its
+    prefixes, and after a release (rows 19700 and 19701: it kept the pool, and prefilled what they left), its
+    requests reading each other's prefixes within a `Server.batch` alone."""
     from process_support import compiled_while
 
     from dew.inference import serving_caches, serving_sizes
@@ -277,14 +284,29 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     for module in (serving_sizes, serving_caches):
         monkeypatch.setattr(module, "SHARED_PAGES_FROM", 256)
     lone = task(Sampling(temperature=0.0), capacity=1024)
-    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1)
+    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1,
+                              cache=PagedKV(prefix_cache=True) if repeatable else None, repeatable=repeatable)
     (pool,) = paged_rows(server).pages
     assert (pool.count, paged_rows(server).most) == (8, 32)
+    if repeatable:
+        # Its pool grown as it prepares: a batch begins at the size it opened with all the same.
+        served(server, [("3" * 600, 4)])
+        assert pool.count > 8
     if prepared:
         server.prepare({length for lengths in rounds for length in lengths})
-    grown = []
+    grown, steps, drew, ran = [], [], [], server.programs.run
+
+    def watched(call, variables, resident, carried):
+        steps[-1].append((call.placement, call.size, pool.count))
+        return ran(call, variables, resident, carried)
+
+    server.programs.run = watched
     with compiled_while(Server, "step") as compiled:
         for lengths in rounds:
+            if len(steps) == 3:
+                server.release()
+                server.reload(lone.variables)
+            steps.append([])
             requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
             tickets = submitted(server, requests)
             # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
@@ -295,9 +317,24 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
                 server.programs.ahead[1].join()
             server.run()
             grown.append(pool.count)
+            drew.append([np.asarray(ticket.result().raw_log_probs) for ticket in tickets])
             assert_drawn_alone(tickets, lone, requests)
     assert tuple(grown) == sizes and not server.preempted
     assert not prepared or not compiled, compiled
+    for again in range(2, len(rounds)):
+        assert steps[again] == steps[again - 2]
+        jax.tree.map(np.testing.assert_array_equal, drew[again], drew[again - 2])
+    if repeatable:
+        # One batch of two turns: the second reads the first's pages, as no batch does another's.
+        assert not server.prefix_hits
+        with server.batch():
+            for _ in range(2):
+                assert_drawn_alone(served(server, requests), lone, requests)
+            server.submit(*requests[0], key=0)
+            with pytest.raises(ValueError), server.batch():
+                pass
+            server.run()
+        assert server.prefix_hits
 
 
 def test_a_released_server_frees_its_weights_while_a_larger_pool_compiles():

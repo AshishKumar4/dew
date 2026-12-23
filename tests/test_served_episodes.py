@@ -14,6 +14,7 @@ from reference_error import as_given, assert_as_exact
 from test_serving import hybrid_model
 from upstream_support import digest
 
+from dew.inference.serving import Server
 from dew.inference.serving_caches import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -276,8 +277,6 @@ def test_a_request_of_no_tokens_under_a_head_settles_its_empty_draws():
     """A request of no new tokens (`Server.submit(..., 0)`) to a server whose policy asks for a head
     (`Sampling.head`) settles at once, no token drawn and its head holding no slot, as a request's head
     holds its draws' (row 17542: its empty head refused the copy into its slots)."""
-    from dew.inference.serving import Server
-
     model = attention_model()
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     # No end of text: the drawn request draws both its tokens.
@@ -315,6 +314,14 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
     assert server is not None and server.released
     with pytest.raises(ValueError):
         server.submit([1, 2], 1, key=0)
+    # The pages earlier runs left in a store change a cohort's bits, so it is named with `repeatable` False.
+    stored = PagedKV(page_size=2, prefix_store=tmp_path)
+    for named in (lambda: replace(served, cache=stored),
+                  lambda: Server.from_task(served.policy, slots=2, capacity=64, cache=stored,
+                                           repeatable=True)):
+        with pytest.raises(ValueError):
+            named()
+    assert replace(served, cache=stored, repeatable=False).cache is stored
     # Each cohort's context changes one state more than the one before it.
     changes = {"the same trace states": (),
                "another PRNG": (lambda: jax.default_prng_impl("rbg"),),

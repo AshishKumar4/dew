@@ -115,9 +115,11 @@ def mode_pooled_server(args) -> dict:
         options["cache"] = PagedKV(page_size=4, pages=128, prefix_cache=True,
                                    prefix_store=args.out.parent / "prefixes" if args.store else None)
 
+    repeatable = bool(args.paged) and not (args.prefill or args.store)
+
     def opened() -> Server:
         return Server.from_task(bound, slots=4 * args.fsdp_size, capacity=128, admission=2 * args.fsdp_size,
-                                **options)
+                                repeatable=repeatable, **options)
 
     server = opened()
     first = [8, 1, 4]
@@ -141,7 +143,11 @@ def mode_pooled_server(args) -> dict:
         return {str(index): {"tokens": generation.tokens[0].tolist(), "length": int(generation.lengths[0])}
                 for index, generation in drawn}
 
-    found = {"drawn": served(server), "shared": server.prefix_hits}
+    with server.batch():
+        found = {"drawn": served(server), "shared": server.prefix_hits}
+    if repeatable:
+        # Each round a batch of its own.
+        found["anew"] = served(server)
     if args.interleaved:
         found["refused"] = reloaded_as_trained(server, bound.model, args.fsdp_size)
         found["reloaded"] = served(server)
@@ -163,9 +169,10 @@ def mode_pooled_server(args) -> dict:
 
 def mode_lone_store(args) -> dict:
     """The first process alone serves over its own device, its prefixes kept in a store beside --out, reloads
-    other weights and serves them, and refuses weights the other's device holds; the other takes part in
-    nothing."""
+    other weights and serves them, and refuses weights the others' devices hold together, which it would wait
+    for them to gather; the others take part in nothing."""
     import jax
+    import numpy as np
     from model_support import initialized, serving_task
 
     from dew.inference.serving import Server
@@ -190,10 +197,12 @@ def mode_lone_store(args) -> dict:
             assert store is not None
             store.flush()
     directories = [each for each in path.iterdir() if each.is_dir()]
-    elsewhere = jax.sharding.make_single_device_sharding(jax.devices()[-1])
+    elsewhere = jax.sharding.NamedSharding(jax.sharding.Mesh(np.array(jax.devices()[1:]), ("rows",)),
+                                           jax.sharding.PartitionSpec())
     try:
         server.reload(jax.tree.map(lambda leaf: jax.make_array_from_callback(
-            leaf.shape, elsewhere, lambda _: None, dtype=leaf.dtype), server.variables))
+            leaf.shape, elsewhere, lambda part: np.zeros(leaf.shape, leaf.dtype)[part], dtype=leaf.dtype),
+            initialized(bound.model, key=3)))
         refused = False
     except ValueError:
         refused = True

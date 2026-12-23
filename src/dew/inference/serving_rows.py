@@ -430,7 +430,9 @@ class PagedRows:
         self.ahead = ahead
         """The slots past its prompt the call that seats a row writes (`call_writes`), which its pages
         hold."""
-        self.most = pages[0].count if most is None else most
+        self.opened = pages[0].count
+        """The pages a group's part holds as the server opens."""
+        self.most = self.opened if most is None else most
         """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
         self.states = states
         """The row states each group keeps for a shared prefix where its rows hold state beside pages."""
@@ -677,6 +679,13 @@ class PagedRows:
     def reloaded(self) -> None:
         for part in self.pages:
             part.forget()
+
+    def restarted(self) -> bool:
+        """Begin each group's part again as the server opened it, no row seated: whether it had grown."""
+        grown = self.pages[0].count != self.opened
+        for part in self.pages:
+            part.restart(self.opened)
+        return grown
 
 
 Rows = DenseRows | PagedRows

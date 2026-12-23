@@ -206,6 +206,9 @@ class Server:
     `reload` casts the weights it is handed.
     """
 
+    _batched = False
+    """Whether a repeatable server's requests are one batch while it falls idle between them (`batch`)."""
+
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
                  sampling: Sampling, transforms: tuple[LogitsTransform, ...], stopping: Finishing,
                  grammar: Grammar | None, rows: Rows, slots: int, capacity: int, admission: int,
@@ -326,13 +329,13 @@ class Server:
     def prepare(self, prompts: Iterable[int | Prompt] = ()) -> None:
         """Compile now what serving would compile as it met it: the decoding step at every reach its rows'
         slots take (`Dense.reach`) and every width its blocks do (`Dense.width`), the admitting step for
-        `prompts`, each a count of tokens or a prompt as `submit` takes it, at every number of them it seats a
-        step (`_sized`), each over every row, and both over every size the server's pool grows to
-        (`PagedKV.pages`), with the moves between them. The step over fewer rows compiles behind the ones that
-        come to it (`Paged.rows`). A served step of those then waits on no compile, however far its rows draw.
-        What a step compiles for is a prompt's length and whether it carries image or block groups: name one
-        of each that matters, a program each. A request with a count of passes of its own still compiles at
-        its first step.
+        `prompts`, each a count of tokens or a prompt as `submit` takes it, at every number of them it seats
+        a step (`_sized`), each over every row, and both over every size the server's pool grows to
+        (`PagedKV.pages`), with the moves between them. The step over fewer rows compiles behind the ones
+        that come to it (`Paged.rows`), and here for a repeatable server, whose steps wait for it. A served
+        step of those then waits on no compile, however far its rows draw. What a step compiles for is a
+        prompt's length and whether it carries image or block groups: name one of each that matters, a
+        program each. A request with a count of passes of its own still compiles at its first step.
         Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
         over several processes every process prepares alike."""
         self.programs.drained()
@@ -469,6 +472,39 @@ class Server:
         self._places = {}
         self.rows.reloaded()
         self._released = True
+        if self.sizes.repeatable:
+            self._anew()
+
+    @contextlib.contextmanager
+    def batch(self) -> Iterator[None]:
+        """Within the block the requests of a repeatable server (`from_task`) are one batch, though it falls
+        idle between them: a later one reads the pages an earlier one left, as an episode cohort's turns
+        read their histories'. It begins as a batch does, refused while a request runs or waits, every
+        process the server spans entering it together. Any other server's requests share what is there in a
+        block or out of one."""
+        if self.sizes.repeatable:
+            if not self.idle():
+                raise ValueError("a batch begins with no request running or waiting on any process its "
+                                 "server spans; settle them (run) first")
+            self._anew()
+        within, self._batched = self._batched, True
+        try:
+            yield
+        finally:
+            self._batched = within
+
+    def _anew(self) -> None:
+        """Begin a batch of a repeatable server, no row seated, from what it opened with: no page named by an
+        earlier prompt, every page free in one order, and a pool of the size it opened with, whose programs it
+        keeps as it does those of each size it grew to (`Programs.restarted`)."""
+        self._seated_again()
+        if isinstance(self.rows, PagedRows) and self.rows.restarted():
+            self._resident, self._carried = abstract(self._resident), abstract(self._carried)
+            self.programs.restarted()
+            self.model = self.programs.over.model
+            if not self._released:
+                with self.programs.context():
+                    self._open()
 
     def idle(self) -> bool:
         """Whether no request waits or runs, and no call's draws wait to be read (`busy`), on any process the
@@ -667,8 +703,8 @@ class Server:
         only before its first iteration, so the slots take more iterations
         to fill (docs/performance.md).
 
-        `repeatable` sizes every step by the requests alone, each new size waiting for its compile, so the
-        same requests repeat bit for bit where the device's arithmetic does, on a new server or a used one.
+        `repeatable` steps each batch (the requests until the server is idle, or a `batch`) as a new server
+        would, each new step waiting for its compile, so it repeats to the bit where the device's sums do.
 
         A server draws at the progress its task draws at (`TextGeneration.progress`), the run's end or a
         run's, and `reload` moves it to the version it serves.
@@ -677,8 +713,8 @@ class Server:
         policy = task.controls()
         transforms, stopping, strategy = policy.components()
         groups = row_groups(mesh)
-        model, rows, rounded = served_rows(task, cache, strategy, chunk, slots, capacity, groups,
-                                           decode_steps, apart=prefill_mesh is not None)
+        model, rows, room = served_rows(task, cache, strategy, chunk, slots, capacity, groups, decode_steps,
+                                        apart=prefill_mesh is not None, repeatable=repeatable)
         # Its run's kernel pins, which every step it serves traces under (`Programs.context`).
         with task.pinned():
             return cls(
@@ -695,7 +731,7 @@ class Server:
                 grammar=strategy.grammar if isinstance(strategy, Sample) else None,
                 rows=rows,
                 slots=slots,
-                capacity=rounded,
+                capacity=room,
                 admission=slots if admission is None else admission,
                 default_budget=task.max_new_tokens,
                 max_length=task.max_length,
@@ -1014,6 +1050,9 @@ class Server:
         the prefix store: where nothing else is left to do it returns, `awaiting` one."""
         self._stirred.clear()
         self._stalled = False
+        if self.sizes.repeatable and not self._batched and not any(self.programs.agreed(
+                "serving batch", lambda: bool(self._rows or self._pending is not None), bool)[1]):
+            self._anew()
         while True:
             (pending, _), said = self.programs.agreed("serving step", self._seated, lambda held: held[1])
             retired = sorted({slot for held in said for slot in held["retired"]})
