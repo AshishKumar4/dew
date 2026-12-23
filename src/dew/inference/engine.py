@@ -126,13 +126,14 @@ def _lying(leaf, own: tuple[int, ...]) -> Iterator[tuple[jax.Array | np.ndarray,
 
 
 def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
-    """`variables` (`checked`), once each host table among them handed at rows past its own (another
-    placement's padding of them) is found to hold zeros there (`held_past`), else refused: read where they
-    lie, each process its own shards, so its server calls it where its processes agree (`Server.reload`)."""
+    """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
+    padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
+    (row 19596: one handed at the served rows went unread): read where they lie, each process its own shards,
+    so its server calls it where its processes agree (`Server.reload`)."""
     for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
                                 strict=True):
         own = tables.own_shape(tuple(parameter_path(path)), old.shape)
-        if np.shape(new) in (tuple(old.shape), own):
+        if np.shape(new) == own:
             continue
         # Each bank once, however many of its rows are read.
         lying = {id(array): (array, its) for array, its in _lying(new, own)}

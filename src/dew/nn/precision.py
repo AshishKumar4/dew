@@ -696,9 +696,22 @@ def products_dtype(*operands) -> jnp.dtype | None:
     precision to resolve."""
     dtypes = [jnp.dtype(operand.dtype) if isinstance(operand, jax.Array)
               else jax.dtypes.canonicalize_dtype(operand.dtype) for operand in operands]
-    if any(jnp.issubdtype(dtype, jnp.floating) and jnp.finfo(dtype).bits < 16 for dtype in dtypes):
+    if any(map(_eight_bit, dtypes)):
         return None
     return dtypes[0] if len(set(dtypes)) == 1 else jnp.result_type(*dtypes)
+
+
+def _eight_bit(dtype: jnp.dtype) -> bool:
+    """Whether `dtype` is an 8-bit float, which JAX promotes with no other dtype."""
+    return jnp.issubdtype(dtype, jnp.floating) and jnp.finfo(dtype).bits < 16
+
+
+def read_codes(matrix: jax.Array) -> jax.Array:
+    """`matrix` as a product reads it: one held as 8-bit float codes (a table held as its rows' codes,
+    `dew.formats.CodedRows`, whose rows' scales the product's reader applies past it) widened exactly to
+    float32 where it is read, so the codes stay packed until a product consumes them, and any product's
+    operands, a bf16 product's among them, hold them exactly; any other matrix as it is."""
+    return matrix.astype(jnp.float32) if _eight_bit(jnp.dtype(matrix.dtype)) else matrix
 
 
 def _intercepted() -> bool:

@@ -24,7 +24,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.mlp import GatedMLP
 from dew.nn.multimodal import VisionConditioner
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import at_least_fp32, float32_einsum
+from dew.nn.precision import at_least_fp32, float32_einsum, read_codes
 from dew.nn.progress import Progress
 from dew.nn.protocols import OutputTable
 from dew.nn.wrapping import DecoderWrapper
@@ -57,18 +57,22 @@ class SelfConditioning(nn.Module):
 
 
 def soft_embeddings(logits: jax.typing.ArrayLike, embed_weight: jax.typing.ArrayLike,
-                    scale: float) -> jax.Array:
+                    scale: float, rows: jax.typing.ArrayLike | None = None) -> jax.Array:
     """Previous logits as soft embeddings: fp32 softmax against the table
     (the logits' own dtype where it is wider, `at_least_fp32`).
 
     The table is contracted in its stored dtype with fp32 accumulation, which
     is the upcast product up to summation order and materialises no fp32 copy
-    of the vocabulary-sized table.
+    of the vocabulary-sized table. A table held as its rows' codes is contracted
+    as its codes, widened where the product reads them (`read_codes`), each row's
+    probability times its scale (`rows`, `TokenEmbedding.contracted`).
     """
     logits = jnp.asarray(logits)
     wide = at_least_fp32(logits.dtype)
     probs = jax.nn.softmax(logits.astype(wide), axis=-1)
-    table = jnp.asarray(embed_weight)
+    if rows is not None:
+        probs = probs * jnp.asarray(rows, wide)
+    table = read_codes(jnp.asarray(embed_weight))
     mixed = float32_einsum('...v,vd->...d', probs, table, preferred_element_type=wide)
     return mixed * jnp.asarray(scale, wide)
 
@@ -275,8 +279,9 @@ class DiffusionGemma(DecoderWrapper):
         if self_conditioning_logits is None:
             signal = jnp.zeros_like(scaled)
         else:
-            signal = soft_embeddings(self_conditioning_logits, self.decoder.embed_tokens.embedding,
-                                     self.decoder.embedding_factor).astype(scaled.dtype)
+            table, rows = self.decoder.embed_tokens.contracted()
+            signal = soft_embeddings(self_conditioning_logits, table, self.decoder.embedding_factor,
+                                     rows).astype(scaled.dtype)
             if self_conditioning_mask is not None:
                 signal = jnp.where(jnp.asarray(self_conditioning_mask)[:, None, None], signal, 0)
         conditioned = self.self_conditioning(scaled, signal)
