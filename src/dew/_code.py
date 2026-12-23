@@ -209,11 +209,6 @@ def scoped_digest(*roots: str) -> str:
                        f"{unread or 'a file is gone since the tree was listed'}") from None
 
 
-_CALIBRATOR_RESOURCE = "dew/_rime/residual_calibrator.json.gz"
-_SCHEDULE_RANKER_RESOURCE = "dew/_rime/schedule_ranker.json.gz"
-_CALIBRATION_RESOURCES = (_CALIBRATOR_RESOURCE, _SCHEDULE_RANKER_RESOURCE)
-
-
 def _whole_digest(*, rust_digest: str | None = None) -> str:
     digest = hashlib.sha256()
     try:
@@ -224,9 +219,6 @@ def _whole_digest(*, rust_digest: str | None = None) -> str:
         return _untied_digest(str(untied))
     resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
     digest.update(f"_rime\0{resolved}\0".encode())
-    for resource in _CALIBRATION_RESOURCES:
-        with contextlib.suppress(_Changed):
-            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 
@@ -251,8 +243,7 @@ def _untied_digest(why: str) -> str:
 def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
     (`_contents`): the files of `modules` alone are read, plus `rime`'s build-time Rust source
-    digest whenever the closure reaches `dew._rime` or imports `rime`, and the packaged calibrator
-    bundle digest whenever the closure reaches `dew._rime.facts`."""
+    digest whenever the closure reaches `dew._rime` or imports `rime`."""
     digest = hashlib.sha256()
     uses_rime = False
     for module in sorted(modules):
@@ -268,9 +259,6 @@ def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     if uses_rime:
         resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
         digest.update(f"_rime\0{resolved}\0".encode())
-    if "dew._rime.facts" in modules:
-        for resource in _CALIBRATION_RESOURCES:
-            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 
