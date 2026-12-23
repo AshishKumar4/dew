@@ -2,6 +2,7 @@
 
 import contextlib
 import gc
+import itertools
 import json
 import os
 import secrets
@@ -11,8 +12,10 @@ import sys
 import threading
 import time
 import weakref
+from collections import Counter
 from pathlib import Path
 
+import grain.experimental as gx
 import grain.python as grain
 import jax
 import jax.numpy as jnp
@@ -23,10 +26,13 @@ from affine_run import BATCH, TimingRegression as Regression, batches
 from process_support import assert_exits_cleanly, running
 from recording import RecordingTracker
 
+from dew._records import record
 from dew.artifacts import Representations
 from dew.data import Loading, Rejected, from_grain, mix
-from dew.data.compile import compile
+from dew.data.compile import _diagnostic, compile, held
 from dew.data.dataset import DataPartition, Loader, mapped
+from dew.data.lowering import _Ended
+from dew.data.mixing import Accepted, data_metrics, state_counts
 from dew.data.readers import _Host
 from dew.distributed.batches import DevicePrefetchIterator, batch_signature, shard_batch
 from dew.telemetry.records import FitEnded
@@ -190,6 +196,31 @@ def test_a_native_iterable_with_a_missing_first_batch_closes_its_probe():
     assert observed.opened and observed.closed == observed.opened
 
 
+@contextlib.contextmanager
+def drained(stream):
+    """`stream` read to its end on a thread of its own, closed and joined after the block."""
+    consumer = threading.Thread(target=lambda: list(stream))
+    consumer.start()
+    try:
+        yield
+    finally:
+        stream.close()
+        consumer.join(5)
+    assert not consumer.is_alive()
+
+
+def trainer(directory=None, objective=Regression, **settings) -> Trainer:
+    checkpoints = None if directory is None else Checkpoints(str(directory))
+    return Trainer(objective(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints, **settings)
+
+
+def loader(source, validation=None) -> Loader:
+    """`source()`'s stream as a run's training data."""
+    return Loader(lambda partition: source(), None if validation is None else lambda partition: validation,
+                  None,
+                  BATCH)
+
+
 READ = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 
 
@@ -216,19 +247,14 @@ def test_chain_cancellation_during_opening_keeps_one_reader_on_the_worker():
              .grain(source.observe, identity="observed-reader"))
     data = compile(chain, read="streamed", loading=READ)
     stream = DevicePrefetchIterator(data.train(DataPartition()), MeshSpec().build())
-    consumer = threading.Thread(target=lambda: list(stream))
-    consumer.start()
-    try:
-        assert source.entered.wait(5)
-        with pytest.raises(TimeoutError):
-            stream.close(timeout=0.01)
-        assert len(source.opened) == 1
-        assert source.opened[0] != threading.get_ident()
-    finally:
-        source.release.set()
-        stream.close()
-        consumer.join(5)
-    assert not consumer.is_alive()
+    with drained(stream):
+        try:
+            assert source.entered.wait(5)
+            with pytest.raises(TimeoutError):
+                stream.close(timeout=0.01)
+            assert len(source.opened) == 1 and source.opened[0] != threading.get_ident()
+        finally:
+            source.release.set()
     assert source.closed == source.opened
 
 
@@ -303,10 +329,6 @@ def test_chain_statistics_count_the_records_every_worker_read():
 def test_corpus_counts_hold_through_grains_restore_into_a_smaller_cycle():
     """Grain's elastic restore puts the positions of shards past a smaller cycle aside as future
     states; the counts they carry are still the corpus's, so the published counts do not change."""
-    import grain.experimental as gx
-
-    from dew.data.mixing import Accepted, state_counts
-
     def shard(number: int):
         rows = [{"i": np.int32(10 * number + index)} for index in range(6)]
         return Accepted(grain.MapDataset.source(rows).to_iter_dataset().map(reject_thirds), "rows", "rows")
@@ -375,22 +397,24 @@ def test_a_field_no_compiled_step_reads_stays_on_the_host():
     assert isinstance(whole["unused"], jax.Array)
 
 
-def test_full_queue_close_preserves_consumed_position_and_releases_source():
-    source = Source()
-    ref = weakref.ref(source)
-    with DevicePrefetchIterator(source, MeshSpec().build(), depth=1) as stream:
-        np.testing.assert_array_equal(np.asarray(next(stream)["x"]), 1)
-        assert source.ahead.wait(5)
-        stream.close()
-        assert source.closed.is_set()
-        assert json.loads(stream.source_state) == {"position": 1}
-        assert len(set(source.owners)) == 1
-        assert source.owners[0] != threading.get_ident()
-        with pytest.raises(StopIteration):
-            next(stream)
-    del source
-    gc.collect()
-    assert ref() is None
+def test_a_prefetcher_restores_reads_and_closes_its_source_on_one_thread_at_the_position_consumed():
+    """Closed with batches read ahead, a prefetcher holds the position after the last batch it handed on, from
+    the start or a saved position, lets its source go, and drops a failure nobody read up to."""
+    for state, made, first in ((None, Source, 1), (b'{"position": 3}', Source, 4),
+                               (None, lambda: Source(end=1, failure=ValueError("read ahead")), 1)):
+        source = made()
+        released = weakref.ref(source)
+        with DevicePrefetchIterator(source, MeshSpec().build(), depth=1, source_state=state) as stream:
+            np.testing.assert_array_equal(np.asarray(next(stream)["x"]), first)
+            assert (source.ahead if source.end is None else source.closed).wait(5)
+            stream.close()
+            assert source.closed.is_set() and json.loads(stream.source_state) == {"position": first}
+            assert len(set(source.owners)) == 1 and source.owners[0] != threading.get_ident()
+            with pytest.raises(StopIteration):
+                next(stream)
+        del source
+        gc.collect()
+        assert released() is None
 
 
 def test_a_stop_request_racing_the_workers_close_reaches_the_source_it_read():
@@ -451,24 +475,6 @@ def test_terminal_outcome_finalizes_with_a_full_data_queue(failure):
             next(stream)
 
 
-def test_early_close_discards_only_unconsumed_failure():
-    source = Source(end=1, failure=ValueError("speculative read"))
-    with DevicePrefetchIterator(source, MeshSpec().build(), depth=2) as stream:
-        next(stream)
-        assert source.closed.wait(5)
-    assert json.loads(stream.source_state) == {"position": 1}
-
-
-def test_restoration_and_position_capture_share_the_iteration_thread():
-    source = Source(end=5)
-    with DevicePrefetchIterator(source, MeshSpec().build(), source_state=b'{"position": 3}') as stream:
-        assert int(np.asarray(next(stream)["x"])[0, 0]) == 4
-        stream.close()
-        assert json.loads(stream.source_state) == {"position": 4}
-    assert len(set(source.owners)) == 1
-    assert source.owners[0] != threading.get_ident()
-
-
 def test_timeout_does_not_close_a_running_generator_and_can_be_rejoined():
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
 
@@ -481,123 +487,106 @@ def test_timeout_does_not_close_a_running_generator_and_can_be_rejoined():
             closed.set()
 
     stream = DevicePrefetchIterator(blocked(), MeshSpec().build())
-    consumer = threading.Thread(target=lambda: list(stream))
-    consumer.start()
-    try:
-        assert entered.wait(5)
-        with pytest.raises(TimeoutError):
-            stream.close(timeout=0.01)
-        assert not closed.is_set()
-        with pytest.raises(StopIteration):
-            next(stream)
-    finally:
-        release.set()
-        stream.close()
-        consumer.join(5)
-    assert not consumer.is_alive()
+    with drained(stream):
+        try:
+            assert entered.wait(5)
+            with pytest.raises(TimeoutError):
+                stream.close(timeout=0.01)
+            assert not closed.is_set()
+            with pytest.raises(StopIteration):
+                next(stream)
+        finally:
+            release.set()
     assert closed.is_set()
 
 
-def test_tokenized_stop_interrupts_next_then_finalizes_on_its_owner():
-    entered, stopped, closed = threading.Event(), threading.Event(), threading.Event()
-    owners = []
+@pytest.mark.parametrize("host", [False, True], ids=["mapped", "host"])
+@pytest.mark.parametrize("held", ["reading", "closing"])
+def test_a_stop_reaches_the_source_under_its_wrapper_as_it_reads_or_closes(host, held):
+    """A stop asked of a prefetcher whose source waits, in its read or its close, reaches the source through
+    the steps that wrap it, which then closes on the one thread that read it."""
+    entered, stopped, closed, owners = threading.Event(), threading.Event(), threading.Event(), []
 
-    class Blocking:
+    class Waiting:
         def __iter__(self):
             return self
 
-        def __next__(self):
+        def waits(self, when: str) -> None:
             owners.append(threading.get_ident())
-            entered.set()
-            stopped.wait()
+            if when == held:
+                entered.set()
+                stopped.wait()
+
+        def __next__(self):
+            self.waits("reading")
             raise StopIteration
 
         def request_stop(self):
             stopped.set()
 
         def close(self):
-            owners.append(threading.get_ident())
+            self.waits("closing")
             closed.set()
 
-    wrapped = mapped(lambda partition: Blocking(), dict)(DataPartition())
-    with DevicePrefetchIterator(wrapped, MeshSpec().build()) as stream:
-        consumer = threading.Thread(target=lambda: list(stream))
-        consumer.start()
+    def opened(partition):
+        return Waiting()
+
+    wrapped = _Host(opened(DataPartition()), (dict,)) if host else mapped(opened, dict)(DataPartition())
+    stream = DevicePrefetchIterator(wrapped, MeshSpec().build())
+    with drained(stream):
         try:
             assert entered.wait(5)
+            stream.close(timeout=5)
+            assert closed.is_set()
         finally:
-            stream.close()
-            consumer.join(5)
-        assert not consumer.is_alive()
-    assert stopped.is_set() and closed.is_set()
+            stopped.set()
     assert len(set(owners)) == 1 and owners[0] != threading.get_ident()
 
 
-@pytest.mark.parametrize("body_fails", [False, True])
-def test_source_close_failure_preserves_primary_and_is_reported_once(body_fails):
-    cleanup = OSError("source close failed")
-    primary = RuntimeError("body failed")
-    source = Source(close_failure=cleanup)
-    with (
-        pytest.raises((RuntimeError, OSError)) as raised,
-        DevicePrefetchIterator(source, MeshSpec().build()) as stream,
-    ):
+@pytest.mark.parametrize("failing", ["body", "close", "end"])
+def test_a_source_that_fails_to_close_is_reported_once_beside_the_failure_before_it(failing):
+    """A source's failure to close is what a read raises, at its end too, never a clean exhaustion; where the
+    block failed first, its failure stands with the source's noted on it."""
+    cleanup, primary = OSError("source close failed"), RuntimeError("body failed")
+    source = Source(end=0 if failing == "end" else None, close_failure=cleanup)
+    with (pytest.raises((RuntimeError, OSError)) as raised,
+          DevicePrefetchIterator(source, MeshSpec().build()) as stream):
         next(stream)
-        if body_fails:
+        if failing == "body":
             raise primary
-    assert raised.value is (primary if body_fails else cleanup)
-    if body_fails:
+    assert raised.value is (primary if failing == "body" else cleanup)
+    if failing == "body":
         assert any("source close failed" in note for note in primary.__notes__)
     stream.close()
-
-
-def test_eof_reports_finalization_failure_instead_of_clean_exhaustion():
-    cleanup = OSError("cannot finalize source")
-    source = Source(end=0, close_failure=cleanup)
-    with DevicePrefetchIterator(source, MeshSpec().build()) as stream:
-        with pytest.raises(OSError) as raised:
-            next(stream)
-        assert raised.value is cleanup
-        with pytest.raises(StopIteration):
-            next(stream)
-
+    with pytest.raises(StopIteration):
+        next(stream)
 
 
 def test_repeated_bounded_fit_releases_each_source_and_reuses_checkpointer(tmp_path):
-    opened = []
+    opened, run = [], trainer(tmp_path)
 
     def start():
-        source = Source()
-        opened.append(source)
-        return source
+        opened.append(Source())
+        return opened[-1]
 
-    checkpoints = Checkpoints(str(tmp_path))
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0),
-                      checkpoints=checkpoints)
-    data = Loader(lambda partition: start(), None, None, 8)
     for target in (1, 3):
-        state = trainer.fit(data, steps=target, checkpoint_every=1)
-        assert int(state.step) == target
+        assert int(run.fit(loader(start), steps=target, checkpoint_every=1).step) == target
         assert all(source.closed.is_set() for source in opened)
-    _, position = checkpoints.restore(share=DataPartition())
+    _, position = run.checkpoints.restore(share=DataPartition())
     assert json.loads(position) == {"position": 3}
-    trainer.fit(data, steps=3)
+    run.fit(loader(start), steps=3)
     assert len(opened) == 2
 
 
 def test_a_training_stream_that_runs_out_closes_and_ends_the_run_at_its_last_batch(tmp_path):
-    """A stream of one batch under a run of two steps ends the run at step 1, as a run of one step
-    would end: the stream closed, its final checkpoint written there with the position it stopped at,
-    and the run's outcome completed."""
-    source = Source(end=1)
-    checkpoints = Checkpoints(str(tmp_path))
-    tracker = RecordingTracker()
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0),
-                      checkpoints=checkpoints, tracker=tracker)
-    state = trainer.fit(Loader(lambda partition: source, None, None, 8), steps=2)
-    assert source.closed.is_set()
-    assert int(state.step) == checkpoints.latest == 1
-    assert json.loads(checkpoints.restore(share=DataPartition())[1]) == {"position": 1}
+    """A stream of one batch under a run of two steps ends the run at step 1, as a run of one step would end:
+    the stream closed, its final checkpoint written there with the position it stopped at, and the run's
+    outcome completed."""
+    source, tracker = Source(end=1), RecordingTracker()
+    run = trainer(tmp_path, tracker=tracker)
+    state = run.fit(loader(lambda: source), steps=2)
+    assert source.closed.is_set() and int(state.step) == run.checkpoints.latest == 1
+    assert json.loads(run.checkpoints.restore(share=DataPartition())[1]) == {"position": 1}
     assert [value.status for _, value in tracker.artifacts if isinstance(value, FitEnded)] == ["completed"]
 
 
@@ -628,11 +617,9 @@ def test_metric_failure_closes_owned_iterators_before_it_escapes(steps):
             raise AssertionError("zero-step fit opened training")
         return train
 
-    trainer = Trainer(Evaluated(), optax.sgd(0.01), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(evaluation_faults="raise"))
+    run = trainer(objective=Evaluated, advanced=TrainerAdvanced(evaluation_faults="raise"))
     with pytest.raises(np.linalg.LinAlgError):
-        trainer.fit(Loader(lambda partition: training(), lambda partition: validation, None, 8),
-                    steps=steps, eval_every=1, metrics=(InvalidMetric(),))
+        run.fit(loader(training, validation), steps=steps, eval_every=1, metrics=(InvalidMetric(),))
     assert train.closed.is_set() == (steps > 0)
     assert validation.closed.is_set()
     assert validation.owners[-1] == threading.get_ident()
@@ -654,24 +641,16 @@ def test_a_refusal_before_the_transfer_finalizes_the_untransferred_source(tmp_pa
         def close(self):
             closed.set()
 
-    def fit(steps):
-        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0),
-                          checkpoints=Checkpoints(str(tmp_path)))
-        trainer.fit(Loader(lambda partition: Uncheckpointable(), None, None, BATCH), steps=steps,
-                    checkpoint_every=1)
-
-    fit(1)
+    trainer(tmp_path).fit(loader(Uncheckpointable), steps=1, checkpoint_every=1)
     closed.clear()
     with pytest.raises(ValueError):
-        fit(2)
+        trainer(tmp_path).fit(loader(Uncheckpointable), steps=2, checkpoint_every=1)
     assert closed.is_set()
 
+
 def test_sigint_during_fit_restoration_closes_only_after_restoration_returns(tmp_path):
-    checkpoints = Checkpoints(str(tmp_path))
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0),
-                      checkpoints=checkpoints)
-    trainer.fit(Loader(lambda partition: Source(), None, None, 8), steps=1)
-    stopped = threading.Event()
+    run, stopped = trainer(tmp_path), threading.Event()
+    run.fit(loader(Source), steps=1)
 
     class Restoring(Source):
         restoring = False
@@ -695,7 +674,7 @@ def test_sigint_during_fit_restoration_closes_only_after_restoration_returns(tmp
     source = Restoring()
     try:
         with pytest.raises(KeyboardInterrupt):
-            trainer.fit(Loader(lambda partition: source, None, None, 8), steps=2)
+            run.fit(loader(lambda: source), steps=2)
         assert source.closed.is_set()
         assert len(set(source.owners)) == 1
         assert source.owners[0] != threading.get_ident()
@@ -703,13 +682,12 @@ def test_sigint_during_fit_restoration_closes_only_after_restoration_returns(tmp
         stopped.set()
 
 
-def test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals(tmp_path):
+def test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals():
     """A fit run inside an asyncio loop on the main thread takes the loop's wakeup fd for its waits on the
     data's workers (`dew.training.runtime.signal_wake`) and hands every signal it took to the loop's: the
     loop's own handler runs once the fit returns, and the loop's fd is set again, as it was."""
     import asyncio
 
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0))
     heard = []
 
     class Signalling(Source):
@@ -724,7 +702,7 @@ def test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals(tmp_path):
         try:
             own = signal.set_wakeup_fd(-1)
             signal.set_wakeup_fd(own)
-            trainer.fit(Loader(lambda partition: Signalling(), None, None, 8), steps=3)
+            trainer().fit(loader(Signalling), steps=3)
             after = signal.set_wakeup_fd(-1)
             signal.set_wakeup_fd(after)
             await asyncio.sleep(0)
@@ -736,43 +714,6 @@ def test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals(tmp_path):
     own, after = asyncio.run(fitted())
     assert own != -1 and after == own
     assert heard == [signal.SIGUSR1]
-
-
-@pytest.mark.parametrize("host", [False, True])
-def test_wrapped_cancellation_reaches_source_during_finalization(host):
-    entered, stopped, closed = threading.Event(), threading.Event(), threading.Event()
-
-    class Finalizing:
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            raise StopIteration
-
-        def request_stop(self):
-            stopped.set()
-
-        def close(self):
-            entered.set()
-            stopped.wait()
-            closed.set()
-
-    def opened(partition):
-        return Finalizing()
-
-    wrapped = _Host(opened(DataPartition()), (dict,)) if host else mapped(opened, dict)(DataPartition())
-    stream = DevicePrefetchIterator(wrapped, MeshSpec().build())
-    consumer = threading.Thread(target=lambda: list(stream))
-    consumer.start()
-    try:
-        assert entered.wait(5)
-        stream.close(timeout=1)
-        assert closed.is_set()
-    finally:
-        stopped.set()
-        stream.close()
-        consumer.join(5)
-    assert not consumer.is_alive()
 
 
 def test_failed_thread_creation_finalizes_the_unstarted_source(monkeypatch):
@@ -936,149 +877,85 @@ def test_a_source_with_no_deadline_of_its_own_closes_when_its_finalization_ends(
     assert finished.is_set()
 
 
-def test_a_mix_repeated_whole_goes_on_counting_each_corpus_on_its_second_pass():
-    """Two finite corpora mixed, each rejecting a third of its records, the mix repeated whole: the
-    second pass rewinds each corpus to its start, where the mix had not yet opened it, and its counts
-    go on from the first pass's, so each corpus counts the rows and rejections of both passes, every
-    counter its stages keep (rows 2016 and 2045)."""
-    chain = mix([from_grain(grain.MapDataset.source([{"i": np.int32(index)} for index in range(6)]), name)
-                 .filter_map(reject_thirds) for name in ("a", "b")]).repeat(2)
-    metrics = chain.stats(records=16)
-    assert (metrics["data/rows/a"], metrics["data/rows/b"]) == (8, 8)
-    # Every counter its stages keep goes on, the filter's rejections as the rows it delivered.
-    assert (metrics["data/rejected/a/third"], metrics["data/rejected/b/third"]) == (4, 4)
-
-
 def counted_source(name: str):
     """Six records of corpus `name`, each naming it, a third of them rejected (`reject_thirds`)."""
     records = [{"i": np.int32(index), "corpus": np.array(name)} for index in range(6)]
     return from_grain(grain.MapDataset.source(records), name).filter_map(reject_thirds)
 
 
-def delivered_and_counted(chain) -> tuple[dict[str, int], dict[str, float]]:
-    """Each corpus's rows a whole read of `chain` delivers, read as a validation split reads it
-    (`held`), no corpus repeated but as `chain` repeats it, and the counts the read's position holds
-    of them (`state_counts`), as `Pipeline.stats` reads them."""
-    from dew.data.compile import held
-    from dew.data.dataset import DataPartition
-    from dew.data.mixing import data_metrics, state_counts
+def mixed(passes: int = 2):
+    """Two corpora of six records mixed, a pass of eight rows, read as a validation split is (`held`)."""
+    return contextlib.closing(held(mix([counted_source("a"), counted_source("b")]).repeat(passes), batch=1)(
+        DataPartition()))
 
-    reader, delivered = held(chain, batch=1)(DataPartition()), {}
-    assert isinstance(reader, grain.DatasetIterator)
-    try:
-        for batch in reader:
-            for name in np.asarray(batch["corpus"]).reshape(-1):
-                delivered[str(name)] = delivered.get(str(name), 0) + 1
-        return delivered, data_metrics(state_counts(reader.get_state()).values())
-    finally:
-        reader.close()
+
+def counts(stream) -> dict[str, float]:
+    """The counts `stream`'s position holds of its corpora, as `Pipeline.stats` reads them."""
+    return data_metrics(state_counts(record(stream.get_state(), "a position")).values())
+
+
+def corpora(stream, rows: int | None = None) -> list[str]:
+    """The corpus of each row `stream` delivers next, its first `rows` alone where given."""
+    return [str(name) for batch in itertools.islice(stream, rows)
+            for name in np.asarray(batch["corpus"]).reshape(-1)]
 
 
 def test_a_nested_mix_repeated_whole_counts_every_corpus_it_delivered_on_both_passes():
-    """A mix whose first member is itself a mix, repeated whole and read pass by pass: every corpus,
-    at either level, counts every row the two passes delivered of it and twice the rejections of
-    one pass, the counts going on across the outer rewind that reopens the inner mix (row 2059)."""
-    def nested():
-        return mix([mix([counted_source("a"), counted_source("b")]), counted_source("c")])
+    """A mix whose first member is itself a mix, repeated whole: every corpus, at either level, counts every
+    row the two passes delivered of it and twice the rejections of one pass, the counts going on across the
+    rewind that reopens each (rows 2016, 2045, 2059), as `Pipeline.stats` reads them too."""
+    def read(passes: int) -> tuple[Counter, dict[str, float]]:
+        chain = mix([mix([counted_source("a"), counted_source("b")]), counted_source("c")]).repeat(passes)
+        with contextlib.closing(held(chain, batch=1)(DataPartition())) as stream:
+            delivered = Counter(corpora(stream))
+            return delivered, counts(stream)
 
-    once, rejected = delivered_and_counted(nested())
-    delivered, counted = delivered_and_counted(nested().repeat(2))
+    (once, rejected), (delivered, counted) = read(1), read(2)
     assert set(delivered) == {"a", "b", "c"}
     for name, rows in delivered.items():
         assert counted[f"data/rows/{name}"] == rows == 2 * once[name]
         assert counted[f"data/rejected/{name}/third"] == 2 * rejected[f"data/rejected/{name}/third"]
+    told = mix([counted_source("a"), counted_source("b")]).repeat(2).stats(records=16)
+    assert [told[f"data/{kind}"]
+            for kind in ("rows/a", "rows/b", "rejected/a/third", "rejected/b/third")] == [
+        8, 8, 4, 4]
 
 
-def test_a_mix_resumed_where_its_rewind_left_a_corpus_unopened_counts_as_the_read_it_resumes():
-    """A mix repeated whole and read one row past its rewind, where its second corpus has not opened
-    again and carries the first pass's counts (`_MixRead`, unopened): a read resumed from that
-    position delivers and counts every corpus as the read that went on from it (row 2059)."""
-    from dew._records import record
-    from dew.data.compile import held
-    from dew.data.dataset import DataPartition
-    from dew.data.mixing import data_metrics, state_counts
-
-    def opened():
-        stream = held(mix([counted_source("a"), counted_source("b")]).repeat(2), batch=1)(DataPartition())
-        assert isinstance(stream, grain.DatasetIterator)
-        return stream
-
-    def rest(stream) -> tuple[list[str], dict[str, float]]:
-        names = [str(name) for batch in stream for name in np.asarray(batch["corpus"]).reshape(-1)]
-        return names, data_metrics(state_counts(record(stream.get_state(), "validation state")).values())
-
-    went_on, resumed = opened(), opened()
-    try:
-        # One pass of the mix is eight rows: the ninth opens the first corpus again, the second not yet.
-        for _ in range(9):
-            next(went_on)
+def test_a_repeated_mix_restored_anywhere_counts_what_its_position_holds():
+    """A repeated mix restored one row past its rewind, where its second corpus has not opened again and
+    carries the first pass's counts, delivers and counts as the read that went on; restored in place after its
+    last pass, it counts what the restored position holds, not what the whole read reached; and rolled back to
+    where it had opened no corpus, it counts none (row 2059)."""
+    with mixed() as went_on, mixed() as resumed:
+        corpora(went_on, 3)
+        first_pass = record(went_on.get_state(), "a position")
+        corpora(went_on, 6)
         resumed.set_state(went_on.get_state())
-        assert rest(resumed) == rest(went_on)
-    finally:
-        went_on.close()
-        resumed.close()
-
-
-def test_a_repeat_restored_after_its_last_pass_counts_what_the_restored_position_holds():
-    """A mix repeated twice and read to its end, then restored in place to a position of its first
-    pass: its corpora count what that position holds, not what the whole read reached (row 2059)."""
-    from dew._records import record
-    from dew.data.compile import held
-    from dew.data.dataset import DataPartition
-    from dew.data.mixing import state_counts
-
-    stream = held(mix([counted_source("a"), counted_source("b")]).repeat(2), batch=1)(DataPartition())
-    assert isinstance(stream, grain.DatasetIterator)
-    try:
-        for _ in range(3):
-            next(stream)
-        saved = record(stream.get_state(), "validation state")
-        assert sum(1 for _ in stream) == 13
-        stream.set_state(saved)
-        assert state_counts(record(stream.get_state(), "validation state")) == state_counts(saved)
-    finally:
-        stream.close()
+        assert corpora(resumed) == corpora(went_on) and counts(resumed) == counts(went_on)
+        went_on.set_state(first_pass)
+        assert state_counts(record(went_on.get_state(), "a position")) == state_counts(first_pass)
+    with contextlib.closing(_diagnostic(mix([counted_source("a"), counted_source("b")]).repeat())) as reader:
+        start = reader.get_state()
+        corpora(reader, 6)
+        assert counts(reader)
+        reader.set_state(start)
+        assert not any(value for name, value in counts(reader).items()
+                       if name.startswith(("data/rows/", "data/rejected/")))
 
 
 def test_a_worker_repeat_restored_ended_keeps_the_counts_its_position_holds():
-    """A loading worker's repeat restored ended (`_Ended`: a pass of its inputs held none) reads no
-    more and keeps the position it was given, so its corpus's counts stand as they were saved (row
-    2059)."""
-    from dew.data.lowering import _Ended
-    from dew.data.mixing import Accepted, state_counts
-
+    """A loading worker's repeat restored ended (`_Ended`: a pass of its inputs held none) reads no more, and
+    its corpus's counts stand as they were saved (row 2059)."""
     def opened():
         rows = grain.MapDataset.source([{"i": np.int32(index)} for index in range(6)]).to_iter_dataset()
         return iter(_Ended(Accepted(rows, "a", "a")))
 
-    reading = opened()
+    reading, restored = opened(), opened()
     for _ in range(4):
         next(reading)
     saved = {**reading.get_state(), "ended": True}
-    restored = opened()
     restored.set_state(saved)
-    assert state_counts(restored.get_state()) == state_counts(saved)
-    assert next(restored, None) is None
-
-
-def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
-    """A mix read on and rolled back, in place, to its start, where it had opened no corpus: its
-    corpora count nothing, as nothing had been counted there; a rollback carries no counts, as a
-    repeat's rewind does (row 2059)."""
-    from dew._records import record
-    from dew.data.compile import _diagnostic
-    from dew.data.mixing import data_metrics, state_counts
-
-    with contextlib.closing(_diagnostic(mix([counted_source("a"), counted_source("b")]).repeat())) as reader:
-        start = reader.get_state()
-        for _ in range(6):
-            next(reader)
-        assert data_metrics(state_counts(record(reader.get_state(), "diagnostic state")).values())
-        reader.set_state(start)
-        rolled = data_metrics(state_counts(record(reader.get_state(), "diagnostic state")).values())
-        kinds = ("data/rows/", "data/rejected/")
-        counted = [value for name, value in rolled.items() if name.startswith(kinds)]
-        assert all(value == 0 for value in counted)
+    assert state_counts(restored.get_state()) == state_counts(saved) and next(restored, None) is None
 
 
 class Several(Exception):

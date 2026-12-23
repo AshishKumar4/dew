@@ -1,44 +1,38 @@
-"""Weighted corpora, elastic packed windows and the batch ramp.
-
-The three answer the same question: which records does global step k read?
-A mixture answers it with grain's proportional interleave over corpora that
-are shuffled and cycled before they are mixed, the packed loader answers it
-with a packing plan over the whole corpus, and a ramp answers it with a
-step-indexed batch cut out of that same order. So what is asserted here is
-which records a step holds, and that the answer does not change when a run
-is killed and resumed, when it is resumed on a different number of
-processes, or when its batch grows.
-
-A pool of processes is its shares here: each reader opens the stream for
-the `DataPartition` a process of that pool would read, which is the whole
-of what a loader learns about the pool. `tests/test_multiprocess.py` runs
-the same claims in real processes with a real checkpoint between them.
-"""
+"""Weighted corpora, packed windows, phases and the batch ramp: which records does global step k read? The
+answer does not change when a run is killed and resumed, on another number of processes, or as its batch
+grows. A pool of processes is its shares here (`DataPartition`); tests/test_multiprocess.py runs the same
+claims in real processes."""
 
 import collections
 import contextlib
 import dataclasses
 import itertools
 import json
+import threading
 from pathlib import Path
 
 import grain.python as pygrain
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from affine_run import FEATURES, Affine
 from recording import RecordingTracker, finite
 from resumed_support import positioned, resumed_pass
+from scenario_contract import kept_until
+from test_data_elastic import starved
 from token_support import write_token_corpus
 
 from dew import _position
-from dew.batch import VALID_ROWS, freeze, thaw
+from dew.batch import PHASE, VALID_ROWS, freeze, thaw
+from dew.config import RunConfig, TrainerConfig
 from dew.data import Files, Loading, Memory, Phase, Steps, Tokens, from_grain, phases, presets
-from dew.data.compile import compile, held, iterate, publish, validation
+from dew.data.analysis import STATED_SHARES
+from dew.data.cache import Cache
+from dew.data.compile import compile, fitted, held, iterate, publish, validation
 from dew.data.dataset import (
     CAPTION,
-    Closeable,
     DataPartition,
     GlobalStream,
     Loader,
@@ -49,15 +43,25 @@ from dew.data.dataset import (
     StepPhases,
 )
 from dew.data.images import EncodeCaptions
-from dew.data.pipeline import Pipeline, mix
+from dew.data.mixing import KeyedMix, ProportionalSelection, Proportions, TokenDeficit
+from dew.data.pipeline import ObjectiveData, Pipeline, mix
 from dew.data.plan import Manifest, Plan
 from dew.data.ramp import ramped
+from dew.data.records import decode, encode
 from dew.data.sources import TokenFiles
+from dew.data.steps.text import CountTargets
+from dew.data.text import Tokenize
+from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective, Ratio
-from dew.optim import AdamW
+from dew.optim import AdamW, OptimConfig
+from dew.telemetry.compiles import Compiles
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training.ahead import first_step_batch
+from dew.training.cooldown import Cooldowns
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
+ONE = DataPartition()
+READS = pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
 
 
 class Indexed:
@@ -78,137 +82,291 @@ class Indexed:
         return {"id": np.int32(self.tag * 1000 + index)}
 
 
+def corpus(tag: int, records: int, name: str | None = None) -> Pipeline:
+    """The `tag`th corpus, its record `i` of id `1000 tag + i`."""
+    return Pipeline(Memory(Indexed(tag, records)), name=name)
+
+
 def ids(batches) -> list[list[int]]:
     """The record ids of each batch, in row order."""
-    return [[int(value) for value in batch["id"]] for batch in batches]
+    return [np.asarray(batch["id"]).tolist() for batch in batches]
 
 
 def taken(stream, batches: int) -> list[list[int]]:
     return ids(itertools.islice(stream, batches))
 
 
-def pooled(build, processes: int, batches: int, state: bytes | None = None,
-           rows=ids) -> list:
-    """The global batches a pool of `processes` reads, each row where the
-    share that holds it put it: share p owns rows p, p + n, ... of a step,
-    which is how a compiled global order is sliced. `build` opens the stream
-    a share reads."""
+def flat(steps) -> list:
+    return list(itertools.chain.from_iterable(steps))
+
+
+def of(tag: int, values) -> list[int]:
+    """The places in corpus `tag` of its records among the ids `values`, in order."""
+    return [value % 1000 for value in values if value // 1000 == tag]
+
+
+def loaded(chain: Pipeline, read: str = "memory", **settings) -> Loader:
+    return compile(chain, read=read, loading=READ, **settings)
+
+
+def read_of(chain: Pipeline, batches: int, read: str = "memory", state: bytes | None = None,
+            rows=ids, **settings) -> list:
+    """The first `batches` steps of a training read of `chain`, from the position `state` where given."""
+    with positioned(loaded(chain, read, **settings).train, state=state) as stream:
+        return rows(itertools.islice(stream, batches))
+
+
+def pooled(build, processes: int, batches: int, state: bytes | None = None, rows=ids) -> list:
+    """The global batches a pool of `processes` reads, each row where the share that holds it put it: share p
+    owns rows p, p + n, ... of a step. `build` opens the stream a share reads."""
     shards = []
     for index in range(processes):
         with positioned(build, DataPartition(index, processes), state=state) as stream:
             shards.append(rows(itertools.islice(stream, batches)))
-    return [[row for held in zip(*step, strict=True) for row in held] for step in zip(*shards, strict=True)]
+    return [flat(zip(*step, strict=True)) for step in zip(*shards, strict=True)]
 
 
-def cursor(build, batches: int, partition: DataPartition | None = None) -> bytes:
-    with contextlib.closing(build(DataPartition() if partition is None else partition)) as stream:
+def cursor(build, batches: int, partition: DataPartition = ONE) -> bytes:
+    with contextlib.closing(build(partition)) as stream:
         collections.deque(itertools.islice(stream, batches), maxlen=0)
         return stream.get_state()
 
 
-# --------------------------------------------------------------------------
-# Weighted mixtures
-# --------------------------------------------------------------------------
-
-def two_corpora(weights=(0.75, 0.25), records=(40, 8), seed=0) -> Pipeline:
-    """Wiki and code records, each reshuffled every epoch and cycled, mixed at `weights`."""
-    wiki, code = (Pipeline(Memory(Indexed(tag, count)), name=name).shuffle(seed).repeat()
-                  for name, tag, count in (("wiki", 1, records[0]), ("code", 2, records[1])))
-    return mix([wiki, code], weights=weights)
+# --- weighted mixtures ---------------------------------------------------------------
 
 
-def mixed(corpora, batch=4, seed=0):
-    return compile(corpora.batch(batch), read="memory", seed=seed, loading=READ).train
+def two_corpora(weights=(0.75, 0.25), seed: int = 0) -> Pipeline:
+    """Forty wiki and eight code records, each reshuffled every epoch and cycled, mixed at `weights`."""
+    return mix([corpus(1, 40, "wiki").shuffle(seed).repeat(), corpus(2, 8, "code").shuffle(seed).repeat()],
+               weights=weights)
 
 
-def test_a_mixtures_batches_hold_each_corpus_share_its_small_corpus_coming_round_in_its_seeds_order():
-    """The interleave is proportional per prefix, so the weights hold inside a batch and not only over the
-    run: a step of four at 3:1 is three wiki records and one code record, every step. Weights are shares of
-    a step, not of the data: the corpora are cycled before they are mixed, so eight code records at a
-    quarter of the batch are read again long before the forty wiki records are through. The same seed
-    reads the same order, another another."""
-    batches = taken(mixed(two_corpora())(DataPartition()), 10)
-    for step in batches:
-        assert sum(value // 1000 == 2 for value in step) == 1, step
-        assert sum(value // 1000 == 1 for value in step) == 3, step
-    seen = [value for step in batches for value in step]
-    code = [value for value in seen if value // 1000 == 2]
-    wiki = [value for value in seen if value // 1000 == 1]
-    assert len(code) == 10 and len(set(code)) == 8, "the small corpus never repeated"
-    assert len(wiki) == 30 and len(set(wiki)) == 30, "the large corpus repeated a record"
-    assert taken(mixed(two_corpora())(DataPartition()), 5) == batches[:5]
-    assert taken(mixed(two_corpora(seed=1), seed=1)(DataPartition()), 5) != batches[:5]
+def test_a_mixtures_steps_hold_each_corpus_share_at_any_process_count_and_resume_on_any():
+    """The interleave is proportional per prefix: a step of four at 3:1 is three wiki records and one code
+    record, every step, the small corpus coming round long before the large one is through, in its seed's
+    order. The mixing runs ahead of the shard, so global batch k is the same records in the same places at
+    any process count, and one process or four carry on where two stopped."""
+    batches = read_of(two_corpora().batch(4), 10, seed=0)
+    assert all(len(of(2, step)) == 1 and len(of(1, step)) == 3 for step in batches)
+    wiki, code = of(1, flat(batches)), of(2, flat(batches))
+    assert len(code) == 10 and len(set(code)) == 8 and len(set(wiki)) == len(wiki) == 30
+    assert read_of(two_corpora().batch(4), 5, seed=0) == batches[:5]
+    assert read_of(two_corpora(seed=1).batch(4), 5, seed=1) != batches[:5]
 
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_a_mixtures_corpora_shuffled_by_one_seed_read_in_orders_of_their_own(read):
-    """Corpora of one length, each shuffled by one seed, read in orders of their own in a mix, each by its
-    seed and its key in the mixture, so a corpus keeps its order whichever others the mix holds (row
-    3840)."""
-    def orders(names: tuple[str, ...]) -> list[list[int]]:
-        corpora = [Pipeline(Memory(Indexed(tag, 16)), name=name).shuffle(5, **(
-            {"window": 16} if read == "streamed" else {})).repeat() for tag, name in enumerate(names, 1)]
-        stream = compile(mix(corpora).batch(4), read=read, loading=READ).train(DataPartition())
-        try:
-            seen = [value for step in taken(stream, 8) for value in step]
-        finally:
-            stream.close()
-        # Each corpus's records as it read them, by their place in it.
-        return [[value % 1000 for value in seen if value // 1000 == tag][:12]
-                for tag in range(1, len(names) + 1)]
-
-    wiki, code = orders(("wiki", "code"))
-    assert wiki != code
-    assert orders(("wiki", "news"))[0] == wiki
-
-
-def test_a_named_chains_order_is_its_names_and_a_position_of_another_name_is_refused():
-    """A named chain read alone shuffles by its name, as a mixture reads it as its member, so its plan
-    records the name: a position it saved is refused by the chain under another name,
-    which reads another permutation of the same records, and resumes under its own (row 3840)."""
-    def opened(name: str):
-        chain = Pipeline(Memory(Indexed(1, 16)), name=name).shuffle(5).repeat().batch(4)
-        return compile(chain, read="indexed", loading=READ).train(DataPartition())
-
-    with contextlib.closing(opened("wiki")) as saving:
-        taken(saving, 1)
-        saved = saving.get_state()
-        expected = taken(saving, 1)
-    with contextlib.closing(opened("code")) as other, pytest.raises(ValueError):
-        other.set_state(saved)
-    with contextlib.closing(opened("wiki")) as same:
-        same.set_state(saved)
-        assert taken(same, 1) == expected
-
-
-def test_a_mixtures_position_resumes_on_another_process_count():
-    """The mixing runs ahead of the shard, so global batch k is the same
-    records at any process count and the count two processes saved is where
-    one process or four carry on."""
-    # The global batch is eight whatever the count; each share reads its
-    # part of it.
     def position(index, row):
         return {"id": np.asarray([row["id"], index], np.int64)}
 
-    build = mixed(two_corpora().map_with_index(position, identity="source-position@1"), batch=8)
-    def positions(batches):
-        return [[tuple(map(int, pair)) for pair in batch["id"]] for batch in batches]
+    def places(steps):
+        return [[tuple(map(int, pair)) for pair in batch["id"]] for batch in steps]
 
-    whole = pooled(build, 1, 6, rows=positions)
-    records = [pair for batch in whole for pair in batch]
+    build = loaded(two_corpora().map_with_index(position, identity="source-position@1").batch(8),
+                   seed=0).train
+    whole = pooled(build, 1, 6, rows=places)
+    records = flat(whole)
     assert len(set(records)) == len({ident for ident, _ in records}) == len({index for _, index in records})
-    for processes in (2, 4):
-        assert pooled(build, processes, 6, rows=positions) == whole
-
     state = cursor(build, 2, DataPartition(0, 2))
+    for processes in (2, 4):
+        assert pooled(build, processes, 6, rows=places) == whole
     for processes in (1, 4):
-        assert pooled(build, processes, 4, state, rows=positions) == whole[2:]
+        assert pooled(build, processes, 4, state, rows=places) == whole[2:]
+
+
+@READS
+def test_a_corpus_reads_in_an_order_of_its_own_name_whichever_mixture_holds_it(read):
+    """Corpora of one length shuffled by one seed read in orders of their own in a mix, each by its seed and
+    its key there (row 3840); a chain read alone shuffles by its name, and a position it saved is refused by
+    the chain under another."""
+    window = {"window": 16} if read == "streamed" else {}
+
+    def orders(*names: str) -> list[list[int]]:
+        chain = mix([corpus(tag, 16, name).shuffle(5, **window).repeat() for tag,
+                     name in enumerate(names, 1)])
+        seen = flat(read_of(chain.batch(4), 8, read))
+        return [of(tag, seen)[:12] for tag in range(1, len(names) + 1)]
+
+    wiki, code = orders("wiki", "code")
+    assert wiki != code and orders("wiki", "news")[0] == wiki
+    if read != "indexed":
+        return
+    named = {name: corpus(1, 16, name).shuffle(5).repeat().batch(4) for name in ("wiki", "code")}
+    resumed_pass(loaded(named["wiki"], read), 2, (1,), lambda batch: batch["id"].tolist())
+    with positioned(loaded(named["code"], read).train) as other, pytest.raises(ValueError):
+        other.set_state(cursor(loaded(named["wiki"], read).train, 1))
+
+
+def grains_corpora(weights) -> pygrain.MapDataset:
+    """Grain's own weighted mix (`MapDataset.mix`) of one repeated corpus a weight, each position the number
+    of the corpus read there: the reference a mix's member order is held to."""
+    return pygrain.MapDataset.mix([pygrain.MapDataset.range(1).map(lambda _, tag=tag: tag).repeat()
+                                   for tag in range(len(weights))], weights)
+
+
+@pytest.mark.parametrize(("weights", "lengths"), [
+    ((1, 10, 15), (300, 40, 900)), ((0.3, 0.7), (300, 300)), ((71, 20, 9), (50, 800, 7)), ((1.0,), (12,))])
+def test_dews_weighted_selection_reads_the_records_grains_mix_reads(weights, lengths):
+    """Each position of a mixture reads the corpus and record Grain's own weighted mix reads there, until
+    the corpus it stops at would read a record twice; an epoch of repeated corpora is Grain's positions by
+    which every corpus has been read once; and a corpus of no records is refused, as Grain refuses it."""
+    parents = [pygrain.MapDataset.range(1000 * index, 1000 * index + length)
+               for index, length in enumerate(lengths, 1)]
+    ours = pygrain.MapDataset.select_from_datasets(parents, ProportionalSelection(lengths, weights))
+    assert list(ours) == list(pygrain.MapDataset.mix(parents, weights))
+    with pytest.raises(ValueError):
+        ProportionalSelection((*lengths[:-1], 0), weights)
+    data = loaded(mix([corpus(tag, size, f"corpus-{tag}").repeat() for tag, size in enumerate(lengths, 1)],
+                      weights=weights).batch(1))
+    grains, reads, covered = grains_corpora(weights), [0] * len(lengths), 0
+    while any(read < size for read, size in zip(reads, lengths, strict=True)):
+        reads[grains[covered]] += 1
+        covered += 1
+    assert data.records == covered
+
+
+def test_an_epoch_of_a_mix_of_corpora_written_without_repeats_reads_every_corpus_whole():
+    """An epoch's steps read every record of the corpus it ends on once and every record of the others: the
+    slow corpus's tail is not skipped by the mix starting over at its shortest corpus's end."""
+    data, _ = fitted(mix([corpus(1, 40, "a"), corpus(2, 200, "b")], weights=(1, 10)).batch(4).read("memory")
+                     .workers(0), None, objective=ObjectiveData())
+    values = flat(taken(data.train(ONE), data.steps_per_epoch))
+    assert sorted(of(1, values)) == list(range(40)) and set(of(2, values)) == set(range(200))
+
+
+def test_a_seeded_mix_permutes_each_windows_corpus_choices_at_their_exact_shares_and_records_its_seed():
+    """A mix seeded (`mix(seed=)`) reads its corpora in an order each window of the mix draws (300 positions
+    for three equal weights), other than another seed's and Grain's schedule, each corpus 100 times a window,
+    and counts any prefix as it read it (`Proportions.counts`), indexed or streamed. A phase after 100 steps
+    reads on each corpus where the mix left it. Its record reads back to the same order, a plan of another
+    seed refuses its own, as a shuffle's streamed window does, and corpora too short for a window end it at
+    the first position that would read past one, alike either way."""
+    def chosen(chain, read: str) -> list[int]:
+        return [int(row["id"]) for row in iterate(chain, read=read)]
+
+    def three(seed) -> Pipeline:
+        return mix([corpus(tag, 600) for tag in (0, 1, 2)], seed=seed)
+
+    schedule = [0, 1, 2] * 600
+    for read in ("memory", "streamed"):
+        plain, *seeded = ([value // 1000 for value in chosen(three(seed), read)] for seed in (None, 0, 1))
+        assert plain == schedule and schedule not in seeded and seeded[0][:6] != seeded[1][:6]
+        for seed, corpora in enumerate(seeded):
+            proportions = Proportions.of((1.0, 1.0, 1.0), seed)
+            assert all(np.bincount(window, minlength=3).tolist() == [100] * 3
+                       for window in itertools.batched(corpora, 300))
+            assert all(proportions.counts(prefix) == tuple(np.bincount(corpora[:prefix], minlength=3))
+                       for prefix in range(0, len(corpora) + 1, 37))
+    both = mix([corpus(0, 600).repeat(), corpus(1, 600).repeat()], seed=3)
+    read = flat(read_of(phases(Phase(both, Steps(100)), Phase(both)).batch(4), 300))
+    for tag in (0, 1):
+        assert len(of(tag, read)) >= 600 and sorted(of(tag, read)[:600]) == list(range(600))
+
+    chain = mix([Memory([{"id": 1000 * tag + at} for at in range(600)]) for tag in (0, 1, 2)], seed=4)
+    assert chosen(decode(json.loads(json.dumps(encode(chain)))), "memory") == chosen(chain, "memory")
+    for own, other in ((three(4), three(5)),
+                       (corpus(0, 600).shuffle(0), corpus(0, 600).shuffle(0, streamed=16))):
+        mine, theirs = (loaded(each.batch(4)).plan for each in (own, other))
+        assert mine is not None and theirs is not None and mine.check(mine.record()) == ()
+        with pytest.raises(ValueError):
+            mine.check(theirs.record())
+    short = [chosen(mix([corpus(0, 3), corpus(1, 5)], seed=0), read) for read in ("memory", "streamed")]
+    assert short[0] == short[1] and len(set(short[0])) == len(short[0]) > 0
+
+
+@pytest.mark.parametrize("read", ["indexed", "streamed"])
+def test_an_unseeded_mix_reads_its_members_and_names_their_states_in_the_order_it_declares_them(read):
+    """A mix of no seed reads 'z' before 'a' as it declares them, streamed as by index; and its position holds
+    each member's state and counts in that order, so every process of a run writes the same bytes."""
+    chain = mix([corpus(1, 64, "z").repeat(), corpus(2, 64, "a").repeat()]).batch(4)
+    assert read_of(chain, 2, read) == [[1000, 2000, 1001, 2001], [1002, 2002, 1003, 2003]]
+    names, found = ["zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "eta"], []
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            members = [key.split(":")[-1] for key in value]
+            if len(value) == len(names) and set(members) == set(names):
+                found.append(members)
+        for entry in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+            walk(entry)
+
+    many = mix([corpus(tag, 8, name) for tag, name in enumerate(names)])
+    build = loaded(many.filter(_unless_third, reason="third").batch(4), read).train
+    for batches in (0, 1, 3):
+        walk(json.loads(cursor(build, batches)))
+    assert found and all(order == names for order in found), found
+
+
+@READS
+def test_a_mix_ends_after_its_first_exhausted_members_last_record_whatever_its_read(read, tmp_path):
+    """A held-out pass of a mix at 2:1 ends once the shorter member's one record is read, from memory, a take
+    or files, whose missing offsets it provisions where a run's streamed validation refuses them."""
+    many, one = ([{"id": start + i} for i in range(size)] for start, size in ((0, 100), (1000, 1)))
+
+    def mixed(left, right) -> Pipeline:
+        return mix([left, right], weights=[2, 1]).batch(1).read(read).loading(READ)
+
+    def assert_pass(chain) -> None:
+        with contextlib.closing(held(chain)(ONE)) as reader:
+            assert ids(reader) == [[0], [1], [1000]]
+
+    assert_pass(mixed(Memory(many), Memory(one)))
+    assert_pass(mixed(Memory(many), Pipeline(Memory([{"id": 1000 + i} for i in range(100)])).take(1)))
+    if read == "memory":
+        return
+    if read == "streamed":
+        with contextlib.closing(compile(mixed(Memory(many), Memory(one))).train(ONE)) as reader:
+            assert taken(reader, 6) == [[0], [1], [1000], [2], [3], [1000]]
+    sources = []
+    for name, records in (("many", many), ("one", one)):
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        sources.append(Files(str(path), format="jsonl"))
+    if read == "streamed":
+        with pytest.raises(ValueError):
+            loaded(Pipeline(Memory(one)).repeat().batch(1), read, validation=mixed(*sources))
+        assert_pass(mixed(*sources))
+    for source in sources:
+        source.provision()
+    assert_pass(mixed(*sources))
+
+
+@pytest.mark.parametrize("by", ["records", "tokens"])
+def test_a_member_absent_from_a_restored_mix_starts_at_its_first_row(by):
+    """Restoring one snapshot to a live or a freshly opened mix gives the same suffix, a new member's among
+    them, which the live mix has already opened and read."""
+    def reader(keys):
+        parents = [pygrain.MapDataset.source([{"id": f"{key}{i}"} for i in range(12)]).to_iter_dataset()
+                   for key in keys]
+        weights = [1] * len(keys)
+        return iter(KeyedMix(parents, weights, keys) if by == "records" else
+                    TokenDeficit(parents, weights, keys, tokens=lambda row: 1, names=keys, labels=keys,
+                                 streaks=[None] * len(keys)))
+
+    with contextlib.closing(reader(["a"])) as old:
+        next(old)
+        saved = old.get_state()
+    suffixes = []
+    for before in (6, 0):
+        with contextlib.closing(reader(["a", "b"])) as opened:
+            list(itertools.islice(opened, before))
+            opened.set_state(saved)
+            suffixes.append([row["id"] for row in itertools.islice(opened, 6)])
+    assert suffixes[0] == suffixes[1]
+
+
+@pytest.mark.parametrize(("by", "read"), [("tokens", "indexed"), ("tokens", "streamed"),
+                                          ("records", "streamed")])
+def test_a_finite_mixture_resumed_after_a_member_ends_reads_what_the_uninterrupted_one_reads(by, read):
+    """Resumed at any step it reads the rest, the row a member had already started included, where a resume
+    once advanced every member again and ended on one that was done."""
+    chain = mix([_token_rows("a", 1, 3, count=1).repeat(1), _token_rows("b", 2, 8, count=3).repeat(1)],
+                weights=[1, 3], by=by).batch(1)
+    steps = len(read_of(chain, 100, read))
+    assert steps > 1
+    resumed_pass(loaded(chain, read), steps, range(1, steps), lambda batch: batch["id"].tolist())
 
 
 @dataclasses.dataclass(frozen=True)
 class Halved:
-    """A host step that cuts each batch to a shape of its own, as a stream
-    that pads each batch only to its longest record does."""
+    """A host step that cuts each batch to a shape of its own."""
 
     single_reader = True
 
@@ -216,89 +374,94 @@ class Halved:
         return {"id": batch["id"][:2]}
 
 
-def test_a_cut_stream_maps_every_batch_and_is_read_by_one_process():
-    """The training stream and the validation pass alike."""
-    held = Pipeline(Memory(Indexed(3, 6)), name="held").batch(4).map(Halved())
-    data = compile(two_corpora().batch(4).map(Halved()), validation=held, read="memory", loading=READ)
-    assert [len(batch) for batch in taken(data.train(DataPartition()), 3)] == [2, 2, 2]
+def test_a_validation_pass_reads_each_record_at_most_once_and_marks_what_fills_it():
+    """A mixed pass keeps the weights and each split's own order and stops before any corpus comes round; the
+    copy filling a short batch stays marked through a host step that returns only the fields it projects (row
+    3937); and a step that cuts a batch to a shape of its own runs on every batch of a training or a
+    validation read, which one process reads alone."""
+    def valid(batch) -> list[bool]:
+        return np.asarray(batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool))).tolist()
+
+    mixed = mix([corpus(1, 40), corpus(2, 8)], weights=(0.75, 0.25))
+    with contextlib.closing(validation(mixed, batch=4, loading=READ)(ONE)) as reader:
+        read = [value for batch in reader for value,
+                real in zip(batch["id"].tolist(), valid(batch), strict=True)
+                if real]
+    assert len(read) == len(set(read)) == 32
+    assert read[:8] == [1000, 1001, 1002, 2000, 1003, 1004, 1005, 2001]
+    projected = corpus(1, 3).batch(2).map(lambda batch: {"id": batch["id"]})
+    with contextlib.closing(validation(projected, batch=2, loading=READ)(ONE)) as reader:
+        assert [valid(batch) for batch in reader] == [[True, True], [True, False]]
+    data = loaded(two_corpora().batch(4).map(Halved()),
+                  validation=corpus(3, 6, "held").batch(4).map(Halved()))
+    assert [len(batch) for batch in taken(data.train(ONE), 3)] == [2, 2, 2]
     for reader in (data.train, data.val):
         with pytest.raises(ValueError):
             reader(DataPartition(0, 2))
 
 
-def test_a_validation_pass_keeps_its_rows_mask_through_a_host_projection():
-    """Three records read in batches of two fill their last batch with a copy its real-row mask
-    (`VALID_ROWS`) marks: a host step after the batch that returns only the fields it projects keeps the
-    reader's mask, as it keeps its examples count, so the copy is counted once, where the projection
-    dropped the mask and a loss counted the third record twice (row 3937)."""
-    def projected(batch):
-        return {"id": batch["id"]}
-
-    held = validation(Pipeline(Memory(Indexed(1, 3))).batch(2).map(projected), batch=2,
-                      loading=READ)(DataPartition())
-    try:
-        # A whole batch marks no row, each one real (`Objective.row_weights`).
-        masks = [np.asarray(batch[VALID_ROWS]).tolist() if VALID_ROWS in batch else [True] * len(batch["id"])
-                 for batch in held]
-    finally:
-        held.close()
-    assert masks == [[True, True], [True, False]]
-
-
-def test_a_validation_pass_over_a_mixture_reads_each_record_at_most_once():
-    """A mixed pass keeps the weights and each split's own order, and stops
-    before any corpus comes round, so a score is a score of the same records
-    every time."""
-    wiki, code = (Pipeline(Memory(Indexed(tag, count))) for tag, count in ((1, 40), (2, 8)))
-    held = validation(mix([wiki, code], weights=(0.75, 0.25)), batch=4, loading=READ)(DataPartition())
-    try:
-        read = [int(value) for batch in held
-                for value in batch["id"][batch.get(VALID_ROWS, np.ones(4, bool))]]
-    finally:
-        held.close()
-
-    assert len(read) == 32, "a pass runs until the first corpus would repeat"
-    assert len(set(read)) == len(read), "a record was scored twice"
-    assert read[:8] == [1000, 1001, 1002, 2000, 1003, 1004, 1005, 2001]
-
-
-@pytest.mark.parametrize("count, weights", [(0, ()), (2, (1.0,)), (2, (1.0, 0.0)), (2, (1.0, -1.0))])
-def test_a_mixture_that_is_not_one_is_refused(count, weights):
-    """A mixture is one or more datasets with one finite, positive weight each."""
-    corpora = [Pipeline(Memory(Indexed(tag, 8))) for tag in range(1, count + 1)]
+def test_a_mixture_that_is_not_one_is_refused(tmp_path):
+    """A mixture is one or more chains of records, each with one finite positive weight, their tokens of one
+    tokenizer: no batched member, whose steps after its batch would be dropped. A corpus whose first record
+    fails raises its own error."""
+    for count, weights in ((0, ()), (2, (1.0,)), (2, (1.0, 0.0)), (2, (1.0, -1.0))):
+        with pytest.raises(ValueError):
+            mix([corpus(tag, 8) for tag in range(count)], weights=weights)
     with pytest.raises(ValueError):
-        mix(corpora, weights=weights)
+        loaded(mix([corpus(1, 4, "a").batch(1).map(Halved()), corpus(2, 4, "b")]).batch(1), "indexed")
+    stores = {packed_corpus(tmp_path / "first"): 1.,
+              document_dir(tmp_path / "second", [[101, 102, 103]], tokenizer="gpt2"): 1.}
+    with pytest.raises(ValueError):
+        loaded(mixed_packed(stores).batch(4))
+    broken = corpus(1, 4, "broken").map(lambda row: {"id": row["absent"]})
+    for read in ("indexed", "streamed"):
+        with (positioned(loaded(mix([broken.repeat(), corpus(2, 4, "plain").repeat()]).batch(2), read).train)
+              as stream, pytest.raises(KeyError)):
+            next(stream)
 
 
-# --------------------------------------------------------------------------
-# Mixtures of stores of rows
-# --------------------------------------------------------------------------
+class Seen:
+    """`rows` records of a corpus that marks itself in `touched` whenever one of them is read."""
+
+    def __init__(self, rows: int, corpus: int, touched: set[int]):
+        self.rows, self.corpus, self.touched = rows, corpus, touched
+
+    def __len__(self) -> int:
+        return self.rows
+
+    def __getitem__(self, index: int) -> dict:
+        self.touched.add(self.corpus)
+        return {"id": np.int64(self.corpus * 1000 + index)}
 
 
-@pytest.mark.parametrize("read", ["memory", "streamed"])
-def test_sources_from_different_stores_mix_before_the_share_cut(read, tmp_path):
-    """Rows of a file and records in memory, read by index or streamed, hold their shares in every batch."""
-    rows = tmp_path / "rows.jsonl"
-    rows.write_text("\n".join(json.dumps({"index": 1000 + row}) for row in range(40)))
-    files = Pipeline(Files(str(rows), format="jsonl")).map(lambda row: {"id": np.int32(row["index"])})
-    memory = Pipeline(Memory([{"id": np.int32(2000 + index)} for index in range(8)]))
-    window = 64 if read == "streamed" else None
-    corpora = [corpus.shuffle(0, window=window).repeat() for corpus in (files, memory)]
-    data = compile(mix(corpora, weights=(3, 1)).batch(4), read=read, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        assert all(sum(value >= 2000 for value in batch) == 1 for batch in taken(stream, 8))
+@pytest.mark.parametrize("members", [300, 4])
+def test_a_mix_of_hundreds_of_corpora_reads_with_one_read_budget_and_only_the_corpora_it_draws(members):
+    """A mix of many corpora, each shuffled, repeated and filtered as a run's sources are, holds no more
+    threads than one read of them all and opens only the corpora it draws, here the two that carry its
+    weight (row 2016: 300 thread pools, and every corpus's first row read)."""
+    touched: set[int] = set()
+    corpora = [Pipeline(from_grain(pygrain.MapDataset.source(Seen(64, tag, touched)), f"seen-{tag}"))
+               .shuffle(tag).repeat().filter(lambda row: True, identity="kept@1") for tag in range(members)]
+    data = compile(mix(corpora, [1.0, 1.0] + [1e-9] * (members - 2)).batch(8), read="indexed", seed=0,
+                   loading=Loading(workers=0, threads=16, read_buffer=16, cache=False))
+    before = threading.active_count()
+    touched.clear()
+    with contextlib.closing(data.train(ONE)) as reader:
+        taken(reader, 4)
+        assert threading.active_count() - before <= 16 and touched == {0, 1}
+
+
+# --- stores of packed rows ---------------------------------------------------------------
 
 
 def document_dir(root: Path, documents, eos: int = 0, tokenizer: str = "byte") -> str:
     """A token store whose stream is `documents`, each closed by eos."""
-    stream = np.concatenate([np.asarray([*list(document), eos], np.uint16)
-                             for document in documents])
+    stream = np.concatenate([np.asarray([*list(document), eos], np.uint16) for document in documents])
     return write_token_corpus(root, stream, vocab_size=256, eos_id=eos, tokenizer=tokenizer).train
 
 
 def packed_corpus(root: Path, documents: int = 40, length: int = 3) -> str:
-    # Document i is the value i + 1 repeated, so a window's values name the
-    # documents packed into it and the padding names none.
+    """Document i is the value i + 1 repeated, so a window's values name the documents packed into it."""
     return document_dir(root, [[index + 1] * length for index in range(documents)])
 
 
@@ -307,60 +470,19 @@ def packed(url: str) -> Pipeline:
     return TokenFiles(url).pipe(presets.lm, None, seq_len=8, batch=None, pack="first-fit", bins=2)
 
 
-def ordered(corpus: Pipeline, seed: int = 0) -> Pipeline:
-    """Packed rows in the order a run trains on them: shuffled and repeated."""
-    return corpus.shuffle(seed).repeat()
-
-
-def trained(chain: Pipeline, batch: int = 4) -> Loader:
-    return compile(chain.batch(batch), read="memory", loading=READ)
-
-
 def mixed_packed(stores: dict[str, float]) -> Pipeline:
     """Token stores' packed rows mixed by their tokens at their weights, each in a run's order."""
-    return mix([ordered(packed(url)) for url in stores], weights=list(stores.values()), by="tokens")
+    return mix([packed(url).shuffle(0).repeat() for url in stores], weights=list(stores.values()),
+               by="tokens")
 
 
 def windows_of(batches) -> list[list[tuple[int, ...]]]:
     """Each batch as its rows' token windows."""
-    return [[tuple(int(value) for value in row) for row in batch["text"]]
-            for batch in batches]
+    return [[tuple(row) for row in np.asarray(batch["text"]).tolist()] for batch in batches]
 
 
 def packed_rows(stream, batches: int) -> list[list[tuple[int, ...]]]:
     return windows_of(itertools.islice(stream, batches))
-
-
-def test_a_packed_step_is_the_same_windows_at_every_process_count_and_resumes_on_any(tmp_path):
-    """The packing is planned over the whole corpus ahead of the shard, so global batch k holds the same
-    windows in the same places however many processes read it. Packed behind the shard, as the loader once
-    was, each process packed its own documents and no two counts agreed. The packed stream's position is a
-    global window count, so the two processes that stopped at step two hand one process, or four, the
-    steps the run would have taken next."""
-    open_stream = trained(ordered(packed(packed_corpus(tmp_path / "corpus")))).train
-    whole = pooled(open_stream, 1, 6, rows=windows_of)
-    assert whole[0], "the chain produced no windows"
-    assert pooled(open_stream, 2, 6, rows=windows_of) == whole
-    assert pooled(open_stream, 4, 6, rows=windows_of) == whole
-    state = cursor(open_stream, 2, DataPartition(1, 2))
-    assert json.loads(state)["dew_global_position"]["records"] == 8
-    for processes in (1, 2, 4):
-        assert pooled(open_stream, processes, 4, state, rows=windows_of) == whole[2:]
-
-
-def test_a_packed_pass_covers_every_document_once_at_every_process_count(tmp_path):
-    """A validation pass over the plan is the same windows in the same order
-    for every count, and the processes of a pool cover the split between
-    them without overlapping."""
-    pass_over = held(packed(packed_corpus(tmp_path / "corpus", documents=24)).batch(4).read("memory")
-                     .loading(READ))
-    whole = [row for batch in pass_over(DataPartition()) for row in windows_of([batch])[0]]
-
-    for processes in (2, 4):
-        shards = [[row for batch in pass_over(DataPartition(index, processes))
-                   for row in windows_of([batch])[0]] for index in range(processes)]
-        assert sum(len(shard) for shard in shards) == len(whole)
-        assert sorted(row for shard in shards for row in shard) == sorted(whole)
 
 
 @pytest.fixture(scope="module")
@@ -369,37 +491,40 @@ def packed_pair(tmp_path_factory):
     return packed_corpus(root / "first"), document_dir(root / "second", [[101 + i] * 3 for i in range(24)])
 
 
-def grains_corpora(weights) -> pygrain.MapDataset:
-    """Grain's own weighted mix (`MapDataset.mix`) of one repeated corpus a weight, each position the
-    number of the corpus Grain's mix reads there: the reference a mix's member order is held to."""
-    return pygrain.MapDataset.mix([pygrain.MapDataset.range(1).map(lambda _, tag=tag: tag).repeat()
-                                   for tag in range(len(weights))], weights)
-
-
 def corpus_of(window: tuple[int, ...]) -> int:
-    values = {value for value in window if value}
-    corpora = {0 if value < 100 else 1 for value in values}
-    assert len(corpora) == 1, f"window {window} mixes corpora"
-    return corpora.pop()
+    (found,) = {int(value > 100) for value in window if value}
+    return found
 
 
-def test_weighted_packed_corpora_fill_every_step_at_their_shares(packed_pair):
-    """Whole windows follow Grain's member order, including when a differently sized pool resumes."""
+def test_a_packed_step_is_the_same_windows_at_every_process_count_and_resumes_on_any(packed_pair):
+    """The packing is planned over the whole corpus ahead of the shard: global batch k holds the same windows
+    in the same places at every process count, saved on two and resumed on any, and of two corpora whole
+    windows follow Grain's member order; and the processes of a pool cover a validation pass without
+    overlapping."""
     weights = (3., 1.)
-    build = trained(mixed_packed(dict(zip(packed_pair, weights, strict=True)))).train
-    whole = pooled(build, 1, 12, rows=windows_of)
-    drawn = [corpus_of(row) for batch in whole for row in batch]
+    alone = loaded(packed(packed_pair[0]).shuffle(0).repeat().batch(4)).train
+    both = loaded(mixed_packed(dict(zip(packed_pair, weights, strict=True))).batch(4)).train
+    for build in (alone, both):
+        whole = pooled(build, 1, 12, rows=windows_of)
+        state = cursor(build, 2, DataPartition(1, 2))
+        assert whole[0] and _position.read(state).records == 8
+        for processes in (1, 2, 4):
+            assert pooled(build, processes, 12, rows=windows_of) == whole
+            assert pooled(build, processes, 10, state, rows=windows_of) == whole[2:]
     grain = grains_corpora(weights)
-    assert drawn == [grain[i] for i in range(len(drawn))]
-    assert all(batch.count(1) == 1 for batch in (drawn[i:i + 4] for i in range(0, len(drawn), 4)))
-    saved = cursor(build, 2, DataPartition(0, 2))
-    for processes in (1, 4):
-        assert pooled(build, processes, 10, saved, rows=windows_of) == whole[2:]
+    choices = [corpus_of(row) for row in flat(whole)]
+    assert choices == [grain[at] for at in range(48)]
+    assert all(sum(batch) == 1 for batch in itertools.batched(choices, 4))
+    pass_over = held(packed(packed_pair[1]).batch(4).read("memory").loading(READ))
+    rows = flat(windows_of(pass_over(ONE)))
+    for processes in (2, 4):
+        shards = [flat(windows_of(pass_over(DataPartition(index, processes)))) for index in range(processes)]
+        assert sorted(flat(shards)) == sorted(rows)
 
 
 class Asked(pygrain.IterDataset):
-    """Corpus `tag` as its stages read it, counting in `gave` the documents it
-    gives and in `asked` how often a reader asks its position."""
+    """Corpus `tag` as its stages read it, counting in `gave` the documents it gives and in `asked` how often
+    a reader asks its position."""
 
     def __init__(self, parent: pygrain.IterDataset, tag: int, gave: collections.Counter,
                  asked: collections.Counter):
@@ -428,14 +553,12 @@ class _Asked(pygrain.DatasetIterator):
 
 
 def test_a_packed_stream_asks_each_corpus_its_position_only_after_the_corpus_reads():
-    """A packer notes the stream's position before each document, and a
-    mixture's position is every corpus's own. Only the corpus that gave the
-    document moved, so each corpus is asked about once per document it gives
-    (and twice as the stream opens), not once per document of the mixture;
-    the stream still resumes where it stopped."""
+    """A packer notes the stream's position before each document, and a mixture's is every corpus's own: each
+    corpus is asked once per document it gives (and twice as the stream opens), not once per document of the
+    mixture; the stream still resumes where it stopped."""
     gave, asked = collections.Counter(), collections.Counter()
 
-    def corpus(tag: int) -> Pipeline:
+    def counting(tag: int) -> Pipeline:
         def counted(dataset: pygrain.MapDataset | pygrain.IterDataset) -> Asked:
             assert isinstance(dataset, pygrain.IterDataset)
             return Asked(dataset, tag, gave, asked)
@@ -444,97 +567,189 @@ def test_a_packed_stream_asks_each_corpus_its_position_only_after_the_corpus_rea
         return Pipeline(documents).read("streamed").shuffle(tag, window=8).repeat().grain(
             counted, identity=f"asked-{tag}")
 
-    run = compile(mix([corpus(tag) for tag in range(1, 7)], weights=[1] * 6).pack(8, bins=2).batch(2),
-                  read="streamed", loading=READ)
-    with contextlib.closing(run.train(DataPartition())) as stream:
-        packed_rows(stream, 8)
-        state = stream.get_state()
-        rest = packed_rows(stream, 4)
-    assert set(gave) == set(range(1, 7))
-    assert all(asked[tag] <= gave[tag] + 2 for tag in gave)
-    with contextlib.closing(run.train(DataPartition())) as resumed:
-        resumed.set_state(state)
-        assert packed_rows(resumed, 4) == rest
+    chain = mix([counting(tag) for tag in range(1, 7)], weights=[1] * 6).pack(8, bins=2).batch(2)
+    cursor(loaded(chain, "streamed").train, 8)
+    assert set(gave) == set(range(1, 7)) and all(asked[tag] <= gave[tag] + 2 for tag in gave)
+    resumed_pass(loaded(chain, "streamed"), 12, (8,), lambda batch: batch["text"].tolist())
 
 
 def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair, tmp_path):
-    """The pass is the fewest windows in which every corpus has been read once, and
-    the validation pass reads each held-out window at most once."""
-    stores = dict.fromkeys(packed_pair, 1.)
-    loaded = trained(mixed_packed(stores), batch=2)
-    alone = [trained(ordered(packed(url)), batch=2).records for url in stores]
-    # At even weights the mix reads its corpora in turn from the first, the larger, whose last
-    # window is the mix's 2 * 20 - 1th.
-    assert alone[0] == max(alone) and loaded.records == 2 * max(alone) - 1
-    passed = held(mix([packed(url) for url in stores], weights=list(stores.values()), by="tokens").batch(2)
-                  .read("memory").loading(READ))
-    scored = [row for batch in passed(DataPartition()) for row in windows_of([batch])[0]]
-    assert len(scored) == len(set(scored))
-    assert {corpus_of(row) for row in scored} == {0, 1}
-
-    # A short held-out token file forms no complete window. Its mixture ends before any row;
-    # the training split still yields complete windows, and a short training mixture is refused.
+    """The pass is the fewest windows in which every corpus has been read once, and the validation pass reads
+    each held-out window at most once. A held-out file too short for one window ends its mixture before any
+    row, where the training split still yields windows; a short training mixture is refused."""
+    even = dict.fromkeys(packed_pair, 1.)
+    alone = [loaded(packed(url).shuffle(0).repeat().batch(2)).records for url in packed_pair]
+    # At even weights the mix reads its corpora in turn from the first, the larger.
+    assert alone[0] == max(alone) and loaded(mixed_packed(even).batch(2)).records == 2 * max(alone) - 1
+    passed = held(mix([packed(url) for url in even], weights=[1., 1.], by="tokens").batch(2).read("memory")
+                  .loading(READ))
+    scored = flat(windows_of(passed(ONE)))
+    assert len(scored) == len(set(scored)) and {corpus_of(row) for row in scored} == {0, 1}
     short = Pipeline(TokenFiles(document_dir(tmp_path / "short", [[7]]))).windows(8)
     whole = Pipeline(TokenFiles(packed_pair[0])).windows(8)
-    validation = mix([short, whole], by="tokens").batch(1)
-    for how in ("memory", "indexed"):
-        run = compile(whole.repeat().batch(1), validation=validation, read=how, loading=READ)
-        with contextlib.closing(run.train(DataPartition())) as training:
+    empty = mix([short, whole], by="tokens").batch(1)
+    for read in ("memory", "indexed"):
+        run = loaded(whole.repeat().batch(1), read, validation=empty)
+        with contextlib.closing(run.train(ONE)) as training:
             assert next(training)["text"].shape == (1, 9)
-        assert run.val is not None and not list(run.val(DataPartition()))
+        assert run.val is not None and not list(run.val(ONE))
         with pytest.raises(ValueError):
-            compile(validation, read=how, loading=READ).train(DataPartition())
+            loaded(empty, read).train(ONE)
 
 
-def test_corpora_from_different_tokenizers_are_not_mixed(tmp_path):
-    first = packed_corpus(tmp_path / "first")
-    second = document_dir(tmp_path / "second", [[101, 102, 103]], tokenizer="gpt2")
-    stores = {first: 1., second: 1.}
-    with pytest.raises(ValueError):
-        trained(mixed_packed(stores))
+# --- mixtures measured in tokens ------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------
-# Mixture phases
-# --------------------------------------------------------------------------
+TEXTS = {"short": " ".join(["short"] * 3), "long": " ".join(["long"] * 10)}
+"""Two members' text, one word three times and another ten, each a row a published generation holds."""
 
-def packed_stage(stores: str | dict[str, float]) -> Pipeline:
+
+def published_tokens(directory, name: str, tag: int) -> Pipeline:
+    """A published generation of sixteen tokenized rows of `TEXTS[name]`, each stating its targets, whose ids
+    name the member, read by its name."""
+    held_rows = Memory([{"text": TEXTS[name], "id": tag * 1000 + index} for index in range(16)],
+                       identity=name)
+    generation = publish(Pipeline(held_rows).map(Tokenize()).filter_map(CountTargets()),
+                         Cache(str(directory / name)), read="indexed", loading=READ)
+    return Pipeline(generation.source(), name=name)
+
+
+def _token_rows(name: str, tag: int, tokens: int, count: int = 200) -> Pipeline:
+    """`count` rows of `tokens` tokens each, so `tokens - 1` targets a row, whose ids name the member."""
+    held_rows = [{"text": np.full(tokens, 3, np.int32), "id": np.int32(tag * 1000 + index)}
+                 for index in range(count)]
+    return Pipeline(Memory(held_rows), name=name).filter_map(CountTargets())
+
+
+def _short_and_long() -> Pipeline:
+    """Rows of one target and rows of nine, each corpus read on past its end, mixed by tokens."""
+    return mix([_token_rows("short", 1, 2).repeat(), _token_rows("long", 2, 10).repeat()], by="tokens")
+
+
+def _unless_third(held_row) -> bool:
+    """Whether a row is not every third of the second corpus's, which a step after a mixture refuses."""
+    return int(held_row["id"]) // 1000 != 2 or int(held_row["id"]) % 3 != 2
+
+
+def test_a_token_mixture_of_published_generations_weighs_the_targets_each_states(tmp_path):
+    """Generations of unequal targets a row mix by the targets each states (`CountTargets`): a member is drawn
+    only while it leads the other by no more than one of the other's rows, through a saved position and its
+    resume. Their streams draw as their indexed read does (row 9010)."""
+    members = [published_tokens(tmp_path, "short", 1), published_tokens(tmp_path, "long", 2)]
+    chain = mix(members, by="tokens").repeat().batch(1)
+    read = flat(resumed_pass(loaded(chain, "indexed"), 44, (23,), lambda batch: batch["id"].tolist()))
+    short, long = (len(Tokenize().map({"text": TEXTS[name]})["text"]) - 1 for name in ("short", "long"))
+    each, targets = {1: short, 2: long}, {1: 0, 2: 0}
+    assert short < long
+    for tag in (value // 1000 for value in read):
+        assert targets[tag] <= targets[3 - tag] + each[3 - tag], targets
+        targets[tag] += each[tag]
+    assert all(targets.values())
+
+    def weighed(how: str, chains: list[Pipeline]) -> tuple[list, str]:
+        loader = loaded(mix(chains, weights=[1, 3], by="tokens").repeat().batch(1), how)
+        assert loader.plan is not None
+        with contextlib.closing(loader.train(ONE)) as reader:
+            return taken(reader, 40), str(loader.plan.order["shares"])
+
+    streamed, shares = weighed("streamed", [member.prefetch() for member in members])
+    assert shares == STATED_SHARES and streamed == weighed("indexed", members)[0]
+
+
+def _positive_id(row) -> bool:
+    return row["id"] > 0
+
+
+def test_a_streamed_token_mix_weighs_the_rows_it_hands_on():
+    """A streamed draw discards rows of no target before handing one on, and weighs the targets delivered: at
+    equal shares its members alternate, resumed too, and a position that weighed stated counts is refused. A
+    share whose rows hold a member's no target at all starves (`starved`)."""
+    members = [Memory([{"id": tag * 1000 + i, "text": np.arange(length, dtype=np.int32)}
+                       for i, length in enumerate(lengths)], identity=str(tag)).repeat()
+               for tag, lengths in ((1, (1, 2, 1, 2)), (2, (2, 2, 2, 2)))]
+    chain = mix(members, by="tokens").filter(_positive_id)
+    data = loaded(chain.batch(1), resume="exact")
+    read = flat(resumed_pass(data, 12, (3,), lambda batch: batch["id"].tolist()))
+    assert [value // 1000 for value in read] == [1, 2] * 6
+    order = json.loads(cursor(data.train, 3))
+    order[_position.PLAN]["order"]["shares"] = STATED_SHARES
+    with positioned(data.train) as resumed, pytest.raises(_position.PlanChanged):
+        resumed.set_state(json.dumps(order).encode())
+    shuffled = mix([members[0].shuffle(5, window=2), members[1]], by="tokens").filter(_positive_id)
+    for rank in range(2):
+        assert starved(chain.batch(2), rank, 2, shuffled.batch(2), access="memory") == (rank == 0)
+
+
+@READS
+def test_a_token_mixture_logs_the_tokens_it_drew_of_each_member_through_a_resume(read):
+    """A mixture measured in tokens logs the target tokens it drew of each member
+    (`data/weighed_tokens/<member>`), those of rows a step after it refused among them, across a saved
+    position and its resume (row 4119)."""
+    data = loaded(_short_and_long().filter(_unless_third, reason="third").batch(1), read)
+    with contextlib.closing(data.train(ONE)) as stopped:
+        given, state = flat(taken(stopped, 10)), stopped.get_state()
+    with positioned(data.train, state=state) as resumed:
+        given += flat(taken(resumed, 10))
+        statistics = data.statistics()
+    refused = sum(count for name, count in statistics.items() if name.endswith("/third"))
+    assert refused > 0
+    assert statistics["data/weighed_tokens/short"] == len(of(1, given))
+    assert statistics["data/weighed_tokens/long"] == 9 * (len(of(2, given)) + refused)
+
+
+# --- phases of mixtures -------------------------------------------------------------------
+
+
+def stage(stores: str | dict[str, float]) -> Pipeline:
     """One token store's packed rows in a run's order, or a mix of several's (`{url: weight}`)."""
-    return ordered(packed(stores)) if isinstance(stores, str) else mixed_packed(stores)
+    return packed(stores).shuffle(0).repeat() if isinstance(stores, str) else mixed_packed(stores)
 
 
 def phased_packed(*entries: tuple[str | dict[str, float], int | None]) -> Loader:
-    """Phases each of `packed_stage`'s rows until its step, in batches of four."""
-    return trained(phases(*(Phase(packed_stage(stores), None if until is None else Steps(until))
-                            for stores, until in entries)))
+    """Phases each of `stage`'s rows until its step, in batches of four."""
+    return loaded(phases(*(Phase(stage(stores), None if until is None else Steps(until))
+                           for stores, until in entries)).batch(4))
 
 
-def test_phases_switch_the_mixture_at_a_step(packed_pair):
-    """One unbroken step-clock order is the reference for both clocks, saved before and after the switch."""
+def scheduled_packed(*entries: tuple[str | dict[str, float], float | None]) -> Loader:
+    """`phased_packed`'s stages on the committed-token clock, each for its own tokens."""
+    ends = itertools.accumulate(tokens for _, tokens in entries if tokens is not None)
+    return loaded(phases(*(Phase(stage(stores), None if tokens is None else Tokens(next(ends)))
+                           for stores, tokens in entries)).batch(4))
+
+
+def test_phases_switch_the_mixture_at_a_step_and_resume_into_any_later_phases(packed_pair):
+    """One unbroken step-clock order is the reference for both clocks, saved before and after the switch. A
+    position resumes into phases that change what is ahead of it, a run of the first phase's mixture alone
+    into phases that begin with it, at any process count, and is refused by any that change what it read."""
     first, second = packed_pair
     both = {first: 1.0, second: 1.0}
     steps = phased_packed((first, 3), (both, None)).train
-    tokens = scheduled_packed((first, 1000), (both, None)).train
-    with positioned(steps) as stream:
-        whole = packed_rows(stream, 5)
-        saved = stream.get_state()
-        whole += packed_rows(stream, 3)
-    assert all(corpus_of(row) == 0 for batch in whole[:3] for row in batch)
-    assert all(sum(corpus_of(row) == 1 for row in batch) == 2 for batch in whole[3:7])
+    whole, saved = pooled(steps, 1, 8, rows=windows_of), cursor(steps, 5)
+    assert all(corpus_of(row) == 0 for row in flat(whole[:3]))
+    assert all(sum(map(corpus_of, batch)) == 2 for batch in whole[3:])
     history = _position.read(saved)
     assert history.records == 20 and history.completed[0][1] == 12
-    for reader in (steps, phased_packed((first, 3), (both, 9), (second, None)).train):
-        with positioned(reader, state=saved) as restored:
-            assert packed_rows(restored, 3) == whole[5:]
-    for changed in (phased_packed((first, 2), (both, None)), phased_packed((second, 3), (both, None)),
-                    trained(mixed_packed(both))):
+    alone = cursor(loaded(stage(first).batch(4)).train, 2)
+    for state, reader, left in ((saved, steps, whole[5:]),
+                                (saved, phased_packed((first, 3), (both, 9), (second, None)).train,
+                                 whole[5:]),
+                                (alone, steps, whole[2:])):
+        for processes in (1, 2):
+            assert pooled(reader, processes, len(left), state, rows=windows_of) == left
+    for state, changed in ((saved, phased_packed((first, 2), (both, None))),
+                           (saved, phased_packed((second, 3), (both, None))),
+                           (saved, loaded(stage(both).batch(4))),
+                           (alone, phased_packed((both, 4), (first, None))),
+                           (alone, phased_packed((first, 1), (both, None)))):
         with positioned(changed.train) as restored, pytest.raises(ValueError):
-            restored.set_state(saved)
+            restored.set_state(state)
 
+    tokens = scheduled_packed((first, 1000), (both, None)).train
     with positioned(tokens) as stream:
         assert packed_rows(stream, 3) == whole[:3]
         before = stream.get_state()
-        assert all(corpus_of(row) == 0 for batch in packed_rows(stream, 2) for row in batch)
+        assert all(corpus_of(row) == 0 for row in flat(packed_rows(stream, 2)))
     with positioned(tokens) as stream:
         assert isinstance(stream, PhasedStream)
         ended = stream.ending(before)
@@ -545,1041 +760,109 @@ def test_phases_switch_the_mixture_at_a_step(packed_pair):
     with positioned(tokens, state=ended) as restored:
         assert packed_rows(restored, 2) == whole[3:5]
         past = restored.get_state()
-    with positioned(tokens, state=past) as restored:
-        assert packed_rows(restored, 2) == whole[5:7]
-    with positioned(scheduled_packed((first, 1000), (both, 500), (second, None)).train, state=ended) as later:
-        assert packed_rows(later, 2) == whole[3:5]
-    changed = scheduled_packed((first, 5000), (both, None)).train
-    with positioned(changed) as changed_stream, pytest.raises(ValueError):
-        changed_stream.set_state(ended)
+    assert pooled(tokens, 1, 2, past, rows=windows_of) == whole[5:7]
+    later = scheduled_packed((first, 1000), (both, 500), (second, None)).train
+    assert pooled(later, 1, 2, ended, rows=windows_of) == whole[3:5]
+    with positioned(scheduled_packed((first, 5000),
+                                     (both, None)).train) as changed, pytest.raises(ValueError):
+        changed.set_state(ended)
 
 
-def test_a_member_shuffled_for_its_read_continues_its_order_into_the_next_phase():
-    """A member whose order its read decides (`shuffle(streamed=)`: every record permuted where read by
-    index, within a window where streamed) continues into a later phase from where the last left it, in
-    its own order: two steps of a mix of `first` and `second` read four of `first`'s 40 ids, and the
-    phase of `first` alone reads the other 36 next, each once, all of them in the order `first` reads
-    alone. A pass of the mix read as a stream reads each member's ids once, not in their stored order."""
-    def member(name: str, start: int) -> Pipeline:
-        ids = np.arange(start, start + 40, dtype=np.int32)
-        return Pipeline(Memory({"id": ids})).named(name).shuffle(7, streamed=16)
-
-    first, second = member("first", 0), member("second", 100)
-    alone = [int(value) for batch in itertools.islice(trained(first.repeat()).train(DataPartition()), 10)
-             for value in batch["id"]]
-    stream = trained(phases(Phase(mix([first.repeat(), second.repeat()]), Steps(2)), Phase(first.repeat())))
-    read = [int(value) for batch in itertools.islice(stream.train(DataPartition()), 11)
-            for value in batch["id"]]
-    firsts = [value for value in read if value < 100]
-    assert firsts[:40] == alone[:40] and sorted(firsts[:40]) == list(range(40))
-    ids = [int(row["id"]) for row in iterate(mix([first, second]), read="streamed")]
-    for start in (0, 100):
-        own = [value for value in ids if start <= value < start + 40]
-        assert sorted(own) == list(range(start, start + 40)) and own != sorted(own)
-
-
-def test_a_seeded_mix_permutes_each_windows_corpus_choices_at_their_exact_shares():
-    """A mix seeded (`mix(seed=)`) reads its corpora in an order each window of the mix draws, its
-    proportions' sum of positions (300 for three equal weights), not Grain's schedule, which reads one of
-    each in the members' order every three positions: its opening and its windows differ by seed and
-    from that schedule, every window reads each corpus 100 times, and the counts a prefix of it holds
-    (`Proportions.counts`) are the ones it read at every prefix, indexed or streamed. A phase after
-    100 steps of it reads on each corpus where the mix left it, each record once."""
-    from dew.data.mixing import Proportions
-
-    def corpus(start: int) -> Pipeline:
-        return Pipeline(Memory({"id": np.arange(start, start + 600, dtype=np.int32)}))
-
-    def ids(seed, read) -> list[int]:
-        chain = mix([corpus(0), corpus(1000), corpus(2000)], seed=seed)
-        return [int(row["id"]) for row in iterate(chain, read=read)]
-
-    schedule = [0, 1, 2] * 600
-    for read in ("memory", "streamed"):
-        drawn = {seed: [value // 1000 for value in ids(seed, read)] for seed in (0, 1)}
-        assert ([value // 1000 for value in ids(None, read)] == schedule and drawn[0] != drawn[1]
-                and drawn[0][:6] != drawn[1][:6] and schedule not in drawn.values()), read
-        for seed, corpora in drawn.items():
-            proportions = Proportions.of((1.0, 1.0, 1.0), seed)
-            assert all(np.bincount(corpora[start:start + 300], minlength=3).tolist() == [100] * 3
-                       for start in range(0, len(corpora), 300))
-            assert all(proportions.counts(prefix) == tuple(np.bincount(corpora[:prefix], minlength=3))
-                       for prefix in range(0, len(corpora) + 1, 37))
-    def both() -> Pipeline:
-        return mix([corpus(0).repeat(), corpus(1000).repeat()], seed=3)
-
-    stream = trained(phases(Phase(both(), Steps(100)), Phase(both())))
-    read = [int(value) for batch in itertools.islice(stream.train(DataPartition()), 300)
-            for value in batch["id"]]
-    for start in (0, 1000):
-        own = [value for value in read if start <= value < start + 1000]
-        assert own[:600] and sorted(own[:600]) == list(range(start, start + 600)), start
-
-
-def test_a_seeded_mix_is_its_own_record_and_plan_and_ends_where_a_corpus_would_read_past_its_records():
-    """A seeded mix's record carries its seed (`dew.data.records`): read back, it reads its corpora in the
-    order it did. Its plan names the seed, so a plan of another seed refuses it (`Plan.check`) where one of
-    its own resumes, as a shuffle's streamed window names its own. Read by index or streamed, a seeded mix
-    of corpora too short for a whole window ends at the first position that would read past one, alike
-    either way, each record once."""
-    from dew.data.records import decode, encode
-
-    def corpus(start: int, size: int) -> Pipeline:
-        return Pipeline(Memory([{"id": index} for index in range(start, start + size)]))
-
-    chain = mix([corpus(0, 600), corpus(1000, 600)], seed=4)
-    again = decode(json.loads(json.dumps(encode(chain))))
-    assert ([int(row["id"]) for row in iterate(again, read="memory")]
-            == [int(row["id"]) for row in iterate(chain, read="memory")])
-    plan = compile(chain.batch(4), read="memory", loading=READ).plan
-    other = compile(mix([corpus(0, 600), corpus(1000, 600)], seed=5).batch(4), read="memory",
-                    loading=READ).plan
-    assert plan.check(plan.record()) == ()
-    with pytest.raises(ValueError):
-        plan.check(other.record())
-    # A shuffle's streamed window is its step's identity too (an added field), its stage named as before.
-    whole, windowed = (compile(corpus(0, 600).shuffle(0, **form).batch(4), read="memory", loading=READ).plan
-                       for form in ({}, {"streamed": 16}))
-    assert whole.check(whole.record()) == ()
-    with pytest.raises(ValueError):
-        whole.check(windowed.record())
-    short = mix([corpus(0, 3), corpus(1000, 5)], seed=0)
-    indexed, streamed = ([int(row["id"]) for row in iterate(short, read=read)]
-                         for read in ("memory", "streamed"))
-    assert indexed == streamed and len(set(indexed)) == len(indexed) and indexed, indexed
-
-
-def test_every_phase_declares_the_most_documents_a_window_of_any_phase_holds(tmp_path):
-    """Packed phases step one program: a phase whose windows hold one document each and one whose
-    windows hold four both declare four (`Coordinates.max_segments`), not their own most nor the
-    window's length."""
-    whole = document_dir(tmp_path / "whole", [[index + 1] * 7 for index in range(8)])
-    short = document_dir(tmp_path / "short", [[index + 101] for index in range(32)])
-    stream = phased_packed((whole, 2), (short, None)).train(DataPartition())
-    batches = list(itertools.islice(stream, 4))
-    assert [int(batch["text_coordinates"].segments.max()) for batch in batches] == [1, 1, 4, 4]
-    assert {batch["text_coordinates"].max_segments for batch in batches} == {4}
-
-
-def test_a_run_of_one_mixture_resumes_into_phases_that_begin_with_it(packed_pair):
-    """Resuming onto a changed mixture is refused, but resuming onto a phase
-    list whose first phase is the run's mixture, with a boundary it has not
-    passed, is the same run with a switch ahead of it, at any process count."""
-    first, second = packed_pair
-    both = {first: 1.0, second: 1.0}
-    state = cursor(trained(ordered(packed(first))).train, 2)
-    open_stream = phased_packed((first, 4), (both, None)).train
-    whole = pooled(open_stream, 1, 7, rows=windows_of)
-
-    for processes in (1, 2):
-        assert pooled(open_stream, processes, 5, state, rows=windows_of) == whole[2:]
-    for bad in (phased_packed((both, 4), (first, None)), phased_packed((first, 1), (both, None))):
-        with positioned(bad.train) as restored, pytest.raises(ValueError):
-            restored.set_state(state)
-
-
-def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(packed_pair):
-    """Phases end at rising steps, the last running on; a batch ramp cuts the steps of phases on the step
-    clock (`test_step_phases.test_phases_under_a_ramp_end_after_the_ramps_steps`), and is refused phases on
-    the committed-token clock, which end at the step whose commit reaches their tokens, as a token budget
-    refuses one."""
-    first, second = packed_pair
-    with pytest.raises(ValueError):
-        phased_packed((first, 3), (second, 3), (first, None)).train(DataPartition())
-    with pytest.raises(ValueError):
-        phased_packed((first, 3), (second, 5)).train(DataPartition())
-    with pytest.raises(TypeError):
-        ramped(scheduled_packed((first, 1000), (second, None)), Ramp(start=2, increment=2,
-                                                                     samples=8)).train(DataPartition())
-
-
-def scheduled_packed(*entries: tuple[str | dict[str, float], float | None]) -> Loader:
-    """`phased_packed`'s stages on the committed-token clock, each for its own tokens, its end the tokens
-    of every stage before it and its own (`Tokens`)."""
-    return trained(phases(*token_phases([(packed_stage(stores), tokens) for stores, tokens in entries])))
-
-
-def token_phases(stages):
-    """Each `(dataset, tokens)` stage, its tokens its own, as the phase ending at every stage's tokens
-    through its own (`Tokens`), the last's None reading on."""
-    ends = itertools.accumulate(tokens for _, tokens in stages if tokens is not None)
-    return [Phase(data, None if tokens is None else Tokens(next(ends))) for data, tokens in stages]
-
-
-def test_a_schedule_counts_the_tokens_of_every_stage_but_its_last(packed_pair):
-    """Every stage but the last commits a count of tokens, at least one; the last runs on, or ends
-    the data at its own. Only a stage on the token clock, and not the last, ends where the run
-    stands, and phases on the step clock end at their steps."""
-    first, second = packed_pair
-    for stages in ((), (Phase(ordered(packed(first))), Phase(ordered(packed(second)), Tokens(10))),
-                   (Phase(ordered(packed(first)), Tokens(0.5)), Phase(ordered(packed(second))))):
+def test_a_schedule_that_ends_no_phase_where_its_clock_counts_is_refused(packed_pair):
+    """Phases end at rising steps, or at rising tokens of at least one each, the last running on; none mix
+    clocks; only a stage on the token clock, and not the last, ends where the run stands (`ending`); and a
+    ramp cuts none on the token clock, as a token budget refuses one."""
+    first, second = (stage(url) for url in packed_pair)
+    for stages in ((), (Phase(first), Phase(second, Tokens(10))), (Phase(first, Tokens(0.5)), Phase(second)),
+                   (Phase(first, Steps(2)), Phase(second, Tokens(10)))):
         with pytest.raises(ValueError):
             phases(*stages)
-    with pytest.raises(ValueError):
-        phases(Phase(ordered(packed(first)), Steps(2)), Phase(ordered(packed(second)), Tokens(10)))
-    def opened(loader: Loader) -> PhasedStream:
-        stream = loader.train(DataPartition())
-        assert isinstance(stream, PhasedStream)
-        return stream
-
-    stream = opened(scheduled_packed((first, 10), (second, None)))
-    packed_rows(stream, 1)
-    ended = stream.ending(stream.get_state())
-    with pytest.raises(ValueError):
-        opened(scheduled_packed((first, 10), (second, None))).ending(ended)
-    phased = opened(phased_packed((first, 3), (second, None)))
-    packed_rows(phased, 1)
-    with pytest.raises(ValueError):
-        phased.ending(phased.get_state())
-
-
-# --------------------------------------------------------------------------
-# The batch ramp: MaxText's schedule
-# --------------------------------------------------------------------------
-
-def ramp_batches(ramp: Ramp, final: int, steps: int, records: int = 0) -> list[int]:
-    """The global batch this ramp reads at each of `steps` steps, from a
-    position of `records` records read."""
-    stages, reads = ramp.stages(final), []
-    for _ in range(steps):
-        stage = stages[max(index for index, stage in enumerate(stages)
-                           if stage.records <= records)]
-        reads.append(stage.batch)
-        records += stage.batch
-    return reads
-
-
-@pytest.mark.parametrize("ramp, final", [
-    (Ramp(start=4, increment=2, samples=48), 4), (Ramp(start=4, increment=2, samples=48), 3),
-    (Ramp(start=4, increment=3, samples=48), 8), (Ramp(start=0, increment=2, samples=48), 8),
-    (Ramp(start=4, increment=2, samples=0), 8),
-], ids=["nothing-to-ramp", "past-the-batch", "uneven-increments", "no-start", "no-samples"])
-def test_a_schedule_that_cannot_be_run_is_refused(ramp, final):
-    with pytest.raises(ValueError):
-        ramp.stages(final)
-
-
-def test_a_ramp_stage_that_does_not_split_into_the_shares_is_refused():
-    """A stage of six records a step has no equal share for each of four
-    readers; the stream refuses it at the step that reads it."""
-    stream = ramped(indexed_data(64, 8), Ramp(start=6, increment=2, samples=48)).train(
-        DataPartition(0, 4))
-    with pytest.raises(ValueError):
-        next(stream)
-    stream.close()
-
-
-# --------------------------------------------------------------------------
-# The batch ramp over a real stream
-# --------------------------------------------------------------------------
-
-@pytest.mark.parametrize(("ramp", "batch", "records", "steps"), [
-    *((Ramp(start=2, increment=2, samples=16), 4, records, (steps,))
-      for records, steps in [(5, 3), (16, 8), (17, 9), (40, 14), (41, 15)]),
-    (Ramp(start=8, increment=8, samples=32), 16, 64, (6, 10)),
-])
-def test_an_epoch_under_a_ramp_counts_the_step_that_completes_it(ramp, batch, records, steps):
-    """An order read on past its epoch, its batch ramping from 2 to 4 over the first 16 records,
-    counts the steps that read every record of an epoch: inside the ramp's first stage, at its end,
-    past it, and in the final batch, the last step leading into the next epoch. Two epochs of 64 records
-    ramping from 8 to 16 over the first 32 read exactly 128: four steps of 8, then six of 16."""
-    data = ramped(Loader(train=lambda partition: iter(()), val=None, records=records, batch=batch,
-                         tail="read"), ramp)
-    assert tuple(data.epoch_steps(epoch) for epoch in range(1, len(steps) + 1)) == steps
-
-
-@pytest.mark.parametrize(("records", "keep", "real"), [(6, False, [4]), (7, True, [4, 3]), (5, True, [4, 1])])
-def test_a_ramp_over_an_order_read_once_ends_where_its_records_do(records, keep, real):
-    """An order read once under a ramp of four-record steps takes the steps its tail policy counts and
-    no more: six records in batches of six that drop a short one take one whole step, the other two
-    dropped; seven or five in batches that keep one take the steps that hold them all, the last
-    holding the order's last records real and the rest filled, never a step of padding alone."""
-    order = Pipeline(Memory(Indexed(1, records))).repeat(1).batch(6, drop_remainder=not keep)
-    data = ramped(compile(order, loading=READ), Ramp(start=4, increment=2, samples=100))
-    assert data.epoch_steps(1) == len(real)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        steps = list(stream)
-    held = [np.asarray(step[VALID_ROWS], bool) if VALID_ROWS in step else np.ones(4, bool) for step in steps]
-    assert [int(np.count_nonzero(valid)) for valid in held] == real
-    ids = sorted(int(value) for step, valid in zip(steps, held, strict=True)
-                 for value in np.asarray(step["id"])[valid])
-    assert ids == [1000 + index for index in range(sum(real))]
-
-
-@pytest.mark.parametrize("keep", [False, True])
-def test_a_ramp_over_batches_repeated_a_counted_number_of_times_reads_every_pass(keep):
-    """Twelve records in batches of six, the batches repeated twice, under a ramp of four-record
-    steps: the ramp reads both passes, the six steps two epochs count, every record twice."""
-    order = Pipeline(Memory(Indexed(1, 12))).batch(6, drop_remainder=not keep).repeat(2)
-    data = ramped(compile(order, loading=READ), Ramp(start=4, increment=2, samples=100))
-    assert (data.epoch_steps(1), data.epoch_steps(2)) == (3, 6)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        steps = list(stream)
-    assert len(steps) == 6
-    ids = sorted(int(value) for step in steps for value in np.asarray(step["id"]))
-    assert ids == sorted([1000 + index for index in range(12)] * 2)
-
-
-def indexed_data(records: int, batch: int, seed: int = 0) -> Loader:
-    """A dataset whose records say which they are, compiled to the global
-    order every dataset reads through."""
-    return compile(Pipeline(Memory(Indexed(1, records))).shuffle(seed).repeat().batch(batch), seed=seed,
-                   loading=READ)
-
-
-def stitched_data(records: int, batch: int, seed: int) -> Loader:
-    """The order `indexed_data` compiles, read straight off plain Grain at
-    `batch` records a step, behind a position that counts records and so
-    carries on at another batch."""
-
-    def train(partition: DataPartition) -> GlobalStream:
-        def open_at(offset: int):
-            order = pygrain.MapDataset.source(Indexed(1, records)).seed(seed).shuffle(seed).repeat(None)
-            mine = order[offset + partition.index::partition.count]
-            return Lowered(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)), {})
-
-        order = {"records": records, "reshuffled from seed": seed}
-        return GlobalStream(open_at, batch, Plan("global", Manifest({}), order), READ)
-
-    return Loader(train=train, val=None, records=records, batch=batch)
-
-
-def batch_shuffled_data(records: int, batch: int) -> Loader:
-    """A dataset whose records say which they are, batched in order and its batches shuffled after
-    the batch, so a record count inside a batch names rows of a batch the order moved."""
-    return compile(Pipeline(Memory(Indexed(1, records))).repeat().batch(batch).shuffle(7, window=3),
-                   seed=0, loading=READ)
-
-
-@pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
-def test_a_ramped_stream_reads_the_flat_streams_records_and_resumes_on_those_it_had_not_read(data):
-    flat = data(64, 4)
-    with positioned(flat.train) as stream:
-        order = list(itertools.chain.from_iterable(taken(stream, 24)))
-    build = ramped(flat, Ramp(start=2, increment=1, samples=6)).train
-    with positioned(build) as stream:
-        first = taken(stream, 4)
-        state = stream.get_state()
-        rest = taken(stream, 6)
-        stream.set_state(state)
-        assert taken(stream, 6) == rest
-        ramp = first + rest + taken(stream, 14)
-    assert [len(step) for step in ramp] == [2, 2, 3] + [4] * 21
-    assert list(itertools.chain.from_iterable(ramp)) == order[:sum(map(len, ramp))]
-    assert _position.read(state).records == 11
-    with positioned(build, state=state) as resumed:
-        assert taken(resumed, 6) == rest
-
-    # The same global order, first resumed on two shares, then inside its first batch on four.
-    for samples, shares, sizes, stops in ((8, 2, [2, 2, 2, 2, 4, 4], (3, 4)), (2, 4, [2, 4, 4, 4, 4], (1,))):
-        build = ramped(flat, Ramp(start=2, increment=2, samples=samples)).train
-        whole = pooled(build, 1, len(sizes))
-        assert list(map(len, whole)) == sizes
-        if shares == 2:
-            assert pooled(build, shares, len(sizes)) == whole
-        for stop in stops:
-            where = cursor(build, stop, DataPartition(1, 2) if shares == 2 else DataPartition())
-            assert _position.read(where).records == 2 * stop
-            assert pooled(build, shares, len(sizes) - stop, where) == whole[stop:]
-
-def test_a_ramp_reads_through_a_captioned_datasets_tokenized_stream():
-    """An image or video dataset opens `tokenized` over its global stream, so
-    the ramp has to cut the batches that stage hands over and save the
-    position it forwards; a ramp that only knew the bare stream refused
-    every captioned dataset by the wrapper's name."""
-
-    class Captioned(Indexed):
-        def __getitem__(self, index: int) -> dict:
-            return {**super().__getitem__(index), CAPTION: f"caption {index}"}
-
-    def lengths(captions):
-        return {"length": np.asarray([len(caption) for caption in captions], np.int32)}
-
-    def captioned(batch: int) -> Loader:
-        encode = EncodeCaptions(lengths, declared="lengths@1")
-        return compile(Pipeline(Memory(Captioned(1, 64))).shuffle(0).repeat().batch(batch).map(encode),
-                       read="memory", seed=0, loading=READ)
-
-    flat = [value for step in taken(captioned(4).train(DataPartition()), 12) for value in step]
-    schedule = Ramp(start=2, increment=1, samples=6)
-    stream = ramped(captioned(4), schedule).train(DataPartition())
-    steps = list(itertools.islice(stream, 6))
-    state = stream.get_state()
-    rest = taken(stream, 3)
-
-    assert [len(step["id"]) for step in steps] == [2, 2, 3, 4, 4, 4]
-    assert [int(value) for step in steps for value in step["id"]] == flat[:19]
-    assert all(len(step["length"]) == len(step["id"]) for step in steps), (
-        "the tokenized field was cut to another step than the ids")
-    resumed = ramped(captioned(4), schedule).train(DataPartition())
-    resumed.set_state(state)
-    assert json.loads(state)["dew_global_position"]["records"] == 19
-    assert taken(resumed, 3) == rest
-
-
-class OwnBatches:
-    """A stream that cut its batches itself, with no position at all."""
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        return {"id": np.zeros((4,), np.int32)}
-
-
-class ShardOffset(OwnBatches):
-    """The same, reporting where its own shard stopped, as grain does."""
-
-    def get_state(self):
-        return {"next_index": 3}
-
-    def set_state(self, state):
-        pass
-
-
-@pytest.mark.parametrize("stream", [OwnBatches, ShardOffset])
-def test_only_a_stream_whose_position_is_a_global_count_can_ramp(stream):
-    data = Loader(train=lambda partition: stream(), val=None, records=64, batch=8)
+    one, two = packed_pair
+    for entries in (((one, 3), (two, 3), (one, None)), ((one, 3), (two, 5))):
+        with pytest.raises(ValueError):
+            phased_packed(*entries).train(ONE)
+    scheduled = scheduled_packed((one, 10), (two, None))
     with pytest.raises(TypeError):
-        ramped(data, Ramp(start=4, increment=4, samples=16)).train(DataPartition())
-
-
-# --------------------------------------------------------------------------
-# The batch ramp through the trainer
-# --------------------------------------------------------------------------
-
-class Regression(Objective):
-    """Squared error of an affine map on records that differ per index, so
-    which records a step read shows up in the parameters."""
-
-    def __init__(self):
-        self.model = Affine()
-
-    def fresh_variables(self, key, held):
-        return self.model.init(key, np.zeros((1, FEATURES), np.float32))
-
-    def errors(self, variables, batch):
-        """Each record's mean squared error."""
-        import jax.numpy as jnp
-
-        features = jnp.stack([jnp.sin(batch["id"].astype(jnp.float32) * (index + 1))
-                              for index in range(FEATURES)], axis=-1)
-        target = jnp.stack([features[:, 0] * 2, features[:, 1] - 1], axis=-1)
-        return jnp.mean((self.model.apply(variables, features) - target) ** 2, axis=-1)
-
-    def loss(self, variables, batch, step):
-        import jax.numpy as jnp
-
-        return jnp.mean(self.errors(variables, batch)), Aux({})
-
-
-class Composite(Regression):
-    """`Regression` whose statistics are a pair it reduces itself, which an accumulation window keeps
-    by replaying the window's batches."""
-
-    def loss(self, variables, batch, step):
-        import jax.numpy as jnp
-
-        errors = self.errors(variables, batch)
-        return (jnp.sum(errors), jnp.asarray(errors.shape[0], errors.dtype)), Aux({})
-
-    def reduce_loss(self, stats):
-        total, count = stats
-        return total / count, count > 0
-
-
-class Pooled(Regression):
-    """`Regression` as its records' summed error and their count, which an accumulation window pools by
-    the records each batch read."""
-
-    def loss(self, variables, batch, step):
-        import jax.numpy as jnp
-
-        errors = self.errors(variables, batch)
-        return Ratio(jnp.sum(errors), jnp.asarray(errors.shape[0], errors.dtype)), Aux({})
-
-
-def checkpointed_trainer(objective, rate: float, directory: Path) -> Trainer:
-    """A trainer of `objective` by plain SGD at `rate`, its checkpoints in `directory`: a data test's run."""
-    return Trainer(objective, optax.sgd(rate), key=jax.random.key(0),
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
-                   checkpoints=Checkpoints(str(directory), keep=8))
-
-
-def regression_trainer(directory: Path) -> Trainer:
-    return checkpointed_trainer(Regression(), 0.5, directory)
-
-
-def parameters(state) -> dict:
-    return {"/".join(str(part) for part in path): np.asarray(leaf)
-            for path, leaf in jax.tree_util.tree_flatten_with_path(state.variables)[0]}
-
-
-def assert_same(left: dict, right: dict, why: str) -> None:
-    """`left` and `right` the same numbers, leaf by leaf, each finite first: NaN equals NaN to an array
-    comparison, so two runs trained to NaN would pass as one."""
-    assert set(left) == set(right)
-    for name in left:
-        assert finite(left[name]) and finite(right[name]), f"{why}: {name} is not finite"
-        np.testing.assert_array_equal(left[name], right[name], err_msg=f"{why}: {name}")
-
-
-def endless_chains(name: str) -> tuple[Pipeline, Pipeline]:
-    """A chain a fit reads without being given a repeat, and the chain it reads: phases or a mix whose
-    corpora repeat themselves read as written; phases of passes batched on their own, repeated after
-    each phase's batch as the chain's own repeat at its end is; and phases or a mix whose repeats are
-    bounded, repeated before the batch."""
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0)
-    second = Pipeline(Memory(Indexed(2, 64))).shuffle(1)
-    if name == "phases":
-        chain = phases(Phase(first.repeat(), Steps(3)), Phase(second.repeat())).batch(8)
-        return chain, chain
-    if name == "mix":
-        chain = mix([first.repeat(), second.repeat()]).batch(8)
-        return chain, chain
-    if name == "batched-phases":
-        chain = phases(Phase(first.batch(8), Steps(3)), Phase(second.batch(8)))
-        return chain, chain.repeat()
-    if name == "bounded-phases":
-        # The phases' shared take bounds the one that repeats itself: the chain repeats after it.
-        bounded = phases(Phase(first.repeat(), Steps(2)), Phase(second)).take(16)
-        return bounded.batch(8), bounded.repeat().batch(8)
-    members = [first.repeat().take(12), second.repeat().take(12)]
-    return mix(members).batch(8), mix(members).repeat().batch(8)
-
-
-@pytest.mark.parametrize("name", ["phases", "mix", "batched-phases", "bounded-phases", "bounded-mix"])
-def test_a_fit_repeats_a_chain_only_where_its_read_can_end(tmp_path, name):
-    """A fit reads a dataset without a repeat endlessly by adding one where its read can end
-    (`analysis.reach`): phases whose corpora repeat themselves, and a mix of members that all do, are
-    read as written, while phases of batched passes and a mix of bounded repeats repeat as before,
-    landing where the chain written with that repeat lands."""
-    chain, read = endless_chains(name)
-    fitted = regression_trainer(tmp_path / "fitted").fit(chain, steps=5)
-    written = regression_trainer(tmp_path / "written").fit(compile(read, seed=0), steps=5)
-    assert_same(parameters(fitted), parameters(written), f"{name} as the fit reads it")
-
-
-def test_phases_of_other_batches_each_read_their_own_steps_in_their_own_rows():
-    """Phases read until training steps, each in batches of its own (`phases`): one batched by 4 between
-    two batched by 8 reads its three steps of 4 records, from step 1 to step 4, and the corpus it shares
-    with the others reads on where the phase before left it, each record once, in the corpus's own order
-    (rows 3940, 4812; it was refused, its end once counted at the first phase's 8 records a step). A pass
-    over the corpus's 64 records read on by phases of 8, then 4 records a step from step 2, takes its first 16
-    in two steps and the other 48 in twelve (`Loader.stages`, `steps_through`), as a ramp's stages count
-    theirs: fourteen, where counting every step in the first phase's batch took eight."""
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    loader = compile(phases(Phase(first.batch(8), Steps(1)), Phase(first.batch(4), Steps(4)),
-                            Phase(first.batch(8))), read="memory",
-                     loading=READ)
-    read = ids(itertools.islice(loader.train(DataPartition()), 6))
-    alone = [value for batch in ids(itertools.islice(trained(first, batch=4).train(DataPartition()), 9))
-             for value in batch]
-    assert [len(batch) for batch in read] == [8, 4, 4, 4, 8, 8]
-    assert [value for batch in read for value in batch] == alone[:36]
-    epoch = compile(phases(Phase(first.batch(8), Steps(2)), Phase(first.batch(4))), read="memory",
-                    loading=READ)
-    assert epoch.steps_per_epoch == 14
-
-
-def test_a_fit_over_phases_of_other_batches_steps_each_in_updates_of_its_own():
-    """A fit accumulating updates of two steps over phases of 16, then 8, then 16 records a step, each phase's
-    end at an update's (`DataPartition.window`), steps each batch in a program of its own and trains as the
-    three phases fitted one after another from the state the one before left, each from its corpus's first
-    record: each update pools one batch's microbatches, and no update spans two phases (SGD keeps no state
-    of its own, so the fits chain exactly). A phase of another batch that begins inside an update is
-    refused, naming the update."""
-    from dew.telemetry.compiles import Compiles
-
-    corpora = [Pipeline(Memory(Indexed(tag, 64))).shuffle(tag).repeat() for tag in (1, 2, 3)]
-    batches, ends = (16, 8, 16), (2, 6, 8)
-
-    def accumulating() -> Trainer:
-        return Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0),
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), accumulation=2)
-
-    phased = phases(*(Phase(corpus.batch(batch), None if end is None else Steps(end))
-                      for corpus, batch, end in zip(corpora, batches, (*ends[:-1], None), strict=True)))
-    with Compiles("step") as compiles:
-        state = accumulating().fit(compile(phased, read="memory", loading=READ), steps=ends[-1])
-    assert int(state.step) == ends[-1] and compiles.count == 2
-    chained = None
-    for corpus, batch, end in zip(corpora, batches, ends, strict=True):
-        chained = accumulating().fit(compile(corpus.batch(batch), read="memory", loading=READ), steps=end,
-                                     state=chained)
-    assert_same(parameters(state), parameters(chained), "phases fitted one after another")
-    # A phase of another batch begins where an update does, at step 4 of updates of 2, and not at step 3:
-    # refused at the read's first batch.
-    for end, refused in ((4, False), (3, True)):
-        loader = compile(phases(Phase(corpora[0].batch(16), Steps(end)), Phase(corpora[0].batch(8))),
-                         read="memory",
-                         loading=READ)
-        stream = loader.train(DataPartition(window=2))
-        assert isinstance(stream, Closeable)
-        with contextlib.closing(stream), pytest.raises(ValueError) if refused else contextlib.nullcontext():
-            next(stream)
-
-
-class TokenCounted(Regression):
-    """`Regression` whose records each commit `id % 3 + 1` real tokens, so the steps of a run commit
-    unevenly."""
-
-    counts_tokens = True
-
-    def scored_tokens(self, batch):
-        return np.asarray(batch["id"]) % 3 + 1
-
-
-def token_trainer(directory: Path, tracker: RecordingTracker | None = None,
-                  accumulation: int = 1) -> Trainer:
-    return Trainer(TokenCounted(), optax.sgd(0.5), key=jax.random.key(0),
-                   accumulation=accumulation, advanced=TrainerAdvanced(layout=Layout(min_shard=1,
-                                                                                     tolerance=1.0)),
-                   checkpoints=Checkpoints(str(directory), keep=8), tracker=tracker)
-
-
-def token_phases_of_records(end=None, first_end=50):
-    first, second = (Pipeline(Memory(Indexed(tag, 64))).shuffle(seed).repeat()
-                     for tag, seed in ((1, 0), (2, 1)))
-    until = Tokens(end) if end is not None else None
-    return phases(Phase(first, Tokens(first_end)), Phase(second, until)).batch(8)
-
-
-def test_a_cooldown_branch_ends_a_schedules_stage_where_a_run_decayed_there_does(tmp_path):
-    """A cooldown branch from before a schedule's first stage ends trains on across its end, the stage
-    ending at the step whose commit brings the branch's own committed tokens to its 50, as a run's
-    does: the branch scores, bit for bit, what a run whose rate decays from the same step over the
-    same steps scores, and the run it left trains on as one with no cooldown."""
-    from dew.training.cooldown import Cooldowns
-
-    data = token_phases_of_records()
-    held_out = Pipeline(Memory(Indexed(3, 16))).batch(8)
-
-    def run(optimizer, steps: int, tracker=None, cooldowns=None):
-        trainer = Trainer(TokenCounted(), optimizer, key=jax.random.key(0), tracker=tracker,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-        return trainer.fit(data, steps=steps, log_every=1, eval_every=steps, validation=held_out,
-                           cooldowns=cooldowns)
-
-    peak = 0.5
-    constant = optax.inject_hyperparams(optax.sgd)(learning_rate=peak)
-    tracker = RecordingTracker()
-    branched = run(constant, 8, tracker, Cooldowns(at=(2,), length=4, shape="linear"))
-    cooled = {step: scalars["cooldown/val/loss"] for step, scalars in tracker.scalars
-              if "cooldown/val/loss" in scalars}
-    decaying = optax.inject_hyperparams(optax.sgd)(learning_rate=optax.join_schedules(
-        [optax.constant_schedule(peak), optax.linear_schedule(peak, 0.0, 4)], [2]))
-    decayed = RecordingTracker()
-    run(decaying, 6, decayed)
-    committed = list(itertools.accumulate(scalars["train/committed_tokens"] for _, scalars in decayed.scalars
-                                          if "train/committed_tokens" in scalars))
-    assert committed[1] < 50 <= committed[-1], "the branch's steps cross the stage's end"
-    finals = [scalars["val/loss"] for _, scalars in decayed.scalars if "val/loss" in scalars]
-    assert cooled == {2: finals[-1]}
-    assert_same(parameters(branched), parameters(run(constant, 8)), "the run a branch left")
-
-
-def test_a_cooldown_branch_past_a_schedules_last_tokens_records_no_score(tmp_path):
-    """A schedule whose last stage ends its data at its tokens ends a cooldown branch's data there too:
-    a branch longer than the tokens left reads to that end and records no score, as a branch whose data
-    runs out does, and the run ends at its own end as one with no cooldown."""
-    from dew.training.cooldown import Cooldowns
-
-    data = token_phases_of_records(60, first_end=30)
-    held_out = Pipeline(Memory(Indexed(3, 16))).batch(8)
-
-    def run(tracker=None, cooldowns=None):
-        trainer = Trainer(TokenCounted(), optax.inject_hyperparams(optax.sgd)(learning_rate=0.5),
-                          key=jax.random.key(0), tracker=tracker,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-        return trainer.fit(data, log_every=1, eval_every=1, validation=held_out, cooldowns=cooldowns)
-
-    tracker = RecordingTracker()
-    branched = run(tracker, Cooldowns(at=(1,), length=12, shape="linear"))
-    assert not any("cooldown/val/loss" in scalars for _, scalars in tracker.scalars)
-    assert_same(parameters(branched), parameters(run()), "the run a branch left")
-
-
-@pytest.mark.parametrize("accumulation", [1, 2])
-def test_a_schedule_ends_its_stage_at_the_step_whose_commit_reaches_its_tokens(tmp_path, accumulation):
-    """A run on a schedule ends its first stage at the step whose commit brings the run's committed
-    tokens to the stage's 50: it lands where phases switching at that step land, its parameters bit
-    for bit, the read ahead of the end untrained, and its saved position holds where the stage
-    ended. A run stopped before the end, or at the step that reached it, resumes to the same
-    parameters."""
-    first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    second = Pipeline(Memory(Indexed(2, 64))).shuffle(1).repeat()
-    data = phases(Phase(first, Tokens(50)), Phase(second)).batch(8)
-    tracker = RecordingTracker()
-    scheduled = token_trainer(tmp_path / "scheduled", tracker, accumulation)
-    whole = parameters(scheduled.fit(data, steps=8, log_every=1))
-    committed = list(itertools.accumulate(scalars["train/committed_tokens"] for _, scalars in tracker.scalars
-                                          if "train/committed_tokens" in scalars))
-    step = next(index + 1 for index, tokens in enumerate(committed) if tokens >= 50)
-    assert 1 < step < 8
-    phased = phases(Phase(first, Steps(step)), Phase(second)).batch(8)
-    switched = token_trainer(tmp_path / "phased", accumulation=accumulation).fit(phased, steps=8)
-    assert_same(whole, parameters(switched), "the schedule against phases switching where its commits did")
-    assert scheduled.checkpoints is not None
-    _, saved = scheduled.checkpoints.restore(share=DataPartition())
-    assert saved is not None and _position.read(saved).completed[0][1] == step * 8
-    for stopped in (2, step):
-        token_trainer(tmp_path / f"stopped-{stopped}", accumulation=accumulation).fit(data, steps=stopped)
-        resumed = token_trainer(tmp_path / f"stopped-{stopped}", accumulation=accumulation).fit(data, steps=8)
-        assert_same(whole, parameters(resumed), f"resumed from step {stopped}")
-    # The last stage's own tokens end the data: the run's last step is the one whose commit reaches
-    # them, saved as a token budget's last step is, where phases running on to that step land.
-    last = next(index + 1 for index, tokens in enumerate(committed) if tokens >= committed[step - 1] + 30)
-    ended = token_trainer(tmp_path / "ended", accumulation=accumulation)
-    state = ended.fit(phases(Phase(first, Tokens(50)),
-                             Phase(second, Tokens(50 + committed[step - 1] + 30 - 50))).batch(8))
-    assert int(state.step) == last and ended.checkpoints is not None and ended.checkpoints.latest == last
-    ran_on = token_trainer(tmp_path / "ran-on", accumulation=accumulation).fit(phased, steps=last)
-    assert_same(parameters(state), parameters(ran_on),
-                "a schedule whose data ends against phases running on to its last step")
-
-
-def test_a_configured_run_on_a_schedule_ends_where_its_data_does(tmp_path):
-    """A run configured with no length, on a schedule whose last stage ends its data at its tokens, is
-    bounded by them as a fit of the schedule is (`budget_tokens`): `RunConfig.train` trains to the step
-    whose commit reaches them, where `Trainer.fit` on the same schedule ends."""
-    from dew.config import RunConfig, TrainerConfig
-    from dew.optim import OptimConfig
-
-    data = token_phases_of_records(80)
-    fitted = token_trainer(tmp_path / "fitted").fit(data)
-    config = RunConfig(optim=OptimConfig(optimizer=AdamW(), lr=1e-3),
-                       trainer=TrainerConfig(checkpoint_dir=str(tmp_path / "configured"),
-                                             log_every=1, eval_every=None, checkpoint_every=None))
-    configured = config.train(TokenCounted(), data, name="scheduled")
-    assert 1 < int(configured.step) == int(fitted.step)
-
-
-# Every stage's batch is a multiple of the eight simulated devices, because a
-# batch's rows are sharded over them.
-RAMP = Ramp(start=8, increment=8, samples=64)
-FINAL = 24
-
-
-def test_a_ramped_run_lands_where_the_fixed_batch_runs_stitched_together_land(tmp_path):
-    """Three stages of a ramp against three runs at those batches, each
-    carrying on where the last left the data. One optimizer update a step in
-    both, the loss a mean over the records the step read, and the parameters
-    the same parameters.
-
-    The stitched runs are the definition of what a ramp should do, and they
-    are only comparable because a saved data position is a record count over
-    an order the batch does not enter: run two opens where run one stopped
-    while reading twice as many records a step. The ramp's position is the data
-    position, so a restart from its checkpoint inside the second stage continues
-    the schedule where it was: same stage, same records, same parameters.
-    """
-    from scenario_contract import kept_until
-
-    records, seed = 4096, 3
-    stages = RAMP.stages(FINAL)
-    lengths = [(stages[1].records - stages[0].records) // stages[0].batch,
-               (stages[2].records - stages[1].records) // stages[1].batch, 3]
-
-    def data():
-        return ramped(indexed_data(records, FINAL, seed), RAMP)
-
-    ramped_run = regression_trainer(tmp_path / "ramped").fit(data(), steps=sum(lengths), log_every=100,
-                                                             checkpoint_every=5)
-
-    stitched = [regression_trainer(tmp_path / "stitched").fit(
-                    stitched_data(records, batch, seed), steps=sum(lengths[:stage + 1]),
-                    log_every=100, checkpoint_every=None)
-                for stage, batch in enumerate([8, 16, 24])][-1]
-
-    assert [stage.batch for stage in stages] == [8, 16, 24]
-    assert lengths == [4, 2, 3]
-    assert int(ramped_run.step) == int(stitched.step) == sum(lengths)
-    assert int(ramped_run.updates) == sum(lengths), "one update a step, at every stage"
-    assert_same(parameters(ramped_run), parameters(stitched),
-                "the ramp trained something other than the stitched runs")
-    # The retained checkpoint is inside the second stage (steps five and six), the run killed after it.
-    resumed = regression_trainer(kept_until(tmp_path / "ramped", "resumed")).fit(
-        data(), steps=sum(lengths), log_every=100, checkpoint_every=3)
-    assert int(resumed.step) == sum(lengths)
-    assert_same(parameters(ramped_run), parameters(resumed),
-                "the resumed ramp did not land on the uninterrupted run")
-
-
-def test_a_ramp_stage_begins_where_an_update_does_and_an_update_pools_one_stage(tmp_path):
-    """A batch ramp changes stage where an update begins, as a batch schedule applies per optimizer
-    step: the stage of sixteen, due at step three, begins at step four, where a window of two steps
-    does, so each update pools two batches of eight. Four such steps land where two batches of
-    sixteen, the same records in the same order, land."""
-    records, seed, layout = 4096, 7, Layout(min_shard=1, tolerance=1.0)
-    ramp = Ramp(start=8, increment=8, samples=24)
-    assert ramp.stages(16) == (Stage(batch=8, records=0), Stage(batch=16, records=24))
-    assert ramp.stages(16, window=2) == (Stage(batch=8, records=0), Stage(batch=16, records=32))
-    assert ramp.steps_for(64, 16, window=2) == 6
-    state = Trainer(Pooled(), optax.sgd(0.5), key=jax.random.key(0), accumulation=2,
-                    advanced=TrainerAdvanced(layout=layout)).fit(
-        ramped(indexed_data(records, 16, seed), ramp), steps=4, log_every=100)
-    batched = Trainer(Pooled(), optax.sgd(0.5), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=layout)).fit(
-        stitched_data(records, 16, seed), steps=2, log_every=100)
-
-    assert int(state.step) == 4
-    assert int(state.updates) == int(batched.updates) == 2
-    pooled, whole = parameters(state), parameters(batched)
-    assert set(pooled) == set(whole)
-    for name, value in whole.items():
-        np.testing.assert_allclose(pooled[name], value, rtol=1e-5, atol=1e-6, err_msg=name)
-
-
-def test_a_configured_run_counts_its_ramped_epochs_in_stages_aligned_to_its_updates():
-    """A config's run length and its epoch intervals count a ramp's steps as the trainer's stream cuts
-    them, each stage beginning where an update of its accumulation does: an epoch of 64 records ramped
-    from 8 to 16 is six steps read one at a time, three of 8 and three of 16, the last leading into
-    the next epoch, and six read two to an update, four of 8 and two of 16."""
-    from dew.config import TrainerConfig
-
-    data = ramped(indexed_data(64, 16), Ramp(start=8, increment=8, samples=24))
-    assert TrainerConfig(epochs=1).total_steps(data) == 6
-    config = TrainerConfig(epochs=1, accumulation=2)
-    assert config.total_steps(data) == config.eval_interval(data) == config.checkpoint_interval(data) == 6
-    with pytest.raises(ValueError):
-        Ramp(start=8, increment=8, samples=24).stages(16, window=0)
-
-
-class Rejecting(Pooled):
-    """`Pooled` whose loss is not finite on a batch holding the record `rejected`, as a dynamic loss
-    scale rejects an overflowing step."""
-
-    def __init__(self, rejected: int, frozen: bool = False):
-        super().__init__()
-        self.rejected, self.frozen = rejected, frozen
-
-    def fresh_variables(self, key, held):
-        # A frozen bias a host-master run holds resident on the accelerator, apart from the moving weights.
-        variables = super().fresh_variables(key, held)
-        return freeze(variables, lambda path: "kernel" in str(path)) if self.frozen else variables
-
-    def loss(self, variables, batch, step):
-        import jax.numpy as jnp
-
-        stats, aux = super().loss(thaw(variables), batch, step)
-        poisoned = jnp.any(batch["id"] == self.rejected)
-        return Ratio(jnp.where(poisoned, jnp.inf, stats.total), stats.mass), aux
-
-
-@pytest.mark.parametrize("route", ["resident", "host", "host-frozen", "resumed"])
-def test_a_window_a_rejection_shifted_is_dropped_where_a_ramp_stage_begins(route, tmp_path):
-    """A rejected step drops its window, so the next begins a step later than the ramp's stages,
-    which begin where unrejected windows do: the stage's first step then drops the window its last
-    one left part filled, and no update pools two stages' batches. Rejecting step 0 of a ramp of two
-    eight-record steps, then sixteen, two to an update: step 1 alone in its window is dropped at step
-    2, which with step 3 makes the run's one update, whether the variables live on the devices or the
-    host, the host's beside frozen weights the accelerator holds, and in a run resumed from a
-    checkpoint written at the stage's start."""
-    records, seed = 4096, 7
-    ramp = Ramp(start=8, increment=8, samples=16)
-    first = next(iter(ramped(indexed_data(records, 16, seed), ramp).train(DataPartition(window=2))))
-    layout = Layout(host=("variables",) if route.startswith("host") else (), min_shard=1, tolerance=1.0)
-
-    def trainer():
-        checkpoints = Checkpoints(str(tmp_path / "run"), keep=8) if route == "resumed" else None
-        return Trainer(Rejecting(int(first["id"][0]), frozen=route == "host-frozen"), optax.sgd(0.5),
-                       key=jax.random.key(0), accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
-                                                                                       layout=layout),
-                       checkpoints=checkpoints)
-
-    if route == "resumed":
-        trainer().fit(ramped(indexed_data(records, 16, seed), ramp), steps=2, log_every=100,
-                      checkpoint_every=2)
-    state = trainer().fit(ramped(indexed_data(records, 16, seed), ramp), steps=4, log_every=100)
-    assert (int(state.step), int(state.microstep), int(state.updates)) == (4, 2, 1)
-
-
-def test_a_resumed_runs_step_compiled_ahead_reads_the_batch_its_resume_reads(tmp_path):
-    """The batch a resumed run's first step is compiled ahead over and inspected on (`first_step_batch`) is
-    the one its resume reads: its stream cut as fit cuts it, each ramp stage beginning where an update of
-    its accumulation does. A ramp of a step of eight records, one of sixteen, then twenty-four, read two
-    steps to an update, reads two of eight and then twenty-four, its stage of sixteen dropped where no
-    update begins it: resumed after its first update, its next step reads the twenty-four records after
-    the first sixteen, where the stream cut a step at a time reads sixteen (row 3917)."""
-    from dew.training.ahead import first_step_batch
-
-    records, seed = 4096, 7
-    ramp = Ramp(start=8, increment=8, samples=16)
-    stream = ramped(indexed_data(records, 24, seed), ramp).train(DataPartition(window=2))
-    try:
-        read = [np.asarray(batch["id"]).tolist() for batch in itertools.islice(stream, 3)]
-    finally:
-        stream.close()
-
-    def trainer():
-        return Trainer(Pooled(), optax.sgd(0.5), key=jax.random.key(0), accumulation=2,
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
-                       checkpoints=Checkpoints(str(tmp_path / "run"), keep=8))
-
-    trainer().fit(ramped(indexed_data(records, 24, seed), ramp), steps=2, log_every=100, checkpoint_every=2)
-    batch = first_step_batch(trainer(), ramped(indexed_data(records, 24, seed), ramp), steps=6)
-    assert np.asarray(batch["id"]).tolist() == read[2] and [len(ids) for ids in read] == [8, 8, 24]
-
-
-def test_each_aligned_stage_begins_from_its_own_schedule_and_one_left_no_step_is_dropped():
-    """Every stage's start moves to the update boundary at or after its own, not after the moved
-    start before it, so no stage drifts past its end; a stage whose start and the next's meet
-    there runs no step and is gone. A window is at least one step."""
-    ramp = Ramp(start=4, increment=4, samples=12)
-    # A step each of 4, 8 and 12 records, from steps 0, 1 and 2; 16 from step 3.
-    assert ramp.stages(16) == (Stage(batch=4, records=0), Stage(batch=8, records=4),
-                               Stage(batch=12, records=12), Stage(batch=16, records=24))
-    assert ramp.stages(16, window=2) == (Stage(batch=4, records=0), Stage(batch=12, records=8),
-                                         Stage(batch=16, records=32))
-    assert ramp.stages(16, window=4) == (Stage(batch=4, records=0), Stage(batch=16, records=16))
-    with pytest.raises(ValueError):
-        DataPartition(window=0)
-
-
-def test_a_window_that_replays_its_batches_pools_a_ramps_stages_as_batches_of_their_records(tmp_path):
-    """A loss of composite statistics replays its window's batches, whose shape a ramp changes at each
-    stage; each stage begins where a window does, and the window's replay slots are the new stage's
-    from there. Four steps of eight and then sixteen, two to a window, land where a batch of sixteen
-    and then one of thirty-two, the same records in the same order, land. A run resuming the ramp
-    where its stage of sixteen begins trains on, the window its checkpoint held, of eight-record
-    slots, replaced; one handed a window part filled with batches of thirty-two is refused."""
-    records, seed, layout = 4096, 7, Layout(min_shard=1, tolerance=1.0)
-    ramp = Ramp(start=8, increment=8, samples=16)
-
-    def trainer(checkpoints: Checkpoints | None = None, accumulation: int = 2) -> Trainer:
-        return Trainer(Composite(), optax.sgd(0.5), key=jax.random.key(0),
-                       accumulation=accumulation, advanced=TrainerAdvanced(layout=layout),
-                       checkpoints=checkpoints)
-
-    state = trainer().fit(ramped(indexed_data(records, 16, seed), ramp), steps=4, log_every=100)
-    stitched = [trainer(Checkpoints(str(tmp_path / "stitched"), keep=8), accumulation=1).fit(
-        stitched_data(records, batch, seed), steps=stage + 1, log_every=100, checkpoint_every=None)
-        for stage, batch in enumerate([16, 32])][-1]
-    assert int(state.step) == 4 and int(state.updates) == int(stitched.updates) == 2
-    pooled, batched = parameters(state), parameters(stitched)
-    assert set(pooled) == set(batched)
-    for name, value in batched.items():
-        np.testing.assert_allclose(pooled[name], value, rtol=1e-5, atol=1e-6, err_msg=name)
-
-    directory = str(tmp_path / "ramp")
-    staged = trainer(Checkpoints(directory, keep=8)).fit(ramped(indexed_data(256, 16), ramp), steps=2,
-                                                         log_every=100)
-    assert staged.accumulation is not None and jax.tree.leaves(staged.accumulation.batches)[0].shape[1] == 8
-    resumed = trainer(Checkpoints(directory, keep=8)).fit(ramped(indexed_data(256, 16), ramp), steps=4,
-                                                          log_every=100)
-    assert (int(resumed.step), int(resumed.updates)) == (4, 2)
-    part_filled = trainer().fit(indexed_data(256, 32), steps=1, log_every=100)
-    with pytest.raises(ValueError):
-        trainer().fit(ramped(indexed_data(256, 16), ramp), steps=4, log_every=100, state=part_filled)
-
-
-@pytest.mark.mesh
-def test_invalid_ramp_and_fixed_batch_shapes_are_refused_before_training():
-    from dew.mesh import LayoutRefused
-
-    for size, start, mesh, micro, failure in (
-        (12, 4, MeshSpec(), 1, ValueError), (24, 8, MeshSpec(stage=2), 6, ValueError),
-        (8, None, MeshSpec(fsdp=2, stage=2), 4, LayoutRefused), (6, None, MeshSpec(), 1, ValueError),
-    ):
-        trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), mesh=mesh, microbatches=micro,
-                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-        data = indexed_data(256, size)
-        if start is not None:
-            data = ramped(data, Ramp(start=start, increment=start, samples=16))
-        with pytest.raises(failure):
-            trainer.fit(data, steps=2, log_every=100)
-        if start is None:
-            assert trainer.executable is None
-
-def test_the_log_tick_reports_the_records_a_ramped_interval_read():
-    """`samples_per_sec` is the records the interval read over its wall time,
-    summed per step, so a ramped interval is not reported as if every step
-    had read the batch the ramp ends at."""
-    logged = []
-
-    class Tracker:
-        def log(self, scalars, step):
-            logged.append((step, dict(scalars)))
-
-        def artifact(self, value, step):
-            pass
-
-        def close(self):
-            pass
-
-    trainer = Trainer(
-        Regression(), optax.sgd(0.1), key=jax.random.key(0),
-        advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)), tracker=Tracker())
-    trainer.fit(ramped(indexed_data(1024, FINAL), RAMP), steps=6, log_every=6)
-
-    step, scalars = logged[0]
-    read = sum(ramp_batches(RAMP, FINAL, 6))
-    assert step == 6 and read == 4 * 8 + 2 * 16
-    assert scalars["train/samples_per_sec"] == pytest.approx(
-        read / (scalars["train/step_time_ms"] * 6 / 1000), rel=1e-6)
+        ramped(scheduled, Ramp(2, 2, 8)).train(ONE)
+    with positioned(scheduled.train) as stream:
+        ended = stream.ending(cursor(scheduled.train, 1))
+    phased = phased_packed((one, 3), (two, None))
+    for loader, state in ((scheduled, ended), (phased, cursor(phased.train, 1))):
+        with positioned(loader.train) as stream, pytest.raises(ValueError):
+            stream.ending(state)
+
+
+def test_every_phase_declares_the_most_documents_a_window_of_any_phase_holds_and_counts_its_own(
+        packed_pair, tmp_path):
+    """Packed phases step one program: phases whose windows hold one document and four both declare four
+    (`Coordinates.max_segments`). A run's statistics count every phase it has opened, the corpus both read
+    once, as a run of the first alone counts it."""
+    whole = document_dir(tmp_path / "whole", [[index + 1] * 7 for index in range(8)])
+    short = document_dir(tmp_path / "short", [[index + 101] for index in range(32)])
+    with positioned(phased_packed((whole, 2), (short, None)).train) as stream:
+        laid = [batch["text_coordinates"] for batch in itertools.islice(stream, 4)]
+    assert [int(each.segments.max()) for each in laid] == [1, 1, 4, 4]
+    assert {each.max_segments for each in laid} == {4}
+
+    def counted(loader: Loader) -> list[float]:
+        return [count for name, count in loader.statistics().items() if name.startswith("data/rows/")]
+
+    first, second = packed_pair
+    data = phased_packed((first, 3), ({first: 1.0, second: 1.0}, None))
+    cursor(data.train, 4)
+    (alone,) = counted(phased_packed((first, None)))
+    assert len(counted(data)) == 2 and alone in counted(data) and all(count > 0 for count in counted(data))
 
 
 def test_a_corpus_that_recurs_across_phases_continues_its_order_and_repeats_nothing():
-    """The reviewer's three-corpus case at Rigel-like shares: a corpus read
-    in phase 0 and again in phases 1 and 2, and alone in phase 3, picks up
-    where the earlier phases left it, so no record of it repeats before its
-    epoch ends, and each phase still reads its own mixture at its own shares."""
-    from dew.data.pipeline import Phases
-    corpora = {name: Indexed(tag, 1000) for name, tag in (("web", 1), ("code", 2), ("math", 3))}
-    phases = [({"web": 71, "code": 20, "math": 9}, 10), ({"web": 15, "code": 85}, 20),
-              ({"web": 57, "code": 18, "math": 25}, 30), ({"code": 1.0}, None)]
-    pipelines = []
-    for weights, _ in phases:
-        children = tuple(Pipeline(Memory(corpora[name]), name=name).shuffle(0).repeat() for name in weights)
-        pipelines.append(children[0] if len(children) == 1 else
-                         mix(children, weights=tuple(weights.values())))
-    dataset = compile(Pipeline(Phases(tuple(pipelines), tuple(until for _, until in phases))).batch(8),
-                      read="memory", seed=0, loading=READ)
-    steps = taken(dataset.train(DataPartition()), 40)
-    by_phase = [[value for step in steps[start:end] for value in step]
-                for start, end in ((0, 10), (10, 20), (20, 30), (30, 40))]
-    assert all(value // 1000 == 2 for value in by_phase[3])
-    for tag in (1, 2, 3):
-        read = [value for phase in by_phase for value in phase if value // 1000 == tag]
-        assert len(read) == len(set(read)), f"corpus {tag} repeated a record within its epoch"
-    assert abs(sum(value // 1000 == 2 for value in by_phase[1]) - 68) <= 1
+    """Three corpora at four phases' shares, each phase reading its own mixture: a corpus read in an earlier
+    phase picks up where that left it, in the order it reads alone, no record of it repeated before its epoch
+    ends or skipped, at shares whose scaling to whole proportions Grain truncates (1, 10 and 15) too; so does
+    a member whose order its read decides (`shuffle(streamed=)`), every record of whose pass a streamed mix
+    reads once."""
+    def own(tag: int, size: int) -> Pipeline:
+        return corpus(tag, size, f"corpus-{tag}").shuffle(tag).repeat()
 
+    def mixed(size: int, **weights: float) -> Pipeline:
+        tags = [int(name[1:]) for name in weights]
+        return own(tags[0], size) if len(tags) == 1 else mix([own(tag, size) for tag in tags],
+                                                             weights=list(weights.values()))
 
-def test_corpora_recurring_across_phases_continue_where_grains_weighted_mix_left_each():
-    """Shares of 1, 10 and 15, whose scaling to whole proportions Grain truncates: after two steps
-    of eight records the mix has read 1, 6 and 9 records of its corpora, so the next phase starts
-    each where that left it, and across the switch every corpus reads its own order, nothing
-    repeated and nothing skipped."""
-    from dew.data.pipeline import Phases
+    for size, stages, steps in (
+            (1000, (({"c1": 71, "c2": 20, "c3": 9}, 10), ({"c1": 15, "c2": 85}, 20),
+                    ({"c1": 57, "c2": 18, "c3": 25}, 30), ({"c2": 1.0}, None)), 40),
+            (200, (({"c1": 1, "c2": 10, "c3": 15}, 2), ({"c1": 1, "c2": 10, "c3": 15}, None)), 6)):
+        chain = phases(*(Phase(mixed(size, **weights), None if end is None else Steps(end))
+                         for weights, end in stages)).batch(8)
+        read = read_of(chain, steps, seed=0)
+        for tag in (1, 2, 3):
+            mine = of(tag, flat(read))
+            assert mine == of(tag, flat(read_of(own(tag, size).batch(1), len(mine), seed=0)))
+        if size == 1000:
+            assert abs(len(of(2, flat(read[10:20]))) - 68) <= 1 and len(of(2, flat(read[30:]))) == 80
 
-    def corpus(tag):
-        return Pipeline(Memory(Indexed(tag, 200)), name=f"corpus-{tag}").shuffle(tag).repeat()
+    def member(tag: int) -> Pipeline:
+        return corpus(tag, 40, f"member-{tag}").shuffle(7, streamed=16)
 
-    def mixed():
-        return mix(tuple(corpus(tag) for tag in (1, 2, 3)), weights=(1, 10, 15))
-
-    dataset = compile(Pipeline(Phases((mixed(), mixed()), (2, None))).batch(8), read="memory", seed=0,
-                      loading=READ)
-    read = [value for step in taken(dataset.train(DataPartition()), 6) for value in step]
-    for tag in (1, 2, 3):
-        alone = compile(corpus(tag).batch(1), read="memory", seed=0, loading=READ)
-        mine = [value for value in read if value // 1000 == tag]
-        assert mine == [step[0] for step in taken(alone.train(DataPartition()), len(mine))]
+    chain = phases(Phase(mix([member(1).repeat(), member(2).repeat()]), Steps(2)), Phase(member(1).repeat()))
+    firsts = of(1, flat(read_of(chain.batch(4), 11)))[:40]
+    assert firsts == of(1, flat(read_of(member(1).repeat().batch(4), 10))) and len(set(firsts)) == 40
+    streamed = [int(held_row["id"]) for held_row in iterate(mix([member(1), member(2)]), read="streamed")]
+    for tag in (1, 2):
+        assert sorted(of(tag, streamed)) == list(range(40)) != of(tag, streamed)
 
 
 def _ided(tag: int, *, endless: bool = True, text: bool = False, name: str | None = None) -> Pipeline:
     """Corpus `tag`'s 400 records, each its id (and three tokens of `text`, where asked), read on past its
     end where `endless`, by `name` (`corpus-<tag>` where given none)."""
-    rows = (Indexed(tag, 400) if not text else
-            [{"id": np.int32(1000 * tag + index), "text": np.full(3, 3, np.int32)} for index in range(400)])
-    chain = Pipeline(Memory(rows), name=name or f"corpus-{tag}")
+    held_rows = (Indexed(tag, 400) if not text else
+                 [{"id": np.int32(1000 * tag + at), "text": np.full(3, 3, np.int32)} for at in range(400)])
+    chain = Pipeline(Memory(held_rows), name=name or f"corpus-{tag}")
     return chain.repeat() if endless else chain
 
 
 REORDERED = {
-    # A shuffle of the whole mix of finite corpora, its first phase's records scattered over every one of
-    # them.
+    # A shuffle of the whole mix of finite corpora, its first phase's records scattered over every one.
     "whole": lambda: (mix([_ided(1, endless=False), _ided(2, endless=False)]).shuffle(5).batch(8),
                       mix([_ided(1), _ided(3)], weights=(0.25, 0.75)).batch(8)),
     "window": lambda: (mix([_ided(1), _ided(2)]).shuffle(5, window=16).batch(8),
@@ -1589,8 +872,7 @@ REORDERED = {
     "both": lambda: (mix([_ided(1), _ided(2)]).shuffle(5, window=16).batch(8),
                      mix([_ided(1), _ided(3)]).shuffle(6, window=8).batch(8)),
     "alone": lambda: (mix([_ided(1), _ided(2)]).shuffle(5, window=16).batch(8), _ided(1).batch(8)),
-    # Two stores of one name in its mix, each its own corpus by its place there (train 1504's F5 review: by
-    # name, the first's draws were credited to the second, and the next phase read the first again).
+    # Two stores of one name in its mix, each its own corpus by its place there.
     "named-alike": lambda: (
         mix([_ided(1, name="same"), _ided(2, name="same")]).shuffle(5, window=16).batch(8),
         _ided(1, name="same").batch(8)),
@@ -1602,538 +884,556 @@ REORDERED = {
 }
 
 
-def _trained_across(steps: list[list[int]], switch: int) -> tuple[list[int], list[int]]:
-    """The records of corpus 1 the steps before and from `switch` train, in order."""
-    def own(held: list[list[int]]) -> list[int]:
-        return [value % 1000 for step in held for value in step if value // 1000 == 1]
-    return own(steps[:switch]), own(steps[switch:])
-
-
 @pytest.mark.parametrize("read", ["memory", "indexed"])
 @pytest.mark.parametrize("case", sorted(REORDERED))
 def test_a_corpus_a_phase_shuffled_after_its_mix_continues_in_the_next_with_each_record_trained_once(case,
                                                                                                     read):
-    """Row 5522: phases of one global order sharing a corpus, the first moving its rows after the corpus is
-    drawn (a shuffle of its mix, whole or within windows the boundary cuts through, of a seeded mix, or of
-    the corpus after it repeats) and so training some records past the count its mix drew and leaving some
-    before it untrained: the next phase starts at the first it left and draws past those it trained, so no
-    record is trained twice or lost, the next phase's records the first places it left in order (in the
-    windows of its own shuffle, which its steps read whole); and a read stopped in either phase resumed reads
-    what the read never stopped reads. Its batches shuffled after its batch, the same."""
+    """Phases of one global order sharing a corpus, the first moving its rows after the corpus is drawn and so
+    training some records past the count its mix drew and leaving some before it: the next phase starts at
+    the first it left and draws past those it trained, the first places left in order, and a read stopped in
+    either phase resumes (row 5522)."""
     first, second = REORDERED[case]()
-    loader = compile(phases(Phase(first, Steps(3)), Phase(second)), read=read, loading=READ)
-    steps = resumed_pass(loader, 12, (2, 5), lambda batch: np.asarray(batch["id"]).tolist())
-    before, after = _trained_across(steps, 3)
-    assert before != sorted(before), "the first phase trains its draws out of order"
-    assert len(set(before + after)) == len(before) + len(after)
-    trained = set(before)
-    left = [place for place in range(len(before) + len(after) + 400) if place not in trained]
+    loader = loaded(phases(Phase(first, Steps(3)), Phase(second)), read)
+    steps = resumed_pass(loader, 12, (2, 5), lambda batch: batch["id"].tolist())
+    before, after = (of(1, flat(held_steps)) for held_steps in (steps[:3], steps[3:]))
+    assert before != sorted(before) and len(set(before)) == len(before)
+    left = [place for place in range(len(before) + len(after) + 400) if place not in set(before)]
     assert sorted(after) == left[:len(after)]
+
 
 @pytest.mark.parametrize("switches", [(3,), (2, 5)], ids=["opening-shuffled", "middle-shuffled"])
 def test_a_schedules_stage_shuffled_after_its_mix_continues_its_corpus_where_the_run_ended_it(switches):
-    """A manual token boundary inside a shuffled mix window must continue the same records as the
-    corresponding step curriculum, including when an earlier phase has already trained some rows."""
-    chains = []
-    for phase in range(len(switches) + 1):
-        chain = mix([_ided(1, text=True), _ided(phase + 2, text=True)])
-        if phase == len(switches) - 1:
-            chain = chain.shuffle(5, window=16)
-        chains.append(chain.batch(8))
-    def loader(ends):
-        return compile(phases(*(Phase(chain, end) for chain, end in zip(chains, ends, strict=True))),
-                       read="memory", loading=READ)
+    """A token boundary inside a shuffled mix window continues the same records as the corresponding step
+    curriculum, also after an earlier phase has trained some rows."""
+    chains = [mix([_ided(1, text=True), _ided(at + 2, text=True)]) for at in range(len(switches) + 1)]
+    chains[-2] = chains[-2].shuffle(5, window=16)
 
-    step_clock = loader([*(Steps(end) for end in switches), None])
-    with contextlib.closing(step_clock.train(DataPartition())) as stream:
+    def loader(ends) -> Loader:
+        return loaded(phases(*(Phase(chain.batch(8), end) for chain, end in zip(chains, ends, strict=True))))
+
+    with positioned(loader([*map(Steps, switches), None]).train) as stream:
         expected = taken(stream, 12)
-    token_clock = loader([*(Tokens((i + 1) * 10**9) for i in range(len(switches))), None])
-    drawn, position = [], None
+    token_clock = loader([*(Tokens((at + 1) * 10**9) for at in range(len(switches))), None])
+    given, position = [], None
     for until in (*switches, len(expected)):
-        with contextlib.closing(token_clock.train(DataPartition())) as stream:
+        with positioned(token_clock.train, state=position) as stream:
             assert isinstance(stream, PhasedStream)
-            if position is not None:
-                stream.set_state(position)
-            drawn.extend(taken(stream, until - len(drawn)))
+            given.extend(taken(stream, until - len(given)))
             if until != len(expected):
                 position = stream.ending(stream.get_state())
-    assert drawn == expected
-    start = 0 if len(switches) == 1 else switches[-2]
-    middle, _ = _trained_across(drawn[start:], switches[-1] - start)
-    first, rest = _trained_across(drawn, switches[-1])
-    assert middle != sorted(middle) and len(set(first + rest)) == len(first) + len(rest)
+    assert given == expected
+    middle = of(1, flat(given[(0, *switches)[-2]:switches[-1]]))
+    trained = of(1, flat(given))
+    assert middle != sorted(middle) and len(set(trained)) == len(trained)
 
 
-@pytest.mark.parametrize("weights, lengths", [((1, 10, 15), (300, 40, 900)), ((0.3, 0.7), (300, 300)),
-                                              ((71, 20, 9), (50, 800, 7)), ((1.0,), (12,))])
-def test_dews_weighted_selection_reads_the_records_grains_mix_reads(weights, lengths):
-    """The selection Dew mixes indexed corpora by and counts a phase's prefix by reads each position
-    of the mixture from the corpus and record Grain's own weighted mix reads there, until the corpus
-    Grain's mix stops at would read a record twice; a corpus of no records is refused, as Grain
-    refuses it."""
-    from dew.data.mixing import ProportionalSelection
-
-    parents = [pygrain.MapDataset.range(1000 * (index + 1), 1000 * (index + 1) + length)
-               for index, length in enumerate(lengths)]
-    ours = pygrain.MapDataset.select_from_datasets(parents, ProportionalSelection(lengths, weights))
-    grains = pygrain.MapDataset.mix(parents, weights)
-    assert len(ours) == len(grains) and list(ours) == list(grains)
-    with pytest.raises(ValueError):
-        ProportionalSelection((*lengths[:-1], 0), weights)
-
-
-@pytest.mark.parametrize("by", ["records", "tokens"])
-def test_a_member_absent_from_a_restored_mix_starts_at_its_first_row(by):
-    """Restoring the same snapshot to a live or a freshly opened mix gives the same suffix, including
-    a new member which the live mix has already opened and read."""
-    from dew.data.mixing import KeyedMix, TokenDeficit
-
-    def reader(keys):
-        parents = [pygrain.MapDataset.source([{"id": f"{key}{i}"} for i in range(12)]).to_iter_dataset()
-                   for key in keys]
-        weights = [1] * len(keys)
-        return iter(KeyedMix(parents, weights, keys) if by == "records" else
-                    TokenDeficit(parents, weights, keys, tokens=lambda row: 1, names=keys, labels=keys,
-                                 streaks=[None] * len(keys)))
-
-    with contextlib.closing(reader(["a"])) as old, contextlib.closing(reader(["a", "b"])) as live:
-        next(old)
-        saved = old.get_state()
-        list(itertools.islice(live, 6))
-        live.set_state(saved)
-        with contextlib.closing(reader(["a", "b"])) as fresh:
-            fresh.set_state(saved)
-            assert [r["id"] for r in itertools.islice(live, 6)] == [
-                r["id"] for r in itertools.islice(fresh, 6)]
+@pytest.mark.parametrize(("read", "clock"), [("memory", "steps"), ("indexed", "steps"), ("streamed", "steps"),
+                                             ("indexed", "tokens"), ("streamed", "tokens")])
+def test_a_token_mixture_recurring_in_a_later_phase_continues_each_member_where_it_stopped(read, clock):
+    """Members weighted alike by tokens, one target a row against nine, read nine rows of the first for each
+    of the second; a later phase that mixes them again reads each on from the rows the first trained: from
+    memory in one global order, else each phase its own stream (row 5475), and on the token clock from the
+    position the step that ended the phase left, after four batches read past it."""
+    end = Steps(10) if clock == "steps" else Tokens(40)
+    train = loaded(phases(Phase(_short_and_long(), end), Phase(_short_and_long())).batch(1), read).train
+    with positioned(train) as stream:
+        batches = list(itertools.islice(stream, 10 if clock == "tokens" else 40))
+        if clock == "tokens":
+            place = stream.get_state()
+            list(itertools.islice(stream, 4))
+    if clock == "tokens":
+        with positioned(train) as then:
+            assert isinstance(then, StepPhases)
+            then.ending(place)
+            batches += itertools.islice(then, 30)
+    assert [batch[PHASE].index for batch in batches] == [0] * 10 + [1] * 30
+    given = flat(ids(batches))
+    assert len(of(1, given[:10])) == 9
+    for tag in (1, 2):
+        assert of(tag, given) == list(range(len(of(tag, given))))
 
 
-@pytest.mark.parametrize("weights, sizes", [((1, 10, 15), (50, 200, 400)), ((1.0, 1.0), (300, 40)),
-                                            ((0.3, 0.7), (1000, 1000))])
-def test_an_epoch_of_repeated_corpora_ends_where_grains_mix_has_read_every_one_once(weights, sizes):
-    """A mix of repeated corpora counts an epoch as the positions of Grain's own mix by which every
-    corpus has been read once, its slowest at its share: no fewer, no more."""
-    corpora = [Pipeline(Memory(Indexed(tag, size)), name=f"corpus-{tag}").repeat()
-               for tag, size in enumerate(sizes, start=1)]
-    data = compile(mix(corpora, weights=weights).batch(1), read="memory", loading=READ)
-    grains = grains_corpora(weights)
-    reads, covered = [0] * len(sizes), 0
-    while any(read < size for read, size in zip(reads, sizes, strict=True)):
-        reads[grains[covered]] += 1
-        covered += 1
-    assert data.records == covered
+def test_phases_of_other_batches_each_read_their_own_steps_in_their_own_rows():
+    """Phases batched by 8, 4 and 8 read their steps from step 1 and step 4, the corpus they share read on in
+    its own order (rows 3940, 4812); and a pass of 64 records by phases of 8, then 4 from step 2, takes
+    fourteen steps, as a ramp's stages count theirs (`Loader.stages`)."""
+    first = corpus(1, 64).shuffle(0).repeat()
+    read = read_of(phases(Phase(first.batch(8), Steps(1)), Phase(first.batch(4), Steps(4)),
+                          Phase(first.batch(8))), 6)
+    assert [len(batch) for batch in read] == [8, 4, 4, 4, 8, 8]
+    assert flat(read) == flat(read_of(first.batch(4), 9))
+    assert loaded(phases(Phase(first.batch(8), Steps(2)), Phase(first.batch(4)))).steps_per_epoch == 14
 
 
-def test_an_epoch_of_a_mix_of_corpora_written_without_repeats_reads_every_corpus_whole():
-    """A run's mix of corpora written without repeats reads, in an epoch's steps, every record of the
-    corpus it ends on once and every record of the others: the slow corpus's tail is read, not
-    skipped by the mix starting over at its shortest corpus's end, and the epoch's last step, which
-    leads into the next, holds the record that completes it."""
-    from dew.data.compile import fitted
-    from dew.data.pipeline import ObjectiveData
-
-    corpora = [Pipeline(Memory(Indexed(tag, size)), name=f"corpus-{tag}")
-               for tag, size in ((1, 40), (2, 200))]
-    data, _ = fitted(mix(corpora, weights=(1, 10)).batch(4).read("memory").workers(0), None,
-                     objective=ObjectiveData())
-    values = [value for step in taken(data.train(DataPartition()), data.steps_per_epoch) for value in step]
-    slow = sorted(value for value in values if value // 1000 == 1)
-    assert slow == [1000 + index for index in range(40)]
-    assert {value for value in values if value // 1000 == 2} == {2000 + index for index in range(200)}
+# --- the batch ramp: MaxText's schedule ----------------------------------------------------
 
 
-def _plus_one(batch):
-    return {**batch, "x": batch["x"] + 1}
+def indexed_data(records: int, batch: int, seed: int = 0) -> Loader:
+    """Records that say which they are, compiled to the global order every dataset reads through."""
+    return compile(corpus(1, records).shuffle(seed).repeat().batch(batch), seed=seed, loading=READ)
 
 
-def _missing_field(row):
-    return {"x": row["absent"]}
+def test_a_ramp_that_cannot_be_run_is_refused():
+    """A schedule of no stage, or whose stages no share of the readers, no window or no stream can be cut by:
+    only a stream whose position is a global record count is ramped."""
+    for ramp, final in ((Ramp(4, 2, 48), 4), (Ramp(4, 2, 48), 3), (Ramp(4, 3, 48), 8), (Ramp(0, 2, 48), 8),
+                        (Ramp(4, 2, 0), 8)):
+        with pytest.raises(ValueError):
+            ramp.stages(final)
+    with positioned(ramped(indexed_data(64, 8), Ramp(6, 2, 48)).train, DataPartition(0, 4)) as stream, \
+            pytest.raises(ValueError):
+        next(stream)
+    for refused in (lambda: DataPartition(window=0), lambda: Ramp(8, 8, 24).stages(16, window=0)):
+        with pytest.raises(ValueError):
+            refused()
+
+    class OwnBatches:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return {"id": np.zeros((4,), np.int32)}
+
+    class ShardOffset(OwnBatches):
+        def get_state(self):
+            return {"next_index": 3}
+
+        def set_state(self, state):
+            pass
+
+    for stream in (OwnBatches, ShardOffset):
+        with pytest.raises(TypeError):
+            ramped(Loader(train=lambda partition, stream=stream: stream(), val=None, records=64, batch=8),
+                   Ramp(4, 4, 16)).train(ONE)
 
 
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_a_mixed_corpus_whose_first_record_fails_raises_its_own_error(read):
-    """A mixture reads each corpus's first record before it mixes: one whose step fails there
-    raises its own error, a KeyError here, with its own traceback, where it was once rewritten
-    into a ValueError naming the corpus."""
-    broken = Pipeline(Memory([{"x": np.int32(0)}] * 4, identity="broken")).map(_missing_field)
-    plain = Pipeline(Memory([{"x": np.int32(1)}] * 4, identity="plain"))
-    stream = compile(mix([broken.repeat(), plain.repeat()]).batch(2), read=read, loading=READ).train(
-        DataPartition())
-    try:
-        with pytest.raises(KeyError):
+def test_each_aligned_stage_begins_from_its_own_schedule_and_one_left_no_step_is_dropped():
+    """A stage begins at the update boundary at or after its own start, not after the moved start before it,
+    and one whose start and the next's meet there is gone; a run's length and intervals count the ramp's
+    steps as the trainer's stream cuts them, an epoch's last step the one that completes it."""
+    ramp = Ramp(start=4, increment=4, samples=12)
+    for window, stages in ((1, ((4, 0), (8, 4), (12, 12), (16, 24))), (2, ((4, 0), (12, 8), (16, 32))),
+                           (4, ((4, 0), (16, 16)))):
+        assert ramp.stages(16, window=window) == tuple(Stage(batch, records) for batch, records in stages)
+    for schedule, batch, records, steps in (
+            *((Ramp(2, 2, 16), 4, records, (steps,)) for records,
+              steps in ((5, 3), (16, 8), (17, 9), (40, 14),
+                                                                          (41, 15))),
+            (Ramp(8, 8, 32), 16, 64, (6, 10))):
+        data = ramped(Loader(train=lambda partition: iter(()), val=None, records=records, batch=batch,
+                             tail="read"), schedule)
+        assert tuple(data.epoch_steps(epoch) for epoch in range(1, len(steps) + 1)) == steps
+    data = ramped(indexed_data(64, 16), Ramp(8, 8, 24))
+    assert TrainerConfig(epochs=1).total_steps(data) == 6
+    config = TrainerConfig(epochs=1, accumulation=2)
+    assert config.total_steps(data) == config.eval_interval(data) == config.checkpoint_interval(data) == 6
+
+
+@pytest.mark.parametrize(("records", "keep", "passes", "real"), [
+    (6, False, None, [4]), (7, True, None, [4, 3]), (5, True, None, [4, 1]), (12, False, 2, [4] * 6),
+    (12, True, 2, [4] * 6)])
+def test_a_ramp_over_an_order_that_ends_takes_the_steps_that_hold_its_records(records, keep, passes, real):
+    """An order read once in batches of six under a ramp of four-record steps takes the steps its tail policy
+    counts, the last holding the order's last records real and the rest filled, never a step of padding
+    alone; one whose batches repeat reads every pass."""
+    order = corpus(1, records)
+    order = (order.batch(6, drop_remainder=not keep).repeat(passes) if passes
+             else order.repeat(1).batch(6, drop_remainder=not keep))
+    data = ramped(compile(order, loading=READ), Ramp(4, 2, 100))
+    assert data.epoch_steps(passes or 1) == len(real)
+    with positioned(data.train) as stream:
+        steps = list(stream)
+    valid = [np.asarray(step.get(VALID_ROWS, np.ones(4, bool)), bool) for step in steps]
+    assert [int(each.sum()) for each in valid] == real
+    given = flat(step["id"][each].tolist() for step, each in zip(steps, valid, strict=True))
+    assert sorted(given) == sorted(1000 + at for at in range(sum(real) // (passes or 1))
+                                   for _ in range(passes or 1))
+
+
+def test_a_ramped_stream_reads_the_flat_streams_records_and_resumes_on_those_it_had_not_read():
+    """A ramp cuts its steps out of the flat stream's own order, its position the records read: of a shuffled
+    corpus, of batches a shuffle moves, whose count inside a batch names rows it moved, and through a
+    captioned dataset's tokenized stream; restored in place, on a fresh read, on two shares and, inside its
+    first batch, on four."""
+    def lengths(captions):
+        return {"length": np.asarray([len(caption) for caption in captions], np.int32)}
+
+    captioned = (Pipeline(Memory([{"id": np.int32(1000 + at), CAPTION: f"caption {at}"} for at in range(64)]))
+                 .shuffle(0).repeat().batch(4).map(EncodeCaptions(lengths, declared="lengths@1")))
+    for chain in (corpus(1, 64).shuffle(0).repeat().batch(4),
+                  corpus(1, 64).repeat().batch(4).shuffle(7, window=3), captioned):
+        data = loaded(chain, seed=0)
+        order = flat(taken(data.train(ONE), 24))
+        build = ramped(data, Ramp(start=2, increment=1, samples=6)).train
+        with positioned(build) as stream:
+            first, state = taken(stream, 4), stream.get_state()
+            rest = list(itertools.islice(stream, 20))
+            stream.set_state(state)
+            assert taken(stream, 6) == ids(rest)[:6]
+        steps = first + ids(rest)
+        assert [len(step) for step in steps] == [2, 2, 3] + [4] * 21
+        assert flat(steps) == order[:len(flat(steps))] and _position.read(state).records == 11
+        assert all(len(step["length"]) == len(step["id"]) for step in rest if "length" in step)
+        for samples, shares, sizes, stops in ((8, 2, [2, 2, 2, 2, 4, 4], (3, 4)),
+                                              (2, 4, [2, 4, 4, 4, 4], (1,))):
+            build = ramped(data, Ramp(start=2, increment=2, samples=samples)).train
+            whole = pooled(build, 1, len(sizes))
+            assert list(map(len, whole)) == sizes
+            for stop in stops:
+                where = cursor(build, stop, DataPartition(1, 2) if shares == 2 else ONE)
+                assert _position.read(where).records == 2 * stop
+                for processes in (1, shares):
+                    assert pooled(build, processes, len(sizes) - stop, where) == whole[stop:]
+
+
+# --- through the trainer --------------------------------------------------------------------
+
+
+class Regression(Objective):
+    """Squared error of an affine map on records that differ per index, so which records a step read shows up
+    in the parameters."""
+
+    def __init__(self):
+        self.model = Affine()
+
+    def fresh_variables(self, key, held):
+        return self.model.init(key, np.zeros((1, FEATURES), np.float32))
+
+    def errors(self, variables, batch):
+        """Each record's mean squared error."""
+        features = jnp.stack([jnp.sin(batch["id"].astype(jnp.float32) * (index + 1))
+                              for index in range(FEATURES)], axis=-1)
+        target = jnp.stack([features[:, 0] * 2, features[:, 1] - 1], axis=-1)
+        return jnp.mean((self.model.apply(variables, features) - target) ** 2, axis=-1)
+
+    def loss(self, variables, batch, step):
+        return jnp.mean(self.errors(variables, batch)), Aux({})
+
+
+class Composite(Regression):
+    """`Regression` whose statistics are a pair it reduces itself, which an accumulation window keeps by
+    replaying the window's batches."""
+
+    def loss(self, variables, batch, step):
+        errors = self.errors(variables, batch)
+        return (jnp.sum(errors), jnp.asarray(errors.shape[0], errors.dtype)), Aux({})
+
+    def reduce_loss(self, stats):
+        total, count = stats
+        return total / count, count > 0
+
+
+class Pooled(Regression):
+    """`Regression` as its records' summed error and their count, which an accumulation window pools."""
+
+    def loss(self, variables, batch, step):
+        errors = self.errors(variables, batch)
+        return Ratio(jnp.sum(errors), jnp.asarray(errors.shape[0], errors.dtype)), Aux({})
+
+
+class Rejecting(Pooled):
+    """`Pooled` whose loss is not finite on a batch holding the record `rejected`, its kernel frozen where
+    `frozen`: resident on the accelerator beside a host-master run's moving weights."""
+
+    def __init__(self, rejected: int, *, frozen: bool = False):
+        super().__init__()
+        self.rejected, self.frozen = rejected, frozen
+
+    def fresh_variables(self, key, held):
+        variables = super().fresh_variables(key, held)
+        return freeze(variables, lambda path: "kernel" in str(path)) if self.frozen else variables
+
+    def loss(self, variables, batch, step):
+        stats, aux = super().loss(thaw(variables), batch, step)
+        poisoned = jnp.any(batch["id"] == self.rejected)
+        return Ratio(jnp.where(poisoned, jnp.inf, stats.total), stats.mass), aux
+
+
+class TokenCounted(Regression):
+    """`Regression` whose records each commit `id % 3 + 1` real tokens, so a run's steps commit unevenly."""
+
+    counts_tokens = True
+
+    def scored_tokens(self, batch):
+        return np.asarray(batch["id"]) % 3 + 1
+
+
+def trainer_of(objective, directory: Path | None = None, *, rate=0.5, mesh=None, host=(), advanced=None,
+               **settings) -> Trainer:
+    """A trainer of `objective` by plain SGD at `rate`, its checkpoints in `directory` where given."""
+    return Trainer(objective, rate if isinstance(rate, optax.GradientTransformation) else optax.sgd(rate),
+                   key=jax.random.key(0), mesh=MeshSpec() if mesh is None else mesh,
+                   advanced=TrainerAdvanced(layout=Layout(host=host, min_shard=1, tolerance=1.0),
+                                            **(advanced or {})),
+                   checkpoints=None if directory is None else Checkpoints(str(directory), keep=8), **settings)
+
+
+def parameters(state) -> dict:
+    return {"/".join(str(part) for part in path): np.asarray(leaf)
+            for path, leaf in jax.tree_util.tree_flatten_with_path(state.variables)[0]}
+
+
+def assert_same(left: dict, right: dict, why: str, *, tolerance: float = 0.0) -> None:
+    """`left` and `right` the same numbers, leaf by leaf, each finite first: NaN equals NaN to an array
+    comparison, so two runs trained to NaN would pass as one."""
+    assert set(left) == set(right)
+    for name in left:
+        assert finite(left[name]) and finite(right[name]), f"{why}: {name} is not finite"
+        np.testing.assert_allclose(left[name], right[name], rtol=10 * tolerance, atol=tolerance,
+                                   err_msg=f"{why}: {name}")
+
+
+def assert_alike(state, other, why: str, *, tolerance: float = 0.0) -> None:
+    """Two runs landed on the same parameters (`assert_same`)."""
+    assert_same(parameters(state), parameters(other), why, tolerance=tolerance)
+
+
+def endless_chains(name: str) -> tuple[Pipeline, Pipeline]:
+    """A chain a fit reads without being given a repeat, and the chain it reads: phases or a mix whose corpora
+    repeat themselves as written; phases of passes batched on their own repeated after each phase's batch; and
+    phases or a mix whose repeats are bounded, repeated before the batch."""
+    first, second = corpus(1, 64).shuffle(0), corpus(2, 64).shuffle(1)
+    if name in ("phases", "mix"):
+        chain = (phases(Phase(first.repeat(), Steps(3)), Phase(second.repeat())) if name == "phases"
+                 else mix([first.repeat(), second.repeat()])).batch(8)
+        return chain, chain
+    if name == "batched-phases":
+        chain = phases(Phase(first.batch(8), Steps(3)), Phase(second.batch(8)))
+        return chain, chain.repeat()
+    bounded = (phases(Phase(first.repeat(), Steps(2)), Phase(second)).take(16) if name == "bounded-phases"
+               else mix([first.repeat().take(12), second.repeat().take(12)]))
+    return bounded.batch(8), bounded.repeat().batch(8)
+
+
+@pytest.mark.parametrize("name", ["phases", "mix", "batched-phases", "bounded-phases", "bounded-mix"])
+def test_a_fit_repeats_a_chain_only_where_its_read_can_end(name):
+    """A fit reads a dataset without a repeat endlessly by adding one where its read can end
+    (`analysis.reach`), landing where the chain written with that repeat lands."""
+    chain, read = endless_chains(name)
+    assert_alike(trainer_of(Regression()).fit(chain, steps=5),
+                trainer_of(Regression()).fit(compile(read, seed=0), steps=5), f"{name} as the fit reads it")
+
+
+def test_a_fit_over_phases_of_other_batches_steps_each_in_updates_of_its_own():
+    """A fit accumulating two steps an update over phases of 16, 8 and 16 records a step compiles a program a
+    batch and trains as the three phases fitted one after another, no update spanning two phases; a phase of
+    another batch that begins inside an update is refused at the read's first batch."""
+    corpora = [corpus(tag, 64).shuffle(tag).repeat() for tag in (1, 2, 3)]
+    batches, ends = (16, 8, 16), (2, 6, 8)
+    phased = phases(*(Phase(held_corpus.batch(batch), None if end is None else Steps(end))
+                      for held_corpus, batch, end in zip(corpora, batches, (*ends[:-1], None), strict=True)))
+    with Compiles("step") as compiles:
+        state = trainer_of(Regression(), accumulation=2).fit(loaded(phased), steps=ends[-1])
+    assert int(state.step) == ends[-1] and compiles.count == 2
+    chained = None
+    for held_corpus, batch, end in zip(corpora, batches, ends, strict=True):
+        chained = trainer_of(Regression(), accumulation=2).fit(loaded(held_corpus.batch(batch)), steps=end,
+                                                              state=chained)
+    assert_alike(state, chained, "phases fitted one after another")
+    for end in (4, 3):
+        train = loaded(phases(Phase(corpora[0].batch(16), Steps(end)), Phase(corpora[0].batch(8)))).train
+        with (positioned(train, DataPartition(window=2)) as stream,
+              pytest.raises(ValueError) if end % 2 else contextlib.nullcontext()):
             next(stream)
-    finally:
-        stream.close()
 
 
-def test_a_mixture_refuses_a_batched_member_rather_than_drop_its_stages():
-    """A mixture reads its members' records and batches once, after mix: a member batched
-    before it, with a step after its batch, is refused, where the mixture once read the
-    member's records and the step never ran."""
-    first = Memory([{"x": np.int32(0)}], identity="first").batch(1).map(_plus_one)
-    second = Memory([{"x": np.int32(0)}], identity="second")
+def committed_by(tracker: RecordingTracker) -> list[float]:
+    """The run's committed tokens by each of its steps."""
+    return list(itertools.accumulate(scalars["train/committed_tokens"] for _, scalars in tracker.scalars
+                                     if "train/committed_tokens" in scalars))
+
+
+def scheduled_records(first_end: float = 50, end: float | None = None, steps: int | None = None) -> Pipeline:
+    """Two corpora, the first until its tokens (or `steps`), the second reading on or to `end`."""
+    first, second = (corpus(tag, 64).shuffle(tag - 1).repeat() for tag in (1, 2))
+    return phases(Phase(first, Tokens(first_end) if steps is None else Steps(steps)),
+                  Phase(second, None if end is None else Tokens(end))).batch(8)
+
+
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_a_schedule_ends_its_stage_at_the_step_whose_commit_reaches_its_tokens(tmp_path, accumulation):
+    """A run on a schedule lands, bit for bit, where phases switching at the step whose commit brings its
+    tokens to the stage's 50 land, the read ahead of the end untrained, its saved position holding where the
+    stage ended; stopped before that step or at it, it resumes to the same parameters. The last stage's own
+    tokens end the data, for a run configured with no length too (`RunConfig.train`)."""
+    def trainer(name: str, **settings) -> Trainer:
+        return trainer_of(TokenCounted(), tmp_path / name, accumulation=accumulation, **settings)
+
+    tracker, data = RecordingTracker(), scheduled_records()
+    scheduled = trainer("scheduled", tracker=tracker)
+    whole = scheduled.fit(data, steps=8, log_every=1)
+    committed = committed_by(tracker)
+    step = next(index for index, tokens in enumerate(committed, 1) if tokens >= 50)
+    assert 1 < step < 8
+    assert_alike(whole, trainer("phased").fit(scheduled_records(steps=step), steps=8),
+                "phases switching there")
+    assert scheduled.checkpoints is not None
+    _, saved = scheduled.checkpoints.restore(share=ONE)
+    assert saved is not None and _position.read(saved).completed[0][1] == step * 8
+    for stopped in (2, step):
+        trainer(f"stopped-{stopped}").fit(data, steps=stopped)
+        assert_alike(whole, trainer(f"stopped-{stopped}").fit(data, steps=8), f"resumed from step {stopped}")
+    bound = committed[step - 1] + 30
+    last = next(index for index, tokens in enumerate(committed, 1) if tokens >= bound)
+    ended = trainer("ended")
+    state = ended.fit(scheduled_records(end=bound))
+    assert int(state.step) == last and ended.checkpoints is not None and ended.checkpoints.latest == last
+    assert_alike(state, trainer("ran-on").fit(scheduled_records(steps=step), steps=last), "phases running on")
+    if accumulation == 1:
+        config = RunConfig(optim=OptimConfig(optimizer=AdamW(), lr=1e-3), trainer=TrainerConfig(
+            checkpoint_dir=str(tmp_path / "configured"), log_every=1, eval_every=None, checkpoint_every=None))
+        configured = config.train(TokenCounted(), scheduled_records(end=bound), name="scheduled")
+        assert int(configured.step) == last
+
+
+def test_a_cooldown_branch_ends_a_schedules_stage_where_a_run_decayed_there_does():
+    """A cooldown branch from before a schedule's first stage ends trains across its end, at the step whose
+    commit brings the branch's own tokens there: it scores, bit for bit, what a run whose rate decays from the
+    same step does. One longer than the tokens left reads to the schedule's end and records no score; and the
+    run either left trains on as one with no cooldown."""
+    held_out, peak = corpus(3, 16).batch(8), 0.5
+    constant = optax.inject_hyperparams(optax.sgd)(learning_rate=peak)
+
+    def run(data, rate=constant, tracker=None, **fit):
+        return trainer_of(TokenCounted(), rate=rate, tracker=tracker).fit(data, log_every=1,
+                                                                          validation=held_out,
+                                                                          **fit)
+
+    branch, decayed, data = RecordingTracker(), RecordingTracker(), scheduled_records()
+    branched = run(data, tracker=branch, steps=8, eval_every=8,
+                   cooldowns=Cooldowns(at=(2,), length=4, shape="linear"))
+    decaying = optax.inject_hyperparams(optax.sgd)(learning_rate=optax.join_schedules(
+        [optax.constant_schedule(peak), optax.linear_schedule(peak, 0.0, 4)], [2]))
+    run(data, decaying, decayed, steps=6, eval_every=6)
+    committed = committed_by(decayed)
+    assert committed[1] < 50 <= committed[-1], "the branch's steps cross the stage's end"
+    finals = [scalars["val/loss"] for _, scalars in decayed.scalars if "val/loss" in scalars]
+    scored = {step: scalars["cooldown/val/loss"] for step, scalars in branch.scalars
+              if "cooldown/val/loss" in scalars}
+    assert scored == {2: finals[-1]}
+    assert_alike(branched, run(data, steps=8, eval_every=8), "the run a branch left")
+
+    past, ending = RecordingTracker(), scheduled_records(30, 60)
+    branched = run(ending, tracker=past, eval_every=1,
+                   cooldowns=Cooldowns(at=(1,), length=12, shape="linear"))
+    assert not any("cooldown/val/loss" in scalars for _, scalars in past.scalars)
+    assert_alike(branched, run(ending, eval_every=1), "the run a branch past the end left")
+
+
+RECORDS, SEED = 4096, 7
+
+
+def stitched_data(batch: int) -> Loader:
+    """The order `indexed_data` compiles, read straight off plain Grain at `batch` records a step, behind a
+    position that counts records and so carries on at another batch."""
+    def train(partition: DataPartition) -> GlobalStream:
+        def open_at(offset: int):
+            order = pygrain.MapDataset.source(Indexed(1, RECORDS)).seed(SEED).shuffle(SEED).repeat(None)
+            mine = order[offset + partition.index::partition.count]
+            return Lowered(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)), {})
+
+        order = {"records": RECORDS, "reshuffled from seed": SEED}
+        return GlobalStream(open_at, batch, Plan("global", Manifest({}), order), READ)
+
+    return Loader(train=train, val=None, records=RECORDS, batch=batch)
+
+
+def test_a_ramped_run_lands_where_the_fixed_batch_runs_stitched_together_land(tmp_path):
+    """Three stages of a ramp against three runs at those batches, each carrying on where the last left the
+    data (a saved position is a record count over an order the batch does not enter): one update a step, and
+    the same parameters, killed inside the second stage and resumed too. The log reports the records an
+    interval read over its wall time, summed a step."""
+    ramp, final = Ramp(start=8, increment=8, samples=64), 24
+    data, tracker = ramped(indexed_data(RECORDS, final, SEED), ramp), RecordingTracker()
+    assert [each.batch for each in ramp.stages(final)] == [8, 16, 24]
+    whole = trainer_of(Regression(), tmp_path / "ramped", tracker=tracker).fit(data, steps=9, log_every=6,
+                                                                              checkpoint_every=5)
+    for steps, batch in ((4, 8), (6, 16), (9, 24)):
+        stitched = trainer_of(Regression(), tmp_path / "stitched").fit(stitched_data(batch), steps=steps,
+                                                                      log_every=100, checkpoint_every=None)
+    assert int(whole.step) == int(whole.updates) == int(stitched.step) == 9
+    assert_alike(whole, stitched, "the runs stitched together")
+    resumed = trainer_of(Regression(), kept_until(tmp_path / "ramped", "resumed")).fit(data, steps=9,
+                                                                                      log_every=100)
+    assert_alike(whole, resumed, "the ramp resumed inside its second stage")
+    scalars = next(held_scalars for step, held_scalars in tracker.scalars
+                   if step == 6 and "train/samples_per_sec" in held_scalars)
+    assert scalars["train/samples_per_sec"] == pytest.approx(
+        (4 * 8 + 2 * 16) / (scalars["train/step_time_ms"] * 6 / 1000), rel=1e-6)
+
+
+@pytest.mark.parametrize("objective", [Pooled, Composite], ids=["pooled", "replayed"])
+def test_a_ramp_stage_begins_where_an_update_does_and_an_update_pools_one_stage(objective, tmp_path):
+    """The stage of sixteen, due inside an update of two steps, begins at the next: four steps land where
+    batches of the updates' records land, whether the window pools its statistics or replays its batches, its
+    slots the new stage's from there. A resume where the stage of a replayed window begins replaces the slots
+    its checkpoint held; a window part filled with another batch is refused."""
+    samples, batches = (24, (16, 16)) if objective is Pooled else (16, (16, 32))
+    ramp = Ramp(start=8, increment=8, samples=samples)
+    assert ramp.stages(16, window=2) == (Stage(8, 0), Stage(16, 32 if objective is Pooled else 16))
+    data = ramped(indexed_data(RECORDS, 16, SEED), ramp)
+    state = trainer_of(objective(), accumulation=2).fit(data, steps=4, log_every=100)
+    for steps, batch in enumerate(batches, 1):
+        stitched = trainer_of(objective(), tmp_path / "stitched").fit(stitched_data(batch), steps=steps,
+                                                                     log_every=100, checkpoint_every=None)
+    assert int(state.step) == 4 and int(state.updates) == int(stitched.updates) == 2
+    assert_alike(state, stitched, "batches of each update's records", tolerance=1e-6)
+    if objective is Pooled:
+        assert ramp.steps_for(64, 16, window=2) == 6
+        return
+    staged = trainer_of(objective(), tmp_path / "ramp", accumulation=2).fit(data, steps=2, log_every=100)
+    assert staged.accumulation is not None and jax.tree.leaves(staged.accumulation.batches)[0].shape[1] == 8
+    resumed = trainer_of(objective(), tmp_path / "ramp", accumulation=2).fit(data, steps=4, log_every=100)
+    assert_alike(state, resumed, "resumed where the stage of sixteen begins")
+    part_filled = trainer_of(objective(), accumulation=2).fit(indexed_data(256, 32), steps=1, log_every=100)
     with pytest.raises(ValueError):
-        compile(mix([first, second]).batch(1), read="indexed", loading=READ)
-
-
-def test_a_token_mixture_of_published_generations_weighs_the_targets_each_states(tmp_path):
-    """Published generations of unequal valid targets a row mix by tokens from the targets each states
-    (`CountTargets`, read off the generation where the weighting once looked for a windows count none
-    states): no member is drawn while it leads the other by more of the targets drawn than one of the
-    other's rows, each row weighing its own targets (its tokens less one), through a saved position and
-    its resume, which reads on as an uninterrupted read does."""
-    from dew.data.text import Tokenize
-
-    data = compile(mix([published_tokens(tmp_path, "short", 1), published_tokens(tmp_path, "long", 2)],
-                       by="tokens").repeat().batch(1),
-                   read="indexed", loading=READ)
-
-    def read(count: int, state=None):
-        with contextlib.closing(data.train(DataPartition())) as reader:
-            if state is not None:
-                reader.set_state(state)
-            return [int(identity) for batch in itertools.islice(reader, count) for identity in batch["id"]], \
-                reader.get_state()
-
-    # Stopped within a cycle of the two members' shares, and resumed.
-    ids, state = read(23)
-    ids += read(21, state)[0]
-    assert ids == read(44)[0] and len(ids) == 44
-    # Each member's targets a row, its tokens less the one no target follows.
-    each = {name: len(Tokenize().map({"text": text})["text"]) - 1 for name, text in TEXTS.items()}
-    assert each["short"] < each["long"]
-    # A member is drawn only while it leads the other by no more of their targets than one of the other's
-    # rows: its targets held to its half however its rows' lengths differ, where a mix by rows would
-    # draw short and long rows alike and fall a long row behind at once.
-    drawn = {"short": 0, "long": 0}
-    for identity in ids:
-        name, other = ("short", "long") if identity // 1000 == 1 else ("long", "short")
-        assert drawn[name] <= drawn[other] + each[other], (identity, drawn)
-        drawn[name] += each[name]
-    assert drawn["short"] > 0 and drawn["long"] > 0
-
-
-def _positive_id(row):
-    return row["id"] > 0
-
-
-def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_path):
-    """A mix by tokens of two published generations, each stating its rows and valid targets, its members
-    read as streams (prefetched), draws them as its indexed read does, each weighed by the counts its member
-    states (row 9010: the streams kept a deficit of the targets they read, whatever their members stated)."""
-    members = [published_tokens(tmp_path, "short", 1), published_tokens(tmp_path, "long", 2)]
-
-    from dew.data.analysis import STATED_SHARES
-
-    def read(how: str, chains: list[Pipeline]) -> tuple[list[int], str]:
-        loader = compile(mix(chains, weights=[1, 3], by="tokens").repeat().batch(1), read=how, loading=READ)
-        with contextlib.closing(loader.train(DataPartition())) as reader:
-            ids = [int(identity) for batch in itertools.islice(reader, 40) for identity in batch["id"]]
-        assert loader.plan is not None
-        return ids, str(loader.plan.order["shares"])
-
-    streamed, shares = read("streamed", [member.prefetch() for member in members])
-    assert shares == STATED_SHARES and streamed == read("indexed", members)[0]
-
-    # A streamed draw discards singleton rows before handing one on. Price the delivered targets,
-    # not the raw number of records that included those singletons. Equal shares should alternate.
-    members = [Memory([{"id": tag * 100 + i, "text": np.arange(length, dtype=np.int32)}
-                       for i, length in enumerate(lengths)], identity=str(tag)).repeat()
-               for tag, lengths in ((1, (1, 2, 1, 2)), (2, (2, 2, 2, 2)))]
-    chain = mix(members, by="tokens").filter(_positive_id)
-    make = compile(chain.batch(1), read="memory", loading=READ, resume="exact").train
-    with contextlib.closing(make(DataPartition())) as reader:
-        prefix = taken(reader, 3)
-        state = reader.get_state()
-        rest = taken(reader, 9)
-    assert [i // 100 for batch in prefix + rest for i in batch] == [1, 2] * 6
-    with contextlib.closing(make(DataPartition())) as resumed:
-        resumed.set_state(state)
-        assert taken(resumed, 9) == rest
-        old_order = json.loads(state)
-        old_order[_position.PLAN]["order"]["shares"] = STATED_SHARES
-        with pytest.raises(_position.PlanChanged):
-            resumed.set_state(json.dumps(old_order).encode())
-    # On rank 0 the first member contains only singleton rows; on rank 1 it contributes targets.
-    from test_data_elastic import starved
-
-    shuffled = mix([members[0].shuffle(5, window=2), members[1]], by="tokens").filter(_positive_id)
-    for rank in range(2):
-        assert starved(chain.batch(2), rank, 2, shuffled.batch(2), access="memory") == (rank == 0)
-
-
-TEXTS = {"short": " ".join(["short"] * 3), "long": " ".join(["long"] * 10)}
-"""Two members' text, one word three times and another ten, each a row a published generation holds."""
-
-
-def published_tokens(directory, name: str, tag: int) -> Pipeline:
-    """A published generation of sixteen tokenized rows of `TEXTS[name]`, each stating its targets, whose ids
-    (`tag` thousands) name the member, read by its name."""
-    from dew.data.cache import Cache
-    from dew.data.steps.text import CountTargets
-    from dew.data.text import Tokenize
-
-    rows = Memory([{"text": TEXTS[name], "id": tag * 1000 + index} for index in range(16)], identity=name)
-    generation = publish(Pipeline(rows).map(Tokenize()).filter_map(CountTargets()),
-                         Cache(str(directory / name)), read="indexed", loading=READ)
-    return Pipeline(generation.source(), name=name)
-
-
-def _short_and_long() -> Pipeline:
-    """Short rows of two tokens and long rows of ten, each corpus read on past its end, mixed by tokens."""
-    return mix([_token_rows("short", 1, 2).repeat(), _token_rows("long", 2, 10).repeat()], by="tokens")
-
-
-def _token_rows(name: str, tag: int, tokens: int, count: int = 200) -> Pipeline:
-    """`count` rows of `tokens` tokens each, so `tokens - 1` targets a row, whose ids name the member."""
-    from dew.data.steps.text import CountTargets
-
-    rows = [{"text": np.full(tokens, 3, np.int32), "id": np.int32(tag * 1000 + index)}
-            for index in range(count)]
-    return Pipeline(Memory(rows), name=name).filter_map(CountTargets())
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_a_token_mixture_recurring_in_a_later_phase_continues_each_member_where_it_stopped(read):
-    """Members weighted alike by tokens, one target a row against nine, read nine rows of the
-    first for each of the second; a later phase that mixes them again reads each member on from
-    the rows the first phase took, so no row repeats and none is skipped: read from memory in one global
-    order, and indexed or streamed, where the step that counts each row's targets cuts the order per share
-    and each phase reads its own stream (row 5475: such a phase once read its members' stated target counts
-    to continue them, which these rows do not state)."""
-    from dew.data.pipeline import Phases
-
-    members = _short_and_long
-    data = compile(Pipeline(Phases((members(), members()), (10, None))).batch(1), read=read, loading=READ)
-    read = [int(batch["id"][0]) for batch in itertools.islice(data.train(DataPartition()), 40)]
-    assert sum(value // 1000 == 1 for value in read[:10]) == 9
-    for tag in (1, 2):
-        member = [value % 1000 for value in read if value // 1000 == tag]
-        assert member == list(range(len(member)))
-
-
-@pytest.mark.parametrize(("by", "read"), [("tokens", "indexed"), ("tokens", "streamed"),
-                                          ("records", "streamed")])
-def test_a_finite_mixture_resumed_after_a_member_ends_reads_what_the_uninterrupted_one_reads(by, read):
-    """A mixture of finite members resumed at any step reads the rest of what the run that was
-    never stopped reads, the row a member had already started included, where a resume once
-    advanced every member again and ended on one that was done."""
-    first, second = _token_rows("a", 1, 3, count=1), _token_rows("b", 2, 8, count=3)
-    chain = mix([first.repeat(1), second.repeat(1)], weights=[1, 3], by=by).batch(1)
-    data = compile(chain, read=read, loading=READ)
-
-    with contextlib.closing(data.train(DataPartition())) as whole:
-        expected, states = [], []
-        for batch in whole:
-            expected.append(int(batch["id"][0]))
-            states.append(whole.get_state())
-    assert len(expected) > 1
-    for step, state in enumerate(states[:-1], 1):
-        with contextlib.closing(data.train(DataPartition())) as resumed:
-            resumed.set_state(state)
-            assert [int(batch["id"][0]) for batch in resumed] == expected[step:]
-
-
-@dataclasses.dataclass(frozen=True)
-class Kept:
-    """A filter that keeps every record."""
-
-    identity = "kept@1"
-
-    def __call__(self, row) -> bool:
-        return True
-
-
-class Seen:
-    """`rows` records of a corpus that marks itself in `touched` whenever one of them is read."""
-
-    def __init__(self, rows: int, corpus: int, touched: set[int]):
-        self.rows, self.corpus, self.touched = rows, corpus, touched
-
-    def __len__(self) -> int:
-        return self.rows
-
-    def __getitem__(self, index: int) -> dict:
-        self.touched.add(self.corpus)
-        return {"id": np.int64(self.corpus * 1000 + index)}
-
-
-@pytest.mark.parametrize("read", ["memory", "streamed"])
-def test_a_mixs_position_lists_its_members_in_the_order_it_declares_them(read):
-    """A streamed mix's position holds each member's state, and each member's counts, in the order the mix
-    declares its members, so every process of a run writes the same bytes: a set's order, another in each
-    process, wrote them."""
-    names = ["zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "eta"]
-    chain = mix([Pipeline(Memory(Indexed(tag, 8)), name=name) for tag, name in enumerate(names)])
-    found = []
-
-    def walk(held) -> None:
-        match held:
-            case dict():
-                if len(held) == len(names) and all(key.split(":")[-1] in names for key in held):
-                    found.append([key.split(":")[-1] for key in held])
-                for entry in held.values():
-                    walk(entry)
-            case list():
-                for entry in held:
-                    walk(entry)
-
-    data = compile(chain.filter(_unless_third, reason="third").batch(4), read=read, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        for batches in (0, 1, 2):
-            taken(stream, batches)
-            walk(json.loads(stream.get_state()))
-    assert found and all(order == names for order in found), found
-
-
-@pytest.mark.parametrize("members", [300, 4])
-def test_a_mix_of_hundreds_of_corpora_reads_with_one_read_budget_and_only_the_corpora_it_draws(members):
-    """A mix of 300 corpora, or of 4 each with threads of its own, each shuffled, repeated and filtered
-    as a run's sources are, read with Loading's 16 threads and 16-batch read-ahead: its reader holds
-    no more threads than one read of them all, and opens and reads only the corpora it draws, here
-    the two that carry its weight. Before, each corpus read with the whole budget and the mix read
-    every corpus's first row before its first: 300 thread pools and every corpus read (row 2016)."""
-    import threading
-
-    touched: set[int] = set()
-    # Each corpus filters its records, as a run's sources drop what they reject, so the mix reads each
-    # as a stream of its own share (as a token-budget batch reads them too).
-    # Grain stores, each read by index as a run's files are: one held in memory is scanned for the
-    # records it holds before it is read (`_Present`).
-    corpora = [Pipeline(from_grain(pygrain.MapDataset.source(Seen(64, corpus, touched)), f"seen-{corpus}"))
-               .shuffle(corpus).repeat().filter(Kept()) for corpus in range(members)]
-    weights = [1.0, 1.0] + [1e-9] * (members - 2)
-    data = compile(mix(corpora, weights).batch(8), read="indexed", seed=0,
-                   loading=Loading(workers=0, threads=16, read_buffer=16, cache=False))
-    before = threading.active_count()
-    touched.clear()
-    with contextlib.closing(data.train(DataPartition())) as reader:
-        for _ in range(4):
-            next(reader)
-        assert threading.active_count() - before <= 16
-        assert touched == {0, 1}
-
-
-def _unless_third(row) -> bool:
-    """Whether a row is not every third long one, which a step after a mixture refuses."""
-    return int(row["id"]) // 1000 != 2 or int(row["id"]) % 3 != 2
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_a_token_mixture_logs_the_tokens_it_drew_of_each_member_through_a_resume(read):
-    """A mixture measured in tokens logs the valid target tokens it drew of each member
-    (`data/weighed_tokens/<member>`), the shares it balances: one a short row and nine a long one, of
-    the rows the run read and of those a step after the mix refused, across a saved position and its
-    resume (row 4119)."""
-    chain = mix([_token_rows("short", 1, 2).repeat(), _token_rows("long", 2, 10).repeat()],
-                by="tokens").filter(_unless_third, reason="third").batch(1)
-    data = compile(chain, read=read, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stopped:
-        read_ids = [int(identity) for batch in itertools.islice(stopped, 10) for identity in batch["id"]]
-        state = stopped.get_state()
-    with contextlib.closing(data.train(DataPartition())) as resumed:
-        resumed.set_state(state)
-        read_ids += [int(identity) for batch in itertools.islice(resumed, 10) for identity in batch["id"]]
-        statistics = data.statistics()
-    refused = sum(count for name, count in statistics.items() if name.endswith("/third"))
-    assert refused > 0
-    for name, tag, targets, after in (("short", 1, 1, 0), ("long", 2, 9, refused)):
-        drawn = sum(value // 1000 == tag for value in read_ids) + after
-        assert statistics[f"data/weighed_tokens/{name}"] == targets * drawn
-
-
-def _named(name: str, tag: int) -> Pipeline:
-    """A corpus of 64 records named `name`, each saying it is the `tag`th corpus's."""
-    return Pipeline(Memory(Indexed(tag, 64)), name=name)
-
-
-@pytest.mark.parametrize("read", ["streamed", "indexed"])
-def test_an_unseeded_mix_reads_its_members_in_the_order_it_declares_them(read):
-    """A mix of no seed reads its members in the order it declares them, 'z' before 'a', streamed as it
-    is read by index and as every prefix of it is counted (`Proportions`)."""
-    chain = mix([_named("z", 1).repeat(), _named("a", 2).repeat()]).batch(4)
-    with contextlib.closing(compile(chain, read=read, loading=READ).train(DataPartition())) as first:
-        assert ids(itertools.islice(first, 2)) == [[1000, 2000, 1001, 2001], [1002, 2002, 1003, 2003]]
-
-
-def test_a_phased_runs_statistics_count_each_phase_it_reached(packed_pair):
-    """A run's statistics count every phase it has opened: a corpus its second phase adds to the first's
-    is counted beside it, where only the first phase's loader was counted, its corpus alone; the corpus
-    both phases read is counted once, as a run of the first phase alone counts it, where each phase's
-    loader measures the same prefix of it."""
-    first, second = packed_pair
-    data = phased_packed((first, 3), ({first: 1.0, second: 1.0}, None))
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        list(itertools.islice(stream, 4))
-        rows = {name: count for name, count in data.statistics().items() if name.startswith("data/rows/")}
-    alone = phased_packed((first, None))
-    (counted,) = [count for name, count in alone.statistics().items() if name.startswith("data/rows/")]
-    assert len(rows) == 2 and counted in rows.values() and all(count > 0 for count in rows.values()), rows
-
-
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_each_member_where_it_stopped(
-        read):
-    """A mix weighing its members' rows by their targets as they stream in, which cuts its order per share,
-    recurring in a phase on the committed-token clock: each phase reads its own stream (`StepPhases`), and
-    the phase the run's commits open at its tenth step, from the position that step's batch left, after four
-    batches read past it, reads each member on from the rows the first phase trained, so no row repeats and
-    none is skipped, as on the step clock
-    (`test_a_token_mixture_recurring_in_a_later_phase_continues_each_member_where_it_stopped`)."""
-    from dew.batch import PHASE
-    from dew.data import phases
-
-    data = compile(phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1), read=read,
-                   loading=READ)
-    first = data.train(DataPartition())
-    assert isinstance(first, StepPhases)
-    try:
-        before = list(itertools.islice(first, 10))
-        place = first.get_state()
-        list(itertools.islice(first, 4))  # read past the step the run's commit ends the phase at
-    finally:
-        first.close()
-    then = data.train(DataPartition())
-    assert isinstance(then, StepPhases)
-    try:
-        then.ending(place)
-        after = list(itertools.islice(then, 30))
-    finally:
-        then.close()
-    assert {batch[PHASE].index for batch in before} == {0} and {batch[PHASE].index for batch in after} == {1}
-    read = [int(batch["id"][0]) for batch in before + after]
-    for tag in (1, 2):
-        member = [value % 1000 for value in read if value // 1000 == tag]
-        assert member == list(range(len(member)))
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
-def test_a_mix_ends_after_its_first_exhausted_members_last_record_whatever_its_read(read, tmp_path):
-    many, one = ([{"id": start + i} for i in range(size)] for start, size in ((0, 100), (1000, 1)))
-
-    def mixed(left, right):
-        return mix([left, right], weights=[2, 1]).batch(1).read(read).loading(READ)
-
-    def assert_pass(chain):
-        with contextlib.closing(held(chain)(DataPartition())) as reader:
-            assert ids(reader) == [[0], [1], [1000]]
-
-    memory = mixed(Memory(many), Memory(one))
-    assert_pass(memory)
-    assert_pass(mixed(Memory(many), Pipeline(Memory([{"id": 1000 + i} for i in range(100)])).take(1)))
-    if read == "streamed":
-        with contextlib.closing(compile(memory).train(DataPartition())) as reader:
-            assert taken(reader, 6) == [[0], [1], [1000], [2], [3], [1000]]
-    if read != "memory":
-        sources = []
-        for name, records in (("many", many), ("one", one)):
-            path = tmp_path / f"{name}.jsonl"
-            path.write_text("".join(json.dumps(row) + "\n" for row in records))
-            sources.append(Files(str(path), format="jsonl"))
-        files = mixed(*sources)
-        if read == "streamed":
-            with pytest.raises(ValueError):
-                compile(Pipeline(Memory(one)).repeat().batch(1), validation=files, read=read, loading=READ)
-            assert_pass(files)  # An ordinary held-out pass provisions the missing offsets.
-        for source in sources:
-            source.provision()
-        assert_pass(mixed(*sources))
+        trainer_of(objective(), accumulation=2).fit(data, steps=4, log_every=100, state=part_filled)
+
+
+@pytest.mark.parametrize("route", ["resident", "host", "host-frozen", "resumed"])
+def test_a_window_a_rejection_shifted_is_dropped_where_a_ramp_stage_begins(route, tmp_path):
+    """A rejected step drops its window, so the next begins a step later than the ramp's stages, which begin
+    where unrejected windows do: rejecting step 0 of two eight-record steps, then sixteen, two to an update,
+    step 1 alone in its window is dropped at step 2, which with step 3 makes the run's one update, the
+    variables on the devices or the host, and in a run resumed at the stage's start."""
+    data = ramped(indexed_data(RECORDS, 16, SEED), Ramp(start=8, increment=8, samples=16))
+    with positioned(data.train, DataPartition(window=2)) as stream:
+        rejected = int(next(stream)["id"][0])
+
+    def trainer() -> Trainer:
+        return trainer_of(Rejecting(rejected, frozen=route == "host-frozen"),
+                          tmp_path / "run" if route == "resumed" else None, accumulation=2,
+                          host=("variables",) if route.startswith("host") else (),
+                          advanced={"dynamic_scale": True})
+
+    if route == "resumed":
+        trainer().fit(data, steps=2, log_every=100, checkpoint_every=2)
+    state = trainer().fit(data, steps=4, log_every=100)
+    assert (int(state.step), int(state.microstep), int(state.updates)) == (4, 2, 1)
+
+
+def test_a_resumed_runs_step_compiled_ahead_reads_the_batch_its_resume_reads(tmp_path):
+    """The batch a resumed run's first step is compiled ahead over (`first_step_batch`) is the one its resume
+    reads, its stream cut as fit cuts it: a ramp of eight, sixteen, then twenty-four, two steps to an update,
+    drops the stage of sixteen no update begins (row 3917)."""
+    data = ramped(indexed_data(RECORDS, 24, SEED), Ramp(start=8, increment=8, samples=16))
+    with positioned(data.train, DataPartition(window=2)) as stream:
+        read = taken(stream, 3)
+    assert [len(batch) for batch in read] == [8, 8, 24]
+    trainer_of(Pooled(), tmp_path, accumulation=2).fit(data, steps=2, log_every=100, checkpoint_every=2)
+    batch = first_step_batch(trainer_of(Pooled(), tmp_path, accumulation=2), data, steps=6)
+    assert np.asarray(batch["id"]).tolist() == read[2]
+
+
+@pytest.mark.mesh
+def test_invalid_ramp_and_fixed_batch_shapes_are_refused_before_training():
+    for size, start, mesh, micro, failure in (
+        (12, 4, MeshSpec(), 1, ValueError), (24, 8, MeshSpec(stage=2), 6, ValueError),
+        (8, None, MeshSpec(fsdp=2, stage=2), 4, LayoutRefused), (6, None, MeshSpec(), 1, ValueError),
+    ):
+        trainer = trainer_of(Regression(), mesh=mesh, microbatches=micro)
+        data = indexed_data(256, size)
+        with pytest.raises(failure):
+            trainer.fit(data if start is None else ramped(data, Ramp(start, start, 16)), steps=2,
+                        log_every=100)
+        assert start is not None or trainer.executable is None
