@@ -1628,9 +1628,8 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
             return hit.stamped(closed, prov)
         except _Unstamped:
             return rewrite()
-    # Held with the facts its rewrite read while each answers alike (`_cache.holding`); made afresh where a
-    # block collects the calls it binds (`_cache.binding`).
-    body = rewrite() if _cache.binding() else _cache.holding(rewrites, key, resolve, fusion.DECISIONS_HELD)
+    # Held with the facts its rewrite read while each answers alike (`_cache.holding`).
+    body = _cache.holding(rewrites, key, resolve, fusion.DECISIONS_HELD)
     reused = not fresh
     # Reported where it is written, as its rewrite reported it, and on a reuse its regions' reports too, so a
     # report around the program holds the body's however often it is written (`fusion._traced`'s, a

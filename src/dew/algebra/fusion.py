@@ -2345,24 +2345,21 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 
 class Recorded(NamedTuple):
-    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (`tuning.Observed`),
-    what it collected for a block around it (`_cache.collected_apart`) and the calls it bound
-    (`_cache.bound_apart`). A program written from that trace reports, collects and binds them again
-    (`replay`), only there: a trace taken for its types binds nothing; its facts go with its held value."""
+    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (`tuning.Observed`) and
+    what it collected for a block around it (`_cache.collected_apart`). A program written from that trace
+    reports and collects them again (`replay`), only there; its facts go with its held value."""
 
     routes: tuple
     launches: tuning.Seen
     collected: tuple = ()
-    bound: tuple = ()
 
     def replay(self) -> None:
-        """The trace's routes, launches, collections and bindings reported where its program is written."""
+        """The trace's routes, launches and collections reported where its program is written."""
         from dew.nn.kernels.tuning import noted
 
         generation.reported(self.routes)
         noted(self.launches)
         _cache.collect_again(self.collected)
-        _cache.bind_again(self.bound)
 
 
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
@@ -2372,10 +2369,9 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     # Imported where used: tuning imports the algebra's terms, which this module's package imports.
     from dew.nn.kernels.tuning import seen as launched
 
-    with (generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected,
-          _cache.bound_apart() as bound):
+    with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
         made = make()
-    return made, Recorded(tuple(routes), seen, tuple(collected), tuple(bound))
+    return made, Recorded(tuple(routes), seen, tuple(collected))
 
 
 class _Trace(NamedTuple):
@@ -2422,8 +2418,6 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    if _cache.binding():
-        return traced_once()
     placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
     key = (region.key, region.settled, choice_context(_base), _cache.KERNEL_TRIAL.value, placement,
            _cache.collectors_key())

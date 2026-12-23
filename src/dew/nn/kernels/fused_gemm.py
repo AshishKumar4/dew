@@ -1121,8 +1121,7 @@ def _named(consumer, values, acc, traced: tuple | None = None):
 class Widened(NamedTuple):
     """A producer that only widens its base losslessly (`_cast_from`: a bf16 norm's output read as fp32), no
     stage of its own: the product reads `base` at its own dtype and computes in `dtype` (`gemm`'s
-    `compute`), its rows' bf16 parts its base's (`gemm_route._parts_counted`: one where two all-zero parts
-    were split off and stored)."""
+    `compute`)."""
 
     base: jax.Array
     dtype: jnp.dtype

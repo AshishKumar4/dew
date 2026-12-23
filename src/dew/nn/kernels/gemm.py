@@ -20,11 +20,10 @@ routed ones sums nothing, so `gemm(..., epilogue=Hook(e))` is `e` of the plain p
 `jax.experimental.pallas.fuser` hands over keeps its value (`fused`).
 
 Each call runs the first of the implementations that takes it, in a fixed order
-(`grouped_matmul.GROUPED`: its Mosaic GPU launches, the TPU's on Megablox's schedule; CUTLASS's
-on its declared cells and by name) where it lowers for its target's platform, interpreted on the CPU where
-`interpret_on_cpu` asks, and XLA's ragged dot with the hooks applied around it everywhere else, for a
-product no launch takes (the route says why), or where `generation.chosen` names XLA; a launch it
-names that does not take the call raises (`selection.KernelRefused`).
+(`grouped_matmul.GROUPED`: a pair's products apart, then Rime's GEMMs wherever Rime's planner takes the
+launch), and XLA's ragged dot with the hooks applied around it everywhere else, for a product no launch
+takes (the route says why), or where `generation.chosen` names XLA; a launch it names that does not take
+the call raises (`selection.KernelRefused`).
 `gemm` is differentiable at every order, bound by its meaning, the portable program
 (`derivatives.bind`, its launch the realization stating its own pullback): its reverse mode runs the
 template's own launches with the arithmetic of the portable program's derivative, the products'
@@ -144,9 +143,7 @@ def unbuilt():
     """Within the block a call is weighed, not built: it selects and reports its launch as it would run, and
     its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
     (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
-    compile-only H100, a 4B projection's and most of a fused region's). Built nowhere, it binds nothing a
-    block reading the calls a program's traces bind reads (`_cache.KERNEL_BOUND`): the call that builds its
-    launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
+    compile-only H100, a 4B projection's and most of a fused region's)."""
     token = _UNBUILT.set(True)
     try:
         with _cache.trial():
@@ -242,7 +239,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
                          epilogue_axes, dtypes, **shared)
         return _gemm(lhs.astype(read), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
-                     selected=selected, rows_dtype=lhs.dtype, **shared)
+                     selected=selected, **shared)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside, gathered):
@@ -307,7 +304,7 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     known as it traces, a grouped call whose groups are whole tiles storing its outputs' forms,
     `row_tiles.whole_tiles`; by default an epilogue of Dew's own, `_no_change`): False where XLA's program
     runs it or a kernel the call names (`generation.chosen`) refuses the product or its hooked call
-    (`selection.KernelRefused`: CUTLASS takes no epilogue), where a layer runs its product and its own
+    (`selection.KernelRefused`), where a layer runs its product and its own
     epilogue apart. Read as a probe, reporting, recording and binding nothing (`generation.probing`): the
     rows, the matrix and the epilogue's side values eval_shape's arguments, so the hook is called at its own
     signature alone. Credited by the GROUPED_MATMUL
@@ -534,7 +531,7 @@ def _matrix_hooked(hook: Hook, stored_as: tuple,
 
 def _matrix_refused() -> selection.KernelRefused:
     """`_matrix_hooked`'s refusal: its consumers left to run as written."""
-    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "rime", selection.Refusal(
         "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, or "
         "every matrix's of a pair or side by side alike in their one launch with no side, one result each, "
         "its sides spanning the matrix's dimensions"), iter(()))
@@ -548,7 +545,7 @@ def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple
     side spans none of the cotangent's dimensions."""
     laid = pulled_sides(hook.sides, tokens.shape)
     if laid is None or hook.fn is None or any(part is not None for part in parts):
-        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "rime", selection.Refusal(
             "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
             "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
     dims = tuple(tuple(side.axes) for side in hook.sides)
@@ -697,37 +694,6 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     return scattered(summed.astype(out_dtype), scatter)
 
 
-BATCHED_ROW = 'ledger 5972'
-
-
-@dataclasses.dataclass(frozen=True)
-class BatchedCase:
-    """A batched product as its selector reads it (`BATCHED`): its operands' dtype, and whether its left
-    operand contracts its last axis (`rows`: the template's rows, unmoved)."""
-
-    dtype: jnp.dtype
-    rows: bool
-
-
-BATCHED: selection.Op[BatchedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    selection.Kernel('mosaic', (
-        selection.Requirement(
-            'host', lambda case: generation.backend() == 'gpu',
-            "a host's: the template's grouped product would run XLA's arithmetic there by another order",
-            BATCHED_ROW, kind='measured'),
-        selection.Requirement(
-            'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
-            lambda case: f"a batched product of {case.dtype} operands, where the template's grouped products "
-            "take 16-bit ones (a complex or wider one keeps XLA's dot, uncast)", BATCHED_ROW),
-        selection.Requirement(
-            'rows', lambda case: case.rows, "its left operand contracts an axis other than its last: the "
-            "template's rows would be a transposed copy", BATCHED_ROW))),
-    selection.Kernel('xla', (), generic=True)))
-"""A batched product's selector (`batched_product`): the template's grouped product, its batches the groups,
-wherever its operands are 16-bit and its left operand's rows its own; else XLA's dot as the caller wrote
-it."""
-
-
 def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: jax.Array | None = None, *,
                   transpose_rhs: bool = False, out_dtype, precision: PrecisionLike = None,
                   interpret_on_cpu: bool = False) -> jax.Array:
@@ -753,32 +719,17 @@ def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: 
     return gemm(joined_rows, joined, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
                 precision=precision, interpret_on_cpu=interpret_on_cpu)
 
-def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int], *,
-                    interpret_on_cpu: bool = False) -> jax.Array:
+def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int]) -> jax.Array:
     """`jax.lax.dot_general(a, b, ((contract[0],), (contract[1],)), (batch, batch))` over every leading axis
     of `a` and `b` but their last two (`batch`, as many as there are, none for a plain product), contracting
-    `a`'s axis `contract[0]` with `b`'s `contract[1]`, each one of their last two: XLA's dot itself, or,
-    where the selector takes it (`BATCHED`), the template's grouped product of its batches, `a`'s rows
-    `[batches x m, k]` in equal groups by `b`'s matrices `[batches, k, n]` (`[batches, n, k]` read
-    transposed), in `a`'s dtype, summed in fp32 and rounded once. Muon's Newton-Schulz products' route
-    (dew/newton_schulz.py, row 5972)."""
+    `a`'s axis `contract[0]` with `b`'s `contract[1]`, each one of their last two: XLA's batched dot, as
+    the caller wrote it. Muon's Newton-Schulz products' route (dew/newton_schulz.py, row 5972)."""
     last = a.ndim - 1
     batch = tuple(range(a.ndim - 2))
     if (b.ndim != a.ndim or a.shape[:-2] != b.shape[:-2] or {contract[0], contract[1]} - {last - 1, last}):
         raise ValueError(f"a batched product of {a.shape} and {b.shape} over their leading axes contracts "
                          f"one of each one's last two, not {contract}")
-    dimensions = (((contract[0],), (contract[1],)), (batch, batch))
-    taken = selection.select(BATCHED, BatchedCase(
-        jnp.dtype(a.dtype) if a.dtype == b.dtype else jnp.dtype(jnp.result_type(a, b)), contract[0] == last))
-    if taken.kernel != 'mosaic':
-        return jax.lax.dot_general(a, b, dimensions)
-    *batches, rows, depth = a.shape
-    count = int(np.prod(batches, dtype=np.int64))
-    matrices = b.reshape(count, *b.shape[-2:])
-    out = gemm(a.reshape(count * rows, depth), matrices if batches else matrices[0],
-               np.full((count,), rows, np.int32) if batches else None,
-               transpose_rhs=contract[1] == last, out_dtype=a.dtype, interpret_on_cpu=interpret_on_cpu)
-    return out.reshape(*batches, rows, out.shape[-1])
+    return jax.lax.dot_general(a, b, (((contract[0],), (contract[1],)), (batch, batch)))
 
 
 def decoded_matrix(matrix) -> jax.Array:
@@ -1756,21 +1707,20 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
-          selected: generation.Route | None = None, rows_dtype=None,
+          selected: generation.Route | None = None,
           stages: tuple[generation.Choice, ...] = (), derived: bool = False):
-    """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
-    widening, its fp32 product's bf16 parts counted from it (`_parts_counted`); `summed_as`, the outputs of
-    the product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
-    (`product.promoted`: an fp32 output's exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix
-    its first group reads (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs'
-    rows they land at (`gemm`'s); `joined`, rows of `lhs`'s shape that `paired` multiplies into the one
-    product, `lhs @ rhs + joined @ paired` summed and rounded once, of no hooks, gather or scatter
-    (`grouped_matmul.gmm_call`'s; a paired product's input gradient, `_input_cotangents`); `beside`, matrices
-    side by side with `rhs`, an output each (`gemm`'s); `chained`, further `(rows, matrix)` products summed
-    with `lhs @ rhs`, one output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient,
-    `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
-    and reported as it is (`grouped_matmul.launched`'s); `derived`, whether a reverse pass asks for it (an
-    input gradient's dispatch, `GroupedCase.derived`)."""
+    """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
+    recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's exact
+    sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads (`_grouped`); `gather`,
+    the rows of `lhs` its rows are, and `scatter`, the outputs' rows they land at (`gemm`'s); `joined`, rows
+    of `lhs`'s shape that `paired` multiplies into the one product, `lhs @ rhs + joined @ paired` summed and
+    rounded once, of no hooks, gather or scatter (`grouped_matmul.gmm_call`'s; a paired product's input
+    gradient, `_input_cotangents`); `beside`, matrices side by side with `rhs`, an output each (`gemm`'s);
+    `chained`, further `(rows, matrix)` products summed with `lhs @ rhs`, one output
+    (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`, the route a
+    caller's selection of the call found (`_one_launch`'s), run and reported as it is
+    (`grouped_matmul.launched`'s); `derived`, whether a reverse pass asks for it (an input gradient's
+    dispatch, `GroupedCase.derived`)."""
     from dew.nn.kernels import grouped_matmul, tuning
 
     held = _held(group_sizes)
@@ -1818,8 +1768,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         lambda lf, ri, s, pa, ea, *, dense: _gemm(
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected, stages=stages, rows_dtype=rows_dtype,
-            derived=derived),
+            dense=dense, summed_as=summed_as, selected=selected, stages=stages, derived=derived),
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
         named=selected is not None, required=bool(grouped_matmul.required(stages)))
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -2302,7 +2251,7 @@ def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = T
     over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
     layers on an H100 took a decode step longer over 1024 groups than summing offsets. Groups sharing one
     matrix (`shares_matrix`) that no hook reads (`groups_read`) are one group of their routed rows, the plain
-    product every kernel takes (`routed_group`: CUTLASS's a matrix a group, row 17875)."""
+    product every kernel takes (`routed_group`, row 17875)."""
     rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     if group_sizes is not None:

@@ -950,15 +950,12 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
                        second: _ExpertKernel | Layered, group_sizes: jax.Array, dtype: Dtype | None,
                        implementation: str, precision: PrecisionLike) -> tuple[jax.Array, jax.Array]:
     """`expert_projection` of the same rows through two expert matrices of one shape (a gate's and an up
-    projection's), as one paired product (`gemm.gemm`'s `paired`): a launch that takes the pair reads
-    the rows once for both, and the call hands the two products on apart where its launch takes none
-    (`grouped_matmul._mosaic_takes`), each under `expert_projection`'s law. On an H100 the pair took 0.79
-    to 1.0 of the two products' time at the routings of DeepSeek-V3, Qwen3-30B-A3B and GPT-OSS-20B, its
-    outputs theirs bit for bit (FS-3699-PAIRED2-h100, ledger 3699). Both products take one compute dtype,
-    the rows' and both matrices' however a matrix is held; two stacks read at one layer index (`Layered`,
-    the same index: `ExpertMLP`'s kernels, `_one_layer`) pair at it, read in place, and stacks read at two
-    indices each at its own. `Gathered` rows are read and scaled where they lie, as `expert_projection`
-    reads them."""
+    projection's), as one paired product (`gemm.gemm`'s `paired`): a launch that takes the pair reads the rows
+    once for both, and the call hands the two products on apart where its launch takes none
+    (`grouped_matmul.APART`), each under `expert_projection`'s law. Both products take one compute dtype, the
+    rows' and both matrices' however a matrix is held; two stacks read at one layer index (`Layered`, the same
+    index: `ExpertMLP`'s kernels, `_one_layer`) pair at it, read in place, and stacks read at two indices each
+    at its own. `Gathered` rows are read and scaled where they lie, as `expert_projection` reads them."""
     compute, paired = _paired(x, first, second, dtype)
     first_rows, second_rows = (_apart(x, (first, second), group_sizes, compute, implementation, precision)
                                if paired is None else

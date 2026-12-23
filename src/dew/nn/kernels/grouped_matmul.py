@@ -25,6 +25,7 @@ from dew._rime.op_work import eight
 from . import generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
+from .templates.gemm import gather_rows
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
@@ -341,7 +342,9 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         def gradient(tokens, cotangent, sizes, steps):
             if steps is None:
                 return plan(tokens, cotangent, offsets_of(sizes), output_dtype=out_dtype)
-            return plan(tokens, cotangent, offsets_of(sizes), jnp.asarray(steps, jnp.int32),
+            # Each step's row of the cotangent as XLA's gathers read it (`gather_rows`: a slot table's
+            # entries are slots, its rows their quotients).
+            return plan(tokens, cotangent, offsets_of(sizes), jnp.asarray(gather_rows(steps), jnp.int32),
                         gather_mode='gathered_steps', output_dtype=out_dtype)
 
         return gradient, (tokens, other, args[2], steps)
@@ -349,7 +352,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
-        gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
+        gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
         return as_stated(plan(tokens, other, offsets_of(sizes), *gathered, *sides, output_dtype=out_dtype,
                               b_layout=b_layout, gather_mode='gathered_rows' if gathered else 'none',
                               first=first, scatter=scatter, hook=hook, prologue_a=prologue_a))

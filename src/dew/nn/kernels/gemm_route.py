@@ -93,8 +93,8 @@ def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool
 
 DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
 """A dense call's one group's size as a route's question binds it (`_launch_route`, `_keeps_launch`,
-`side_by_side`, `fused_gemm.launch_seconds`): abstract, as its operands are, no array made (a
-compile-only GPU's client makes none: a composed step's fit search priced a dense launch)."""
+`side_by_side`): abstract, as its operands are, no array made (a compile-only GPU's client makes none: a
+composed step's fit search priced a dense launch)."""
 
 
 def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whole: bool):
@@ -560,17 +560,6 @@ def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
     if dtype_lossless_in(rhs_dtype, lhs_dtype):
         return lhs_dtype
     return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
-
-
-def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
-    """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
-    as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
-    count then the float dtype's their values `arrived` in where the widened rows hold it (a bf16 row one
-    part: with a bf16 matrix one bf16 product, with an fp32 one three; no zero parts stored)."""
-    counts = part_counts(lhs_dtype, rhs_dtype, precision)
-    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
-        return counts
-    return bf16_part_count(arrived), counts[1]
 
 
 def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:

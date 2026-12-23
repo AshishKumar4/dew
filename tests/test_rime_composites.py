@@ -1314,6 +1314,63 @@ def test_a_grouped_product_through_an_epilogue_takes_rime_only_where_its_groups_
     assert refused.value.first.code == "rime", refused.value
 
 
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gemms():
+    """A grouped product whose rows a mixture's combine weighs and sums into their tokens
+    (`combined.Combined`, an expert MLP's down projection), named on Rime's GEMMs: its reverse reads each
+    slot's token's cotangent through the sorted slots (`Combined.rows`, a `Gather` whose entries are slots,
+    its rows their quotients by the top-k), in its input gradient's product and its kernel gradient's steps
+    alike. Both are Rime's (a B300 compile-only), and interpreted, the value and both gradients are the
+    float64 program's, each slot reading its own token's row."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k, depth, width = 48, 2, 128, 64
+    rng = np.random.default_rng(19837)
+    order = rng.permutation(tokens * top_k).astype(np.int32)
+    table = np.argsort(order).astype(np.int32).reshape(tokens, top_k)
+    sizes = np.asarray([40, 56], np.int32)
+
+    def combined(rows, matrices, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        return gemm.gemm(rows, matrices, jnp.asarray(sizes), out_dtype=jnp.bfloat16,
+                         scatter=Combined(jnp.asarray(order), jnp.asarray(table), weights, scales))
+
+    def step(rows, matrices, weights, cotangent):
+        out, pull = jax.vjp(combined, rows, matrices, weights)
+        return out, *pull(cotangent)[:2]
+
+    specs = (jax.ShapeDtypeStruct((tokens * top_k, depth), jnp.bfloat16),
+             jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16),
+             jax.ShapeDtypeStruct((tokens, top_k), jnp.float32),
+             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        lowered = jax.jit(step).lower(*specs)
+    emitted = {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert {"grouped_gmm", "grouped_tgmm"} <= emitted, emitted
+
+    rows, matrices = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs[:2])
+    weights, cotangent = (jnp.asarray(rng.random(spec.shape), spec.dtype) for spec in specs[2:])
+    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="rime"):
+        got = jax.jit(step)(rows, matrices, weights, cotangent)
+
+    groups = np.repeat(np.arange(2), sizes)
+    wide_rows, wide_matrices = np.asarray(rows, np.float64), np.asarray(matrices, np.float64)
+    wide_weights, wide_cotangent = np.asarray(weights, np.float64), np.asarray(cotangent, np.float64)
+    products = np.einsum("rd,rdw->rw", wide_rows, wide_matrices[groups])
+    want_out = np.einsum("tkw,tk->tw", products[table], wide_weights)
+    # Each slot's cotangent its token's, weighed by its route's weight.
+    slot_cotangent = np.zeros((tokens * top_k, width))
+    slot_cotangent[table] = wide_cotangent[:, None, :] * wide_weights[..., None]
+    want_rows = np.einsum("rw,rdw->rd", slot_cotangent, wide_matrices[groups])
+    want_matrices = np.stack([wide_rows[groups == g].T @ slot_cotangent[groups == g] for g in range(2)])
+    labels = ("value", "rows' gradient", "matrices' gradient")
+    for label, value, want in zip(labels, got, (want_out, want_rows, want_matrices), strict=True):
+        assert_rows_near(value, want, f"a combined grouped product's {label}", scaled=2e-2)
+
+
 def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
     """Where the active JAX lowers no `rime.*` composite natively (post31, `rime_composites_supported`
     false), a laid bf16 product's step traced for a B300 keeps the routes it took before Rime's GEMMs, no
