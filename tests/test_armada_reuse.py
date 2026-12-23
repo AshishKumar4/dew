@@ -10,7 +10,6 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-import lane_environment
 import pytest
 from armada_support import (
     ROOT,
@@ -31,25 +30,27 @@ def ci(tmp_path, monkeypatch):
 
 def computed(ci, place: Path, monkeypatch) -> str:
     """What this host, left as the last of these machines of one CPU model, names as computing its rows: each
-    what its kernel offers, its first data cache's size and the XLA_FLAGS its task is given, one flag's last
-    value the one XLA takes, and the last's the suite's own in another order, as if given none."""
+    what its kernel offers, its first data cache's size and the XLA_FLAGS its task is given, of which the
+    machine XLA compiles for, its flag's last value, names another, and no other setting of the tests'."""
     host, named = ci.digests.host(), []
     for name in ("CPUINFO", "L1D"):
         monkeypatch.setattr(host, name, place / name)
-    suites = lane_environment.configured({"JAX_PLATFORMS": "cpu"})["XLA_FLAGS"]
     isa = "--xla_cpu_max_isa={}".format
     for offered, cache, flags in (
             ("fpu avx2 fma avx512f", "32K", ""), ("avx2 fma", "48K", ""),
             ("avx2 fma", "32K", f"{isa('AVX')} {isa('AVX2')}"),
-            ("avx2 fma", "32K", f"{isa('AVX2')} {isa('AVX')}"), ("ibrs avx2 fma", "32K", ""),
-            ("avx2 fma", "32K", " ".join(reversed(suites.split())))):
+            ("avx2 fma", "32K", f"{isa('AVX2')} {isa('AVX')}"),
+            ("avx2 fma", "32K", "--xla_cpu_enable_fast_math=true"), ("ibrs avx2 fma", "32K", "")):
         host.CPUINFO.write_text(
             f"vendor_id : AuthenticAMD\ncpu family : 25\nmodel : 17\nflags : {offered}\n")
         host.L1D.write_text(cache)
         monkeypatch.setenv("XLA_FLAGS", flags)
         named.append(host.arithmetic())
-    assert len(set(named)) == 5 and named[4] == named[5]
-    return named[5]
+    monkeypatch.setenv("JAX_DEFAULT_MATMUL_PRECISION", "tensorfloat")
+    named.append(host.arithmetic())
+    monkeypatch.delenv("JAX_DEFAULT_MATMUL_PRECISION")
+    assert len(set(named)) == 4 and len({named[2], *named[4:]}) == 1
+    return named[-1]
 
 
 def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time(
