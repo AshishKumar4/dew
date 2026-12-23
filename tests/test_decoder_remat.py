@@ -252,8 +252,8 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
 
 def _policy_cases() -> list[tuple[str, str, bool]]:
     """Every named policy but `full` on a decoder that makes the values it names: one naming a recurrence's
-    (`RECURRENT`) on the hybrid of gated delta nets and attention, every other on the dense decoder, each plain
-    and scanned."""
+    (`RECURRENT`) on the hybrid of gated delta nets and attention, every other on the dense decoder, each
+    plain and scanned."""
     named = {name: {*policy.save, *policy.offload, *policy.recompute}
              for name, policy in REMAT_POLICIES.items() if name != "full"}
     return [("hybrid" if values & RECURRENT else "dense", name, scan)
