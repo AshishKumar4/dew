@@ -68,6 +68,7 @@ from .sharding import (
     Replicas,
     constrained,
     declared,
+    held_as_copies,
     over_replicas,
     residual_axes,
     whole_first,
@@ -971,10 +972,21 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
                                             rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
-        # XLA's arithmetic, no map: the tables whole (`sharding.whole_tables`).
-        formed = tuple(_formed(value) for value in values)
-        departure = _formed_departure(formed, starts, at, whole_tables(tables), norm_eps=norm_eps,
-                                      scaled=scaled, valid=valid, fixed_scores=fixed_scores)
+        # XLA's arithmetic. Of tables held as one copy a device (a training step's on a mesh,
+        # `sharding.Replicas`) on each shard's own rows with its own copy (`mixed_sources.rows_per_shard`), so
+        # the tables' gradients stay in the copies, summed once a step where XLA summed them over the devices
+        # at every read (row 19614); else of the tables whole (`sharding.whole_tables`).
+        stated = isinstance(starts, tuple)
+
+        def departed(formed, at, fixed_scores, tables, valid, *operand):
+            return (_formed_departure(formed, starts if stated else operand[0], at, tables, norm_eps=norm_eps,
+                                      scaled=scaled, valid=valid, fixed_scores=fixed_scores),)
+
+        operands = (tuple(_formed(value) for value in values), jnp.asarray(at), fixed_scores, tables, valid,
+                    *(() if stated else (jnp.asarray(starts),)))
+        axes = residual_axes(_leaf(values[0]))
+        departure = (mixed_sources.rows_per_shard(departed, operands, axes, (True,), rowed=1)
+                     if held_as_copies(tables) else departed(*whole_tables(operands)))[0]
         if state is None:
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)

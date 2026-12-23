@@ -846,13 +846,17 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     assert analysis is not None and analysis.host_temp_size_in_bytes > 0, analysis
 
 
+@pytest.mark.parametrize("block", [8, 4],
+                         ids=["a block's later reads one bank", "a pass's sub-blocks one scan"])
 @pytest.mark.parametrize("gathered", [False, "sharded"], ids=["its passes sharded", "its passes gathered"])
-def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
+def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered, block):
     """A residual-read loop's training step compiled for two compile-only B300s whose fsdp axis splits its
-    batch and every weight, its passes reading their block sharded or gathered, each later layer's read in
-    one scan of the block's seven layers: no all-reduce runs more than once a step. Each read's tables are
-    held as one copy a device (`sharding.Replicas`), so each read's map leaves its device's partial gradient
-    in its copy and the copies' broadcast sums them once, where the map's transpose summed the tables whole
+    batch and every weight, its passes reading their block sharded or gathered, its eight looped layers' later
+    reads one bank's scan (a block of eight), or its two sub-blocks one scan, whose reads a B300 takes in
+    XLA's arithmetic (`attention_residuals.scalar_time_prefers_xla`): no all-reduce runs more than once a
+    step. Each read's tables are held as one copy a device (`sharding.Replicas`), so each read, a row walk's
+    map or XLA's arithmetic on each shard's rows, leaves its device's partial gradient in its copy and the
+    copies' broadcast sums them once, where a map's transpose or XLA's partitioner summed the tables whole
     over the devices at every read, once a layer a pass (row 19614)."""
     import optax
     from test_compile_ahead import gpus
@@ -866,7 +870,7 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(gathered):
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
     from dew.training.ahead import compile_ahead
 
-    rule = ResidualReads(block_size=8, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+    rule = ResidualReads(block_size=block, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
                          adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
     loop = Loop(steps=2, layers=(1, 9), backprop_steps=1, remat=False, gathered=gathered, step_norm=False,
                 rule=rule)

@@ -659,6 +659,12 @@ def over_replicas(fn: Callable[..., jax.Array], *tables) -> jax.Array | Replicas
     return Replicas(jax.vmap(fn)(*(table.stack for table in tables)), fn(*(table.whole for table in tables)))
 
 
+def held_as_copies(tree) -> bool:
+    """Whether any table of `tree` is held as one copy a device (`Replicas`): a read of it then runs on each
+    device's own rows with that device's copy (`replica_operand`), XLA's arithmetic among them."""
+    return any(map(_replicas, jax.tree.leaves(tree, is_leaf=_replicas)))
+
+
 def whole_tables[T](tree: T) -> T:
     """`tree` with each table held as copies (`Replicas`) its whole table: what a read outside a map takes."""
     return jax.tree.map(lambda leaf: leaf.whole if _replicas(leaf) else leaf, tree, is_leaf=_replicas)
