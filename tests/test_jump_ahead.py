@@ -116,24 +116,38 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
     assert not [split for split, _, rung in asked if rung == place and split < jump["split"]], (jump, asked)
 
 
-def test_a_start_no_place_fits_asks_the_places_of_least_memory_and_refuses(tmp_path, monkeypatch):
-    """A tight start whose whole schedule reads no place of its ladder as fitting at any split asks, for each
-    head the ladder reads, its place of least memory and, where every one misses, refuses
-    (`FitSearch.floored`), compiling no lighter place of any head: a device that holds the decoder's arguments
-    and not one tile of its logits (row 16533: a large MoE step far past its devices' memory compiled every
-    rung of its ladder for hours before it refused)."""
-    import json
-
+def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
+    """A tight start whose whole schedule, or a missed jump's, prices every place of its ladder and reads none
+    as fitting at any split asks the place priced nearest clearing its shortfall once, its narrow copies as
+    the start holds them, then that place at other options, which no schedule prices, and refuses where both
+    miss, naming them (`refused_at_closest`), where a refusal on the price alone would refuse whenever the
+    price erred, and the climb compiled every rung one after another (row 19633; row 16533: a large MoE step
+    far past its devices' memory compiled every rung of its ladder for hours before it refused). A device
+    holds the decoder's arguments and not one tile of its logits."""
     from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     with pytest.raises(PlanRefused) as refused:
         planned(decoder(2**28), TEXT)
-    probes, jump = refused.value.probes, refused.value.jump
-    assert jump["why"] == "no place every process reads as fitting", jump
-    heads = [(json.dumps(probe.rung["head_tile"]), probe.rung["head_fused"], probe.rung["xla_defaults"])
-             for probe in probes[1:]]
-    assert heads and len(heads) == len(set(heads)) and not any(probe.fits for probe in probes), probes
+    refused_at_closest(refused.value)
+
+
+def refused_at_closest(refused) -> None:
+    """`refused` (`PlanRefused`) asked last the place its jump priced nearest fitting where none cleared
+    (`Jump.closest`), its narrow copies as the start held them, then that place at each other options setting
+    the ladder holds (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at
+    alone (row 19658), and no compile fit; its jump records the miss. Its second compile is a jump's place at
+    the start's options, an effort change only past a jump's miss (row 19657: the start at XLA's default
+    effort)."""
+    asked, jump = refused.probes, refused.jump
+    assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
+    assert all(asked[1].rung.get(key) == asked[0].rung.get(key)
+               for key in ("pipelined", "xla_defaults")), asked
+    twins = jump.get("defaults", [])
+    last = asked[-1 - len(twins):]
+    assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
+    assert [probe.rung for probe in last[1:]] == twins and not twins[0].get("pipelined"), (asked, jump)
+    assert {probe.split for probe in last} == {jump["split"]}, (asked, jump)
 
 
 HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
@@ -188,8 +202,8 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
     return [(probe["fits"], probe.get("loop_gathered", False)) for probe in plan["probes"]]
 
 
-PLACES = ("all_but_recurrence_memory", "minimal_with_mixer_normed_delta_proj_scan_and_conv",
-          "save_dot_except_mlpwi", "full")
+PLACES = ("all_but_recurrence_memory", "minimal_with_context_mixer_normed_delta_proj_scan_and_conv",
+          "minimal_with_mixer_normed_delta_proj_scan_and_conv", "save_dot_except_mlpwi", "full")
 """The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
 attention decoder tells apart, beside 'minimal''s, which
 test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy, and
@@ -298,14 +312,15 @@ def _tight_looped_start():
     trainer, batch = looped_decoder(room, heavy=True)
     plan = planned(trainer, batch)
     jump = plan["jump"].get("missed", plan["jump"])
-    # The start missed at XLA's effort and at its default effort (`at_default_effort`), then the jump.
-    start, effortless, placed = read(plan)[:3]
+    # The start missed at XLA's effort, then the jump at it (row 19657: an effort change only past its miss).
+    start, placed = read(plan)[:2]
     frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
-    assert start == effortless == (False, False) and jump["jumped"]
+    assert start == (False, False) and jump["jumped"]
+    assert plan["probes"][0].get("pipelined") and plan["probes"][1].get("pipelined"), plan["probes"]
     assert jump["rung"].get("loop_gathered", False) == placed[1]
     assert placed[0] == ("missed_by" not in jump), jump
     if not placed[0]:
-        assert jump["missed_by"] == -plan["probes"][2]["headroom"]
+        assert jump["missed_by"] == -plan["probes"][1]["headroom"]
     fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
     assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
                for probe in plan["probes"])
@@ -345,9 +360,10 @@ def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_pla
     sharded, gathered = roomy["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
     plan = planned(*looped_decoder(room))
-    # Its start, missing at XLA's effort, is asked at the default effort before its jump (at_default_effort).
-    assert read(plan) == [(False, False), (False, False), (True, True)] and plan.get("loop_gathered") is True
-    assert plan["probes"][0].get("pipelined") and not plan["probes"][1].get("pipelined"), plan["probes"]
+    # Its start, missing at XLA's effort, jumps at that effort, an effort change only past the jump's miss
+    # (row 19657: the start at XLA's default effort was its second compile).
+    assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, read(plan)
+    assert all(probe.get("pipelined") for probe in plan["probes"]), plan["probes"]
     assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]
 
 
@@ -373,20 +389,24 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 """Sixteen rows of 512 tokens over a vocabulary of 1024."""
 
 
-def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> Trainer:
-    """A bf16 decoder of a gated delta net layer beside an attention layer whose feed-forward routes 32
-    experts, two a token, on a compile-only B300: its experts' weights, which each microbatch reads whole,
-    outweigh its activations."""
+def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
+           routed: tuple[int, ...] = (1,)) -> Trainer:
+    """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
+    feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
+    which each microbatch reads whole, outweigh its activations."""
     from dew.registry import models
 
     delta = {"class": "gated_delta_net", "fields": {
         "linear_num_key_heads": 4, "linear_num_value_heads": 8, "linear_key_head_dim": 64,
         "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}}
-    model = models.build("causal_transformer", vocab_size=1024, emb_features=512, num_layers=2, num_heads=4,
-                         num_kv_heads=2, head_dim=64, mlp_features=1536, max_seq_len=SEQ, dtype="bfloat16",
-                         layer_types=("linear_attention", "attention"),
+    period = min(layers, 4)
+    types = tuple("attention" if index % period == period - 1 else "linear_attention"
+                  for index in range(layers))
+    model = models.build("causal_transformer", vocab_size=1024, emb_features=512, num_layers=layers,
+                         num_heads=4, num_kv_heads=2, head_dim=64, mlp_features=1536, max_seq_len=SEQ,
+                         dtype="bfloat16", layer_types=types,
                          kinds={"attention": {}, "linear_attention": {"mixer": delta}},
-                         mixture={"experts": 32, "top_k": 2, "layers": (1,)},
+                         mixture={"experts": 32, "top_k": 2, "layers": routed},
                          **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                    mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
@@ -419,3 +439,43 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     # Its compile's probe holds the work of the lowering its pricing made: its trace's algebra passes.
     settled = next(probe for probe in plan["probes"] if probe["fits"] and probe["split"] == 2)
     assert settled["work"]["passes"] > 0, settled["work"]
+
+
+CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"
+"""The ladder's rung keeping every product's output, the attention's context, the norms' outputs and the
+delta rule's scan and conv: its backward recomputes no product."""
+
+
+def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
+        tmp_path, monkeypatch):
+    """An eight-layer hybrid MoE decoder, three gated delta net layers to an attention layer and experts
+    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight: its start, on a
+    device holding its step at the context rung and not at the rung that recomputes its delta rule's memory
+    alone, misses, and its second compile, priced off the start's whole schedule, is the context rung, its
+    narrow copies, options and split as the start's, and fits; on a device short of every rung by more than
+    recomputing everything frees, the search asks the place priced nearest fitting and refuses
+    (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full' without its
+    copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare). Two
+    devices' effort O1 is the looped decoder's witnesses' (row 19657)."""
+    from dew.nn.kernels.generation import chosen
+    from dew.training.planning import PlanRefused
+
+    def cut(limit: int, remat: str | None = None) -> Trainer:
+        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
+                                    for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
+        assert full < context < recurrent, (full, context, recurrent)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+        plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
+        with pytest.raises(PlanRefused) as refused:
+            planned(cut(2 * full - recurrent), HYBRID_TEXT)
+    probes = plan["probes"]
+    assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
+    assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
+    kept = ("narrow", "split", "pipelined", "xla_defaults")
+    assert all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
+    refused_at_closest(refused.value)
