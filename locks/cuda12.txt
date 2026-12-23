@@ -2626,8 +2626,8 @@ jax==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax==0.12.2.post34 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:fd487b97e319823a5d717458839612afc687733cd9944d39454a615a80dbc1dd
+jax==0.12.2.post35 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:951208da6cc89c206db9b35cc7cea727a0fbe3220c0e962657aebd038939896f
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -2644,8 +2644,8 @@ jax-cuda12-pjrt==0.12.2.post31 ; platform_machine != 'x86_64' \
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda12-plugin
-jax-cuda12-pjrt==0.12.2.post34 ; platform_machine == 'x86_64' \
-    --hash=sha256:51347cdc618efdda71e901469e1810dc34ea2be108039527e5f1e28a04338eae
+jax-cuda12-pjrt==0.12.2.post35 ; platform_machine == 'x86_64' \
+    --hash=sha256:65191b77417d99ad6904537d6735f3621dcfd3019cf548e65af74a7d52c92e64
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda12-plugin
@@ -2657,10 +2657,10 @@ jax-cuda12-plugin==0.12.2.post31 ; platform_machine != 'x86_64' \
     --hash=sha256:de267f11c92999e100b2087296717056958bf9a36882b873967d2492bd292dec \
     --hash=sha256:e5bd8aca79910338e3a31791233f010fa2fae6b1f04e67c71c92584bbb87a679
     # via dewml (pyproject.toml)
-jax-cuda12-plugin==0.12.2.post34 ; platform_machine == 'x86_64' \
-    --hash=sha256:2486d6e62ba7f6327823b51bbf07f605b071f20749a60fd8fd9d96f28f2547a9 \
-    --hash=sha256:7020620f98146cb6c4fdb560490eb89ea0f4bf4490a5a0370faacf6ffd79b77a \
-    --hash=sha256:f2a2fcba3cd870a64d4dfa96929fd611f531dd24f2bb57feea8218509bdc7a55
+jax-cuda12-plugin==0.12.2.post35 ; platform_machine == 'x86_64' \
+    --hash=sha256:55e1e42a76ad4d67026cf75e0da835f74aea4f4ee6a09fdb2c7316735ad92d59 \
+    --hash=sha256:c153d7ea3f9685def5202d5bfe6bcb9ab1ba1b1db7a1dac4f4f88ba8a789c6fc \
+    --hash=sha256:ec79af4d9a593bdffc3af3d2a71590c63df49e1becc1d2aa4152783bd6cbf34c
     # via dewml (pyproject.toml)
 jaxlib==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     --hash=sha256:3f9db3d705b5d4f1da3d7b7c5558986253a7b11f7afa065ce634382eb0e2dc20 \
@@ -2681,10 +2681,10 @@ jaxlib==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' 
     #   optax
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post34 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:6b2835263c51a8168b1664e8ef0df1eeb84fa7bd6bb01f340813e7b0f282d954 \
-    --hash=sha256:7ffc6457a0182c45f778e758b80ec047ed53c441ce8ba4280b40ed404f5006b3 \
-    --hash=sha256:91b1fa403280741ce0ae5f6520615d5beb51dd34327966aa31d8eacb4089bd7d
+jaxlib==0.12.2.post35 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:1e5ac3aa80fc963b5a6aa33bea61b760b6e28e6cbf1e6f01a66c16b7bf14f040 \
+    --hash=sha256:611affaf2e3ba923e06e4a8155a302695152fcd24c01bc28fa102748e84b55ee \
+    --hash=sha256:a74aca20d74c8d4f039cc0d9c47af796eb2a03e1e7174300fa167661dfe86bd4
     # via
     #   dewml (pyproject.toml)
     #   jax
@@ -6120,11 +6120,11 @@ rich-rst==2.2.0 \
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
-rime==0.1.4 \
-    --hash=sha256:1855ca3cb668b5d419ca77eb204146f84eed58b59dbcae28d12b9b43e3831338 \
-    --hash=sha256:1cdb5d1094909b4e19a68d14fc8c1e361078c347f2fb25f0bec736c3475c2080 \
-    --hash=sha256:725ab5388463ffc88bb70dc8ebef3649f7ce6a11dbce298861ee0c8e4ec883f7 \
-    --hash=sha256:b5a49b6030a357ab1e329fb5c81dee87b3471d381ffb83f3bcc9a8122b1e0222
+rime==0.1.8 \
+    --hash=sha256:178d0ab4f135618d446abd2560e6da662e5fd7902bd235fd9c0579057472a241 \
+    --hash=sha256:4cc2356278c2654d995c36c7644452401d0f85d87782d14f4abe8fc3b2adcbd8 \
+    --hash=sha256:90e6abec63907f676133360706cc852d42e8ba4d71d0579489e30ed57c3ceeb9 \
+    --hash=sha256:a8b11ed84db263898e73818379e3db4b5612a01caf8952dbfe71ec3dc3725467
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)

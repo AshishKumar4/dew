@@ -109,10 +109,10 @@ def dew_cache_dir() -> str:
 
 INSTALLED = (
     "jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt",
-    "libtpu", "libtpu-nightly",
+    "libtpu", "libtpu-nightly", "rime",
 )
-"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib, the CUDA plugins, and
-libtpu (pyproject.toml's `cuda12`, `cuda13`, and `tpu` extras)."""
+"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib, the CUDA plugins,
+libtpu, and Rime (pyproject.toml's dependencies and `cuda12`, `cuda13`, and `tpu` extras)."""
 
 
 @functools.cache
@@ -152,6 +152,9 @@ def installation() -> str | None:
         listed = found[package.__name__].locate_file(f"{package.__name__}/__init__.py")
         if os.path.realpath(package.__file__ or "") != os.path.realpath(str(listed)):
             return None
+    _, rime_digest = rime_compiler_identity()
+    if rime_digest is not None:
+        digest.update(f"rime_xla\0{rime_digest}".encode())
     return digest.hexdigest()
 
 
@@ -375,3 +378,27 @@ def tpu_compiler_identity() -> str | None:
     except OSError as exc:
         _log.debug("cannot seal configured TPU plugin %s: %s", lib_path, exc)
         return None
+
+
+def rime_compiler_identity() -> tuple[str | None, str | None]:
+    """The installed `rime` wheel version and runtime-loaded `librime_xla.so` SHA-256 digest (`None` when
+    absent).
+
+    Delegates DSO discovery, pinning, and digesting to `jax._src.lib.rime_xla.rime_xla_digest` via a
+    function-local import (keeping this module stdlib-only at import time) so `dew._cache.plugin_builds`,
+    `installation`, and `tests/compile_records.py` always observe the exact binary pinned for this process.
+    Non-x86_64 `post31` installs lack `jax._src.lib.rime_xla` and return `(version, None)`.
+    """
+    import importlib
+    import importlib.util
+    from importlib import metadata
+
+    version: str | None = None
+    with contextlib.suppress(metadata.PackageNotFoundError):
+        version = metadata.version("rime")
+    if importlib.util.find_spec("jax._src.lib.rime_xla") is None:
+        return version, None
+    rime_xla = importlib.import_module("jax._src.lib.rime_xla")
+    getter = vars(rime_xla).get("rime_xla_digest")
+    raw = getter() if callable(getter) else None
+    return version, raw if isinstance(raw, str) and raw and raw != "none" else None

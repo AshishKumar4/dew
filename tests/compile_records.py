@@ -40,6 +40,7 @@ import compile_evidence
 import jax
 import jaxlib
 
+from dew._builds import rime_compiler_identity
 from dew.nn.kernels.templates import assembled, compiling, kernel_names
 
 SCHEMA = 3
@@ -60,15 +61,16 @@ PLUGINS = ("jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cud
 
 @functools.cache
 def builds() -> str:
-    """The jax, jaxlib and CUDA plugin builds this process compiles with, each as its distribution states it
-    (none where it is not installed)."""
+    """The jax, jaxlib, CUDA plugin, and Rime compiler builds (`dew._builds.rime_compiler_identity`) this
+    process compiles with, each as its distribution states it (none where it is not installed)."""
     installed = []
     for name in PLUGINS:
         try:
             installed.append([name, importlib.metadata.version(name)])
         except importlib.metadata.PackageNotFoundError:
             installed.append([name, None])
-    return json.dumps([jax.__version__, jaxlib.__version__, installed])
+    rime_ver, rime_digest = rime_compiler_identity()
+    return json.dumps([jax.__version__, jaxlib.__version__, installed, rime_ver, rime_digest])
 
 
 def settings() -> str:
