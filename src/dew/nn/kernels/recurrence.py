@@ -925,7 +925,8 @@ def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool,
                     outputs=outputs)
 
 
-def _in_turn(stepped, operands: Step, *, last: bool = False, outputs: bool = True):
+def _in_turn(stepped, operands: Step, *, last: bool = False,
+             outputs: bool = True) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' outputs of `operands`, `stepped` a token at a time from what the one before it left: the
     history and the state after each token, or after the last alone (`last`), carried and not stacked; the
     output None without `outputs`."""
