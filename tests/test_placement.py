@@ -908,7 +908,7 @@ def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
 
     # Row 19664: over a mesh that splits only the rows (data x fsdp), each device reads its own rows'
     # histories: the compiled call holds no collective.
-    rows_mesh = MeshSpec(data=2, fsdp=2).build(jax.devices()[:4])
+    rows_mesh = MeshSpec(fsdp=2).build(jax.devices()[:4])  # its data axis the other two
 
     split = NamedSharding(rows_mesh, P(("data", "fsdp")))
 
