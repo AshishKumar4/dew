@@ -506,6 +506,46 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
 
 
 @COMPILES_ON_CPU
+def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_backward():
+    """Row 19640's consumer: the projection after a hyper-connection seam reads its rows scaled by each stream's
+    inverse RMS (a `[rows, 4]` side in blocks of 128 depths, `axes.depth_blocks`) times the norm's weight, through
+    its A program on `rime.gemm`; forward and backward match the reference of the same arithmetic, the side
+    repeated over its depths as XLA's program reads it."""
+    from dew._rime import hooks
+    from dew.nn.kernels.templates.axes import depth_blocks
+
+    rows, streams, span, width = 32, 4, 128, 40
+    depth = streams * span
+    rng = np.random.default_rng(19640)
+    x = jnp.asarray(rng.standard_normal((rows, depth)), jnp.bfloat16)
+    inv_rms = jnp.asarray(0.5 + rng.random((rows, streams)), jnp.float32)
+    weight = jnp.asarray(0.75 + rng.random(depth) * 0.5, jnp.float32)
+    w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
+    sides = [(jnp.dtype(jnp.float32), ("rows", depth_blocks(span))), (jnp.dtype(jnp.float32), ("depth",))]
+    program = hooks.program(lambda tile, inv, scale: tile * inv * scale, 1, sides, ("rows", "depth"),
+                            jnp.bfloat16, (jnp.bfloat16,))
+
+    def project(x, inv_rms, weight, w):
+        return composites.gemm(x, w, inv_rms, weight, prologue_a=program, output_dtype=jnp.float32)
+
+    def reference(x, inv_rms, weight, w):
+        made = (x.astype(jnp.float32) * jnp.repeat(inv_rms, span, axis=1) * weight).astype(jnp.bfloat16)
+        return made.astype(jnp.float32) @ w.astype(jnp.float32).T
+
+    assert "rime.gemm" in jax.jit(project).lower(x, inv_rms, weight, w).as_text()
+    assert_rows_near(np.asarray(jax.jit(project)(x, inv_rms, weight, w)),
+                     np.asarray(reference(x, inv_rms, weight, w)), "rms seam forward", scaled=1e-2)
+    cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.float32)
+
+    def pulled(f):
+        return jax.jit(jax.grad(lambda *args: jnp.sum(f(*args) * cotangent), argnums=(0, 1, 2, 3)))
+
+    for name, got, want in zip(("x", "inv_rms", "weight", "w"), pulled(project)(x, inv_rms, weight, w),
+                               pulled(reference)(x, inv_rms, weight, w), strict=True):
+        assert_rows_near(np.asarray(got, np.float32).reshape(got.shape[0], -1),
+                         np.asarray(want, np.float32).reshape(want.shape[0], -1), f"rms seam d{name}", scaled=2e-2)
+
+
 def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     """Dense MXFP8 `rime.gemm` with `float8_e8m0fnu` scales runs portable fallback everywhere and
     compiles to a zero-spill native Rime cubin on compile-only sm100 when Rime composites are supported."""
