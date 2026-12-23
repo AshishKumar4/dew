@@ -434,7 +434,9 @@ def _check_best_pass_normalized_ranking(roundings: int) -> None:
 
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
-    """Teacher continuations reuse block matrices. Frozen whole matrices never move."""
+    """Teacher continuations reuse block matrices. Frozen whole matrices never move. The reads' own tables
+    (`pass_rules.read_scope`) sum their gradients once a program that reads them, the walk's passes and the
+    field's query each (`sharding.Replicas`, row 19614), never once a layer a pass."""
     batch = {TEXT_KEY: np.asarray(ids(2, 13, seed=7))}
     refined, plain = lm(RefinementLoss(1.0)), lm()
     query = 3 * plain.model.refined_flops(plain.real_lengths(batch))
@@ -447,20 +449,22 @@ def test_the_term_costs_one_query_of_the_field():
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
     from dew.nn.backbones.loop_gathering import handed_copies
+    from dew.nn.pass_rules import read_scope
     from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import placing
     from dew.training import MeshSpec
 
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
 
-    def moved(refinement, frozen=False, handed=False):
+    def moved(refinement, frozen=False, handed=False, reads=False):
         objective = LMObjective(decoder(Loop(2, step_norm=False, rule=LOOP.rule, gathered=True)), 12,
                                 refinement=refinement, pad_id=0, token_accuracy=False)
         variables = unboxed(objective.init(jax.random.key(0)))
         if frozen:
             variables = freeze(variables, lambda path: "mlp" not in path)
         held = variables[FROZEN if frozen else "params"]
-        matrices = {x.shape for x in jax.tree.leaves(held) if x.ndim >= 2}
+        matrices = {x.shape for path, x in jax.tree_util.tree_leaves_with_path(held) if x.ndim >= 2
+                    and reads == any(read_scope(str(getattr(key, "key", ""))) for key in path)}
         def loss(params, other):
             if handed:
                 other[GATHERED_COPY] = handed_copies(params, ("fsdp",), mesh, objective.model.summed_reads)
@@ -476,6 +480,7 @@ def test_the_term_costs_one_query_of_the_field():
     assert moved(RefinementLoss(0.5)) == baseline
     teacher = RefinementLoss(0.5, target_passes=4)
     assert moved(teacher) <= baseline
+    assert moved(teacher, reads=True) <= 2 * moved(None, reads=True)
     assert not any(moved(teacher, frozen=True, handed=window) for window in (False, True))
 
 
