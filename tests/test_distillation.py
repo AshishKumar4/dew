@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -298,23 +299,64 @@ def test_the_loss_its_terms_and_the_students_gradient_match_the_maxtext_referenc
     assert untaught or all(float(np.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(gradient))
 
 
+TABLE_VIEWS = frozenset({"slice", "dynamic_slice", "convert_element_type", "transpose", "reshape", "squeeze",
+                         "expand_dims", "copy", "copy_p", "pad", "concatenate", "reduce_precision",
+                         "optimization_barrier"})
+"""What a head's table is read through on its way to a product: its tiles, casts, layouts and paddings."""
+
+
+def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
+    """The matmul work (2 * rows * columns * depth a product) `jaxpr` runs on a table, the values `marked`
+    holds and their views (`TABLE_VIEWS`), however its products are cut or outlined: a scan's body weighed by
+    its length, a cond by its costliest branch; and which of its outputs are views of the table."""
+    marked, work = set(marked), 0.0
+
+    def inner(sub, reads) -> tuple[float, list[bool]]:
+        return table_work(sub, {var for var, read in zip(sub.invars, reads, strict=True) if read})
+
+    for equation in jaxpr.eqns:
+        reads = [isinstance(var, jax.core.Var) and var in marked for var in equation.invars]
+        params, name, outs = equation.params, equation.primitive.name, None
+        if name == "dot_general" and any(reads):
+            lhs, rhs = (var.aval.shape for var in equation.invars)
+            (_, contracted), (_, batched) = params["dimension_numbers"]
+            work += 2 * math.prod(lhs) * math.prod(size for axis, size in enumerate(rhs)
+                                                   if axis not in (*contracted, *batched))
+        elif name == "cond":
+            found = [inner(branch.jaxpr, reads[1:]) for branch in params["branches"]]
+            work += max(each for each, _ in found)
+            outs = [any(flags) for flags in zip(*(flags for _, flags in found), strict=True)]
+        elif name == "while":
+            spent, _ = inner(params["body_jaxpr"].jaxpr, reads[params["cond_nconsts"]:])
+            assert not spent, "a while loop's trips are unknown"
+        elif (sub := params.get("jaxpr", params.get("call_jaxpr"))) is not None:
+            sub = getattr(sub, "jaxpr", sub)
+            spent, outs = inner(sub, reads)
+            work += spent * params.get("length", 1)
+        elif name in TABLE_VIEWS and any(reads):
+            outs = [True] * len(equation.outvars)
+        marked |= {var for var, out in zip(equation.outvars, outs or (), strict=False) if out}
+    return work, [isinstance(var, jax.core.Var) and var in marked for var in jaxpr.outvars]
+
+
 def test_a_tiled_distillation_reads_each_head_once():
     """The student's loss, its z-loss, the teacher's loss and the KL of a tiled distillation come off one
-    pass over the two heads (row 17327: each traced its own): its compiled loss does the matmul work of the
-    untiled one, which reads each head whole once, however its tiles are cut or its products outlined (row
-    19684: a count of one form of product broke at an equivalent tiling)."""
-    from dew.telemetry.instrumentation import hlo_flops
-
+    pass over the two heads (row 17327: each traced its own): each head's table takes the products of one
+    read of it at every position, however its tiles are cut, its remainder merged or its products outlined
+    (row 19684: a count of one form of product), and no other vocabulary table takes any."""
     arrays = fixture()
-    (tiled, params), (whole, _) = (fixture_objective(
-        arrays, student_type=functools.partial(LMObjective, z_loss=1e-2)) for _ in range(2))
-    assert tiled.tile_head((2 * SEQ, VOCAB)) is not None
-
-    def work(objective) -> float:
-        loss = jax.jit(lambda params: objective.scalar_loss(params, fixture_batch(arrays), step_at()))
-        return hlo_flops(loss.lower(params).compile()).model
-
-    assert work(tiled) == work(whole), (work(tiled), work(whole))
+    objective, params = fixture_objective(arrays, student_type=functools.partial(LMObjective, z_loss=1e-2))
+    assert objective.tile_head((2 * SEQ, VOCAB)) is not None
+    graph = jax.make_jaxpr(lambda params: objective.scalar_loss(params, fixture_batch(arrays), step_at()))
+    jaxpr = graph(params).jaxpr
+    rows = arrays["tokens"].shape[0] * SEQ
+    read = {}
+    for position, (path, leaf) in enumerate(jax.tree_util.tree_leaves_with_path(params)):
+        if np.ndim(leaf) == 2 and VOCAB in np.shape(leaf):
+            once = 2 * rows * np.size(leaf)
+            read[jax.tree_util.keystr(path)] = table_work(jaxpr, {jaxpr.invars[position]})[0] / once
+    assert all(times == 0 or 1 <= times < 2 for times in read.values()), read
+    assert sum(times >= 1 for times in read.values()) == 2, read
 
 
 # --------------------------------------------------------------------------
