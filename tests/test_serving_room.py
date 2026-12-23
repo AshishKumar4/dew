@@ -147,7 +147,10 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     every host whole), and lands a host array over the pool (put there by JAX, each process's copy went to
     every device to check that they agree); an array whose parts lie with the other process, and one its
     server laid out for its own steps, arrive with both moving them, as do a leaf, a bank's rows and a packed
-    leaf's members a trainer lays over other meshes than the server's (row 19632)."""
+    leaf's members a trainer lays over other meshes than the server's (row 19632). Two programs over both
+    processes compile on two threads of each, begun in opposite orders where each compiles one at a time: a
+    server's step compiled behind the others waited for ever for the other process, whose thread held its
+    one compile slot for another program."""
     from pathlib import Path
 
     from process_support import run_pool
@@ -155,7 +158,8 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     first, last = run_pool("moved", tmp_path, 2, timeout=300,
                            script=Path(__file__).with_name("serving_worker.py"), devices=4)
     both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf",
-                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed"), True)
+                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed",
+                          "programs compiled crosswise"), True)
     assert first == dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                                    "in host memory", "reloaded from the host", "held beside a mesh's"),
                                   True) | both

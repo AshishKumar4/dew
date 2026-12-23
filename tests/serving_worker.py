@@ -6,6 +6,10 @@ invariants stay in the test that reads the file back.
 
 from __future__ import annotations
 
+import os
+import threading
+import time
+
 from process_support import serve_mode, worker_parser
 
 PROMPTS = ("12", "5", "1234567", "98", "321", "4444", "70", "123412341234", "12341234", "1234123412")
@@ -183,13 +187,39 @@ def mode_lone_store(args) -> dict:
     return {"shared": server.prefix_hits, "directories": len(directories)}
 
 
+def compiled_crosswise(mesh) -> bool:
+    """Whether two programs over `mesh`, which spans both processes, compile on two threads of each, the first
+    process beginning with the one the other begins second, where each may compile one program at a time (one
+    allowed a single CPU, `compile_threads`)."""
+    import jax
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.options import program
+
+    allowed = os.sched_getaffinity(0)
+    given = jax.ShapeDtypeStruct((8,), np.float32, sharding=NamedSharding(mesh, P()))
+    programs = [program(lambda x: x + 1), program(lambda x: x * 3)]
+    os.sched_setaffinity(0, {min(allowed)})
+    try:
+        beside = threading.Thread(target=programs[jax.process_index()].executable, args=(given,), daemon=True)
+        beside.start()
+        time.sleep(1)  # It is in its compile, waiting for the other process.
+        programs[1 - jax.process_index()].executable(given)
+        beside.join()
+    finally:
+        os.sched_setaffinity(0, allowed)
+    return all(each.keeps() for each in programs)
+
+
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`regions.moved`): by the first process alone those of which each process holds what the move
     places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
     axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
     other meshes than the served ones, one of them with the processes' devices exchanged, and a leaf over the
-    served one's own devices in another order. The first process
+    served one's own devices in another order, and compile two programs crosswise (`compiled_crosswise`). The
+    first process
     alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
     its shards here lie as asked, in the default layout, and hold their parts."""
     import jax
@@ -240,6 +270,7 @@ def mode_moved(args) -> dict:
     trainer = Mesh(source.devices[::-1], source.axis_names)
     one, other = laid(trainer, rows, values), laid(source, P(), 2 * values)
     turned = laid(Mesh(target.devices[::-1], target.axis_names), rows, values)
+    found["programs compiled crosswise"] = compiled_crosswise(target)
     trained = {"leaf": one, "turned leaf": turned, "bank": Stacked([one, other], (2,)),
                "packed": Members([one, other])}
     whole = {"leaf": values, "turned leaf": values, "bank": np.stack([values, 2 * values]),
