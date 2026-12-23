@@ -495,13 +495,18 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
 
 
 def test_gated_decode_fuses_only_while_the_local_heads_fit_one_wave():
+    """A decode token over a bf16 state on a B300 fuses its conv, gates and norm in one launch while its
+    heads fit a wave, else steps alone between them: on Rime's staged step of the one token where Rime runs
+    (`recurrence.rime_token_plan`, `rime.recurrence_step` holding fp32 states alone), else the template's."""
+    from dew._rime import composites as rime_composites
     from dew.nn.linear import decode_kernel
 
+    alone = "rime" if rime_composites.rime_composites_supported() else "step"
     with generation.assumed("sm103"):
         state = jax.ShapeDtypeStruct((1, 16, 128, 128), jnp.bfloat16)
         assert decode_kernel(state, groups=8, fuses=True) == "fused"
-        assert decode_kernel(state, groups=8, fuses=False) == "step"
-        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fuses=True) == "step"
+        assert decode_kernel(state, groups=8, fuses=False) == alone
+        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fuses=True) == alone
         with generation.chosen(delta_decode="step"):
             assert decode_kernel(state, groups=8, fuses=True) == "step"
 
