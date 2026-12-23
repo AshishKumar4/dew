@@ -30,11 +30,9 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from dew import _cache
-from dew._rime import composites as _rime_composites
-from dew._rime import rows_dispatch
+from dew._rime import composites as _rime_composites, rows_dispatch
 from dew._rime.op_work import eight
 
 from . import generation, selection, targets, tuning
