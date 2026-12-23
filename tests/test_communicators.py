@@ -484,5 +484,5 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
 
     held = made(planned.executable)
     assert evaluated and held.groups
-    added = [(compiled.as_text().split("\n", 1)[0], made(compiled).beyond(held)) for compiled in evaluated]
-    assert all(beyond == Collectives() for _, beyond in added), added
+    added = [made(compiled).beyond(held) for compiled in evaluated]
+    assert added == [Collectives()] * len(evaluated), added
