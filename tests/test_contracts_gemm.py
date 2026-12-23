@@ -775,15 +775,22 @@ def test_a_bf16_dot_holds_every_order():
                     plain_fn=plain)
 
 
-def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch):
-    """`precision.accumulated` under `WIDE_CPU_ARITHMETIC`: its own custom derivative of the
-    float64-summed product."""
-    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
-    primals = normal_draw(343, (4, 16), (16, 5))
-    direction = normal_draw(344, (4, 16), (16, 5))
-    (cotangent,) = normal_draw(345, (4, 5))
-    assert_contract(lambda lhs, rhs: precision.accumulated(jnp.matmul, lhs, rhs), primals, direction,
-                    cotangent, "a wide CPU sum of products", plain_fn=jnp.matmul)
+@pytest.mark.parametrize("wide", [True, False], ids=["wide", "blocked"])
+def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
+    """`precision.accumulated`'s own custom derivatives on a CPU: under `WIDE_CPU_ARITHMETIC` the
+    float64-summed product's; a layer's product (`float32_dot_general`) in fp32 sums, its kernel's
+    gradient summed over its 3 x 23 positions in Dew's blocks (`_parameter_blocked`: eight, the last
+    padded)."""
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1" if wide else "0")
+    primals = normal_draw(343, (3, 23, 16), (16, 5))
+    direction = normal_draw(344, (3, 23, 16), (16, 5))
+    (cotangent,) = normal_draw(345, (3, 23, 5))
+
+    def layer(lhs, rhs):
+        return precision.float32_dot_general(lhs, rhs, (((2,), (0,)), ((), ())))
+
+    assert_contract(layer, primals, direction, cotangent, "a CPU sum of products",
+                    plain_fn=lambda lhs, rhs: jnp.matmul(lhs, rhs))
 
 
 def test_a_once_rounded_biased_layer_holds_every_order():
