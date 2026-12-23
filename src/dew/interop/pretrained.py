@@ -2242,7 +2242,7 @@ def _translated(config: Mapping[str, object],
     weights decoded, or its 4-bit weights held packed (`packed_weights`, `quantized_loads.packed_banks`),
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
-    loop, config = loops.decoder_section(config).get(loops.SECTION), loops.without_section(config)
+    loop, config = loops.stated(config), loops.without_section(config)
     tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
     banks: dict[str, NvFp4] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None

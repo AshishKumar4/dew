@@ -151,6 +151,12 @@ def prefix(config: Mapping[str, object]) -> str:
     return "model.language_model." if isinstance(config.get("text_config"), Mapping) else "model."
 
 
+def stated(config: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The residual-read loop `config`'s decoder section states (`SECTION`), None where it states none."""
+    held = decoder_section(config).get(SECTION)
+    return None if held is None else _records.record(held, SECTION)
+
+
 def decoder_section(config: Mapping[str, object]) -> Mapping[str, object]:
     """The config section a release states its decoder's fields in: its `text_config` where it holds one."""
     text = config.get("text_config")
@@ -294,10 +300,9 @@ def looped_translation(translated: _Translated, stated: Mapping[str, object], te
     path where the release holds it at another or none; its axes the looped model's own."""
     built = translated.built
     model, variables = loaded(built.model, built.variables, stated, tensors, release, param_dtype)
-    drawn = flatten_dict(dict(_decoder_params(model, _drawn(model))))
-    held = flatten_dict(dict(_decoder_params(model, variables)))
-    wrong = sorted("/".join(path) for path, leaf in drawn.items()
-                   if own(path) and (path not in held or tuple(np.shape(held[path])) != tuple(leaf.shape)))
+    drawn = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, _drawn(model)))))
+    held = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, variables))))
+    wrong = sorted("/".join(path) for path, shape in drawn.items() if own(path) and held.get(path) != shape)
     if wrong:
         raise ValueError(f"the release's residual-read loop holds none of, or other shapes of, {wrong}")
     return translated._replace(built=built._replace(model=model, variables=variables, axes=None))
@@ -306,7 +311,7 @@ def looped_translation(translated: _Translated, stated: Mapping[str, object], te
 def _drawn(model: nn.Module) -> Variables:
     """The shapes of `model`'s variables as a draw makes them, read off its init traced for shapes alone."""
     ids = np.zeros((1, 2 + prediction_depths(model)), np.int32)
-    return jax.eval_shape(model.init, jax.random.key(0), ids)
+    return nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
 
 
 def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],

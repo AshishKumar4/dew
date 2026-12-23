@@ -192,8 +192,8 @@ def _selected_columns(bank: NvFp4, columns: np.ndarray) -> NvFp4:
     """`bank`'s output columns `columns` (indices along its width, `-2` of `words`/`scales`), every other
     field as it is; of a bank of shapes alone (`weights=False`), its shapes (`jax.eval_shape`)."""
     def selected(words, scales, scale):
-        picked = (np.take(words, columns, axis=-2), np.take(scales, columns, axis=-2),
-                  np.take(scale, columns, axis=-1) if bank.columned else scale)
+        picked = (words[..., columns, :], scales[..., columns, :],
+                  scale[..., columns] if bank.columned else scale)
         return NvFp4(*picked, form=bank.form, depth=bank.depth)
 
     if isinstance(bank.words, jax.ShapeDtypeStruct):
