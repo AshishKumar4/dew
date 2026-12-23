@@ -1012,8 +1012,7 @@ def test_a_teacher_row_of_a_nan_beside_a_large_logit_teaches_as_the_uniform_one_
         return (jax.jvp(jax.grad(loss), (states,), (move,))[1],
                 jax.grad(lambda at: jax.jvp(loss, (at,), (move,))[1])(states))
 
-    for found, held in zip(second(tiled), second(uniform), strict=True):
-        np.testing.assert_allclose(found, held, rtol=1e-4, atol=1e-6)
+    trees_near(second(tiled), second(uniform), "a non-finite teacher row's second orders", scaled=1e-5)
 
 
 def bf16_heads():
@@ -1058,11 +1057,9 @@ def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temp
     ((value, (top, divergence, finite, weight)), pulled), ((held, terms), xla) = read("mosaic"), read("xla")
     np.testing.assert_array_equal(top, terms[0])
     np.testing.assert_array_equal(finite, terms[2])
-    np.testing.assert_allclose(divergence, terms[1], atol=5e-5)
-    np.testing.assert_allclose(weight, terms[3], atol=5e-5)
-    np.testing.assert_allclose(value, held, atol=1e-3)
-    for found, expected in zip(pulled, xla, strict=True):
-        np.testing.assert_allclose(np.asarray(found, np.float32), np.asarray(expected, np.float32), atol=5e-3)
+    trees_near((divergence, weight), (terms[1], terms[3]), "the fused head's KL and gate", scaled=5e-5)
+    trees_near(value, held, "the fused head's loss", scaled=1e-3)
+    trees_near(pulled, xla, "the fused head's gradients", scaled=5e-3)
 
 
 def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
@@ -1087,8 +1084,7 @@ def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_wh
 
             return jax.grad(loss, argnums=(0, 1))(states, table)
 
-        for found, held in zip(pulled("mosaic"), pulled("xla"), strict=True):
-            np.testing.assert_allclose(np.asarray(found, np.float32), np.asarray(held, np.float32), atol=1e-5)
+        trees_near(pulled("mosaic"), pulled("xla"), "a float64 temperature's gradients", scaled=1e-5)
 
 
 def test_a_distilling_heads_cross_entropy_pulls_no_teacher_product_back():
