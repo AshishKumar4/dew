@@ -383,11 +383,6 @@ def test_a_layer_forcing_a_kernel_that_does_not_take_its_call_raises_naming_what
     model.apply(params, ids, positions=positions, segment_ids=segment_ids)
 
 
-def _blocks(dx):
-    """The input gradient's four blocks: the gate's twice and the up's twice."""
-    return tuple(jnp.split(dx, 4, axis=1))
-
-
 def a_bf16_decoder_trains_and_serves_through_its_gpu_kernels():
     """One bf16 decoder through the GPU's own attention kernels in one process, every property judged
     together by check 1 from the model in float64 over drawn weights and tokens (the GPU's ones beside the

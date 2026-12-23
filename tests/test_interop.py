@@ -9,7 +9,6 @@ is the call it makes and the directory it hands over, and no test reaches the
 network.
 """
 
-from importlib import import_module
 from pathlib import Path
 
 import jax
@@ -22,9 +21,6 @@ from model_support import attending
 
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.dit import TextContext
-
-safetensors_numpy = import_module("safetensors.numpy")
-safetensors = import_module("safetensors")
 
 
 @pytest.fixture
@@ -44,10 +40,6 @@ def params(rng):
 # ---------------------------------------------------------------------------------
 # The memory-mapped reader
 # ---------------------------------------------------------------------------------
-
-
-def _table(*entries: str) -> str:
-    return "{" + ",".join(entries) + "}"
 
 
 def assert_parameter_storage(reference, actual, is_parameter):

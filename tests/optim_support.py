@@ -13,9 +13,6 @@ from dew.batch import unboxed
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import run_precision
 from dew.nn.numerics import Dtypes, Numerics
-from dew.nn.sharding import boxed, boxed_axes
-
-LR = 1e-3
 
 FLOAT64 = Numerics(dtypes=Dtypes(params="float64", compute="float64", output="float64"))
 """A float64 run's numerics, under which an optimizer's matrix iteration multiplies in float64
@@ -59,12 +56,6 @@ def decoder_params():
     return unboxed(decoder_draw())
 
 
-def drawn_axes(*draws):
-    """The context in which Dew's optimizers read the axes of the trees `draws` were drawn in, as a
-    trainer holds its run's (`Objective.parameter_axes`)."""
-    return boxed({path: axes for draw in draws for path, axes in boxed_axes(draw).items()})
-
-
 def drawn_tree(params, seed):
     """`params`'s tree drawn afresh for a seed, its parameters and a gradient of each, both standard
     normal scaled as the decoder's own init and its gradients run (a gradient a hundredth)."""
@@ -74,4 +65,3 @@ def drawn_tree(params, seed):
         return lambda leaf: np.asarray(scale * jax.random.normal(next(keys), leaf.shape, leaf.dtype))
 
     return jax.tree.map(normal(1.0), params), jax.tree.map(normal(1e-2), params)
-

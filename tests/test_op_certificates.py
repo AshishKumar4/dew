@@ -9,7 +9,6 @@ import op_certificates as oc
 import pytest
 
 FORMATS = [oc.FLOAT32, oc.BFLOAT16]
-Fraction = fractions.Fraction
 
 
 def _interval_rounded(function, values, fmt: oc.Format) -> np.ndarray:
@@ -71,5 +70,3 @@ def test_exp2_rounds_as_interval_arithmetic_does(fmt):
                        for value in sample[whole]]
     expected[~whole] = _interval_rounded(lambda iv, x: iv.exp(x * iv.log(2)), sample[~whole], fmt)
     assert not oc.mismatches(oc.exp2_rounded(sample, fmt), expected, fmt).any()
-
-

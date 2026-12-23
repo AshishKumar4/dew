@@ -58,20 +58,6 @@ def descended(text: str) -> dict[str, Any]:
             for instruction in computation.instructions if instruction.id in found}
 
 
-def of(*pairs: tuple[int, int]) -> frozenset[tuple[int, int]]:
-    return frozenset(pairs)
-
-
-def held(intervals, at: int) -> int:
-    """The bytes `intervals`, of one trace, hold at position `at`: each storage some interval covering it
-    lies in, once, at its members' most."""
-    storages: dict[int, int] = {}
-    for each in intervals:
-        if each.start <= at < each.end:
-            storages[each.storage] = max(storages.get(each.storage, 0), each.bytes)
-    return sum(storages.values())
-
-
 def counted(intervals, at: int) -> int:
     """The bytes XLA's count of a peak charges `intervals`, of one trace, at position `at`."""
     return sum(each.bytes for each in intervals if each.charged and each.start <= at < each.end)

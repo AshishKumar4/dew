@@ -27,7 +27,6 @@ SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=
 TOKENIZER = ByteTokenizer()
 LAYOUT = SegmentLayout.joint_row(max_len=256, segments=(Text("STATE:\n"), State(), Schema(stream="context"),
                                                         Text("\n")))
-QUESTION = {"pick": Choice("Which one?", ["a", "b", "c"])}
 QUESTIONS = {"pick": Choice("Which one?", ["a", "b", "c"]), "holds": Noul("Does it hold?"),
              "close": Choice("Which letter is closest to it?", ["x", "y"])}
 """Three questions, whose schema runs far past the short row of its state."""

@@ -149,45 +149,6 @@ def test_an_image_run_validates_on_clip_by_default_with_the_model_its_metric_nam
     assert latest == 2 and not any(name.startswith("val/") for _, values in scalars for name in values)
 
 
-@dataclasses.dataclass(frozen=True)
-class PrefixedBytes:
-    """A processor of a user's own (row 9065): byte ids of its text with `prefix` before it, a dataclass a
-    run's record describes by its import path and its one field."""
-
-    prefix: str
-
-    @property
-    def _bytes(self) -> RunProcessor:
-        return RunProcessor(ByteTokenizer())
-
-    def __call__(self, text, *, images=None):
-        texts = [text] if isinstance(text, str) else list(text)
-        return self._bytes([self.prefix + each for each in texts], images=images)
-
-    def decode(self, tokens):
-        return self._bytes.decode(tokens)
-
-    def encode(self, text, *, specials):
-        return self._bytes.encode(self.prefix + text, specials=specials)
-
-    def spelling(self, ids):
-        return self._bytes.spelling(ids)
-
-    def chat(self, messages):
-        return self._bytes.chat(messages)
-
-    @property
-    def bos_id(self):
-        return self._bytes.bos_id
-
-
-@dataclasses.dataclass(frozen=True)
-class Named(PrefixedBytes):
-    """A processor of a user's own that keeps a dtype's name as its record states it (row 9065's review)."""
-
-    dtype: str = "bfloat16"
-
-
 def make_lm_run(directory, *, mesh=None, ema_decay=0.9, max_seq_len=16, fields=None):
     """Two training steps of a tiny byte-level decoder, its checkpoints, whose
     record names the byte tokenizer it decodes through, and the `run.json` the
@@ -265,14 +226,6 @@ def test_an_earlier_projector_record_reloads_its_saved_image_model(tmp_path, fam
     actual = restored.model.apply(restored.variables, tokens, conditioning=conditioning,
                                   image_indices=images)
     np.testing.assert_array_equal(actual, expected)
-
-
-def reloaded(directory, state, record) -> TextGeneration:
-    """The task a run saved at step 0 under `record` reloads (`TextGeneration.from_run`)."""
-    with Checkpoints(str(directory), keep=1) as checkpoints:
-        checkpoints.save(0, state, artifact=record)
-        checkpoints.wait()
-    return TextGeneration.from_run(str(directory), step=0)
 
 
 LAYOUT_SEEDS = 128

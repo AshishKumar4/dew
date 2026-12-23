@@ -72,11 +72,6 @@ def test_named_config_selector_roundtrips_and_refuses_callable():
         TrainerConfig(best=lambda m: 1.)
 
 
-def logged(tracker: RecordingTracker, name: str) -> dict[int, float]:
-    """Each step's logged value of `name`."""
-    return {step: row[name] for step, row in tracker.scalars if name in row}
-
-
 def scored_suites(tracker) -> dict[int, set[str]]:
     """The validation suites (`near`, `far`) each logged step scored."""
     scored: dict[int, set[str]] = {}

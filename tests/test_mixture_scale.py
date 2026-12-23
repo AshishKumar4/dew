@@ -53,10 +53,6 @@ def sources(count: int = SOURCES, *, repeat: bool = True) -> list[Pipeline]:
     return [chain.repeat() for chain in chains] if repeat else chains
 
 
-def ids(stream, batches: int) -> list[int]:
-    return [int(value) for batch in itertools.islice(stream, batches) for value in batch["id"]]
-
-
 class Documents:
     """A source's token documents, each 3 to 12 tokens of its own, saying which source, document and
     token it is, and how many reads reach them: a packer of 16 tokens a row lays some whole and leaves
@@ -168,5 +164,3 @@ def test_a_thousand_sources_compile_and_step_without_a_cost_per_source(by, recor
     assert many["step_peak_kib"] < 2 * few["step_peak_kib"], measured
     record_property("rss_mib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
     print("rss_mib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
-
-

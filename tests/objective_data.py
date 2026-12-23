@@ -3,7 +3,6 @@ first batch."""
 
 from pathlib import Path
 
-import pytest
 
 from dew.data import Loading, Memory, presets
 from dew.data.compile import compile
@@ -25,8 +24,3 @@ def corpus_windows(corpus: Path):
     the stream cut into windows, in pairs (`presets.lm`), what the LM recipe trains on."""
     documents = [{"text": "the quick brown fox jumps over the lazy dog " * 8} for _ in range(4)]
     return Memory(documents).pipe(presets.lm, "byte", seq_len=SEQ_LEN, batch=2, eos=True, pack=None)
-
-
-@pytest.fixture(scope="module")
-def windows(tmp_path_factory):
-    return corpus_windows(tmp_path_factory.mktemp("corpus"))

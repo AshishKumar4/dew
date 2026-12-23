@@ -27,10 +27,6 @@ def add_draw(row, rng):
     return {**row, "value": row["value"] + draw, "draw": draw}
 
 
-FIRST, SECOND = float("nan"), float("nan")
-"""Two keys of one repr that a mapping holds apart."""
-
-
 class ThirdQuestionRefused:
     """An objective's step after `Questioned` that refuses each record's third question's row."""
 

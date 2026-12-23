@@ -4,7 +4,6 @@
 import json
 import math
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import jax
@@ -29,34 +28,12 @@ from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def _doubled(x):
     """A Pallas kernel that interprets wherever Dew's kernels do (`triton_runs`)."""
     from kernel_compile import triton_kernel
 
     return triton_kernel(lambda row: row * 2, x, "doubled", interpret=not triton_runs())(x)
-
-
-FAMILIES = {
-    ('rms_norm', 'pallas'): ("step", {"rms_norm_forward", "rms_norm_backward"}),
-    ('swiglu', 'pallas'): ("step", {"swiglu_forward", "swiglu_backward"}),
-    ('gated_delta_rule', 'fla'): ("step", {"recurrence_cumulated", "fla_kkt_solve", "fla_recompute_w_u",
-                                           "fla_chunk_fwd_h", "fla_chunk_fwd_o", "fla_chunk_bwd_dv_local",
-                                           "fla_chunk_bwd_dhu", "fla_chunk_bwd_dqkwg",
-                                           "fla_prepare_wy_repr_bwd"}),
-    ('ssd', 'pallas'): ("mamba2", {f"mamba_{name}" for name in (
-        "chunk_cumsum_fwd", "chunk_state_fwd", "state_passing_fwd", "bmm_chunk_fwd", "chunk_scan_fwd",
-        "chunk_scan_bwd_dstates", "state_passing_bwd", "chunk_scan_chunk_state_bwd_dx", "chunk_state_bwd_db",
-        "chunk_scan_bwd_dc", "chunk_scan_bwd_dcb", "bmm_chunk_bwd", "chunk_scan_bwd_ddacs_stable",
-        "chunk_cumsum_bwd")}),
-}
-
-
-GPUS = ['sm80', 'sm89', 'sm90', 'sm120']
-"""The CUDA generations Dew's sessions take and its measured cells name: the A100's, the L4's, the H100's
-and the G4's."""
 
 
 GMM = 2 * 256 * 128 * 128
@@ -807,13 +784,6 @@ def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():
         assert generation.placed_devices() == devices[2:4]
     with jax.default_device(devices[1]):
         assert generation.placed_devices() == [devices[1]]
-
-
-def _named(choice: str) -> str | None:
-    """The kernel a `kernel_choices` block in effect names for `choice`, None where none does."""
-    from dew import _cache
-
-    return dict(_cache.KERNEL_CHOICES.value).get(choice)
 
 
 def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():
