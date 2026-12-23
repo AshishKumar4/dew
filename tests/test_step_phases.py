@@ -869,7 +869,11 @@ def test_later_phases_take_the_steps_planned_off_the_loop_and_resume_as_read(tmp
     third a field no batch before it holds. The second's step is planned and compiled on a thread of its own
     and its boundary takes that executable (`LaterPlans`, row 5400); the third, which no earlier batch can be
     laid out as, compiles once at its boundary; the thread is joined as the fit returns. Stopped inside the
-    second phase and resumed, the run lands where the whole one does, each reader seeking once."""
+    second phase and resumed, the run lands where the whole one does, each reader seeking once. Compiled
+    ahead, a later phase's step is its own reader's batch's: the third's, which holds neither field of the
+    phases before it, compiles and steps over what it delivers (row 19838)."""
+    from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
+
     heard: list[tuple[bool, str | None]] = []
     seeks: list[PhasedStream] = []
 
@@ -921,6 +925,15 @@ def test_later_phases_take_the_steps_planned_off_the_loop_and_resume_as_read(tmp
     assert seeks and len(seeks) == len({id(stream) for stream in seeks})
     assert (int(whole.step), int(resumed.step)) == (6, 6)
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
+
+    ahead, share = run("ahead"), DataPartition()
+    first = phase_key(ahead, share, first_step_batch(ahead, data, 6))[0]
+    later = {phase: batch for phase, _, batch in later_phases(ahead, data, share, 0, first)}
+    assert sorted(later) == [1, 2] and "c" in later[2] and not {"a", "b"} & later[2].keys(), later
+    state, _, _ = ahead.place()
+    ahead.phase_passes.at(later[2])
+    stepped = step_batch(ahead, later[2], share)
+    assert np.isfinite(float(ahead.compile(state, stepped)(state, stepped)[1]))
 
 
 def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():

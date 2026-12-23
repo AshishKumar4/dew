@@ -434,8 +434,6 @@ FUSED = {
 }
 """Each recurrent kind whose decode token one kernel takes whole, its conv, gates and update (and its gated
 norm), at the heads' widths that kernel runs."""
-FUSED_TOKEN = "kimi delta attention"
-"""The kind whose single fused token is judged by its values, the cheapest interpreted."""
 
 
 @attending("reference")
@@ -447,8 +445,8 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
     which it keeps two: its rows run that kernel as their own decode call does, once a layer whatever they
     feed, a block's state folded from its tokens' steps as it commits, beside the pieces' prefill; and the
     step's logits, every state it leaves and the next step's logits are check 1's against the separate
-    calls, the truth those calls in float64: every kind's block, whose rows step that kernel a token at a
-    time, and one kind's single token, whose step commits nothing (`FUSED_TOKEN`)."""
+    calls, the truth those calls in float64: each kind writes its state by its own rule, its single token's
+    as well as its block's (row 19836)."""
     from arm_forms import dew_path
     from model_support import float64_twin
     from reference_error import assert_as_exact
@@ -473,8 +471,6 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
     with generation.chosen(delta_decode="fused"):
         found = token_kernels(mixed)
         assert set(found) == {"fused"} and found == token_kernels(separate), found
-        if fed == 1 and kind != FUSED_TOKEN:
-            return
         assert_as_exact(jax.jit(mixed(model)), dew_path(jax.jit(separate(model))), draw,
                         f"{kind}'s mixed call of {fed} tokens a row through its token kernel",
                         seeds=STATE_SEEDS, truth_fn=truth)
