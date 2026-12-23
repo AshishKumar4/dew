@@ -110,16 +110,6 @@
    "tool": "tools/laya_reference.py",
    "sources": [{"repo": "NandhaKishorM/laya", "version": "a4a8921afebfd852bba0000475cfb6ab737a124c", "runs": "laya"}, {"repo": "huggingface/transformers", "version": "5.16.1", "runs": "transformers"}]
   },
-  "attention_bf16.npz": {
-   "tool": "tools/numerics_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    }
-   ]
-  },
   "audio/gemma3n/encoder_grad.safetensors": {
    "tool": "tools/audio_reference.py",
    "sources": [
@@ -594,17 +584,6 @@
    ],
    "note": "The Flux DreamBooth script's noising and loss statements (v0.34.0), which the test executes with compute_loss_weighting_for_sd3 around a stand-in velocity network on Dew's draws, with that network's pixels and weights; FlowMatchEulerDiscreteScheduler(shift=3)'s sigma grid."
   },
-  "flux2_published.npz": {
-   "tool": "tools/diffusers_flux2_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "0.40.0",
-     "runs": "diffusers"
-    }
-   ],
-   "note": "Published VAE weights additionally pinned to black-forest-labs/FLUX.2-klein-4B@e7b7dc27f91deacad38e78976d1f2b499d76a294 (tool:179)."
-  },
   "flux2_source.tar.xz": {
    "tool": "tools/diffusers_flux2_reference.py",
    "sources": [
@@ -710,54 +689,6 @@
      "runs": "transformers"
     }
    ]
-  },
-  "gpt_oss/mxfp4_encoder.npz": {
-   "tool": "tools/gpt_oss_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/transformers",
-     "version": "5.16.1",
-     "runs": "transformers"
-    },
-    {
-     "repo": "kernels-community/gpt-oss-triton-kernels",
-     "version": "0f351046d799bc4d2c9dbb2c7cf36753204b5916",
-     "runs": "numerics_details"
-    }
-   ],
-   "note": "Transformers delegates to the fetched kernel's numerics_details.mxfp.downcast_to_mxfp_torch CPU path."
-  },
-  "guidance/walk_seeds.npz": {
-   "tool": "tools/guidance_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "5ff8e59ff9fe81c6e2df4fb4c6ea0d97a5df5ab2",
-     "runs": "fetched"
-    },
-    {
-     "repo": "NVlabs/edm2",
-     "version": "4bf8162f601bcc09472ce8a32dd0cbe8889dc8fc",
-     "runs": "fetched"
-    },
-    {
-     "repo": "kynkaat/guidance-interval",
-     "version": "be70a2334f7ebf4e55fec981d518d5036a2ca19b",
-     "runs": "fetched"
-    }
-   ],
-   "note": "The walk-seeds mode records over each site's seeds (tools/recorded_references.py's record_case, inputs drawn again by the test from seeded torch): Diffusers' published AdaptiveProjectedGuidance projection on nearly parallel raw predictions at ordinary, 1e30 and 1e-20 scales and with branches of different scales, without a norm clip; NVlabs/edm2's edm_sampler autoguided with closed-form stand-in networks; and the paper's edm_sampler with guidance_interval. Each seed's float32 and float64 results."
-  },
-  "guidance/apg_seeds.npz": {
-   "tool": "tools/guidance_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "5ff8e59ff9fe81c6e2df4fb4c6ea0d97a5df5ab2",
-     "runs": "fetched"
-    }
-   ],
-   "note": "The apg-seeds mode fetches and executes Diffusers' published AdaptiveProjectedGuidance guider (BaseGuidance.__init__/set_state, prepare_inputs, forward, _is_apg_enabled, normalized_guidance, MomentumBuffer) without importing diffusers, over each APG case's recorded seeds (tools/recorded_references.py's record_case): a seed's initial state and its float32 and float64 Euler walks. Its batching helper and output container are stand-ins."
   },
   "hf/deepseek-v2-tiny/logits.npy": {
    "tool": "tools/hf_reference_b.py",
@@ -2571,22 +2502,6 @@
     }
    ]
   },
-  "muonclip/megatron.npz": {
-   "tool": "tools/muonclip_reference.py",
-   "sources": [
-    {
-     "repo": "NVIDIA/Megatron-LM",
-     "version": "4b4acac9a1d28ea6829c8d4f566d75698a21249d",
-     "runs": "fetched"
-    },
-    {
-     "repo": "pytorch/pytorch",
-     "version": "2.14.0",
-     "runs": "torch"
-    }
-   ],
-   "note": "Executes Megatron Core core_v0.19.2's SelfAttention.clip_qk and _clip_linear_qkv as published on a stand-in layer whose fused linear_qkv holds Dew-layout query, key and value kernels, grouped-query and multi-head, in float32 and float64."
-  },
   "native_diffusion/grid-pndm-prk.npz": {
    "tool": "tools/venv_reference.py native-grid-pndm-prk",
    "sources": [{"repo": "huggingface/diffusers", "version": "0.39.0", "runs": "diffusers"}, {"repo": "huggingface/transformers", "version": "4.49.0", "runs": "transformers"}],
@@ -2810,22 +2725,6 @@
     }
    ],
    "note": "Includes three AutoencoderRAE cases and a separate plain Dinov2Model case; rae.json records both versions."
-  },
-  "rae_published.npz": {
-   "tool": "tools/diffusers_rae_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "0.40.0",
-     "runs": "diffusers"
-    },
-    {
-     "repo": "huggingface/transformers",
-     "version": "4.57.1",
-     "runs": "transformers"
-    }
-   ],
-   "note": "Checkpoint revisions separately pinned in tools/diffusers_rae_reference.py:130 (RAEs) and :135 (plain DINOv2)."
   },
   "reference_runs": {
    "tool": "tools/lm_steps_worker.py",
@@ -3109,17 +3008,6 @@
      "runs": "diffusers"
     }
    ]
-  },
-  "wan_vae_bf16.npz": {
-   "tool": "tools/diffusers_wan_vae_reference.py",
-   "sources": [
-    {
-     "repo": "huggingface/diffusers",
-     "version": "0.39.0",
-     "runs": "diffusers"
-    }
-   ],
-   "note": "Loads the saved Wan VAE fixture in bfloat16 and records posterior/decode and input gradients."
   },
   "weighting/recorded_weights.npz": {
    "tool": "tools/weighting_reference.py",

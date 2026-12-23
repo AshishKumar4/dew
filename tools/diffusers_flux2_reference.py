@@ -25,7 +25,6 @@ Run in the isolated reference environment (diffusers 0.40.0, transformers
 
     python tools/diffusers_flux2_reference.py OUTPUT_DIR
     python tools/diffusers_flux2_reference.py bundle OUTPUT_DIR tests/fixtures/flux2_source.tar.xz
-    python tools/diffusers_flux2_reference.py published tests/fixtures/flux2_published.npz
 """
 
 from __future__ import annotations
@@ -204,32 +203,6 @@ def published_vae():
     return AutoencoderKLFlux2.from_pretrained(PUBLISHED_VAE[0], subfolder="vae", revision=PUBLISHED_VAE[1]).eval()
 
 
-def published_walk(model, dtype) -> dict[str, np.ndarray]:
-    """`model`'s (the published VAE's) pipeline latent of `smooth_image()` and its decode's top-left `CROP`
-    pixels at `dtype`, on the device `model` is on."""
-    from diffusers.pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-
-    device = next(model.parameters()).device
-    with torch.no_grad():
-        mean = model.bn.running_mean.view(1, -1, 1, 1)
-        std = torch.sqrt(model.bn.running_var.view(1, -1, 1, 1) + model.config.batch_norm_eps)
-        folded = Flux2Pipeline._patchify_latents(
-            model.encode(torch.from_numpy(smooth_image()).to(device, dtype)).latent_dist.mode())
-        pixels = model.decode(Flux2Pipeline._unpatchify_latents(folded)).sample
-        return {"vae.latent": ((folded - mean) / std).cpu().numpy(),
-                "vae.pixels": pixels.cpu().numpy()[:, :, :CROP, :CROP]}
-
-
-def published(destination: str) -> None:
-    """The published VAE's pipeline latent of `smooth_image()` and its
-    decode's top-left `CROP` pixels (`published_walk`), on the CPU in float32
-    and in float64 (`.fp64`), for `tests/fixtures/flux2_published.npz`."""
-    arrays = {key.replace("fp64.vae.", "vae.") + (".fp64" if key.startswith("fp64.") else ""): value
-              for key, value in twice(published_walk, published_vae()).items()}
-    np.savez_compressed(destination, allow_pickle=False, **arrays)
-    print(f"{destination}: {Path(destination).stat().st_size / 1e6:.2f} MB")
-
-
 # The pipeline half: one tiny FLUX.2 [klein] pipeline over the published
 # configs, shrunk, saved the way the release is saved and walked through its
 # own call. The release is step-distilled; this one is not, so its call
@@ -400,7 +373,5 @@ if __name__ == "__main__":
         from diffusers_dc_ae_reference import bundle
 
         bundle(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) > 2 and sys.argv[1] == "published":
-        published(sys.argv[2])
     else:
         main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/dew-flux2-reference")

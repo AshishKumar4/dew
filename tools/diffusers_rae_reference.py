@@ -33,16 +33,6 @@ with every norm, bias, layer scale and token moved off its init, rounded to
 bfloat16-representable values so the fixture compresses; they are still
 float32 tensors.
 
-`published` records what the three published checkpoints compute, at pinned
-revisions, for `tests/fixtures/rae_published.npz`: the latent of a smooth
-256x256 image (its first 32 channels) and the decode of a fixed standard
-normal latent (its top-left 64x64 pixels), in float64, and the patch tokens
-`facebook/dinov2-base` gives the image at 224 pixels (its first 32
-channels), and how far the source's own float32 run lands from each. SigLIP's residual stream reaches
-several hundred, so float32 rounding alone moves its latent by 2e-5 of the
-largest value. Both inputs are built from numpy alone, so a test rebuilds
-them without the fixture.
-
 diffusers 0.40.0 asks for huggingface-hub 1.x and transformers 4.57.1 for
 0.x, so the two install in turn, the second moving huggingface-hub to 0.36.2;
 nothing here reaches the Hub API that changed. With torch 2.8.0, CPU:
@@ -52,7 +42,6 @@ nothing here reaches the Hub API that changed. With torch 2.8.0, CPU:
 
     python tools/diffusers_rae_reference.py OUTPUT_DIR
     python tools/diffusers_rae_reference.py bundle OUTPUT_DIR tests/fixtures/rae.tar.xz
-    python tools/diffusers_rae_reference.py published tests/fixtures/rae_published.npz
 """
 
 from __future__ import annotations
@@ -127,35 +116,7 @@ def build(name: str, root: Path) -> dict[str, np.ndarray]:
     return arrays
 
 
-PUBLISHED = {
-    "dinov2": ("nyu-visionx/RAE-dinov2-wReg-base-ViTXL-n08", "eb1744fb3fc4269bb37a804a1afeed1194bc105c"),
-    "siglip2": ("nyu-visionx/RAE-siglip2-base-p16-i256-ViTXL-n08", "9ed221bb479c83f610d3b3924f8a4a2f9a763b05"),
-    "mae": ("nyu-visionx/RAE-mae-base-p16-ViTXL-n08", "2dc45f481873a1c7159e7b94d7b85c7e33b7f2d9"),
-}
-DINOV2 = ("facebook/dinov2-base", "f9e44c814b77203eaa57a6bdbbd535f21ede1415")
-IMAGENET = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 LATENT_CHANNELS, CROP = 32, 64
-
-
-def smooth_image(size: int = 256) -> np.ndarray:
-    """A smooth `[1, 3, size, size]` image in [0, 1] with a little noise."""
-    y, x = np.mgrid[0:size, 0:size] / 32.0
-    image = np.stack([np.sin(x + y), np.cos(2 * x - y), np.sin(3 * y) * np.cos(x)])[None]
-    image = 0.5 + 0.4 * image + 0.05 * np.random.default_rng(0).standard_normal(image.shape)
-    return np.clip(image, 0, 1).astype(np.float32)
-
-
-def normal_latent(channels: int, grid: int) -> np.ndarray:
-    """A fixed standard normal `[1, channels, grid, grid]` latent."""
-    return np.random.default_rng(1).standard_normal((1, channels, grid, grid)).astype(np.float32)
-
-
-def from_published(cls, repo: str, revision: str):
-    """`cls` built from the checkpoint's config and loaded with its tensors (`loaded`), from the hub."""
-    from huggingface_hub import hf_hub_download
-
-    return loaded(cls, cls.load_config(repo, revision=revision),
-                  hf_hub_download(repo, "diffusion_pytorch_model.safetensors", revision=revision), repo)
 
 
 def loaded(cls, config, tensors_file, name: str):
@@ -169,51 +130,6 @@ def loaded(cls, config, tensors_file, name: str):
     if missing or unexpected not in ([], ["decoder.decoder_pos_embed"]):
         raise RuntimeError(f"{name}: missing {missing}, unexpected {unexpected}")
     return model
-
-
-def published(destination: str) -> None:
-    from diffusers.models.autoencoders.autoencoder_rae import AutoencoderRAE
-
-    from _dew_torch.precision import float64, float64_twin
-
-    def walk(model, dtype):
-        grid = model.config.encoder_input_size // model.config.encoder_patch_size
-        image = torch.from_numpy(smooth_image()).to(dtype)
-        latent = torch.from_numpy(normal_latent(model.config.encoder_hidden_size, grid)).to(dtype)
-        with torch.no_grad():
-            return (model.encode(image).latent.numpy()[:, :LATENT_CHANNELS],
-                    model.decode(latent).sample.numpy()[:, :, :CROP, :CROP])
-
-    def gap(actual, exact):
-        return np.abs(actual - exact).max() / max(1.0, np.abs(exact).max())
-
-    arrays = {}
-    for name, (repo, revision) in PUBLISHED.items():
-        model = from_published(AutoencoderRAE, repo, revision)
-        single = walk(model, torch.float32)
-        # Built and run inside `float64`, so the decoder table its constructor recomputes is float64's.
-        with float64():
-            exact = walk(from_published(AutoencoderRAE, repo, revision), torch.float64)
-        for key, value, rounded in zip(("latent", "pixels"), exact, single, strict=True):
-            arrays[f"{name}.{key}"] = value
-            arrays[f"{name}.{key}.float32_gap"] = np.float64(gap(rounded, value))
-        print(name, {key: float(arrays[f"{name}.{key}.float32_gap"]) for key in ("latent", "pixels")})
-        del model
-    from transformers import Dinov2Model
-
-    model = Dinov2Model.from_pretrained(DINOV2[0], revision=DINOV2[1]).eval()
-    mean, std = (np.asarray(value, np.float32).reshape(1, 3, 1, 1) for value in IMAGENET)
-    pixels = torch.from_numpy((smooth_image(224) - mean) / std)
-    wide = float64_twin(model)
-    with torch.no_grad():
-        single = model(pixels).last_hidden_state[:, 1:, :LATENT_CHANNELS].numpy()
-        with float64():
-            exact = wide(pixels.double()).last_hidden_state[:, 1:, :LATENT_CHANNELS].numpy()
-    arrays["dinov2_plain.tokens"] = exact
-    arrays["dinov2_plain.tokens.float32_gap"] = np.float64(gap(single, exact))
-    print("dinov2_plain", float(arrays["dinov2_plain.tokens.float32_gap"]))
-    np.savez_compressed(destination, allow_pickle=False, **arrays)
-    print(f"{destination}: {Path(destination).stat().st_size / 1e6:.2f} MB")
 
 
 PLAIN: dict[str, Any] = {"hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 1, "image_size": 518, "patch_size": 14}
@@ -306,7 +222,5 @@ if __name__ == "__main__":
         bundle(sys.argv[2], sys.argv[3])
     elif len(sys.argv) > 1 and sys.argv[1] == "seeds":
         seeds()
-    elif len(sys.argv) > 2 and sys.argv[1] == "published":
-        published(sys.argv[2])
     else:
         main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/dew-rae-reference")
