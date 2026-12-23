@@ -4,7 +4,7 @@ Five scripts under [`examples/`](https://github.com/AshishKumar4/dew/tree/main/e
 
 ## Text-to-image diffusion on a TPU slice
 
-[`examples/train_flowers_tpu.py`](https://github.com/AshishKumar4/dew/blob/main/examples/train_flowers_tpu.py) trains a `simple_dit` denoiser from scratch on Oxford Flowers. One `DiffusionRunConfig` holds the model, the prepared ArrayRecords, CLIP text conditioning, CFG with a Heun solver, EMA and the validation metrics. `config.train` runs it over the whole slice under `MeshSpec(fsdp=jax.device_count())`, with a profiler window. At the end the script loads the run back with `dew.pipeline`, samples a grid of images and scores it with `dew.eval.fid` and `dew.eval.clip_score`.
+[`examples/train_flowers_tpu.py`](https://github.com/AshishKumar4/dew/blob/main/examples/train_flowers_tpu.py) trains a `simple_dit` denoiser from scratch on Oxford Flowers. One `DiffusionRunConfig` holds the model, the prepared ArrayRecords, CLIP text conditioning, CFG with a Heun solver, EMA and the validation metrics. `config.train` runs it over the whole slice under `MeshSpec(fsdp=jax.device_count())`, with a profiler window. At the end the script loads the run back with `dew.pipeline`, samples a grid of images and scores it with FID and CLIP score (`dew.eval`).
 
 First prepare the TFDS ArrayRecords once, then launch the same file on every worker with the TFDS version directory:
 
