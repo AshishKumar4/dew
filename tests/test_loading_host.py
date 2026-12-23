@@ -133,6 +133,66 @@ def test_a_loading_worker_is_measured_as_one_of_its_processes_would_hold_its_mai
     assert workers.worker_start()[1] == workers.WORKER_PROCESS_BYTES
 
 
+def test_a_read_no_worker_could_pay_for_runs_no_main_module_again(main_module, tmp_path):
+    """A short read of a few cheap batches, which no worker's start pays for even at its least (`Host.floor`,
+    a fresh interpreter importing what a worker imports), reads in its process with no worker's whole start
+    timed: its main module, a script of no main guard as a quickstart's is, never runs again (it trained
+    itself twice in that measure, `worker_start`, which runs the main module as a spawned worker does)."""
+    import grain.python as pygrain
+    import numpy as np
+
+    from dew.data import Loading
+
+    ran = tmp_path / "ran"
+    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
+    records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
+    loading = Loading(workers="auto", host=Host(64, 2 * 2**30))
+    assert loading.resolved(records, reads=1, batches=10).workers == 0
+    assert not ran.exists()
+
+
+QUICKSTART = """
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from flax import linen as nn
+
+from dew import Trainer
+from dew.data import Memory
+from dew.objectives.base import Aux, Objective
+
+open("ran", "a").write("ran\\n")
+x = np.linspace(-1, 1, 32, dtype=np.float32).reshape(32, 1)
+data = Memory({"x": x, "y": 2 * x + 1}).shuffle(seed=0).repeat().batch(32)
+
+
+class Regression(Objective):
+    def __init__(self, model):
+        self.model = model
+
+    def init(self, key, variables=None):
+        return self.model.init(key, jnp.zeros((1, 1), jnp.float32))
+
+    def loss(self, variables, batch, step):
+        return self.row_mean((self.model.apply(variables, batch["x"]) - batch["y"]) ** 2, batch), Aux({})
+
+
+Trainer(Regression(nn.Dense(1)), optax.sgd(0.1), key=jax.random.key(0)).fit(data, steps=20, log_every=10)
+"""
+"""A training script of no main guard over 32 points in memory, as a quickstart's is, noting each run of its
+top level in `ran`."""
+
+
+def test_a_script_of_no_main_guard_training_over_memory_runs_its_top_level_once(tmp_path):
+    """`QUICKSTART` run as a script runs its top level once: automatic loading reads its few cheap batches in
+    its process, timing no worker's whole start by running the script again (it trained twice, its second
+    run inside that measure)."""
+    (tmp_path / "train.py").write_text(QUICKSTART)
+    subprocess.run([sys.executable, "train.py"], cwd=tmp_path, check=True, capture_output=True)
+    assert (tmp_path / "ran").read_text() == "ran\n"
+
+
 def test_a_host_where_no_process_may_start_reads_in_its_process(main_module, monkeypatch):
     """Where the host refuses a process its start (a sandbox's: the live site's training contexts), the
     measure of a loading worker's start says none ever starts, and automatic loading reads in the run's
