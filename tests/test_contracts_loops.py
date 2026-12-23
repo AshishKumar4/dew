@@ -30,14 +30,15 @@ NARROW = {"num_layers": 8, "emb_features": 32, "num_heads": 4, "num_kv_heads": 2
 """A decoder whose keys and values its queries' heads share in pairs."""
 
 
-DIRECTIONS = 8
-"""The tangents of its parameters a draw takes a step's forward derivative along: one alone gives a draw one
-error, which few draws leave undecided."""
+WINDOWS = 33
+"""The independent windows a check-1 draw of `_windows` holds. A loop's memory has scalar rates and a step's
+forward derivative is one number, whose errors a window gives once: counted a window a draw, two passes left
+a rate's undecided at 128 draws, and a scalar's test wants 32 examples a draw (`reference_error`)."""
 
 
 def _drawn(model, shape: tuple[int, int] = (2, 12)):
     """A draw of a window's step: `model`'s parameters, their reads moved off their starts, tokens of `shape`,
-    a cotangent of its logits and `DIRECTIONS` tangents of its parameters."""
+    a cotangent of its logits and a tangent of its parameters."""
     from test_loop import VOCAB
     from test_residual_reads import moved_reads
 
@@ -47,19 +48,35 @@ def _drawn(model, shape: tuple[int, int] = (2, 12)):
         rng = np.random.default_rng([19425, seed])
         tokens = jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
         variables = moved_reads(nn.unbox(init(jax.random.key(seed), tokens)), seed)
-        tangents = jax.tree.map(lambda leaf: jnp.asarray(0.1 * rng.normal(size=(DIRECTIONS, *leaf.shape)),
-                                                         leaf.dtype), variables["params"])
-        return variables, tokens, jnp.asarray(0.1 * rng.normal(size=(*shape, VOCAB)), jnp.float32), tangents
+        tangent = jax.tree.map(lambda leaf: jnp.asarray(0.1 * rng.normal(size=leaf.shape), leaf.dtype),
+                               variables["params"])
+        return variables, tokens, jnp.asarray(0.1 * rng.normal(size=(*shape, VOCAB)), jnp.float32), tangent
     return draw
+
+
+def _windows(draw, last):
+    """A check-1 draw of `WINDOWS` windows `draw` draws apart, `last(place)` each one's last operand: the
+    first axis of every leaf is the windows', as `_each` takes them and `assert_as_exact`'s `examples` counts
+    them."""
+    def drawn(seed: int):
+        places = range(WINDOWS * seed, WINDOWS * (seed + 1))
+        return jax.tree.map(lambda *leaves: jnp.stack(leaves),
+                            *((*draw(place), jnp.int32(last(place))) for place in places))
+    return drawn
+
+
+def _each(step):
+    """`step` of each of a draw's windows (`_windows`), one after another."""
+    return lambda *windows: jax.lax.map(lambda window: step(*window), windows)
 
 
 def _step(model, *, scan: str | None = None, forward: bool = False):
     """`model`'s training step at a count of passes given per call, its layers' runs as the run chooses or as
     `scan` names, its loss the logits along a draw's cotangent and a hundredth of its routers' scores'
-    squares: the loss's derivative along each of the draw's tangents, taken forward where `forward`, else read
-    off the gradients; its logits, those scores and every gradient. A site of it traces no terms: the only
-    rows its truth holds at zero are the token table's that no token reads, zero in every arm."""
-    def run(variables, tokens, cotangent, tangents, count):
+    squares: the loss's derivative along the draw's tangent, taken forward where `forward`, else read off the
+    gradients; its logits, those scores and every gradient. A site of it traces no terms: the only rows its
+    truth holds at zero are the token table's that no token reads, zero in every arm."""
+    def run(variables, tokens, cotangent, tangent, count):
         def loss(params):
             logits, sown = model.apply({**variables, "params": params}, tokens, train=True,
                                        mutable=[ROUTER_COLLECTION], loop_passes=count)
@@ -69,10 +86,9 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
 
         with generation.chosen(**({} if scan is None else {"layer_scan": scan})):
             gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
-            along = (jax.lax.map(lambda tangent: jax.jvp(
-                lambda params: loss(params)[0], (variables["params"],), (tangent,))[1], tangents) if forward
-                     else sum(jnp.tensordot(leaf, held, held.ndim) for leaf, held in zip(
-                         jax.tree.leaves(tangents), jax.tree.leaves(gradients), strict=True)))
+            along = (jax.jvp(lambda params: loss(params)[0], (variables["params"],), (tangent,))[1] if forward
+                     else sum(jnp.vdot(leaf, held) for leaf, held in zip(
+                         jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True)))
         return along, logits, scores, gradients
     return run
 
@@ -204,11 +220,9 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
     where two adjacent banks a pass kept them twice."""
     recomputed, kept = _window(remat=True), _window(remat=False)
     draw = _drawn(kept)
-    for passes in (2, 4, 6):
-        assert_as_exact(_step(recomputed, forward=True), dew_path(_step(kept)),
-                        lambda seed, passes=passes: (*draw(seed), jnp.int32(passes)),
-                        f"a window's one history of endpoints at {passes} passes", seeds=8, terms=False,
-                        truth_fn=_step(kept.clone(dtype=jnp.float64)))
+    assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
+                    _windows(draw, lambda place: (2, 4, 6)[place % 3]), "a window's one history of endpoints",
+                    seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
     variables, tokens, *rest = draw(0)
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
     assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
@@ -351,10 +365,6 @@ def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
         np.testing.assert_array_equal(np.asarray(got), np.full((2,), expected))
 
 
-SAVED_PULLBACK_SEEDS = 64
-"""The saved later-pass pullbacks site's seeds at two passes."""
-
-
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
     sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`), stacking no bank of the pass's finished
@@ -368,9 +378,10 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                  remat=REMAT_POLICIES["save_dot_with_context_except_mlp"])
     kept = saved.clone(remat=None)
     draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
-    assert_as_exact(_step(saved, scan="scanned", forward=True), dew_path(_step(kept, scan="plain")),
-                    lambda seed: (*draw(seed), jnp.int32(2)), "saved later-pass pullbacks at two passes",
-                    seeds=SAVED_PULLBACK_SEEDS, terms=False, truth_fn=truth)
+    assert_as_exact(_each(_step(saved, scan="scanned", forward=True)),
+                    dew_path(_each(_step(kept, scan="plain"))), _windows(draw, lambda place: 2),
+                    "saved later-pass pullbacks at two passes", seeds=16, terms=False, truth_fn=_each(truth),
+                    examples=True)
     with jax.enable_x64(new_val=True):
         draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
         theirs = [jax.jit(truth)(*given) for given in draws]
@@ -486,12 +497,11 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     window = tiny(**{**NARROW, "num_layers": 4}, dtype="float32", mixture=Mixture(experts=2, top_k=2),
                   loop=Loop(4, layers=(1, 3), step_norm=False, backprop_steps=2, sampler="exp", rule=rule))
     draw = _drawn(window, (4, 8))
-    for passes in (2, 4):
-        assert_as_exact(_step(window.clone(remat=offloading), scan="scanned"),
-                        dew_path(_step(window.clone(remat=saving), scan="scanned")),
-                        lambda seed, passes=passes: (*draw(seed), jnp.int32(passes)),
-                        f"an unrolled offloading window at {passes} passes", seeds=16,
-                        truth_fn=_step(window.clone(dtype=jnp.float64), scan="scanned"), terms=False)
+    assert_as_exact(_each(_step(window.clone(remat=offloading), scan="scanned")),
+                    dew_path(_each(_step(window.clone(remat=saving), scan="scanned"))),
+                    _windows(draw, lambda place: (2, 4)[place % 2]), "an unrolled offloading window", seeds=8,
+                    truth_fn=_each(_step(window.clone(dtype=jnp.float64), scan="scanned")), terms=False,
+                    examples=True)
 
     dropping = window.clone(attention_dropout_rate=0.2, mixture=None, loop=dataclasses.replace(
         window.loop, steps=3, backprop_steps=None))
@@ -513,12 +523,12 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             return logits, gradients
         return run
 
-    drawn = _drawn(dropping, (4, 8))
     # The truth draws its float32 noise as the arms do and adds it in float64, so it runs as given.
-    assert_as_exact(dropped(dropping.clone(remat=offloading)),
-                    dew_path(dropped(dropping.clone(remat=saving))),
-                    lambda seed: (*drawn(seed), jnp.int32(seed)), "an unrolled offloading count's dropout",
-                    seeds=8, truth_fn=as_given(jax.jit(dropped(dropping.clone(dtype=jnp.float64)))))
+    assert_as_exact(_each(dropped(dropping.clone(remat=offloading))),
+                    dew_path(_each(dropped(dropping.clone(remat=saving)))),
+                    _windows(_drawn(dropping, (4, 8)), lambda place: place),
+                    "an unrolled offloading count's dropout", seeds=8, examples=True,
+                    truth_fn=as_given(jax.jit(_each(dropped(dropping.clone(dtype=jnp.float64))))))
     offloaded = window.clone(remat=offloading)
     assert np.isfinite(np.asarray(_manual_step(offloaded, draw(0), passes=4))).all()
     compiled = _on_a_b300(offloaded, (4, 8))
