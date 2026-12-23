@@ -271,8 +271,9 @@ def test_a_loops_condition_reads_its_state_as_its_body_does():
 
 
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
-    """Walk nested fusions through the output slot read by the caller."""
-    from live_buffers_support import read
+    """Walk nested fusions through the output slot read by the caller, and a buffer XLA's own op made upstream
+    to the named value it moves."""
+    from live_buffers_support import instruction_ids, read
 
     def made(outer: str) -> set[str]:
         module = module_bytes(
@@ -305,15 +306,10 @@ def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     # The outer body's own result is its output's buffer.
     assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
                 "  ROOT m = f32[2]{0} exponential(i)\n") == set()
-
-
-def test_a_buffer_xla_moves_or_lays_out_anew_is_read_as_the_named_value_it_moves():
-    """A copy XLA's layout assignment adds and a fusion transposing it state no op of JAX's: each is read as
-    the value it moves, its op name and checkpoint names (`Assignment.passed_on`), upstream through the copy
-    and the fusion's parameter to the op making it, which a rung's pricing reads to drop or keep (row 19633:
-    a 35B hybrid's peak held 91 buffers of 2.02 GiB that no op named, which no rung was priced to free)."""
-    from live_buffers_support import instruction_ids, read
-
+    # A copy XLA's layout assignment adds and a fusion transposing it state no op of JAX's: each is read as
+    # the value it moves, its op name and checkpoint names, upstream through the copy and the fusion's
+    # parameter (`Assignment.passed_on`; row 19633: a 35B hybrid's peak held 91 buffers of 2.02 GiB that no
+    # op named, which no rung was priced to free).
     module = module_bytes(
         "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->f32[4,8]{1,0}}\n\n"
         "laid {\n  q = f32[8,4]{0,1} parameter(0)\n"
@@ -330,8 +326,8 @@ def test_a_buffer_xla_moves_or_lays_out_anew_is_read_as_the_named_value_it_moves
         buffer = assignment.logical_buffers.add()
         buffer.id, buffer.size, buffer.defined_at.instruction_id = index, 128, ids[name].id
     assigned = read(assignment, module)
-    made = next(op for op in assigned.instructions.values() if op.name == "h")
-    made.frontend_attributes.map[checkpoint_key(0, "hidden")] = ""
+    named = next(op for op in assigned.instructions.values() if op.name == "h")
+    named.frontend_attributes.map[checkpoint_key(0, "hidden")] = ""
     read_as = [assigned.described(index, index) for index in (0, 1)]
     assert [(each["op_name"], each["names"]) for each in read_as if each is not None] == [
         ("jit(f)/jvp(layer)/tanh", ("hidden",))] * 2, read_as
