@@ -584,10 +584,13 @@ passes read the block's input, a value of the step's that a held pass reads stop
 hyper-connections' streams, which loop under residual reads alone, keeping them whole between passes: two
 sub-blocks of three layers, each later pass's span (`spanned.spanned_run`), before a coda of one."""
 
-COUNTS = {"whole stack, gated": (COUNTED_CAP,), "a block, its last two passes trained": (2, COUNTED_CAP),
-          "a block before its coda, gated, its last pass trained": (1,), READS_CUT: (),
-          FIRST_EXIT: (1, 2, COUNTED_CAP), STREAMED: (1, 2, COUNTED_CAP)}
-"""The counts each loop is held to a loop of that many at."""
+COUNTS = {"whole stack, gated": {False: (COUNTED_CAP,)},
+          "a block, its last two passes trained": {False: (2, COUNTED_CAP)},
+          "a block before its coda, gated, its last pass trained": {False: (1,)}, READS_CUT: {False: ()},
+          FIRST_EXIT: {False: (1, 2, COUNTED_CAP), True: (2,)}, STREAMED: {True: (2, COUNTED_CAP)}}
+"""The counts each loop is held to a loop of that many at, its passes recomputed (`Loop.remat`) or not: each
+way a count runs once over the loops, a count of one (every later pass skipped, a first exit scored apart
+skipped with them), one inside the cap (some passes run and some skipped), recomputed too, and the cap."""
 
 
 def _scored(model, *, counted: bool):
@@ -703,7 +706,7 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
     passes run under a scan that differentiates nothing, its window's hand their carry on (`loop_window`,
     rows 16817, 17108), and a recomputed pass's spans run their sub-blocks forward once under the gradient,
     as alone."""
-    for remat in {FIRST_EXIT: (False, True), STREAMED: (True,)}.get(name, (False,)):
+    for remat, counts in COUNTS[name].items():
         capped, counted = _capped(name, remat=remat)
         plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
         tree, *rest = plain(0)
@@ -720,7 +723,7 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
             ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
                             for each in (forward.jaxpr, program))
             assert ran and stepped == ran, (ran, stepped)
-        for count in COUNTS[name]:
+        for count in counts:
             assert_as_exact(counted, dew_path(_looped(name, count)),
                             lambda seed, plain=plain, count=count: (*plain(seed), jnp.int32(count)),
                             f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
