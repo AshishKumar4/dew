@@ -67,6 +67,50 @@ class Migration(NamedTuple):
     (`asks_records`)."""
 
 
+def _paths(tree) -> set[str]:
+    """`tree`'s leaves' paths by their names alone (`keystr`'s simple form): a registered dataclass's
+    fields (a packed bank's, `dew.nn.kernels.formats.NvFp4`) are attributes in a tree and keys in Orbax's
+    metadata of it, the same leaves at the same paths."""
+    return {jax.tree_util.keystr(path, simple=True, separator="/")
+            for path, _ in jax.tree_util.tree_flatten_with_path(tree)[0]}
+
+
+def layered_banks[Tree: Mapping](template: Tree | None, stored) -> tuple[Tree | None, Mapping | None]:
+    """`template`, a stored collection's read, and the template it is read through: its banks' layers
+    (`spread`), each row where its bank lies (`row_sharding`), where it holds banks `stored` (Orbax's metadata
+    of the store) holds on their layers alone, an earlier Dew's frozen model, whose read the caller stacks
+    (`stacked_bank`); else None and `template` as it is (row 19635)."""
+    from dew.inference.banks import row_sharding, spread
+
+    def rows(bank, count: int) -> list[jax.ShapeDtypeStruct]:
+        sharding = getattr(bank, "sharding", None)
+        return [jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype,
+                                     sharding=None if sharding is None else row_sharding(sharding))] * count
+
+    if template is None:
+        return None, None
+    layered, held = spread(template, rows), _paths(stored)
+    if _paths(layered) == _paths(template) or _paths(template) <= held or not _paths(layered) <= held:
+        return None, template
+    return template, layered
+
+
+def stacked_bank(rows: list, bank):
+    """`rows` read on their layers stacked into the bank `bank` describes (`layered_banks`), where it lies:
+    host arrays a host read's, one program's output at the bank's sharding a placed read's."""
+    from dew.nn.kernels.options import owned_program
+
+    sharding = getattr(bank, "sharding", None)
+    if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
+        return np.stack([np.asarray(row) for row in rows])
+    return owned_program(_stacked, out_shardings=sharding)(*rows)
+
+
+def _stacked(*rows: jax.Array) -> jax.Array:
+    """`rows` as one array, the leading axis theirs."""
+    return jnp.stack(rows)
+
+
 WEIGHTS: Path = ("variables", "params")
 """Where a restore's template holds the run's parameters, whose modules every mirror of them follows
 (`_mirrored`)."""

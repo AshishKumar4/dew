@@ -43,7 +43,9 @@ from dew.inference.banks import (
     bank_sharding,
     bank_sites,
     banked,
+    banked_placement,
     entry_tree,
+    holds_banks,
     in_namespace,
     logical,
     narrowed,
@@ -145,6 +147,30 @@ def unscanned(sites) -> str | None:
 
 PLAIN_LOOP = "a host layout streams a scanned stack"
 """How `unscanned`'s refusal begins, which a layout's choice says as a warning (`streaming.said`)."""
+
+
+def frozen_laid(objective, variables, *, host: bool) -> tuple[tuple[tuple[str, ...], Variables, tuple], ...]:
+    """The frozen trees of `variables` a placement lays out as their layers (`frozen_placement`), each its
+    path, the tree and the stacks over it: a CPU-owned (`host`) run's every one (`frozen_trees`), which it
+    banks beside the accelerator; any other run's collections that hold banks (a frozen model's,
+    `held_banks`), which need no stack's view to read."""
+    if host:
+        return tuple(frozen_trees(variables, stack_sites(objective, variables)))
+    return tuple(((name,), tree, ()) for name, tree in variables.items()
+                 if name != "params" and holds_banks(tree))
+
+
+def frozen_placement(frozen, sites, rows, accelerator: Mesh | None):
+    """Where a frozen tree (`frozen_laid`) with the stacks `sites` over it sits, from `rows`, the layout's
+    placement of its layers (`spread`): a CPU-owned run's beside its `accelerator`, a stack's rows in bank
+    memory and a scanned run's shared rows one bank (`resident`); any other run's where the layout placed
+    its layers, each bank where its first layer's would (`banked_placement`). Once placed, the tree holds
+    those banks, whose leading layer axis the layout's rules do not name, and its arrays say where they
+    sit."""
+    leaves = jax.tree.leaves(frozen)
+    if leaves and all(isinstance(leaf, jax.Array) for leaf in leaves):
+        return jax.tree.map(lambda leaf: leaf.sharding, frozen)
+    return banked_placement(frozen, rows) if accelerator is None else resident(rows, sites, accelerator)
 
 
 def resident(placement, sites, accelerator):
@@ -724,6 +750,13 @@ def held_banks(objective, held: Variables | None, placement=None) -> Variables |
 
     return banked_frozen(objective, held, stack, None if placement is None else held_release(held),
                          nested=True)
+
+
+def held_initializer(objective, placement=None):
+    """`objective`'s initializer over its held tree as `held_banks` lays it out: the banks' shapes, which a
+    start draws over, or, where `placement` is given, the banks placed there, which the start's build takes
+    as they are (`dew.training.distributed.placed_start`'s `shared`)."""
+    return objective.initializer_of(held_banks(objective, objective.held_variables(), placement))
 
 
 def host_bank(rows, target: jax.sharding.Sharding) -> jax.Array:

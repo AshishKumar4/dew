@@ -547,11 +547,9 @@ class Trainer(Generic[Loss, Effects]):
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
-        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`),
-        each scanned run of a model it nests that trains nothing one bank (`execution.banked_frozen`'s
-        `nested`): a held one the held tree's bank passed through (`execution.held_banks`), a drawn one
-        stacked here. The state built first, so the layout reads the shapes its draw recorded
-        (`Objective.drawn_shapes`)."""
+        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`), a
+        frozen model's runs banked (`execution.held_banks`'s, a drawn one's stacked here): the state built
+        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
         from dew.training.execution import banked_frozen
 
         state = self.initial_state(initializer, key)
@@ -723,11 +721,11 @@ class Trainer(Generic[Loss, Effects]):
         if state.inner is not None:  # DiLoCo's groups' copies, each on its own devices (`grouped`)
             return grouped(self._shardings, state)
         from dew.inference.banks import shape_rows, spread
+        from dew.training.execution import frozen_laid, frozen_placement
 
-        # Each frozen tree placed as the layout places its layers, a bank where its rows are
-        # (`_frozen_shardings`).
+        # Each frozen tree placed as the layout places its layers, a bank where its rows are.
         params = dict(state.variables)
-        frozen = self._frozen_trees(params)
+        frozen = frozen_laid(self.objective, params, host=self.host_master)
         for path, tree, _ in frozen:
             params = placed_at(params, path, spread(tree, shape_rows))
         handed = None if state.compute is None else state.compute.get(GATHERED_COPY)
@@ -739,9 +737,10 @@ class Trainer(Generic[Loss, Effects]):
         copies, axes = handed_shardings(mesh, handed, placed.variables["params"], self.layout.axis_rules)
         if copies is not None:
             placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
+        beside = self.device_mesh if self.host_master else None
         for path, tree, sites in frozen:
-            placed = dataclasses.replace(placed, variables=placed_at(
-                placed.variables, path, self._frozen_shardings(tree, sites, at_path(placed.variables, path))))
+            placement = frozen_placement(tree, sites, at_path(placed.variables, path), beside)
+            placed = dataclasses.replace(placed, variables=placed_at(placed.variables, path, placement))
         accumulation = state.accumulation
         if accumulation is None:
             return placed
@@ -795,12 +794,13 @@ class Trainer(Generic[Loss, Effects]):
         layout placed it, once every refusal before a placement passed: a float the devices
         cannot hold, a layout that replicates too much and a state over a device's memory."""
         from dew.inference.banks import row_sharding, shape_rows, spread
+        from dew.training.execution import frozen_laid
 
         refuse_wide_floats(state, self.device_mesh)
         shardings = self.shardings(state)
         variables, placement = state.variables, shardings.variables
         # The frozen banks, read as the layers the layout placed.
-        for path, tree, _ in self._frozen_trees(variables):
+        for path, tree, _ in frozen_laid(self.objective, variables, host=self.host_master):
             variables = placed_at(variables, path, spread(tree, shape_rows))
             placed = at_path(placement, path)
             assert isinstance(placed, Mapping), path
@@ -892,11 +892,9 @@ class Trainer(Generic[Loss, Effects]):
         resolved once (the shapes and the values one input through one overridable method, the objective
         asked once for what it holds); the state's shapes; the checkpoint a run resumes from as `resume` says
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
-        from dew.training.execution import held_banks
+        from dew.training.execution import held_initializer
 
-        # The held tree's frozen models' runs drawn as the banks the start places (`_placing`), their shapes.
-        objective, key = self.objective, self.key
-        initializer = objective.initializer_of(held_banks(objective, objective.held_variables()))
+        initializer, key = held_initializer(self.objective), self.key
         self._handed_ahead()
         if self.host_master:
             from dew.distributed.host import transfer
@@ -954,15 +952,11 @@ class Trainer(Generic[Loss, Effects]):
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
-            from dew.training.execution import held_banks, placed_host
+            from dew.training.execution import held_initializer, placed_host
 
-            # The banks the start drew over, made on the host a bank at a time and placed where the state
-            # keeps them: its build takes them as they are (`placed_start`'s `shared`).
-            objective = self.objective
-            initializer = objective.initializer_of(held_banks(objective, objective.held_variables(),
-                                                              shardings.variables))
+            initializer = held_initializer(self.objective, shardings.variables)
             if self.host_master:
-                fresh = placed_host(objective, lambda: self._staged_start(initializer, key),
+                fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
                 fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh)
@@ -1011,35 +1005,6 @@ class Trainer(Generic[Loss, Effects]):
             _log.warning("this run's checkpoints resume, but no loader can rebuild their model "
                          "(TextGeneration.from_run, dew.pipeline) until it is fixed: %s", reason)
         return artifact
-
-    def _frozen_trees(self, variables) -> tuple[tuple[tuple[str, ...], Variables, tuple], ...]:
-        """The frozen trees of `variables` a placement lays out as their layers (`_frozen_shardings`), each
-        its path, the tree and the stacks over it: a CPU-owned run's every one (`execution.frozen_trees`),
-        which it banks beside the accelerator; any other run's collections that hold banks (a frozen
-        model's, `execution.held_banks`), which need no stack's view to read."""
-        if self.host_master:
-            from dew.training.execution import frozen_trees, stack_sites
-            return tuple(frozen_trees(variables, stack_sites(self.objective, variables)))
-        from dew.inference.banks import holds_banks
-        return tuple(((name,), tree, ()) for name, tree in variables.items()
-                     if name != "params" and holds_banks(tree))
-
-    def _frozen_shardings(self, frozen, sites, rows):
-        """Return where a frozen tree of the variables (`execution.frozen_trees`), with the stacks `sites`
-        over it, sits, from `rows`, the layout's placement of its layers (`spread`).
-
-        A CPU-owned run's stack's rows go to bank memory, a scanned run's shared rows as one bank
-        (`resident`); any other run's tree lies where the layout placed its layers, each bank it holds where
-        its first layer's would (`banked_placement`). Once placed, the tree holds those banks, whose
-        leading layer axis the layout's rules do not name, and its arrays say where they sit."""
-        leaves = jax.tree.leaves(frozen)
-        if leaves and all(isinstance(leaf, jax.Array) for leaf in leaves):
-            return jax.tree.map(lambda leaf: leaf.sharding, frozen)
-        if self.host_master:
-            from dew.training.execution import resident
-            return resident(rows, sites, self.device_mesh)
-        from dew.inference.banks import banked_placement
-        return banked_placement(frozen, rows)
 
     # ------------------------------------------------------------------ The step
     # ------------------------------------------------------------------

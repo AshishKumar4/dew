@@ -97,7 +97,17 @@ from dew.checkpoints._handlers import (
 )
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
-from dew.checkpoints._legacy import Migration, asked, asked_fields, migrated, migrated_fields, migration
+from dew.checkpoints._legacy import (
+    Migration,
+    _paths,
+    asked,
+    asked_fields,
+    layered_banks,
+    migrated,
+    migrated_fields,
+    migration,
+    stacked_bank,
+)
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -447,49 +457,6 @@ def _keys(snapshot: _StepFacts) -> Mapping[str, str]:
     """The implementation of each key a step holds, by its dtype's name (`key_record`); none for a
     step an earlier Dew wrote."""
     return (snapshot.custom_metadata or {}).get("keys") or {}
-
-
-def _paths(tree) -> set[str]:
-    """`tree`'s leaves' paths by their names alone (`keystr`'s simple form): a registered dataclass's
-    fields (a packed bank's, `dew.nn.kernels.formats.NvFp4`) are attributes in a tree and keys in Orbax's
-    metadata of it, the same leaves at the same paths."""
-    return {jax.tree_util.keystr(path, simple=True, separator="/")
-            for path, _ in jax.tree_util.tree_flatten_with_path(tree)[0]}
-
-
-def _frozen_collections(variables: Mapping) -> dict[str, Mapping]:
-    """The collections of `variables` no optimizer moves, which a run may hold banked (a CPU-owned run's
-    frozen collection, a frozen model's tree, `dew.training.execution.banked_frozen`), by name."""
-    return {name: tree for name, tree in variables.items() if name != "params" and isinstance(tree, Mapping)}
-
-
-def _on_layers[Tree](template: Tree | None, stored) -> tuple[Tree | None, Tree | dict | None]:
-    """`template`, a stored collection's read, and the template it is read through: its banks' layers
-    (`spread`), each row where its bank lies (`row_sharding`), where it holds banks `stored` (Orbax's metadata
-    of the store) holds on their layers alone, an earlier Dew's frozen model, which the read stacks
-    (`stacked_like`); else None and `template` as it is."""
-    from dew.inference.banks import row_sharding, spread
-
-    def rows(bank, count: int) -> list[jax.ShapeDtypeStruct]:
-        sharding = getattr(bank, "sharding", None)
-        return [jax.ShapeDtypeStruct(bank.shape[1:], bank.dtype,
-                                     sharding=None if sharding is None else row_sharding(sharding))] * count
-
-    if template is None:
-        return None, None
-    layered, held = spread(template, rows), _paths(stored)
-    if _paths(layered) == _paths(template) or _paths(template) <= held or not _paths(layered) <= held:
-        return None, template
-    return template, layered
-
-
-def _stacked_bank(rows: list, bank):
-    """`rows` read on their layers stacked into the bank `bank` describes (`_on_layers`), where it lies: host
-    arrays a host read's, one program's output at the bank's sharding a placed read's."""
-    sharding = getattr(bank, "sharding", None)
-    if sharding is None or not all(isinstance(row, jax.Array) for row in rows):
-        return np.stack([np.asarray(row) for row in rows])
-    return jax.jit(lambda *each: jnp.stack(each), out_shardings=sharding)(*rows)
 
 
 def _refuse_lacking(lacking: set[str], where: str, unread: Set[str] = frozenset()) -> None:
@@ -1744,10 +1711,8 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
-                # A frozen model's runs this run holds banked (`dew.training.execution.held_banks`) that an
-                # earlier Dew stored on their layers: read on their layers, each row where its bank lies,
-                # and stacked into the banks (`_stacked_bank`).
-                banks, template = _on_layers(template, stored)
+                # A frozen model's runs this run holds banked that an earlier Dew stored on their layers.
+                banks, template = layered_banks(template, stored)
                 # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
                 # clock's of a row a knot), asked as the store holds it and handed back as the template holds
                 # it (rows 17203, 17181).
@@ -1787,7 +1752,7 @@ class Checkpoints:
                                         templates.get(name) if banks is None else template)
                 if banks is not None:
                     from dew.inference.banks import stacked_like
-                    values[name] = stacked_like(banks, values[name], _stacked_bank)
+                    values[name] = stacked_like(banks, values[name], stacked_bank)
         return values
 
     def profile_steps(self) -> list[int]:
@@ -2037,9 +2002,8 @@ class Checkpoints:
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
         placement = self._read_placement(step, template, device_mesh, chosen_layout)
-        # A run stores its frozen trees banked (a CPU-owned run's frozen collection, every run's frozen
-        # models, `dew.training.execution.banked_frozen`): each bank reads onto its first layer's placement.
-        frozen = _frozen_collections(template["variables"])
+        # Each frozen tree's banks (`dew.training.execution.banked_frozen`) read onto their first layer's.
+        frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
         placement["variables"] = {**placement["variables"], **{
             name: banked_placement(tree, placement["variables"][name]) for name, tree in frozen.items()}}
         params = self.materialized(template, placement, step=step, param_dtype=param_dtype,
@@ -2058,7 +2022,7 @@ class Checkpoints:
         the step restores onto (`variables`) and a host read of it is placed by (`placement`)."""
         from dew.inference.banks import banked_placement, narrowed, row_sharding, shape_rows, spread
 
-        frozen = _frozen_collections(template["variables"])
+        frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
         rows = {**template, "variables": {**template["variables"], **{
             name: spread(tree, shape_rows) for name, tree in frozen.items()}}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
