@@ -1209,8 +1209,9 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
     """`rime.recurrence_chunk_bwd_dq_dh` then `rime.recurrence_chunk_bwd_wy_key` (their decompositions, in
     float64) give the chunked recurrence's gradients (`_chunked_wy_forward`, differentiated by JAX a token at
     a time): the corrected values' `dV_new`, the queries' and keys', the WY rows' `dW` under the delta rule
-    and the cumulative log decay's `dG`, each within float64's rounding of the oracle's (their earlier
-    decompositions passed the output's cotangent as `dV_new`, left the carry undecayed and `dG` zero)."""
+    and the cumulative log decay's `dG`, each within float64's rounding of the oracle's, the second taking
+    `dV_new` under the delta rule alone, as Rime's kernel does (their earlier decompositions passed the
+    output's cotangent as `dV_new`, left the carry undecayed and `dG` zero)."""
     rng = np.random.default_rng(19610)
     bh, chunk, nchunks, dk, dv = 2, 4, 3, 5, 6
     seq = chunk * nchunks
@@ -1230,10 +1231,43 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, *weighed, *decayed, decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
         found = composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, exits, dh_chunks, dv_new, *decayed, decay=decay, delta_rule=delta_rule,
-            requested_chunk_size=chunk)
+            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed, decay=decay,
+            delta_rule=delta_rule, requested_chunk_size=chunk)
     pairs = [(dv_new, wanted[2], "dV_new"), (found[0], wanted[0], "dQ"), (found[1], wanted[1], "dK"),
              *([(found[2], wanted[3], "dW")] if delta_rule else []),
              *([(found[-1], wanted[4], "dG")] if decay != "none" else [])]
     for got, want, label in pairs:
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=64)
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
+@pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
+def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay, delta_rule):
+    """The chunked backward composites' operands as Dew hands them over (bf16 queries, keys and values,
+    fp32 decays and states, `dV_new` under the delta rule alone), lowered for an sm103 at Rime's chunk of
+    64: each compiles to Rime's native kernel, the reverse carry's handing the second its adjoints."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    bh, seq, chunk, width = 2, 128, 64, 64
+    vectors = [jax.ShapeDtypeStruct((bh, seq, width), jnp.bfloat16) for _ in range(5)]
+    decays = ([] if decay == "none" else
+              [jax.ShapeDtypeStruct((bh, seq, *((width,) if decay == "per_key_dim" else ())), jnp.float32)])
+    exits = jax.ShapeDtypeStruct((bh, seq // chunk, width, width), jnp.float32)
+
+    def backward(q, k, dout, w, v_new, exits, *decayed):
+        dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
+            q, k, dout, *((w,) if delta_rule else ()), *decayed, decay=decay, delta_rule=delta_rule,
+            requested_chunk_size=chunk)
+        return composites.recurrence_chunk_bwd_wy_key(
+            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed,
+            decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
+
+    lowered = lowered_for(backward, (*vectors, exits, *decays), "sm103")
+    names = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    assert names == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert len(native) == 2 and all(each.spills == 0 for each in native), native
