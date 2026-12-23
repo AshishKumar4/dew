@@ -44,12 +44,16 @@ from dew.mesh import (
     spec_axes,
     vocabulary_held,
 )
+from dew.nn.expert_routes import exchange_axes
 from dew.nn.host_memory import looked_up
 from dew.nn.sharding import (
     boxed,
     boxed_axes,
+    boxed_dispatches,
     current_boxes,
+    current_dispatches,
     declared_axes,
+    declared_dispatch,
     parameter_path,
     ruled_boxes,
     spec_partitions,
@@ -852,23 +856,30 @@ class Layout:
         held: list[tuple[str, frozenset[int], int]] = []
         flat = jax.tree_util.tree_flatten_with_path(state)[0]
         # The axes of `mesh` that split some variable, a mixture's experts' own split on their dimension
-        # apart: each device holds its experts whole, which no step gathers (`dew.nn.moe`).
+        # apart where its dispatch exchanges their rows over it (`expert_routes.exchange_axes`, its stated
+        # dispatch read as `declared_dispatch` reads it): each device holds its experts whole, which no step
+        # gathers (`dew.nn.moe`); a bank its mixture dispatches globally is gathered over them (row 19577).
         split: set[str] = set()
         # A variable's declared axes alone (`_within_variables`), read once for the experts' banks, the axes
         # no rule names (`_unbound`) and the parameters placed by shape (`_by_shape`): a leaf outside the
         # variables mirrors a parameter's path with dimensions no declaration names (a DiLoCo outer copy, a
         # loop's gathered layers). None where its module declares none.
-        with boxed({**current_boxes(), **boxed_axes(state)}):
+        dispatches = {**current_dispatches(), **boxed_dispatches(state)}
+        with boxed({**current_boxes(), **boxed_axes(state)}, dispatches):
             stated = [self._axes(path, leaf.ndim) if _within_variables(path) is not None else None
                       for path, leaf in flat]
-        banks = {index: axes.index(EXPERTS) for index, axes in enumerate(stated) if axes and EXPERTS in axes}
+            banks = {index: (axes.index(EXPERTS), declared_dispatch(path))
+                     for index, ((path, _), axes) in enumerate(zip(flat, stated, strict=True))
+                     if axes and EXPERTS in axes}
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
                 entries = spec_partitions(sharding.spec, leaf.ndim)
-                apart = mesh_axes(entries[banks[index]]) if index in banks else ()
-                split |= {axis for axis in spec_axes(sharding.spec)
-                          if not (axis == EXPERT_AXIS and axis in apart)}
+                apart: set[str] = set()
+                if index in banks:
+                    bank, dispatch = banks[index]
+                    apart = set(exchange_axes(dispatch, leaf.shape[bank], mesh_axes(entries[bank]), mesh))
+                split |= {axis for axis in spec_axes(sharding.spec) if axis not in apart}
             # A sharding that names no memory places in its devices' default, their own.
             kind = sharding.memory_kind or "device"
             shard = sharding.shard_shape(leaf.shape)

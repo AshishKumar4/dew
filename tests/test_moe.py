@@ -560,7 +560,7 @@ def _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts: int, 
             formats.MxFp8Bank(P(None, None, None, None, reduced={"expert"}),
                               P(None, None, None, None, reduced={"expert"})), P())
         read_fn = jax.shard_map(
-            lambda p: expert_parameters._read_parameter(p, red_spec, jnp.bfloat16, experts // 2),
+            lambda p: expert_parameters._read_parameter(p, red_spec, jnp.bfloat16, experts // 2, ("expert",)),
             mesh=ep_mesh, in_specs=(expert_parameters.Layered(formats.MxFp8Bank(P(), P()), P()),),
             out_specs=formats.MxFp8Bank(P("expert"), P("expert")), check_vma=False)
         read_mx = read_fn(layered_mx)

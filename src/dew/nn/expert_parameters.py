@@ -14,7 +14,7 @@ from flax.typing import Dtype
 from jax.sharding import PartitionSpec as P
 
 from dew.batch import leaves_by_path
-from dew.mesh import EXPERT_AXIS, LogicalAxes, kept_axes, logical_spec, spec_axes
+from dew.mesh import LogicalAxes, kept_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 from dew.nn.copies import compute_read
 
 from .kernels import formats, projections
@@ -168,55 +168,83 @@ def over_experts(axes: LogicalAxes) -> bool:
     return axes[:1] == ('exp',)
 
 
-def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | None):
+def banks_placed_over(parameters, parameter_axes: Sequence[LogicalAxes], axes: tuple[str, ...],
+                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> tuple[str, ...]:
+    """The leading part of `axes` (the rules' split of a dispatch's experts, `expert_routes.expert_axes`)
+    every expert's own parameter (`over_experts`) holds its experts over as placed on `mesh`
+    (`_parameter_specs`: as its type places it over Explicit axes, else as the rule table places its whole
+    shape, a bank too small to split kept whole), split over it or held whole with its sum still to take
+    (`own_split`): the axes an exchange of their rows runs over, none where the layout keeps a bank whole."""
+    explicit = bool(axes) and set(axes) <= set(mesh.explicit_axes)
+    _, experts = _parameter_specs(parameters, parameter_axes, set(mesh.axis_names), explicit=explicit)
+    held = len(axes)
+    while held and any(own_split(entry, axes[:held]) is None for entry in experts):
+        held -= 1
+    return axes[:held]
+
+
+def own_split(spec: P, axes: tuple[str, ...]) -> tuple[str, ...] | None:
+    """The leading part of an exchange's `axes` that an expert's own parameter (`over_experts`), placed by
+    `spec` on a device of the exchange's map (a stack's past its layers' dimension), splits its experts over,
+    the rest of them held whole with its sum over them still to take (a gathered loop's copy,
+    `sharding.gathered_over`): its shard holds this device's experts among those it holds, at its linear
+    index over the rest (`_read_parameter`). None where it places its experts otherwise, which holds no
+    device's own experts as a run (`dew.nn.moe`'s exchange refuses it)."""
+    split = mesh_axes(spec_partitions(spec, 1)[0])
+    whole = axes[len(split):]
+    return split if split == axes[:len(split)] and set(whole) <= set(spec.reduced) else None
+
+
+def _read_parameter(parameter, spec, dtype: Dtype | None, own_experts: int | None, axes: tuple[str, ...]):
     """A parameter leaf of an expert dispatch as its projections read it on a device of its map, its spec
     there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
-    splits, a bank's in its readers' `dtype` (`sharding.narrowly`), whose transpose reduces and scatters the
-    master gradient before any rounding. Packed `Layered(NvFp4 | MxFp8Bank)` planes preserve their own
-    storage dtypes when gathered. An exchange's (`own_experts`, the experts each device holds) at
-    this device's experts, which the expert axis gathers none of: a copy held whole over that axis, its sum
-    over it still to take, read at them; None for a parameter of no expert's own (`over_experts`)."""
+    splits, a floating bank of 16 bits or more in its readers' `dtype` (`sharding.narrowly`), whose transpose
+    reduces and scatters the master gradient before any rounding, a packed bank's planes (`Layered(NvFp4 |
+    MxFp8Bank)`) each in its own storage dtype. An exchange's over its `axes` (`own_experts`, the experts each
+    device holds) at this device's experts, which the exchange's axes gather none of: its shard where it
+    splits them over every axis, else, held whole over the axes past those it splits (`own_split`), its sum
+    over them still to take, read at them; None for a parameter of no expert's own (`over_experts`)."""
     if _layered(parameter) and isinstance(parameter.stack, (formats.NvFp4, formats.MxFp8Bank)):
-        planes, treedef = jax.tree.flatten(parameter.stack)
-        plane_specs = jax.tree.leaves(spec.stack)
-        needs_work = False
-        resolved_specs = []
-        for p_spec in plane_specs:
-            dropped = p_spec.update(partitions=p_spec.partitions[1:])
-            p_own = own_experts if own_experts is not None and EXPERT_AXIS in dropped.reduced else None
-            if own_experts is not None:
-                dropped = kept_axes(dropped, lambda axis: axis != EXPERT_AXIS)
-            if spec_axes(dropped) or p_own is not None:
-                needs_work = True
-            resolved_specs.append((dropped, p_own))
-        if not needs_work:
+        planes, rebuilt = jax.tree.flatten(parameter.stack)
+        read = [_own_read(plane_spec.update(partitions=plane_spec.partitions[1:]), own_experts, axes)
+                for plane_spec in jax.tree.leaves(spec.stack)]
+        if not any(spec_axes(plane_spec) or held is not None for plane_spec, held in read):
             return parameter
-        gathered_planes = []
-        for plane, (p_spec, p_own) in zip(planes, resolved_specs, strict=True):
-            sliced = jax.lax.dynamic_index_in_dim(plane, parameter.layer, keepdims=False)
-            if p_own is not None:
-                sliced = jax.lax.dynamic_slice_in_dim(
-                    sliced, jax.lax.axis_index(EXPERT_AXIS) * p_own, p_own,
-                )
-            if spec_axes(p_spec):
-                sliced = gathered_whole(sliced, p_spec, None)
-            gathered_planes.append(sliced)
-        return jax.tree.unflatten(treedef, gathered_planes)
+        return jax.tree.unflatten(rebuilt, [
+            _gathered(jax.lax.dynamic_index_in_dim(plane, parameter.layer, keepdims=False), plane_spec, held,
+                      None) for plane, (plane_spec, held) in zip(planes, read, strict=True)])
     if _layered(parameter):
         spec = spec.stack.update(partitions=spec.stack.partitions[1:])
-    # A copy held whole over the expert axis read at this device's experts, as many as `own`.
-    own = own_experts if own_experts is not None and EXPERT_AXIS in spec.reduced else None
-    if own_experts is not None:
-        spec = kept_axes(spec, lambda axis: axis != EXPERT_AXIS)
-    if not spec_axes(spec) and own is None:
+    spec, held = _own_read(spec, own_experts, axes)
+    if not spec_axes(spec) and held is None:
         return parameter
     if _layered(parameter):
         parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
-    if own is not None:
-        parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
     narrow = (dtype if (isinstance(parameter, jax.Array) and jnp.issubdtype(parameter.dtype, jnp.floating)
                         and parameter.dtype.itemsize >= 2) else None)
-    return gathered_whole(parameter, spec, narrow)
+    return _gathered(parameter, spec, held, narrow)
+
+
+def _own_read(spec: P, own_experts: int | None, axes: tuple[str, ...]
+              ) -> tuple[P, tuple[jax.Array, int] | None]:
+    """`spec` past an exchange's `axes`, which gather none of this device's experts, and where its copy is
+    held whole over the axes past those it splits (`own_split`) this device's experts among its shard's, their
+    first and their count; `spec` and None for a parameter of no expert's own (`own_experts` None)."""
+    if own_experts is None:
+        return spec, None
+    split = own_split(spec, axes)
+    assert split is not None, "`dew.nn.moe`'s exchange refuses a placement of no device's own experts"
+    whole = axes[len(split):]
+    return (kept_axes(spec, lambda axis: axis not in axes),
+            (jax.lax.axis_index(whole) * own_experts, own_experts) if whole else None)
+
+
+def _gathered(parameter: jax.Array, spec: P, held: tuple[jax.Array, int] | None, dtype: Dtype | None):
+    """`parameter` read at this device's experts where `held` names them (`_own_read`), gathered whole along
+    each axis `spec` splits, in `dtype` where given (`sharding.gathered_whole`)."""
+    if held is not None:
+        parameter = jax.lax.dynamic_slice_in_dim(parameter, *held)
+    return gathered_whole(parameter, spec, dtype)
 
 
 def _read_wide[Parameters](parameters: Parameters) -> tuple[list, list, Callable[[list, list], Parameters]]:
