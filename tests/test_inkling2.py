@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import allocated_cache, attending, steps_from
+from model_support import allocated_cache, attending, float64_twin, steps_from
 from reference_error import assert_as_exact, declared_seeds, dew_path, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
@@ -217,7 +217,7 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
 
     directory = FIXTURES / 'inkling2-tiny-nvfp4'
     if spellings != ('model.llm.',):
-        directory = _nvfp4_release(tmp_path, {
+        directory = _nvfp4_release(tmp_path / 'release', {
             spelled: tensor for name, tensor in load_shards(directory).items()
             for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
                             if name.startswith('model.llm.') else [name])})
@@ -253,7 +253,7 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
                     'k_outer_scale_denominator': np.ones((8,), np.float32)}
     with pytest.raises(ValueError):
         _inkling2_as_nvfp4(wrong_blocks, 'k')
-    wide = dense.model.clone(dtype=jnp.float64)
+    wide = float64_twin(dense.model)
     widened_variables = widened(dense.variables)
 
     def tokens(seed):
@@ -265,9 +265,9 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
                     truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
 
 
-def _nvfp4_release(tmp_path, tensors):
+def _nvfp4_release(directory: Path, tensors):
     """inkling2-tiny-nvfp4's decoder as `tensors` hold it beside inkling2-vision-tiny's tower (the same
-    decoder's), one release, saved in `tmp_path`: a media wrapper, whose decoder its load reads spelled
+    decoder's), one release, saved at `directory`: a media wrapper, whose decoder its load reads spelled
     `model.llm.*` or `llm.*`."""
     from safetensors.numpy import save_file
 
@@ -278,7 +278,6 @@ def _nvfp4_release(tmp_path, tensors):
     config = {**json.loads((vision / 'config.json').read_text()),
               'quantization_config': quantization['quantization_config']}
     tower = {name: tensor for name, tensor in load_shards(vision).items() if name.startswith('model.visual.')}
-    directory = tmp_path / 'inkling2-vision-tiny-nvfp4'
     directory.mkdir()
     (directory / 'config.json').write_text(json.dumps(config))
     save_file({name: np.asarray(tensor) for name, tensor in {**tensors, **tower}.items()},
@@ -308,13 +307,15 @@ def test_a_packed_banks_dense_spelling_is_checked_against_its_values(tmp_path, a
     dense = np.array(codecs.inkling2_experts().decode(tensors, bank), np.float32)
     if not agrees:
         dense.flat[0] += 1.0
-    directory = _nvfp4_release(tmp_path, {**tensors, 'llm.' + bank.removeprefix('model.llm.'): dense})
+    alias = 'llm.' + bank.removeprefix('model.llm.')
+    directory = _nvfp4_release(tmp_path / 'aliased', {**tensors, alias: dense})
     if not agrees:
         with pytest.raises(ValueError):
             Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
         return
     packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
-    reference = Pretrained.load(FIXTURES / 'inkling2-tiny-nvfp4', dtype='bfloat16', packed_weights=True)
+    reference = Pretrained.load(_nvfp4_release(tmp_path / 'alone', tensors), dtype='bfloat16',
+                                packed_weights=True)
     assert (jax.tree.structure(dict(packed.variables[QUANTIZATION]))
             == jax.tree.structure(dict(reference.variables[QUANTIZATION])))
 
