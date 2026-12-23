@@ -606,7 +606,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),
                                              env_options_overrides=overrides, backend=backend)
         try:
-            with compiling._COMPILE_SLOTS.held(background=False):
+            with compiling._COMPILE_SLOTS.held():
                 executable = compiler.backend_compile_and_load(
                     backend, modules[name], xla_client.DeviceList((device,)), built, [])
         except jax.errors.JaxRuntimeError as error:

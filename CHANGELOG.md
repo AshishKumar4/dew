@@ -31,6 +31,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   where they ran every slot: a new request takes its group's lowest free slot, and once half the rows have
   ended the last ones move down. Each narrower step compiles behind the steps that come to it, as a shorter
   reach does.
+- `Server.prepare` compiles its steps at once, as many as the host's cores compile well, where it compiled
+  them in turn. A server that was not prepared, but a repeatable one, compiles together every step its first
+  prompts run before their first token. A compile a step waits on, one begun behind the steps with it, waits
+  for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
+  steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
+  three.
 - A prompt whose admitting step is not compiled yet waits in its slot while that step compiles behind, and the
   rows beside it draw on. They waited out the compile.
 - `Server.draft_price` times the server's own steps, and asks for an idle server. It read XLA's cost analysis,

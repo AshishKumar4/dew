@@ -98,20 +98,13 @@ from dew.nn.protocols import (
     TokenModel,
     cache_ceiling,
     logits_width,
+    prediction_depths,
     refuse_prefix,
 )
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
 from dew.sampling.solvers import Solver
-from dew.sampling.text import (
-    Generation,
-    Sampling,
-    decoded_rows,
-    generate,
-    prediction_depths,
-    refuse_redrawn,
-    row_texts,
-)
+from dew.sampling.text import Generation, Sampling, decoded_rows, generate, refuse_redrawn, row_texts
 from dew.telemetry.profile import region
 
 if TYPE_CHECKING:

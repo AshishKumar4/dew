@@ -415,14 +415,17 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     """Run `compiling`, a server's compile of programs its steps do not wait for, on a thread `name`d so, in
     the caller's context, its trace-affecting states and logical axes among it
     (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
-    (`context`), so a program it compiles behind is the one a step traces. As on the foreground path the
-    work owns its compilation batch, so it can measure it and try smaller shapes before returning. Over
-    several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps agree
-    beside it; every process starts a stream's work alike, and work that fails on one fails on each
+    (`context`), so a program it compiles behind is the one a step traces; its compiles take their slots
+    after any a step waits on, until one waits on their outcome (`compiling.Behind`). As on the foreground
+    path the work owns its compilation batch, so it can measure it and try smaller shapes before returning.
+    Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
+    agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
     (`stop_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
     and the future its outcome settles."""
-    settled_by: Future[T] = Future()
+    from dew.nn.kernels.templates.compiling import Behind, behind
+
+    settled_by: Future[T] = Behind()
     carried, enter = contextvars.copy_context(), _cache.carried()
 
     def said() -> None:
@@ -430,7 +433,8 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with enter(), context(), contextlib.nullcontext() if stream is None else agreeing_apart(stream):
+            with (enter(), context(), behind(settled_by),
+                  contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
                 outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)

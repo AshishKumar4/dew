@@ -83,12 +83,12 @@ from dew.nn.protocols import (
     Lacks,
     Layered,
     Looped,
-    Predicting,
     ProjectionGroup,
     Selective,
     Serving,
     VisitDrafting,
     logits_width,
+    prediction_depths,
     refuse_prefix,
 )
 from dew.nn.scatter import gather_positions
@@ -646,11 +646,6 @@ def _seeded_depths(ops: DecodeOps, state: DecoderState, states: jax.Array,
         jnp.arange(width)[None, :] < lengths[:, None], coordinates, jnp.maximum(lengths - 1, 0),
         prior_tokens=before if continued is None else continued.ran)
     return dataclasses.replace(state, drafts=carried[1:])
-
-
-def prediction_depths(model: nn.Module) -> int:
-    """How many multi-token prediction depths the model declares; none unless it is `Predicting`."""
-    return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
 
 
 class CountField(TypedDict, total=False):

@@ -342,15 +342,22 @@ class Server:
         named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
                  for prompt in prompts]
         rows = [self._prepared(prompt, 0, 0, 0) for prompt in named]
-        # Each prompt's pieces as serving would cut them in the room the devices have now, beside rows that
-        # draw and beside none, whose step runs them alone.
-        sizes: dict[AdmittedSize, set[Held]] = {}
-        for alone in {False, self.sizes.iterates}:
-            for size, held in self.sizes.admitted(
-                    [(row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
-                                        fitted=True, alone=alone))
-                     for row in rows], self.admission).items():
-                sizes.setdefault(size, set()).update(held)
+
+        def admitted(fitted: bool) -> dict[AdmittedSize, set[Held]]:
+            """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
+            devices have now, beside rows that draw and beside none, whose step runs them alone."""
+            sizes: dict[AdmittedSize, set[Held]] = {}
+            for alone in {False, self.sizes.iterates}:
+                for size, held in self.sizes.admitted(
+                        [(row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
+                                            fitted=fitted, alone=alone))
+                         for row in rows], self.admission).items():
+                    sizes.setdefault(size, set()).update(held)
+            return sizes
+
+        # What the room is judged by compiles at once, before each is judged in turn.
+        self.programs.judged(admitted(fitted=False))
+        sizes = admitted(fitted=True)
         # As many rows as a step has room for, worked up to from one as a step does.
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
@@ -1028,21 +1035,37 @@ class Server:
             # A later booking of one entry replaces an earlier.
             self._captures = [*without(self._captures, entry), (slot, entry)]
 
-    def _ends(self, row: Row) -> Callable[..., int]:
-        """Where the seated `row`'s next piece ends (`piece_end`), by the `cut` it is called for."""
-        length, start = len(row.prompt), row.prefilled
-        return functools.partial(piece_end, length, start, chunk=self.rows.chunk,
-                                 spans=group_spans(row.groups), kept=row.snapshots,
-                                 least=self.rows.least(row.ran < start) if self._splits else length)
+    def _ends(self, row: Row, start: int, spans: Sequence[tuple[int, int]]) -> Callable[..., int]:
+        """Where the seated `row`'s piece from its token `start` ends (`piece_end`), its prompt's groups lying
+        over `spans` (`group_spans`), by the `cut` it is called for."""
+        length = len(row.prompt)
+        # Its slot holds its drafter's states before every piece but one straight after pages it shares.
+        after_pages = row.ran < start == row.prefilled
+        return functools.partial(piece_end, length, start, chunk=self.rows.chunk, spans=spans,
+                                 kept=row.snapshots,
+                                 least=self.rows.least(after_pages) if self._splits else length)
 
     def _next_piece(self, row: Row) -> NextPiece:
         """The seated `row`'s next prompt piece, ending where `piece_end` says: at most the server's `chunk`
         and what its devices have room for as this step is sized (`Row.cut`), with the end of the shortest it
         could be."""
-        ends = self._ends(row)
+        return self._piece_from(row, row.prefilled, group_spans(row.groups))
+
+    def _piece_from(self, row: Row, start: int, spans: Sequence[tuple[int, int]]) -> NextPiece:
+        """The piece of the seated `row`'s prompt a step prefills from its token `start` on
+        (`_next_piece`, `_ends`)."""
+        ends = self._ends(row, start, spans)
         end = ends(cut=row.cut)
-        return NextPiece(row.prefilled, end, ends(cut=1), row.cut or self.rows.chunk or 0,
+        return NextPiece(start, end, ends(cut=1), row.cut or self.rows.chunk or 0,
                          end == len(row.prompt), tuple(sorted(row.groups)), row.seat)
+
+    def _pieces_left(self, row: Row) -> list[NextPiece]:
+        """Every piece the seated `row`'s prompt has left, the next first."""
+        spans = group_spans(row.groups)
+        pieces = [self._piece_from(row, row.prefilled, spans)]
+        while not pieces[-1].final:
+            pieces.append(self._piece_from(row, pieces[-1].end, spans))
+        return pieces
 
     def step(self) -> None:
         """Advance the running rows, seat new ones and resolve finished requests. One thread owns
@@ -1190,17 +1213,10 @@ class Server:
 
     def _stopped(self, slots: list[int]) -> None:
         """The device's `slots`, every process's retired rows' (`_retired`), drawing nothing more from the
-        next call on (`Slots.active`), none of their tokens unfed (`DecoderState.pending`, a free slot's): a
-        call after writes none of the pages their rows gave back, which a request seated after them reads."""
-        carried = self._carried
-        held = np.zeros(carried.active.shape, bool)
-        held[slots] = True
-        # Every process made the same, which `jax.device_put` onto a pool's mesh would exchange to check.
-        stopped = jax.make_array_from_callback(held.shape, carried.active.sharding, lambda part: held[part])
-        decoder = carried.decoder
-        if decoder.pending is not None:
-            decoder = dataclasses.replace(decoder, pending=jnp.where(stopped, -1, decoder.pending))
-        self._carried = dataclasses.replace(carried, decoder=decoder, active=carried.active & ~stopped)
+        next call on (`Programs.stopped`): a call after writes none of the pages their rows gave back, which
+        a request seated after them reads."""
+        with self.programs.context():
+            self._carried = self.programs.stopped(self._carried, slots)
 
     def _owed(self) -> dict[Kind, list[list[list[int]]]]:
         """The copies this process's seating owes of its pool's pages and of its row states' entries, as every
@@ -1358,15 +1374,17 @@ class Server:
             waiting = pending[slot // size]
             if row.prefilled < len(row.prompt) and len(waiting) < share:
                 waiting.append((slot, row))
-        # Each group's rows that go on this step, oldest first, by their next pieces.
-        pieces = [[group, [self._next_piece(row) for _, row in waiting]]
-                  for group, waiting in enumerate(pending) if waiting]
+        drawing = [row for row in self._rows.values() if row.prefilled == len(row.prompt)]
+        # Each group's rows that go on this step, oldest first, by their next pieces, a row just seated where
+        # none here draws by all its prompt's, whose steps compile at once where none is compiled (`_sized`).
+        begun = set() if drawing else {row.seat for _, row in seated}
+        pieces = [[group, [self._pieces_left(row) if row.seat in begun else [self._next_piece(row)]
+                           for _, row in waiting]] for group, waiting in enumerate(pending) if waiting]
         # Whether a seated row runs a count of a looped model's passes of its own (`Row.passes`).
         counted = any(row.passes is not None for row in self._rows.values())
         # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
         # before it, a cancelled request's place in the queue launched a call that drove no row).
         busy = self._busy()
-        drawing = [row for row in self._rows.values() if row.prefilled == len(row.prompt)]
         reach = [row.due for row in drawing] + [self._due(row, self._next_piece(row).end)
                                                 for row in self._rows.values() if row not in drawing]
         return pending, {"busy": busy, "pieces": pieces,
@@ -1437,13 +1455,16 @@ class Server:
 
         No row that draws waits on a compile either, but in a repeatable server: beside one, a step takes the
         prompts a compiled one does, none where there is none, and the size given last is the step to compile
-        behind the others for those left waiting in their slots (`Programs.fitting`, None for none)."""
-        waiting = {group: [NextPiece(*piece) for piece in pieces] for held in said
-                   for group, pieces in held["pieces"]}
+        behind the others for those left waiting in their slots (`Programs.fitting`, None for none). Where no
+        row draws, the steps the prompts just seated come to before the first of them ends compile with this
+        one, at once (`Programs.readied`): in turn, a first token waited for every piece's compile."""
+        left = {group: [[NextPiece(*piece) for piece in row] for row in rows] for held in said
+                for group, rows in held["pieces"]}
+        waiting = {group: [row[0] for row in rows] for group, rows in left.items()}
         counted, draws = (any(held[name] for held in said) for name in ("counted", "draws"))
 
-        def sized(rows: int, groups: tuple[int, ...]) -> AdmittedSize:
-            pieces = [piece for group in groups for piece in waiting[group][:rows]]
+        def sized(rows: int, groups: tuple[int, ...], step: int = 0) -> AdmittedSize:
+            pieces = [row[step] for group in groups for row in left[group][:rows]]
             return AdmittedSize(
                 rows, self.sizes.piece([(piece.start, piece.end, piece.most) for piece in pieces]),
                 tuple(sorted({name for piece in pieces for name in piece.fields})), counted,
@@ -1453,11 +1474,14 @@ class Server:
         groups: tuple[int, ...] = tuple(sorted(waiting))
         if not groups:
             return sized(0, groups), groups, None
-        candidates = [sized(rows, groups) for rows in admission_counts(
-            max(map(len, waiting.values())), self.admission // self.groups)]
+        counts = admission_counts(max(map(len, waiting.values())), self.admission // self.groups)
+        candidates = [sized(rows, groups) for rows in counts]
         beside = said if draws and not self.sizes.repeatable else ()
         if not beside:
-            self.programs.awaited(candidates)
+            # A piece that ends its prompt is its row's last here, so no step past the shortest row's draws.
+            shortest = min(len(row) for rows in left.values() for row in rows)
+            self.programs.readied([candidates, *([sized(rows, groups, step) for rows in counts]
+                                                 for step in range(1, shortest))], said)
         size, known, lacking = self.programs.fitting(candidates, beside)
         first = min(groups, key=lambda group: (waiting[group][0].seat, group))
         if size is None and lacking is None and len(groups) > 1:
@@ -1489,7 +1513,8 @@ class Server:
                     "workspace than the server's devices have room for beside its weights and cache, and no "
                     "shorter piece computes them"))
             return
-        row.cut = cut_piece(self._ends(row), piece.start, piece.end, most)
+        row.cut = cut_piece(self._ends(row, row.prefilled, group_spans(row.groups)), piece.start, piece.end,
+                            most)
         self.rows.deferred(row)
         self._misled(self.rows.unwritten(row), row.seat, self._unseated)
 

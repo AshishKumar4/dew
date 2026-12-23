@@ -1655,6 +1655,12 @@ class Predicting(Protocol):
     def num_nextn_predict_layers(self) -> int: ...
 
 
+def prediction_depths(model: nn.Module) -> int:
+    """How many multi-token prediction depths the model declares; none unless it is `Predicting`. Its
+    shortest call reads one token more: each depth pairs a state with the token after it."""
+    return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
+
+
 @runtime_checkable
 class BlockDrafting(Protocol):
     """A decoder that may carry a block drafter: DeepSeek's DSpark (V4.1, V4-Flash-0731) or a Markov

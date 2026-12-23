@@ -159,16 +159,15 @@ class Attempt:
     several (`attempts`) knows which raised it."""
 
 
-def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-              background: bool = False) -> Attempt:
+def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Attempt:
     """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
     process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`CompileSlots`); its kernels'
-    binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
-    executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
-    step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
+    runs it (`compiled_at_once`); its kernels' binaries are read where it is kept (`settled`), in its
+    caller's thread, as reading them walks the executable's MLIR (`binaries`), which two threads at once
+    failed in (a Qwen3.5-4B step and its sampled step for a compile-only H100: `MLIRError: Failure while
+    executing pass pipeline`)."""
     try:
-        return Attempt(xla_compiled(lowered, options, background=background))
+        return Attempt(xla_compiled(lowered, options))
     # `Untuned` and its `CompiledOnDevice`, the latter raised before XLA compiles, held as XLA's own errors
     # are (the review of 3606, F3: one escaped several compiles unnamed).
     except (jax.errors.JaxRuntimeError, Untuned) as error:
@@ -381,56 +380,102 @@ def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
     return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
+_CHANGED = threading.Condition()
+"""Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`)."""
+
+
+class Behind[T](Future[T]):
+    """What work that no step waits on leaves (`behind`): once one waits on it, for its result or its
+    failure, the work's compiles are a step's own (`CompileSlots`)."""
+
+    awaited = False
+
+    def _waited_on(self) -> None:
+        if not self.done():
+            with _CHANGED:
+                self.awaited = True
+                _CHANGED.notify_all()
+
+    def result(self, timeout: float | None = None) -> T:
+        self._waited_on()
+        return super().result(timeout)
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        self._waited_on()
+        return super().exception(timeout)
+
+
+_BEHIND: contextvars.ContextVar[Behind | None] = _cache.untraced(
+    contextvars.ContextVar("dew_compiles_behind", default=None))
+
+
+@contextlib.contextmanager
+def behind(leaves: Behind) -> Iterator[None]:
+    """Work no step waits on, until one waits on what it `leaves`: each compile within the block, on this
+    thread or one it starts, takes a slot only where one is free, and holds none from a compile a step waits
+    on (`CompileSlots`)."""
+    with _records.scoped(_BEHIND, leaves):
+        yield
+
+
 class CompileSlots:
-    """Share the process's compile capacity. Foreground callers get the next free slot before queued
-    background callers; an already running compile is never preempted. No holder waits for another process: a
+    """Share the process's compile capacity. A compile a step waits on waits for its own kind alone: one
+    behind the steps (`behind`), never preempted, holds no slot from it, or a step that met a small program
+    first as a larger pool's steps compiled waited those out on a host of one slot. One behind the steps
+    waits for both kinds, until a step waits on it (`Behind.awaited`). No holder waits for another process: a
     program over several takes no slot (`xla_compiled`), so there a compile behind the steps gives way to
     none, and compiles on several threads run at once."""
 
     def __init__(self, capacity: Callable[[], int]):
-        self._free, self._waiting = 1, 0
+        self._slots, self._waited, self._behind, self._waiting = 1, 0, 0, 0
         self._capacity: Callable[[], int] | None = capacity
-        self._changed = threading.Condition()
 
     @contextlib.contextmanager
-    def held(self, *, background: bool) -> Iterator[None]:
-        """A slot held for the block, taken as its priority allows."""
-        with self._changed:
+    def held(self) -> Iterator[None]:
+        """A slot held for the block, as its kind may take one: behind the steps within `behind`."""
+        leaves = _BEHIND.get()
+        with _CHANGED:
             # One compile fits on every host. Read the quota only when another compile wants its slot.
-            if self._free == 0 and self._capacity is not None:
-                self._free = self._capacity() - 1
-                self._capacity = None
-            if background:
-                self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
+            if self._waited + self._behind == self._slots and self._capacity is not None:
+                self._slots, self._capacity = self._capacity(), None
+            if leaves is not None:
+                _CHANGED.wait_for(lambda: leaves.awaited or (
+                    self._waited + self._behind < self._slots and self._waiting == 0))
+            behind = leaves is not None and not leaves.awaited
+            if behind:
+                self._behind += 1
             else:
                 self._waiting += 1
                 try:
-                    self._changed.wait_for(lambda: self._free > 0)
+                    _CHANGED.wait_for(lambda: self._waited < self._slots)
                 finally:
                     self._waiting -= 1
-            self._free -= 1
-            self._changed.notify_all()
+                self._waited += 1
+            _CHANGED.notify_all()
         try:
             yield
         finally:
-            with self._changed:
-                self._free += 1
-                self._changed.notify_all()
+            with _CHANGED:
+                if behind:
+                    self._behind -= 1
+                else:
+                    self._waited -= 1
+                _CHANGED.notify_all()
 
 
 _COMPILE_SLOTS = CompileSlots(compile_threads)
 
 
-def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-                 background: bool = False) -> jax.stages.Compiled:
+def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
+                 ) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`CompileSlots`, `background` where no step waits on it), but for a program over several
-    processes, whose compile waits for each of them to enter it (JAX asks whether every one's persistent
-    cache holds it): of two threads' programs, one held the only slot of one process and the other that of
-    its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no device run
-    has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run, is refused
-    before XLA compiles (`CompiledOnDevice`). Within
-    `compiled_once`, a program it compiled there already is its executable then."""
+    compile slots (`CompileSlots`, where one is free if no step waits on it: `behind`), but for a program
+    over several processes, whose compile waits for each of them to enter it (JAX asks whether every one's
+    persistent cache holds it): of two threads' programs, one held the only slot of one process and the other
+    that of its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no
+    device run has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run,
+    is refused before XLA compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there
+    already is its executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
         raise CompiledOnDevice(lowered)
@@ -441,7 +486,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
     def compile() -> jax.stages.Compiled:
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
-        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held(background=background)
+        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
             with slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))

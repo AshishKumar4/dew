@@ -91,6 +91,9 @@ FLOWS = {
     # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
     # drafter's keys and states.
     "pieces": Flow("depths", PREFIXED, {"chunk": 3}, idle=4, prepared=True),
+    # Its last piece as wide as the others only where each is cut as a step runs it.
+    "pieces, prepared for none": Flow("depths", ((((*SHARED, 9, 4), 12),),), {"cache": PAGES, "chunk": 2},
+                                      idle=6),
     "pieces of a token": Flow("depths", (APART[:2],), {"chunk": 1, "cache": unshared(32)}, slots=2),
     "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28),
     "prefix, pieces": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 2, "decode_steps": 2}, hits=28,
@@ -617,14 +620,17 @@ state, a prefill on devices of its own, speculative blocks, and a mesh
 a request, the hybrid's scores leave their paired ratio unresolved. The weights' form (packed, quantized,
 adapted, reloaded) is none of them: served and lone run the same weights. A quantized cache, which rounds
 every step's attention operands, has cells of its own (`QUANTIZED_CACHES`)."""
-MARKS = {"a-prefill-mesh": pytest.mark.mesh(devices=3),
-         "speculative-blocks": pytest.mark.check1_shards(seeds=64, per_task=32),
-         "a-restored-state-in-pieces": pytest.mark.check1_shards(seeds=256, per_task=64)}
-"""A site drawn in CI's map tasks, each paying its setup and compiles once, or over devices of its own."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("cell", [pytest.param(cell, marks=MARKS.get(cell, ())) for cell in ARITHMETIC])
+@pytest.mark.parametrize("cell", [
+    "sampled", "several-steps-over-pages", "a-parallel-hybrid",
+    pytest.param("a-prefill-mesh", marks=pytest.mark.mesh(devices=3)),
+    # Drawn in CI's map tasks, each paying its setup and compiles once.
+    pytest.param("speculative-blocks", id="speculative-blocks",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
+    pytest.param("a-restored-state-in-pieces", id="a-restored-state-in-pieces",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=64))])
 def test_a_server_scores_its_draws_as_a_full_forward_over_its_arithmetic(cell):
     """Each cell of `ARITHMETIC`: every request draws what the lone task draws, and its likelihoods are on par
     with a full forward's from the float64 twin (check 1), a repeated prompt's from the state and the pages
@@ -653,8 +659,10 @@ pages a later prompt reads where an earlier request wrote them (ledger 6007)."""
 
 @attending("reference")
 @pytest.mark.parametrize("cell", [
-    pytest.param("float8-over-pages", marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param("int8-over-a-shared-prefix", marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
+    pytest.param("float8-over-pages", id="float8-over-pages",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
+    pytest.param("int8-over-a-shared-prefix", id="int8-over-a-shared-prefix",
+                 marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
 def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(cell, request):
     """Each cell of `QUANTIZED_CACHES`: the server's draws score on par with the decoder's own cached decode
     of them through a cache of the same format, each held to the float64 forward that reads the codes and

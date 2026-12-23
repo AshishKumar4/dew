@@ -28,7 +28,7 @@ from dew import _records
 from dew._coordination import agreed
 from dew._records import JSON
 from dew.batch import token_id, token_ids
-from dew.nn.protocols import Bounded, Layered, Predicting
+from dew.nn.protocols import Bounded, Layered, prediction_depths
 from dew.registry import from_record
 from dew.sampling import decoding
 from dew.sampling.strategies import Beam, Sample, Speculative, Strategy
@@ -635,7 +635,7 @@ def _source_strategy(config: Mapping[str, object], generation_config: Mapping[st
         )
     if not speculating:
         return None
-    if not isinstance(model, Predicting) or not model.num_nextn_predict_layers:
+    if not prediction_depths(model):
         raise ValueError("the source asks for multi-token-prediction speculation, but this "
                          "checkpoint carries no prediction-depth weights")
     length = read("num_assistant_tokens")
