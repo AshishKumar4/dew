@@ -8,6 +8,7 @@ and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_select
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -1435,6 +1436,28 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
     assert not staged(kept), kept
     templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
     assert "recurrence_steps" in templated, kept
+
+    # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias, its
+    # step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the delta
+    # rule (`Hooks.gated_write`), the skip: the one staged launch and no other.
+    from dew.nn.mixers.mamba2 import FUSED
+
+    mamba2 = dataclasses.replace(FUSED, gates=recurrence.Gates(write='step', limit=(0.0, float('inf'))))
+    rows, heads, head_dim, size = 2, 4, 64, 128
+    channels = heads * head_dim + 2 * size
+
+    def shaped(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    token = recurrence.Step(
+        shaped((rows, heads, size, head_dim), jnp.float32), token=shaped((rows, channels)),
+        held=shaped((rows, 3, channels)), taps=shaped((channels, 4), jnp.float32),
+        conv_bias=shaped((channels,), jnp.float32), gate=shaped((rows, heads), jnp.float32),
+        log_a=shaped((heads,), jnp.float32), bias=shaped((heads,), jnp.float32),
+        skip=shaped((heads,), jnp.float32))
+    lowered = lowered_for(lambda o: recurrence.step(mamba2, o, dtype=jnp.bfloat16), (token,), "sm103")
+    assert staged(kernel_calls(lowered)), kernel_calls(lowered)
+    assert len(launched := launches(lowered.compile())) == 1, launched
 
 
 @NATIVE_RIME

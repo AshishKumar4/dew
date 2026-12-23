@@ -1080,10 +1080,11 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
     or no output (a fold's, `outputs`), which Rime normalizes and writes all the same (a commit's state
     written once a call and no output, row 19341, waits on forms keeping the last state alone and the output
     none); an update Rime's step does not take (`_rime_update`), a conv's activation other than a silu, a
-    gated norm other than a head's of a silu gate, unrounded, read back in the tokens' dtype or not at all,
-    or operands and an output of other dtypes than the tokens', which Rime reads and writes in one (the
-    gates' pre-activation and a sigmoid's write gate among them, which its launch forms by the gate law,
-    row 19765)."""
+    gated norm other than a head's, read back in the tokens' dtype or not at all, or streams and an output of
+    other dtypes than the tokens', which Rime reads and writes in one. The gates' pre-activations are read in
+    their own dtype, one for the gate and a sigmoid's write gate, and formed in the launch by the gate law
+    (row 19765); its readout, own write's weight and write gate are the hooks' (`Hooks.reads`, `own_weight`,
+    `gated_write`)."""
     from dew._rime.rows_dispatch import StagedStep
 
     conv, norm = hooks.conv, hooks.output
@@ -1093,31 +1094,37 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
         return None
     io = jnp.dtype(stream.dtype)
     gates = hooks.gates
-    raw = (call.gate, *((call.beta,) if gates.write == 'sigmoid' else ())) if gates is not None else ()
-    alike = (*call.streams, *((call.z,) if norm is not None else ()),
-             *(operand for operand in raw if operand is not None))
+    alike = (*call.streams, *((call.z,) if norm is not None else ()))
+    raw = [x for x in (call.gate, call.beta if gates is not None and gates.write == 'sigmoid' else None)
+           if x is not None]
     if (any(x is None or jnp.dtype(x.dtype) != io for x in alike)
+            or len({jnp.dtype(x.dtype) for x in raw}) > 1
             or (dtype is not None and jnp.dtype(dtype) != io)
-            or (norm is not None and (norm.activation != 'silu' or norm.rounded or norm.heads != 1
+            or (norm is not None and (norm.activation not in ('silu', 'sigmoid') or norm.heads != 1
                                       or norm.read_in not in (None, io.name)))):
         return None
     io_tag, state_tag = _rime_tag(stream), _rime_tag(call.state)
     hist_tag, taps_tag = _rime_tag(call.held), _rime_tag(call.taps)
     bias_tag, weight_tag = _rime_tag(call.conv_bias), _rime_tag(call.weight)
+    gate_tag = _rime_tag(raw[0]) if raw else None
     conv_tagged = conv is None or None not in (hist_tag, taps_tag, *((bias_tag,) if conv.bias else ()))
-    if io_tag is None or state_tag is None or not conv_tagged or (norm is not None and weight_tag is None):
+    if (io_tag is None or state_tag is None or not conv_tagged or (norm is not None and weight_tag is None)
+            or (raw and gate_tag is None)):
         return None
     value_heads, key_width, value_width = call.state.shape[1:]
     scale = (key_width ** -0.5 if hooks.scale is None else hooks.scale) if hooks.l2norm else (
         1.0 if hooks.scale is None else hooks.scale)
     form = StagedStep(io_tag, state_tag, _rime_decay(hooks), hooks.delta, hooks.skip, call.active,
                       hooks.l2norm, float(scale), state_tag == 'bf16',
-                      generation.numerics().forms == "accurate")
+                      generation.numerics().forms == "accurate", readout=hooks.reads,
+                      has_own=hooks.own_weight, has_write_gate=hooks.gated_write and not hooks.delta)
     if gates is not None:
+        lower, upper = (None, None) if gates.limit is None else gates.limit
         form = dataclasses.replace(
             form, gates='law', gate_bound=None if gates.bound is None else float(gates.bound),
-            gate_limit=None if gates.limit is None else (float(gates.limit[0]), float(gates.limit[1])),
-            write_step=gates.write == 'step')
+            gate_limit_lo=None if lower is None or not math.isfinite(lower) else float(lower),
+            gate_limit_hi=None if upper is None or not math.isfinite(upper) else float(upper),
+            write_step=gates.write == 'step', gate_dtype=gate_tag)
     elif hooks.rated:
         form = dataclasses.replace(form, gates='rated')
     if conv is not None and call.taps is not None:
@@ -1129,7 +1136,8 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
     if norm is not None:
         form = dataclasses.replace(form, out_weight_dtype=weight_tag, has_gated_rmsnorm=True,
                                    gate_first=norm.gate_first, norm_eps=float(norm.epsilon),
-                                   norm_round_in=norm.read_in is not None)
+                                   norm_round_in=norm.read_in is not None, gate_activation=norm.activation,
+                                   norm_rounded=norm.rounded)
     return form
 
 
@@ -1181,27 +1189,28 @@ def _staged_gates(hooks: Hooks) -> tuple[str, ...]:
         return ('gate', 'log_a', 'bias', *('beta',) * (hooks.gates.write == 'sigmoid'))
     if hooks.rated:
         return ('rate', 'beta')
-    return (*('log_decay',) * (hooks.decay != 'none'), *('beta',) * hooks.delta)
+    return (*('log_decay',) * (hooks.decay != 'none'), *('beta',) * hooks.gated_write)
 
 
 def _staged_names(hooks: Hooks, *, active: bool) -> list[str]:
     """The operands of `rime.recurrence_step_staged` in its order, by their names in a `Step`: a conv's token,
     history, taps and bias or the queries, keys and values, the state, the gates' (`_staged_gates`), the
-    skip's `D` and the tokens' activity, each where the hooks read one, then the gated norm's gate and
-    weight."""
+    skip's `D`, the own write's weight and the tokens' activity, each where the hooks read one, then the gated
+    norm's gate and weight."""
     conv = hooks.conv
     return [*(('token', 'held', 'taps', *('conv_bias',) * conv.bias) if conv is not None
               else ('query', 'key', 'value')),
-            'state', *_staged_gates(hooks),
-            *('skip',) * hooks.skip, *('active',) * active, *('z', 'weight') * (hooks.output is not None)]
+            'state', *_staged_gates(hooks), *('skip',) * hooks.skip, *('own',) * hooks.own_weight,
+            *('active',) * active, *('z', 'weight') * (hooks.output is not None)]
 
 
 def _staged_operands(hooks: Hooks, given: dict, active) -> list[jax.Array]:
     """`rime.recurrence_step_staged`'s operands (`_staged_names`) of the tokens' operands `given` by name
     (`read`): a given log decay base 2; a head's `log_a`, the gates' bias, a rate, a write gate formed
-    before the launch (a given or rated one's) and the skip's `D` in fp32; the activity int32; each other as
-    given, the gates' pre-activation and a sigmoid's write gate in the tokens' dtype (`_rime_staged_form`)."""
-    wide = {'log_a', 'bias', 'rate', 'skip', *(('beta',) if hooks.gates is None else ())}
+    before the launch (a given or rated one's), the skip's `D` and the own write's weight in fp32; the
+    activity int32; each other as given, the gates' pre-activation and a sigmoid's write gate in their own
+    dtype (`_rime_staged_form`)."""
+    wide = {'log_a', 'bias', 'rate', 'skip', 'own', *(('beta',) if hooks.gates is None else ())}
 
     def operand(name: str) -> jax.Array:
         if name == 'active':

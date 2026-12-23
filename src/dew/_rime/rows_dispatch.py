@@ -281,6 +281,11 @@ class StagedStepAttrs(TypedDict, closed=True):
     norm_round_in: bool
     stochastic_bf16_state: bool
     accurate: bool
+    readout: str
+    has_own: bool
+    has_write_gate: bool
+    gate_activation: str
+    norm_rounded: bool
     gates: str
     write_step: bool
     gate_bound: NotRequired[float]
@@ -294,8 +299,10 @@ class StagedStep:
     dtype tags (`*_dtype`, a conv's and a gated norm's where it has them) and its attributes, which its
     composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike.
     `gates` is where its decay and write gate come from: 'given', formed before the launch; 'law', formed in
-    it from their pre-activations by the gate law (`recurrence.gate_law`: its `gate_bound`, `gate_limit` and
-    `write_step`, the step its write gate); 'rated', a head's rate times the write gate."""
+    it from their pre-activations (in `gate_dtype`) by the gate law (`recurrence.gate_law`: its `gate_bound`,
+    the step's `gate_limit_lo` and `gate_limit_hi`, each where that end is closed, and `write_step`, the step
+    its write gate); 'rated', a head's rate times the write gate. Its readout, own write's weight, write gate
+    without the delta rule and gated norm's activation and rounding are the hooks'."""
 
     io_dtype: str
     state_dtype: str
@@ -320,10 +327,17 @@ class StagedStep:
     gate_first: bool = False
     norm_eps: float = 1e-6
     norm_round_in: bool = False
+    readout: str = "after"
+    has_own: bool = False
+    has_write_gate: bool = False
+    gate_activation: str = "silu"
+    norm_rounded: bool = False
     gates: str = "given"
     gate_bound: float | None = None
-    gate_limit: tuple[float, float] | None = None
+    gate_limit_lo: float | None = None
+    gate_limit_hi: float | None = None
     write_step: bool = False
+    gate_dtype: str | None = None
 
     def attrs(self) -> StagedStepAttrs:
         """Its composite's attributes: each but its operands' dtype tags, a gate law's bound and limits
@@ -336,11 +350,12 @@ class StagedStep:
             "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
             "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
             "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate,
+            "readout": self.readout, "has_own": self.has_own, "has_write_gate": self.has_write_gate,
+            "gate_activation": self.gate_activation, "norm_rounded": self.norm_rounded,
             "gates": self.gates, "write_step": self.write_step}
-        if self.gate_bound is not None:
-            attrs["gate_bound"] = self.gate_bound
-        if self.gate_limit is not None:
-            attrs["gate_limit_lo"], attrs["gate_limit_hi"] = self.gate_limit
+        for name in ("gate_bound", "gate_limit_lo", "gate_limit_hi"):
+            if (value := getattr(self, name)) is not None:
+                attrs[name] = value
         return attrs
 
 
@@ -353,7 +368,8 @@ def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int,
         _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
         io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
-        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, **step.attrs())
+        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, gate_dtype=step.gate_dtype,
+        **step.attrs())
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
