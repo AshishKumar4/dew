@@ -96,7 +96,10 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
     keeping them, where one priced from the release charged that place their whole bank and took it without
-    them (an H100 MoE step's expert casts, about 6.5 ms a step)."""
+    them (an H100 MoE step's expert casts, about 6.5 ms a step). A jump to the place priced closest where none
+    cleared asks the start's Newton-Schulz stacks parted first, where its miss reads parting as clearing it,
+    before that place (row 19659: the closest place's miss refused a Muon run its parting cleared)."""
+    import functools
     from types import SimpleNamespace
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
@@ -121,10 +124,17 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
-    fake.at = lambda rung: None
+    # A single device's search: its start asks no other effort.
+    fake.at, fake.at_default_effort = (lambda rung: None), (lambda place, ask: None)
+    fake.asked_closest = functools.partial(FitSearch.asked_closest, fake)
     split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung, first=0, *, once=False: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
+    parted, fake.asked = [], [start]
+    fake.jumped = lambda *_: SimpleNamespace(rung=recomputing, closest=True, defaults=(), first=0)
+    split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung, first=0, *, once=False: parted.append(rung) or 1)
+    assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
