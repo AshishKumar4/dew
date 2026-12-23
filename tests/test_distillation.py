@@ -23,6 +23,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
+from jax.extend import core as jcore
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 from model_support import memory_limited_to
 from placement_parity import layouts_agree, x64
@@ -315,7 +316,7 @@ def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
         return table_work(sub, {var for var, read in zip(sub.invars, reads, strict=True) if read})
 
     for equation in jaxpr.eqns:
-        reads = [isinstance(var, jax.core.Var) and var in marked for var in equation.invars]
+        reads = [isinstance(var, jcore.Var) and var in marked for var in equation.invars]
         params, name, outs = equation.params, equation.primitive.name, None
         if name == "dot_general" and any(reads):
             lhs, rhs = (var.aval.shape for var in equation.invars)
@@ -336,7 +337,7 @@ def table_work(jaxpr, marked) -> tuple[float, list[bool]]:
         elif name in TABLE_VIEWS and any(reads):
             outs = [True] * len(equation.outvars)
         marked |= {var for var, out in zip(equation.outvars, outs or (), strict=False) if out}
-    return work, [isinstance(var, jax.core.Var) and var in marked for var in jaxpr.outvars]
+    return work, [isinstance(var, jcore.Var) and var in marked for var in jaxpr.outvars]
 
 
 def test_a_tiled_distillation_reads_each_head_once():
