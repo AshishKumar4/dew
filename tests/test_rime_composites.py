@@ -1271,3 +1271,34 @@ def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay
     assert names == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == 2 and all(each.spills == 0 for each in native), native
+
+
+@pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
+def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_lower_gram(decay):
+    """`rime.recurrence`'s intra-chunk solve (its decomposition, in float64) gives each chunk's `(I + A)^-1`,
+    `A` its strictly lower decayed Gram `A[r, c] = beta_r sum_d k_rd k_cd 2^(g_rd - g_cd)` (a head's decay
+    alike over its keys), as Rime's kernel stores it, within float64's rounding of NumPy's inverse of it (its
+    earlier decomposition returned `A` itself)."""
+    rng = np.random.default_rng(19611)
+    bh, chunk, nchunks, dk, dv = 2, 4, 3, 5, 6
+    keys = rng.standard_normal((bh, nchunks, chunk, dk)) / 2
+    steps = -rng.uniform(0.05, 0.5, (bh, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ())))
+    g = np.cumsum(steps, axis=2)
+    beta = rng.uniform(0.1, 0.9, (bh, nchunks, chunk))
+    exponents = (np.zeros((bh, nchunks, chunk, 1)) if decay == "none"
+                 else g[..., None] if decay == "per_head" else g)
+    want = np.empty((bh, nchunks, chunk, chunk))
+    for b in range(bh):
+        for c in range(nchunks):
+            gram = np.zeros((chunk, chunk))
+            for r in range(chunk):
+                for s in range(r):
+                    gram[r, s] = beta[b, c, r] * np.sum(
+                        keys[b, c, r] * keys[b, c, s] * np.exp2(exponents[b, c, r] - exponents[b, c, s]))
+            want[b, c] = np.linalg.inv(np.eye(chunk) + gram)
+    with jax.enable_x64(new_val=True):
+        found = composites.recurrence(
+            jnp.asarray(keys.reshape(bh, nchunks * chunk, dk)), jnp.zeros((bh, nchunks * chunk, dv)),
+            jnp.asarray(g if decay != "none" else np.zeros((bh, nchunks, chunk))), jnp.asarray(beta),
+            stage="intra_chunk_solve", decay=decay, delta_rule=True, chunk_size=chunk)
+        assert_computes_the_oracle(np.asarray(found), want, "(I + A)^-1", roundings=64)
