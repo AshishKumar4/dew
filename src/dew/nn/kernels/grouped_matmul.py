@@ -633,10 +633,10 @@ def _rime_refusal(case: GroupedCase) -> str:
 
 
 def _rime_plan(case: GroupedCase) -> Callable | None:
-    """`case`'s one Rime launch, or None where none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`), or
-    the GEMM `_rime_launch` makes of it (`_rime_product`) where Rime's own planner takes that launch at its
-    operands (`composites.planned`, as XLA's pass plans it); the one answer the Rime selector's needs, its
-    preference and its launch read (row 19505)."""
+    """`case`'s one Rime launch, or None where none of Rime's GEMMs takes it: the decode GEMV
+    (`_rime_gemv`), or the GEMM `_rime_launch` makes of it (`_rime_product`) where Rime's own planner takes
+    that launch at its operands (`composites.planned`, as XLA's pass plans it); the one answer the Rime
+    selector's needs, its preference and its launch read (row 19505)."""
     if _rime_gemv(case):
         return _rime_composites.splitk_gemv
     if not _rime_product(case) or (sm := rows_dispatch.target_sm()) is None:
