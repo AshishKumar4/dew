@@ -143,11 +143,14 @@ def test_a_field_no_step_reads_stays_on_the_host_across_processes(tmp_path):
 def test_a_frozen_model_a_pool_placed_is_stacked_into_its_bank_where_its_rows_lie(tmp_path):
     """A teacher whose layers a pool's FSDP fit placed holds global arrays, each process its own shards
     alone; a run's start stacks them into its bank on the devices, each process's shards of the bank its
-    layers' rows at the bank's placement, the bank the start's own (row 19755: read on the host, a process
-    fetched shards it does not hold)."""
+    layers' rows at the bank's placement, the bank the start's own: on the bank's mesh (row 19755: read on
+    the host, a process fetched shards it does not hold) and from another mesh of other devices (row 19761:
+    one program over two meshes)."""
     for report in run_pool("placed_bank", tmp_path / "out", 2):
-        assert report["shards"] and all(report["shards"]), report
-        assert (report["rows_addressable"], report["placed"], report["stacked"]) == (False, True, True)
+        for name in ("same", "moved"):
+            case = report[name]
+            assert case["shards"] and all(case["shards"]), (name, case)
+            assert (case["rows_addressable"], case["placed"], case["stacked"]) == (False, True, True), name
 
 
 def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_every_rank(tmp_path):

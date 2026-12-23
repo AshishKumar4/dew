@@ -750,7 +750,7 @@ def held_banks(objective, held: Variables | None, placement=None, *, shared: boo
         if placement is None:
             return jax.ShapeDtypeStruct((len(rows), *np.shape(rows[0])), rows[0].dtype)
         target = at_path(placement, path)
-        assert isinstance(target, jax.sharding.Sharding), path
+        assert isinstance(target, jax.sharding.NamedSharding), path
         return host_bank(rows, target, stacked)
 
     return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
@@ -769,7 +769,7 @@ def held_initializer(objective, placement=None, *, shared: bool = False):
                                   if id(leaf) in stacked)
 
 
-def host_bank(rows, target: jax.sharding.Sharding, stacked: set[int] | None = None) -> jax.Array:
+def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None = None) -> jax.Array:
     """A scanned run's `rows` as one bank placed at `target`, its id into `stacked` where it is made: the bank
     every row is its row of, in its order, where one is (`whole_bank`: an objective's held rows a placed run
     left it, row 19303), as it is; rows an earlier run placed on its devices (a teacher a pool's FSDP fit
@@ -835,7 +835,7 @@ def placed_host(objective, fresh: Callable[[], TrainState], state_mesh: Mesh,
         # (`held_release`) where each row was.
         def stack(rows, path):
             target = at_path(shardings.variables, path)
-            assert isinstance(target, jax.sharding.Sharding), path
+            assert isinstance(target, jax.sharding.NamedSharding), path
             return host_bank(rows, target)
 
         state = dataclasses.replace(

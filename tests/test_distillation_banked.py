@@ -227,6 +227,30 @@ def as_rows(store, run: str, *paths):
             LAYER_ROWS: {run: {"params": rows}}}
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("rows_on", "bank_on"),
+                         [((0, 1), (0, 1)), ((0,), (1,)), ((1, 0), (0, 1)), ((0, 1), (1,))],
+                         ids=["the bank's mesh", "another device", "its devices reversed", "split onto one"])
+def test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them(rows_on, bank_on):
+    """A frozen model's layers a run placed stack into the bank a start holds them in (`execution.host_bank`),
+    at the bank's placement with its rows' values: on the bank's own mesh where they lie, and from another
+    mesh (a teacher trained on one device seeding a fit on another, its devices in another order, a split
+    onto one device) through the one placement every array takes (row 19761: one program over two meshes,
+    which JAX refuses)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    def mesh(at):
+        return Mesh(np.asarray([jax.devices()[index] for index in at]), ("fsdp",))
+
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    rows = [jax.device_put(layer, NamedSharding(mesh(rows_on), P("fsdp"))) for layer in layers]
+    target = NamedSharding(mesh(bank_on), P(None, "fsdp"))
+    stacked: set[int] = set()
+    bank = host_bank(rows, target, stacked)
+    assert (bank.sharding, id(bank) in stacked) == (target, True)
+    np.testing.assert_array_equal(np.asarray(bank), np.stack(layers))
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_fetched_run_reads_a_leaf_a_row_an_iteration_where_each_row_lies():
     """A stack fetched from its host banks, one leaf of its run read a row an iteration where each lies

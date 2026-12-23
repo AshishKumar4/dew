@@ -794,10 +794,19 @@ def stacked_bank(rows: Sequence, bank):
     return placed_stack(rows, sharding)
 
 
-def placed_stack(rows: Sequence[jax.Array], sharding: Sharding) -> jax.Array:
+def placed_stack(rows: Sequence[jax.Array], sharding: NamedSharding) -> jax.Array:
     """`rows`, a bank's layers a placed run left on its devices (a restore's placed read, a frozen model a
     pool's fit placed, whose shards no one host holds), stacked where they lie: one program at the bank's
-    `sharding`, each device stacking the rows' shards it holds."""
+    `sharding`, each device stacking the rows' shards it holds. Rows a run placed on another mesh than the
+    bank's (a teacher trained on another device than the fit it seeds, or its devices in another order) move
+    onto the bank's first, each as the bank holds its row in the rows' own memory (`row_sharding`), through
+    the one placement every array takes (`dew.distributed.host.place_leaf`), as one program takes its
+    operands on one mesh alone."""
+    if any(not isinstance(row.sharding, NamedSharding) or row.sharding.mesh != sharding.mesh for row in rows):
+        from dew.distributed.host import place_leaf
+
+        lying = row_sharding(sharding, memory_kind=rows[0].sharding.memory_kind)
+        rows = [place_leaf(row, lying) for row in rows]
     return owned_program(_stacked, out_shardings=sharding)(*rows)
 
 

@@ -402,24 +402,33 @@ def mode_reads(args) -> dict:
 def mode_placed_bank(args) -> dict:
     """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
     stacked into the bank a run's start holds them in (`execution.host_bank`): every process's shards of the
-    bank its layers' rows, in order, at the bank's placement (row 19755)."""
-    from jax.sharding import NamedSharding, PartitionSpec
+    bank its layers' rows, in order, at the bank's placement, on the bank's own mesh where they lie (row
+    19755), and from a mesh of other devices, each process's first device's rows into a bank on its second
+    (a teacher trained on one device seeding a fit on another), moved through the one placement every array
+    takes (row 19761)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.training.execution import host_bank
 
-    mesh = MeshSpec(fsdp=jax.device_count()).build()
     layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
-    placed = NamedSharding(mesh, PartitionSpec("fsdp"))
-    rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
-            for layer in layers]
-    target = NamedSharding(mesh, PartitionSpec(None, "fsdp"))
-    stacked: set[int] = set()
-    bank = host_bank(rows, target, stacked)
     whole = np.stack(layers)
-    return {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
-            "stacked": id(bank) in stacked,
-            "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
-                       for shard in bank.addressable_shards]}
+    every = MeshSpec(fsdp=jax.device_count()).build()
+    held = [[device for device in jax.devices() if device.process_index == index]
+            for index in range(jax.process_count())]
+    first, second = (Mesh(np.asarray([devices[at] for devices in held]), ("fsdp",)) for at in (0, 1))
+    report = {}
+    for name, rows_on, bank_on in (("same", every, every), ("moved", first, second)):
+        placed = NamedSharding(rows_on, PartitionSpec("fsdp"))
+        rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
+                for layer in layers]
+        target = NamedSharding(bank_on, PartitionSpec(None, "fsdp"))
+        stacked: set[int] = set()
+        bank = host_bank(rows, target, stacked)
+        report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+                        "stacked": id(bank) in stacked,
+                        "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                                   for shard in bank.addressable_shards]}
+    return report
 
 
 def mode_packed_fit(args) -> dict:
