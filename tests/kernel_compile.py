@@ -77,14 +77,11 @@ def ptxas_read(evidence: compile_evidence.Evidence) -> Assembled:
                            if code in LOSSES))
 
 
-def asked_past_a_block(error: BaseException) -> dict[str, int]:
-    """What a kernel asked of each resource past a block of its GPU where `error` refused it, as XLA names
-    them (`assembled.BlockNeed`'s resources): XLA's refusal of a compiled program, read from its payload
-    (`compiling.resources_asked`, a Blackwell kernel's tensor memory columns among them), or Mosaic GPU's
-    refusal as it lowers, `error` or one it was raised from (`SharedMemoryExceeded`), its shared bytes;
-    empty where it is no such refusal."""
-    if isinstance(error, jax.errors.JaxRuntimeError):
-        return compiling.resources_asked(error.payloads)
+def lowering_asked(error: BaseException) -> dict[str, int]:
+    """What a kernel asked of each resource past a block of its GPU where Mosaic GPU refused it as it lowers,
+    `error` or one it was raised from (`SharedMemoryExceeded`): its shared bytes, by the resource's name as
+    XLA's refusal of a compiled program names it (`compiling.resources_asked`, `assembled.BlockNeed`); empty
+    where it is no such refusal."""
     seen: BaseException | None = error
     while seen is not None:
         if isinstance(seen, SharedMemoryExceeded):
@@ -332,7 +329,7 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
 
 def refused(record: dict) -> bool:
     """Whether a compiled record failed as a program: its error, a block's resources its refusal asked past
-    its GPU's (`asked`, `asked_past_a_block`), or its Triton kernels' shared bytes past its block's limit."""
+    its GPU's (`asked`), or its Triton kernels' shared bytes past its block's limit."""
     return "error" in record or "asked" in record or record.get("shared", 0) > record["limit"]
 
 
@@ -432,7 +429,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a compiled one does.
-        if asked := asked_past_a_block(error):
+        if asked := lowering_asked(error):
             record["asked"] = asked
         else:
             record["error"] = f"it does not lower: {str(error)[-800:]}"
@@ -486,7 +483,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                 return None
             made = compile_records.kept(key, compiled, program=True, routed=mesh is not None)
     except jax.errors.JaxRuntimeError as error:
-        if asked := asked_past_a_block(error):
+        # Every resource its refusal names, a Blackwell kernel's tensor memory columns among them.
+        if asked := compiling.resources_asked(error.payloads):
             record["asked"] = asked
         else:
             record["error"] = f"XLA does not compile it: {str(error)[-800:]}"

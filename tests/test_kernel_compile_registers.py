@@ -167,15 +167,14 @@ def _shared_refusal() -> jax.errors.JaxRuntimeError:
 def test_a_triton_kernels_shared_memory_past_a_block_is_read_from_xlas_refusal_payload():
     """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds
     (`_shared_refusal`): the bytes it asked are read from the refusal's payload (`compiling.resources_asked`,
-    the compile-only harness's `kc.asked_past_a_block` alike), never its message's text; payloads stating
-    none are no such refusal."""
+    the one reader certification, tuning and the compile-only harness take), never its message's text;
+    payloads stating none are no such refusal."""
     from dew.nn.kernels import generation, targets
 
     refusal = _shared_refusal()
     asked = compiling.resources_asked(refusal.payloads)
     assert set(asked) == {"SHARED_MEMORY_BYTES"}, asked
     assert asked["SHARED_MEMORY_BYTES"] > targets.shared_budget(generation.gpu_target("sm90")), asked
-    assert kc.asked_past_a_block(refusal) == asked
     assert compiling.resources_asked({}) == {}
 
 
@@ -184,7 +183,7 @@ def test_a_blackwell_kernels_tensor_memory_past_a_block_is_recorded_as_its_typed
     """The compile-only harness's record of a program XLA refuses for a kernel asking more tensor memory
     columns than a B300's block holds (Qwen3.5-27B's gated delta rule gradient, `fla_gdn.ChunkBwdDqkwg`,
     pinned to 16-wide value blocks of its 128-wide keys): the columns it asked, typed by their resource
-    (`asked`, `kc.asked_past_a_block`, the payload certification and tuning read), its record refused and
+    (`asked`, `compiling.resources_asked`, the payload certification and tuning read), its record refused and
     no error's text (row 19606: the harness read shared bytes alone and kept the refusal's message)."""
     import fla_gdn_support
 
