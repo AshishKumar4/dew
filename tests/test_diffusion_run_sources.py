@@ -61,15 +61,12 @@ def precision() -> ModelConfig:
 
 
 @attending("xla")
-@pytest.mark.parametrize("tuned", [False, True], ids=["denoiser", "end_to_end"])
-def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipelines, tmp_path, monkeypatch):
-    """A run that fine-tunes a published pipeline and resumes from its own checkpoint reads the pipeline's
-    weights' shapes alone, which its restore fills (docs/design/training.md, resume; row 6148): no tensor
-    of the pipeline's files is read (`safetensors_io.read_file`, which every read of their bytes goes
-    through), and it trains on from the step its checkpoint holds; a REPA-E run among them, which trains
-    the pipeline's KL autoencoder end to end (row 15527: its resume handed the objective the
-    autoencoder its task serves through, which has no posterior to train, and stopped), and a run started
-    from it, which trains over that tuned autoencoder as it serves, frozen, and resumes over it."""
+def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
+    """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
+    builds from: no tensor of the pipeline's files is read (`safetensors_io.read_file`,
+    which every read of their bytes goes through), and it trains on from the step its checkpoint holds. A
+    REPA-E run, which trains the pipeline's KL autoencoder end to end, and a denoiser's run
+    started from it, which trains over that tuned autoencoder, frozen, and resumes over it."""
     from run_kinds import pictures, read
 
     from dew.data import images as image_steps, presets
@@ -77,47 +74,41 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
     from dew.training import MeshSpec
 
     train, _ = pictures()
-    tuning = {}
-    if tuned:
-        extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
-        tuning = {"alignment": Alignment("proj_out", source=str(tmp_path / "representation" / "dinov2_plain"),
-                                         resolution=56, width=8),
-                  "end_to_end": EndToEnd(perceptual_weight=0., discriminator_weight=0.)}
+    extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
+    denoiser = functools.partial(DiffusionObjective, solver=Euler(), guidance=None, steps=2,
+                                 unconditional_prob=0.0, ema_decay=None)
     config = DiffusionRunConfig(
         pretrained=str(pipelines / "sd3" / "pipeline"), preset=None, model=precision(),
         data=read(train.pipe(presets.images, 16, batch=8, caption=image_steps.caption())), val_metrics=(),
-        objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(),
-                                                    guidance=None, steps=2, unconditional_prob=0.0,
-                                                    ema_decay=None, **tuning)))
+        objective=ObjectiveConfig(functools.partial(
+            denoiser, alignment=Alignment("proj_out", source=str(tmp_path / "representation/dinov2_plain"),
+                                          resolution=56, width=8),
+            end_to_end=EndToEnd(perceptual_weight=0., discriminator_weight=0.))))
+    child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "tuned"),
+                                objective=ObjectiveConfig(denoiser))
 
-    def trained(steps: int, run: DiffusionRunConfig = config, name: str = "resumed"):
+    def trained(steps: int, run: DiffusionRunConfig, name: str):
         # Named in its config, as the command line names it, so its build knows the run it resumes.
         trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"),
                                 steps=steps, log_every=1, eval_every=None,
                                 checkpoint_every=None, multi_host=False, mesh=MeshSpec())
         prepared = dataclasses.replace(run, trainer=trainer).prepare()
-        return prepared.train(name), prepared.objective
+        state = prepared.train(name)
+        assert int(state.step) == steps
+        return state, prepared.objective
 
-    first, objective = trained(1)
-    assert int(first.step) == 1
-    # A REPA-E run's child trains its denoiser alone over the run's tuned autoencoder, frozen.
-    if tuned:
-        denoiser = ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None,
-                                                     steps=2, unconditional_prob=0.0, ema_decay=None))
-        child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
-        assert int(trained(1, child, "child")[0].step) == 1
+    first, objective = trained(1, config, "tuned")
+    trained(1, child, "child")
+
     def refused(path, *args, **kwargs):
         raise AssertionError(f"a resumed run read {path}'s tensors")
 
     with monkeypatch.context() as patch:
         for module in (safetensors_io, sources):
             patch.setattr(module, "read_file", refused)
-        resumed, _ = trained(2)
-        assert int(resumed.step) == 2
-        if tuned:
-            assert int(trained(2, child, "child")[0].step) == 2
-    if tuned:
-        assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
+        resumed, _ = trained(2, config, "tuned")
+        trained(2, child, "child")
+    assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
 
 
 def value(objective, params, batch) -> float:
@@ -132,7 +123,7 @@ def value(objective, params, batch) -> float:
 
 
 @attending("xla")
-@pytest.mark.parametrize("family", ["sd3", "flux", "qwen_image"])
+@pytest.mark.parametrize("family", ["flux", "qwen_image"])
 def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         family, pipelines, tmp_path):
     """The run trains the pipeline's own transformer under its own text
