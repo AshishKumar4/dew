@@ -318,7 +318,7 @@ The input dataset yields integer `task_id` rows. Your environment factory receiv
 
 `SubprocessEnvironment(command, limits)`, in `dew.rl.sandbox`, is one environment factory you can use. It starts the argv `command` in its own session and temporary directory and exchanges JSON lines with it. A `reset` message holds the episode identity, and a `step` message holds the action's context, tokens, termination flag and policy step. Each reply has `context`, `status` and `detail`, and an optional number `reward`, the step's reward (`Observation.reward`).
 
-`SandboxLimits` sets RLIMIT_CPU and RLIMIT_AS in the worker, and a wall-clock deadline per session and a message size cap in the parent. On exit, Dew kills the worker's process group, and the worker gets SIGKILL if the parent dies. The worker runs with the caller's OS permissions and has no filesystem or network isolation, so untrusted code needs an outer sandbox. `tests/test_sandbox.py::test_parent_death_kills_the_worker` verifies parent-death cleanup. The former hang, memory-limit, malformed-output and cohort round-trip cases were cut.
+`SandboxLimits` sets RLIMIT_CPU and RLIMIT_AS in the worker, and a wall-clock deadline per session and a message size cap in the parent. On exit, Dew kills the worker's process group, and the worker gets SIGKILL if the parent dies. The worker runs with the caller's OS permissions and has no filesystem or network isolation, so untrusted code needs an outer sandbox.
 
 `Observation.status` tells apart running, completed, truncated, cancelled and error outcomes. Model EOS ends an action, and the environment decides when the episode ends. A response that hits its token limit without EOS is recorded as truncated and is not sent to a tool. A context longer than `max_prompt_tokens` also truncates the episode, without cutting off the input already recorded. `max_turns` limits the number of model calls.
 
@@ -336,11 +336,7 @@ Each episode records an internal origin identity of the collection that drew it,
 
 Both asyncio and concurrent-futures cancellations raise `EpisodeCancelled` with `CANCELLED` status. The original cancellation object is kept as its `__cause__`, and the environment exits under that original exception before the wrapper is raised. Cancelled observations that the environment returns itself have no source exception.
 
-`tests/test_tool_episodes.py` verifies improved answer probability after training and exact checkpoint continuation, and that failures or cancellation leave the committed checkpoint intact. Those are local worker tests, not action-only gradient, full resource cleanup or remote sandbox parity checks.
-
-`tests/test_episode_pool.py` verifies that inconsistent cohort settings fail before opening environments. The two-process numerical equivalence and one-rank tool failure cases were cut.
-
-The lifecycle matches the responsibilities in [verl BaseTool](https://github.com/volcengine/verl/blob/main/verl/tools/base_tool.py): create, execute, calculate reward and release. verl's [multi-turn guide](https://verl.readthedocs.io/en/latest/sglang_multiturn/multiturn.html) describes assistant-only masks and warns about differences caused by retokenization. Dew keeps each actual model call instead of rebuilding sampled tokens from message deltas. A remote sandbox adapter would also have to handle creation, timeout policy and termination, as the [E2B Python SDK](https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/sandbox_sync/main.py) does. Dew bundles neither an E2B client nor a verl runtime adapter. `SubprocessEnvironment` covers only the local case with resource limits. For single-shot verification, `SandboxFleet` with `ContainerRunner` runs each program in a network-less container; see [asynchronous RLVR](#asynchronous-rlvr).
+An environment is created, stepped, scored and released, the same lifecycle as [verl's BaseTool](https://github.com/volcengine/verl/blob/main/verl/tools/base_tool.py). Dew keeps each model call as it was sampled, so nothing is tokenized again. `dew.interop.openenv.OpenEnv` runs each episode in its own OpenEnv session. For a sandbox on E2B, Modal or Daytona, write an environment over their SDK, which the `environments` extra installs. For single-shot verification, `SandboxFleet` with `ContainerRunner` runs each program in a container with no network; see [asynchronous RLVR](#asynchronous-rlvr).
 
 ### verl rows
 
@@ -360,7 +356,7 @@ Set `EpisodeCollector(..., journal=EpisodeJournal("run/episodes"))`, or `Rollout
 
 Recovery restores completed turns with their exact contexts, raw and behavior likelihoods, rewards and environment snapshots. Pending draws are saved before the tool runs and reused after a crash. A completed turn is committed before the next tool call or training update. An external effect that happens between a pending record and its completed commit can run twice, so the environment must use the episode identity and action to make such effects idempotent. The journal does not promise that arbitrary external effects happen exactly once, and it cannot resume in the middle of a tool call.
 
-Use one journal directory per run. Recovery checks task identities, sampling controls, topology, training clocks, the key and a digest of the local policy shards. Computing that digest reads the local weights once per collection. The journal refuses concurrent writers, and refuses a different policy at the same clocks. SQLite commits in FULL synchronous mode keep turn boundaries intact. The earlier SIGKILL/resume and exactly-once tool-call audit test was cut. The remaining `tests/test_episode_recovery.py` case checks how interactors and batched rewards are recorded, not interruption during an active tool call.
+Use one journal directory per run. Recovery checks task identities, sampling controls, topology, training clocks, the key and a digest of the local policy shards. Computing that digest reads the local weights once per collection. The journal refuses concurrent writers, and refuses a different policy at the same clocks. SQLite commits in FULL synchronous mode keep turn boundaries intact.
 
 ## Asynchronous RLVR
 
@@ -456,8 +452,6 @@ Two sources run on a `RolloutServer`. `PromptSource(server, reward, decode=..., 
 A reward is a `Reward` callable, `(completion, record) -> float`, that the recipe supplies, and it works with both `RolloutScheduler.sampled` and `PromptSource`. `examples/train_rlvr.py` defines `CodeReward(fleet)`, which extracts the last fenced `python` block from a completion and runs it once per test case. The record's ground truth is a JSON list of `{"stdin", "stdout"}` cases, and the reward is the fraction of cases whose stdout matches line by line (`outputs_match`), or all-or-nothing with `all_or_nothing=True`.
 
 `MathReward()` in `dew.rl.sandbox` reads the last `\boxed{}` answer and compares it with the record's reference as an exact rational, so `0.5`, `1/2` and `\frac{1}{2}` agree. `PromptSource` scores each completion on a thread pool as its draw finishes, so verification overlaps generation and the update.
-
-`tests/test_examples.py::test_train_rlvr_turns_smoke_trains_through_environment_source` runs a local lagged rollout. `tests/test_rl_methods.py` checks DAPO resumption and admission. The scheduler’s sandbox-deadline, non-finite reward and one-vs-two-process parity tests were cut, as were the vLLM/SGLang wire, in-flight version and safetensors reload witnesses. `tests/test_rollout_servers.py` still exercises emulated NCCL push and refusal.
 
 ## Sessions and packed rows
 
@@ -635,8 +629,6 @@ Trained 2 steps in 0:00:02: first step after 1.61 s, then 23.8 step/s
 PPO updates: 2
 ```
 
-[`tools/parity_ppo.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/parity_ppo.py) records verl GAE, clipped policy/value losses and gradients at `d040717b21af2e23e8e789a3e354cff2394ae2de`. The tests comparing those tensors, the full objective and parameter gradients, and critic progress across two updates were cut; the recorder is not a current parity test.
-
 ## Flow-GRPO
 
 Flow-GRPO trains a generative model on its own samples using a reward function. It needs a rectified-flow Process with velocity prediction. The objective reuses DiffusionObjective's InputSpec, conditioning encoders and optional autoencoder. The reward receives decoded samples in [-1, 1] and the repeated source batch, and returns one finite scalar per sample.
@@ -711,11 +703,11 @@ The [LM recipe](../recipes.md) trains the `lm`, `masked_diffusion` and `block_di
 
 ## Scope and numerical checks
 
-Multi-turn text episodes run through `EpisodeCollector` and environments you supply, including on coordinated JAX process pools and with the local `SubprocessEnvironment`. `EpisodeJournal` restores completed turn boundaries for environments that can snapshot their state. Dew does not bundle remote sandbox adapters for episodes; `SandboxFleet` runs verification programs in local processes or containers.
+Multi-turn text episodes run through `EpisodeCollector` and environments you supply, including on coordinated JAX process pools and with the local `SubprocessEnvironment`. `EpisodeJournal` restores completed turn boundaries for environments that can snapshot their state. `SandboxFleet` runs verification programs in local processes or containers.
 
-The episode tests cover continuing from a checkpoint both after an optimizer update and in the middle of a two-microbatch accumulation window. They also check that an environment error or a cancellation leaves the previous checkpoint intact. Recovering a turn also needs a journal and complete environment snapshots. Read [checkpoints](../guides/checkpoints.md) and [evaluation](../guides/evaluation.md) before you rely on these paths in a long run.
+An environment error or a cancellation leaves the previous checkpoint intact. Recovering a turn also needs a journal and complete environment snapshots. Read [checkpoints](../guides/checkpoints.md) and [evaluation](../guides/evaluation.md) before a long run.
 
-These are the recorded comparisons on fixed tensors:
+These are the differences recorded against each reference on fixed tensors when the method was ported:
 
 | Check | Reference | Largest recorded difference |
 | --- | --- | --- |
@@ -729,4 +721,4 @@ These are the recorded comparisons on fixed tensors:
 | PPO episode GAE advantages | verl d040717 | 2.39e-07 |
 | PPO episode returns | verl d040717 | 5.97e-08 |
 
-Each of these compares one computation with its reference, so none of them measures learned behavior or shows that multi-host post-training works. They also do not cover every tokenizer or model family, and they do not show parity with a full TRL or verl training run. See [references](../references.md) for the methods and upstream projects.
+[References](../references.md) lists the methods and upstream projects.

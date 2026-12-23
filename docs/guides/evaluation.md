@@ -157,7 +157,7 @@ The local JSON writes non-finite metric values as the strings `"NaN"`, `"+Inf"` 
 
 `TensorBoardTracker` writes scalars as scalar summaries and records as text summaries under `reporting/<type>`. Images become image summaries under `val/samples/<index>`, and a video clip becomes an animated GIF, which the image plugin shows. Representations become a histogram of their per-dimension spread. `TokenScores` has no summary form, so the tracker raises an error on it, as the W&B tracker does.
 
-Reporting has no background queue and never drops a report, so its I/O adds time to every log step. On an i9-12900K I measured one report of six scalars at 0.005 ms into a local journal, 0.033 ms into an event file and 0.26 ms into an MLflow file store, so a thousand reports cost 5 ms, 33 ms and 0.26 s. Over 10,000 steps of a small regression at `log_every=10`, the local and TensorBoard trackers stayed within the run-to-run spread of an untracked run. MLflow's run creation, batch logging and termination added 0.5 s to 6.2 s.
+Reporting has no background queue and never drops a report, so its I/O adds time to every log step. On an i9-12900K, a report of six scalars takes 0.005 ms into a local journal, 0.033 ms into an event file and 0.26 ms into an MLflow file store.
 
 ## Run records
 
@@ -225,12 +225,12 @@ print(min(trials, key=lambda trial: trial.value).overrides)
 
 ```text
 Experiment_Name: lm-rate/trial-0
-Local tracking: /tmp/dew-docs/docs_guides_evaluation.md/runs/sweep/lm-rate/trial-0/tracking
+Local tracking: /tmp/dew-evaluation/runs/sweep/lm-rate/trial-0/tracking
 Training CausalTransformer from step 0 to 10: 2,688 parameters, on 1 × cpu, batch 8, float32
 Trained 10 steps in 0:00:01: first step after 0.66 s, then 2072.9 step/s
 0.6% of the wall time in steps, final loss 0.2373
 Experiment_Name: lm-rate/trial-1
-Local tracking: /tmp/dew-docs/docs_guides_evaluation.md/runs/sweep/lm-rate/trial-1/tracking
+Local tracking: /tmp/dew-evaluation/runs/sweep/lm-rate/trial-1/tracking
 Training CausalTransformer from step 0 to 10: 2,688 parameters, on 1 × cpu, batch 8, float32
 Trained 10 steps in 0:00:01: first step after 0.68 s, then 2683.2 step/s
 0.4% of the wall time in steps, final loss 0.6440

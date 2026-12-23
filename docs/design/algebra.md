@@ -13,7 +13,7 @@ reduction independent, so all of them run in one pass. Today such rewrites are d
 template algebra. Dew instead holds every equivalent form of a computation in an e-graph, applies declared rules
 until no new form appears (equality saturation), and extracts the cheapest form whose error meets the precision
 policy. Today saturation also stops at limits derived from the region's size (§6.6). Extraction uses
-egglog's greedy DAG extractor under Dew's model, checked against exact extraction where the oracle is on
+Rime's greedy DAG extractor under Dew's model, checked against exact extraction where the oracle is on
 (§6.5). Compile-time admission uses each rule's static rounding class. For declared stable forms, the
 dev-time generator measures candidates' error (§1.5) and emits reviewed Python. The compile-time pass rewrites
 the program a user composed, including its autodiff output. Nothing runs at runtime.
@@ -480,7 +480,7 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   candidate; `assert_certified` is added where a bound applies. Each rule's check 1 site names the rule.
   Each rule of the registered and carried sets must hold in each layout and direction. Check 1 applies
   to its first admissible instantiation over shapes taken largest first. Its two sides, read from
-  egglog's declaration, must be equal over the reals at every admissible instantiation in the shape
+  the rule's declaration, must be equal over the reals at every admissible instantiation in the shape
   universe. Each stated magnitude must cover the table's bound at the first 64 instantiations and
   each assignment of the input bounds 2^3, 2^5 and 2^0.
 
@@ -576,10 +576,10 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 
 ## 6. Interface
 
-Draft, 2026-11-01 (updated for native Rime e-graph cutover). Every part of the work builds against this
-section, so a change to it is a change to the design. The engine runs Rime's native Rust typed relational
-e-graph (`_rime` / `rime-algebra`) and in-process static HiGHS MILP oracle (`rime-highs`), built into the
-`dewml` wheel for CPython 3.12+ with zero `egglog` dependency in Python or Rust.
+Every part of the work builds against this section, so a change to it is a change to the design. The engine
+runs Rime's typed relational e-graph (`rime-algebra`) and its in-process HiGHS solver (`rime-highs`), both in
+the `rime` wheel `pyproject.toml` pins. Python writes a region's terms and facts out once and reads the chosen
+form back (`dew._rime.algebra`, `dew.algebra.engine`).
 
 ### 6.1 Modules
 
@@ -588,38 +588,38 @@ marker primitive and the custom-derivative declarations. Each module's docstring
 
 ### 6.2 Terms
 
-`Term` is one egglog sort, `class Term(Expr)`. Each kind of operation of the language in §1.2 is one
+`Term` (`dew._rime.algebra`) is one e-graph sort, an immutable, hash-consed node. Each kind of operation of the language in §1.2 is one
 constructor (`terms.WRITTEN`: a binary, a comparison, a unary and a layout operation each hold their
 primitive's symbol; a reduction its monoid; a cast, a selection, a clamp and a product have one operation
 each), beside
 the constructors that write no operation (a leaf, a literal, a bundle of roots, a derivation's state):
 
-- a reduction's axes as `Vec[i64]`;
+- a reduction's axes as a tuple of integers;
 - every other parameter of an equation (its dtype, shape, permutation, a product's dimension numbers and
   precision) by its index in the region's table of them (`Region.params`, interned by a structural key);
 - literals by their index in the region's table of them (`Term.literal`), each held as the program holds
   it and keyed by its dtype, shape and bits (`terms.literal_key`).
 
 ```python
-class Term(Expr):
+class Term(AlgebraNode):
     @classmethod
-    def leaf(cls, index: i64Like) -> Term: ...                 # an input, or an equation outside the language
+    def leaf(cls, index: int) -> Term: ...                 # an input, or an equation outside the language
     @classmethod
-    def literal(cls, index: i64Like) -> Term: ...              # by its index in the region's literals
+    def literal(cls, index: int) -> Term: ...              # by its index in the region's literals
     @classmethod
-    def bundle(cls, roots: Vec[Term]) -> Term: ...             # a region's roots, extracted together
-    def binary(self, name: StringLike, other: Term, params: i64Like) -> Term: ...  # add, sub, mul, div, max, ...
-    def compare(self, name: StringLike, other: Term, params: i64Like) -> Term: ...  # lt, le, eq, ne, ge, gt
-    def unary(self, name: StringLike, params: i64Like) -> Term: ...  # neg, exp, exp2, log, log1p, sqrt, ...
+    def bundle(cls, roots: Iterable[Term]) -> Term: ...             # a region's roots, extracted together
+    def binary(self, name: str, other: Term, params: int) -> Term: ...  # add, sub, mul, div, max, ...
+    def compare(self, name: str, other: Term, params: int) -> Term: ...  # lt, le, eq, ne, ge, gt
+    def unary(self, name: str, params: int) -> Term: ...  # neg, exp, exp2, log, log1p, sqrt, ...
     def select(self, false: Term, true: Term) -> Term: ...
-    def convert(self, params: i64Like) -> Term: ...
-    def shaped(self, name: StringLike, params: i64Like) -> Term: ...  # broadcast_in_dim, reshape, transpose, ...
-    def reduce(self, monoid: StringLike, axes: Vec[i64], params: i64Like) -> Term: ...  # sum, max or min (§6.3)
-    def dot(self, other: Term, params: i64Like) -> Term: ...   # dot_general
+    def convert(self, params: int) -> Term: ...
+    def shaped(self, name: str, params: int) -> Term: ...  # broadcast_in_dim, reshape, transpose, ...
+    def reduce(self, monoid: str, axes: Sequence[int], params: int) -> Term: ...  # sum, max or min (§6.3)
+    def dot(self, other: Term, params: int) -> Term: ...   # dot_general
     # the derivation's readings (§6.9), rewritten into the language and never extracted themselves
     @classmethod
-    def state(cls, index: i64Like, side: i64Like) -> Term: ...
-    def held(self, side: i64Like) -> Term: ...
+    def state(cls, index: int, side: int) -> Term: ...
+    def held(self, side: int) -> Term: ...
     def stepped(self) -> Term: ...
     def merged(self) -> Term: ...
     def finished(self) -> Term: ...
@@ -667,14 +667,14 @@ class Term(Expr):
 
 ### 6.3 Facts
 
-Each fact of a value is an egglog `@function` from `Term` to a primitive sort, and its rules derive it from
+Each fact of a value is a function from `Term` to a primitive sort, and its rules derive it from
 its arguments' facts (`rules.FACTS`, the magnitudes' rules beside the reorderings they hold). Beside them the
 rules read facts of an equation's parameters and layout, functions of a parameter index or an extent
 (`along`, `plain`, `lifted`), and each new reduction's length (`contracted_length`, `sum_length`, below).
 
 | Fact | Sort | Join | Read by |
 |---|---|---|---|
-| `shape(t)` | `Vec[i64]` | the first stated (every member's is one shape) | every rule that names an axis |
+| `shape(t)` | a tuple of `i64` | the first stated (every member's is one shape) | every rule that names an axis |
 | `dtype(t)` | `String`, the scalar dtype | the first stated (equivalent terms keep their dtype) | elementwise and conversion prices |
 | `log2_bound(t)` | `i64`, a power of two over the value's magnitude | the first stated (each a true bound of every member) | the dominance rule: a reordering's new intermediates |
 | `reach()` | `i64`, the narrowest float's largest power of two | — | the dominance rule |
@@ -809,14 +809,14 @@ about `exp`, not about the monoid).
 @dataclass(frozen=True)
 class RuleFamily:
     name: str                                # one rewrite of a set
-    rules: tuple                             # its egglog rules, each direction and layout of it
+    rules: tuple[Mapping[str, object], ...]  # its rules as the data Rime reads, each direction and layout of it
     instance: Instance                       # the rewrite written as JAX, its accuracy test's (§3)
 
 @dataclass(frozen=True)
 class Rules:
     name: str                                # "identities", "contracted", "stable", "reuse", "linear", "joined"
     rounding: Literal["exact", "reorders", "bounded"]   # the rounding class each of its rewrites gives
-    ruleset: egglog.Ruleset                  # its families' rules (`Rules.declared`)
+    ruleset: str                             # its rules' name in the engine, compiled by Rime (`Rules.declared`)
     receipt: str                             # the measurement it ships with: a ledger row and its receipts
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False                        # dev time alone (stable: each candidate's error measured first;
@@ -832,7 +832,7 @@ ARMS: tuple[Rules, ...]                      # dew.algebra.program: a derivation
 def nameable() -> frozenset[str]: ...        # dew.algebra.program: every registered non-dev set and each of ARMS
 ```
 
-- A set's rules are egglog `rewrite`/`birewrite`/`rule` objects in its `ruleset`.
+- A set's rules are data that Rime compiles into join plans; the built-in sets are compiled with the engine.
 - Each rule's check 1 site names the rule (§3).
 - A rewrite's rounding class is its set's (`Rules.rounding`); no term or family carries one (§6.3).
 - At compile time, under default numerics, the compile-time sets are admitted; under the accurate numerics
@@ -851,7 +851,7 @@ def nameable() -> frozenset[str]: ...        # dew.algebra.program: every regist
 ### 6.5 Cost and extraction
 
 ```python
-def work(graph: EGraph, node, region: Region, held: dict | None = None) -> templates.cost.Work: ...
+# Rime prices each node's work from the region's payload (`cost.region_payload`, `cost.region_contract`):
     # a node's work alone: device and shared bytes at its dtypes' sizes, tensor-core and CUDA-core FLOPs by
     # mode, operations, exponentials, conversions, and the kernels XLA's fusion makes of it
 
@@ -864,9 +864,8 @@ class Schedule(Protocol):            # how a chosen DAG's composed work becomes 
 def fused(facts: GpuTarget) -> Fused: ...  # the compile-time pass: XLA's fusion
 def walk(facts: GpuTarget) -> Walk: ...    # a template's interface: the tile walk
 
-def model(region: Region, schedule: Schedule) -> DagCostModel[Seconds]: ...  # egglog's DAG cost model
-def cheapest(graph, root, model, *, exact=False, checked=False): ...  # extract.py: greedy-dag, each shared node once
-def extracted(graph, root, model): ...          # the exact extractor (a MILP), the oracle under `checked`
+def saturate_and_extract_native(nodes, seeds, roots, region, admitted, target, schedule, ...,
+                                *, exact=False, checked=False): ...  # engine.py: Rime saturates, prices and extracts
 ```
 
 Cached forms share a target's pricing facts (`cost.pricing_key`), excluding only the allocator's memory
@@ -909,14 +908,12 @@ actual capacity still governs which compiler and training plans fit; it is not c
   (`templates.product.bf16_part_count`). An XLA recurrence state dot still states `Precision.HIGHEST`:
   XLA routes by shape and its CPU elemental emitter took no named algorithm at a `[1, 1]` dot
   (F64 and BF16x6 alike).
-- Extraction is egglog's `greedy-dag` (`dew.algebra.extract.cheapest`), each shared node priced once; its
-  exact counterpart (`extract.extracted`) is the oracle (exact as a mixed integer program is: solved to a
+- Extraction is Rime's greedy DAG extractor, each shared node priced once; its exact counterpart is the oracle (exact as a mixed integer program is: solved to a
   relative gap of zero within the solver's feasibility tolerance, each price level held at its least within
   that tolerance before the next is read). The exact extraction finds the roots' forms whose nodes
-  together cost least as a mixed integer program, solved by HiGHS through SciPy: one binary choice per node; a
+  together cost least as a mixed integer program, solved by HiGHS in process: one binary choice per node; a
   used class takes one node, a used node's child classes are used, and an order over each cyclic class keeps the
-  choice a DAG. The nodes and their prices are the model's own, read through one `greedy-dag` pass that records
-  every node it prices, and the chosen DAG is extracted by egglog with every chosen node free. Over the
+  choice a DAG. The nodes and their prices are the greedy extractor's own. Over the
   algebra's and the templates' test derivations it priced no template's form below greedy's and took twice its
   time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
   (`dew._cache.Passes.checked`); a declaration greedy prices dearer is refused there until it is extracted
@@ -926,7 +923,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak
   the next. Each level is solved in turn with the ones before it held at their optimum; a level whose
   additions are infinite on every DAG (a reading the derivation left) ties, as its prices compare.
-- `fired` counts each set's rule matches (egglog's `num_matches_per_rule`), summed over its runs.
+- `fired` counts each set's rule matches, summed over its runs.
 - The facts are the owners' (§1.6): `gpu_target()` for bandwidth, peaks by precision and latencies, so every
   process prices with the same numbers. A fact no owner holds is
   added to `GpuTarget` or its `Architecture`, never to the engine. Prices are checked against measured profiles,
@@ -1006,7 +1003,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   union passes `CLUSTER` stay apart though they share an equation, and a value both yield takes the first's
   form. One e-graph of a program's every window grew its extraction with the program: a gemma3n training
   step's took past 500 seconds, 14 million cost additions in one extraction. A term keys a dictionary by its
-  declaration (`terms.key`), not its text, which egglog formats through black at about a millisecond a term.
+  identity (`terms.key`), never its text.
 - Extraction for a template's interface (`derive`) prices candidates through the tile walk; the compile-time
   pass and the derived scan's carry split price them through XLA's fusion. Each shared term is priced once either way.
 - The tile walk reads no registers or rings when pricing a candidate: both are properties of a whole chosen DAG
@@ -1033,8 +1030,8 @@ class Saturation:
 - The limits are derived from the region's size where they are set (`limits`): nodes at `growth` times its
   equations, iterations at `depth` times its longest chain, each of them at least one (`Saturation` refuses a limit
   below one where it is built; a region of no
-  equation or no chain keeps `growth` nodes and `depth` iterations). egglog has no node limit of its own, so
-  the count (every row of the graph's tables) is checked between iterations: a graph past its nodes, or one
+  equation or no chain keeps `growth` nodes and `depth` iterations). The count
+  (every row of the graph's tables) is checked between iterations: a graph past its nodes, or one
   that has run its iterations, stops there, so one iteration may pass the count before it is read.
 - `growth` and `depth` are measured per mode. At compile time they sit above the largest the compile-time sets
   reach at their fixpoint on Dew's step programs: none of 756 windows (a UNet's fsdp2 x tensor2 matrix cell,
@@ -1325,7 +1322,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   declaration's traced program (its structural digest and its captured constants), its walked axes, the
   tile's shapes and dtypes, its numerics' class and limits, the context it is priced and traced in
   (`setting.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
-  source registers it), the algebra's code and egglog's and JAX's versions. The program's digest states a
+  source registers it), the algebra's code and Rime's and JAX's versions. The program's digest states a
   primitive by its name, so a program is keyed only where each primitive it holds, at every depth, is the
   one JAX binds to that name (`jax.lax`, `jax.extend.core.primitives`): a region tells primitives apart by
   identity, and a user's primitive under a JAX name is not keyed. An entry holds each chosen term as the
@@ -1378,9 +1375,9 @@ a derived form replaces a hand-written one only where it states the walk, passes
   `dew/algebra/derived`, never in the tree; a package built from source without it ships none and derives each
   on first use), so a first process on a fresh install reads them where Dew's cache holds none: Dew's cache is
   read first, the read-only entries after it (`stored.shipped`: the package's, or a store a site built for its
-  own GPUs and meshes, `DEW_DERIVATIONS`), never written, each through the same checks. A key holds egglog's
-  and JAX's exact builds, so a shipped entry is read only where the package's builds are installed (Linux's
-  patched egglog); elsewhere a derivation is derived afresh. A key states every mesh by its axes' names and
+  own GPUs and meshes, `DEW_DERIVATIONS`), never written, each through the same checks. A key holds Rime's
+  and JAX's exact builds, so a shipped entry is read only where the package's builds are installed;
+  elsewhere a derivation is derived afresh. A key states every mesh by its axes' names and
   types and none of their sizes (`terms.unsized`), beside its region's own interning (each use's parameter
   slot and the normalized slot table): a derivation reads whether an axis is explicit or manual (a tangent
   sum's add, an fp32-exact product, a cast's round trip, `terms.unplaced_equation`), never its size, so a step
@@ -1591,7 +1588,7 @@ class Generated:
     module: str                       # the generated module, beside the declaring one: *_derived.py
     tests: str                        # the one suite that holds every generated module (`TESTS`)
     rules: tuple[str, ...]            # the rule sets it was saturated with
-    egglog: str                       # the pinned version
+    rime: str                         # Rime's core version
 
 @dataclass(frozen=True)
 class Cases:                          # where a declaration is generated and checked
@@ -1673,7 +1670,7 @@ the written trace and independent truth. Sharing and case selection add no run-t
   measured, with a compensated form's sums through `dew.nn.precision`. Its only Algebra-package
   dependencies are `dew.algebra._generated`, which selects the checked case by shape, dtype, policy and
   target without importing the registry, rules or extractor, and the generated shared helpers. Generated modules are linted and typed
-  as usual; their headers name the declarations, rule sets, receipts and egglog version. The writer
+  as usual; their headers name the declarations, rule sets, receipts and Rime version. The writer
   refuses equations it cannot print as plain calls, such as a call with a custom derivative rule.
 - `--check` regenerates in memory and fails where the checked-in output differs; it runs as a test
   (`generate(check=True)`) on every train, so a changed rule, chooser or declaration lands as a reviewed diff of

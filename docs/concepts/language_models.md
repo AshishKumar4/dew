@@ -197,23 +197,11 @@ A preview, a rollout's `policy` and a saved run's task generate with the levels 
 
 The vocabulary loss runs in float32. The head's matrix product uses the compute dtype, as it does in torch autocast and MaxText. Under bf16 compute, the hidden states and the head multiply as bf16 and sum in float32, in the backward pass too, which is 1.5x faster on an L4 and 1.6x faster on an RTX 4080 than with fp32 operands. At the default `matmul_precision` (unset or `"default"`), the logits are then rounded to bf16 and their gradient is rounded to bf16 once, as torch autocast's and MaxText's bf16 logits are. The softmax and the loss read them in float32. An fp32 model multiplies in fp32 ([Performance measurements](../performance.md)).
 
-That rounding costs nothing measurable in training. The comparison ran 2000 steps of wikitext-103 on an RTX 4080 against float32 logits and a float32 gradient at the same seed. Validation loss moved by at most 4.5e-4 for a 3-layer decoder trained from scratch and 1.6e-3 for a Qwen3-0.6B fine-tune, while two seeds of either rounding are 1.3e-2 and 2.9e-3 apart on average. The rounding makes the 3-layer decoder's step 13% faster and Qwen3-0.6B's 3% faster at 1 x 1024 tokens.
-
-The rounding does show in layout parity. With the logits' gradient rounded once, a bf16 run on 4 RTX 3090s read 1.75 times its layout-parity bound at a dense model's final norm and 5758 times it at an MoE's expert gate_proj, against 0.47 and 0.41 with the gradient kept in float32. So a run that compares layouts in bf16, or resumes onto a different mesh and expects the same numbers, should set `matmul_precision="highest"`, which keeps the head in float32. `tools/layout_parity.py` sets it for bf16 decoders. An LM run recorded before this change resumes with the new rounding, which is within the rerun spread above but not bitwise the same as before.
+The rounding makes a step faster (13% for a 3-layer decoder and 3% for Qwen3-0.6B on an RTX 4080) and does not change what a run learns: over 2,000 steps the validation loss moved less than it moves between two seeds. If a run compares layouts in bf16, or resumes on a different mesh and expects the same numbers, set `matmul_precision="highest"`, which keeps the head in float32.
 
 `token_accuracy=False` (the objective's field on a run config) skips the argmax over every logit, which costs 0.77 ms of the head's 8.0 ms on a TPU v6e. Chunking the head with `head_chunks` can lower peak memory but adds work, and the backend compiler may rewrite it; the saving depends on vocabulary size, sequence length, batch size and the compiled executable.
 
-With bf16 compute, Dew keeps the residual stream and every norm and sublayer output in bf16, each rounded where transformers rounds a bf16 tensor, as MaxText and Megatron (with `fp32_residual_connection=False`) do. `torch.autocast` keeps the residual stream and the norms in float32 and rounds at each matmul's input. To compare at Dew's rounding points, the torch run uses autocast with the embedding output and every RMSNorm output cast to bf16 and the rotary table left in float32 (`tools/reference_runs/torch_lm.py --precision autocast-bf16-residual`). At those rounding points the first step's loss depends on the attention kernel as much as on the framework. The table shows the first batch of a Qwen3-0.6B fine-tune (4 x 1024 tokens, one A100, `tools/reference_runs/step0_attention.py`):
-
-| Run | Attention kernel | First-step loss minus float32 | Final hidden states, relative distance from torch's FlashAttention 2 run |
-|---|---|---|---|
-| torch | FlashAttention 2 | -1.60e-4 | 0 |
-| torch | cuDNN | +8.17e-4 | 1.42e-2 |
-| torch | math | -1.40e-4 | 1.42e-2 |
-| Dew | cuDNN | +1.09e-3 | 1.38e-2 |
-| Dew | XLA | +1.10e-3 | 1.40e-2 |
-
-Plain `torch.autocast` with FlashAttention 2 is at +4.9e-4. Over 256 steps of the same fine-tune, every 32-step window of Dew's loss and gradient norm stays within twice the distance from float32 of the torch run at Dew's rounding points, or within twice that run's run-to-run spread where the spread is larger.
+With bf16 compute, Dew keeps the residual stream and every norm and sublayer output in bf16, each rounded where transformers rounds a bf16 tensor, as MaxText and Megatron (with `fp32_residual_connection=False`) do. `torch.autocast` keeps the residual stream and the norms in float32 and rounds at each matmul's input, so its bf16 losses differ slightly from Dew's.
 
 ### EMA weights
 

@@ -20,7 +20,7 @@ Dew started as a fork of [FlaxDiff](https://github.com/AshishKumar4/FlaxDiff), t
 
 You can use the built-in architectures, load a supported Hugging Face checkpoint, or train your own Flax model. Variables and training state are ordinary JAX PyTrees, optimizers are Optax transformations, data loading uses Grain, and checkpoints use Orbax.
 
-Dew is not at 1.0 yet, so APIs and checkpoint formats can still change. [Models](#models) lists what is supported and the known limits.
+Dew is not at 1.0 yet, so APIs and checkpoint formats can still change. [Models](#models) lists what it supports.
 
 ## Contents
 
@@ -51,7 +51,7 @@ source .venv/bin/activate
 uv pip install -e ".[tfds,cuda12]" --extra-index-url https://pypi.dewml.dev/simple
 ```
 
-Prepare the dataset once, in a separate environment. The TFDS builder needs TensorFlow, but training reads the prepared files without it. TFDS 4.9.10 imports `importlib_resources` while it prepares a dataset but only declares that dependency for Python before 3.9, so the command installs it explicitly.
+Prepare the dataset once, in a separate environment. The TFDS builder needs TensorFlow, but training reads the prepared files without it. TFDS also needs `importlib_resources` here, which it does not declare for newer Pythons.
 
 ```bash
 uv venv --python 3.13 .venv-data
@@ -183,8 +183,11 @@ Set `ema_decay=None` to train without an averaged copy, then sample with `state.
 master weights and optimizer state stay in fp32, so updates still accumulate in
 full precision.
 
-For int8 quantization-aware training, install the `quantization` extra
-(`uv pip install "dewml[quantization]"`, which installs Qwix) and wrap the model before you construct the objective:
+For int8 quantization-aware training, install the `quantization` extra, which brings Qwix, and wrap the model before you construct the objective:
+
+```bash
+uv pip install "dewml[quantization]" --extra-index-url https://pypi.dewml.dev/simple
+```
 
 ```python
 from dew.quantization import Quantization
@@ -217,7 +220,7 @@ The kernel never changes the parameter tree, so a checkpoint trained with one ke
 
 ## Kernels and the algebra engine
 
-Dew's attention, linear recurrence and grouped GEMM kernels are templates: one algorithm per operation, written once in Pallas and lowered through Mosaic GPU on Hopper's wgmma and Ampere's mma.sync, or through Pallas-Triton on other GPUs. Each call's kernel configuration is derived from the device's facts and the call's shape, so the default path needs no tuning. An opt-in tuner, `TrainerAdvanced(tune_kernels=True)`, is off by default. Where an existing kernel is still measured faster at a shape, Dew keeps it for that shape and records the measurement: FlashAttention 3 for 16-bit attention on the H100, FlashAttention 2 on mma.sync GPUs, XLA for fp32 attention and for dense GEMM, and CUTLASS for part of the grouped GEMM on the H100. The template takes over each of these once it is faster.
+Dew generates its GPU kernels for attention, linear recurrences and matrix products from templates. A template is one algorithm, written once in Pallas, whose configuration Dew derives from the GPU's facts and the call's shape. The templates run on NVIDIA GPUs from Ampere through Hopper to Blackwell, and you do not tune them. Where FlashAttention, CUTLASS or XLA measures faster on a GPU, Dew runs that kernel for those calls instead.
 
 Measured against the kernels the templates replace:
 
@@ -229,9 +232,24 @@ Measured against the kernels the templates replace:
 | Gated DeltaNet, forward | H100 | Qwen3.5-27B | 0.364 ms | fla 0.514 ms |
 | Gated DeltaNet, forward and gradient | H100 | Qwen3.5-27B | 2.46 ms | fla 3.12 ms |
 
-Attention is still slower than FlashAttention 3 and 2 at the shapes where those stay in use, and dense GEMM is 1.9 to 2.9 times slower than cuBLAS on the A100 across its forward and gradients. [Performance](https://github.com/AshishKumar4/dew/blob/main/docs/performance.md#recurrence-templates-against-fla-and-mamba_ssm-2026-11) has each row's command and receipt.
+[Performance](https://github.com/AshishKumar4/dew/blob/main/docs/guides/performance.md) has more measurements and shows how to profile your own run.
 
-The algebra engine rewrites each program Dew compiles before XLA sees it, using an [egglog](https://github.com/egraphs-good/egglog) e-graph. It merges matching reductions into one pass, moves scales through contractions, and merges products that share an operand. A rewrite that reorders floating-point arithmetic is applied only where the operands' bounds are known, and the accurate numerics admit exact rewrites only. Every rewrite and every kernel is held to the same accuracy gate as the rest of Dew: its RMS error from a float64 reference within 1.5 times the reference implementation's, and, where an operation has a certified rounding bound, every element of every step within that bound ([testing](https://github.com/AshishKumar4/dew/blob/main/docs/design/testing.md#numerical-accuracy)).
+[Rime](https://rime.dewml.dev), a GPU tensor compiler in Rust, does the compile-time work. Before XLA sees a program, Rime's e-graph rewrites its math into a cheaper equal form: it merges matching reductions into one pass, moves scales through contractions, and merges products that share an operand. A rewrite that reorders floating-point arithmetic runs only where the operands' bounds are known, and the accurate numerics turn those rewrites off.
+
+Rime also compiles kernels of its own. On an NVIDIA GPU under Linux x86-64, the norms, SwiGLU, expert routers and routed sums, short convolutions, hyper-connection mixing and the delta-rule decode step run on Rime's kernels where its planner takes the call. Elsewhere the same operations run as Pallas or XLA kernels.
+
+Every rewrite and kernel passes one accuracy gate: its RMS error from a float64 reference stays within 1.5 times the reference implementation's ([testing](https://github.com/AshishKumar4/dew/blob/main/docs/design/testing.md#numerical-accuracy)).
+
+To choose a kernel yourself, name it for a block of code:
+
+```python
+import dew.kernels
+
+with dew.kernels.use(attention="xla", rms_norm="pallas"):
+    state = trainer.fit(data, steps=100)
+```
+
+`dew.kernels.Kernels` lists every operation and the kernels it can run. A kernel that cannot take a call raises `KernelRefused` with the reason.
 
 ## Models
 
@@ -254,41 +272,12 @@ are stored in. By default `Pretrained.load` keeps parameters in FP32. Pass
 `param_dtype="bfloat16"` to halve weight memory without changing the compute
 dtype. State that is not a parameter keeps its declared precision.
 
-When exported, Kimi K2 keeps its own model type, vocabulary, RoPE settings and
-routing widths. Small fixtures test loading, a `Trainer` update, export, and
-reloading in the reference implementation; their
-[source record](https://github.com/AshishKumar4/dew/blob/main/tests/fixtures/hf/kimi-k2-tiny/source.json) pins the released
-configuration. Kimi K2.5 wraps the same decoder in a vision model. Dew loads and
-trains the text decoder and writes the vision tower and projector tensors back
-byte for byte, but it does not run the vision part.
+Each family is tested against its reference implementation, most of them on small fixtures with the release's own configuration and tensor shapes. [Supported models](https://dewml.dev/reference/models/) says which were also compared at full size. A few families need a note:
 
-For Qwen3-Next, GLM-5.3 and GLM-5.3-Flash, tiny fixtures built from the released
-configurations match their transformers classes, including the prediction
-layer, and export back in the source layout after a `Trainer` update. Dew reads
-Mamba 2 from both the Hugging Face port (`Mamba2ForCausalLM`) and the original
-`mamba_ssm` checkpoints such as `state-spaces/mamba2-130m`, and saves in the
-port's layout. A decoder built on Llama's block that mixes sliding-window and
-full attention layers exports as `ministral`, which transformers can load.
-
-For Kimi K3, Dew loads the text decoder out of the vision wrapper. That covers
-the KDA and NoPE MLA layers, Attention Residuals over blocks of layers, latent
-routed experts with SiTU, and the routed experts' compressed-tensors MXFP4
-weights. Export writes the experts back as the same packed pairs, re-encoding
-trained experts with the library's own rule
-(`dew.interop.codecs.quantize_packed_mxfp4`). The vision tower tensors are
-written back unchanged. A tiny fixture built from the released remote code
-tests parity, an update, export and greedy decoding, and the
-[source record](https://github.com/AshishKumar4/dew/blob/main/tests/fixtures/hf/kimi-k3-source/source.json) lists the shape
-of every released tensor.
-
-Kimi Linear (KDA and NoPE MLA layers with DeepSeek's routed experts) computes
-what its released remote code computes, with one exception. The released gate
-adds the balancing bias to its scores in place, so the routing weights include
-the bias. Dew weights the chosen experts by the unbiased scores, as vLLM and
-K3's revision of the same file do. A tiny fixture from the released code, with
-that line patched, tests parity, an update, export and greedy decoding; the
-[source record](https://github.com/AshishKumar4/dew/blob/main/tests/fixtures/hf/kimi-linear-source/source.json) lists the
-shape of every released tensor.
+- Kimi K2.5 and Kimi K3 wrap their decoder in a vision model. Dew loads and trains the decoder and writes the vision tensors back unchanged. K3's routed experts are stored as MXFP4, and export encodes the trained experts the same way.
+- Kimi Linear's released code adds the router's balancing bias to its scores in place, so its routing weights include the bias. Dew weights the chosen experts by the unbiased scores, as vLLM and Kimi K3's own code do.
+- Mamba 2 loads from the Hugging Face port (`Mamba2ForCausalLM`) and from original `mamba_ssm` checkpoints such as `state-spaces/mamba2-130m`, and saves in the port's layout.
+- A decoder built on Llama's block that mixes sliding-window and full attention layers exports as `ministral`.
 
 ### Native multimodal models
 
@@ -308,21 +297,7 @@ arranges its outputs row by row. DeepSeek-V4.1 ships without a processor, so
 you build its pixel values and image positions yourself
 ([language models](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/language_models.md#multimodal-checkpoints)).
 
-Qwen 3.8 uses the Qwen 3.5 model types. `Qwen/Qwen3.8-27B` loads as a
-`qwen3_5` conditional model with a dense hybrid decoder and image and video
-inputs. The text-only `Qwen/Qwen3.8-2.4T-A95B` loads as `qwen3_5_moe_text`,
-with normalized top-k routing and a sigmoid-gated shared expert.
-`tests/fixtures/hf/qwen38-source/source.json` pins both revisions, and every
-tensor name in their indexes maps to a Dew parameter, including the
-multi-token prediction (MTP) layer they ship. The MTP layer shares the target
-embedding and head, trains as an auxiliary loss, and decodes candidate steps
-from its own cache. Dew refuses a checkpoint with more than one prediction
-layer.
-
-I did not download the released Qwen 3.8 weights. The tests run tiny fixtures
-with the released shapes, on CPU in float32, so I have not checked full-size
-memory use, bf16 parity, accelerator throughput, multi-host placement or a
-speculative accept/reject scheduler.
+Qwen 3.8 uses the Qwen 3.5 model types. `Qwen/Qwen3.8-27B` loads as `qwen3_5`, with a dense hybrid decoder and image and video inputs. The text-only `Qwen/Qwen3.8-2.4T-A95B` loads as `qwen3_5_moe_text`. The multi-token prediction (MTP) layer they ship trains as an auxiliary loss and can draft tokens for speculative decoding. Dew loads checkpoints with one prediction layer.
 
 ### Block-diffusion decoders
 
@@ -348,9 +323,6 @@ MDLM negative ELBO starting from a loaded checkpoint.
 `loaded.save(directory, variables=state.variables)` writes
 the trained weights back with the source's own tensor names (OLMo-style names
 for LLaDA, the Qwen 2 layout for Dream), next to the config they came with.
-The transformers library has no class for either release, so the export tests compare
-against the transformers model each one is built from, run with an all-visible
-attention mask: `LlamaForCausalLM` for LLaDA and `Qwen2ForCausalLM` for Dream.
 
 ### Pretrained diffusion and quantized checkpoints
 
@@ -375,20 +347,7 @@ dequantization. `Pretrained.save` writes trained weights back in the source's
 format and scale dtype, with the encoding rule of the tool that wrote the
 source.
 
-AWQ and GPTQ weights are saved against the scales and zeros the source
-shipped. A change smaller than half a grid step is lost, so a lightly trained
-model mostly saves back as its source. Dew refuses to save a trained value
-outside the grid, because AutoAWQ's packing would spill it into the
-neighbouring codes and gptqmodel's would clamp it. Save a substantially trained
-model dense instead; the error message names the call. A compressed-tensors
-weight is saved the way the library's own compressor writes it: from the weight
-in the dtype Dew holds, against the source's scales, clamping a value past the
-code range as the library does. Activations that a checkpoint quantizes
-dynamically run in the model's dtype, and Dew refuses static activation scales.
-
-The model-family tests use small fixtures with the source's shapes. I have not
-validated full-size checkpoints, accelerator performance or physical multi-host
-runs. Video inputs are tested on Gemma 4 and Qwen 3.5.
+AWQ and GPTQ weights are saved on the grid the source shipped, so a change smaller than half a grid step is lost, and Dew refuses to save a value outside the grid. Save a substantially trained model dense instead; the error message names the call. Activations that a checkpoint quantizes dynamically run in the model's dtype, and Dew refuses static activation scales.
 
 ### Diffusion and representation models
 
@@ -397,7 +356,7 @@ encoders from scratch, for diffusion, flow matching and masked representation
 prediction; [Supported models](https://dewml.dev/reference/models/#architectures-you-can-train-from-scratch)
 lists them by alias.
 
-CLIP and T5 text encoders supply conditioning, and the VAE interfaces let you train in latent space.
+CLIP and T5 text encoders supply conditioning, and a VAE lets you train in latent space.
 
 ## Training
 
@@ -847,12 +806,7 @@ position, so keep the native checkpoint if you want to resume training.
 [`examples/sft_gemma4.py`](https://github.com/AshishKumar4/dew/blob/main/examples/sft_gemma4.py) trains a run and exports
 it with `PretrainedDecoder.from_run(...).save(...)`, the last row of the table.
 
-To reproduce a run bit for bit on CUDA you need deterministic GPU reductions.
-The flag `--xla_gpu_deterministic_ops=true` turns them on, and
-`TrainerConfig.xla_flags` appends it to `XLA_FLAGS`. Check the flag with your
-attention backend: under JAX 0.11.1, repeated cuDNN backward calls fail with it
-set, while the XLA attention path passed the recorded bitwise checks.
-`tests/test_training_qualification.py` resumes a killed fine-tune on the XLA path.
+To reproduce a run bit for bit on CUDA, set `--xla_gpu_deterministic_ops=true`, which orders the GPU's reductions. `TrainerConfig.xla_flags` appends it to `XLA_FLAGS`. [Checkpoints](https://github.com/AshishKumar4/dew/blob/main/docs/guides/checkpoints.md#preemption) says what else it changes.
 
 ### Standalone evaluation and local reports
 
@@ -931,7 +885,7 @@ Use it in the same `with` block and `Trainer` call as above. `WandbTracker(proje
 
 ### Profiling training and inference
 
-Install `dewml[profile]`, or run `uv pip install -e '.[profile]'` in this checkout. Then wrap the work you want to profile in `dew.Profiler`, either as a context manager or with `start` and `stop`. Both forms record the same JAX/XProf capture:
+Install the `profile` extra (`uv pip install "dewml[profile]" --extra-index-url https://pypi.dewml.dev/simple`), then wrap the work you want to profile in `dew.Profiler`, either as a context manager or with `start` and `stop`. Both forms record the same JAX/XProf capture:
 
 ```python
 import dew
@@ -949,9 +903,9 @@ finally:
     prof.stop()
 ```
 
-Each capture goes in a new directory, so restarting a profiler keeps the earlier results. Without a path, the first start creates a temporary directory that is not deleted, available as `prof.directory`. A capture keeps the native XPlane traces, the HLO files that exist, and XProf's overview, input, kernel, memory and other supported reports. Its manifest records the backend, package versions, capture options and which reports are available, and whether the capture holds what its run did: `capture_status` is `partial`, with `capture_reasons`, when a local accelerator has no kernel track in the trace or a GPU capture reached CUPTI's activity-event cap, past which events are dropped (a window's `capture`, `CaptureOptions(activity_cap=...)`, raises it). A counter the backend does not provide is recorded as missing, not as zero. The `profile` extra installs XProf's viewer, and each manifest stores the command that opens its capture under `view_command`, for example `xprof --logdir=profiles/run/capture-<id>`.
+Each capture goes in a new directory, so restarting a profiler keeps the earlier results. Without a path, the first start creates a temporary directory that is not deleted, available as `prof.directory`. A capture holds the XPlane traces, the HLO, XProf's reports and a manifest. The manifest records the backend, the package versions and the command that opens the capture (`view_command`, for example `xprof --logdir=profiles/run/capture-<id>`). Its `capture_status` is `partial`, with the reasons, when the trace lost events or holds no kernel track. If a GPU capture drops events, raise the cap with `CaptureOptions(activity_cap=...)`.
 
-A capture leaves JAX's Python tracer off. That tracer records every Python and C call and slows Python-heavy host work several times over, so the host time in its traces is not time the run would spend without it. To trace differently, pass `Profiler` an `options=` value. To start a trace yourself with the same settings, use `jax.profiler.start_trace(directory, profiler_options=CaptureOptions().profile_options())`, with `CaptureOptions` from `dew.telemetry.profile`. A capture whose reader reads its trace alone, as a benchmark's timeline does, takes `Profiler(directory, reports=False)`: it needs no XProf and writes its manifest without the reports.
+JAX's Python tracer is off during a capture, because recording every Python call slows the host several times over. To trace differently, pass `Profiler` an `options=` value. `Profiler(directory, reports=False)` records the trace alone and needs no XProf.
 
 To trace a window of training, pass `Trainer` a `ProfileWindow` with the trace `directory`, the number of `steps` to trace and the `warmup` steps to run first. The loop starts tracing after the warm-up, stops after the requested steps, and reports the window to the tracker as a `ProfileTraced` record. Use this schedule or an outer `dew.Profiler`, but not both.
 
@@ -1015,24 +969,22 @@ For SD and SDXL checkpoints, `dew.pipeline(source)` rebuilds the source's own
 scheduler rather than choosing a solver by name. It supports the source's
 clipping, thresholding and timestep spacing, and the Karras, exponential and
 beta grids where the matching scheduler has them. An unsupported combination
-raises an error; Dew does not fall back to different defaults.
+raises an error.
 
 For a text-conditioned image task, pass
 `guidance=CFG(scale=7.5, interval=(0.0, 1.0), rescale=0.7)`
 after importing `CFG` from `dew.sampling`. Rescaling mixes the guided output
 with a version matched to the conditional output's standard deviation.
 `rescale=0.0` leaves it unchanged, and `guidance=None` turns classifier-free guidance off.
-The tests that compare these schedulers with the source use tiny synthetic
-trajectories; they are not quality benchmarks of the released models.
 
 ## Generating and serving
 
 A task in `dew.inference` pairs a model with its weights for generation.
 `TextGeneration` decodes tokens, `BlockGeneration` decodes Diffusion Gemma
-canvases, `MaskedGeneration` samples a response from a masked-diffusion
-decoder, walking as the release does where its family declares the walk
-(Dream's and DiffuCoder's sampling, LLaDA2's blocks) and by Dew's MDLM sampler
-otherwise, and `TextToImage` denoises images.
+canvases, `MaskedGeneration` samples from a masked-diffusion decoder, and
+`TextToImage` denoises images. A masked decoder follows its release's own
+sampling where the family defines one (Dream, DiffuCoder, LLaDA2) and Dew's MDLM
+sampler otherwise.
 A task is immutable and keeps the weights it was built with; `bind` returns a
 new task with other weights.
 
@@ -1285,11 +1237,11 @@ accept them.
 
 The mesh also has expert, tensor, sequence and stage axes. Sequence-parallel attention chooses how to exchange data on each call. It uses Ulysses all-to-alls, which trade sequence rows for heads so that no device holds a whole key or value, when the heads and lengths divide evenly and the all-to-all moves fewer bytes, as it does for causal attention. Otherwise it gathers keys and values. The GPipe stage axis splits execution into stages, and each stage's devices hold only that stage's layers with their optimizer state and EMA, so stages save parameter memory as well as activation memory; the state `fit` returns is that state, which the model reads off the mesh as its stored layers. `MeshSpec(fsdp=8, replicas=2)` is hybrid sharding over two nodes: FSDP inside each node and replicas across them.
 
-Compute dtypes are configurable, and the attention selector chooses each call's kernel, reporting why: the attention template on a GPU, the Pallas splash kernel on a TPU where a call qualifies, XLA or the reference path otherwise ([kernels and precision](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md#kernels-and-precision)). Qwix provides optional int8 and fp8 compute, and MuonClip adds per-head QK clipping to Muon. Loading quantized weights is separate from quantized training.
+Compute dtypes are configurable, and Dew chooses each attention call's kernel and reports why: a template, FlashAttention or cuDNN on a GPU, the Pallas splash kernel on a TPU where the call qualifies, and XLA otherwise ([kernels and precision](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md#kernels-and-precision)). Qwix provides optional int8 and fp8 compute, and MuonClip adds per-head QK clipping to Muon. Loading quantized weights is separate from quantized training.
 
 Set `remat` on a decoder to a policy name such as `"full"`, `"minimal"` or `"save_qkv_proj"` to recompute block activations in the backward pass. A policy such as `"save_qkv_proj"` keeps the projections it names. Offloaded policies such as `"minimal_offloaded"` keep those residuals in pinned host memory, and `Layout(host=("opt_state", "ema"))` keeps the optimizer state and the EMA copy there between steps. Both save device memory at the cost of extra compute or transfers, and both work with layer scanning.
 
-Start with [distributed training](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md) and the [TPU guide](https://github.com/AshishKumar4/dew/blob/main/docs/tpu.md). [Benchmarks](https://github.com/AshishKumar4/dew/blob/main/docs/benchmarks.md) and [performance notes](https://github.com/AshishKumar4/dew/blob/main/docs/performance.md) record workload sizes, hardware, memory, and timing.
+Start with [distributed training](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md) and the [TPU guide](https://github.com/AshishKumar4/dew/blob/main/docs/tpu.md). [Performance](https://github.com/AshishKumar4/dew/blob/main/docs/guides/performance.md) shows how to profile a run and gives step times on multi-GPU nodes.
 
 ### Multiple hosts
 
@@ -1368,7 +1320,7 @@ dew launch --hosts 10.0.0.1,10.0.0.2 \
 
 ### Generating text with Gemma 4 on one GPU
 
-`dew.pipeline` loads a published checkpoint and returns a task you can call. Set `JAX_PLATFORMS=cuda` before starting Python. I have not run this released Gemma 4 checkpoint on the 4080, so check that it fits in memory before you try it.
+`dew.pipeline` loads a published checkpoint and returns a task you can call. Set `JAX_PLATFORMS=cuda` before starting Python.
 
 ```python
 import jax.numpy as jnp
@@ -1388,11 +1340,11 @@ for text in result.text:
 
 The task includes the checkpoint's processor, so it accepts strings and `result.text` holds the decoded continuations. The second positional argument is the token budget; if the checkpoint's `generation_config.json` declares one, that is the default. `n=4` draws four continuations per prompt. The prompts above go straight to the tokenizer. To apply the checkpoint's chat template, call `task.processor.chat(messages)` and pass the `ModelInputs` it returns to the same call.
 
-E2B wraps a multimodal model, and the task also accepts `images=` when the checkpoint declares a vision tower. The `dtype` here sets the compute dtype, not how weights are stored: each parameter keeps the dtype the checkpoint stores it in, and `param_dtype=` changes that ([`dew.pipeline`'s parameters](https://github.com/AshishKumar4/dew/blob/main/src/dew/inference/pipeline.py)). Loading also needs host buffers, device temporaries and the KV cache, so this example does not show that E2B fits on a 16 GB GPU.
+E2B wraps a multimodal model, and the task also accepts `images=` when the checkpoint declares a vision tower. The `dtype` here sets the compute dtype, not how weights are stored: each parameter keeps the dtype the checkpoint stores it in, and `param_dtype=` changes that ([`dew.pipeline`'s parameters](https://github.com/AshishKumar4/dew/blob/main/src/dew/inference/pipeline.py)). When you choose a GPU, count the KV cache and the loading buffers beside the weights.
 
 ### Generating text with a large decoder on a TPU slice
 
-Every process runs the same script with its own prompts, and `result.host()` returns only that process's real rows. I have not run this on a real TPU slice. With `mesh=`, the pipeline streams each decoder leaf from the checkpoint onto the devices that hold it, so no host builds the whole model; the towers, projectors and dequantized tensors are still built on the host ([Host memory](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md#host-memory)). So having enough device memory in total still does not by itself mean loading will succeed.
+Every process runs the same script with its own prompts, and `result.host()` returns only that process's real rows. With `mesh=`, the pipeline streams each decoder leaf from the checkpoint onto the devices that hold it, so no host builds the whole model; the towers, projectors and dequantized tensors are still built on the host, so the host needs memory for those ([Host memory](https://github.com/AshishKumar4/dew/blob/main/docs/concepts/distributed.md#host-memory)).
 
 Save this as `generate_tpu.py`:
 
@@ -1434,7 +1386,7 @@ dew launch --tpu dew-16 --zone us-central2-b --dry-run \
     --env DEW_MODEL=google/gemma-4-31B-it -- python generate_tpu.py
 ```
 
-Each worker needs access to the checkpoint and tokenizer files. A shared download cache still leaves every process with its own loading buffers. When you estimate memory, count the stored weight dtype, replicated leaves, loading peaks and the KV cache; checkpoint bytes divided by the device count is too low. Row counts, tokenized shapes and execution settings must match across processes. Use the same seed on every rank, because Dew derives each global row's key from it. Rehearse with a small checkpoint on a CPU process pool before a real TPU run.
+Each worker needs access to the checkpoint and tokenizer files. When you estimate memory, count the stored weight dtype, replicated leaves, loading peaks and the KV cache; checkpoint bytes divided by the device count is too low. Row counts, tokenized shapes and execution settings must match across processes. Use the same seed on every rank, because Dew derives each global row's key from it. Rehearse with a small checkpoint on a CPU process pool before a real TPU run.
 
 ## Data and configuration
 

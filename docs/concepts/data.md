@@ -157,7 +157,7 @@ finally:
 
 Use a fresh output directory: exports commit immutable shards and a manifest, and refuse an existing publication. Export validation to a second URL and read it as a second `TokenFiles` source. A store's tokenizer, dtype and document boundaries come from its producer metadata.
 
-`presets.lm` ends each document with the tokenizer's EOS where it has one (`eos=True` always, `eos=False` never). Nothing is held out unless the chain says so: `holdout(tokens=0.01, fields=("text",))` holds out the first hundredth of a finite order's tokens, and a token store keeps its producer's own validation split, read as a second source. Streamed runs need producer-published token splits. Records held out by slice, `holdout(records=256)`, are read by index; a streamed read holds out by identity, `holdout(f)`, whose validation pass streams the whole source: over the 7,169 records of Oxford Flowers' Hub train split, a 1% pass took 11.2 s against 0.3 s for the 256-record slice read by index.
+`presets.lm` ends each document with the tokenizer's EOS where it has one (`eos=True` always, `eos=False` never). Nothing is held out unless the chain says so: `holdout(tokens=0.01, fields=("text",))` holds out the first hundredth of a finite order's tokens, and a token store keeps its producer's own validation split, read as a second source. Streamed runs need producer-published token splits. Records held out by slice, `holdout(records=256)`, are read by index; a streamed read holds out by identity, `holdout(f)`, whose validation pass streams the whole source: over the 7,169 records of Oxford Flowers on the Hub, a 1% pass took 11.2 s, and reading a 256-record slice by index took 0.3 s.
 
 ## Mixtures, objectives and order
 
@@ -188,11 +188,11 @@ batches = (data.flat_map(text.Chunks(2049, overlap=1)).pack(seq_len=2049)
 
 ## Token-budget batches
 
-`Pipeline.batch(tokens=24576)` takes as many rows as a token budget holds rather than a row count. Every row holds the same number of tokens, which the stage that lays the rows out states (`pack` and `windows`, each its inputs a row) or a record step declaring `TokenGeometry` (`FixedTokens` for rows a chain does not lay out itself, `PackedRows` for packed decision windows); the compiler does not guess from field names, and a budget that is not whole rows is refused.
+`batch(tokens=24576)` takes as many rows as a token budget holds rather than a row count. Every row holds the same number of tokens, which the stage that lays the rows out states (`pack` and `windows`, each its inputs a row) or a record step declaring `TokenGeometry` (`FixedTokens` for rows a chain does not lay out itself, `PackedRows` for packed decision windows); the compiler does not guess from field names, and a budget that is not whole rows is refused.
 
-A run configuration takes the micro-batch from the chain's `batch(tokens=24576)` and the update from `--trainer.update-tokens 98304`. Both budgets are positive, and update_tokens must divide into whole micro-batches. Prepared.run records the derived accumulation (four in this example); an explicitly conflicting accumulation is refused. Row-batch ramps cannot be combined with token budgets.
+A run configuration takes the micro-batch from the chain's `batch(tokens=24576)` and the update from `--trainer.update-tokens 98304`. Both budgets are positive, and update_tokens must divide into whole micro-batches. The run records the accumulation it derives (four here), and refuses a conflicting one you set. Row-batch ramps cannot be combined with token budgets.
 
-A first-fit or best-fit `Pipeline.pack(seq_len)` places each document whole and refuses one longer than its window: `flat_map(text.Chunks(seq_len))` just before it cuts documents into window-long pieces, which a store's plan of document lengths cuts alike. `Pipeline.pack(seq_len, segments=..., along=...)` packs rows of several axes, first-fit as Grain's packer places and lays them (Dew's own packer, on the placement its plans of lengths follow): `along` names fields packed on axes of their own, each to its own length, and `segments` bounds the rows a window holds. Its options (`bins`, `segments`, `policy`, `along`) are the ones a memory, indexed and streamed read lay out alike; `shuffle` after `pack` orders the windows. Decision rows pack this way, their questions along a second axis. Packed causal LM geometry keeps its shifted final ID; denoising objectives declare their own sequence geometry.
+A first-fit or best-fit `pack(seq_len)` places each document whole and refuses one longer than its window: `flat_map(text.Chunks(seq_len))` just before it cuts documents into window-long pieces, which a store's plan of document lengths cuts alike. `pack(seq_len, segments=..., along=...)` packs rows of several axes, first-fit as Grain's packer places and lays them (Dew's own packer, on the placement its plans of lengths follow): `along` names fields packed on axes of their own, each to its own length, and `segments` bounds the rows a window holds. Its options (`bins`, `segments`, `policy`, `along`) are the ones a memory, indexed and streamed read lay out alike; `shuffle` after `pack` orders the windows. Decision rows pack this way, their questions along a second axis. Packed causal LM geometry keeps its shifted final ID; denoising objectives declare their own sequence geometry.
 
 ## Decision layouts and explicit order
 
@@ -228,79 +228,16 @@ With it, `r2://bucket/path` reads and publishes through s3fs with those options.
 
 Each record's key comes from Grain's data seed and position. Changing reader threads or batch placement changes no augmentation draw. A backend change changes the transform and cannot be substituted silently on resume. Validation keeps the host's deterministic resize.
 
-### Which augmentation helps, measured
+Augmenting on the device frees host CPU for decoding. In a small, input-bound training run on one RTX 4080, moving it there raised throughput from 575 to 874 images per second.
 
-On fixed data each of `augment=True`'s three steps adds to a classifier's accuracy. [tools/benchmark_augmentation.py](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_augmentation.py) trains a small residual network (2.8M parameters) on Oxford Flowers 102's 1,020 training images at 64 pixels for 3,000 steps at batch 64, once per policy and seed, and scores it on the 6,149 test images, resized and never augmented. A seed draws the weights and the data's order and augmentation alike, the same for every policy, so policies are compared seed by seed. Measured on 2026-10-29 on one H100 (jax 0.12.0.1.post35), three seeds each, as the mean ± the sample standard deviation over the seeds (not a confidence interval):
+Each of the three steps helped a small residual network (2.8M parameters) trained on Oxford Flowers' 1,020 training images at 64 pixels for 3,000 steps. The score is top-1 accuracy on the 6,149 test images, over three seeds ([the study](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_augmentation.py)):
 
-| Policy (`images.DeviceAugment`) | Test top-1, mean ± SD (n = 3) |
-|---|---|
+| `images.DeviceAugment` | Test top-1, mean ± standard deviation |
+|---|---:|
 | none | 38.5% ± 1.3 |
 | `flip=True` | 40.1% ± 0.8 |
 | `flip=True, crop_scale=(0.35, 1.0)`, staged at 80 px | 43.7% ± 1.1 |
-| the same with `jitter=True` (`augment=True`'s three) | 45.3% ± 0.4 |
-
-In every seed each added step raised the accuracy: the flip by 1.1 to 2.2 points over none, the random crop by 3.1 to 4.2 over the flip, the largest gain here (3.7 on average), and colour jitter by 0.8 to 2.1 over the crop. The last batch's training loss ended at 0.0005 to 0.0007 with the flip alone and 0.012 to 0.022 with all three. `python tools/benchmark_augmentation.py --output augmentation.json` runs the study again; `--policies`, `--seeds` and `--steps` narrow it.
-
-The following measurements predate the chain. They compare decoder and augmentation implementations on the stated machine, not startup or remote-storage performance of the new compiler.
-
-Measured on 2026-10-01 with an RTX 4080 (16 GB) and an i9-12900K, JAX
-0.11.2.post3, OpenCV 5.0.0, Pillow 11.3.0, TFDS 4.9.10 and torchvision
-0.29.0+cpu. A three-image probe first checked the decoder calls; the numbers
-below use 512 Flowers JPEGs, RGB in stored orientation, the same 128-square
-final OpenCV resize, and the median of three passes. OpenCV used one thread;
-the GPU runner capped the host job at four CPU cores.
-
-| Decode + resize | Median images/s | Range over 3 passes | Decoder threads |
-|---|---:|---:|---:|
-| OpenCV, full JPEG decode | 613 | 486–642 | 1 |
-| PIL, full JPEG decode | 554 | 537–557 | 1 |
-| TFDS NumPy decoder | 614 | 590–665 | 1 |
-| torchvision CPU decoder | 646 | 507–734 | 1 |
-| Existing OpenCV reduced JPEG decode | 761 | 745–810 | 1 |
-
-TFDS and torchvision did not beat Dew's existing reduced OpenCV path on this
-corpus and size, so the default stays OpenCV. The full-resolution decoders
-ran serially, one thread per image, and OpenCV and Torch also had their
-thread pools limited to one. I did not measure a reduced Pillow decode
-(`Image.draft`), so OpenCV is the fastest of the paths measured here, and the
-table says nothing about reduced Pillow preprocessing.
-
-The full-resolution decoders produced identical resized bytes on these 512
-images. The existing reduced JPEG decode is a different decode, with a maximum
-pixel difference of 56 against full decode here, and device augmentation does
-not change it. The TFDS row measures TFDS's ArrayRecord NumPy decoder, not a
-TensorFlow `tf.data` graph or its scheduling.
-
-The full Flowers source was warmed before either pipeline ran. Each run used
-batch 32, four Grain reader threads, five warmup batches and three intervals
-of 60 batches. CPU time is summed over the reader threads, so it measures
-work and not wall-clock latency.
-
-| Augmentation | Host images/s | Device images/s | Host CPU ms/batch, before → after |
-|---|---:|---:|---:|
-| Flip + colour jitter | 1,097 | 1,681 | 65.96 → 47.20 |
-| Crop (area 0.6–1.0) + flip + colour jitter | 998 | 2,002 | 83.95 → 47.98 |
-
-In real prefetched `Trainer` updates on one RTX 4080, throughput went from 575
-to 874 images/s (1.52×) when augmentation moved to the device. The model was a
-small pixel-EDM SimpleDiT with patch 16, width 32, one layer, four heads and
-float32/HIGHEST computation, and each backend ran 185 updates. This small
-model is input-bound, so the number is not a large-model speedup. Decode and
-the staging resize are still host work after augmentation moves to the device.
-
-The CUDA autotuner printed a delay-kernel timing warning during compilation.
-These numbers come from synchronized wall-clock intervals after compilation
-and warmup, not from the autotuner's kernel timer.
-
-```bash
-python tools/benchmark_image_pipeline.py \
-    --flowers data/oxford_flowers102/2.1.1 \
-    --images 512 --repeats 3 --batch 32 --steps 60 --threads 4 \
-    --out image-pipeline.json
-```
-
-The [raw measurements](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/measurements/data-rtx4080.json)
-include each timing interval, the image-byte SHA-256 and the example outputs.
+| the same with `jitter=True` | 45.3% ± 0.4 |
 
 ## Position and multiple processes
 

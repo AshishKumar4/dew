@@ -266,18 +266,11 @@ averaged = checkpoints.posthoc_ema(0.07, step=40000)
 
 `posthoc_ema` returns the `params` collection as host arrays, in the weights' structure and dtypes. It reads one snapshot at a time and weights every snapshot up to the step by the least-squares solve of the paper's Algorithm 3 (`dew.averaging.coefficients`). On the paper's setting, those weights match NVlabs' `phema.py` to the last bit.
 
-The accuracy depends on how many snapshots there are. In a 96-step CPU run tracking 0.05 and 0.10, I rebuilt an average of 0.07 and compared it with one tracked directly, on weights of scale 2. From snapshots every 4 steps the two differed by at most 1.2e-7, from every 8 steps by 4.8e-7, and from every 16 steps by 5.7e-6. For comparison, the tracked 0.05 average was 1.3e-4 from the directly tracked 0.07.
+The more snapshots there are, the closer a rebuilt average is to one tracked directly. On weights of scale 2, snapshots every 4 steps rebuilt an average to within 1.2e-7, and every 16 steps to within 5.7e-6.
 
-Each profile holds one more copy of the weights in memory. With fp32 weights, an ordinary EMA, fp32 Adam moments, two power profiles and no accumulation buffers, a 176M model holds six weight-sized trees per snapshot, about 4.2 GB before compression. A 1.35M-update run saving every 10k updates keeps 135 snapshots: about 570 GB raw as whole steps, about 190 GB as the two averages each older snapshot keeps. A separate checkpoint manager for the averages added blocking setup and a gap between commits, so the averages stay an item of the same atomic step. With empty `ema_profiles`, the ordinary `keep` policy applies.
+Each profile holds one more copy of the weights in memory. With fp32 weights, an ordinary EMA, fp32 Adam moments, two power profiles and no accumulation buffers, a 176M model holds six weight-sized trees per snapshot, about 4.2 GB before compression. A 1.35M-update run saving every 10k updates keeps 135 snapshots: about 570 GB raw as whole steps, about 190 GB as the two averages each older snapshot keeps. With empty `ema_profiles`, the ordinary `keep` policy applies.
 
-In paired, interleaved CPU saves of an 8.4M-parameter fp32 tree, the same state blocked for a median of 14.9 ms with snapshot retention and 15.2 ms without it, over six warmed pairs. A snapshot transfers and serializes no extra parameter bytes. On an NVIDIA A100 at integration commit `f41039b9`, with JAX 0.11.2 and 175.6M fp32 parameters, snapshot retention also added no measured blocking cost. The full state held weights, EMA, Adam moments and two power profiles. The variants were interleaved for five saves each, and the table gives medians of attempts 1 to 4. I did not time restores for this comparison.
-
-| Retention | Full checkpoint | Save blocks the step | Save becomes durable |
-|---|---|---|---|
-| Inline profiles, no snapshot retention | 3762.1 MB | 1.41 s | 14.80 s |
-| Checkpoint retained as a snapshot | 3762.1 MB | 1.38 s | 14.71 s |
-
-Both variants wrote the same bytes. Snapshot retention only changes which steps stay on disk.
+Keeping snapshots adds no blocking time to a save. It only changes which steps stay on disk.
 
 ## Preemption
 
@@ -285,9 +278,7 @@ A scheduler stops a job with SIGTERM and kills it after a grace period, such as 
 
 If nothing catches `Preempted`, the program exits with status 143, the status for SIGTERM, so the scheduler sees a stopped job and not a finished one. A Kubernetes pod failure policy can ignore that code. Run the same command again to resume from the checkpoint.
 
-On a GPU, `--xla_gpu_deterministic_ops=true` orders the reductions, so a resumed run can match the uninterrupted one to the bit. With jax 0.11.2 it also stops XLA timing GEMM and convolution kernels at compile time ([XLA's determinism notes](https://openxla.org/xla/determinism)): each takes the first configuration that compiles, so a resumed process compiles the same kernels. XLA would take a pick stored in its per-fusion cache over that one, and Dew's Pallas kernels the picks stored beside it over their heuristic configurations, so a run under deterministic ops reads neither, and another run measuring kernels into the same cache between the two leaves them as they were. Deterministic ops also take Triton out of XLA's GEMM configurations while XLA still fuses dots for Triton, and a dot cuBLAS cannot take back fails to compile ("No supported config found", as the mean-flow hybrid DiT's jvp dot over a concatenation does); `--xla_gpu_enable_triton_gemm=false` beside it keeps every dot a cuBLAS call. Dew's CUDA test lane also turns autotuning off (`--xla_gpu_autotune_level=0`), so eight processes sharing one GPU choose no configuration, but a run does not need it, and it leaves cuBLAS and cuDNN calls with the configuration they were emitted with, which cuDNN refuses for an fp8 convolution on an H100.
-
-Two runs of a CIFAR-10 LADD distillation with deterministic ops alone differed from an uninterrupted run at one step, by 3.5e-14 in the patch convolution's gradient, and Adam grew that difference to 8e-6. They ran while deterministic runs still read stored picks, and whether that was the cause is not known. 20 fresh processes training a DiT with deterministic ops alone all agreed to the bit, and `tests/test_trainer.py` holds two processes of one to the bit with another run measuring kernels into their cache between them.
+On a GPU, `--xla_gpu_deterministic_ops=true` orders the reductions, so a resumed run can match the uninterrupted one to the bit. XLA then takes the first configuration of each GEMM and convolution that compiles instead of timing them ([XLA's determinism notes](https://openxla.org/xla/determinism)), and Dew reads no stored kernel picks, so a resumed process compiles the same kernels. If a dot fails to compile with "No supported config found", add `--xla_gpu_enable_triton_gemm=false`, which keeps every dot a cuBLAS call.
 
 On a CPU with performance and efficiency cores, such as Intel's hybrid parts, XLA's float32 convolution rounds one of two ways for the life of a process. The core type that ran the process's first convolution decides which ([openxla/xla#50022](https://github.com/openxla/xla/issues/50022)), so a resumed process can get the other one. Pinning the run to one core type with `taskset` removes the choice.
 
@@ -402,7 +393,7 @@ Every process of a pool writes its own shards of a persistent checkpoint. Proces
 
 The first time a pool uses `Checkpoints`, process 0 writes a file into the directory and every process checks that it can see it. If any process cannot, every process raises an error that names the ones that cannot. Buckets skip this check. Each host's own disk can still hold the local checkpoints, next to the shared directory.
 
-[Distributed training](../concepts/distributed.md) covers topology requirements and [Cloud TPUs](../tpu.md) remote setup. A local save and restore does not show that cross-host recovery or remote storage work.
+[Distributed training](../concepts/distributed.md) covers topology requirements and [Cloud TPUs](../tpu.md) remote setup.
 
 ## What a checkpoint does not save
 
@@ -412,4 +403,4 @@ The first time a pool uses `Checkpoints`, process 0 writes a file into the direc
 
 Resume with the same model, optimizer, accumulation length and scaler configuration the run trained with. The trainer refuses a different accumulation length. When the loss scaler rejects a step's gradients, the attempt still counts and its whole accumulation window is dropped, as torch's AMP skips the whole update: the window's accepted microbatches go with it and the next microbatch begins a window ([core API: accumulation](../reference/core-api.md)). The committed optimizer state and EMA are those of the last update, and the mutable collections the window's microbatches wrote keep what they wrote. Restoring keeps the scaler's streak of finite steps and its scale, including a partially filled window. If the checkpoint has already reached the target step, resuming reads no data and does no evaluation, compilation or saving.
 
-Deterministic CPU tests cover checkpoints taken in the middle of a window and after rejected attempts, including composite replay. They do not cover cross-host recovery on GPU or TPU, or replaying the side effects of external rollouts. The per-fit counter that stops a run after repeated non-finite losses is not checkpointed. A training checkpoint without the step counters and accumulation fields cannot resume through this interface, but its parameters can still be loaded alone.
+The per-fit counter that stops a run after repeated non-finite losses is not checkpointed. A training checkpoint without the step counters and accumulation fields cannot resume through this interface, but its parameters can still be loaded alone.

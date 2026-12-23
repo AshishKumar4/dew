@@ -75,8 +75,7 @@ export const groups = [
 		items: [
 			{ source: 'docs/design/architecture.md', slug: 'reference/architecture', label: 'How Dew works' },
 			{ source: 'docs/models.md', slug: 'reference/models', label: 'Supported models' },
-			{ source: 'docs/performance.md', slug: 'reference/performance', label: 'Performance' },
-			{ source: 'docs/benchmarks.md', slug: 'reference/benchmarks', label: 'Step benchmarks' },
+			{ source: 'docs/guides/performance.md', slug: 'reference/performance', label: 'Performance' },
 			{ source: 'docs/references.md', slug: 'reference/papers', label: 'Papers and attribution' },
 			{ source: 'CONTRIBUTING.md', slug: 'contributing', label: 'Contributing' },
 		],
@@ -102,9 +101,9 @@ export const groups = [
 	},
 ];
 
-// Research notes and design history stay in the repository, the architecture page
-// (listed above) aside. Links to them from a docs page go to GitHub; a link to any
-// other `docs/` page must be listed above.
-export const repositoryOnly = ['docs/research/', 'docs/design/'];
+// Research notes, design history and measurement records stay in the repository, the
+// architecture page (listed above) aside. Links to them from a docs page go to GitHub;
+// a link to any other `docs/` page must be listed above.
+export const repositoryOnly = ['docs/research/', 'docs/design/', 'docs/performance.md', 'docs/benchmarks.md'];
 
 export const pages = groups.flatMap((group) => group.items ?? []);

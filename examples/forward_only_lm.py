@@ -10,7 +10,7 @@ BPE-4096 tokenizer, checked against its pinned hashes. This trains Dew's decoder
 37.7M-parameter GPT (8 layers of width 512, 8 heads of 64, 4,096 ids, rows of 2,048 predictions, windows
 of half a row on three layers in four and the last layer whole, logits capped at 15, an untied head) on
 the first `--tokens` of it, one epoch of 8 rows a step, and scores Noise's validation rows every
-`--eval-every` steps. Four of Dust's block features are not Dew's (ledger 1852): its value embeddings, its
+`--eval-every` steps. Four of Dust's block features are not in this model: its value embeddings, its
 residual mix with the first layer's input, its parameter-free norms and its ungated ReLU^2 MLP, which a
 gated SwiGLU of the same parameter count stands in for. So the model is Dust's shape, not Dust's model,
 and the comparison is of the two learning rules on one model.
