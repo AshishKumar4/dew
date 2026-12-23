@@ -1059,8 +1059,8 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
             '"test_form[heavy-one]": {"seeds": 128, "per_task": 16}', entry)})
         with pytest.raises(ci.session.Unplannable):
             ci.plan(30.0, {})
-    # A listed parameter's mark under an id pytest would not keep: escaped, or numbered beside an arm of the same,
-    # marked or not, stated or its value's.
+    # A listed parameter's mark under an id pytest would not keep: escaped, or numbered beside an arm of the
+    # same, marked or not, stated or its value's.
     mark = "pytest.mark.check1_shards(seeds=128, per_task=16)"
     for arms in (f"pytest.param(1, id='gr\u00f6sse', marks={mark})",
                  f"pytest.param(1, id='one', marks={mark}), pytest.param(2, id='one')",

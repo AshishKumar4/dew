@@ -856,7 +856,13 @@ def main(argv: Sequence[str]) -> None:
     state = temp / "asked.json"
     match argv:
         case ["pythons"]:
-            tasks = [task for bundle in payload()["shards"] for task in bundle["tasks"]]
+            given = payload()
+            runners = given.get("runners") or len(given["shards"])
+            asked = json.loads(os.environ["INPUT_RUNNERS"])
+            if asked != [*range(runners)]:
+                # Fewer would run the bundles late, or never, and say nothing of it.
+                raise SystemExit(f"the bundles were cut for runners 0 to {runners - 1}; this run has {asked}")
+            tasks = [task for bundle in given["shards"] for task in bundle["tasks"]]
             print(*sorted({str(task["python"]) for task in tasks}))
         case ["pick", runner, prefix]:
             asked = json.loads(state.read_text()) if state.is_file() else []

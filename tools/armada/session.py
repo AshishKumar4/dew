@@ -170,12 +170,12 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
     """The sites test file `name`, whose source is `text`, declares (ci.py's `sites`), each by its name with
     its mark's kind of `SHARDS`, its literal counts and the line that holds it: a test's own decorator, or a
     parameter's of the test's one literal parametrize list, `pytest.param(..., id="<id>", marks=...)`, its
-    site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site
-    of its own seeds); or an entry of the file's module-level literal `CHECK1_SHARDS` (`declared`),
-    whose generated cells its code marks from it (row 6444). A mark written otherwise would set its site
-    aside from its file's tasks and plan none of its own, so nothing would run it: its file is refused, by
-    the lines that hold it. None for a source that does not parse, whose collection fails its row, saying
-    why."""
+    site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site of its own seeds), under an
+    id no other of the list has, marked or not (`arm_id`), as pytest numbers the alike; or an entry of the
+    file's module-level literal `CHECK1_SHARDS` (`declared`), whose generated cells its code marks from it
+    (row 6444). A mark written otherwise would set its site aside from its file's tasks and plan none of its
+    own, so nothing would run it: its file is refused, by the lines that hold it. None for a source that does
+    not parse, whose collection fails its row, saying why."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -232,8 +232,8 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
                           f"or @pytest.mark.shards(units=N, per_task=P), of literal counts above zero, or a "
                           f"parameter of its one literal parametrize list once, as pytest.param(..., "
                           f"id=\"<id>\", marks=pytest.mark.check1_shards(...)) of a literal id of ASCII "
-                          f"letters, digits, _ and -, its list's only one, which the plan reads from the source "
-                          f"(tools/armada/ci.py `sites`)", unread[0])
+                          f"letters, digits, _ and -, its list's only one, which the plan reads from the "
+                          f"source (tools/armada/ci.py `sites`)", unread[0])
     return found
 
 
