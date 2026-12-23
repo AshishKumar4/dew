@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import operator
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -121,6 +122,26 @@ class QSA:
         pairs = length**2 / 2 - size * dropped
         return float(2 * (self.indexer_n_heads * self.indexer_head_dim * scores.sum()
                           + heads * (key + value) * pairs.sum()))
+
+
+def pass_selection(index: int) -> str:
+    """The name layer `index`'s first pass publishes its selection under (`Kept`), for the layer's later
+    passes to read, where a loop shares it (`dew.nn.backbones.decoder_stack.Loop.share_selection`)."""
+    return f"qsa_selection_{index}"
+
+
+class Kept(NamedTuple):
+    """The keys a QSA call's queries read of those they see, as its indexer chose them: each query's own
+    slots of its cache `[B, Q, K]` and their counts `[B, Q]` (`decode_slots`, `seen_slots`), or its selection
+    over every key as bits (`KeyBits`) or as a mask `[B, 1, Q, T]`; none of them where every query reads every
+    key it sees. A serving step's mixed call keeps two, its decoding rows' and its prompt pieces'. What a
+    looped block's later passes read of its first's
+    (`dew.nn.backbones.decoder_stack.Loop.share_selection`)."""
+
+    slots: jax.Array | None = None
+    count: jax.Array | None = None
+    runs: KeyBits | None = None
+    mask: jax.Array | None = None
 
 
 class QSAIndexer(nn.Module):

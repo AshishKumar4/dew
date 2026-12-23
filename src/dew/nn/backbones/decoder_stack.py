@@ -497,6 +497,15 @@ class Loop:
     less than its count of passes where it is made (`horizon` where set), held when a run sets another count
     (`dataclasses.replace`, `with_passes`), as its parameters are; None where its routers keep none or its
     residual reads' rows weigh them."""
+    share_selection: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether the block's sparse attention layers choose the keys their queries read once a call, on the
+    first pass (`MixerBase.shares_pass_selection`, QSA's indexer), each later pass reading the first's
+    choice at its layer (`MixerContext.pass_selection`) over keys and values of its own, which its cache
+    keeps as without it; its indexer is not run and writes none of its cache's entries. An approximation of
+    the loop that chooses each pass: a later pass's queries read what the first pass's state asked for, so it
+    computes what the loop without it computes only where every query sees no more than its budget. Its
+    layers run apart, as every layer does that leaves what another reads (`LayerSpec.provider`), so a loop
+    answering refined queries takes none, and a stop's passes run over every row."""
 
     @property
     def router_rows(self) -> int:

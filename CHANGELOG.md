@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `Loop.share_selection`, off by default, has a looped block's QSA layers choose the keys their queries read
+  on the first pass alone; each later pass reads that choice over keys and values of its own and runs no
+  indexer. It approximates the loop that chooses on every pass, and computes the same where no query sees more
+  keys than its layer's budget.
 - Speculative decoding under a top-k drafts among exactly its `k` tokens, and holds those tokens' scores for
   each candidate where it held the whole vocabulary's, on a mesh that splits the vocabulary too; a rejected
   candidate is replaced by a draw that changes the target's own scores at those tokens alone. The law of the
