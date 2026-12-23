@@ -525,18 +525,24 @@ TERMS = 16
 """The most terms a small product under a tile's rows sums one by one (a read's knots, an adapter's rank)."""
 
 
+def under_a_tile(rows: int) -> bool:
+    """Whether a product of `rows` on the GPU the call is chosen for fills less than one tile of its tensor
+    cores, a warp's product (`targets.WARP_PRODUCT_ROWS`, of a target issuing `mma.sync`), which a launch
+    would pad: a decode step's few. Its rows and its target decide it, no kernel a call names for others."""
+    return (generation.backend() == "gpu" and "mma.sync" in generation.gpu_target().architecture.issuers
+            and rows < targets.WARP_PRODUCT_ROWS)
+
+
 def small_product(subscripts: str, rows: jax.Array, matrix: jax.Array, *, precision: PrecisionLike = None,
                   dtype=None, tokens: int | None = None) -> jax.Array:
     """`jnp.einsum(subscripts, rows, matrix)` of a small matrix no layer projects (a router's, a loop read's
     adapter's), one or a stack the same rows read (`'...d,rdk->...rk'`), the contracted axes in one order in
-    both. Under a tile's rows on a GPU (`grouped_matmul.under_a_tile`; `tokens` of them where a table's rows
+    both. Under a tile's rows on a GPU (`under_a_tile`; `tokens` of them where a table's rows
     are fewer) it is the reduction it means, summed in at least float32, into which XLA fuses what forms its
     operands, or its few `TERMS`' sum: a launch reads them written and pads its rows. Elsewhere, and where the
     call or its run states a dot algorithm that rounds the operands (`exact_products`) or an Explicit axis
     splits the matrix, which may split the rows too and only a contraction takes on two axes, it is that
     einsum, at `precision` or in the compute `dtype` a layer names (`computed_einsum`)."""
-    from .grouped_matmul import under_a_tile
-
     first, second = subscripts.split("->")[0].replace("...", "").split(",")
     extents = dict(zip(second, matrix.shape[-len(second):], strict=True))
     depth = math.prod(extents[name] for name in second if name in first)
