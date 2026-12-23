@@ -233,7 +233,11 @@ Cached autoregressive generation decodes whole sequences: a task's call and a se
 
 ## Layer scan and pipeline
 
-A decoder groups compatible consecutive layers, and a stack's repeating period of unlike layers, into a Flax scan by its structure, and the stored variables stay per layer (a text task that loads its own weights, `dew.pipeline` or `from_run`, holds each run stacked as the scan reads it, under `stages`, as a one-stage training state that scans its stack does; `dew.nn.backbones.layer_names.stored_layers` reads any such store per layer): a periodic stack such as Qwen3.5's (three delta nets and an attention layer, repeated) lowers its period once, not its every layer (112k operations unrolled). A routed stack's layers read their experts' kernels in place, by the layer's index, rather than a copy of each layer's. `dew.kernels.use(layer_scan="scanned")` runs a stack so; the default runs every layer as its own program. Scanning compiles faster but adds stacking and loop overhead: on a 4B decision fit over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA:GPU copies each saved residual into its stack and out again. Measure both at the model size and on the backend you plan to use.
+By default every decoder layer compiles as its own code. `dew.kernels.use(layer_scan="scanned")` compiles a repeated group of layers once and loops over it. The group can be one layer or a repeating pattern, such as Qwen3.5's three delta nets and an attention layer. The variables keep one entry per layer either way.
+
+Scanning compiles faster but can run slower and use more memory. On a 4B decision model over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA copies each saved activation into the loop's stack and out again. Measure both on your model and hardware.
+
+A task that loads its own weights, from `dew.pipeline` or `from_run`, stores scanned layers stacked, under `stages`. `dew.nn.backbones.layer_names.stored_layers` reads either form layer by layer.
 
 Either way, `init` draws each run of two or more like layers under one scan, so its program has one draw per run instead of one per layer. At a given seed those layers get new values from the same distribution, and the draw depends on `bank_layers`, which splits the runs. So a run recorded with a Dew version that initialized layer by layer starts from different weights at the same seed. Init under a stage mesh or with `decode=True` still runs the plain loop.
 
@@ -255,7 +259,15 @@ Dew does not implement a 1F1B schedule.
 
 ## Kernels and precision
 
-With `"auto"`, a call that asks for arithmetic no fused kernel performs takes the reference path on every backend: a matmul precision whose whole products of the query's dtype no fused kernel computes (a dot algorithm that narrows or widens the operands) or that no configuration names (a pair of levels), a softmax outside fp32, or a compute dtype other than the inputs'. A stated or configured level the kernels' whole products compute keeps the fused routes, which run at it. A bf16 call on a GPU older than sm80 takes the reference path too. Otherwise `"auto"` resolves each call through the attention selector, which takes the first kernel in its order whose requirements the call meets: on a GPU the attention template is preferred where it takes the call (or the call's declared older route), on a TPU the Pallas splash kernel where the call qualifies, and a call no fused kernel takes runs XLA or the reference path on any backend. A decode step, one query a row over a cache, takes the decode selector. The orders and each kernel's requirements are the selectors' (`AttentionImpl` and `resolve_implementation` in `dew.nn.attention`, [Kernel templates: choice](../design/kernel-templates.md#7-choice-the-one-kernel-each-template-derives)), and each choice is reported with its reason (`dew.nn.kernels.generation.route`). Splash needs whole sequences at the kernel: the sequence-parallel all-to-all gives it them, and the key/value gather does not. Packed masks and optional attention features can change which kernel runs and how much memory it uses.
+With `"auto"`, the default, Dew picks a kernel for each attention call and logs its choice with the reason (`dew.nn.kernels.generation.route`):
+
+- On a GPU, Dew's attention template, or another kernel that measured faster for that kind of call.
+- On a TPU, the Pallas splash kernel. It needs whole sequences at the kernel, which sequence parallelism gives it through its all-to-all and not through its key/value gather.
+- For a decode step, one query a row over a cache, a selector of its own.
+- For a call none of these takes, XLA's attention.
+- For arithmetic no fused kernel computes, Dew's plain JAX path: a softmax outside fp32, a compute dtype other than the inputs', some matmul precisions, or bf16 on a GPU older than sm80.
+
+Packed masks and optional attention features can change which kernel runs and how much memory it uses. `AttentionImpl` in `dew.nn.attention` states the order, and [Kernel templates](../design/kernel-templates.md#7-choice-the-one-kernel-each-template-derives) explains how the choice is made.
 
 Qwix quantization trains with int8 or fp8 matmuls over full-precision master parameters. It changes the numerics, and whether it is faster depends on the GPU ([measurements](../performance.md#quantized-training-on-the-rtx-4080)).
 
