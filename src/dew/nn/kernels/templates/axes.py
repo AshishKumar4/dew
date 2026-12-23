@@ -55,6 +55,28 @@ def whole_of(axis) -> int | None:
     return int(axis[len(WHOLE_AXIS) + 1:])
 
 
+DEPTH_BLOCKS = 'depth'
+"""A prologue side operand's axis along the depth in blocks of `span` depths, one value a block (`depth_blocks`): a
+hyper-connection seam's inverse RMS of each stream, `[rows, depth / span]`, read by the projection after it
+(row 19640). A launch hands its hook the `[rows, 1]` value of the block holding its tile's first depth, the
+derived depth tile dividing `span`; XLA's program hands it the side repeated `span` times along the depth (`jnp.repeat`),
+so the hook broadcasting it along the depth means the same on both and under its derivative; `span` divides the
+depth."""
+
+
+def depth_blocks(span: int) -> str:
+    """The `DEPTH_BLOCKS` axis of blocks of `span` depths as a side names it: every reader parses it by
+    `blocks_of`."""
+    return f'{DEPTH_BLOCKS}/{span}'
+
+
+def blocks_of(axis) -> int | None:
+    """The span of a `depth_blocks` axis, None for any other axis."""
+    if not isinstance(axis, str) or not axis.startswith(f'{DEPTH_BLOCKS}/'):
+        return None
+    return int(axis[len(DEPTH_BLOCKS) + 1:])
+
+
 def whole_extents(axes: Sequence[str]) -> dict:
     """Each `whole_axis` of a launch's side on `axes` and its extent, to join the extents a launch states by
     its own axes (`named`): an allocation's, a traced tile's."""

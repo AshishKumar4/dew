@@ -49,12 +49,22 @@ def tag(dtype) -> str:
 
 def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple[bool, str, str]:
     """How a side lying on `axes` spans the element's place: by its group, each of its rows, each of its
-    columns (`*`), or one value for all of them (`-`)."""
+    columns (`*`), a block of `span` of its depths (`/span`, a `templates.axes.depth_blocks` axis), or one value
+    for all of them (`-`)."""
+    from dew.nn.kernels.templates.axes import blocks_of
+
     row, col = tile_axes
-    unknown = set(axes) - {None, "groups", row, col}
-    if unknown:
-        raise Untranslatable(f"a side lying on {sorted(unknown)}, which an element's place does not name")
-    return "groups" in axes, "*" if row in axes else "-", "*" if col in axes else "-"
+    spans = [span for axis in axes if (span := blocks_of(axis)) is not None]
+    unknown = {axis for axis in axes if blocks_of(axis) is None} - {None, "groups", row, col}
+    if unknown or (spans and col != "depth") or len(spans) > 1:
+        raise Untranslatable(f"a side lying on {sorted(map(str, axes))}, which an element's place does not name")
+
+    def along(name: str) -> str:
+        if name in axes:
+            return "*"
+        return f"/{spans[0]}" if spans and name == col else "-"
+
+    return "groups" in axes, along(row), along(col)
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jnp.dtype, Sequence[str | None]]],
