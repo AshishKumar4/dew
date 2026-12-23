@@ -329,8 +329,10 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
 
 def refused(record: dict) -> bool:
     """Whether a compiled record failed as a program: its error, a block's resources its refusal asked past
-    its GPU's (`asked`), or its Triton kernels' shared bytes past its block's limit."""
-    return "error" in record or "asked" in record or record.get("shared", 0) > record["limit"]
+    its GPU's (`asked`), or its Triton kernels' shared bytes past its block's limit (a GPU's record's alone,
+    a TPU's stating none)."""
+    return "error" in record or "asked" in record or (
+        "shared" in record and record["shared"] > record["limit"])
 
 
 def failures(found: list[dict]) -> list[str]:
