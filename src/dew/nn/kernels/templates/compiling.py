@@ -683,8 +683,10 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program
     holding a dot XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its
     GEMMs on cuBLAS, on a device or for one alike, read from the program and its device alone, opening no
-    backend. A run's own XLA_FLAGS setting keeps `options` as given. Every program compiled here takes it, a
-    run's step and every program it compiles ahead alike."""
+    backend. A run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run
+    asks, and a deviceless one or one beside the steps reads the cache alone at that level, which its level
+    0 turns off. Every program compiled here takes it, a run's step and every program it compiles ahead
+    alike."""
     devices = target_devices(lowered)
     if devices is None:
         return options
@@ -695,7 +697,9 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}
-    if (deviceless(device) or _PICKS_READ.get() is not None) and xla_flag("xla_gpu_autotune_level") is None:
+    if (deviceless(device) or _PICKS_READ.get() is not None) and xla_flag("xla_gpu_autotune_level") != "0":
+        # At the level the run asks, its own `xla_gpu_autotune_level` kept: a run naming one still measures
+        # nothing beside its steps or where no device runs (row 19753).
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
                 "xla_gpu_require_complete_aot_autotune_results": True}
     return options

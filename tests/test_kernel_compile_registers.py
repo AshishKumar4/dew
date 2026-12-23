@@ -4,6 +4,7 @@ fails it."""
 
 import dataclasses
 import functools
+import os
 import re
 
 import compile_evidence
@@ -584,7 +585,8 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
 
 
 @COMPILES_ON_CPU
-def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_payload():
+@pytest.mark.parametrize("level", [None, "4"], ids=["xlas-level", "a-runs-level"])
+def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_payload(level, monkeypatch):
     """A program holding a product no device run has tuned (an odd-shaped bf16 GEMM), compiled without its
     GPU for that GPU to run (`compiling.for_devices`: every tuned choice required from the autotune cache) is
     refused as untuned (`compiling.Untuned`) by the payload XLA's NotFound carries
@@ -592,7 +594,10 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     one dropped or reworded raised the compile's failure as any other. A program a pass collects over
     shapes (`collecting`) while compiles read the run's picks alone (`compiling.picks_read`, a validation
     warm beside a run's steps) meets it as a program to compile where it first runs: its result's shapes
-    answered, nothing kept, the program named; outside it, the refusal raised (row 19705)."""
+    answered, nothing kept, the program named; outside it, the refusal raised (row 19705). A run that names
+    its own autotune level reads the picks alike, at its level: it measured an untuned product (row 19753)."""
+    if level is not None:
+        monkeypatch.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level={level}")
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew import algebra
