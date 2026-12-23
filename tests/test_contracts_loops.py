@@ -381,7 +381,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
     assert_as_exact(_each(_step(saved, scan="scanned", forward=True)),
                     dew_path(_each(_step(kept, scan="plain"))), _windows(draw, lambda place: 2),
-                    "saved later-pass pullbacks at two passes", seeds=8, terms=False, truth_fn=_each(truth),
+                    "saved later-pass pullbacks at two passes", seeds=16, terms=False, truth_fn=_each(truth),
                     examples=True)
     with jax.enable_x64(new_val=True):
         draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
