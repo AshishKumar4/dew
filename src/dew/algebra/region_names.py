@@ -50,8 +50,7 @@ def _verdict(decision: RegionDecision) -> str:
     """Why `decision` leaves its region as written, as `fusion._takes` decides it: a kernel the call names
     refusing it (`named`); a whole step's A/B to decide (`step_ab`); the first of its launch, prologue and
     epilogue no kernel of Dew's takes, by its refusal's code (`launch.<code>`) or XLA's being chosen for it
-    (`epilogue.xla`); its price (`dearer`); its launch's residency (`resident`); none (`unweighed`) where no
-    analysis reached it."""
+    (`epilogue.xla`); its price (`dearer`); none (`unweighed`) where no analysis reached it."""
     found = decision.analysis
     if found is None:
         return "unweighed"
@@ -67,4 +66,4 @@ def _verdict(decision: RegionDecision) -> str:
             return f"{stage}.xla"
     if not found.cheaper:
         return "dearer"
-    return "resident" if not found.resident else "taken"
+    return "taken"

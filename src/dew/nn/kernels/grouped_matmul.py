@@ -1,12 +1,12 @@
 """The grouped matmul's routes, in MaxText's megablox shape: each group's rows of tokens times its matrix
-(`gmm_call`: the forward, and the input gradient reading the matrix transposed) and each group's rows transposed times
-its rows of the cotangent (`tgmm_call`: the kernel gradient), which `kernels.gemm` runs and differentiates
-(`dew.nn.moe.expert_projection` through it). The grouped selector (`GROUPED`) runs a call on Rime's GEMMs
-(`dew._rime.composites`: `rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`, and the decode `rime.splitk_gemv` where
-a call names it) wherever Rime's own planner takes the launch at its operands, a paired call's products apart
-(`APART`), and every other call on XLA's program (`kernels.xla_products`: `jax.lax.ragged_dot`, a dense dot). The
-product's declaration (`templates.product.declared`) states which products they compute exactly.
-"""
+(`gmm_call`: the forward, and the input gradient reading the matrix transposed) and each group's rows
+transposed times its rows of the cotangent (`tgmm_call`: the kernel gradient), which `kernels.gemm` runs and
+differentiates (`dew.nn.moe.expert_projection` through it). The grouped selector (`GROUPED`) runs a call on
+Rime's GEMMs (`dew._rime.composites`: `rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`, and the decode
+`rime.splitk_gemv` where a call names it) wherever Rime's own planner takes the launch at its operands, a
+paired call's products apart (`APART`), and every other call on XLA's program (`kernels.xla_products`:
+`jax.lax.ragged_dot`, a dense dot). The product's declaration (`templates.product.declared`) states which
+products they compute exactly."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
 DECODE_ROWS = 16
-"""The rows of one tensor-core product's tile (an `mma` m16 fragment): a draw's rows at most these fill less than one
-tile of a GEMM's walk, which pads them, and XLA's product takes them (`_decode_dot`)."""
+"""The rows of one tensor-core product's tile (an `mma` m16 fragment): a draw's rows at most these fill less
+than one tile of a GEMM's walk, which pads them, and XLA's product takes them (`_decode_dot`)."""
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
@@ -48,9 +48,9 @@ def required(stages: tuple[generation.Choice, ...]) -> tuple[generation.Choice, 
 @dataclasses.dataclass(frozen=True)
 class GroupedCase:
     """A grouped product as the grouped selector reads it (`GROUPED`): whether a GPU kernel runs on its target
-    (`placed`: a CUDA GPU of sm80 on), whether it sees its operands whole (`whole`: no automatic mesh axis splits
-    them, `dew.nn.sharding.automatic_axes`), the `product` it declares, its `target`, the `kind` of call it is
-    (`Kind`, as `gmm_call` and `tgmm_call` state it) and its `extents`."""
+    (`placed`: a CUDA GPU of sm80 on), whether it sees its operands whole (`whole`: no automatic mesh axis
+    splits them, `dew.nn.sharding.automatic_axes`), the `product` it declares, its `target`, the `kind` of
+    call it is (`Kind`, as `gmm_call` and `tgmm_call` state it) and its `extents`."""
 
     placed: bool
     whole: bool
@@ -68,8 +68,8 @@ class GroupedCase:
     required: tuple[generation.Choice, ...] = ()
     """The stages its launch must run (`required`)."""
     derived: bool = False
-    """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role its
-    dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
+    """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role
+    its dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
     stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
     """The arguments and options its call was made of (`gmm_call`'s, `tgmm_call`'s), the one statement of the
     call its route and its launch read (`case_launch`)."""
@@ -89,7 +89,8 @@ _Need = selection.Requirement[GroupedCase]
 """A requirement of a `GroupedCase`."""
 
 SUPPORTS = (
-    _Need('capability', lambda case: case.placed, "the kernels need a CUDA GPU of sm80 or later", row=INHERENT),
+    _Need('capability', lambda case: case.placed, "the kernels need a CUDA GPU of sm80 or later",
+          row=INHERENT),
     _Need('placement', lambda case: case.whole,
           "a mesh axis splits the operands, or a shard_map that checks varying axes holds them, and the "
           "kernels see whole arrays", row='ledger 1306'),
@@ -105,24 +106,24 @@ depth or width is XLA's program, its sum of nothing)."""
 
 def _drawn(case: GroupedCase) -> bool:
     """A product of rows by a matrix, no derivative's: a forward, or a draw's (`_cache.EXPERT_WIRE`, where no
-    derivative is taken) reading its matrix transposed where it lies depth-contiguous, whose walk the call's kind
-    states as an input gradient's."""
+    derivative is taken) reading its matrix transposed where it lies depth-contiguous, whose walk the call's
+    kind states as an input gradient's."""
     return case.kind.made is Made.FORWARD or (
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
 
 
 def under_a_tile(rows: int) -> bool:
     """Whether a product's `rows` fill less than one tile of a GPU GEMM's walk (a decode step's few,
-    `DECODE_ROWS`), which would pad them and multiply rows no token holds; none where a caller names the kernel
-    of its grouped products."""
+    `DECODE_ROWS`), which would pad them and multiply rows no token holds; none where a caller names the
+    kernel of its grouped products."""
     return (generation.backend() == "gpu" and rows < DECODE_ROWS
             and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla"))
 
 
 def _decode_dot(case: GroupedCase) -> bool:
-    """A draw's dense rows that fit one tensor-core tile (`DECODE_ROWS`), of a 16-bit product with no stage its
-    launch must run: XLA's product (cuBLASLt) takes it, a GEMM's tile padding them and Rime's decode GEMV reading
-    its matrix once a row (row 19817)."""
+    """A draw's dense rows that fit one tensor-core tile (`DECODE_ROWS`), of a 16-bit product with no stage
+    its launch must run: XLA's product (cuBLASLt) takes it, a GEMM's tile padding them and Rime's decode GEMV
+    reading its matrix once a row (row 19817)."""
     return (bool(_cache.EXPERT_WIRE.value) and case.kind.dense and _drawn(case) and not case.kind.fp8
             and not case.kind.promoted and case.whole and not case.product.refusal
             and case.product.compute in (jnp.float16, jnp.bfloat16) and case.extents[0] <= DECODE_ROWS
@@ -138,8 +139,8 @@ def _rime_gemv(case: GroupedCase) -> bool:
         return False
     args, options = case.stated
     hooks = options['hooks']
-    return (options['trans_rhs'] and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
-            and args[0].dtype == args[1].dtype)
+    return (options['trans_rhs'] and hooks.epilogue is None and hooks.prologue is None
+            and not hooks.out_dtypes and args[0].dtype == args[1].dtype)
 
 
 def _rime_product(case: GroupedCase) -> bool:
@@ -150,13 +151,13 @@ def _rime_product(case: GroupedCase) -> bool:
 
 def _rime_unfit(case: GroupedCase) -> str | None:
     """What `case` carries that Rime's launch does not take, None where nothing: on a GPU, every operand
-    whole, no pair, FP8 scales or promoted sum, hooks its programs say (a kernel gradient's none, one over a Parted prologue's
-    ranges none), no epilogue over grouped rows its groups may not all cover (its rows past them hold the
-    epilogue of a zero sum, which Rime writes as zeros), and no side matrices, joined rows or chained
-    products. Its dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the
-    planner's to judge. A kernel gradient is `rime.grouped_tgmm`'s, its rows'
-    groups summed apart (a dense one's one group, `[1, K, N]`), the cotangent's rows
-    gathered where a table reads them (`gathered_steps`)."""
+    whole, no pair, FP8 scales or promoted sum, hooks its programs say (a kernel gradient's none, one over a
+    Parted prologue's ranges none), no epilogue over grouped rows its groups may not all cover (its rows past
+    them hold the epilogue of a zero sum, which Rime writes as zeros), and no side matrices, joined rows or
+    chained products. Its dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not,
+    are the planner's to judge. A kernel gradient is `rime.grouped_tgmm`'s, its rows' groups summed apart (a
+    dense one's one group, `[1, K, N]`), the cotangent's rows gathered where a table reads them
+    (`gathered_steps`)."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if not case.placed or targets.tpu(case.target):
         return "no CUDA GPU of sm80 or later runs the call"
@@ -401,8 +402,8 @@ def read_route(rows, matrix, out_dtype, precision, *, laid: bool, whole: bool = 
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
-    """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`); every other
-    call the first of `GROUPED`'s kernels that takes it."""
+    """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`); every
+    other call the first of `GROUPED`'s kernels that takes it."""
     if case.paired:
         return APART.name
     if _decode_dot(case):
@@ -451,17 +452,17 @@ _TGMMS = ('tgmm',)
 
 
 def walked_rows(tokens, gather, *, gradient: bool) -> int:
-    """The rows a grouped call's product walks: its `tokens`', or its `gather` table's where it gathers its tokens;
-    a kernel gradient's (`gradient`) its tokens' table (`gather`'s first), else its cotangent's, the tokens then
-    whole."""
+    """The rows a grouped call's product walks: its `tokens`', or its `gather` table's where it gathers its
+    tokens; a kernel gradient's (`gradient`) its tokens' table (`gather`'s first), else its cotangent's, the
+    tokens then whole."""
     if gradient:
         return next((table for table in gather or () if table is not None), tokens).shape[0]
     return (tokens if gather is None else gather).shape[0]
 
 
 def tgmm_gather(gather: tuple | None) -> tuple | None:
-    """A kernel gradient's `gather` as every reader of its call takes it: its pair of tables, or None where it has
-    no table for either operand, an empty pair of them gathering no rows (row 15607)."""
+    """A kernel gradient's `gather` as every reader of its call takes it: its pair of tables, or None where it
+    has no table for either operand, an empty pair of them gathering no rows (row 15607)."""
     if gather is None:
         return None
     if len(gather) != 2:
@@ -472,11 +473,11 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
 
 def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
                  stages: tuple[generation.Choice, ...] = (), derived: bool = False) -> GroupedCase:
-    """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its kind
-    of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input gradient or a
-    forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target (`placed`: a CUDA
-    GPU's from compute capability 8.0, never a CPU's, which interprets a GPU's only as the GPU it states,
-    `generation.assumed`)."""
+    """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`), its
+    kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s, an input
+    gradient or a forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target
+    (`placed`: a CUDA GPU's from compute capability 8.0, never a CPU's, which interprets a GPU's only as the
+    GPU it states, `generation.assumed`)."""
     needed = required(stages)
     gradient = launches is _TGMMS
     if gradient:
@@ -486,14 +487,17 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     else:
         made = Made.INPUT_GRADIENT if options['trans_rhs'] else Made.FORWARD
     fp8 = any(eight(argument.dtype) for argument in arguments[:2])
-    # A kernel gradient's tables (`tgmm_call`'s) are its fifth argument, a product's (`gmm_call`'s) its eighth.
+    # A kernel gradient's tables (`tgmm_call`'s) are its fifth argument, a product's (`gmm_call`'s) its
+    # eighth.
     tabled = 4 if gradient else 7
     gathered = len(arguments) > tabled and arguments[tabled] is not None
     scattered = not gradient and len(arguments) > 8 and arguments[8] is not None
-    # A pair, matrices side by side, rows joined or products chained (`gmm_call`'s further operands) run apart.
+    # A pair, matrices side by side, rows joined or products chained (`gmm_call`'s further operands) run
+    # apart.
     paired = not gradient and any(value is not None for value in (*arguments[5:6], *arguments[9:]))
     beside = gradient and len(arguments) > 5 and bool(arguments[5])
-    rows = walked_rows(arguments[0], arguments[tabled] if len(arguments) > tabled else None, gradient=gradient)
+    table = arguments[tabled] if len(arguments) > tabled else None
+    rows = walked_rows(arguments[0], table, gradient=gradient)
     depth = arguments[0].shape[1] // options['hooks'].ranges
     width = arguments[1].shape[1] if gradient else arguments[1].shape[1 if options['trans_rhs'] else 2]
     target = generation.gpu_target()
@@ -509,18 +513,18 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, stages: tuple[generation.Choice, ...] = (),
              derived: bool = False):
-    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it (`case_launch`,
-    its case made here)."""
+    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
+    (`case_launch`, its case made here)."""
     case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages,
                         derived=derived)
     return case_launch(case, selected=selected)
 
 
 def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
-    """The launch that runs the call as `case` states it, as `GROUPED` selects it, ready to call: Rime's GEMM where
-    it takes the call, `APART` where a paired call's products run apart, or None where XLA's program takes it.
-    `selected`, the route a caller's own selection of this call found unreported (a reverse pass's one launch for
-    several products), taken and reported as it is, the call selected once (row 8735)."""
+    """The launch that runs the call as `case` states it, as `GROUPED` selects it, ready to call: Rime's GEMM
+    where it takes the call, `APART` where a paired call's products run apart, or None where XLA's program
+    takes it. `selected`, the route a caller's own selection of this call found unreported (a reverse pass's
+    one launch for several products), taken and reported as it is, the call selected once (row 8735)."""
     route = generation.published(_chosen(case, selected=selected))
     if route.kernel == APART.name:
         return APART
@@ -534,9 +538,10 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
 
 
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
-    """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it found it
-    unless it names a launch its operands' placement refuses (`GroupedCase.whole`), the call then selected again;
-    a stage the call's launch must run (`required`) refused where XLA's program or its products apart take it."""
+    """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
+    found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`), the call then
+    selected again; a stage the call's launch must run (`required`) refused where XLA's program or its
+    products apart take it."""
     if selected is None or (not case.whole and selected.kernel not in (XLA.name, APART.name)):
         selected = selection.decided(GROUPED, case)
     stage = next(iter(case.required), None)

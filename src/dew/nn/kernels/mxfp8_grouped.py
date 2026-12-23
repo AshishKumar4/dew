@@ -28,7 +28,6 @@ from dew.nn.kernels import formats, generation, launches, selection
 from dew.nn.kernels.formats import MxFp8Bank
 from dew.nn.kernels.templates import outputs, product
 from dew.nn.kernels.templates.gemm import Gather, gather_rows, launched_whole
-from dew.nn.kernels.templates.gemm.routed_vectors import _activate
 from dew.nn.sharding import automatic_axes, manual_map, ordered_axes, typed_mesh
 
 BLOCK_M = 16
@@ -39,6 +38,17 @@ _NATIVE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 _DEFAULT_PRECISIONS = (None, jax.lax.Precision.DEFAULT)
 _GATED_ACTIVATIONS = frozenset({"swiglu", "geglu", "geglu_exact"})
 _NAMED_KERNELS = (None, "xla", "vector")
+
+
+def _activated(values, dtype, activation, limit):
+    """A paired tile's gated activation of its accumulators (`values`, the gate's and the up's) rounded to
+    `dtype`, its hook's program inlined on the tile."""
+    from dew.nn.kernels.fused_gemm import _inlined
+
+    hook = activations.relu2 if activation == "relu2" else activations.gated_hook(activation, limit)
+    args = tuple(value.astype(dtype) for value in values)
+    program = jax.make_jaxpr(hook)(*(jax.ShapeDtypeStruct(v.shape, dtype) for v in args))
+    return _inlined(program, *args)[0]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -276,7 +286,7 @@ def _launch_mxfp8_grouped(
             accs = jax.lax.fori_loop(0, k_steps, body, (zero,) * len(banks))
             if paired:
                 assert activation is not None
-                out_tile = _activate(accs, compute_dt, activation, limit, tile=True).astype(out_dt)
+                out_tile = _activated(accs, compute_dt, activation, limit).astype(out_dt)
             else:
                 acc = accs[0]
                 if b_ref is not None:

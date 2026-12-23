@@ -38,9 +38,9 @@ class Candidate:
 
 
 def candidate(index: Index, region: Region, found, rows: int | None = None) -> Candidate | None:
-    """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
-    decide (`fusion.RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or
-    an input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
+    """Whether `region`, its epilogue the kernel's, is a whole step's A/B to decide
+    (`fusion.RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or an
+    input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
     operands' dtype storing what the region stores (`grouped_cells.timed_ratio`, the timed rows nearest its
     own: an estimate for this call; a dot summing into fp32 whose epilogue casts it to bf16 stores bf16, as a
     bf16-out receipt's product does, its sum in fp32 too), and the region fused at that ratio `r` the cheaper
@@ -52,7 +52,7 @@ def candidate(index: Index, region: Region, found, rows: int | None = None) -> C
     launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds
     refusal = None if launch is None else launch.refusal
     if (launch is None or refusal is None or refusal.code != "measured" or launch.forced is not None
-            or not found.resident or region.form.grouped or region.form.transpose_lhs or fused is None
+            or region.form.grouped or region.form.transpose_lhs or fused is None
             or apart is None):
         return None
     product = index.jaxpr.eqns[region.product]

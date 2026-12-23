@@ -1477,10 +1477,7 @@ def expert_dispatch[Parameters](
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
             return run(x, routing, parameters, input_weights, initial)
-        reader = (gathered_project if combined and dispatch != 'exchange' and not initializing
-                  and isinstance(gathered_project, ExpertProjection) else None)
-        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value,
-                                    reader=reader, dropped=capacity is not None)
+        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value)
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
@@ -1529,32 +1526,11 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
-def _grouped_chosen(run, operands) -> bool:
-    """A grouped binding with a matching launch pin or admitted measured pick.
-    Probe the dispatch abstractly only while the caller supplies either."""
-    from dew.nn.kernels import grouped_matmul, tuning
-
-    if not _cache.KERNEL_PINS.value and not tuning.reads_picks():
-        return False
-    with gemm.unbuilt(), grouped_matmul.weighed() as calls, generation.routes(alone=True):
-        jax.eval_shape(run, *operands)
-    return any(op.chosen(ba) is not None for call, _ in calls
-               for op, ba in call.bound.values() if isinstance(op, grouped_matmul.MosaicGmm))
-
-
 def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
-             offloaded: tuple[str, ...], *operands, reader, dropped: bool):
+             offloaded: tuple[str, ...], *operands):
     """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
     can linearize the stored primal after the layer that requested its expert activations has returned."""
     with recomputing(recomputed, retained=retained, offloaded=offloaded):
-        if reader is not None and _cache.EXPERT_WIRE.value:
-            # Weigh the whole banks before the grouped dispatch gathers
-            # any tensor partition the active routes can use in place.
-            x, routing, parameters, weights, initial = operands
-            ids = routing[0] if isinstance(routing, tuple) else routing
-            plan = reader.decode(x, ids, parameters, weights, initial, dropped=dropped)
-            if plan is not None and not _grouped_chosen(run, operands):
-                return plan(), ()
         return run(*operands)
 
 
@@ -2082,29 +2058,6 @@ class ExpertProjection:
         with those groups' `updates`."""
         return dataclasses.replace(self, kept=None, contiguous=False, variants=1,
                                    updates=stated_updates(updates))
-
-    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
-        """Plan active local routes before forming a sort or any group tables."""
-        from dew.nn.kernels.templates.gemm import routed_vectors
-
-        if (self.implementation != 'auto' or any(self.delayed) or self.updates
-                or isinstance(self.activation, Situ)
-                or separate_activation(self.activation)
-                or self.activation not in ('swiglu', 'geglu', 'relu2')):
-            return None
-        kernels = _one_layer(parameters[:len(self.delayed)])
-        stacked = isinstance(kernels[0], Layered)
-        if any(isinstance(w, Layered) != stacked for w in kernels):
-            return None
-        layer = kernels[0].layer if stacked else None
-        banks = tuple(w.stack if stacked else w for w in kernels)
-        if any(isinstance(w, _PACKED_EXPERTS) or recipe_takes_experts(w) for w in banks):
-            return None
-        kept = None if self.kept is None else (
-            self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))
-        return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
-                                   limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
-                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous, kept=kept)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:

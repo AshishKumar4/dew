@@ -1979,7 +1979,7 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         if not consumes:
             # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
             return False
-        return gemm_route.stores_consumer(inputs, weight, original, after, outputs, norm,
+        return gemm_route.stores_consumer(inputs, weight, original, after, outputs,
                                           prologue=before, applied=held, precision=precision,
                                           interpret_on_cpu=interpret_on_cpu)
 

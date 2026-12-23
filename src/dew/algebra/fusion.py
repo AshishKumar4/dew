@@ -1997,8 +1997,8 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
 def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
                      ) -> tuple[float | None, float | None, bool]:
     """`region`'s narrowed read priced both ways (`fused_gemm.priced`) at the rows its call binds (a device's
-    where `mapped` maps it, `shards.laid_window`): fused, its launch's walk through the read at its tile
-    (`fused_gemm.launch_seconds`); apart, its plain launch, then XLA's fusion of the stages after it."""
+    where `mapped` maps it, `shards.laid_window`): fused, its launch through the read; apart, its plain
+    launch, then XLA's fusion of the stages after it."""
     from dew.nn.kernels import fused_gemm
 
     jaxpr, plan, laid = index.jaxpr, region.narrowed, shards.plan_of(region, mapped)
@@ -2010,18 +2010,8 @@ def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
     rows = laid.extent
     depth, width = shape_of(lhs)[-1], read.ways * plan.width
     dtype, precision = jnp.dtype(forms.aval(lhs).dtype), product.params["precision"]
-    final = read.final
-    rounded, out = forms.aval(read.rounding).dtype, forms.aval(final).dtype
-    kept = [var for var in region.outputs if var is not final]
     sides = [jax.ShapeDtypeStruct((rows, read.ways, plan.width), forms.aval(var).dtype)
              for var in read.sides]
-    # The launch a forward runs: its rounding stored only where the program reads it past the launch (a
-    # reverse's residual alone is no forward's store, `wide.Narrowed.unsaved`).
-    hook = narrowed_epilogue(read, sides, saved=bool(kept), returned=bool(kept))
-    walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
-                                       out_dtypes=(rounded, out) if kept else (out,), target=target),
-             fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
-                                       out_dtypes=(forms.aval(value).dtype,), target=target))
     stages = [jaxpr.eqns[place] for place in region.places if place != region.product]
     consumers = shards.laid_window(region, mapped, (value, *read.sides), stages)
     nbytes = sum(math.prod(shape_of(var)) * forms.aval(var).dtype.itemsize for var in consumers.outvars)
@@ -2030,7 +2020,7 @@ def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
         rows=rows, depth=depth, width=width, operands=dtype, result=forms.aval(value).dtype,
         precision=precision,
         operand_bytes=float((rows + width) * depth * dtype.itemsize), consumers=consumers,
-        captured_bytes=float(side_bytes), output_bytes=float(nbytes), launches=walks), target)
+        captured_bytes=float(side_bytes), output_bytes=float(nbytes)), target)
 
 
 def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs: Sequence) -> jcore.Jaxpr:
@@ -2336,7 +2326,7 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     named = all(stage is not None and stage.forced == "fused" for stage in stages[1:])
     if found.prologue is not None and found.prologue.forced == "fused" and found.epilogue is not None:
         named = named or _store_cast(index, region, region.places[-1])
-    taken = all(map(kernel, stages)) and (named or (found.cheaper and found.resident))
+    taken = all(map(kernel, stages)) and (named or found.cheaper)
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
     mapped = shards.of(index, region)

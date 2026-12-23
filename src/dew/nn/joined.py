@@ -452,10 +452,8 @@ def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.
     else one GEMM of their kernels concatenated (`_one_product`): a recipe's product of them quantizing `x`
     once (`side_by_side`'s, under a run's recipe that takes them alike), else each its own call."""
     beside = BesideCase(projections, x, None)
-    # Side by side where a launch takes them and it prices no slower than their concatenation, the
-    # alternative here (`gemm_route.beside_pays`; a choice no call names, so a preference alone).
-    if (not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS)
-            and beside.pays):
+    # Side by side where a launch takes them.
+    if not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS):
         return beside_dense(dataclasses.replace(beside.plan, forward=beside.route))
     y = _one_product(x, projections, lambda parts: jnp.concatenate(parts, axis=-1))
     if y is None:
@@ -561,8 +559,7 @@ class BesidePlan:
     precision: PrecisionLike
     named: bool = False
     """Whether the call names the side-by-side product (its choice `joined`, `qkv`'s or `gate_up`'s): its
-    launches the template's where legal, whatever a receipt measured (`_launching`; base review 760be77fe
-    F2)."""
+    launches Rime's where legal (`_launching`; base review 760be77fe F2)."""
     forward: generation.Route | None = None
     """The forward's route the selector admitted them by (`gemm_route.side_by_side`'s, `BesideCase.route`),
     which their product runs and reports (`gemm`'s `selected`; base review b68fc2382 F5)."""
@@ -572,12 +569,12 @@ class BesidePlan:
 
 
 def _launching(named: bool):
-    """The scope a named side-by-side product's launches run in: the grouped GEMM's template named where its
-    caller names no grouped choice, its products' launches taken where legal and refused by name where not
-    (`generation.chosen`); the caller's own where it names the template's, another refused before any
-    launch (`BESIDE_SUPPORTS`' `grouped`); else the selectors' own (an unnamed call's measured routes)."""
+    """The scope a named side-by-side product's launches run in: Rime's GEMMs named where its caller names no
+    grouped choice, its products' launches taken where legal and refused by name where not
+    (`generation.chosen`); the caller's own where it names Rime's, another refused before any launch
+    (`BESIDE_SUPPORTS`' `grouped`); else the selectors' own."""
     if named and forced(Choice.GROUPED_MATMUL) is None:
-        return generation.chosen(grouped_matmul='mosaic')
+        return generation.chosen(grouped_matmul='rime')
     return contextlib.nullcontext()
 
 
@@ -668,14 +665,6 @@ class BesideCase:
                 self.refused = refused
                 return None
 
-    @functools.cached_property
-    def pays(self) -> bool:
-        """Whether their product side by side prices no slower than it concatenated and split
-        (`gemm_route.beside_pays`), the candidate `route` read: `concatenated_dense`'s alternative."""
-        from .kernels import gemm_route
-
-        return gemm_route.beside_pays(self.candidate)
-
 
 BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
     *projection_requirements(lambda case: case.found, "the side-by-side product", quantizes=True),
@@ -695,10 +684,10 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
                 kind='handoff'),
     Requirement('grouped',
                 lambda case: (case.found.recipe or not case.plan.named
-                              or forced(Choice.GROUPED_MATMUL) in (None, 'mosaic')),
+                              or forced(Choice.GROUPED_MATMUL) in (None, 'rime')),
                 lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside "
-                              f"{case.choice and case.choice.value} 'joined', whose product runs the grouped "
-                              "GEMM template's launches"),
+                              f"{case.choice and case.choice.value} 'joined', whose product runs Rime's "
+                              "GEMMs"),
                 row=INHERENT),
     Requirement('launched', lambda case: case.found.recipe or case.route is not None,
                 lambda case: ("no launch takes the projections' product side by side, its forward or its "
@@ -736,12 +725,11 @@ def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice 
 
 def beside_dense(plan: BesidePlan) -> tuple[jax.Array, ...]:
     """The projections' outputs `plan` admitted, each its own, from one `gemm` of their columns side by side
-    (`gemm.gemm`'s `beside`): its forward one launch where the grouped selector took it so as it admitted
-    them (`plan.forward`, run as decided), else each product its own call (a declared cell's route, the
-    grouped selector's `DECLARED`: the forward apart, the input gradient one chained launch); each bias
-    added past its product as a Dense adds it (`precision.biased`). Where a mesh splits the rows alone, each
-    device's rows are their own call (`_mapped`, `plan.placement`), as the selector asked of them. A named
-    side-by-side product runs the template's launches, its pullback too (`_launching`, `GROUPED.bound`)."""
+    (`gemm.gemm`'s `beside`): its forward one launch where the grouped selector took it so as it admitted them
+    (`plan.forward`, run as decided), else each product its own call; each bias added past its product as a
+    Dense adds it (`precision.biased`). Where a mesh splits the rows alone, each device's rows are their own
+    call (`_mapped`, `plan.placement`), as the selector asked of them. A named side-by-side product runs
+    Rime's launches, its pullback too (`_launching`, `GROUPED.bound`)."""
     operands = plan.operands
 
     def side_by_side(inputs, *kernels):
