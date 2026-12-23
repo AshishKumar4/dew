@@ -214,7 +214,7 @@ def test_each_build_an_h100_runs_records_the_refusal_of_its_own_compile():
     19606's review: a later build of the same lowering took the first's record, its refusal dropped)."""
     from dew.nn.kernels import generation, targets
 
-    (record,) = kc.compile_kernels([_past_a_block()], "sm90")
+    (record,) = kc._compiled_here([_past_a_block()], "sm90")
     every = kc.runs([record])
     assert len(every) == len(kc.judged_builds("sm90")) > 1, every
     budget = targets.shared_budget(generation.gpu_target("sm90"))
