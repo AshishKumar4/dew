@@ -112,8 +112,8 @@ def test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where
     from dew.training import MeshSpec
 
     objective = make_objective(guidance=None)
-    mesh = MeshSpec().build(compile_only_gpus("sm90", 8))
-    replicated, rows = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in ((), (mesh.axis_names,)))
+    mesh = MeshSpec(explicit=("data",)).build(compile_only_gpus("sm90", 8))
+    replicated, rows = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in ((), ("data",)))
 
     def placed(leaf, sharding=replicated):
         return jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype, sharding=sharding)
