@@ -802,8 +802,9 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
     kernel's columns split over an Explicit tensor axis, its whole program's bits, placed as the kernel is,
     where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with its positions split over an
     Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
-    gradient; and its tangent (forward over reverse) at a precision the layer names or the run configures,
-    the product's own, where a named one reached the program uncanonicalized."""
+    gradient; and its tangent (forward over reverse) at a precision the layer names (`highest`) or the run
+    configures (F16_F16_F32, its operands rounded to fp16), the product's own, where a named one reached the
+    program uncanonicalized and a configured one went unread."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
     positions = 0 if placement == "no positions" else 80
     lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
@@ -820,11 +821,15 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
         return
     if placement.endswith("precision"):
         # The gradient is bilinear in the input and the cotangent: along themselves, its tangent is twice it.
-        configured = jax.default_matmul_precision("highest") if named is None else contextlib.nullcontext()
+        # A configured F16_F16_F32 rounds every operand to fp16, which a CPU's float32 product would not.
+        configured = (jax.default_matmul_precision("F16_F16_F32") if named is None
+                      else contextlib.nullcontext())
         with configured:
             _, tangent = jax.jit(lambda *operands: jax.jvp(kernel_gradient, operands, operands))(
                 lhs, rhs, cotangent)
-        exact = 2 * np.einsum("btk,btn->kn", np.asarray(lhs, np.float64), np.asarray(cotangent, np.float64))
+        read = (lambda x: np.asarray(x, np.float64)) if named else (
+            lambda x: np.asarray(x, np.float16).astype(np.float64))
+        exact = 2 * np.einsum("btk,btn->kn", read(lhs), read(cotangent))
         np.testing.assert_allclose(np.asarray(tangent), exact, rtol=1e-5, atol=1e-5)
         return
     axis = "tensor" if placement == "columns" else "data"
