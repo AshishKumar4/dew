@@ -100,7 +100,7 @@ from jax.experimental import checkify
 from jax.sharding import Mesh
 from jax.typing import ArrayLike
 
-from dew._coordination import PoolWait
+from dew._coordination import first_ready
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
@@ -260,10 +260,9 @@ class Server:
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
-        self._stirred, self._woken, self._pool_wait = threading.Event(), threading.Event(), PoolWait()
+        self._stirred, self._woken = threading.Event(), threading.Event()
         """Set by a submission, a withdrawal or a reload (`_stir`): the first cleared as each step begins, the
-        second set as each read ends too, for whoever waits to look again (`wait_for_reads`), which the
-        processes of a server over several do together, in the last."""
+        second set as each read ends too, for whoever waits to look again (`wait_for_reads`)."""
         self._reads: tuple[Row, ...] = ()
         """The requests a last step with nothing to run left its prefix store at work for (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
@@ -805,7 +804,7 @@ class Server:
         if self.pooled:
             if self._halted:
                 self._halted = False
-                self._pool_wait.wait(self._goes_on, "a prefix store's read or a request")
+                first_ready(self._goes_on, self._woken, phase="a prefix store's read or a request")
             return
         while self.awaiting:
             self._woken.clear()
@@ -821,7 +820,6 @@ class Server:
     def _wake(self) -> None:
         """Have whoever waits for the server look whether it is `awaiting` still."""
         self._woken.set()
-        self._pool_wait.look()
         self.arrived()
 
     def reload(self, variables: Variables, progress: Progress | None = None, *,
