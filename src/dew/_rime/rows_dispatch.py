@@ -14,7 +14,7 @@ import rime as _rime
 from jax.typing import DTypeLike
 
 from dew._rime import composites
-from dew._rime.composites.common import _IO_DTYPE_TAGS
+from dew._rime.composites.common import _IO_DTYPE_TAGS, AttrInput
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Requirement
@@ -262,13 +262,62 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
         has_skip=has_skip, has_state_in=True, has_state_out=True)
 
 
+@dataclasses.dataclass(frozen=True)
+class StagedStep:
+    """`rime.recurrence_step_staged`'s form (`dew.nn.kernels.recurrence._rime_staged_form`): its operands'
+    dtype tags (`*_dtype`, a conv's and a gated norm's where it has them) and its attributes, which its
+    composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike."""
+
+    io_dtype: str
+    state_dtype: str
+    decay: str
+    delta_rule: bool
+    has_skip: bool
+    has_active: bool
+    qk_l2norm: bool
+    q_scale: float
+    stochastic_bf16_state: bool
+    accurate: bool
+    hist_dtype: str | None = None
+    taps_dtype: str | None = None
+    cbias_dtype: str | None = None
+    conv_width: int = 0
+    conv_order: str = "vqk"
+    key_heads: int = 0
+    has_bias: bool = False
+    has_silu: bool = False
+    out_weight_dtype: str | None = None
+    has_gated_rmsnorm: bool = False
+    gate_first: bool = False
+    norm_eps: float = 1e-6
+    norm_round_in: bool = False
+
+    def attrs(self) -> dict[str, AttrInput]:
+        """Its composite's attributes: each but its operands' dtype tags."""
+        return {"decay": self.decay, "delta_rule": self.delta_rule, "conv_width": self.conv_width,
+                "conv_order": self.conv_order, "key_heads": self.key_heads, "has_bias": self.has_bias,
+                "has_silu": self.has_silu, "has_skip": self.has_skip, "has_active": self.has_active,
+                "qk_l2norm": self.qk_l2norm, "q_scale": self.q_scale,
+                "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
+                "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
+                "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate}
+
+
 @functools.lru_cache(maxsize=512)
 def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int, key_dim: int, value_dim: int,
-                                   **form: bool | int | float | str) -> bool:
-    """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm`, its
-    attributes and its operands' dtype tags `form` (`dew.nn.kernels.recurrence._rime_staged_form`)."""
-    return _accepts(_rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim,
-                    value_dim, **form)
+                                   step: StagedStep) -> bool:
+    """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its
+    form `step`; a history's dtype its tokens' where it has no conv."""
+    return _accepts(
+        _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
+        key_heads=step.key_heads, io_dtype=step.io_dtype, state_dtype=step.state_dtype,
+        hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
+        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, decay=step.decay,
+        delta_rule=step.delta_rule, conv_width=step.conv_width, conv_order=step.conv_order,
+        has_silu=step.has_silu, has_bias=step.has_bias, has_skip=step.has_skip, has_active=step.has_active,
+        qk_l2norm=step.qk_l2norm, q_scale=step.q_scale, has_gated_rmsnorm=step.has_gated_rmsnorm,
+        gate_first=step.gate_first, norm_eps=step.norm_eps, norm_round_in=step.norm_round_in,
+        stochastic_bf16_state=step.stochastic_bf16_state, accurate=step.accurate)
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
