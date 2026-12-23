@@ -1039,43 +1039,6 @@ def test_a_host_tables_lookup_compiles_for_a_gpu_with_the_table_left_in_host_mem
     assert on_device < held // 100, (stats, compiled.as_text())
 
 
-def test_a_host_table_reads_every_id_as_a_device_table_does():
-    """`host_memory.rows_at` over a table in host memory and over the same one on the device: a negative id
-    counts from the table's end, and one past either end reads NaN, no other row."""
-    from dew.nn.host_memory import rows_at
-
-    table = jax.device_put(np.random.default_rng(19339).standard_normal((3, 4, 2)).astype(np.float32))
-    hosted = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
-    ids = jnp.asarray([[0, 11, -1], [-12, 12, -13]])
-    mine, theirs = (np.asarray(jax.jit(rows_at)(held, ids)) for held in (hosted, table))
-    np.testing.assert_array_equal(mine, theirs)
-    assert np.isnan(mine[1, 1:]).all() and np.isfinite(mine[0]).all() and np.isfinite(mine[1, 0]).all()
-
-
-def test_a_host_table_split_over_a_mesh_reads_the_rows_the_whole_table_holds():
-    """A lookup of a table in host memory whose rows a mesh's tensor axis splits (`blocks.host_rows`), its ids
-    split over the data axis beside it: each device's rows are the whole table's, a negative id counted from
-    its end, whether its rows are one axis of the table or two."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.blocks import host_rows
-    from dew.training import MeshSpec
-
-    mesh = MeshSpec(tensor=2).build(jax.devices()[:4])
-    rng = np.random.default_rng(19339)
-    whole = rng.standard_normal((24, 4)).astype(np.float32)
-    ids = rng.integers(-24, 24, (2, 6)).astype(np.int32)
-    for shape, axes in (((24, 4), ("vocab", None)), ((4, 6, 4), ("vocab", None, "embed"))):
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            split = NamedSharding(mesh, PartitionSpec("tensor"), memory_kind="pinned_host")
-            table = jax.device_put(whole.reshape(shape), split)
-            placed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("data")))
-            lookup = functools.partial(host_rows, dtype=jnp.float32, axes=axes)
-            looked = jax.jit(lookup)(table, placed)
-        np.testing.assert_array_equal(np.asarray(looked), whole[ids])
-
-
 def test_a_coded_table_reads_every_id_as_its_decoded_rows_on_the_host_the_device_and_a_mesh():
     """A table held as its rows' codes (`quantization.coded_tables`, `formats.CodedRows`), read by `rows_at`
     on the host and on the device, and by `blocks.host_rows` split over a mesh's tensor axis: each id's row
@@ -1124,8 +1087,11 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     them (`TokenEmbedding.contracted`; row 19592: the tied head sliced the codes' holder as a table); a bf16
     head's logits its product's rounding to bf16, as the decoded table's are (`precision.bf16_product`; row
     19623: its rows' scales multiplied that rounding, off bf16's grid). The labels' read decodes their rows
-    alone: no value of the table's shape is formed or brought from the host (row 19631: the head decoded the
-    whole table, every row of a host one crossing, before taking a label's columns)."""
+    alone: no value of the table's shape is formed or brought from the host, nor by the labels' rows a
+    decision head's untied readout draws, which are the decoded table's (row 19631: the head decoded the
+    whole table, every row of a host one crossing, before taking a label's columns; row 19652: its label
+    rows so); and so of the decoded table held uncoded in host memory, its few rows the host's gather's
+    (row 19660: such a table crossed whole)."""
     from arm_arithmetic import widened
     from arm_forms import dew_path
     from flax.traverse_util import flatten_dict, unflatten_dict
@@ -1144,6 +1110,11 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     hosted = {**coded, "quantization": jax.tree.map(
         lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
         coded["quantization"])}
+    # The decoded table itself, uncoded, in host memory (row 19660).
+    table = held.decoded()
+    table = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
+    plain = {**decoded, "params": unflatten_dict({**flatten_dict(decoded["params"]),
+                                                  ("embed_tokens", "embedding"): table})}
 
     labels = ((3, 17), (5, 29))
 
@@ -1167,12 +1138,22 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     run = jax.jit(functools.partial(scores, model))
     truth = jax.jit(functools.partial(scores, float64_twin(model), widened(decoded)))
     hidden = jax.ShapeDtypeStruct((2, 6, 16), jnp.dtype(dtype or jnp.float32))
+    ids = jnp.asarray(labels, jnp.int32).reshape(-1)
+
+    def label_rows(tree):
+        return head_table(model, tree).rows(ids)
+
+    for where, placed in (("device", coded), ("pinned_host", hosted), ("pinned_host uncoded", plain)):
+        # The labels' columns and their rows, a decision head's untied labels' (row 19652), read alone.
+        for read in (jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden),
+                     jax.make_jaxpr(label_rows)(placed)):
+            whole = [eq.primitive.name for eq in programs.equations(read.jaxpr) for out in eq.outvars
+                     if isinstance(out.aval, ShapedArray) and out.aval.shape == held.shape]
+            assert not whole, (where, whole)
+        np.testing.assert_array_equal(np.asarray(jax.jit(label_rows)(placed)), np.asarray(jax.jit(
+            lambda tree: head_table(model, tree).rows())(decoded))[np.asarray(ids)])
     for where, placed in (("device", coded), ("pinned_host", hosted)):
-        read = jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden)
-        whole = [eq.primitive.name for eq in programs.equations(read.jaxpr) for out in eq.outvars
-                 if isinstance(out.aval, ShapedArray) and out.aval.shape == held.shape]
-        assert not whole, (where, whole)
         assert_as_exact(lambda *drawn, placed=placed: run(placed, *drawn),
                         dew_path(lambda *drawn: run(decoded, *drawn)), draw,
-                        f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
+                        f"a tied head's table in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
                         held=None if dtype is None else on_grid)

@@ -253,54 +253,22 @@ def test_published_flux_prompt_encoding_matches_the_source_pipeline(source, pipe
 
 @attending("xla")
 def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_path):
-    """A real coupled-loss step over the published Flux source, then a resume
-    and an export.
-
-    The objective runs the whole source: the VAE encodes the pixels, the CLIP
-    tower pools and the T5 tower encodes the prompt, and the transformer takes
-    the gradient with the distilled guidance its checkpoint embeds. The
-    released towers and the autoencoder are state, so every one of their
-    leaves survives the step, and the export reloads to the same forward.
-    """
-    from diffusion_support import image_batch, source_objective, trained_step
-
-    from dew.checkpoints import Checkpoints
-    from dew.interop.pretrained import Pretrained
+    """A coupled-loss step over the published Flux source, the CLIP tower pooling and the T5 tower encoding
+    the prompt, with the distilled guidance its checkpoint embeds (`assert_trained_exports`)."""
+    from diffusion_support import assert_trained_exports, image_batch, source_objective
 
     loaded, objective = source_objective(source)
-    batch = image_batch(loaded, pipeline_record["prompts"])
-    _, state = trained_step(objective, batch, Checkpoints(str(tmp_path / "run")))
-
-    export = tmp_path / "export"
-    loaded.save(export, variables=state.variables)
-    again = Pretrained.load(str(export), dtype="float32")
     with np.load(source / "flux_transformer.npz") as arrays:
         grid = pipeline_record["size"] // 4
-        latent = jnp.asarray(unpacked(np.asarray(arrays["pipeline.x_T"]), grid, grid))
+        shape = unpacked(np.asarray(arrays["pipeline.x_T"]), grid, grid).shape
         condition = DenoisingCondition(
             jnp.asarray(arrays["pipeline.context"]), jnp.asarray(arrays["pipeline.pooled"]),
             guidance=jnp.full((2,), pipeline_record["default_guidance"], jnp.float32))
     times = jnp.asarray([500.0, 100.0])
 
-    def compiled(model, params):
-        """`model`'s forward under `params` at the pipeline's times and condition, compiled whole."""
-        return jax.jit(lambda drawn: model.apply({"params": params}, drawn, times, condition))
-
-    forward = compiled(loaded.model, state.variables["params"])
-    np.testing.assert_array_equal(compiled(again.model, again.variables["params"])(latent), forward(latent))
-
-    # Diffusers' own classes read the export: every component cleanly, the
-    # pipeline whole, and its transformer recomputes the trained forward on
-    # the packed latent with FluxPipeline's own position ids.
-    from diffusion_support import assert_export_recomputes
-
-    from tools import diffusers_consumer as consumer
-
-    consumer.assert_components_load(export)
-
     def draw(seed):
         """A latent of the pipeline's shape, its values drawn."""
-        return (np.random.default_rng([4441, seed]).standard_normal(latent.shape).astype(np.float32),)
+        return (np.random.default_rng([4441, seed]).standard_normal(shape).astype(np.float32),)
 
     def call(model, tensor, drawn):
         # Imported after the consumer, which restores the transformers names
@@ -315,8 +283,10 @@ def test_a_trained_flux_step_exports_and_reloads(source, pipeline_record, tmp_pa
                        txt_ids=tensor(np.zeros((condition.context.shape[1], 3)))).sample
         return unpacked(output.numpy(), grid, grid)
 
-    assert_export_recomputes(forward, lambda wide: consumer.denoiser(export, call, wide=wide), draw,
-                             "trained Flux")
+    assert_trained_exports(
+        loaded, objective, image_batch(loaded, pipeline_record["prompts"]), tmp_path, call=call, draw=draw,
+        forward=lambda variables, drawn: loaded.model.apply({"params": variables["params"]}, drawn, times,
+                                                            condition), label="trained Flux")
 
 
 GUIDANCE_SEEDS = 8

@@ -38,13 +38,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype, PrecisionLike
+from jax._src import dispatch
+from jax._src.interpreters.batching import get_sharding_for_vmap
 from jax.core import ShapedArray
 from jax.extend import core
+from jax.interpreters import ad, batching, mlir
 from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _cache, _environment, _facts
 from dew.algebra import tangents
+from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
     Realization,
@@ -68,7 +72,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
-from dew.nn.sharding import explicit_spec, holds_sum, spec_partitions
+from dew.nn.sharding import explicit_spec, holds_partial, holds_sum, resharded_as, spec_partitions, summed_to
 
 __all__ = [
     "EXACT_FLOAT32",
@@ -384,6 +388,79 @@ def _spread_block(count: int) -> int:
     nearest the square root of `count`, a function of the count alone, so every program, every site and
     every host sums one count of positions in one order; one where there are none."""
     return 2 ** max(0, round(math.log2(math.sqrt(max(count, 1)))))
+
+
+positions_dot_p = core.Primitive("positions_dot")
+"""`jax.lax.dot_general` of its parameters, typed, differentiated and batched as it is, whose contraction (a
+call's positions: a layer's kernel gradient, `_parameter_blocked`) a CPU sums in blocks of `_spread_block(N)`
+consecutive positions, each block's first and then the blocks' sums in order (`_positions_blocked`), every
+host alike: XLA:CPU's library splits one sum of positions into blocks it sizes by the host's L1 data cache at
+run time. Every other platform lowers it as `dot_general`, and only a CPU's lowering traces the blocks, so no
+accelerator program stages them. Its contracted axes are each device's own (`_parameter_blocked` maps a split
+of them); its derivatives are `dot_general`'s, as no order past the first sums a gradient over positions."""
+
+
+def _positions_blocked(lhs: jax.Array, rhs: jax.Array, *, dimension_numbers, precision,
+                       preferred_element_type, out_sharding) -> jax.Array:
+    """`positions_dot_p`'s CPU lowering: the contracted axes of each operand laid last as one axis of the
+    `N` positions, in the pairs' order, padded with zeros to whole blocks; each block's positions summed as
+    one product, then the blocks' sums in order. `dot_general` itself where there are fewer than two blocks
+    (no positions at all among them, a context of none)."""
+    (contracted, against), (lhs_batch, rhs_batch) = dimension_numbers
+    count = math.prod(lhs.shape[axis] for axis in contracted)
+    block = _spread_block(count)
+    blocks = -(-count // block)
+    product = functools.partial(jax.lax.dot_general, precision=precision,
+                                preferred_element_type=preferred_element_type, out_sharding=out_sharding)
+    if blocks < 2:
+        return product(lhs, rhs, dimension_numbers)
+
+    def laid(x: jax.Array, batch: Sequence[int], summed: Sequence[int]) -> jax.Array:
+        kept = [axis for axis in range(x.ndim) if axis not in batch and axis not in summed]
+        x = jnp.transpose(x, (*batch, *kept, *summed))
+        x = jnp.reshape(x, (*x.shape[:x.ndim - len(summed)], count))
+        return jnp.pad(x, ((0, 0),) * (x.ndim - 1) + ((0, blocks * block - count),))
+
+    lhs, rhs = laid(lhs, lhs_batch, contracted), laid(rhs, rhs_batch, against)
+    batch = tuple(range(len(lhs_batch)))
+    numbers = (((lhs.ndim - 1,), (rhs.ndim - 1,)), (batch, batch))
+
+    def block_sum(index):
+        taken, given = (jax.lax.dynamic_slice_in_dim(x, index * block, block, axis=x.ndim - 1)
+                        for x in (lhs, rhs))
+        return product(taken, given, numbers)
+
+    return jax.lax.fori_loop(1, blocks, lambda index, total: total + block_sum(index), block_sum(0))
+
+
+def _positions_batched(axis_data, operands, dims, *, dimension_numbers, out_sharding, **params):
+    """`positions_dot_p` mapped: the mapped axis each operand's leading one (broadcast where one is not
+    mapped) and a batch axis of the product, its result's leading axis, so a mapped gradient sums its
+    positions as one call's does."""
+    size = next(x.shape[dim] for x, dim in zip(operands, dims, strict=True) if dim is not None)
+    lhs, rhs = (batching.bdim_at_front(x, dim, size, mesh_axis=axis_data.explicit_mesh_axis)
+                for x, dim in zip(operands, dims, strict=True))
+    (contracted, against), (lhs_batch, rhs_batch) = dimension_numbers
+
+    def moved(axes):
+        return tuple(axis + 1 for axis in axes)
+
+    numbers = ((moved(contracted), moved(against)), ((0, *moved(lhs_batch)), (0, *moved(rhs_batch))))
+    placed = None if out_sharding is None else get_sharding_for_vmap(axis_data, out_sharding, 0)
+    return positions_dot_p.bind(lhs, rhs, dimension_numbers=numbers, out_sharding=placed, **params), 0
+
+
+positions_dot_p.def_impl(functools.partial(dispatch.apply_primitive, positions_dot_p))
+positions_dot_p.def_effectful_abstract_eval(jax.lax.dot_general_p.abstract_eval)
+ad.defjvp(positions_dot_p,
+          lambda tangent, lhs, rhs, **params: jax.lax.dot_general_p.bind(tangent, rhs, **params),
+          lambda tangent, lhs, rhs, **params: jax.lax.dot_general_p.bind(lhs, tangent, **params))
+ad.primitive_transposes[positions_dot_p] = ad.primitive_transposes[jax.lax.dot_general_p]
+batching.fancy_primitive_batchers[positions_dot_p] = _positions_batched
+mlir.register_lowering(positions_dot_p, mlir.lower_fun(
+    lambda lhs, rhs, **params: jax.lax.dot_general_p.bind(lhs, rhs, **params), multiple_results=False))
+mlir.register_lowering(positions_dot_p, mlir.lower_fun(_positions_blocked, multiple_results=False),
+                       platform="cpu")
 
 
 def _blocked_spread(value: jax.Array, sizes: tuple[int, ...], outer_product) -> jax.Array:
@@ -864,17 +941,25 @@ def accumulated(product: Callable[..., jax.Array], *operands,
 def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type, operands: tuple,
                        parameter: int) -> jax.Array | None:
     """`accumulated`'s product of a layer's float32 `parameter` (`jax.lax.dot_general`'s right operand, a
-    kernel contracted with the input's last axes) whose cotangent a CPU sums over the input's positions in
-    blocks of `_spread_block(N)` consecutive ones, each block's positions first and then the blocks' sums in
-    order, as a bias's gradient sums (`_blocked_spread`): about `N / B + B` float32 roundings, every host
-    alike. XLA:CPU's library splits the positions' sum into blocks it sizes by the host's L1 data cache at
-    run time (a 320-position sum two of 160 on a 32 KB cache, one of 320 on a 48 KB one), so a layer's
-    gradient over one layout of a call's positions moved against another's with the host (rows 19046,
-    16770, 16924: a Mamba layer over forks, 1.83 times its own rows' error on a 48 KB host). The forward and
-    the input's cotangent are the product's own, their sums over the model's widths. None where the product
-    is no such kernel's: another contraction, a placed output or operand (an Explicit axis's, whose
-    partitioner sums the positions' shards), a parameter on the left, an input whose positions are not its
-    leading axes, a sum still to take."""
+    kernel) whose cotangent a CPU sums over the input's positions (its axes the product neither contracts
+    nor batches) in Dew's blocks (`positions_dot_p`): about `N / B + B` float32 roundings, every host alike.
+    XLA:CPU's library splits the positions' sum into blocks it sizes by the host's L1 data cache at run time
+    (a 320-position sum two of 160 on a 32 KB cache, one of 320 on a 48 KB one), so a layer's gradient over
+    one layout of a call's positions moved against another's with the host (rows 19046, 16770, 16924: a
+    Mamba layer over forks, 1.83 times its own rows' error on a 48 KB host). The forward and the input's
+    cotangent are the product's own, the product placed where it states (`out_sharding`: a contraction
+    Explicit axes split on both sides, `contracted_alike`'s, row 19758). The kernel's cotangent is JAX's
+    transpose of the product for it (`lax._dot_general_transpose_rhs`), its contraction bound as
+    `positions_dot_p`, placed where the kernel is (a tensor mesh's columns or features kept, rows 19736,
+    19758); positions an Explicit axis splits are each device's own blocks, summed over the devices
+    (`shard_map`, `psum`), but over an axis the kernel is `reduced` on (a gathered weight's,
+    `Loop(gathered='sharded')`): there each device's sum is left its partial, typed `unreduced` as JAX types
+    a reduced operand's cotangent, which the gather's transpose sums (row 19781). Chosen by the platform a
+    program lowers for, an accelerator's the plain product, its program a `dot_general` to every reader of it
+    (flops, the fuser, GEMM routing): the CPU's choice stages the transpose's one equation there, its blocks
+    traced by a CPU's lowering alone (row 19737; row 19735: a context of no tokens). None where the product is
+    no such kernel's: another contraction, a parameter on the left, an operand of partial sums
+    (`holds_partial`)."""
     if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
@@ -882,46 +967,87 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     lhs, rhs = operands
     keywords = product.keywords if isinstance(product, functools.partial) else {}
     numbers = keywords.get("dimension_numbers")
-    if (numbers is None or set(keywords) - {"dimension_numbers", "precision"} or holds_sum(lhs)
-            or holds_sum(rhs) or explicit_spec(lhs) is not None or explicit_spec(rhs) is not None):
-        return None
-    (contracted, against), (lhs_batch, _) = numbers
-    positions = lhs.ndim - len(contracted)
-    if lhs_batch or sorted(contracted) != list(range(positions, lhs.ndim)) or not positions:
+    if numbers is None or holds_partial(lhs) or holds_partial(rhs):
         return None
     written = functools.partial(product, preferred_element_type=preferred_element_type)
-    count = math.prod(lhs.shape[:positions])
-    block = _spread_block(count)
-    blocks = -(-count // block)
-    # The input's positions one axis, contracted as the product contracts it, padded with zeros to whole
-    # blocks; the cotangent's alike (its leading axes are the input's positions).
-    flat = (((*(axis - positions + 1 for axis in contracted),), tuple(against)), ((), ()))
-    rows = functools.partial(jax.lax.dot_general, dimension_numbers=flat, precision=keywords.get("precision"),
-                             preferred_element_type=preferred_element_type)
+    # The kernel cotangent's parameters as JAX's dot wrapper canonicalizes the product's at its call: a named
+    # precision as JAX's enum, an omitted one the run's configured, its result's dtype JAX's.
+    stated = canonical_precision(keywords.get("precision"))
+    result_dtype = (None if preferred_element_type is None
+                    else jax.dtypes.canonicalize_dtype(preferred_element_type))
+    (contracted, against), (lhs_batch, rhs_batch) = numbers
+    # JAX's transpose of the product for its right operand: the cotangent `[batch, positions, columns]`
+    # contracted with the input over the positions, `[batch, columns, rows]` laid back as the kernel is.
+    positions = [axis for axis in range(lhs.ndim) if axis not in contracted and axis not in lhs_batch]
+    columns = [axis for axis in range(rhs.ndim) if axis not in against and axis not in rhs_batch]
+    held = range(len(lhs_batch), len(lhs_batch) + len(positions))
+    summed = ((tuple(held), tuple(positions)), (tuple(range(len(lhs_batch))), tuple(lhs_batch)))
+    laid = [*rhs_batch, *columns, *np.take(against, np.argsort(contracted))]
+    restored = tuple(int(axis) for axis in np.argsort(laid))
+    placed = explicit_placement(jax.typeof(rhs))
+    whole = frozenset() if placed is None else placed.spec.reduced
+    # The mesh axes an Explicit placement splits the positions over, in the mesh's order, and the batches' and
+    # positions' placement the output's cotangent is read at: the input's.
+    split = explicit_placement(jax.typeof(lhs))
+    mesh, across, read = None, (), ()
+    if split is not None:
+        entries = spec_partitions(split.spec, lhs.ndim)
+        over = {name for position in positions for name in mesh_axes(entries[position])}
+        mesh, across = split.mesh, tuple(axis for axis in split.mesh.axis_names if axis in over)
+        read = tuple(entries[axis] for axis in (*lhs_batch, *positions))
+    # The axes the kernel is reduced on that split the positions: each device's sum over its own is left a
+    # partial (`unreduced`), the others summed.
+    partial = frozenset(axis for axis in across if axis in whole)
+    summing = tuple(axis for axis in across if axis not in whole)
+    landed = None if placed is None else jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+        *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid), unreduced=partial))
+
+    def aligned(cotangent: jax.Array) -> jax.Array:
+        """The output's cotangent placed as the input places its batches and positions, its columns on the
+        axes those leave it: a stated output's otherwise (`out_sharding`, row 19758: a replicated one beside
+        positions an Explicit axis splits), which the contraction over the positions could not read."""
+        given = explicit_placement(jax.typeof(cotangent))
+        if given is None:
+            return cotangent
+        taken = {name for entry in read for name in mesh_axes(entry)}
+        left = kept_axes(given.spec, lambda name: name not in taken)
+        columns = spec_partitions(left, cotangent.ndim)[len(read):]
+        return resharded_as(given.spec.update(partitions=(*read, *columns)), cotangent)
+
+    def kernel_cotangent(lhs: jax.Array, rhs: jax.Array, cotangent: jax.Array) -> jax.Array:
+        def local(cotangent, lhs, out_sharding):
+            return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=stated,
+                                        preferred_element_type=result_dtype, out_sharding=out_sharding)
+
+        with contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            cotangent = aligned(cotangent)
+            if mesh is None or not across:
+                part = local(cotangent, lhs, landed)
+            else:
+                # Each operand's placement over the mapped axes, the sums it carries over them alone: a sum
+                # over another axis is no mapped axis's, which the map refuses.
+                specs = tuple(
+                    (kept := kept_axes(jax.typeof(x).sharding.spec, lambda axis: axis in across)).update(
+                        reduced=kept.reduced & set(across), unreduced=kept.unreduced & set(across))
+                    for x in (cotangent, lhs))
+
+                def partials(cotangent, lhs):
+                    part = local(cotangent, lhs, None)
+                    return jax.lax.psum(part, summing) if summing else part
+
+                part = jax.shard_map(partials, mesh=mesh, in_specs=specs,
+                                     out_specs=jax.sharding.PartitionSpec(unreduced=partial),
+                                     axis_names=frozenset(across), check_vma=False)(cotangent, lhs)
+                part = part if landed is None else jax.sharding.reshard(part, landed)
+        return summed_to(jnp.transpose(part, restored).astype(rhs.dtype), rhs)
 
     def pulled(saved, operands, cotangent, live):
         del saved
         lhs, rhs = operands
 
-        def kernel_cotangent() -> jax.Array:
-            padding = blocks * block - count
-            laid = jnp.reshape(lhs, (count, *lhs.shape[positions:]))
-            summed = jnp.reshape(cotangent, (count, *cotangent.shape[positions:]))
-            laid, summed = (jnp.pad(x, ((0, padding),) + ((0, 0),) * (x.ndim - 1)) for x in (laid, summed))
-
-            def block_sum(index):
-                # One block's positions' products summed as one sum, as every host's library sums so few.
-                start = index * block
-                taken, given = (jax.lax.dynamic_slice_in_dim(x, start, block) for x in (laid, summed))
-                (part,) = jax.linear_transpose(functools.partial(rows, taken), rhs)(given)
-                return part
-
-            # The blocks' sums in order, each added to the sum of those before it.
-            return jax.lax.fori_loop(1, blocks, lambda index, total: total + block_sum(index), block_sum(0))
-
         def transposed(index: int) -> jax.Array:
             if index == 1:
-                return kernel_cotangent().astype(rhs.dtype)
+                return kernel_cotangent(lhs, rhs, cotangent)
             (part,) = jax.linear_transpose(lambda operand: written(operand, rhs), lhs)(cotangent)
             return part
 

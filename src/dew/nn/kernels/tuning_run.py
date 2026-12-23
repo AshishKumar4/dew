@@ -58,7 +58,6 @@ from dew.nn.kernels.tuning import (
 )
 
 if TYPE_CHECKING:
-    from rime._rime import ScheduleGraphDict
 
     from dew._rime import facts as cost
     from dew.nn.kernels.pick_store import _Fresh, _Store
@@ -224,16 +223,14 @@ type _CalibrationRow = (
 
 class _Priced(NamedTuple):
     """A candidate's traced analytical price (`_priced`), keeping its native launch time, non-native XLA
-    replay time, canonical 23-feature residual vector, native launch count, and per-launch `ScheduleGraph`
-    apart so Layer 2 GBDT + `GraphScheduleRanker` hybrid ranking and online silicon calibration adjust
-    native launches accurately."""
+    replay time, canonical 23-feature residual vector and native launch count apart so Layer 2 GBDT
+    ranking and online silicon calibration adjust native launches accurately."""
 
     seconds: float
     native_seconds: float
     xla_seconds: float
     features: tuple[float, ...] | None = None
     launch_count: int = 1
-    graph: ScheduleGraphDict | None = None
 
 
 def _sku(kind: str) -> str:
@@ -271,8 +268,8 @@ class _CellPolicy:
 
 
 class _Calibration:
-    """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by Dew's shipped
-    pre-calibrated Layer 2 GBDT `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
+    """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by the calibration
+    Rime ships as `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
     ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once native
     fitting activates Layer 2 with real splits (and matches shipped cell coverage on pre-calibrated cells)."""
 
@@ -282,12 +279,10 @@ class _Calibration:
         *,
         baseline: cost.ResidualCalibrator | None = None,
         profile: cost.NodeSiliconProfile | None = None,
-        ranker: cost.GraphScheduleRanker | None = None,
     ):
         self.rows = [_normalized_row(row) for row in rows]
         self.baseline = baseline
         self.profile = profile
-        self.ranker = ranker
         self._fitted: cost.ResidualCalibrator | None = None
         self._policies: dict[tuple[str, str], _CellPolicy | None] = {}
 
@@ -393,8 +388,8 @@ a process ignoring tokamax's cache its own apart."""
 
 
 def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
-    """The calibration of Dew's prices on physical device `(kind, bus_id)`, seeded by Dew's shipped
-    pre-calibrated GBDT + `GraphScheduleRanker` bundle and its pick stores on its first sweep; where
+    """The calibration of Dew's prices on physical device `(kind, bus_id)`, seeded by the
+    calibration Rime ships and its pick stores on its first sweep; where
     tokamax's cache is ignored (`--tokamax_ignore_autotuning_cache`), neither is read."""
     from dew._rime import facts as cost
 
@@ -406,7 +401,6 @@ def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
             else _Calibration(
                 _stored_rows(kind),
                 baseline=cost.default_calibrator(),
-                ranker=cost.default_schedule_ranker(),
             )
         )
     return held
@@ -855,12 +849,7 @@ def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _P
         return None
     quote = emission.quote_launches(found, target)
     features = cost.extract_quote_features(target, quote.launches, quote.seconds)
-    graph = (
-        None
-        if features is None
-        else cost.schedule_graph_of(target, quote.launches, quote.seconds, agg_features=features)
-    )
-    return _Priced(xla + quote.seconds, quote.seconds, xla, features, max(1, len(quote.launches)), graph)
+    return _Priced(xla + quote.seconds, quote.seconds, xla, features, max(1, len(quote.launches)))
 
 
 def _estimate_priced(
@@ -871,10 +860,9 @@ def _estimate_priced(
     *,
     use_features: bool = True,
     profile: cost.NodeSiliconProfile | None = None,
-    ranker: cost.GraphScheduleRanker | None = None,
 ) -> cost.ResidualEstimate:
-    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features, optional
-    `GraphScheduleRanker` hybrid blending, and optional live `NodeSiliconProfile` adjustment on native
+    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features and optional live
+    `NodeSiliconProfile` adjustment on native
     launches and moment-matching additive non-native XLA replay work without distorting it by native
     residual bias."""
     from dew._rime import facts as cost
@@ -882,19 +870,11 @@ def _estimate_priced(
     if price.xla_seconds == 0.0 or price.native_seconds <= 0.0:
         feats = price.features if (use_features and price.xla_seconds == 0.0) else None
         est = fitted.predict(price.seconds, sku=sku, family=family, features=feats)
-        if feats is not None and ranker is not None and price.graph is not None:
-            est = cost.blend_with_schedule_ranker(
-                fitted, sku, family, price.seconds, est, price.graph, ranker=ranker
-            )
         if profile is not None and price.xla_seconds == 0.0:
             est = profile.adjust_estimate(est, features=price.features, launch_count=price.launch_count)
         return est
     native_feats = price.features if use_features else None
     native = fitted.predict(price.native_seconds, sku=sku, family=family, features=native_feats)
-    if native_feats is not None and ranker is not None and price.graph is not None:
-        native = cost.blend_with_schedule_ranker(
-            fitted, sku, family, price.native_seconds, native, price.graph, ranker=ranker
-        )
     if profile is not None:
         native = profile.adjust_estimate(native, features=price.features, launch_count=price.launch_count)
     mean = native.mu_seconds + price.xla_seconds
@@ -933,7 +913,7 @@ def _fuse_oracle_estimates(
         # (profile is applied once by `refine_finalists_with_oracle`).
         priors.append(
             None if (policy is None and oracle_entry is not None)
-            else _prior_estimate(entry, policy, sku, family, ranker=calibration.ranker)
+            else _prior_estimate(entry, policy, sku, family)
         )
         oracles.append(oracle_entry)
         feats.append(entry.features)
@@ -955,15 +935,14 @@ def _prior_estimate(
     family: str,
     *,
     profile: cost.NodeSiliconProfile | None = None,
-    ranker: cost.GraphScheduleRanker | None = None,
 ) -> cost.ResidualEstimate:
-    """Calibrated Layer 2/hybrid prior for `entry` when `policy` is active, else analytical prior."""
+    """Calibrated Layer 2 prior for `entry` when `policy` is active, else analytical prior."""
     from dew._rime import facts as cost
 
     if policy is not None:
         fitted, use_features = policy.resolve(entry.features)
         return _estimate_priced(
-            fitted, entry, sku, family, use_features=use_features, profile=profile, ranker=ranker,
+            fitted, entry, sku, family, use_features=use_features, profile=profile,
         )
     return cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
 
@@ -1003,7 +982,7 @@ def _ranked(
     if policy is not None:
         estimates = [
             _prior_estimate(
-                entry, policy, sku, family, profile=active_profile, ranker=calibration.ranker,
+                entry, policy, sku, family, profile=active_profile,
             )
             for at in priced_at if (entry := prices[space[at]]) is not None
         ]
@@ -1046,7 +1025,7 @@ def _ranked(
                     entry = prices[space[at]]
                     assert entry is not None
                     mixed.append(_prior_estimate(
-                        entry, policy, sku, family, profile=active_profile, ranker=calibration.ranker,
+                        entry, policy, sku, family, profile=active_profile,
                     ))
             chosen = cost.select_candidates(mixed, min_prob_best=LIKELY)
     assert chosen is not None
@@ -1220,7 +1199,7 @@ def _oracle_measured(
             entry = prices[cfg]
             assert entry is not None
             mixed_estimates.append(_prior_estimate(
-                entry, policy, sku, family, profile=cal.profile, ranker=cal.ranker,
+                entry, policy, sku, family, profile=cal.profile,
             ))
     selection = cost.select_candidates(mixed_estimates, min_prob_best=LIKELY)
     # Admit ONLY candidates that actually received observed simulator timings as BenchmarkData;

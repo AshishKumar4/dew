@@ -4,6 +4,7 @@ draws cross-attention's blocks, DEX's projections and a model's new parameters f
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import jax
@@ -13,6 +14,7 @@ from flax import linen as nn
 from dew.batch import Variables, unboxed
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels.options import owned_program
+from dew.nn.sharding import abstract_draw
 
 
 def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
@@ -22,7 +24,7 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     if not any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and leaf.sharding is not None
                and leaf.sharding.memory_kind == "pinned_host" for leaf in jax.tree.leaves(variables)):
         return NO_TABLES
-    return HeldRows.placed(jax.eval_shape(lambda: _drawn(model, jax.random.key(0))), variables)
+    return HeldRows.placed(abstract_draw(functools.partial(_drawn, model), _key()), variables)
 
 
 def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool], key: int | jax.Array, *,
@@ -50,11 +52,21 @@ def initialized(model: nn.Module, key: jax.Array) -> Variables:
     return unboxed(_drawn(model, key))
 
 
+def declared(model: nn.Module) -> Variables:
+    """The shapes of the variables `model` initializes (`initialized`), nothing drawn on any device
+    (`dew.nn.sharding.abstract_draw`)."""
+    return abstract_draw(functools.partial(initialized, model), _key())
+
+
+def _key() -> jax.Array:
+    """A key's shape, which a draw read for its shapes alone takes."""
+    return jax.eval_shape(lambda: jax.random.key(0))
+
+
 def _drawn(model: nn.Module, key: jax.Array) -> Variables:
     """`initialized`'s draw, its boxes (`nn.with_logical_partitioning`'s axes) kept."""
-    from dew.nn.protocols import Predicting
+    from dew.nn.protocols import prediction_depths
     from dew.objectives.drawn import fresh_draw
 
-    length = 1 + (model.num_nextn_predict_layers if isinstance(model, Predicting) else 0)
     with fresh_draw():
-        return model.init(key, jnp.zeros((1, length), jnp.int32))
+        return model.init(key, jnp.zeros((1, 1 + prediction_depths(model)), jnp.int32))

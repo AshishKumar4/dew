@@ -179,13 +179,14 @@ def committed(step):
     pytest.param("sparse", False, id="sparse-False"),
     pytest.param("shared", False, id="shared-False"),
     pytest.param("shared", True, id="shared-True", marks=pytest.mark.check1_shards(
-        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128))])
+        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128)),
+    pytest.param("mla", True, id="mla-True", marks=pytest.mark.check1_shards(seeds=512, per_task=128))])
 def test_recomputed_blocks_train_the_same_model(shape, scan):
     """`assert_recomputed_blocks_train_the_same_model` over the blocks that went red in CI (Nov 6 to Dec 3)
-    or a ledger row cites (the plain shared block: rows 5425, 5617) but the scanned AltUp and latent-attention
-    ones, whose sized seeds run as map tasks of their own
-    (`test_a_recomputed_scanned_altup_block_trains_the_same_model`,
-    `test_a_recomputed_scanned_latent_attention_block_trains_the_same_model`)."""
+    or a ledger row cites (the plain shared block: rows 5425, 5617), among them the one scanned
+    latent-attention block recomputed whole, its 512 sized seeds drawn in map tasks of 128 (row 12444: 109 s
+    in one task on armada), but the scanned AltUp one, whose sized seeds run as a test of their own
+    (`test_a_recomputed_scanned_altup_block_trains_the_same_model`)."""
     assert_recomputed_blocks_train_the_same_model(shape, scan=scan)
 
 
@@ -194,13 +195,6 @@ def test_a_recomputed_scanned_altup_block_trains_the_same_model():
     """`assert_recomputed_blocks_train_the_same_model` over the scanned AltUp block, its step's 128 sized
     seeds drawn in map tasks of 32 (ledger 3827: 141 s in one task)."""
     assert_recomputed_blocks_train_the_same_model("altup", scan=True)
-
-
-@pytest.mark.check1_shards(seeds=512, per_task=128)
-def test_a_recomputed_scanned_latent_attention_block_trains_the_same_model():
-    """`assert_recomputed_blocks_train_the_same_model` over the scanned latent-attention block, its step's
-    512 sized seeds drawn in map tasks of 128 (row 12444: 109 s in one task on armada, 125 s in CI)."""
-    assert_recomputed_blocks_train_the_same_model("mla", scan=True)
 
 
 def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
@@ -251,13 +245,25 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
 
 
 def _policy_cases() -> list[tuple[str, str, bool]]:
-    """Every named policy but `full` on a decoder that makes the values it names: one naming a recurrence's
-    (`RECURRENT`) on the hybrid of gated delta nets and attention, every other on the dense decoder, each
-    plain and scanned."""
-    named = {name: {*policy.save, *policy.offload, *policy.recompute}
-             for name, policy in REMAT_POLICIES.items() if name != "full"}
-    return [("hybrid" if values & RECURRENT else "dense", name, scan)
-            for name, values in named.items() for scan in (False, True)]
+    """The fewest named policies but `full` that keep, offload, recompute, and leave to the block's recompute
+    beside values they keep, each value a policy names so, in a plain stack and a scanned one: a policy's step
+    is its values' together. One naming a recurrence's (`RECURRENT`) runs on the hybrid of gated delta nets
+    and attention, every other on the dense decoder, so each decoder makes the values its policies name."""
+    held = {}
+    for name, policy in REMAT_POLICIES.items():
+        kept = {*policy.save, *policy.offload}
+        shape = "hybrid" if {*kept, *policy.recompute} & RECURRENT else "dense"
+        held[shape, name] = {(shape, way, value) for way in ("save", "offload", "recompute")
+                             for value in getattr(policy, way)}, kept
+    for (shape, _), (values, kept) in held.items():
+        named = {value for (other, _), (_, some) in held.items() if other == shape for value in some}
+        values |= {(shape, "replayed", value) for value in named - kept if kept}
+    cases, left = [], set().union(*(values for values, _ in held.values()))
+    while left:
+        shape, name = max(held, key=lambda case: len(held[case][0] & left))
+        left -= held[shape, name][0]
+        cases += [(shape, name, scan) for scan in (False, True)]
+    return cases
 
 
 POLICY_SEEDS = {"dense": 8, "hybrid": 32}

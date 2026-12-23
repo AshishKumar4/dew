@@ -56,7 +56,7 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
-from dew.state import TrainState, apart, replays_window, taken, together
+from dew.state import TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training._windows import window_shapes
@@ -205,6 +205,11 @@ class Stepping[LossT, EffectsT]:
     traced_on: TracedOn
     shape: RunShape
     validation: Callable[[TrainState], Validation]
+    admitting: _cache.Carried
+    """The trace states the compile this step is made in stood in (`_cache.carried`), which every admission
+    of its batches is made under (`dew.training.compiler.admit_batch`): its compile's, its AutoPGLE trial's
+    inside the search, and each call's after, whatever the caller holds then, so its verdict's program is
+    compiled once."""
 
     def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
                     copies: dict | None = None, shardings: Placement[TrainState] | None = None,
@@ -781,8 +786,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         prepared = dataclasses.replace(state, compute=compute)
         single = view if state.inner is not None else prepared
         held = window_shapes(single, rows, shapes, records, window=window, split=split,
-                             objective=settings.objective, sampled=stepping.sampled_passes,
-                             replayed=replays_window(state))
+                             objective=settings.objective, sampled=stepping.sampled_passes)
     if state.inner is None:
         prepared = held
     elif held.window is not view.window:
@@ -913,7 +917,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
                 jnp.zeros((), jnp.bool_), jnp.asarray(0.0, jnp.float32), None, None, admitted=admitted)
 
         body = run
-    body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
+    body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh)
     moving, frozen = apart(shardings)
 
     def stepped(current, held, batch, part, pre_micro=None, pre_admitted=None):

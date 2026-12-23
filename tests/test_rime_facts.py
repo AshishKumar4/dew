@@ -644,60 +644,10 @@ def test_a_custom_targets_provenance_drops_only_what_a_change_touches() -> None:
     assert {row[0] for row in explicit.replace(memory=64 * 10**9).provenance} == {"unknown.metric"}
 
 
-def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[str]) -> None:
-    """Exercise packaged calibrator updates through the normal `code_digest` / `whole_digest` paths
-    using two valid gzipped calibrator payloads: closures reaching `dew._rime.facts` re-key while
-    pure Python closures stay untouched."""
-    import gzip
-    import json
-
-    from dew import _code
-    from dew._rime import facts as rime_facts
-
-    payload_a = gzip.compress(json.dumps(rime_facts.ResidualCalibrator.pure_physics().to_dict()).encode())
-    payload_b = gzip.compress(
-        json.dumps(
-            rime_facts.ResidualCalibrator.fit([("b200", "gemm", 1.0e-4, 1.2e-4)]).to_dict()
-        ).encode()
-    )
-    assert payload_a != payload_b
-
-    def _clear_caches() -> None:
-        _code._contents_at.cache_clear()
-        _code._closure_digest.cache_clear()
-        _code.whole_digest.cache_clear()
-        _code.code_digest.cache_clear()
-
-    real_read = _code._read
-
-    def _digests_for(resource: str, raw_bundle: bytes) -> tuple[str, str, str, str]:
-        def _fake_read(relative: str) -> bytes:
-            return raw_bundle if relative == resource else real_read(relative)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(_code, "_read", _fake_read)
-            _clear_caches()
-            return (
-                _code.code_digest("dew.nn.kernels.targets"),
-                _code._digest(stored_mods),
-                _code.whole_digest(),
-                _code.code_digest("dew._records"),
-            )
-
-    try:
-        for resource in (_code._CALIBRATOR_RESOURCE, _code._SCHEDULE_RANKER_RESOURCE):
-            t_a, s_a, w_a, p_a = _digests_for(resource, payload_a)
-            t_b, s_b, w_b, p_b = _digests_for(resource, payload_b)
-            assert t_a != t_b and s_a != s_b and w_a != w_b, resource
-            assert p_a == p_b, resource
-    finally:
-        _clear_caches()
-
-
-def test_a_code_digest_covers_the_rime_names_it_takes_and_the_packaged_calibration(monkeypatch) -> None:
-    """`dew._code.code_digest` moves with the sources of the rime names its code takes (its wheel's
-    `rime/parts.json`) and the packaged calibrations for code that reaches them, and with no other: a release
-    of rime that changed neither keeps what a store holds (row 19743)."""
+def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
+    """`dew._code.code_digest` moves with the sources of the rime names its code takes, as its wheel states
+    them (`rime/parts.json`), and with no other: a release of rime that changed none keeps what a store holds
+    (row 19743)."""
     from dew import _code
     from dew.algebra.stored import DERIVING
 
@@ -726,7 +676,6 @@ def test_a_code_digest_covers_the_rime_names_it_takes_and_the_packaged_calibrati
     assert moved("TargetHandle") == [True, True, False, True]
     assert moved("algebra_store_encode") == [False, True, False, True]
     assert moved("inspect_cubin_bytes") == [False, False, False, True]
-    _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods)
 
 
 def test_a_target_is_a_view_of_its_rime_handle() -> None:

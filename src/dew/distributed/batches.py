@@ -354,14 +354,32 @@ def restore_position(source: Checkpointable, saved: bytes) -> None:
 
 def _read_one(iterator: Iterator, source: Checkpointable | None
               ) -> tuple[Batch, _position.Cursor | Position | None]:
-    """The next batch `iterator` gives and its source's position after it (None where it states none),
-    typed where the source keeps a cursor (`Cursored`), which a checkpoint alone encodes."""
+    """The next batch `iterator` gives and its source's position after it (`_position_of`)."""
     with region("data.read"):
         batch = next(iterator)
     with region("data.position"):
-        if typed(source):
-            return batch, source.cursor()
-        return batch, source.get_state() if source is not None else None
+        return batch, _position_of(source)
+
+
+def _position_of(source: Checkpointable | None) -> _position.Cursor | Position | None:
+    """Where `source` stands (None where it states none), typed where it keeps a cursor (`Cursored`), which a
+    checkpoint alone encodes."""
+    if typed(source):
+        return source.cursor()
+    return source.get_state() if source is not None else None
+
+
+def stored_place(read: _position.Cursor | Position | None) -> _position.Read:
+    """A source's position as a run holds and a checkpoint stores it: Grain's state as its bytes, a record
+    as its JSON's, Dew's own typed (`Cursored`), which the checkpoint encodes."""
+    return (read if read is None or isinstance(read, (bytes, _position.Global, _position.Ramped))
+            else json.dumps(read).encode())
+
+
+def source_place(source: Iterator[Batch]) -> _position.Read:
+    """Where `source` stands now, as a run holds it (`stored_place`); None for a source that keeps no
+    position. Read on the thread that owns the source."""
+    return stored_place(_position_of(source if isinstance(source, Checkpointable) else None))
 
 
 class DevicePrefetchIterator:
@@ -378,7 +396,7 @@ class DevicePrefetchIterator:
     iterator, so it must be thread-safe and must not block.
 
     `source_state`, when given, is a saved position the worker restores before
-    its first read, by `restore` (a resume's `restored_or_restarted`, which may
+    its first read, by `restore` (a resume's `FitRun.admit`, which may
     start it afresh where its plan changed); if the source is not
     checkpointable, the first `next` raises TypeError. After each batch the iterator returns, `source_state`
     holds the source's position after that batch.
@@ -404,7 +422,8 @@ class DevicePrefetchIterator:
                  source_state: bytes | None = None, *, prepare: Callable[[Batch], Batch] | None = None,
                  reads: Reads | None = None,
                  restore: Callable[[Checkpointable, bytes], None] = restore_position,
-                 primed: tuple[Batch, Position | None] | None = None):
+                 primed: tuple[Batch, Position | None] | None = None, records_start: bool = False,
+                 started: _position.Read = None):
         if depth <= 0:
             raise ValueError("prefetch depth must be positive")
         self._iterator: Iterator | None = iter(iterator)
@@ -413,7 +432,7 @@ class DevicePrefetchIterator:
         self._mesh: Mesh | None = mesh
         # The placed batches waiting for the consumer, at most `depth`; `_ready` wakes whoever waits on
         # them, on an enqueue, a dequeue, a stop and the worker's end, so neither side polls.
-        self._queued: collections.deque[tuple[Batch, _position.Place]] = collections.deque()
+        self._queued: collections.deque[tuple[Batch, _position.Read, _position.Read]] = collections.deque()
         self._depth = depth
         self.full_reads = 0
         """Consecutive reads that found the prefetch queue full before asking the worker for a batch."""
@@ -427,13 +446,23 @@ class DevicePrefetchIterator:
         self._handover = threading.Lock()
         self._error: BaseException | None = None
         self._cleanup_error: BaseException | None = None
-        self.place = source_state
+        self.place: _position.Read = source_state
         """The source's position after the last batch handed out, as its source states it: typed where it
         keeps a cursor (`Cursored`), which a checkpoint encodes as it stores it (`source_state`)."""
         # The source's first batch, read already where the run started (an objective reading its input's
         # shape off it), with the source's position after it: the worker hands it on as its first, so the
         # run reads it once (training.md, the batch contract).
         self._primed = primed
+        # Each batch carries its source's position before its read where `records_start` asks (`before`): the
+        # first's read on the worker after its restore and admission, a primed batch's `started` where it was.
+        self._records, self._started = records_start, started
+        # Set once the worker knows where its first batch begins (`start`): at once for a primed batch's.
+        self._begun = threading.Event()
+        if primed is not None or not records_start:
+            self._begun.set()
+        self.before: _position.Read = None
+        """The source's position before the last batch handed out, where `records_start` asks, as `place`
+        is the one after it; once the source has run out, its end."""
         self._prepare = prepare
         # The worker places batches by the rules its creator reads, which flax
         # keeps per thread (`batch_shardings`).
@@ -525,13 +554,10 @@ class DevicePrefetchIterator:
         iterator, mesh = self._iterator, self._mesh
         assert iterator is not None and mesh is not None
         source = iterator if isinstance(iterator, Checkpointable) else None
-        batch = state = read = placed = None
+        batch = read = placed = None
         began = time.perf_counter()
         try:
-            if not self._stop.is_set() and self.source_state is not None:
-                if source is None:
-                    raise TypeError(f"{self._source_name} cannot resume from a saved position")
-                self._restore(source, self.source_state)
+            last = self._restored(iterator, source)
             primed, self._primed = self._primed, None
             initial = primed is None
             while not self._stop.is_set():
@@ -539,9 +565,7 @@ class DevicePrefetchIterator:
                 primed = None
                 if self._stop.is_set():
                     break
-                # Grain's state as the bytes a checkpoint stores; Dew's own typed (`Cursored`), encoded there.
-                state = (read if read is None or isinstance(read, (bytes, _position.Global, _position.Ramped))
-                         else json.dumps(read).encode())
+                before, last = last, stored_place(read)
                 if self._prepare is not None:
                     with region("data.place"), bound_rules(self._rules):
                         batch = self._prepare(batch)
@@ -568,9 +592,9 @@ class DevicePrefetchIterator:
                 with region("data.enqueue"), self._ready:
                     self._ready.wait_for(lambda: self._stop.is_set() or len(self._queued) < self._depth)
                     if not self._stop.is_set():
-                        self._queued.append((placed, state))
+                        self._queued.append((placed, last, before))
                         self._notify()
-                placed = state = read = None
+                placed = read = None
         except StopIteration:
             # A drained source is how a prefetch thread ends; the finally
             # below publishes the end, and no error goes with it.
@@ -578,7 +602,7 @@ class DevicePrefetchIterator:
         except BaseException as error:
             self._error = error
         finally:
-            batch = placed = state = read = None
+            batch = placed = read = None
             try:
                 close = iterator.close if isinstance(iterator, Closeable) else None
                 if close is not None:
@@ -724,12 +748,45 @@ class DevicePrefetchIterator:
             if self._stop.is_set():
                 raise StopIteration
             if self._queued:
-                batch, position = self._queued.popleft()
+                batch, self.place, self.before = self._queued.popleft()
                 self._notify()
-                self.place = position
                 return batch
         self._raise_ended()
+        self.before = self.place
         raise StopIteration
+
+    def _restored(self, iterator: Iterator, source: Checkpointable | None) -> _position.Read:
+        """Restore the source to `source_state` where one is given, on the worker, and return where the first
+        batch it hands out begins where `records_start` asks (`before`): the source's position once restored
+        and admitted, or a primed batch's `started`; None otherwise."""
+        # Stopped before it read (an unused prefetcher's close), it neither restores nor reads the source.
+        if self._stop.is_set():
+            return None
+        if self.source_state is not None:
+            if source is None:
+                raise TypeError(f"{self._source_name} cannot resume from a saved position")
+            self._restore(source, self.source_state)
+        if not self._records:
+            return None
+        if self._primed is None:
+            start = source_place(iterator)
+            with self._ready:
+                self._started = start
+                self._begun.set()
+                self._notify()
+        return self._started
+
+    def start(self) -> _position.Read:
+        """Where the source stood before the first batch this hands out, where `records_start` asks: read on
+        the worker once restored and admitted (a primed batch's `started` where it was read), waited for
+        here, the worker begun; for one stopped before it read, the position it was handed."""
+        self.begin()
+        with self._ready:
+            self._waited(lambda: self._begun.is_set() or self._done.is_set() or self._stop.is_set())
+            if self._begun.is_set():
+                return self._started
+        self._raise_ended()
+        return self.place
 
     def _waited(self, ready: Callable[[], bool]) -> None:
         """Wait, holding `_ready`, until `ready()` holds: a consumer's wait on the worker. On the main

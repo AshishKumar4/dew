@@ -14,38 +14,28 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
-def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does(ci, tmp_path):
-    """Every row's shared key holds the SHARED harness modules by their code (`code_of`): an edit to what one
-    says of itself, a comment or a docstring, reuses every row, as it changes no run (row 2730: a docstring
-    edit to followed.py ran a train's suite cold); an edit to what it does re-keys them all."""
-    module = tmp_path / "tools/armada/followed.py"
-    module.parent.mkdir(parents=True)
-    module.write_text('"""Followed."""\n\n\ndef read(path):\n    """The file."""\n    return path\n')
-    before = ci.shared("3.12")
-    module.write_text('"""Followed, as each run reads."""\n\n\n# A comment.\ndef read(path):\n'
-                      '    """The file, whole."""\n    return path\n')
-    assert ci.shared("3.12") == before
-    module.write_text('"""Followed."""\n\n\ndef read(path):\n    """The file."""\n    return [path]\n')
-    assert ci.shared("3.12") != before
-
-
-@pytest.mark.parametrize("name", ["tools/armada/invocation.py", "tools/fetched_fixtures.py"])
-def test_only_executable_changes_to_shared_python_inputs_force_a_cold_plan(ci, tmp_path, name):
+@pytest.mark.parametrize("name", ["tools/armada/followed.py", "tools/armada/invocation.py",
+                                  "tools/fetched_fixtures.py"])
+def test_only_executable_changes_to_shared_python_inputs_rekey_every_row_and_plan_cold(ci, tmp_path, name):
+    """Every row's shared key holds the harness's shared modules and the environment's by their code: an edit
+    to a comment or a docstring reuses every row, as it changes no run (row 2730), and an edit to what one
+    does re-keys them all and plans cold."""
     module = tmp_path / name
+    source = '"""{}"""\n\n\ndef read(path):\n    """{}"""\n    return {}\n'
     module.parent.mkdir(parents=True)
-    config = {"environment": {"key": ["tools/fetched_fixtures.py"]}}
-    (tmp_path / ".armada.json").write_text(json.dumps(config))
-    module.write_text('LIMIT = 1\n"Old description."\n')
+    keyed = {"environment": {"key": ["tools/fetched_fixtures.py"]}}
+    (tmp_path / ".armada.json").write_text(json.dumps(keyed))
+    module.write_text(source.format("Read.", "The file.", "path"))
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "initial code")
-    base = git(tmp_path, "rev-parse", "HEAD").strip()
-    before = ci.shared("3.12")
-    module.write_text('LIMIT = 1\n"New description."\n# A comment.\n')
-    git(tmp_path, "commit", "-qam", "explain the limit")
+    base, before = git(tmp_path, "rev-parse", "HEAD").strip(), ci.shared("3.12")
+    module.write_text("# A comment.\n" + source.format("Read, as each run reads.", "The file, whole.",
+                                                       "path"))
+    git(tmp_path, "commit", "-qam", "explain the read")
     assert (ci.policy(base), ci.shared("3.12")) == ("on", before)
-    module.write_text('LIMIT = 2\n"New description."\n')
-    git(tmp_path, "commit", "-qam", "raise the limit")
+    module.write_text(source.format("Read.", "The file.", "[path]"))
+    git(tmp_path, "commit", "-qam", "read a list")
     assert ci.policy(base) == "cold" and ci.shared("3.12") != before
 
 

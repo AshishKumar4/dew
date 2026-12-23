@@ -95,6 +95,11 @@ def smaller_sizes(size: AdmittedSize, known: Iterable[AdmittedSize]) -> list[Adm
             and all(own <= other for own, other in zip(held.piece, size.piece, strict=True))]
 
 
+def passes_room(size: AdmittedSize, known: Mapping[AdmittedSize, Sequence[Fit]]) -> bool:
+    """Whether an admission of `size` is no smaller than one `known` that no device has room for."""
+    return any(least_times(known[held]) < 1 for held in smaller_sizes(size, known))
+
+
 def least_times(fits: Sequence[Fit]) -> float:
     """How many times over an admission fits, on the mesh with the least room for it."""
     return min(fit.times for fit in fits)
@@ -135,7 +140,7 @@ def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, S
             if least_times(known[size]) >= 1:
                 return size
             continue
-        if any(least_times(known[held]) < 1 for held in smaller_sizes(size, known)):
+        if passes_room(size, known):
             continue
         counts = [held.rows for held in known if held[1:] == size[1:]]
         expected = expected_times(size, known)

@@ -30,9 +30,6 @@ from dew.registry import to_record
 from dew.telemetry.instrumentation import compilation_cache_counts, count_compilation_cache
 from dew.training import Pause, Trainer, TrainerAdvanced
 
-HELD_OUT = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
-"""The step a held-out loss is read at: its key fixed, so a run's loss before and after read one draw."""
-
 
 def assert_steps_finite(scalars: Iterable[tuple[int, Mapping[str, float]]], label: str) -> None:
     """Every committed update's gradient finite: its norm (`train/grad_norm`, the norm of the gradient the
@@ -54,12 +51,13 @@ def held_out_measures(objective, optimizer, loader_of: Callable[[int], object],
     (the runs a learning claim's gate asks for, `learning_gate.assert_learns`, trained as it asks): on the
     run's own held-out batch (`held_out_of(run)`), each run from its own initialization key and data
     (`loader_of(run)`), a Trainer of `trainer`'s options (a rollout's among them). The measure is
-    `measure(variables, held_out)`, the objective's loss read at `HELD_OUT` where None, one compiled program
+    `measure(variables, held_out)`, the objective's loss at one fixed key where None, so a run's loss before
+    and after read one draw, one compiled program
     for every run's reads (a released decoder's loss run eagerly dispatched each operation: 30 s its first
     read and 4 s each later, against 5 s and 0.2 s compiled). A learning claim's contrasts are formed of
     them, one a run, and judged by the learning gate (`learning_gate.assert_learns`)."""
-    held_out_loss = jax.jit(lambda variables, held_out: objective.scalar_loss(variables, held_out,
-                                                                              HELD_OUT)[0])
+    held_out_loss = jax.jit(lambda variables, held_out: objective.scalar_loss(
+        variables, held_out, Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None))[0])
 
     def loss(variables: Mapping, held_out: Mapping) -> float:
         return float(held_out_loss(variables, held_out))
@@ -168,15 +166,6 @@ class Phase:
     def stop(self) -> Pause | None:
         """Where the phase's run stops before its end, as `Trainer.fit` takes it."""
         return None if self.pause is None else Pause(self.pause)
-
-    @property
-    def whole(self) -> bool:
-        """Whether the phase's run trains from its start to its end in its one process: a cell's own
-        (`CELL`), and the resume claim's uninterrupted run (`resumption`), which is a first cell's own where
-        its scenario trains alone (tests/test_scenario_runs.py's `Scenario.trains_alone`). What a cell's run
-        is held to past its steps (a JEPA encoder's average, `scenario_called.jepa_trained`) holds on either
-        (row 15211: held on `CELL` alone, a first cell's encoder went unchecked)."""
-        return self.pause is None and self.resume != "require"
 
     def entered(self) -> None:
         """Compile into the phase's cache from here on, where it names one (`enable_compilation_cache`), and

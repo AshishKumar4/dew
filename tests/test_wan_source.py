@@ -419,48 +419,30 @@ def clip_batch(objective, prompts):
 
 @attending("xla")
 def test_a_trained_wan_step_exports_and_reloads(pipeline, walk, tmp_path):
-    """A denoising step over the whole source: the VAE encodes the clip, UMT5
-    the prompt, and the transformer takes the gradient. The text encoder and
-    the VAE are state, so every one of their leaves survives the step, and
-    the export reloads, its clip geometry with it, to the same forward."""
-    from diffusion_support import trained_step
-
-    from dew.interop.pretrained import Pretrained
+    """A denoising step over the whole source, the VAE encoding the clip and UMT5 the prompt
+    (`assert_trained_exports`)."""
+    from diffusion_support import assert_trained_exports
 
     objective = DiffusionObjective(pipeline, unconditional_prob=0.0, ema_decay=None, steps=2)
-    _, state = trained_step(objective, clip_batch(objective, walk[1]["prompts"]))
+    model, times = pipeline.model, np.asarray([500.0], np.float32)
 
-    export = tmp_path / "export"
-    pipeline.save(export, variables=state.variables)
-    reloaded = Pretrained.load(str(export), dtype="float32")
-    assert reloaded.inputs.sample.shape == pipeline.inputs.sample.shape
-    jax.tree.map(np.testing.assert_array_equal, reloaded.variables, state.variables)
-
-    # Diffusers' own classes read the export: every component cleanly, the
-    # pipeline whole, and its transformer recomputes the trained flow.
-    from diffusion_support import assert_export_recomputes
-
-    from tools import diffusers_consumer as consumer
-
-    consumer.assert_components_load(export)
-    config = json.loads((export / "transformer" / "config.json").read_text())
-    times = np.asarray([500.0], np.float32)
-    forward = jax.jit(lambda latents, context: pipeline.model.apply(
-        {"params": state.variables["params"]}, latents, jnp.asarray(times), DenoisingCondition(context)))
+    def forward(variables, latents, context):
+        return model.apply({"params": variables["params"]}, latents, jnp.asarray(times),
+                           DenoisingCondition(context))
 
     def draw(seed):
         """A latent video and a prompt's context of the transformer's widths, their values drawn."""
         rng = np.random.default_rng([7, seed])
-        return (rng.standard_normal((1, 2, 4, 6, config["in_channels"])).astype(np.float32),
-                rng.standard_normal((1, 5, config["text_dim"])).astype(np.float32))
+        return (rng.standard_normal((1, 2, 4, 6, model.in_channels)).astype(np.float32),
+                rng.standard_normal((1, 5, model.text_dim)).astype(np.float32))
 
-    def call(model, tensor, latents, context):
-        output = model(hidden_states=tensor(np.moveaxis(latents, -1, 1)), timestep=tensor(times),
-                       encoder_hidden_states=tensor(context)).sample
+    def call(denoiser, tensor, latents, context):
+        output = denoiser(hidden_states=tensor(np.moveaxis(latents, -1, 1)), timestep=tensor(times),
+                          encoder_hidden_states=tensor(context)).sample
         return channels_last(output.numpy())
 
-    assert_export_recomputes(forward, lambda wide: consumer.denoiser(export, call, wide=wide), draw,
-                             "trained Wan")
+    assert_trained_exports(pipeline, objective, clip_batch(objective, walk[1]["prompts"]), tmp_path,
+                           forward=forward, call=call, draw=draw, label="trained Wan")
 
 
 @attending("xla")

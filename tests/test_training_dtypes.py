@@ -344,7 +344,7 @@ ON_TPU = jax.default_backend() == "tpu"
 
 
 def assert_resumed(checkpoints, build, batch, remaining, expected):
-    """Resume the first microbatch's checkpoint and compare every state leaf after the full run."""
+    """Resume the first update's checkpoint and compare every state leaf after the full run."""
     checkpoints.wait()
     trainer = build()
     state, _, _ = trainer.place()
@@ -401,8 +401,8 @@ def exercise_updates_and_resume(
         for micro in range(k):
             state, loss, _, finite, accepted, _ = step(state, batch)
             assert bool(finite) and bool(accepted)
-            if window == 0 and micro == 0:
-                checkpoints.save(1, state, None, {"loss": float(loss)})
+            if window == 0 and micro == k - 1:
+                checkpoints.save(k, state, None, {"loss": float(loss)})
             if micro < k - 1 and state.accumulation.gradient is not None:
                 for gradient, parameter in zip(jax.tree.leaves(state.accumulation.gradient),
                                                 jax.tree.leaves(state.variables["params"]), strict=True):
@@ -412,7 +412,7 @@ def exercise_updates_and_resume(
         compare(state.opt_state, expected_opt, tolerance=tolerance)
         compare(state.ema, expected_ema, tolerance=tolerance)
     assert int(state.updates) == 2
-    assert_resumed(checkpoints, trainer, batch, 2 * k - 1, state)
+    assert_resumed(checkpoints, trainer, batch, k, state)
 
 
 @pytest.mark.parametrize("parameter_kind,loss_kind,k", [
@@ -715,13 +715,14 @@ def test_x64_router_bias_storage_survives_updates_and_restart(tmp_path, bias_dty
             return (np.asarray(bias, np.float64) + .02 * direction).astype(bias.dtype)
         expected = jax.tree.map(expected_bias, state.variables["moe"], counts)
         step = trainer.compile(state, batch)
-        prefix, *_ = step(state, batch)
-        checkpoints.save(1, prefix, None, {"loss": 0.})
-        actual, *_ = step(prefix, batch)
-        compare(actual.variables["moe"], expected, exact=True)
+        actual = state
         for _ in range(2):
             actual, *_ = step(actual, batch)
-        assert_resumed(checkpoints, build, batch, 3, actual)
+        compare(actual.variables["moe"], expected, exact=True)
+        checkpoints.save(2, actual, None, {"loss": 0.})
+        for _ in range(2):
+            actual, *_ = step(actual, batch)
+        assert_resumed(checkpoints, build, batch, 2, actual)
 
 
 def test_a_run_trains_a_bf16_release_in_float32_masters_unless_it_states_its_own():

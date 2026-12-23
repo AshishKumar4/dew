@@ -49,19 +49,29 @@ def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, sources: int = 3
     return values, at, operands
 
 
-def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bool = False):
+def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bool = False,
+          copies: bool = False):
     def read(sources, queries, starts, bias, known):
+        if copies:
+            # Each table one copy a device, as a loop's passes hold its reads' (`sharding.as_replicas`).
+            from dew.nn.sharding import as_replicas
+
+            queries, bias, known = (None if table is None else as_replicas(table)
+                                    for table in (queries, bias, known))
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
         return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True, stream=stream,
                                            shifted=shifted, interpret=interpret, axes=axes, **given)
     return read
 
 
-def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False, shifted: bool = False):
+def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False, shifted: bool = False,
+            copies: bool = False, axes=None):
     """The read's outputs and every differentiable operand's cotangent at fixed output cotangents (its row
-    weights' too where `weighed`)."""
+    weights' too where `weighed`), its tables one copy a device where `copies`, its sources' rows placed by
+    their logical `axes` where given."""
     def read(at, *args):
-        return _read(kind, at, operands, stream=stream, interpret=interpret, shifted=shifted)(*args)
+        return _read(kind, at, operands, stream=stream, interpret=interpret, shifted=shifted,
+                     copies=copies, axes=axes)(*args)
 
     args = (sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     if weighed:
@@ -77,7 +87,7 @@ def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = F
 
 def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4, 2), width=WIDTH, sources=3,
                    rows=2, shared=False, per_token=False, mesh=None, split=None, partial=False,
-                   shifted=False):
+                   shifted=False, copies=False, axes=None):
     """The read interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its sources split along their
     dimension `split` and its row weights along their batch rows, every table whole), its outputs and
     cotangents held to its float64 truth (XLA's arithmetic on float64 operands) within a float32 sum's
@@ -99,7 +109,7 @@ def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4
         got = _pulled(kind, jax.tree.map(lambda value: placed(value, split), values),
                       placed(at, None if shared else 0),
                       {name: None if x is None else placed(x, None) for name, x in operands.items()},
-                      interpret=True, **settings)
+                      interpret=True, copies=copies, axes=axes, **settings)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)
         truth = _pulled(kind, jax.tree.map(wide, values), wide(at),
@@ -166,18 +176,81 @@ def test_a_mixed_reads_forward_and_reverse_hold_to_its_float64_truth(case):
     _held_to_truth(**READS[case])
 
 
+SPLITS = {"its batch rows split on an Explicit axis": (True, 0),
+          "its features split on an Explicit axis": (True, 2),
+          "its batch rows split on an automatic axis": (False, 0)}
+"""A split read's meshes: its data axis Explicit or automatic, and the dimension of its sources it splits (on
+an automatic axis by the rows' logical axes, which place a row kernel's operand there)."""
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("split", [0, 2], ids=["its batch rows split", "its features split"])
-def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split):
-    """An anchored read with its stream and a source unread on two devices whose Explicit data axis splits
-    its sources' batch rows, or their features (moved onto the rows, `norm_swiglu.whole_rows`), its row
-    weights' batch rows: each shard's walks read whole rows of its own (`manual_map`), the tables whole on
-    each, and its outputs (placed back as the sources were) and every cotangent, the tables' summed over the
-    shards, within a float32 sum's rounding of the read's float64 truth."""
+@pytest.mark.parametrize("copies", [False, True], ids=["its tables whole", "its tables a copy a device"])
+@pytest.mark.parametrize("split", list(SPLITS))
+def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split, copies):
+    """An anchored read with its stream and a source unread on two devices whose data axis, Explicit or
+    automatic, splits its sources' batch rows, or their features (moved onto the rows,
+    `norm_swiglu.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
+    (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.as_replicas`, a
+    loop's passes' copies, row 19614), and its outputs (placed back as the sources were) and every cotangent,
+    the tables' summed over the shards or the copies, within a float32 sum's rounding of the read's float64
+    truth."""
     from jax.sharding import AxisType, Mesh
 
+    from dew.nn.sharding import RESIDUAL
+
+    explicit, dimension = SPLITS[split]
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",),
+                axis_types=(AxisType.Explicit if explicit else AxisType.Auto,))
+    _held_to_truth("anchored", stream=True, valid=True, lead=(2, 4), mesh=mesh, split=dimension,
+                   copies=copies, axes=None if explicit else RESIDUAL)
+
+
+@pytest.mark.mesh(devices=2)
+def test_per_token_fixed_scores_sum_their_queries_copies_gradients_once_a_program():
+    """A read's fixed sources scored ahead under per-token weights (`batched_fixed_scores`), three of them,
+    their rows split over an Explicit data axis and its queries held as one copy a device
+    (`sharding.as_replicas`, as a loop's passes hold a read's tables): each source's row map reads its
+    device's own copy, so its gradient, the copies' sum, holds to the whole queries' within a float32 sum's
+    rounding and the program sums it over the devices once, where each source's map had summed the queries
+    whole (row 19779)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import between_devices
+
+    from dew.nn import attention_residuals
+    from dew.nn.sharding import as_replicas
+    from dew.telemetry.trace import collective
+
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    _held_to_truth("anchored", stream=True, valid=True, lead=(2, 4), mesh=mesh, split=split)
+    rng = np.random.default_rng(19779)
+    sites, rows, width, rank = 4, 3, 64, 2
+    queries = rng.normal(size=(sites, rows, width)).astype(np.float32) * 0.2
+    adapters = (rng.normal(size=(sites, rows, width, rank)).astype(np.float32) * 0.1,
+                rng.normal(size=(sites, rows, rank, width)).astype(np.float32) * 0.1)
+    sources = tuple(rng.normal(size=(2, 6, width)).astype(np.float32) for _ in range(3))
+    weights = rng.uniform(size=(2, 6, rows)).astype(np.float32)
+
+    def loss(held, sources, weights, *, copies: bool):
+        tables = attention_residuals.ReadTables(as_replicas(held) if copies else held, None, *map(
+            jnp.asarray, adapters))
+        scores = attention_residuals.batched_fixed_scores(tables, sources, weights, eps=1e-6, scaled=True)
+        return jnp.sum(jnp.sin(scores))
+
+    def rowed(x):
+        return jax.device_put(x, NamedSharding(mesh, PartitionSpec("data")))
+
+    with jax.set_mesh(mesh):
+        arguments = (jnp.asarray(queries), tuple(map(rowed, sources)), rowed(weights))
+        pulled = jax.jit(jax.grad(functools.partial(loss, copies=True)))
+        compiled = pulled.lower(*arguments).compile()
+        got = compiled(*arguments)
+        whole = jax.jit(jax.grad(functools.partial(loss, copies=False)))(*arguments)
+    assert_rows_near(np.asarray(got).reshape(-1, width), np.asarray(whole).reshape(-1, width),
+                     "the queries' copies' gradient", scaled=2e-5)
+    # Each moved operand of the queries' shape, an all-reduce combining several counted at each.
+    summed = [op.op for op in between_devices(compiled) if not op.op.endswith("-done")
+              and {collective(op.op), *map(collective, op.fused)} & {"all-reduce", "reduce-scatter"}
+              for shape in op.shapes if tuple(shape) == queries.shape]
+    assert len(summed) == 1, summed
 
 
 WEIGHED = {

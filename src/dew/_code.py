@@ -65,6 +65,9 @@ REVIEWED = {
     "dew.algebra:__getattr__:f'{__name__}.{_NAMED[name]}'":
         "the package's `_NAMED` value, each name a closure reads resolved to its module",
     "dew._devices:cublas_version:f'jax_{build}_plugin._versions'": "JAX's CUDA plugin's version reader",
+    "dew.nn.kernels.restarts:_asks:module":
+        "the module of a fact a kept program's record names (`_facts.traced_fact`), whose trace read it: the "
+        "record is kept under the digest of all of Dew's code (`restarts.place`)",
     "dew.nn.kernels.tuning:_module:module":
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
@@ -180,9 +183,11 @@ def code_digest(*roots: str, within: tuple[str, ...] | None = None,
         return (_closure_digest(roots) if within is None and apart is None
                 else _closure_digest(roots, within, apart or ()))
     except _Unreviewed as unreviewed:
+        # Its text: a log that keeps its records keeps what they hold, an exception's every caller's frame
+        # with it (a server's step, and the server past its last name).
         _log.warning("the code of %s imports by computed names at %s, none reviewed "
                      "(dew._code.REVIEWED): its records are keyed by all of Dew's code",
-                     ", ".join(roots), unreviewed)
+                     ", ".join(roots), str(unreviewed))
         return whole_digest()
     except _Changed:
         return whole_digest()
@@ -203,11 +208,6 @@ def scoped_digest(*roots: str) -> str:
     except (_Changed, _Untied) as unread:
         raise Unscoped(f"the code of {', '.join(roots)} is not the tree this process imported: "
                        f"{unread or 'a file is gone since the tree was listed'}") from None
-
-
-_CALIBRATOR_RESOURCE = "dew/_rime/residual_calibrator.json.gz"
-_SCHEDULE_RANKER_RESOURCE = "dew/_rime/schedule_ranker.json.gz"
-_CALIBRATION_RESOURCES = (_CALIBRATOR_RESOURCE, _SCHEDULE_RANKER_RESOURCE)
 
 
 @functools.cache
@@ -250,9 +250,6 @@ def whole_digest() -> str:
     except _Untied as untied:
         return _untied_digest(str(untied))
     digest.update(f"rime\0{sorted(_rime_parts().items())}\0".encode())
-    for resource in _CALIBRATION_RESOURCES:
-        with contextlib.suppress(_Changed):
-            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 
@@ -267,8 +264,7 @@ def _untied_digest(why: str) -> str:
 def _digest(modules: Collection[str]) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
     (`_contents`): the files of `modules` alone are read, plus the sources of each name of `rime` they take
-    (`_rime_names`), and the packaged calibrator bundle digest whenever the closure reaches
-    `dew._rime.facts`."""
+    (`_rime_names`)."""
     digest = hashlib.sha256()
     taken: set[str] = set()
     for module in sorted(modules):
@@ -277,9 +273,6 @@ def _digest(modules: Collection[str]) -> str:
         taken |= _rime_names(relative)
     for name in sorted(taken):
         digest.update(f"rime.{name}\0{_rime_parts()[name]}\0".encode())
-    if "dew._rime.facts" in modules:
-        for resource in _CALIBRATION_RESOURCES:
-            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 

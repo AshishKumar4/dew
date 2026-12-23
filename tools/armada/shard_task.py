@@ -1,4 +1,5 @@
-"""One task of a GitHub shard (.github/workflows/train-gha.yml's `ran`), run inside a dedicated two-layer
+"""The test tasks a train runs on GitHub (.github/workflows/train-gha.yml, mode shards), in bundles its
+runners take (.github/actions/bundle; `main`). Each task (`ran`) runs inside a dedicated two-layer
 per-task subreaper (`PR_SET_CHILD_SUBREAPER` on Linux) so its output streams as it runs, its leader and every
 descendant — including separate-session processes launched without a `child_groups` lifeline — are killed and
 reaped through `ECHILD` on exit, inner timeout, or hard outer failsafe while preserving PID-lifetime safety
@@ -7,14 +8,17 @@ reaped through `ECHILD` on exit, inner timeout, or hard outer failsafe while pre
 incomplete (row 17701). Its output's end decides nothing: an escaped process keeping stdout open costs only
 the unread tail past `DRAIN_SECONDS`, never the shard."""
 
+import base64
 import concurrent.futures
 import contextlib
 import ctypes
 import dataclasses
 import errno
+import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import select
 import shutil
@@ -24,7 +28,7 @@ import sys
 import tarfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -743,10 +747,10 @@ def run_shard(
     base_env: Mapping[str, str],
     task_seconds: float = 1200.0,
 ) -> dict[str, dict[str, Any]]:
-    """Run every task of one GHA shard in its own isolated detached worktree, atomically committing each
+    """Run every task of one bundle in its own isolated detached worktree, atomically committing each
     completed task's closed artifact archive BEFORE flushing its verdict (`as_completed`) so an
     interrupted step or sibling failure never leaves an unreadable archive or loses finished siblings."""
-    out_dir = runner_tmp / "shard-out"
+    out_dir = runner_tmp / f"bundle-{shard_id}"
     out_dir.mkdir(parents=True, exist_ok=True)
     venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
     fetched_src = base_repo / "tests" / "fixtures" / "fetched"
@@ -803,7 +807,91 @@ def run_shard(
     return tasks_out
 
 
+def payload() -> dict[str, Any]:
+    """The bundles the land queue gave this run, longest first (dewops/trainci/gha_shards.py's
+    `encode_shards_payload`): each its tasks and the `seconds` it is planned to take a runner; and the time
+    they `ends` by."""
+    return json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"])))
+
+
+def uploaded(prefix: str, *, name: str = "") -> list[tuple[str, int, int]] | None:
+    """The artifacts this run holds so far whose name starts with `prefix`, or those of one `name`: each when
+    it was made, its id and the number its name ends with, first the one made first; None where GitHub does not
+    answer, which is said."""
+    of = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts"
+    listed = subprocess.run(
+        ["gh", "api", "--paginate", f"{of}?per_page=100{name and f'&name={name}'}",
+         "--jq", ".artifacts[]|[.created_at,.id,.name]|@tsv"], capture_output=True, text=True, check=False)
+    if listed.returncode:
+        print(f"::warning::the bundles taken could not be listed: {listed.stderr.strip()}", file=sys.stderr)
+        return None
+    rows = [line.split("\t") for line in listed.stdout.splitlines()]
+    return sorted((made, int(number), int(each.removeprefix(prefix)))
+                  for made, number, each in rows if each.startswith(prefix))
+
+
+def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> int | None:
+    """The bundle runner `runner` asks for next, of those it has not `asked` for that end in time if begun
+    now, the longest first; None where there is none. First those cut for it, every `runners`th, which
+    others ask for only once their own are done: runners that start together ask for different ones, and
+    only one that is to run another's asks GitHub which are `taken`: its token answers a repository 1,000
+    requests an hour."""
+    given = payload()
+    left = [bundle["id"] for bundle in given["shards"] if bundle["id"] not in asked
+            and time.time() + bundle.get("seconds", 0) <= given.get("ends", math.inf)]
+    runners = given.get("runners") or len(given["shards"])
+    if own := [bundle for bundle in left if bundle % runners == runner]:
+        return own[0]
+    if left:
+        others = taken()
+        left = [bundle for bundle in left if bundle not in others]
+    return left[runner % len(left)] if left else None
+
+
+def main(argv: Sequence[str]) -> None:
+    """One step of a runner (.github/actions/bundle): the `pythons` the bundles need, the bundle it is to
+    `pick`, whether its `claim` on one, the artifact of that id, was the first, or its `run`. `asked.json`
+    keeps those it asked for, got or not, or None once none was left, which no later step finds otherwise."""
+    temp = Path(os.environ["RUNNER_TEMP"])
+    state = temp / "asked.json"
+    match argv:
+        case ["pythons"]:
+            given = payload()
+            runners = given.get("runners") or len(given["shards"])
+            asked = json.loads(os.environ["INPUT_RUNNERS"])
+            if asked != [*range(runners)]:
+                # Fewer would run the bundles late, or never, and say nothing of it.
+                raise SystemExit(f"the bundles were cut for runners 0 to {runners - 1}; this run has {asked}")
+            tasks = [task for bundle in given["shards"] for task in bundle["tasks"]]
+            print(*sorted({str(task["python"]) for task in tasks}))
+        case ["pick", runner, prefix]:
+            asked = json.loads(state.read_text()) if state.is_file() else []
+            bundle = None if asked is None else pick(
+                int(runner), asked, lambda: [number for _, _, number in uploaded(prefix) or []])
+            state.write_text(json.dumps(None if bundle is None else [*asked, bundle]))
+            print(f"bundle={'' if bundle is None else bundle}")
+        case ["claim", prefix, number, claim]:
+            # Where GitHub does not say, the bundle is run: run twice it costs a runner its time, and run by
+            # none the train.
+            claims = uploaded(prefix, name=prefix + number) if claim else []
+            first = bool(claim) and (not claims or claims[0][1] == int(claim))
+            print(f"first={str(first).lower()}")
+            if not first:
+                print(f"{prefix}{number}: another runner has it" if claim else
+                      f"::warning::{prefix}{number} could not be uploaded: another's to take, or the fleet's",
+                      file=sys.stderr)
+        case ["run", number, cpu_class]:
+            given = payload()
+            [bundle] = [each for each in given["shards"] if each["id"] == int(number)]
+            run_shard(base_repo=Path.cwd().resolve(), input_sha=os.environ["INPUT_SHA"],
+                      shard_id=bundle["id"], tasks=bundle["tasks"], mainline=str(given.get("mainline") or ""),
+                      runner_tmp=temp, workers=int(os.environ["DEW_SHARD_WORKERS"]), cpu_class=cpu_class,
+                      base_env=os.environ)
+        case _:
+            raise SystemExit(2)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 6 and sys.argv[1] == "--scope" and sys.argv[5] == "--":
         sys.exit(_scope_main(float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[6:]))
-    raise SystemExit(2)
+    main(sys.argv[1:])

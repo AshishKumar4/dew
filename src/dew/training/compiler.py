@@ -18,7 +18,7 @@ import jax
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew._cache import untraced
+from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
 from dew.algebra.fusion import fit_analysis
@@ -52,7 +52,6 @@ from dew.state import (
     apart,
     kept_window,
     occupied,
-    replays_window,
     taken as window_taken,
     together,
 )
@@ -163,9 +162,13 @@ def host_admitted() -> Iterator[None]:
         _HOST_ADMITTED.reset(token)
 
 
-def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool) -> None:
+def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool,
+                      under: Carried) -> None:
     """Share concrete batch admission between `Trainer.fit`, `Trainer.compile`, and returned compiled steps
-    without adding host reads to abstract compilation or duplicating host syncs inside `fit` (row 17832)."""
+    without adding host reads to abstract compilation or duplicating host syncs inside `fit` (row 17832).
+    Made under the trace states `under` holds (the compile's, `Stepping.admitting`), not the caller's: a
+    verdict on device rows is a program, which a caller's other layout rules, mesh or placing would
+    compile again."""
     from jax._src import core as jax_core
 
     if _HOST_ADMITTED.get() or has_device_steps:
@@ -173,7 +176,8 @@ def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_st
     if any(isinstance(leaf, (jax.ShapeDtypeStruct, jax_core.Tracer)) for leaf in jax.tree.leaves(batch)):
         objective.admit_shapes(batch)
         return
-    agreed("batch admission", lambda: objective.admit(batch))
+    with under():
+        agreed("batch admission", lambda: objective.admit(batch))
 
 
 def freshly_held(state: TrainState) -> TrainState:
@@ -219,29 +223,6 @@ def laid_out(state: TrainState, window: int) -> tuple[TrainState, Accumulation |
         window_size=jax.device_put(np.int32(window), state.window_size.sharding)), state.window
 
 
-def unknown_start(state: TrainState, pending: Accumulation | None,
-                  placement: Accumulation | None) -> TrainState:
-    """`state` with a start (`Accumulation.started`) for the window it holds where it holds none, one a
-    checkpoint held (`dew.state.without_empty_window`), laid out as the step's `pending` window's and placed
-    as its `placement`'s: its step below 0, the rest zeros, which a save inside the window reads as no known
-    start, writing the window whole (`dew.training._written.window_started`)."""
-    window = state.window
-    if window is None or window.started is not None or pending is None or pending.started is None:
-        return state
-    assert placement is not None and placement.started is not None
-
-    shaped = isinstance(window.fill, jax.ShapeDtypeStruct)  # A state of shapes (a build host's) holds shapes.
-
-    def made(fill):
-        if shaped:
-            return lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
-        return lambda leaf, sharding: jax.device_put(np.full(leaf.shape, fill, leaf.dtype), sharding)
-
-    started = jax.tree.map(made(0), pending.started, placement.started)
-    started = dataclasses.replace(started, step=made(-1)(pending.started.step, placement.started.step))
-    return state.with_window(dataclasses.replace(window, started=started))
-
-
 def held_beside(candidate: Candidate, current: TrainState, window: int,
                 donor: Accumulation | None) -> TrainState:
     """`current` holding what `candidate`'s program reads beside the state a step leaves, built before it
@@ -265,7 +246,6 @@ def held_beside(candidate: Candidate, current: TrainState, window: int,
         released([current.compute])
         copies = narrowing(candidate.copies, candidate.shardings.compute, handed)
         current = dataclasses.replace(current, compute=copies(current.variables))
-    current = unknown_start(current, candidate.prepared.window, candidate.shardings.window)
     if (expected := candidate.new_window(current)) is not None:
         # The window, and with it the split, is the state's from here on, built over the one it replaces (a
         # window laid out for another split, or a ramp's stage's of other shapes), the moving state alone
@@ -479,7 +459,8 @@ class HostRun:
     def __call__(self, current, batch, sampled: bool = False):
         from dew.distributed.host import transfer
 
-        admit_batch(self.stepping.settings.objective, batch, has_device_steps=bool(self.stepping.device))
+        admit_batch(self.stepping.settings.objective, batch, has_device_steps=bool(self.stepping.device),
+                    under=self.stepping.admitting)
         cpu = self.stepping.settings.state_mesh
         with self.stepping.traced_on(cpu):
             batch = transfer(batch, batch_shardings(cpu, batch))
@@ -505,7 +486,6 @@ class HostRun:
     def windowed(self, current: TrainState) -> TrainState:
         """Take the initial window, or build the one planned for this host program's inputs."""
         pending = self.prepared.window
-        current = unknown_start(current, pending, self.placement.window)
         if pending is None or kept_window(current.window, pending, read=True):
             return current
         if current.window is None and self.empty is not None:
@@ -1562,7 +1542,8 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         def run(current, batch, sampled: bool = False):
             nonlocal returned
-            admit_batch(stepping.settings.objective, batch, has_device_steps=bool(stepping.device))
+            admit_batch(stepping.settings.objective, batch, has_device_steps=bool(stepping.device),
+                        under=stepping.admitting)
             # A restored window or one from another program may need a different layout.
             donor = None
             if current.inner is None and current.window_size is not returned:
@@ -2153,8 +2134,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             _, shapes, records, _ = stepping.loss_shape(state, micro, window, split)
             stepping.staging.refuse_unpipelined(schedule, self.objective)
             prepared = window_shapes(state, micro, shapes, records, window=window, split=split,
-                                     objective=self.objective, sampled=stepping.sampled_passes,
-                                     replayed=replays_window(state))
+                                     objective=self.objective, sampled=stepping.sampled_passes)
             placement = stepping.shardings(prepared)
             frozen = tuple(path for path, _, _ in frozen_trees(state.variables, sites))
             # Its step's body, and where the run inspects, a sampled step's (`Trainer.inspection`): the
@@ -2180,8 +2160,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                                               sharding=getattr(state.window_size, "sharding", None)))
         held = state if empty is None else dataclasses.replace(
             state, accumulation=empty, window_size=win_size)
-        # A window a checkpoint held, its start unknown, as the startup's programs read it (`unknown_start`).
-        return run, unknown_start(held, prepared.window, placement.window), cpu_batch
+        return run, held, cpu_batch
 
     # ------------------------------------------------------------------ The loop
     # ------------------------------------------------------------------

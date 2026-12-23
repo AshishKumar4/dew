@@ -33,13 +33,16 @@ from ..moe import pass_weighed
 from ..pass_rules import read_scope, residual_reads
 from ..protocols import COPIES, GATHERED_COPY, Looped, LoopGathering
 from ..sharding import (
+    REPLICAS,
     RESIDUAL,
     _all_gathered,
     auto_part,
+    automatic_axes,
     boxed,
     boxed_axes,
     constrained,
     current_boxes,
+    device_copies,
     explicit_over,
     gathered_over,
     handed_aligned_spec,
@@ -394,9 +397,16 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
     teacher and training query.
     The gathered region uses Explicit axes to keep each gradient local until all
     reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
-    run's layer scan has them, a scan carrying the copies' reduced placements as any other's."""
+    run's layer scan has them, a scan carrying the copies' reduced placements as any other's. A training
+    step's residual reads take their tables from copies of their parameters, one a device, made here, before
+    the passes (`_read_replicas`), so each read's map leaves its gradient in its device's copy and the copies'
+    sum reduces them once a step, not once a layer a pass (row 19614)."""
+    replicas = _replicates(model, train)
     if gathered is None:
-        return every_pass(model, x, inputs, store, *given)
+        def passes(module, x):
+            return every_pass(module, x, inputs, store, *given)
+
+        return (_with_replicas(passes) if replicas else passes)(model, x)
     reads = read_dtypes(model, x, inputs, span=gathered.span, train=train, store=store)
     whole = jax.sharding.PartitionSpec()
     mesh = jax.sharding.get_abstract_mesh()
@@ -418,13 +428,13 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
     def run_inside(x):
         placed = jax.typeof(x).sharding.spec.partitions[:x.ndim - 1]
         token_axes = spec_axes(jax.sharding.PartitionSpec(*placed))
+        placed = functools.partial(_gathered_params, gathering=gathered, reads=reads,
+                                   axes=gathered_axes(token_axes))
         mapped = nn.map_variables(
-            held, mapped_collections=True, init=False, mutable=True,
-            trans_in_fn=functools.partial(_gathered_params, gathering=gathered, reads=reads,
-                                          axes=gathered_axes(token_axes)),
+            _with_replicas(held) if replicas else held, mapped_collections=True, init=False, mutable=True,
+            trans_in_fn=placed,
             trans_out_fn=lambda variables: {
-                name: tree if name == 'params' else typed_on(tree, mesh)
-                for name, tree in variables.items()})
+                name: tree if name == 'params' else typed_on(tree, mesh) for name, tree in variables.items()})
 
         def run_mapped(module, x):
             return mapped(module, x)
@@ -443,6 +453,33 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
 
         return lift_direct_transform(with_rngs, (run_mapped,), model, x)
     return explicit_over(run_inside, x)
+
+
+def _replicates(model, train: bool) -> bool:
+    """Whether a call of `model`'s passes holds its residual reads' parameters as copies (`_read_replicas`):
+    a training step's (a gradient to reduce), not its init's, over a mesh whose automatic axes split the
+    reads' rows (`sharding.automatic_axes`)."""
+    return (train and not model.is_initializing() and residual_reads(model.loop) is not None
+            and bool(automatic_axes()))
+
+
+def _read_replicas(variables: Mapping[str, Mapping]) -> dict:
+    """`variables` with the parameters of the loop's reads (`pass_rules.read_scope`'s subtrees: each layer's
+    read, the core read, the keys) beside them as one copy a device (`sharding.REPLICAS`,
+    `sharding.device_copies`), from which each read's tables are made (`DepthAttention.read_parameters`)."""
+    params = variables.get('params', {})
+    copies = {name: jax.tree.map(device_copies, unboxed(tree)) for name, tree in params.items()
+              if read_scope(name)}
+    return {**variables, REPLICAS: copies}
+
+
+def _with_replicas(passes: Callable):
+    """`passes(module, x)` with the copies of the loop's read parameters beside its parameters
+    (`_read_replicas`, of the parameters as the passes read them: a gathered region's, gathered), both
+    read-only: no pass writes them, so no pass scan stacks the copies as a collection a pass sows into
+    (`looping.Passes.pass_stack`)."""
+    return nn.map_variables(passes, ('params', REPLICAS), init=False, mutable=False,
+                            trans_in_fn=_read_replicas)
 
 
 def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,

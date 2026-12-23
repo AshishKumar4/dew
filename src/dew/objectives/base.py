@@ -82,7 +82,7 @@ if TYPE_CHECKING:
 
     from dew.data.pipeline import DeviceStep, ObjectiveData
     from dew.data.text import Tokenizer
-    from dew.distributed.placement import Layout, MeshSpec
+    from dew.distributed.placement import MeshSpec
     from dew.inference.images import TextToImage
     from dew.inference.tasks import BlockGeneration, MaskedGeneration, Processor, SavedRun, TextGeneration
     from dew.inputs import InputSpec
@@ -101,6 +101,8 @@ if TYPE_CHECKING:
 
 
 type Initializer = Partial
+"""An objective's `init` with its held variables bound as `Partial` children,
+which a JIT takes as arguments (`Objective.initializer` says why)."""
 
 
 class Stepping(Protocol):
@@ -110,8 +112,6 @@ class Stepping(Protocol):
 
     @property
     def action_size(self) -> int: ...
-"""An objective's `init` with its held variables bound as `Partial` children,
-which a JIT takes as arguments (`Objective.initializer` says why)."""
 
 
 def own_objective(name: str, held: Hashable, objective: Hashable) -> None:
@@ -190,18 +190,6 @@ def joined_moments[M: (jax.Array, np.ndarray, float)](count: M, center: M, later
 
 
 @struct.dataclass
-class Summed(Pooled):
-    """A metric that is the sum of several ratios' means, each over its own mass (a router z-loss, a term
-    a router), each part pooled as its ratio is (`Pooled.joined`'s sum of their numerators and masses)."""
-
-    parts: tuple[Ratio, ...]
-
-    def mean(self) -> tuple[jax.Array, jax.Array]:
-        values, active = zip(*(part.mean() for part in self.parts), strict=True)
-        return functools.reduce(jnp.add, values), functools.reduce(jnp.logical_or, active)
-
-
-@struct.dataclass
 class Moments(Pooled):
     """A batch's first and second moments over its rows, by feature: their `count`, `center` (the mean),
     `squares` (the summed squared deviations from it) and `products` (their summed outer products, None
@@ -268,12 +256,13 @@ class Moments(Pooled):
 
 
 @struct.dataclass
-class Weighted:
-    """A loss of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
+class Weighted(Pooled):
+    """A loss or a metric of several terms, each a `Ratio` normalized by its own mass, summed with `weights`:
     `sum_i weight_i * term_i.mean()`, which has mass where any term of nonzero weight has.
 
     Each term sums across microbatches and devices as a `Ratio` does, so every term is its mean over the
-    whole update before the weights combine them (`Objective.reduce_loss`).
+    whole update before the weights combine them (`Objective.reduce_loss`), and a metric of them pools so
+    (`Aux.metrics`): a router z-loss, the sum of its routers' ratios' means, weighs each by one.
     """
 
     terms: tuple[Ratio, ...]
@@ -781,6 +770,8 @@ class Prediction:
       states none.
     - `distilled`: what a distillation's one pass over both heads read beside the losses
       (`dew.objectives.lm.chunked.HeadRead`).
+    - `correct`: the `[B, S]` whether each target is its head's top-1, from the scores behind the losses,
+      where they hold it (`predict`'s `correct` asks it): a validation's metrics off its loss's prediction.
     """
     logits: jax.Array | None
     losses: jax.Array
@@ -788,6 +779,7 @@ class Prediction:
     hidden: tuple[jax.Array, ...]
     final: jax.Array | None = None
     distilled: Distilled | None = None
+    correct: jax.Array | None = None
 
 
 TEACHER = "teacher"
@@ -814,10 +806,11 @@ def with_projected(variables: Variables, project: Callable[[Variables], Variable
     return {name: project(tree) if name == "params" else tree for name, tree in variables.items()}
 
 
-def projected_draw(owner: nn.Module, variables: Variables) -> Variables:
-    """A module's freshly drawn tree as training stores it: its parameters projected
+def projected_draw(owner: nn.Module | ProjectsParameters, variables: Variables) -> Variables:
+    """A module's or an objective's freshly drawn tree as training stores it: its parameters projected
     once by `owner`'s constraint (`updated=True`), as is where it declares none, and none of what its draw's
-    pass observed (`OBSERVED`), as `Objective.init` keeps none: a step's records are its own pass's."""
+    pass observed (`OBSERVED`), which a module may sow as it initializes: a step's records are its own
+    pass's, read before its own by none (`Objective.init`)."""
     variables = {name: tree for name, tree in variables.items() if name not in OBSERVED}
     if not isinstance(owner, ProjectsParameters):
         return variables
@@ -973,6 +966,11 @@ def head_fused_of[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> boo
     return any(entry.head_fused for entry in objective.program_key() if entry.trained)
 
 
+def _same_objects(now: tuple, was: tuple) -> bool:
+    """Whether `now` holds the very objects `was` held, in order (`Objective.program`'s keys)."""
+    return len(now) == len(was) and all(mine is theirs for mine, theirs in zip(now, was, strict=True))
+
+
 def _ruled_tangent(primals, tangents, value) -> jax.Array:
     """`_ruled`'s tangent: the value's own, and in `params` the rule's inner product with their tangent; a
     symbolic zero adds nothing. The value's side is a stopped gradient's, so no input's cotangent leaves
@@ -1049,13 +1047,13 @@ class Objective(ABC, Generic[Loss, Effects]):
     carries it, or why no program its loss, draw or optimizer traces reads it. A class's own, beside its
     bases'; an attribute no class names here enters the key."""
     saved_task: ClassVar[type[SavedTask] | None] = None
+    """The task class a saved run of this objective loads as, which `dew.pipeline` builds from the run.
+
+    A subclass inherits its parent's. None means a saved run of this objective loads as no task."""
     settings: ClassVar[type[DataclassInstance] | None] = None
     """The dataclass of what a saved run records beside its objective and model (`task_settings`), the one
     list of those fields: the objective writes an instance, its `saved_task` reads it back, and a record
     holding any other field is refused (`dew.inference.tasks.SavedRun.pinned`). None records nothing more."""
-    """The task class a saved run of this objective loads as, which `dew.pipeline` builds from the run.
-
-    A subclass inherits its parent's. None means a saved run of this objective loads as no task."""
     passes_progress: bool = False
     """Whether its training loss passes the run's progress (`progress`) to a model that reads it
     (`dew.nn.progress.ReadsProgress`); an objective that passes none refuses such a model, which would
@@ -1467,11 +1465,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         else:
             raise ValueError("variables is the variables dict ({'params': ...}) that "
                              "Pretrained.load and model.init return")
-        tree = self.complete_variables(key, tree)
-        # What a pass observes is that pass's own, never the state's: a module that sows its maxima or its
-        # watched activations as it initializes leaves none for a step to read before its own (`OBSERVED`).
-        tree = with_projected({name: part for name, part in tree.items() if name not in OBSERVED},
-                              functools.partial(self.projected, updated=True))
+        tree = projected_draw(self, self.complete_variables(key, tree))
         if not held:
             # The draw `parameter_axes` reads, the names its boxes carry static under any trace.
             self.__dict__.setdefault("_drawn_axes", boxed_axes(tree))
@@ -1591,40 +1585,24 @@ class Objective(ABC, Generic[Loss, Effects]):
         objective's, so its programs live as long as it does: the process-wide seam every other outer program
         shares (`dew.nn.kernels.options.program`) would keep each objective alive with them.
         """
-        programs = tuple((program.module, (program.head_tile, program.head_fused))
-                         for program in self.program_key())
+        programs = tuple(program.module for program in self.program_key())
+        heads = tuple((program.head_tile, program.head_fused) for program in self.program_key())
         cached = vars(self).get('_program_cache')
-        if cached is None or len(cached[0]) != len(programs) or any(
-                module is not was or head != had for (module, head), (was, had) in zip(programs, cached[0],
-                                                                                      strict=True)):
-            cached = (programs, {})
+        if cached is None or not _same_objects(programs, cached[0]) or heads != cached[1]:
+            cached = (programs, heads, {})
             self._program_cache = cached
         from dew.nn.sharding import trace_context
         # The options follow where the program runs (`compiler_options`), so they key it too.
         options = merged(compiler_options(), step)
         key = (name, trace_context(), tuple(sorted(options.items())))
-        held = cached[1].get(key)
+        held = cached[2].get(key)
         kept = (*holds, *modules)
-        if held is None or len(held[0]) != len(kept) or any(
-                now is not was for now, was in zip(kept, held[0], strict=True)):
+        if held is None or not _same_objects(kept, held[0]):
             # A program jits a fresh callable, so JAX traces it afresh even for the same bound method.
             held = (kept, owned_program(function, step=step,
                                         static_argnames=static_argnames, donate_argnames=donate_argnames))
-            cached[1][key] = held
+            cached[2][key] = held
         return held[1]
-
-    @property
-    def _validation_loss(self):
-        def validated_loss(variables, batch, step):
-            # Named, as JAX's compile events name its program (`dew.telemetry.compiles.Compiles`).
-            return self._loss(variables, batch, step, validation=True)[0]
-
-        return self.program('loss', validated_loss)
-
-    @property
-    def _validation_reduction(self):
-        """`reduce_loss` compiled, for the statistics a validation pass sums."""
-        return self.program('reduction', self.reduce_loss)
 
     @property
     def scalars(self) -> TrainingScalars[Loss, Effects]:
@@ -1712,7 +1690,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         if VALID_ROWS in batch:
             held = (rows,) if isinstance(rows, int) else rows
             shape = [values.shape[a] if a in held else 1 for a in range(values.ndim)]
-            real = Objective.row_weights(batch, math.prod(values.shape[a] for a in held)).reshape(shape) > 0
+            real = Objective.real_rows(batch, math.prod(values.shape[a] for a in held)).reshape(shape)
         if weights is not None:
             weights = jnp.broadcast_to(weights, values.shape)
             counted = weights if real is None else jnp.where(real, weights, 0)
@@ -1945,11 +1923,12 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def predict(self, params: Variables, batch: Batch, step: Step, *, train: bool,
                 layers: Sequence[int] = (), logits: bool = True, terms: HeadRead | None = None,
-                ce_gate: TokenGate = "none") -> tuple[Loss, Aux[Effects], Prediction]:
+                ce_gate: TokenGate = "none", correct: bool = False) -> tuple[Loss, Aux[Effects], Prediction]:
         """Return `(statistics, aux, Prediction)` for `batch`, matching `loss` (with `train` toggling
         dropout). `logits` requests whole `[B, S, vocab]` scores; `terms` delegates head scoring
         (`chunked.HeadRead`); `ce_gate` applies a detached `TokenGate` to cross entropy before combining
-        per-pass or auxiliary terms. Raises `TypeError` when the objective scores no token logits."""
+        per-pass or auxiliary terms; `correct` asks its targets' top-1 correctness (`Prediction.correct`).
+        Raises `TypeError` when the objective scores no token logits."""
         raise TypeError(f"{type(self).__name__} scores no token logits")
 
     def final_states(self, params: Variables, batch: Batch, step: Step, *, layers: Sequence[int] = ()
@@ -1983,7 +1962,11 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         if self._evaluation_scores is None:
             return None
-        return self._compiled_scores(self.evaluation_variables(params, step), batch, replace(step, ema=None))
+        # Compiled for the current modules: run op by op, the model's forward would dispatch every operation
+        # of every validation batch from the host, and jax's eager shard_map refuses the chunked head's map
+        # over the data axis alone.
+        scores = self.program('scores', self._evaluation_scores)
+        return scores(self.evaluation_variables(params, step), batch, replace(step, ema=None))
 
     _evaluation_scores: Callable[..., Artifacts] | None = None
     """The per-token scores of one evaluation batch, a pure function of the weights, the batch and the pass's
@@ -1994,7 +1977,21 @@ class Objective(ABC, Generic[Loss, Effects]):
     """One validation batch's loss statistics and the artifacts `evaluate` returns for it, from one scoring of
     the batch: a pure function of the evaluation weights, the batch and the pass's step in evaluation mode.
     None when the objective scores the two apart. An objective that declares it returns what `validation_loss`
-    and `evaluate` return, so a subclass that changes either declares its own."""
+    and `evaluate` return, so a subclass that changes either declares its own (`joint_scores`)."""
+
+    @property
+    def joint_scores(self) -> Callable[..., tuple[Loss, Artifacts]] | None:
+        """`_validation_scores` where one scoring of a validation batch gives its loss and what `evaluate`
+        returns: declared by a class whose `evaluate` it reproduces, its own or a base's. None where it
+        declares none, or a subclass overrides `evaluate` beneath it, which scores the two apart, its
+        artifacts its own, until it declares joint scores of its own (row 19757)."""
+        scores = self._validation_scores
+        if scores is None:
+            return None
+        mro = type(self).__mro__
+        declared = next(klass for klass in mro if "_validation_scores" in vars(klass))
+        evaluated = next(klass for klass in mro if "evaluate" in vars(klass))
+        return scores if mro.index(evaluated) >= mro.index(declared) else None
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool) -> tuple[Loss | None, Artifacts | None]:
@@ -2003,30 +2000,27 @@ class Objective(ABC, Generic[Loss, Effects]):
 
         `variables` are the weights `evaluate` takes; the loss reads their
         `evaluation_variables`. Where both are asked for and the objective
-        scores them together (`_validation_scores`), the batch is scored once.
+        scores them together (`joint_scores`), the batch is scored once.
         `step` is the evaluation's, no training step (`Step.training`).
         """
         weights = self.evaluation_variables(variables, step)
-        if loss and evaluate and self._validation_scores is not None:
-            report = self.program('report', self._validation_scores)
+        if loss and evaluate and (joint := self.joint_scores) is not None:
+            report = self.program('report', joint)
             return report(weights, batch, step)
-        statistics = self._validation_loss(weights, batch, step) if loss else None
+
+        def validated_loss(variables, batch, step):
+            # Named, as JAX's compile events name its program (`dew.telemetry.compiles.Compiles`).
+            return self._loss(variables, batch, step, validation=True)[0]
+
+        statistics = self.program('loss', validated_loss)(weights, batch, step) if loss else None
         return statistics, self.evaluate(variables, batch, step) if evaluate else None
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         """Whether `_validation_report` with these flags runs the objective's programs alone (`program`):
-        its loss, or its loss and scores together (`_validation_scores`), which a run compiled ahead
-        compiles over shapes (`dew.training.evaluation.warmed_ahead`); an `evaluate` of its own may read
-        the batch on the host."""
-        return not evaluate or (loss and self._validation_scores is not None)
-
-    @property
-    def _compiled_scores(self) -> Callable[..., Artifacts]:
-        """`_evaluation_scores` compiled for the current modules. Run op by op, the model's forward would
-        dispatch every operation of every validation batch from the host, and jax's eager shard_map refuses
-        the chunked head's map over the data axis alone."""
-        assert self._evaluation_scores is not None
-        return self.program('scores', self._evaluation_scores)
+        its loss, or its loss and scores together (`joint_scores`), which a run compiled ahead compiles
+        over shapes (`dew.training.evaluation.warmed_ahead`); an `evaluate` of its own may read the batch on
+        the host."""
+        return not evaluate or (loss and self.joint_scores is not None)
 
     def evaluation_variables(self, variables: Variables, step: Step) -> Variables:
         """Return the weights a validation pass and a preview score: the
@@ -2205,6 +2199,15 @@ class Objective(ABC, Generic[Loss, Effects]):
         any later collective. The default returns `scored` when given, and otherwise the result of `evaluate`.
         """
         return scored if scored is not None else self.evaluate(params, batch, step)
+
+    def preview_programs(self, params: Variables, batch: Batch, step: Step, *, scored: bool) -> None:
+        """Compile the programs `preview` runs over `batch`, its leaves shapes (`jax.ShapeDtypeStruct`) under
+        Dew's compile point's `collecting`, which runs nothing: an evaluation's warm-up does, beside its
+        scores (`dew.training.evaluation.warmed_ahead`), and never calls `preview`, which reads a live batch's
+        values (row 19796). The default preview's: `evaluate`'s where it is handed no scores (`scored`); an
+        objective whose preview samples states its sampler's."""
+        if not scored:
+            self.evaluate(params, batch, step)
 
 
 M = TypeVar("M", bound="nn.Module", covariant=True)
@@ -2485,7 +2488,6 @@ __all__ = [
     "Shown",
     "Source",
     "Step",
-    "Summed",
     "TrainingScalar",
     "TrainingScalars",
     "joined",

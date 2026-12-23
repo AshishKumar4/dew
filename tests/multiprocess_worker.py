@@ -19,6 +19,7 @@ import optax
 from flax import linen as nn
 from jax.experimental import multihost_utils
 from matrix_support import MATRIX_RECORDS, matrix_prefix, published_matrix
+from pool_evaluation import EVALUATION_MODES
 from pool_records import (
     BATCH,
     RES,
@@ -36,7 +37,7 @@ from rl_support import pooled_rollout, rollout_prompts
 from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
-from dew.telemetry.records import RECORD_TYPES
+from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.evaluation import Evaluation
 
@@ -106,11 +107,13 @@ class LossRecorder:
 
 
 class ScoreRecorder(LossRecorder):
-    """Keeps the validation scores and the artifacts a pass produced."""
+    """Keeps the validation scores, the artifacts a pass produced and the evaluations the run went on past
+    (`EvaluationFailed`, each its error and traceback)."""
     def __init__(self):
         super().__init__()
         self.scores: dict = {}
         self.drawn: list = []
+        self.failed: list = []
 
     def log(self, scalars, step):
         super().log(scalars, step)
@@ -118,6 +121,8 @@ class ScoreRecorder(LossRecorder):
                             if name.startswith("val/")})
 
     def artifact(self, value, step):
+        if isinstance(value, EvaluationFailed):
+            self.failed.append(f"{value.phase} at {value.step}: {value.traceback}")
         if isinstance(value, RECORD_TYPES):
             return
         images = getattr(value, "images", None)
@@ -774,6 +779,43 @@ def mode_pool_refusals(args) -> dict:
     def reads(fail: bool = False, fields: tuple[str, ...] = ("x", "y"), ends: int | None = None) -> Loader:
         return Loader(lambda partition: batches(fail, fields, ends), None, batch=BATCH, records=None)
 
+    def unopened(fail: bool) -> Loader:
+        def opened(partition):
+            if fail:
+                raise ValueError("this process's share cannot open")
+            return batches(fail=False, fields=("x", "y"), ends=None)
+        return Loader(opened, None, batch=BATCH, records=None)
+
+    class Named(Regression):
+        named_inputs = "x"
+
+    def inferred() -> dict:
+        # An objective declaring its input off the run's first batch (`Objective.named_inputs`) over a second
+        # share that holds none: its process borrows the first share's first batch, the first keeps the stream
+        # it primed, and both choose their streams in one round (row 19780), refused where the empty one ends.
+        trainer = Trainer(Named(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec())
+        uneven = Loader(lambda share: batches(fail=False, fields=("x", "y"), ends=0 if share.index else None),
+                        None, batch=BATCH, records=None)
+        try:
+            trainer.fit(uneven, steps=2, log_every=1)
+            return {"refused": None}
+        except (ValueError, RuntimeError) as error:
+            return {"refused": refusal(error)}
+
+    def handed(fail: bool, steps: int) -> dict:
+        # A state one step into an update of two, handed to a checkpointed run at its cap already (3), which
+        # rolls it back and saves its stream's start, opened only for that save, or one that reads on (4),
+        # opening its stream as it starts (row 19780).
+        inside = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
+                         accumulation=2).fit(stream(64, 0), steps=3, log_every=1)
+        trainer = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec(),
+                          accumulation=2, checkpoints=Checkpoints(f"{args.run_dir}/handed-{steps}"))
+        try:
+            ended = trainer.fit(unopened(fail), steps=steps, log_every=1, state=inside, checkpoint_final=True)
+            return {"refused": None, "step": int(ended.step)}
+        except (ValueError, RuntimeError) as error:
+            return {"refused": refusal(error), "step": None}
+
     def trained(data, checkpoints=None, **flags) -> dict:
         from recording import RecordingTracker
 
@@ -799,6 +841,9 @@ def mode_pool_refusals(args) -> dict:
         "ended": trained(reads(ends=1)),
         "layout": trained(reads(fields=("x",) if other else ("x", "y"))),
         "saved": trained(stream(64, 0), Checkpoints(str(Path(args.run_dir) / "saved")), checkpoint_every=1),
+        "handed": handed(fail=other, steps=3),
+        "handed_on": handed(fail=other, steps=4),
+        "inferred": inferred(),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)
@@ -977,6 +1022,7 @@ def mode_validate(args) -> dict:
         "step": int(as_numpy(state.step)),
         "scores": scored.scores,
         "drawn": scored.drawn,
+        "failed": scored.failed,
     }
 
 
@@ -1073,261 +1119,6 @@ def mode_pipeline(args) -> dict:
     }
 
 
-class InjectedValueError(ValueError):
-    """A failure mode_evaluation_contract injects into a host consumer (a metric, a preview, a tracker), its
-    category its class's name, which the report carries in place of its words (row 4506)."""
-
-
-class InjectedOSError(OSError):
-    """A failure mode_evaluation_contract injects into its validation iterator, named as
-    `InjectedValueError` is."""
-
-
-class _EvaluationCase:
-    """What mode_evaluation_contract's objective, metric, tracker and data
-    read: this rank, the failure the current round injects, and what the
-    round recorded."""
-    def __init__(self, rank: int):
-        self.rank, self.failure = rank, "normal"
-        self.events: list = []
-        self.closed: list = []
-
-
-def _evaluation_parts(case: _EvaluationCase):
-    """The scoring objective, host metric, tracker and data a round of
-    mode_evaluation_contract runs, each failing as `case.failure` says."""
-    from dew.artifacts import Representations
-    from dew.objectives.base import Aux, Objective
-
-    class Numerical(Objective):
-        def fresh_variables(self, key, held):
-            return {"params": {"offset": jnp.zeros(())}}
-
-        def loss(self, variables, batch, step):
-            return jnp.mean((batch["x"] + variables["params"]["offset"]) ** 2), Aux({})
-
-        def evaluate(self, params, batch, step):
-            case.events.append(["score", np.asarray(jax.random.key_data(step.key)).tolist()])
-            features = jax.jit(lambda x, key: x + jax.random.normal(key, x.shape))(
-                batch["x"], step.key)
-            global_artifact = Representations(features=features, labels=batch["x"][:, 0])
-            if case.failure in ("deleted_first", "deleted_later", "mismatched_plan"):
-                local = jax.device_put(np.ones((3, 1), np.float32), jax.local_devices()[0])
-                if case.rank == 0 and case.failure != "mismatched_plan":
-                    local.delete()
-                local_artifact = Representations(features=local, labels=np.arange(3))
-                if case.failure == "mismatched_plan":
-                    return local_artifact if case.rank == 0 else global_artifact
-                return ((local_artifact, global_artifact) if case.failure == "deleted_first"
-                        else (global_artifact, local_artifact))
-            if case.failure == "deleted_batch" and case.rank == 0:
-                batch["a_metadata"].delete()
-            return global_artifact
-
-        def preview(self, params, batch, step, *, scored=None):
-            case.events.append(["preview", np.asarray(jax.random.key_data(step.key)).tolist()])
-            if case.failure == "deleted_preview":
-                local = jax.device_put(np.ones((3, 1), np.float32), jax.local_devices()[0])
-                if case.rank == 0:
-                    local.delete()
-                return Representations(features=local, labels=np.arange(3))
-            features = jax.jit(lambda x, key: x + jax.random.normal(key, x.shape))(
-                batch["x"], step.key)
-            preview = Representations(features=features, labels=batch["x"][:, 0])
-            if case.rank == 0 and case.failure == "preview":
-                raise InjectedValueError("preview decoding failed")
-            return preview
-
-    class Ratio:
-        name, reads = "mean", Representations
-
-        def __call__(self, artifact, batch):
-            if case.rank != 0:
-                raise AssertionError("host metric executed off root")
-            if case.failure == "metric":
-                raise InjectedValueError("host metric failed")
-            values = np.asarray(artifact.features)
-            # The real rows alone, in global order: a share that ran out
-            # scores none of its copy's rows.
-            assert np.array_equal(artifact.labels, np.asarray(batch["x"])[:, 0])
-            assert batch["a_metadata"] == 7 and batch["a_python"] == 9
-            return float(values.sum()), values.size
-
-        def merge(self, accumulated, contribution):
-            return accumulated[0] + contribution[0], accumulated[1] + contribution[1]
-
-        def finalize(self, accumulated):
-            if case.failure == "finalize":
-                raise InjectedValueError("metric finalization failed")
-            return accumulated[0] / accumulated[1]
-
-    class Drawing:
-        def log(self, scalars, step):
-            if case.failure == "log":
-                raise InjectedValueError("tracker logging failed")
-
-        def artifact(self, artifact, step):
-            assert case.rank == 0
-            if case.failure == "render":
-                raise InjectedValueError("tracker rendering failed")
-            assert np.shape(artifact.features) == (8, 1)
-
-    batches, validation = _evaluation_data(case)
-    return Numerical, Ratio, Drawing, batches, validation
-
-
-def _evaluation_data(case: _EvaluationCase):
-    """The validation iterator and its failure lifecycle, separate from consumers."""
-    def batches():
-        try:
-            count = 0 if case.failure == "empty" else (
-                1 if case.failure == "next" or (case.rank == 0 and case.failure == "uneven") else 2)
-            for index in range(count):
-                if case.failure == "preview_only" and index:
-                    raise OSError("unrequested validation tail was read")
-                yield {"a_metadata": np.asarray(7), "a_python": 9,
-                       "x": np.arange(case.rank * 4, (case.rank + 1) * 4, dtype=np.float32)[:, None]}
-            if case.failure == "next" and case.rank == 1:
-                raise InjectedOSError("iterator next failed")
-        finally:
-            case.closed.append(case.failure)
-
-    def validation():
-        if case.failure == "no_consumer":
-            raise OSError("validation opened without a consumer")
-        if case.failure == "construct" and case.rank == 1:
-            raise InjectedOSError("iterator construction failed")
-        return batches()
-
-    return batches, validation
-
-
-def mode_evaluation_contract(args) -> dict:
-    """Tiny all-rank numerical scoring with root-only metrics and previews."""
-    rank = jax.process_index()
-    case = _EvaluationCase(rank)
-    events, closed = case.events, case.closed
-    Numerical, Ratio, Drawing, batches, validation = _evaluation_parts(case)
-
-    objective = Numerical()
-    placed = Trainer(objective, optax.sgd(.01), key=jax.random.key(37))
-    state, _, _ = placed.place()
-    data = Loader(train=lambda partition: batches(), val=lambda partition: validation(), records=8, batch=8)
-    results = {}
-    for failure in ("normal", "repeat", "untracked", "preview_only", "uneven", "empty",
-                    "no_consumer", "mismatch", "duplicates", "metric", "preview", "finalize",
-                    "log", "render", "construct", "next", "deleted_first", "deleted_later",
-                    "deleted_batch", "deleted_preview", "mismatched_plan"):
-        case.failure = failure
-        events.clear()
-        trainer = Trainer(objective, optax.sgd(.01), key=jax.random.key(37), mesh=placed.mesh, tracker=(
-            Drawing() if rank == 0 and failure not in ("untracked", "no_consumer") else None))
-        metric = Ratio()
-        if failure == "mismatch" and rank == 1:
-            metric.name = "another_metric"
-        scoring = () if failure in ("preview_only", "no_consumer") else (metric,)
-        if failure == "duplicates" and rank == 0:
-            scoring = (metric, metric)
-        try:
-            result = Evaluation.run(objective, state.variables, data.val, metrics=scoring, key=state.key,
-                              step=state.step, schedule_step=state.microstep,
-                              preview=trainer.tracker is not None, mesh=trainer.device_mesh)
-            result._report(trainer._display, trainer.tracker)
-            results[failure] = {"scores": result.scalars, "events": list(events)}
-        except (ValueError, RuntimeError, OSError) as error:
-            # Its category, and whether this rank raised it itself, which a phase agreement notes
-            # (`dew._coordination._agree`), where a peer raises the agreement's own (row 4506).
-            results[failure] = {"error": type(error).__name__, "own": bool(getattr(error, "__notes__", ())),
-                                "events": list(events)}
-    return {"results": results, "closed": closed}
-
-
-def mode_evaluation_replicas(args) -> dict:
-    """Record counts follow logical rows rather than sequence/stage replicas."""
-    from dew.artifacts import Representations
-    from dew.objectives.base import Aux, Objective
-
-    class Rows(Objective):
-        def fresh_variables(self, key, held):
-            return {"params": {"offset": jnp.zeros(())}}
-
-        def loss(self, variables, batch, step):
-            return variables["params"]["offset"] ** 2, Aux({})
-
-        def evaluate(self, params, batch, step):
-            return Representations(features=batch["x"], labels=batch["x"][:, 0])
-
-    class Count:
-        name, reads = "count", Representations
-
-        def __call__(self, artifact, batch):
-            assert batch["a_metadata"] == 7 and batch["a_python"] == 9
-            return len(artifact.features)
-
-        def merge(self, accumulated, contribution):
-            return accumulated + contribution
-
-        def finalize(self, accumulated):
-            return float(accumulated)
-
-    mesh = MeshSpec(stage=2) if args.name == "stage" else MeshSpec(sequence=2)
-    trainer = Trainer(Rows(), optax.sgd(.01), mesh=mesh, key=jax.random.key(0))
-    state, _, _ = trainer.place()
-    batch = {"a_metadata": np.asarray(7), "a_python": 9,
-             "x": np.arange(3, dtype=np.float32)[:, None]}
-    data = Loader(
-        train=lambda partition: iter([batch]), val=lambda partition: iter([batch]), records=3, batch=3
-    )
-    measured = Evaluation.run(trainer.objective, state.variables, data.val, metrics=(Count(),),
-                        key=state.key, mesh=trainer.device_mesh).scalars
-    unconsumed = Evaluation.run(trainer.objective, state.variables, data.val, key=state.key,
-                          mesh=trainer.device_mesh).scalars
-    return {"measured": measured, "no_consumer": unconsumed}
-
-
-def mode_evaluation_kept(args) -> dict:
-    """Only rank zero requests artifacts, including for the evaluation warmed during fit."""
-    from dew.artifacts import Representations
-    from dew.objectives.base import Aux, Objective
-    from dew.telemetry.compiles import Compiles
-
-    class Kept(Objective):
-        """A loss of the rows' distance from a centre, scoring each batch's rows as artifacts."""
-
-        def fresh_variables(self, key, held):
-            return {"params": {"centre": jnp.zeros(())}}
-
-        def loss(self, variables, batch, step):
-            return self.row_mean(jnp.abs(batch["x"] - variables["params"]["centre"]), batch), Aux({})
-
-        def evaluate(self, params, batch, step):
-            return Representations(features=batch["x"], labels=batch["x"][:, 0])
-
-    trainer = Trainer(Kept(), optax.sgd(.01), key=jax.random.key(0))
-    state, _, _ = trainer.place()
-    batch = {"x": np.arange(4, dtype=np.float32)[:, None]}
-    data = Loader(train=lambda _: iter([batch] * 3), val=lambda _: iter([batch]), records=24, batch=8)
-    kept = Path(args.run_dir) / "kept"
-
-    class Combined(Kept):
-        def _validation_scores(self, params, batch, step):
-            return self.loss(params, batch, step)[0], self.evaluate(params, batch, step)
-
-    live = Path(args.run_dir) / "live"
-    root = jax.process_index() == 0
-    with Compiles("_summed") as summed:
-        Trainer(Combined(), optax.sgd(.01), key=0).fit(
-            data, steps=3, eval_every=2, scored_to=live if root else None)
-        assert not summed.count
-        result = Evaluation.run(trainer.objective, state.variables, lambda _: iter([batch, batch]),
-                                key=state.key, loss=True, scored_to=kept if root else None,
-                                mesh=trainer.device_mesh)
-    assert summed.count == 1
-    written = sorted(path.name for path in kept.iterdir())
-    assert sorted(path.name for path in (live / "step-2").iterdir()) == written[:1]
-    return {"scores": result.scalars, "written": written}
-
-
 def mode_evaluation_clocks(args) -> dict:
     """With different local clocks all ranks must draw evaluation noise and report on root's clock."""
     objective, batch = text_to_image(args)
@@ -1343,7 +1134,7 @@ def mode_evaluation_clocks(args) -> dict:
 
 
 def mode_training_contract(args) -> dict:
-    """A rejected shard and a partial composite checkpoint in a real pool."""
+    """A rejected shard, and the checkpoint its dropped window leaves, in a real pool."""
     from test_training_transactions import SHORT_SCALE, Tiny
 
     class Rows(Tiny):
@@ -1373,14 +1164,14 @@ def mode_training_contract(args) -> dict:
     for attempt, batch in enumerate(data):
         state, loss, _, finite, accepted, _ = step(state, batch)
         flags.append([bool(as_numpy(finite)), bool(as_numpy(accepted))])
-        if attempt == 0:
-            checkpoints.save(1, state, None, {"loss": float(as_numpy(loss))})
+        if attempt == 1:
+            checkpoints.save(2, state, None, {"loss": float(as_numpy(loss))})
     checkpoints.wait()
     uninterrupted = as_numpy(state)
     resumed_trainer = build()
     restored, _, _ = resumed_trainer.place()
-    step = resumed_trainer.compile(restored, data[1])
-    for batch in data[1:]:
+    step = resumed_trainer.compile(restored, data[2])
+    for batch in data[2:]:
         restored, *_ = step(restored, batch)
     resumed = as_numpy(restored)
     same = all(np.array_equal(a, b) for a, b in zip(
@@ -1924,7 +1715,8 @@ def mode_decoding_components(args) -> dict:
         agreed = task(request, 4, key=7,
                       sampling=dataclasses.replace(task.sampling, logits=chain,
                                                    stopping=(decoding.EndOfSequence(jnp.asarray([5],
-                                                                                                jnp.int32)),))).host()
+                                                                                                jnp.int32)),
+                                                             ))).host()
         if int(agreed.lengths.sum()) < 1:
             raise AssertionError("the agreed request emitted nothing")
     searched, drafted = _ragged_decoding_checks(model, params, prompts, placed, request)
@@ -2149,14 +1941,14 @@ def mode_overfull_straddled(args) -> dict:
     field sets its choice tried keeping in the host's memory, which the pool's one reading of the state's
     overflow decides (`Overfull`, agreed in `Layout.validate`)."""
     from model_support import memory_limited_to
-    from test_host_training import STREAMING_ADAM, assumed_on_cpu, streaming_data, streaming_decoder
+    from test_host_training import assumed_on_cpu, one_planned, streaming_data
 
     from dew.training.ahead import stand_in_gpus
 
     memory = memory_limited_to(2 * 2 ** 20) if args.process_id == 0 else 80 * 2 ** 30
     refused = None
     with assumed_on_cpu("sm90"), stand_in_gpus(jax.local_devices(), memory):
-        trainer = streaming_decoder(optimizer=STREAMING_ADAM)
+        trainer = one_planned()
         try:
             trainer.fit(streaming_data(), steps=1, log_every=100)
         except Exception as error:  # The outcome each process reports, compared across them.
@@ -2313,6 +2105,22 @@ def mode_watched_agreement(args) -> dict:
     return {"warned": warned}
 
 
+def mode_unstated_ramp(args) -> dict:
+    """A configured run saved under a batch ramp, then resumed with none, the second process's position saying
+    nothing of the ramp: what each process raises, and whether the run's record was kept."""
+    from test_data_resume_modes import SilentElsewhere, configured
+
+    where = Path(args.run_dir)
+    record, refused = where / "run" / "run.json", None
+    configured(where, (8, 24, 8), 1, "relaxed", trainer=SilentElsewhere)
+    written = record.read_bytes()
+    try:
+        configured(where, None, 2, "relaxed", trainer=SilentElsewhere)
+    except Exception as error:
+        refused = type(error).__name__
+    return {"refused": refused, "record kept": record.read_bytes() == written}
+
+
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
          "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
@@ -2328,15 +2136,12 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "replicated_rollout": mode_replicated_rollout,
          "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline,
-         "training_contract": mode_training_contract,
-         "evaluation_contract": mode_evaluation_contract,
-         "evaluation_replicas": mode_evaluation_replicas,
-         "evaluation_kept": mode_evaluation_kept,
+         "training_contract": mode_training_contract, **EVALUATION_MODES,
          "evaluation_clocks": mode_evaluation_clocks,
          "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
          "local_made": mode_local_made, "local_made_lost": functools.partial(mode_local_made, lost=True),
          "legacy_clocks": mode_legacy_clocks,
-         "fp8_sites": mode_fp8_sites}
+         "fp8_sites": mode_fp8_sites, "unstated_ramp": mode_unstated_ramp}
 
 
 def parse_args(argv=None):

@@ -121,30 +121,7 @@ cuDNN's and the TPU's fused attention define only reverse-mode derivatives. So i
 
 Neither paper publishes training code, so `tools/ladd_reference.py` writes one step as an oracle in torch: the papers' equations around StyleGAN-T's `DiscHead` and DiT's timestep embedding, run as published. Dew's loss, every gradient and the heads' spectral state match it on Dew's own draws. Two choices are Dew's own, because the papers make neither. The student and the heads train in the same step, where StyleGAN-T alternates a generator step and a discriminator step. The spectral norms iterate once per step on the real pass, and the other passes read that iteration without storing their own.
 
-The CIFAR-10 runs below use 32-pixel images, a flow `simple_dit` teacher (width 256, six blocks, 3,000 training steps), and FID-5k. Teacher columns give one-/four-/25-step Euler FID with CFG 1.5. Student columns use `Consistency`, without sampling-time CFG.
-
-| Setup | Student steps | Seeds | One-step FID | Four-step FID | Teacher FID (1 / 4 / 25 steps) |
-|---|---:|---|---:|---:|---|
-| RTX 4080, prototype MLP heads, real data, several learning rates and renoising levels | 1,500–3,000 | 0 | 319–365 | — | 316 / 103 / 90 |
-| RTX 4080, StyleGAN-T heads + R1, real data, lr 1e-5, batch 64, no distillation | 4,000 | 0 | 268 | 237 | 316 / 103 / 90 |
-| Same | 4,000 | 1 | 283 | 292 | 316 / 103 / 90 |
-| Same | 4,000 | 2 | 319 | 283 | 316 / 103 / 90 |
-| RTX 4080, StyleGAN-T heads + R1, ADD distillation weight 2.5 | 2,500–4,000 | 0 | 430–437 | — | 316 / 103 / 90 |
-| A100, StyleGAN-T heads + R1, synthetic teacher samples, lr 1e-5, batch 128, no distillation | 20,000 | 0 | 243.01 | 168.87 | 310.34 / 102.85 / 85.54 |
-| Same | 20,000 | 1 | 216.91 | 160.52 | 310.34 / 102.85 / 85.54 |
-| Same | 20,000 | 2 | 254.73 | 143.26 | 310.34 / 102.85 / 85.54 |
-
-Every A100 seed improved one-step FID by 18 to 30% over that run's teacher at one step, and none reached the teacher's four-step FID. Those runs used the paper's high-noise renoising and resumed between 4,000-step segments. The ADD distance dominated the short real-data runs. Dropping it follows LADD's synthetic-data recipe and does not change ADD's equation.
-
-A separate two-class 2-D toy exposed the renoising sensitivity in the prototype heads (RTX 4080, one seed, 3,000 steps):
-
-| Setup | One-step class accuracy | Log-density | Mode coverage |
-|---|---:|---:|---|
-| Paper renoising mean 1, std 1 | 53% | — | Discriminator near chance |
-| Renoising mean -2, std 1, distillation weight 2.5, 256-wide prototype heads | 99.6% | 0.49 | All modes |
-| Same lower renoising, no distillation or 64-wide prototype heads | — | — | One mode per class |
-
-These runs check that training works at small scale; they do not reproduce the papers' image-quality results.
+On CIFAR-10 at small scale (20,000 student steps on an A100, three seeds), the student brought one-step FID from the teacher's 310 down to between 217 and 255. Its four-step FID, 143 to 169, stayed above the teacher's 103.
 
 ## Solvers
 
@@ -196,7 +173,7 @@ Source clipping and dynamic thresholding are part of `SourceLimitedPrediction`, 
 
 `CFG(scale, interval=(0.0, 1.0), rescale=0.0)` is classifier-free guidance. At each step the model predicts once with the condition and once without it, and the guided prediction is `uncond + scale * (cond - uncond)`. Outside `interval` the scale drops to 1 (Kynkäänniemi et al., 2024). `rescale` is Diffusers' `guidance_rescale` (Lin et al., 2023), which pulls the guided output toward the conditional output's standard deviation; `rescale=0` leaves the output unchanged.
 
-The interval is given in fractions of the sampling steps and includes both ends. Step `i` of `N` is guided when `start <= i / N <= stop`, and the final denoise counts as step `N`. Each step decides once, and every evaluation within it, such as Heun's corrector or a midpoint, uses that decision. This matches the paper's own sampler, which `tests/test_guidance.py` runs against; its `guidance_interval=[a, b]` over `N` steps is `interval=(a / N, b / N)` here. A Diffusers guider's `start` and `stop` guide its steps `[int(start * N), int(stop * N))`, which is `interval=(int(start * N) / N, (int(stop * N) - 1) / N)` here. Every guidance rule below takes `interval` the same way.
+The interval is given in fractions of the sampling steps and includes both ends. Step `i` of `N` is guided when `start <= i / N <= stop`, and the final denoise counts as step `N`. Each step decides once, and every evaluation within it, such as Heun's corrector or a midpoint, uses that decision. This matches the paper's own sampler, whose `guidance_interval=[a, b]` over `N` steps is `interval=(a / N, b / N)` here. A Diffusers guider's `start` and `stop` guide its steps `[int(start * N), int(stop * N))`, which is `interval=(int(start * N) / N, (int(stop * N) - 1) / N)` here. Every guidance rule below takes `interval` the same way.
 
 Guidance is applied to the model's raw outputs, and the process then converts the guided output once, in the same order as published pipelines. So a nonlinear conversion never sees the two branches separately. For one model to make both the conditional and the unconditional prediction, train it with some conditions blanked. `DiffusionObjective(unconditional_prob=...)` replaces the condition with its empty value on that fraction of rows, 12% by default.
 
@@ -210,4 +187,4 @@ Three other guidance rules can take the place of `CFG` in `sample` and `TextToIm
 
 `TextToImage` in `dew.inference` combines the text encoder, the denoising loop and, for latent models, the decoder. `objective.pipeline(state)` builds one from a trained objective, and `TextToImage.from_run(directory)` rebuilds one from a saved run.
 
-For Stable Diffusion and SDXL checkpoints, `dew.pipeline(source)` rebuilds the source's own scheduler, so you do not pick a solver by name. It supports the source's clipping, thresholding and timestep spacing, and the Karras, exponential and beta grids where the corresponding scheduler has them. DPM-Solver multistep and UniPC files with `use_flow_sigmas`, which flow pipelines such as SANA and Wan ship, follow the shifted rectified-flow path and read the model output as velocity. An unsupported combination raises an error, and Dew does not fall back to different defaults. The scheduler checks compare tiny synthetic trajectories against Diffusers and do not measure image quality. [Supported models](../models.md) lists the pipelines that load.
+For Stable Diffusion and SDXL checkpoints, `dew.pipeline(source)` rebuilds the source's own scheduler, so you do not pick a solver by name. It supports the source's clipping, thresholding and timestep spacing, and the Karras, exponential and beta grids where the corresponding scheduler has them. DPM-Solver multistep and UniPC files with `use_flow_sigmas`, which flow pipelines such as SANA and Wan ship, follow the shifted rectified-flow path and read the model output as velocity. An unsupported combination raises an error. [Supported models](../models.md) lists the pipelines that load.

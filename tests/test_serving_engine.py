@@ -4,17 +4,30 @@ carry across steps, a step settles its pass or fails it whole, a turn's bound co
 a request's callback may reload from its own step, and a request that waits once closing is seen is
 answered."""
 
+import dataclasses
+import errno
+import json
+import shutil
+import sysconfig
 import threading
-from concurrent.futures import Future
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
-from process_support import fresh
+from flax import linen as nn
+from jax._src import compilation_cache
+from jax._src.compilation_cache_interface import CacheInterface
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
+from process_support import REPO_ROOT, fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
+from dew.inference.engine import checked, laid_formats, reloaded, zero_padded
 
 
 @dataclass(frozen=True)
@@ -65,6 +78,16 @@ class Modelled(Named):
     """A scoring task that names the model its passes read (`scoring.ModelScoring`)."""
 
     model: object = None
+
+
+@dataclass(frozen=True)
+class Reading(Named):
+    """A scoring task that answers each row with what `reads` finds in its weights."""
+
+    reads: Callable[[dict], object] = dict
+
+    def forward(self, variables, rows):
+        return [(row, self.reads(variables)) for row in rows]
 
 
 def weights(value: float):
@@ -207,54 +230,34 @@ def test_a_request_queued_before_its_engines_first_start_is_answered_by_a_close_
         engine.close()
 
 
-@dataclass(frozen=True)
-class Formed(Named):
-    """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder
-    that packed its words (`NvFp4.form`), and the matrix's tensor scale."""
-
-    def forward(self, variables, rows):
-        return [(row, (variables["w"].form.hex(), float(variables["w"].scale))) for row in rows]
-
-
-def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_pair():
+def test_a_reload_takes_a_tree_of_the_served_ones_structure_and_refuses_another_forms_words():
     """A reload whose packed matrix holds words of the served one's shapes but states another encoder's form
-    (`NvFp4.form`, a static field of its node) is refused before any leaf is cast or copied, the served pair
-    kept, its form and its weights: its words rebuilt into the served node would be read by the served
-    form, the wrong weights served."""
-    import dataclasses
+    (`NvFp4.form`) is refused before any leaf is cast or copied, the served pair kept: its words would be read
+    by the served form, the wrong weights served. Plain mappings stand for the served tree's frozen ones
+    wherever they lie, under a list among them."""
+    from flax.core import freeze
 
     from dew.nn.kernels.formats import NvFp4
 
+    def answered(server) -> tuple:
+        request = server.submit("x")
+        server.run()
+        return request.result()
+
     # One whole 256-deep stage, as a packed matrix holds its depth; the other's weights twice the served.
-    weights = jnp.linspace(-1.0, 1.0, 256 * 16, dtype=jnp.float32).reshape(256, 16)
-    served = NvFp4.quantized(weights)
-    other = dataclasses.replace(NvFp4.quantized(2 * weights), form=bytes(len(served.form)))
-    server = ScoringServer.from_task(Formed("a"), {"w": served})
+    matrix = jnp.linspace(-1.0, 1.0, 256 * 16, dtype=jnp.float32).reshape(256, 16)
+    held = NvFp4.quantized(matrix)
+    other = dataclasses.replace(NvFp4.quantized(2 * matrix), form=bytes(len(held.form)))
+    packed = Reading("a", reads=lambda variables: (variables["w"].form.hex(), float(variables["w"].scale)))
+    server = ScoringServer.from_task(packed, {"w": held})
     with pytest.raises(ValueError):
-        server.reload(Formed("b"), {"w": other})
-    request = server.submit("x")
-    server.run()
-    assert request.result() == ("a", "a", "x", (served.form.hex(), float(served.scale)))
+        server.reload(dataclasses.replace(packed, name="b"), {"w": other})
+    assert answered(server) == ("a", "a", "x", (held.form.hex(), float(held.scale)))
 
-
-@dataclass(frozen=True)
-class Listed(Named):
-    """`Named` over a weight held in a mapping in a list (`{"w": [{"x": weight}]}`)."""
-
-    def forward(self, variables, rows):
-        return [(row, float(variables["w"][0]["x"])) for row in rows]
-
-
-def test_a_reload_of_plain_mappings_where_frozen_ones_are_served_is_taken():
-    """A reload's plain mappings stand for the served tree's frozen ones wherever they lie, under a list
-    among them (`engine.normalized`): its weights served from the next request on."""
-    from flax.core import freeze
-
-    server = ScoringServer.from_task(Listed("a"), {"w": [freeze({"x": jnp.float32(1.0)})]})
-    server.reload(Listed("b"), {"w": [{"x": jnp.float32(2.0)}]})
-    request = server.submit("y")
-    server.run()
-    assert request.result() == ("b", "b", "y", 2.0)
+    listed = Reading("a", reads=lambda variables: float(variables["w"][0]["x"]))
+    server = ScoringServer.from_task(listed, {"w": [freeze({"x": jnp.float32(1.0)})]})
+    server.reload(dataclasses.replace(listed, name="b"), {"w": [{"x": jnp.float32(2.0)}]})
+    assert answered(server) == ("b", "b", "x", 2.0)
 
 
 @dataclass(frozen=True)
@@ -293,62 +296,33 @@ def test_a_plan_of_add_and_taken_alone_warms_and_runs_its_passes_as_their_rows_s
 
 @dataclass(frozen=True)
 class Threaded(Named):
-    """`Named` whose passes compile one program a pass, each warm-up recorded with the thread it ran on and
-    the rows of each pass it was handed."""
+    """`Named` whose passes compile one program a pass, each warm-up recorded with the thread it ran on, the
+    logical axes and matmul precision it compiled under, and the rows of each pass it was handed."""
 
     warmed: list = field(default_factory=list, compare=False)
 
     def compile_passes(self, variables, passes):
-        on_caller = threading.current_thread() is threading.main_thread()
-        self.warmed.append((on_caller, [list(each) for each in passes]))
+        self.warmed.append((threading.current_thread() is threading.main_thread(),
+                            tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision,
+                            [list(each) for each in passes]))
         return ["".join(each) for each in passes]
-
-
-@dataclass(frozen=True)
-class Stated(Named):
-    """`Named` whose passes' warm-ups record the logical axes and the matmul precision they compile under."""
-
-    warmed: list = field(default_factory=list, compare=False)
-
-    def compile_passes(self, variables, passes):
-        from flax import linen as nn
-
-        self.warmed.append((tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision))
-        return ["".join(each) for each in passes]
-
-
-def test_a_warm_up_behind_compiles_every_pass_under_its_callers_states():
-    """A warm-up behind (`compile_waiting(behind=True)`) compiles its passes behind under its caller's
-    trace-affecting states and logical axes (`dew._cache.carried`), as it compiles its first pass on the
-    caller's thread: a program compiled behind is the one a step traces, as a startup task's is
-    (`Startup.beside`)."""
-    from flax import linen as nn
-
-    rules = (("batch", "data"),)
-    task = Stated("a", width=1)
-    server = ScoringServer(task, weights(1.0))
-    answers = [server.submit(text) for text in ("x", "y")]
-    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
-        server.compile_waiting(behind=True)
-        server.run()
-    assert task.warmed == [(rules, "float32")] * 2, task.warmed
-    assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("x", "y")]
 
 
 def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_the_steps():
     """A warm-up behind (`compile_waiting(behind=True)`) compiles the first pass's program on the caller's
-    thread before it returns and every other pass's on a thread of its own, once each; the server answers
-    as it does warmed whole, and `run` waits on the compiles behind as it ends; `programs` holds the first
-    pass's alone, a block stating a program another thread compiles by its shapes alone (rows 16020,
-    16022)."""
-    task = Threaded("a", width=2)
+    thread before it returns and every other pass's on a thread of its own, once each, under the caller's
+    trace-affecting states and logical axes, so a program compiled behind is the one a step traces; the server
+    answers as it does warmed whole, `run` waits on the compiles behind as it ends, and `programs` holds the
+    first pass's alone (rows 16020, 16022)."""
+    task, rules = Threaded("a", width=2), (("batch", "data"),)
     server = ScoringServer(task, weights(1.0))
     answers = [server.submit(text) for text in ("xy", "zw", "uv")]
-    server.compile_waiting(behind=True)
-    assert task.warmed[0] == (True, [["x", "y"]])
-    assert server.programs == ("xy",)
-    server.run()
-    assert sorted(task.warmed[1:]) == [(False, [["z", "w"], ["u", "v"]])]
+    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
+        server.compile_waiting(behind=True)
+        assert task.warmed[0] == (True, rules, "float32", [["x", "y"]])
+        assert server.programs == ("xy",)
+        server.run()
+    assert task.warmed[1:] == [(False, rules, "float32", [["z", "w"], ["u", "v"]])]
     assert server.programs == ("xy",)
     assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("xy", "zw", "uv")]
 
@@ -367,6 +341,284 @@ class Lowered(Named):
             for each in passes:
                 program(failing if "!" in each else (lambda x: x + 1))(jnp.ones(len(each)))
         return [("fails" if "!" in each else "runs", len(each)) for each in passes]
+
+
+RESTARTED = """
+import collections, json, sys
+
+import jax
+import numpy as np
+from jax.experimental import checkify
+from model_support import serving_task
+
+from dew.algebra import records
+from dew.decision import Decide
+from dew.inference import PagedKV, ScoringServer, Server
+from dew.nn.activations import logistic
+from dew.nn.kernels.options import answering
+from dew.sampling import Sampling
+
+task = Decide.from_pretrained(sys.argv[1], param_dtype="float32")
+heard = collections.Counter()
+jax.monitoring.register_event_listener(lambda event, **named: heard.update([event]))
+served = serving_task(Sampling(), capacity=64)
+
+def opened(task):
+    return Server.from_task(task, slots=2, capacity=64, decode_steps=2, cache=PagedKV(page_size=4, pages=12))
+
+server = opened(served)
+server.prepare([12])
+tickets = [server.submit(prompt, 12, key=key) for key, prompt in enumerate(("1234567", "89", "1234568"))]
+server.run()
+drawn = [ticket.result().host() for ticket in tickets]
+scorer = ScoringServer.from_task(*task.scoring(), ahead=True)
+answer = scorer.submit(json.loads(sys.argv[2]))
+scorer.run()
+drawn = [[each.tokens.tolist(), np.asarray(each.raw_log_probs).tolist()] for each in drawn]
+# The same programs over weights that are no numbers, whose steps' checks fail.
+broken = opened(served.bind(jax.tree.map(lambda leaf: leaf * np.nan, served.variables)))
+broken.submit("1234567", 12, key=0)
+try:
+    broken.run()
+except checkify.JaxRuntimeError as failure:
+    drawn.append(str(failure))
+# One call asked for its results' shapes, then for them.
+half = answering(logistic)
+assert half.shapes(jax.numpy.zeros(3)).shape == half(jax.numpy.zeros(3)).shape == (3,)
+drawn.append(half(jax.numpy.zeros(3)).tolist())
+print(json.dumps({"rewritten": len(records.passes()), "drawn": drawn, "scored": answer.result(),
+                  "compiled": heard["/jax/compilation_cache/cache_misses"]}))
+"""
+
+
+def test_a_restarted_server_and_scorer_trace_no_program_and_answer_as_before(tmp_path):
+    """A server and a scorer in a new process, over the compilation cache an earlier one left (row 5265): no
+    program they run, nor the draw a checkpoint's load is checked against, is traced and rewritten again, or
+    compiled, and every draw, its likelihoods and every score is the earlier process's bit for bit, and a
+    failed check's message its own, as are one's that keeps nothing."""
+    laya = REPO_ROOT / "tests" / "fixtures" / "laya"
+    asked = json.dumps(json.loads((laya / "cases.json").read_text())["quickstart"])
+    first, again, alone = (fresh(RESTARTED, str(laya / "tiny"), asked, cache_dir=tmp_path, variables={
+        "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": kept})
+        for kept in ("true", "true", "false"))
+    assert first["rewritten"] and first["compiled"]
+    assert (again.pop("rewritten"), again.pop("compiled")) == (0, 0)
+    assert again == {name: first[name] for name in again} == {name: alone[name] for name in again}
+    assert "check" in again["drawn"][3]
+
+
+KEPT = """
+import functools, json, site, sys
+
+sys.path.insert(0, site.getusersitepackages())
+import jax
+import witness_forward
+from dew.algebra import records
+from dew.nn.kernels.options import answering
+
+ones = jax.numpy.ones(2)
+ran = answering(witness_forward.forward)(ones).tolist()
+traced = len(records.passes())
+answering(functools.partial(witness_forward.weighed, ones))(ones)
+print(json.dumps([ran, traced, len(records.passes()) - traced]))
+"""
+
+
+def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
+    """A program of an installed package's code runs as an earlier process traced it, beside one of another
+    answer to a fact its trace reads. JAX's cache evicts one entry at a time: whichever goes, no program left
+    of the call's is out of a restart's reach (row 19816). One a process left a part of, ending as it kept it
+    (JAX's cache writes in place and never over it), is traced again and kept whole; one whose package's code
+    is another, its release and arguments the same, is that code's. One that closes over an array is traced by
+    each process: naming it would read a model's weights whole. Under a JAX edited where it is installed,
+    whose code no manifest names, none kept is read."""
+    installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
+    kept, package = tmp_path / "kept", installed / "witness_forward.py"
+    (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
+    (release / "METADATA").write_text("Metadata-Version: 2.1\nName: witness\nVersion: 1.0\n")
+    (release / "top_level.txt").write_text("witness_forward\n")
+    settings = {"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "PYTHONUSERBASE": str(tmp_path)}
+
+    def run(scale="2"):
+        return fresh(KEPT, cache_dir=kept, variables={**settings, "WITNESS_SCALE": scale})
+
+    code = ("import os\n\nfrom dew._facts import traced_fact\n\n\n@traced_fact\ndef scale():\n"
+            "    return int(os.environ['WITNESS_SCALE'])\n\n\n"
+            "def forward(x):\n    return x * scale() * 1\n\n\n"
+            "def weighed(weight, x):\n    return weight * x\n")
+    package.write_text(code)
+    assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
+    records = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
+    assert records
+    for record in records:
+        record.unlink()
+        left = [other for other in records if other.exists()]
+        assert run()[1] == (not left), (record.name, left)
+        assert record.exists()
+    for record in records:
+        record.write_bytes(record.read_bytes()[:-1])
+    assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
+    package.write_text(code.replace("* 1", "* 3"))
+    assert run() == [[6.0, 6.0], 1, 1]
+
+    # The same release of JAX, a file of it edited where it is installed.
+    code_of_jax = Path(jax.__file__).parent
+    for held in (code_of_jax, *code_of_jax.parent.glob("jax-*.dist-info")):
+        shutil.copytree(held, installed / held.name, ignore=shutil.ignore_patterns("__pycache__"))
+    with (installed / "jax" / "version.py").open("a") as edited:
+        edited.write("# edited\n")
+    assert run() == [[6.0, 6.0], 1, 1]
+
+
+IN_A_BLOCK = """
+import contextlib, json, sys
+
+import jax
+import optax
+from dew.algebra import records
+from dew.nn.kernels import generation, options
+
+missed = []
+jax.monitoring.register_event_listener(
+    lambda event, **_: missed.append(event) if event == "/jax/compilation_cache/cache_misses" else None)
+blocks = {"plain": contextlib.nullcontext, "collected": options.collecting, "heard": generation.routes}
+block = blocks[sys.argv[1]]
+ones, counts = jax.numpy.ones(2), []
+missed.clear()
+for made in (options.answering, options.program):
+    before = len(records.passes()), len(missed)
+    with block():
+        made(optax.huber_loss)(ones)
+    counts.append([len(records.passes()) - before[0], len(missed) - before[1]])
+print(json.dumps(counts))
+"""
+
+
+def test_a_program_compiles_one_module_in_whatever_block_it_is_called(tmp_path):
+    """A program kept for a restart, compiled first in a block that collects its programs (a training run's,
+    whose resume compiles it outside one), is neither traced nor compiled by the next process, and in a block
+    that hears what its trace decides is traced there, and compiled no more. A program made without
+    `restarted` is traced by each process, and compiled by the first alone."""
+    ran = [fresh(IN_A_BLOCK, block, cache_dir=tmp_path,
+                 variables={"JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0"})
+           for block in ("collected", "plain", "heard")]
+    assert ran == [[[1, 1], [1, 1]], [[0, 0], [1, 0]], [[1, 0], [1, 0]]]
+
+
+AHEAD = """
+import json, sys
+
+import jax
+import optax
+from dew.nn.kernels.options import answering, keeping as hearing
+from dew.training.ahead import kept, keeping
+
+ones, compiled = jax.numpy.ones(2), []
+if sys.argv[1] == "made":
+    with keeping() as programs:
+        answering(optax.huber_loss)(ones)
+    programs.save(sys.argv[2])
+else:
+    with kept(sys.argv[2]), hearing(lambda program, *_: compiled.append(program.called)):
+        answering(optax.huber_loss)(ones)
+print(json.dumps(compiled))
+"""
+
+
+def test_a_file_of_programs_hands_one_kept_for_a_restart_beside_a_cache(tmp_path):
+    """A program kept for a restart, saved to a file (`dew.training.ahead.keeping`, which compiles without
+    JAX's cache on a CPU), is the program a process that holds the cache looks for: it runs the file's."""
+    file = str(tmp_path / "programs")
+    made, taken = (fresh(AHEAD, turn, file, cache_dir=tmp_path / "cache") for turn in ("made", "taken"))
+    assert (made, taken) == ([], [])
+
+
+def test_a_program_staged_beside_anothers_compile_is_the_one_its_call_runs():
+    """Programs staged while another thread compiles the first of them, over arguments no device holds yet
+    (`compile_waiting` beside a scorer's compiles behind), are staged over what that program's call returns:
+    the calls after compile none."""
+    from dew.nn.kernels.options import answering, compiled_together, keeping
+
+    values, compiling, staged = jnp.ones(5), threading.Event(), threading.Event()
+    first, then = answering(optax.huber_loss), answering(optax.l2_loss)
+    heard = []
+
+    def compiled(*_):
+        compiling.set()
+        assert staged.wait(60)
+
+    def called(block, *programs):
+        with block:
+            value = values
+            for program in programs:
+                value = program(value)
+
+    # Each on a thread of the pool's own: a call is keyed by the settings its thread holds, and pytest's holds
+    # its own.
+    with ThreadPoolExecutor(3) as pool:
+        owner = pool.submit(called, keeping(compiled), first)
+        try:
+            assert compiling.wait(60)
+            pool.submit(called, compiled_together(), first, then).result(60)
+        finally:
+            staged.set()
+        owner.result(60)
+        pool.submit(called, keeping(lambda program, *_: heard.append(program.called)), first, then).result(60)
+    assert not heard
+
+
+class _Full(CacheInterface):
+    """JAX's persistent cache on a disk that takes no more of Dew's records."""
+
+    _path = Path()
+
+    def get(self, key):
+        return None
+
+    def put(self, key, value):
+        if key.startswith("dew-"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def delete(self, key):
+        pass
+
+
+def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_one(monkeypatch):
+    """Calls compiled at once, under a cache that fails to keep the first for a restart and raises
+    (`jax_raise_persistent_cache_errors`): the failure is the block's, and every call of it runs after, none
+    waiting on an answer the block never gave (row 19815)."""
+    from dew.nn.kernels.options import answering, compiled_together
+
+    loss = answering(optax.huber_loss)
+
+    def together():
+        with compiled_together():
+            for size in (2, 3):
+                loss(jnp.ones(size))
+
+    def ran(call):
+        # A thread of its own, which a call left waiting holds and no more.
+        answer = Future()
+
+        def run():
+            try:
+                answer.set_result(call())
+            except BaseException as failure:
+                answer.set_exception(failure)
+
+        threading.Thread(target=run, daemon=True).start()
+        return answer.result(60)
+
+    monkeypatch.setattr(compilation_cache, "_cache", _Full())
+    raises = jax.config.jax_raise_persistent_cache_errors
+    jax.config.update("jax_raise_persistent_cache_errors", val=True)
+    try:
+        with pytest.raises(OSError):
+            ran(together)
+        answers = [ran(lambda size=size: loss(jnp.ones(size))).tolist() for size in (2, 3)]
+        assert answers == [[0.5] * 2, [0.5] * 3]
+    finally:
+        jax.config.update("jax_raise_persistent_cache_errors", raises)
 
 
 ENDS = """
@@ -454,55 +706,58 @@ def test_a_dropped_server_frees_its_cache_at_once():
         gc.enable()
 
 
-def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
-    """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
-    depth-contiguous kernels), cast to the served dtype in that one write: a trainer's fp32 kernel lands in
-    the served bf16 in the served layout, owned, the incoming leaf left as it was; borrowed, a leaf of the
-    served dtype laid out so already (`laid_formats`, as its server reads them) stays where it lies, no second
-    copy made."""
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("lies, serves", [((0,), (0,)), ((1,), (0,)), ((1, 0), (0, 1)), ((1, 0), (0,))],
+                         ids=["here", "on another device", "in another order", "on fewer devices"])
+def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, serves):
+    """A trainer's leaves whole on some devices, reloaded onto the server's: each lands in the served dtype
+    and placement, a kernel in the layout its server reads (`formats`), written once and owned, so the
+    trainer's arrays, one of the served dtype on the same devices among them, may go as soon as `reloaded`
+    returns. Borrowed, a leaf that lies so already stays where it lies, no second copy made."""
     from jax.experimental.layout import Format, Layout
 
-    from dew.inference.engine import checked, laid_formats, reloaded
-
-    sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), sharding),
-              "bias": jax.device_put(jnp.zeros((8,), jnp.float32), sharding)}
-    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, sharding),
-               "bias": jax.device_put(jnp.ones((8,), jnp.float32), sharding)}
-    laid = Format(Layout((0, 1)), sharding)
-    formats = {"kernel": laid, "bias": None}
+    source, target = (NamedSharding(Mesh(np.asarray([jax.devices()[at] for at in held]), ("rows",)),
+                                    PartitionSpec()) for held in (lies, serves))
+    values = {"kernel": np.arange(32, dtype=np.float32).reshape(4, 8) / 3,
+              "same": np.arange(32, dtype=np.float32).reshape(4, 8), "bias": np.ones(8, np.float32)}
+    kinds = {"kernel": jnp.bfloat16, "same": jnp.bfloat16}
+    trained = {name: jax.device_put(jnp.asarray(value, jnp.bfloat16 if name == "same" else None), source)
+               for name, value in values.items()}
+    served = {name: jax.device_put(jnp.zeros(value.shape, kinds.get(name)), target)
+              for name, value in values.items()}
+    formats = {"kernel": Format(Layout((0, 1)), target), "same": None, "bias": None}
     owned = reloaded(checked(trained, served), served, formats=formats)
-    kernel = owned["kernel"]
-    assert kernel.dtype == jnp.bfloat16 and kernel.format.layout.major_to_minor == (0, 1)
-    np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
-    assert trained["kernel"].dtype == jnp.float32
-
-    placed = laid_formats(owned, formats)
-    assert reloaded(owned, served, borrowed=True, formats=placed)["kernel"] is kernel
+    for leaf in trained.values():
+        leaf.delete()
+    assert owned["kernel"].format.layout.major_to_minor == (0, 1)
+    for name, leaf in owned.items():
+        assert (leaf.dtype, leaf.sharding) == (served[name].dtype, target), name
+        np.testing.assert_array_equal(leaf, jnp.asarray(values[name]).astype(leaf.dtype))
+    again = reloaded(owned, served, borrowed=True, formats=laid_formats(owned, formats))
+    assert again["kernel"] is owned["kernel"]
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("scan", ["scanned", "plain"])
-@pytest.mark.parametrize("stages, runs, beside", [
-    (None, "plain", False), ((), "scanned", False), (("stage",), "scanned", False), ((), "scanned", True),
-    (("stage",), "plain", True)], ids=["layers", "stages", "explicit stages", "stages beside",
-                                       "explicit single layers beside"])
-def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, stages, runs, beside):
+@pytest.mark.parametrize("scan, stages, runs, beside", [
+    ("plain", None, "plain", False), ("scanned", ("stage",), "scanned", False),
+    ("plain", (), "scanned", True), ("scanned", ("stage",), "plain", True)],
+    ids=["layers", "explicit stages", "stages beside", "explicit single layers beside"])
+def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
+        scan, stages, runs, beside, monkeypatch):
     """A bf16 server handed a trainer's fp32 weights, a layer at a time or stacked over two stages, whose axis
     is Auto or Explicit, each stage's layers in one bank or a bank each (`runs`, the scan the trainer reads
     them by), on other devices than the server's or the same, its projection groups held packed and its
-    layers each apart or stacked as its scan reads them: as it starts to write them where it serves them, no
-    array lives that did not before the reload (row 19308: every leaf was cast first, and every group packed,
-    a second copy of the weights and more; row 19581: and every run of layers stacked); it asks for as many
-    programs as its leaves have shapes, not one a layer; and it draws then what a server built on those
-    weights draws, as a scoring server holds them."""
+    layers each apart or stacked as its scan reads them: as each leaf is written where it is served, no more
+    lives than before the reload but the leaves served so far and what one of them is made of (row 19308:
+    every leaf was cast first, and every group packed, a second copy of the weights and more; row 19581: and
+    every run of layers stacked), of a scoring server's reload alike; and it draws then what a server built on
+    those weights draws, as the scoring server holds them."""
     import gc
 
-    from jax.sharding import NamedSharding, PartitionSpec
     from model_support import decoder, initialized
     from serving_support import assert_same_draws
 
-    from dew.inference import Server, TextGeneration, engine
+    from dew.inference import Server, TextGeneration
     from dew.nn.backbones.layer_names import stacked_by_stage, stacked_rows
     from dew.nn.kernels import generation
     from dew.nn.projections import projection_groups
@@ -547,27 +802,33 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(scan, 
     changed = trained(params)
     assert projection_groups(model, params)
     server = served(initialized(model))
-    agreed, writing = server.programs.agreed, []
+    scoring = ScoringServer(Modelled("scores", model=model), rounded(initialized(model)))
+    ready = jax.block_until_ready
 
-    def watched(phase, operation, said):
-        writing.append(live())
-        return agreed(phase, operation, said)
+    def handed_over(server, *handed) -> None:
+        """`server` reloaded, its bytes taken as each leaf made of several is written."""
+        written = []
 
-    server.programs.agreed = watched
-    before = live()
-    engine._cast_into.cache_clear()
-    server.reload(changed)
-    assert writing[0] == before
-    assert engine._cast_into.cache_info().misses <= len(
-        {leaf.shape for leaf in jax.tree.leaves(server.variables)})
+        def watched(leaf):
+            written.append(live())
+            return ready(leaf)
+
+        before, sizes = live(), [leaf.nbytes for leaf in jax.tree.leaves(server.variables)]
+        with monkeypatch.context() as patched:
+            patched.setattr(jax, "block_until_ready", watched)
+            server.reload(*handed)
+        assert written or stages is None
+        # A leaf lives beside the fp32 rows it is made of, twice its bytes.
+        assert all(lives <= before + sum(sizes) + 2 * max(sizes) for lives in written)
+
+    handed_over(server, changed)
     built = served(params)
     drawn, alone = (each.submit([1, 2, 3], 4, key=7) for each in (server, built))
     server.run()
     built.run()
     assert_same_draws(drawn.result(), alone.result())
 
-    scoring = ScoringServer(Modelled("scores", model=model), rounded(initialized(model)))
-    scoring.reload(Modelled("scores", model=model), changed)
+    handed_over(scoring, Modelled("scores", model=model), changed)
     jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
 
 
@@ -580,10 +841,7 @@ def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, lie):
     each row is served with zeros past its own, in the served dtype and memory, the bank in another device's
     host memory and the row on the server's own device among them; and a bank that holds a value past them is
     refused."""
-    from jax.sharding import make_single_device_sharding
-
     from dew.distributed.held_rows import HeldRows
-    from dew.inference import engine
     from dew.nn.backbones.layer_names import Stacked, StoredRow
 
     tables = HeldRows(((("bank",), 2, 6, 8),))
@@ -600,10 +858,9 @@ def test_a_bank_of_host_tables_is_reloaded_from_rows_of_any_padding(alone, lie):
     def handed(bank):
         held = [StoredRow(banked(bank), (0,)), StoredRow(banked(bank), (1,))]
         held.insert(alone, place(rows[alone]))
-        checked = engine.checked({"bank": Stacked(held, (1, 3))}, served, tables)
-        return engine.zero_padded(checked, served, tables)
+        return zero_padded(checked({"bank": Stacked(held, (1, 3))}, served, tables), served, tables)
 
-    held = engine.reloaded(handed(bank), served)["bank"]
+    held = reloaded(handed(bank), served)["bank"]
     assert held.dtype == jnp.bfloat16 and held.sharding == lies
     np.testing.assert_array_equal(np.asarray(held, np.float32),
                                   np.pad(rows, ((0, 0), (0, 2), (0, 0)))[None])
@@ -625,9 +882,6 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
     or one on an Explicit mesh (a trainer's), which JAX reads beside no other mesh, over the same devices too.
     Each lands where the server's lies, its values rounded once, and the arrays handed in stay as they
     were."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
-
-    from dew.inference.engine import reloaded
     from dew.nn.backbones.layer_names import Stacked, StoredRow
     from dew.nn.projections import Members
 
@@ -664,52 +918,3 @@ def test_a_packed_leaf_is_written_from_its_members_wherever_they_lie(lie):
         assert leaf.dtype == jnp.bfloat16 and leaf.sharding == here, name
         np.testing.assert_array_equal(leaf, jnp.asarray(truth[name]).astype(jnp.bfloat16))
     np.testing.assert_array_equal(np.concatenate(members, axis=-1), whole)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("held", [2, 1], ids=["another order", "fewer devices"])
-def test_a_reloaded_leaf_outlives_the_one_handed_in_where_both_hold_a_device(held):
-    """A trainer's leaf of the served dtype, whole on each of two devices, reloaded onto the same two in
-    another order or onto one of them: the server owns what it serves, so the trainer's array may go as soon
-    as `reloaded` returns."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    from dew.inference.engine import reloaded
-
-    first, second = jax.devices()[:2]
-
-    def whole(*devices):
-        return NamedSharding(Mesh(np.asarray(devices), ("rows",)), PartitionSpec())
-
-    values = np.arange(32, dtype=np.float32).reshape(4, 8)
-    trained = jax.device_put(jnp.asarray(values, jnp.bfloat16), whole(second, first))
-    target = whole(*(first, second)[:held])
-    served = jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), target)
-    kept = reloaded({"kernel": trained}, {"kernel": served})["kernel"]
-    trained.delete()
-    assert kept.sharding == target
-    np.testing.assert_array_equal(kept, values)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_reload_moves_a_leaf_committed_to_other_devices_once_cast():
-    """A trainer's fp32 leaf committed to devices the server's leaf is not on (a CPU checkpoint, a disjoint
-    device set) reloads cast where it lies and moved once into the served dtype, placement and layout
-    (`engine.reloaded`), as one on the server's devices is cast into them in one program."""
-    from jax.experimental.layout import Format, Layout
-
-    from dew.inference.engine import checked, reloaded
-
-    first, second = (jax.sharding.make_single_device_sharding(device) for device in jax.devices()[:2])
-    served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), first),
-              "bias": jax.device_put(jnp.zeros((8,), jnp.float32), first)}
-    trained = {"kernel": jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8) / 3, second),
-               "bias": jax.device_put(jnp.ones((8,), jnp.float32), second)}
-    formats = {"kernel": Format(Layout((0, 1)), first), "bias": None}
-    owned = reloaded(checked(trained, served), served, formats=formats)
-    kernel = owned["kernel"]
-    assert kernel.sharding == first and kernel.dtype == jnp.bfloat16
-    assert kernel.format.layout.major_to_minor == (0, 1)
-    np.testing.assert_array_equal(kernel, trained["kernel"].astype(jnp.bfloat16))
-    assert owned["bias"].sharding == first
-    np.testing.assert_array_equal(owned["bias"], trained["bias"])

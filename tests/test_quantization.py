@@ -89,77 +89,52 @@ def test_quantized_and_plain_calls_of_one_shape_keep_their_own_products_in_one_p
     assert not np.array_equal(np.asarray(quantized.apply(variables, then)), plain(then))
 
 
-def test_a_bf16_convolution_under_weight_only_quantization_trains_as_qwix_does():
-    """Weight-only quantized training keeps convolutions in float
-    (`Quantization.weight_only`), so a bf16 convolution computes in bf16
-    what Qwix's own quantized training with the same weight-only rule
-    computes: value and gradients bitwise equal, compiled, on CPU and on the
-    RTX 4080. Only a convolution with quantized activations quantizes from
-    float32."""
+class _Fused(nn.Module):
+    """The hybrid DiT's spatial fusion: depthwise convolutions, dilated 1 to 3."""
+
+    @nn.compact
+    def __call__(self, x):
+        from dew.nn.ssm import SpatialFusionConv
+
+        return SpatialFusionConv(64, name="spatial_fusion")(x)
+
+
+UNFUSED = "^(?!.*spatial_fusion).*"
+
+
+@pytest.mark.parametrize(("kind", "trained"), [("bf16", False), ("fused", False), ("fused", True)])
+def test_a_convolution_no_rule_quantizes_computes_as_unwrapped_and_as_qwix_does(kind, trained):
+    """A convolution Dew's quantized training leaves in float, a bf16 one under a weight-only rule
+    (`Quantization.weight_only`) or one out of its patterns, at the kernels training starts from (a fusion's
+    zeros) and at trained ones, computes what the unwrapped model does and what Qwix's own quantized
+    training does by the same rule: value and gradients bitwise, compiled; and serves so."""
     qwix = pytest.importorskip("qwix")
     from dew.nn.conv import Conv
 
-    conv = Conv(features=128, kernel_size=(2, 2), strides=(2, 2), padding="VALID", use_bias=False,
-                dtype=jnp.bfloat16)
-    x = jax.random.normal(jax.random.key(0), (8, 16, 16, 4), jnp.bfloat16)
-    drawn = initialized(conv, x, key=1)
-    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn)
-    cotangent = jax.random.normal(jax.random.key(2), (8, 8, 8, 128), jnp.bfloat16)
-    reference = quantize_with(conv, qwix.QtProvider([qwix.QtRule(
-        module_path=".*", weight_qtype=jnp.int8, op_names=("dot_general", "einsum", "dot"))]))
-
-    def value_and_gradients(module):
-        return with_gradients(jax.jit(module.apply))(variables, x, cotangent)
-
-    got = value_and_gradients(Quantization(weight_only=True).apply(conv))
-    assert got[0].dtype == jnp.bfloat16
-    jax.tree.map(np.testing.assert_array_equal, got, value_and_gradients(reference))
-    jax.tree.map(np.testing.assert_array_equal, got, value_and_gradients(conv))
-
-
-@pytest.mark.parametrize("kernels", ["initialized", "trained"])
-def test_a_convolution_no_rule_quantizes_computes_as_unwrapped_and_as_qwix_does(kernels):
-    """The hybrid DiT's spatial fusion (depthwise, dilations 1 to 3), left out
-    of the patterns, computes under Dew's quantized training as the
-    unwrapped model does and as Qwix's own quantized training does, and
-    serves as the unwrapped model does: value and gradients bitwise equal,
-    compiled, at the zero-initialized kernels training starts from and at
-    trained ones. Dew's Conv computes a dilated depthwise convolution as
-    shifted products on CUDA, and before, Dew's provider sent an excluded one
-    through lax, so the kernels' first gradients differed and quantized
-    training of the hybrid DiT parted from Qwix's own after its first update
-    (the RTX 4080; on CPU the input's gradient differed by 4.8e-07)."""
-    qwix = pytest.importorskip("qwix")
-    from flax import linen as nn
-
-    from dew.nn.ssm import SpatialFusionConv
-
-    class Block(nn.Module):
-        @nn.compact
-        def __call__(self, x):
-            return SpatialFusionConv(64, name="spatial_fusion")(x)
-
-    block = Block()
-    x = jax.random.normal(jax.random.key(0), (2, 8, 8, 64))
-    variables = initialized(block, x, key=1)
-    if kernels == "trained":
-        variables = jax.tree.map(
-            lambda leaf: 0.1 * jax.random.normal(jax.random.key(2), leaf.shape), variables
-        )
-    cotangent = jax.random.normal(jax.random.key(3), x.shape)
-    pattern = "^(?!.*spatial_fusion).*"
-    spec = Quantization(patterns=(pattern,))
-    direct = quantize_with(block, qwix.QtProvider(
-        [qwix.QtRule(module_path=pattern, weight_qtype=jnp.int8, act_qtype=jnp.int8)]))
-
-    def value_and_gradients(module, variables):
-        return with_gradients(jax.jit(module.apply))(variables, x, cotangent)
-
-    plain = value_and_gradients(block, variables)
-    jax.tree.map(np.testing.assert_array_equal, value_and_gradients(spec.apply(block), variables), plain)
-    jax.tree.map(np.testing.assert_array_equal, value_and_gradients(direct, variables), plain)
-    served, served_variables = quantize_for_serving(block, variables, spec, x)
-    np.testing.assert_array_equal(jax.jit(served.apply)(served_variables, x), plain[0])
+    if kind == "bf16":
+        model = Conv(features=128, kernel_size=(2, 2), strides=(2, 2), padding="VALID", use_bias=False,
+                     dtype=jnp.bfloat16)
+        x = jax.random.normal(jax.random.key(0), (8, 16, 16, 4), jnp.bfloat16)
+        spec, rule = Quantization(weight_only=True), {"module_path": ".*",
+                                                      "op_names": ("dot_general", "einsum", "dot")}
+    else:
+        model, x = _Fused(), jax.random.normal(jax.random.key(0), (2, 8, 8, 64))
+        spec, rule = Quantization(patterns=(UNFUSED,)), {"module_path": UNFUSED, "act_qtype": jnp.int8}
+    variables = jax.tree.map(lambda leaf: leaf.astype(x.dtype), initialized(model, x, key=1))
+    if trained:
+        variables = jax.tree.map(lambda leaf: 0.1 * jax.random.normal(jax.random.key(2), leaf.shape),
+                                 variables)
+    out = jax.eval_shape(model.apply, variables, x)
+    cotangent = jax.random.normal(jax.random.key(3), out.shape, out.dtype)
+    direct = quantize_with(model, qwix.QtProvider([qwix.QtRule(weight_qtype=jnp.int8, **rule)]))
+    plain, *others = (with_gradients(jax.jit(module.apply))(variables, x, cotangent)
+                      for module in (model, spec.apply(model), direct))
+    assert plain[0].dtype == x.dtype
+    for found in others:
+        jax.tree.map(np.testing.assert_array_equal, found, plain)
+    if kind == "fused":
+        served, served_variables = quantize_for_serving(model, variables, spec, x)
+        np.testing.assert_array_equal(jax.jit(served.apply)(served_variables, x), plain[0])
 
 
 def test_a_recorded_kernel_no_rule_matches_multiplies_by_its_own_recipe():
@@ -212,15 +187,16 @@ def assert_quantized_alike(forward, reference, truth_fn, label: str) -> None:
     {}, {"qk_norm": False}, {"emb_features": 16, "num_heads": 2, "num_kv_heads": 2, "qk_norm": False}],
     ids=["qk-normed", "plain-heads", "two-heads"])
 def test_a_served_int8_decoder_computes_scanned_what_it_computes_unrolled(overrides):
-    """A served int8 decoder (`quantize_for_serving`) whose layers run under the layer scan computes what it
-    computes unrolled and what its quantized training computes, on par from float64 (check 1: two
-    programs each): its scales read as the unrolled stack reads them (`held_scales`). Where the scan's
-    sliced scale fused with the projection's RoPE, the served forward rounded RoPE's rotation twice where the
-    others round once, by up to 3e-3 with one quantized projection (row 12078)."""
+    """A served int8 decoder (`quantize_for_serving`) holds int8 kernels with their scales, and under the
+    layer scan computes what it computes unrolled and what its quantized training computes, away from fp32,
+    on par from float64 (check 1: two programs each): its scales read as the unrolled stack reads them
+    (`held_scales`, row 12078)."""
     pytest.importorskip("qwix")
     spec = Quantization(patterns=(".*_proj",))
     model, qmodel, variables, ids = quantized_forward(spec, **overrides)
     served, served_variables = quantize_for_serving(model, variables, spec, ids)
+    assert jnp.dtype(jnp.int8) in {leaf.dtype for leaf in jax.tree.leaves(served_variables["params"])}
+    assert not np.array_equal(compiled_apply(served, served_variables, ids), model.apply(variables, ids))
     named = ", ".join(f"{key}={value}" for key, value in overrides.items()) or "qk-normed"
     # The truth is its quantized training's float64 twin: the served products scale in float32 by design
     # (`_scaled_in_float32`), which a float64 twin of the served decoder would keep.
@@ -257,31 +233,12 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
                            "Qwix's own PTQ decoder scanned and unrolled")
 
 
-def test_serving_stores_int8_kernels_and_computes_what_training_quantized():
-    """Served weights are int8 values with their scales, and the served
-    projections reproduce the quantized-training forward they were trained
-    under, on par from float64 (check 1: two programs), away from fp32
-    (unquantized products would leave it bitwise). Observed on CPU: 1.2e-01 from fp32 on logits of order 3.
-    (Qwix's serving and training providers quantize attention's matmuls of
-    two activations differently: with those quantized too, the two forwards
-    differ by 3e-02.)"""
-    pytest.importorskip("qwix")
-    spec = Quantization(patterns=(".*_proj",))
-    model, qmodel, variables, ids = quantized_forward(spec)
-    served, served_variables = quantize_for_serving(model, variables, spec, ids)
-    dtypes = {leaf.dtype for leaf in jax.tree.leaves(served_variables["params"])}
-    assert jnp.dtype(jnp.int8) in dtypes
-    assert_quantized_alike(applied("scanned", served, served_variables),
-                           applied("scanned", qmodel, variables),
-                           applied("scanned", float64_twin(qmodel), widened(variables)),
-                           "serving's int8 decoder and its quantized training")
-    assert not np.array_equal(compiled_apply(served, served_variables, ids), model.apply(variables, ids))
-
-
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("weight_only", [False, True])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):
-    """Compare the task with Qwix bitwise and report greedy agreement with the bf16 policy."""
+    """A task quantized for serving gives Qwix's own logits and greedy draws bit for bit, its kernels stored
+    in the rule's dtype and the task it came from left as it was; over host weights it keeps host storage,
+    a quantized kernel's buffers included, and places once the weights its generations read."""
     from dew.inference import TextGeneration
     from dew.sampling import Sampling
 
@@ -303,38 +260,12 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     actual = served(prompt, key=7).host()
     expected = TextGeneration(reference, expected_variables, sampling=task.sampling,
                               max_new_tokens=task.max_new_tokens)(prompt, key=7).host()
-    for found, wanted in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        np.testing.assert_array_equal(found, wanted)
-    bf16 = TextGeneration(model.clone(dtype=jnp.bfloat16), variables,
-                           sampling=task.sampling, max_new_tokens=task.max_new_tokens)(prompt, key=7).host()
-    matches = actual.tokens[:, -4:] == bf16.tokens[:, -4:]
-    print(f"{jax.default_backend()} {dtype} weight_only={weight_only}: Qwix logit error=0; "
-          f"bf16 greedy token agreement={int(matches.sum())}/{matches.size}; "
-          f"whole continuations={int(matches.all(axis=1).sum())}/{matches.shape[0]}")
-
-
-def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
-    """Host kernels retain host storage and match Qwix on the active backend."""
-    from dew.inference import TextGeneration
-    from dew.sampling import Sampling
-
-    pytest.importorskip("qwix")
-    model = tiny()
-    prompt = jnp.asarray(token_batch()["text"][:, :4])
-    resident = initialized(model, prompt)
-    host = jax.device_get(resident)
-    spec = Quantization(weight_only=True, patterns=(".*_proj",))
-    task = TextGeneration(model, host, sampling=Sampling(temperature=0))
-    served = task.quantized(spec)
-    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(served.variables))
-    # The weights its generations read are placed once, a quantized kernel's buffers included.
-    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(served.placed))
-    reference, reference_variables = _direct_ptq(model, resident, jnp.int8, weight_only=True)
-    expected = TextGeneration(reference, jax.device_get(reference_variables), sampling=task.sampling)
-    np.testing.assert_array_equal(jax.jit(served.model.apply)(served.variables, prompt),
-                                  jax.jit(expected.model.apply)(expected.variables, prompt))
-    np.testing.assert_array_equal(served(prompt, 3, key=7).host().tokens,
-                                  expected(prompt, 3, key=7).host().tokens)
+    hosted = task.bind(jax.device_get(variables)).quantized(spec)
+    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(hosted.variables))
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(hosted.placed))
+    for drawn in (actual, hosted(prompt, key=7).host()):
+        for found, wanted in zip(jax.tree.leaves(drawn), jax.tree.leaves(expected), strict=True):
+            np.testing.assert_array_equal(found, wanted)
 
 
 PACKED_SEEDS = 256

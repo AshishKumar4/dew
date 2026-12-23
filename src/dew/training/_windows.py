@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import collections
-import dataclasses
 from typing import TYPE_CHECKING
 
 import jax
@@ -35,9 +34,9 @@ _WINDOWS: collections.OrderedDict = collections.OrderedDict()
 
 
 def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch, *, window: int,
-                        split: int, objective: Objective[L, E], sampled: bool, replayed: bool) -> TrainState:
-    """Pool the loss's statistics and its prepared records on one replica. No device buffers are built. Its
-    start where a save inside the window writes it (`replayed`, `dew.state.replays_window`), else none."""
+                        split: int, objective: Objective[L, E], sampled: bool) -> TrainState:
+    """Pool the loss's statistics and its prepared records on one replica, with the state's fields as the
+    window's first attempt finds them (`Accumulation.started`). No device buffers are built."""
     if window == 1:
         return state.with_window(None) if state.window is not None else state
     stats, aux = shapes
@@ -78,25 +77,17 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
             amax=largest_recorded(jax.tree.map(zeros, aux.amax)),
             batches=None, variables=None, attempts=None if shared else jnp.zeros((window - 1,), jnp.int32),
             tokens=jnp.zeros((2,), jnp.uint32) if TOKENS in batch else None,
-            batch_statistics=pooled, fill=jnp.zeros((), jnp.int32),
+            batch_statistics=pooled, fill=jnp.zeros((), jnp.int32), spanned=jnp.zeros((), jnp.int32),
             statistics_stamp=None if pooled is None else jnp.full((2,), -1, jnp.int32))
 
     # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
     stats_window = jax.eval_shape(statistics)
-    # The state as the window's first microbatch finds it, which a save inside the window writes.
-    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype),
-                           started_fields(state, aux.variables)) if replayed else None
+    # The state as the window's first attempt finds it, which a run ending inside the window saves.
+    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state, aux.variables))
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
         replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)
-    if not kept_window(state.accumulation, pending, read=False):
-        return state.with_window(pending)
-    held = state.accumulation
-    assert held is not None
-    # A window a checkpoint held, laid out as the step's but holding no start, read with the step's
-    # (`dew.training.compiler.unknown_start` makes it); as it is where the step's holds none either.
-    return state if held.started is not None or started is None else state.with_window(
-        dataclasses.replace(held, started=started))
+    return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
 
 
 def allocated_window(pending: Accumulation, placement: Placement[Accumulation | None],

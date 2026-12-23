@@ -35,7 +35,7 @@ from dew.objectives.base import Aux, Objective, Ratio, Shown, Step, own_objectiv
 from dew.rl.distributions import normal_entropy, normal_log_density, tanh_log_jacobian
 from dew.rl.env import Carry, Env, Memory, Observation, Params, Transition, Tree, env_rollout, view
 from dew.rl.evaluation import episodes
-from dew.rl.simulator import Simulator, branched, rollout_start, simulator_rollout
+from dew.rl.simulator import Simulator, branched, rewinder_of, rollout_start, simulator_rollout
 from dew.rl.surrogate import clipped_surrogate_terms
 
 if TYPE_CHECKING:
@@ -342,6 +342,8 @@ class ControlRollout:
     _order: np.ndarray | None = field(default=None, init=False, repr=False)
     _ended: float = field(default=float("nan"), init=False, repr=False)
     _served: int | None = field(default=None, init=False, repr=False)
+    _collections: int = field(default=0, init=False, repr=False)
+    """The collections the rollout has made, each a start or a stepping of its environments (`rewinder`)."""
     """The minibatches of the collection served; None before a call that set it: a run's first, or the
     first of a run resumed from a checkpoint written before the rollout counted them, which reads it off
     the updates as that run did."""
@@ -359,15 +361,43 @@ class ControlRollout:
         """A cooldown branch's calls (`Rollout`'s `branch`), after which the rollout stands as the run left
         it: its environments mid episode, the collection it serves and their order. Nothing it carries is
         donated, so what the run left is kept as it is; a begun `Simulator` keeps its own environments
-        (`dew.rl.simulator.branched`)."""
-        env = self.env
-        kept = (self._carry, self._returns, self._collected, self._order, self._ended, self._served)
+        (`dew.rl.simulator.branched`, which refuses one that cannot be put back)."""
+        env, rewind = self.env, self._kept()
         try:
             with (branched(env) if isinstance(env, Simulator) and self._carry is not None
                   else contextlib.nullcontext()):
                 yield
         finally:
+            rewind()
+
+    def rewinder(self) -> Callable[[], None]:
+        """A call putting the rollout back where it stands now (`dew.training.rollout.Rewinding`): its
+        environments mid episode, the collection it serves, their order, its mean ended return and how many it
+        served, none of which a later call donates or changes in place; a begun `Simulator`'s environments
+        with them (`dew.rl.simulator.Rewindable`), so each observation it carries meets the simulator's state
+        it came from, and over one that cannot be put back, its episodes started afresh with the carry's; a
+        simulator no collection stepped since is left as it stands."""
+        kept, env, collections = self._kept(), self.env, self._collections
+        begun = isinstance(env, Simulator) and self._carry is not None
+        simulated = rewinder_of(env) if isinstance(env, Simulator) and begun else None
+
+        def rewound() -> None:
+            # The simulator stands where the carry does unless a collection since stepped it.
+            stepped = begun and self._collections != collections
+            kept()
+            if stepped and simulated is not None:
+                simulated()
+            elif stepped:
+                self._carry, self._returns = None, None
+        return rewound
+
+    def _kept(self) -> Callable[[], None]:
+        """A call putting what the rollout carries back as it stands now (`rewinder`'s, a branch's)."""
+        kept = self._carry, self._returns, self._collected, self._order, self._ended, self._served
+
+        def rewound() -> None:
             self._carry, self._returns, self._collected, self._order, self._ended, self._served = kept
+        return rewound
 
     def saved(self) -> Saved | None:
         """What the rollout carries between calls, for the run's checkpoint (`Rollout`'s `saved`): every
@@ -482,8 +512,10 @@ class ControlRollout:
         carry, returns = self._carry, self._returns
         if carry is None or returns is None:
             carry, returns = self._started(key)
+            self._collections += 1
         collected, order = self._collected, self._order
         if served >= passes or collected is None or order is None:
+            self._collections += 1
             carry, returns, dev_collected, dev_ended, dev_order = self._collect(
                 state.variables, carry, returns, key)
             collected, ended_val, order = jax.device_get((dev_collected, dev_ended, dev_order))

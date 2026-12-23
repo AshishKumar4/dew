@@ -55,6 +55,11 @@ on:
         required: false
         default: ""
         type: string
+      runners:
+        description: JSON array of the numbers of the runners that take the shards (mode=shards needs it)
+        required: false
+        default: "[]"
+        type: string
 
 run-name: "train-gha ${{ inputs.mode || 'warm-cache' }} ${{ inputs.nonce || github.sha }}"
 
@@ -287,11 +292,12 @@ jobs:
 
           # Each collection on its own Python and fixtures; the other slow gates grouped, so the lint's jobs stay
           # few beside the test shards under GitHub's cap on concurrent jobs (each job pays minutes of setup
-          # before its gates): tools/ type checks in two shards, pyright with duplicate-structure, the rest fast.
+          # before its gates): tools/ type checks in three shards, pyright with duplicate-structure, the tests'
+          # types with the copied text, the rest fast, which slop makes 4 of its 5 minutes.
           tool_types = [gate for gate in requested if re.fullmatch(r"tool-types-[0-9]+", gate)]
           grouped = {"collect-3.12": "collect-3.12", "collect-3.14": "collect-3.14", "pyright": "pyright",
-                     "duplicate-structure": "pyright",
-                     **{gate: f"tool-types-{'ab'[2 * index // len(tool_types)]}"
+                     "duplicate-structure": "pyright", "test-types": "copies", "duplicate-text": "copies",
+                     **{gate: f"tool-types-{'abc'[3 * index // len(tool_types)]}"
                         for index, gate in enumerate(tool_types)}}
           held = {}
           fast = []
@@ -613,74 +619,24 @@ jobs:
           sys.exit(0 if receipt["conclusion"] == "success" else 1)
           PY
 
-  shards-plan:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    outputs:
-      shard_ids: ${{ steps.plan.outputs.shard_ids }}
-      expected: ${{ steps.plan.outputs.expected }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 1
-          persist-credentials: false
-      - id: plan
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          actual=$(git rev-parse HEAD)
-          if [ "$actual" != "$INPUT_SHA" ]; then
-            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
-            exit 1
-          fi
-          python3 - <<'PY'
-          import base64, gzip, json, os
-          from pathlib import Path
-
-          raw = os.environ.get("INPUT_SHARDS_JSON", "").strip()
-          if not raw:
-            raise SystemExit("shards_json input is required for mode=shards")
-          payload = json.loads(gzip.decompress(base64.b64decode(raw.encode("ascii"))).decode())
-          shards = payload.get("shards")
-          if payload.get("v") != 1 or not isinstance(shards, list) or not shards:
-            raise SystemExit("invalid shards_json payload")
-          shard_ids = []
-          expected = []
-          for shard in shards:
-            sid = int(shard["id"])
-            tasks = shard.get("tasks") or []
-            if not tasks:
-              raise SystemExit(f"empty shard {sid}")
-            shard_ids.append(sid)
-            for t in tasks:
-              expected.append(int(t["idx"]))
-          expected = sorted(expected)
-          if len(expected) != len(set(expected)):
-            raise SystemExit("duplicate task indices in shards_json")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
-            fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
-            fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
-          PY
-
   shards-run:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
-    needs: shards-plan
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
     env:
-      # The tasks a shard runs at once, one a runner core (ubuntu-latest: 4); the land queue packs each shard to it.
+      # The tasks a runner runs at once, one a core (ubuntu-latest: 4); the land queue packs each bundle to it.
       DEW_SHARD_WORKERS: "4"
+      INPUT_SHA: ${{ inputs.sha }}
+      INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
     strategy:
       fail-fast: false
-      # As many shards at once as the land queue packs (it reads this bound), so none waits for a runner.
+      # The most runners the land queue asks for (it reads this bound).
       max-parallel: 32
       matrix:
-        shard_id: ${{ fromJson(needs.shards-plan.outputs.shard_ids) }}
+        runner: ${{ fromJson(inputs.runners) }}
     steps:
       - *free-disk
       - uses: actions/checkout@v4
@@ -712,6 +668,7 @@ jobs:
           path: .gha-workflow-tools
           fetch-depth: 1
           sparse-checkout: |
+            .github/actions/bundle
             tools/armada/shard_task.py
             tools/armada/compiled.py
           sparse-checkout-cone-mode: false
@@ -724,27 +681,16 @@ jobs:
           rm -rf "$wtools"
           mkdir -p "$wtools"
           cp .gha-workflow-tools/tools/armada/{shard_task,compiled}.py "$wtools/"
-          rm -rf .gha-workflow-tools
       - uses: astral-sh/setup-uv@v6
         with: *uv
       - id: pythons
-        name: Choose the shard's Pythons
-        env:
-          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
-          SHARD_ID: ${{ matrix.shard_id }}
+        name: Choose the bundles' Pythons
         shell: bash
+        env:
+          INPUT_RUNNERS: ${{ inputs.runners }}
         run: |
-          set -euo pipefail
-          needed=$(python3 - <<'PY'
-          import base64, gzip, json, os
-          payload = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"].encode("ascii"))).decode())
-          sid = int(os.environ["SHARD_ID"])
-          shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
-          pys = sorted({str(t["python"]) for t in shard["tasks"]})
-          print(" ".join(pys))
-          PY
-          )
-          echo "list=$needed" >> "$GITHUB_OUTPUT"
+          list=$(python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" pythons)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
       - id: restore-venv-312
         if: contains(steps.pythons.outputs.list, '3.12')
         uses: actions/cache/restore@v4
@@ -786,161 +732,37 @@ jobs:
       - name: Lay the kept programs where the shard's tests read them
         shell: bash
         run: |
-          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/held.json"; then
+          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/laid.json"; then
             rm -rf ~/.cache/dew/xla
-            echo '[]' > "$RUNNER_TEMP/held.json"
+            echo '[]' > "$RUNNER_TEMP/laid.json"
             echo "::warning::the programs kept for this CPU class could not be laid: the shard compiles its own"
           fi
-      - name: Run shard CPU tasks
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
-          SHARD_ID: ${{ matrix.shard_id }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          python3 - <<'PY'
-          import base64, gzip, json, os, sys
-          from pathlib import Path
-
-          base_repo = Path.cwd().resolve()
-          input_sha = os.environ["INPUT_SHA"]
-          runner_tmp = Path(os.environ["RUNNER_TEMP"])
-          wtools = runner_tmp / "workflow-tools"
-          sys.path.insert(0, str(base_repo / "tools" / "armada"))
-          if (wtools / "shard_task.py").is_file():
-            sys.path.insert(0, str(wtools))
-          import shard_task
-          try:
-            import host as armada_host
-            cpu_class = armada_host.cpu_class() or "gha-ubuntu-latest"
-          except Exception:
-            cpu_class = "gha-ubuntu-latest"
-
-          payload = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"].encode("ascii"))).decode())
-          sid = int(os.environ["SHARD_ID"])
-          mainline = str(payload.get("mainline") or "")
-          shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
-
-          shard_task.run_shard(
-            base_repo=base_repo,
-            input_sha=input_sha,
-            shard_id=sid,
-            tasks=shard["tasks"],
-            mainline=mainline,
-            runner_tmp=runner_tmp,
-            workers=int(os.environ["DEW_SHARD_WORKERS"]),
-            cpu_class=cpu_class,
-            base_env=os.environ,
-          )
-          PY
-      # Before its verdicts, which may end the run (row 19713), in the seconds this takes: a shard that cannot
-      # leave its programs costs the next train their compiling again, never this one its tests.
-      - name: Pack the programs the shard added
-        id: pack
-        continue-on-error: true
-        timeout-minutes: 1
-        shell: bash
-        run: |
-          .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla "$RUNNER_TEMP/held.json" "$RUNNER_TEMP/compiled.tar" "$RUNNER_TEMP/shard-out"
-      - uses: actions/upload-artifact@v4
-        if: steps.pack.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
+      # As many bundles as end by the train's time, one a step: past the last a step takes none.
+      - &bundle
+        uses: ./.gha-workflow-tools/.github/actions/bundle
         with:
-          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.shard_id }}
-          path: ${{ runner.temp }}/compiled.tar
+          nonce: ${{ inputs.nonce }}
+          runner: ${{ matrix.runner }}
+          class: ${{ steps.runner-class.outputs.class }}
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      - *bundle
+      # The programs of the bundles that ended green, an archive each, which gha-compiled.yml fetches as the commit
+      # lands. In the minutes this takes at most, and after every verdict: what cannot leave costs the next train its
+      # compiling again.
+      - if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/programs/*.tar
           if-no-files-found: ignore
           compression-level: 1
           retention-days: 1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: test-shard-${{ inputs.nonce }}-${{ matrix.shard_id }}
-          path: ${{ runner.temp }}/shard-out/*
-          retention-days: 3
-          if-no-files-found: ignore
-
-  shards-finalize:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards' && always()
-    needs: [shards-plan, shards-run]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - id: download-shards
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: test-shard-${{ inputs.nonce }}-*
-          path: ${{ runner.temp }}/shards
-          merge-multiple: true
-      - name: Assemble shards receipt
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_BASE: ${{ inputs.base }}
-          INPUT_NONCE: ${{ inputs.nonce }}
-          EXPECTED_JSON: ${{ needs.shards-plan.outputs.expected }}
-          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, shutil
-          from pathlib import Path
-
-          expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
-          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
-          shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
-          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
-          out_dir.mkdir(parents=True, exist_ok=True)
-          tasks = {}
-          if download_outcome == "success" and shards_dir.is_dir():
-            for path in sorted(shards_dir.glob("*.json")):
-              tasks.update(json.loads(path.read_text()))
-            # Publish bounded per-shard artifact bundles unchanged; the receipt reader verifies
-            # member paths, checksums, and aggregate limits once at the grading boundary.
-            for bundle in sorted(shards_dir.glob("shard-*-artifacts.tar.gz")):
-              if bundle.is_file() and not bundle.is_symlink():
-                shutil.copy2(bundle, out_dir / bundle.name)
-
-          missing = [i for i in expected if str(i) not in tasks or tasks[str(i)].get("lost")]
-          failed = [i for i in expected if str(i) in tasks and not tasks[str(i)].get("lost") and tasks[str(i)].get("exit") != 0]
-          if download_outcome != "success" or not expected or missing:
-            conclusion = "infra"
-          elif failed:
-            conclusion = "failure"
-          else:
-            conclusion = "success"
-
-          receipt = {
-            "sha": os.environ["INPUT_SHA"],
-            "base": os.environ["INPUT_BASE"],
-            "nonce": os.environ["INPUT_NONCE"],
-            "gate": "shards",
-            "expected_indices": expected,
-            "missing_indices": missing,
-            "tasks": tasks,
-            "conclusion": conclusion,
-          }
-          (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
-          print(
-            f"shards-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
-            f"missing={missing} failed={failed}"
-          )
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gha-receipt-${{ inputs.nonce }}
-          path: ${{ runner.temp }}/receipt
-          retention-days: 3
-      - name: Set workflow conclusion
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, sys
-          from pathlib import Path
-          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "receipt" / "receipt.json").read_text())
-          sys.exit(0 if receipt["conclusion"] == "success" else 1)
-          PY

@@ -31,7 +31,13 @@ from jax._src.interpreters import partial_eval, pxla
 from jax._src.layout import AutoLayoutSingleton
 from jax._src.named_sharding import UnspecifiedValue
 from jax.experimental.layout import Format, Layout
-from jax.sharding import AbstractMesh, NamedSharding, Sharding
+from jax.sharding import (
+    AbstractMesh,
+    NamedSharding,
+    Sharding,
+    is_single_device_sharding,
+    make_single_device_sharding,
+)
 
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag, xla_flag
@@ -46,7 +52,9 @@ from dew.telemetry.compiles import Span, measured, spanning
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
+    from jaxlib._jax import Device
 
+    from dew.nn.kernels.restarts import Restart
     from dew.nn.kernels.templates.refusals import ReadingRefused
 
 
@@ -471,7 +479,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
-    attempt: Future = Future()
+    attempt: Future = compiling.Behind()
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -488,8 +496,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         try:
             with enter():
                 def _run():
-                    with _facts.detached():
-                        return compiling.attempted(lowered, None, background=True)
+                    with _facts.detached(), compiling.behind(attempt):
+                        return compiling.attempted(lowered, None)
 
                 attempt.set_result(context.run(_run))
         except BaseException as error:
@@ -538,7 +546,7 @@ _COLLECTED: contextvars.ContextVar[_Collection | None] = _cache.untraced(
     contextvars.ContextVar("dew_collected_programs", default=None))
 
 
-def shapes_of(tree, *, inferred: Sharding | None = None):
+def shapes_of(tree):
     """`tree`'s arrays or shapes as their shapes, dtypes, shardings and weak types, as a call over arrays of
     those shardings lowers (`collecting`): an uncommitted array as an unplaced shape, which jit places as it
     places the array (JAX's `pjit` lowers an uncommitted array's sharding as unspecified); a committed
@@ -547,8 +555,7 @@ def shapes_of(tree, *, inferred: Sharding | None = None):
     refuses the array, JAX's `check_array_xla_sharding_layout_match`), the default left unstated as an
     array's own."""
     def placed(leaf, layout):
-        sharding = inferred if leaf.sharding is None else leaf.sharding
-        return sharding if layout is None else Format(layout, sharding)
+        return leaf.sharding if layout is None else Format(layout, leaf.sharding)
 
     def shaped(leaf):
         if isinstance(leaf, jax_core.AbstractToken):
@@ -569,17 +576,10 @@ def shapes_of(tree, *, inferred: Sharding | None = None):
     return jax.tree.map(shaped, tree)
 
 
-def _single_device(inputs) -> Sharding | None:
-    """A call over committed single-device inputs commits its inferred results to that same device.
-    The trace and lowering can omit this placement, which a later program reading the results needs."""
-    placed = {leaf.sharding for leaf in jax.tree.leaves(inputs)
-              if (isinstance(leaf, jax.Array) and leaf.committed)
-              or (isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is not None)}
-    if len(placed) == 1:
-        sharding, = placed
-        if not isinstance(sharding, NamedSharding) and sharding.num_devices == 1:
-            return sharding
-    return None
+def unlaid(shardings):
+    """A jit's `in_shardings` or `out_shardings` without the layouts its caller's compile chooses."""
+    return jax.tree.map(lambda each: each.sharding if isinstance(each, Format) else each, shardings,
+                        is_leaf=lambda each: each is None or isinstance(each, Format))
 
 
 def _stated_layout(layout, sharding, shape, dtype):
@@ -601,6 +601,12 @@ def collecting() -> Iterator[_Collection]:
     collected = _Collection()
     with _records.scoped(_COLLECTED, collected):
         yield collected
+
+
+def collected() -> bool:
+    """Whether a program called through Dew's compile point answers with its results' shapes, running nothing
+    (`collecting`): what a caller reading a program's results on the host reads none of then."""
+    return _COLLECTED.get() is not None
 
 
 _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.stages.Lowered]]] | None] = (
@@ -676,11 +682,16 @@ class _Lowering:
     relowered: Relowered = dataclasses.field(default_factory=list)
     kept_from: list[jax.stages.Lowered] = dataclasses.field(default_factory=list)
     """The lowering its compile kept (`compiling.compiled`'s `kept_from`)."""
+    restart: Restart | None = None
+    """Where the call is kept for the next process (`OuterProgram._restart`)."""
     ahead: Callable[[], jax.stages.Compiled] | None = None
 
 
 type _Batch = dict[tuple[int, Hashable], list[_Lowering]]
 type _Trace = tuple[jax.stages.Traced, tuple, Facts]
+
+type _Whole = tuple[jax.stages.Lowered, tuple, Facts, Restart | None]
+"""A call's lowering, the launches refused as it traced, the facts it read and where it is kept."""
 
 
 _TOGETHER: contextvars.ContextVar[_Batch | None] = _cache.untraced(
@@ -749,7 +760,7 @@ def _batched(publishing: Callable) -> Iterator[None]:
             held = [call for call in staged_calls() if call.ahead is None]
             executables = compiling.compiled_at_once([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
-                                                       call.relowered))
+                                                       call.relowered, call.restart))
                 for call in held], [call.kept_from for call in held], contexts=[call.enter for call in held])
             for call in staged_calls():
                 if call.ahead is not None:
@@ -760,15 +771,20 @@ def _batched(publishing: Callable) -> Iterator[None]:
         for call in staged_calls():
             call.program._released(call.key, call.pending, failure)
         raise
+    settled = []
     for call, executable in zip(held, executables, strict=True):
         with call.enter():
-            settled = _accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads)
-            call.program._settle(call.key, call.pending, executable, settled, call.args, call.kwargs)
-    # Heard once every compile is settled, so a listener that raises leaves no call waiting.
-    for call, executable in zip(held, executables, strict=True):
-        if call.ahead is None:
-            with call.enter():
-                _heard(call.program, call.kept_from[-1] if call.kept_from else call.lowered, executable)
+            settled.append(_accepted(call.kept_from, call.lowered, call.relowered, call.refused, call.reads))
+            call.program._settle(call.key, call.pending, executable, settled[-1], call.args, call.kwargs)
+    # Heard and kept once every compile is settled, so a listener that raises, or a cache that fails, leaves
+    # no call waiting.
+    for call, executable, accepted in zip(held, executables, settled, strict=True):
+        lowered = call.kept_from[-1] if call.kept_from else call.lowered
+        with call.enter():
+            if call.ahead is None:
+                _heard(call.program, lowered, executable)
+            if call.restart is not None:
+                call.restart.keep(lowered, accepted.refused, accepted.reads)
 
 
 def compiling_together() -> bool:
@@ -850,11 +866,12 @@ def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
     """Keep tokens as abstract tokens and exclude buffers written back to references.
     JAX's stage.out_info assumes that every result, including a token, has an array shape."""
     if isinstance(stage, jax.stages.Lowered):
-        args = stage._lowering.compile_args
+        args, device = stage._lowering.compile_args, _committed_to(stage)
         avals, mutation = args["global_out_avals"], args.get("mut")
         formats = (Format(None if isinstance(layout, AutoLayoutSingleton) else layout,
-                          None if isinstance(sharding, UnspecifiedValue) else sharding)
-                   for layout, sharding in zip(args["out_layouts"], args["out_shardings"], strict=True))
+                          _laid_on(device, aval) if isinstance(sharding, UnspecifiedValue) else sharding)
+                   for aval, layout, sharding in zip(avals, args["out_layouts"], args["out_shardings"],
+                                                     strict=True))
     else:
         executable = stage._executable
         if not isinstance(executable, pxla.MeshExecutable):
@@ -869,11 +886,42 @@ def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
     return stage.out_tree.unflatten(outputs)
 
 
+def _committed_to(lowered: jax.stages.Lowered) -> Device | None:
+    """The one device a program commits the results it places nowhere itself to, which its lowering leaves
+    unsaid and a later program staged over its results reads. JAX commits a program's results where an
+    argument is committed, and those of any that calls an exported one (`restarts`), as it lists the memory
+    each lies in (`pxla.jaxpr_transfer_mem_kinds`). None where it commits none, or a mesh places them."""
+    from dew.nn.kernels.templates import compiling
+
+    args, devices = lowered._lowering.compile_args, compiling.devices_of(lowered)
+    mesh, placed = args["context_mesh"], [*args["in_shardings"], *args["intermediate_shardings"]]
+    if (not args["committed"] or devices is None or len(devices) != 1 or (mesh is not None and not mesh.empty)
+            or not all(isinstance(each, UnspecifiedValue) or is_single_device_sharding(each)
+                       for each in placed)):
+        return None
+    return devices[0]
+
+
+def _laid_on(device: Device | None, returned: jax_core.AbstractValue) -> Sharding | None:
+    """Where `device` (`_committed_to`) holds what a program `returned`: in the memory its type names, else
+    the device's own."""
+    if device is None or not isinstance(returned, jax_core.ShapedArray):
+        return None
+    hosted = returned.memory_space is jax.memory.Space.Host
+    return make_single_device_sharding(device, memory_kind=jax_core.mem_space_to_kind(
+        returned.memory_space) if hosted else device.default_memory().kind)
+
+
 def compiled_output_shapes(step: jax.stages.Compiled):
     """Preserve layout and weak typing for consumers of a step, including after Ref discharge."""
     if not isinstance(step._executable, pxla.MeshExecutable):
         raise ValueError("an ahead step needs a JAX mesh executable to determine its result types")
     return shapes_of(_visible_outputs(step))
+
+
+def _lowered_for(restart: Restart | None, traced: jax.stages.Traced) -> jax.stages.Lowered:
+    """`traced` lowered: through the program the next process calls where the call is kept for it."""
+    return traced.lower() if restart is None else restart.lowered(traced)
 
 
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
@@ -915,14 +963,15 @@ class OuterProgram:
     compiled again, the launch's derivation taking the next config. Called as its jit is, it runs the
     executable `CACHED` latest compiled under what jit keys its own on (`key_of`: static arguments, the
     others' structure, shapes, dtypes and placements, the trace context); `lower` and `trace` are its
-    jit's. Called within another trace, it is its jit, which the enclosing program compiles as its own."""
+    jit's. Called within another trace, it is its jit, which the enclosing program compiles as its own.
+    One `restarted` a process runs as an earlier one traced it (`restarts`)."""
 
     CACHED: ClassVar[int] = 4096
     """The compiles a program keeps, in flight or settled, the least recently used let go first, so its cache
     is bounded as jit's is (row 3326)."""
 
-    def __init__(self, function: Callable, **arguments):
-        self.function, self.arguments = function, arguments
+    def __init__(self, function: Callable, *, restarted: bool = False, **arguments):
+        self.function, self.restarted, self.arguments = function, restarted, arguments
         # Its jits, each by the abstract key of the one call its trace was validated for (`abstract_of`: its
         # shapes, trace context and the refusals it read), the most recent `JITS_HELD` (`_held_jit`).
         self._jits: collections.OrderedDict[Hashable, jax.stages.Wrapped] = collections.OrderedDict()
@@ -962,6 +1011,15 @@ class OuterProgram:
     def _jitted(self) -> jax.stages.Wrapped:
         """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
         return jax.jit(_fresh(self.function), **self.arguments)
+
+    def jitted(self, function: Callable, *, exported: bool = False) -> jax.stages.Wrapped:
+        """The jit of `function`, which stands for this program's own as a process keeps it for the next
+        (`restarts.Restart`), by its name and under its arguments; of its export, those that say which
+        arguments are static and where it takes the others, the rest the jit's that calls it."""
+        arguments = self.arguments if not exported else {
+            name: unlaid(value) if name == "in_shardings" else value
+            for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
+        return jax.jit(functools.wraps(self.function)(function), **arguments)
 
     @contextlib.contextmanager
     def _captured_options(self):
@@ -1132,11 +1190,21 @@ class OuterProgram:
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         snapshot = refusals._snapshot()
         if (collected := _COLLECTED.get()) is not None:
+            from dew.nn.kernels.templates import compiling
+
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
             # facts hold (`_holding`), and its collection records it as the compile recorded it in the first.
-            kept = (_holding(self._kept.get(shapes, ()), snapshot)
-                    or self._kept_for(shapes, args, kwargs, snapshot))
+            try:
+                kept = (_holding(self._kept.get(shapes, ()), snapshot)
+                        or self._kept_for(shapes, args, kwargs, snapshot))
+            except compiling.Untuned as untuned:
+                if (deferred := compiling.deferred_picks()) is None:
+                    raise
+                # A choice no compile measured yet, which a compile reading the run's picks alone may not make
+                # (`compiling.picks_read`): the program compiles where it first runs, which measures it.
+                deferred.append(self.called)
+                return shapes_of(_visible_outputs(untuned.lowered))
             _facts.replay(kept.reads)
             collected.add(kept.digest, kept.executable)
             return shapes_of(_visible_outputs(kept.executable))
@@ -1145,9 +1213,7 @@ class OuterProgram:
             shapes = _Shapes(abstract)
             enter = _cache.carried()
             outputs, pending, joined = self._together(together, (shapes, snapshot), args, kwargs, enter)
-            inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
-                (dynamic, named))
-            values = shapes_of(outputs, inferred=inferred)
+            values = shapes_of(outputs)
             if (requested := _REQUESTED.get()) is not None:
                 context = contextvars.copy_context()
                 context.run(_TOGETHER.set, None)
@@ -1170,10 +1236,10 @@ class OuterProgram:
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, snapshot), args, kwargs, *dynamic, **named)
 
-    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Trace, args: tuple, kwargs: dict):
+    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Whole, args: tuple, kwargs: dict):
         """A foreign owner may have staged several variants in one slot. Use the one matching the
         joining trace, or compile that trace itself. A fresh trace could read different facts."""
-        _, refused, reads = joined
+        _, refused, reads, _ = joined
         if refused != refusals._snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
         captured = _facts.copied(reads)
@@ -1275,12 +1341,15 @@ class OuterProgram:
             return communicators.called(executable, call)
 
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
-        """Reserve a compile once. Existing callers share its future until release or invalidation."""
+        """Reserve a compile once. Existing callers share its future until release or invalidation, and one
+        that waits on it waits on the work behind the steps that owns it (`compiling.Behind`)."""
+        from dew.nn.kernels.templates import compiling
+
         while True:
             with self._compiling:
                 pending = self._compiles.get(key)
                 if pending is None:
-                    pending = self._compiles[key] = Future()
+                    pending = self._compiles[key] = compiling.reserved()
                     # One bound over every compile it keeps (`_bounded`): this one, the most recently used,
                     # is never the one it lets go.
                     self._bounded()
@@ -1312,32 +1381,34 @@ class OuterProgram:
             elif _current(kept.checked, snapshot):
                 return kept
 
-    def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered
-                       ) -> tuple[jax.stages.Lowered, tuple, Facts]:
+    def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered,
+                       restart: Restart | None = None) -> tuple[jax.stages.Lowered, tuple, Facts]:
         """The call's program lowered, its launches certified aside while it traces
         (`refusals.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
         (`refusals.refused_in`), each refused launch's derivation stepping past its config to certify the
         next: its own certifications' refusals or another caller's committed after its trace took the config
         (row 8603). A relowering launching a refused config again (a derivation reading no refusal, a pin's)
-        is its compile's to read (`report.settled`). Keep the refusal snapshot and facts of that program."""
+        is its compile's to read (`report.settled`). Keep the refusal snapshot and facts of that program.
+        Lowered for the next process too where it is kept (`restart`, `restarts.Restart.lowered`)."""
         traces: list[_Trace] = []
 
         def lowered() -> jax.stages.Lowered:
             traces.append(self._snapshot_trace(args, kwargs))
-            return traces[-1][0].lower()
+            return _lowered_for(restart, traces[-1][0])
 
-        retry = functools.partial(self._relowered, args, kwargs, relowered)
+        retry = functools.partial(self._relowered, args, kwargs, relowered, restart)
         program = refusals.lowered_aside(lowered, retry, lambda lowered: lowered)
         under, reads = next(((refused, reads) for _, relowering, refused, reads in relowered
                              if relowering is program), traces[-1][1:])
         return program, under, reads
 
-    def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered) -> jax.stages.Lowered:
+    def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered,
+                   restart: Restart | None = None) -> jax.stages.Lowered:
         """A call's program traced afresh past a spill's refused config (`compiling.compiled`'s `relower`), on
         the thread that keeps it, each relowering with its jit and the launches refused as it traced kept in
         `relowered`."""
         traced, refused, fresh, reads = self._stable_trace(args, kwargs, fresh=True)
-        relowering = traced.lower()
+        relowering = _lowered_for(restart, traced)
         relowered.append((fresh, relowering, refused, reads))
         return relowering
 
@@ -1366,18 +1437,25 @@ class OuterProgram:
                     if kept is not None and _current(kept.checked, key[1]):
                         _facts.replay(kept.reads)
                         return kept.outputs, pending, None
-                joined = self._snapshot_trace(args, kwargs)
-                return joined[0].out_info, pending, joined
+                traced, refused, reads = self._snapshot_trace(args, kwargs)
+                restart = self._restart(args, kwargs)
+                lowered = _lowered_for(restart, traced)
+                return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
         try:
-            traced, refused, reads = self._snapshot_trace(args, kwargs)
-            lowered = traced.lower()
+            restart = self._restart(args, kwargs)
+            if (held := None if restart is None else restart.found()) is not None:
+                lowered, refused, reads = held
+                _facts.replay(reads)
+            else:
+                traced, refused, reads = self._snapshot_trace(args, kwargs)
+                lowered = _lowered_for(restart, traced)
             outputs = _visible_outputs(lowered)
             ahead = taken(lowered, self.options)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
         variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
-                                  ahead=ahead))
+                                  restart=restart, ahead=ahead))
         return outputs, pending, None
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
@@ -1475,7 +1553,7 @@ class OuterProgram:
         return executable
 
     def _compiled_digested(
-        self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
+        self, args: tuple, kwargs: dict, joined: _Whole | None = None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
         pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
@@ -1492,7 +1570,7 @@ class OuterProgram:
         return executable, digest, settled
 
     def _compiled_spanned(
-        self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
+        self, span: Span, args: tuple, kwargs: dict, joined: _Whole | None, *,
         lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
         pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
@@ -1500,23 +1578,23 @@ class OuterProgram:
         from dew.nn.kernels.templates import compiling
 
         relowered: Relowered = []
+        restart: Restart | None = None
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
         # the same abstract inputs, lowers nothing again: the begun lowering is its.
         begun = _ATTEMPTING.get()
         if joined is not None:
-            traced, refused, reads = joined
-            lowered = traced.lower()
+            lowered, refused, reads, restart = joined
         elif lower_with is not None:
-            settled_lower: list[tuple[jax.stages.Lowered, tuple, Facts]] = []
+            settled_lower: list[_Whole] = []
 
             def lower_settled() -> jax.stages.Lowered:
                 relowered.clear()
-                built = self._lowered_aside(args, kwargs, relowered)
+                built = self._lowered_once(args, kwargs, relowered)
                 settled_lower.append(built)
                 return built[0]
 
             lowered = lower_with(lower_settled)
-            _, refused, reads = settled_lower[-1]
+            _, refused, reads, restart = settled_lower[-1]
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
               and _holds(begun.reads, refusals._snapshot())):
             lowered = begun.lowered
@@ -1524,7 +1602,7 @@ class OuterProgram:
             reads = begun.reads
             begun.taken.set()
         else:
-            lowered, refused, reads = self._lowered_aside(args, kwargs, relowered)
+            lowered, refused, reads, restart = self._lowered_once(args, kwargs, relowered)
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
         if (ahead := taken(lowered, self.options)) is not None:
             return ahead(), None, _accepted([], lowered, relowered, refused, reads)
@@ -1539,8 +1617,8 @@ class OuterProgram:
 
         def relower_fn() -> jax.stages.Lowered:
             if lower_with is None:
-                return self._relowered(args, kwargs, relowered)
-            return lower_with(lambda: self._relowered(args, kwargs, relowered))
+                return self._relowered(args, kwargs, relowered, restart)
+            return lower_with(lambda: self._relowered(args, kwargs, relowered, restart))
 
         executable = compiling.compiled(
             lowered, relower=relower_fn, first=first, kept_from=kept_from, pool_gather=pool_gather)
@@ -1548,6 +1626,8 @@ class OuterProgram:
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)
         lowered = kept_from[-1] if kept_from else lowered
+        if restart is not None:
+            restart.keep(lowered, settled.refused, settled.reads)
         # A program no file can hold (its trees hold a node no process names) is collected by no digest;
         # a call over arrays alike still runs it (`_Shapes`).
         digest = None
@@ -1557,11 +1637,48 @@ class OuterProgram:
         _heard(self, lowered, executable)
         return executable, digest, settled
 
+    def shapes(self, *args, **kwargs):
+        """The shapes a call returns, its function traced for them alone (`jax.eval_shape`), or as an earlier
+        process kept them (`restarts.Restart.shapes`), outside a trace, whose own values no key names."""
+        numbers, dynamic, named = self._arguments(args, kwargs)
+        # Its static arguments alone: JAX's caches keep what a traced function closes over.
+        count, fixed = len(args), {at: args[at] for at in numbers}
+        fixed_named = {name: value for name, value in kwargs.items() if name in self.names}
+
+        def called(dynamic: tuple, named: dict):
+            given = iter(dynamic)
+            positional = [fixed[at] if at in fixed else next(given) for at in range(count)]
+            return self.function(*positional, **fixed_named, **named)
+
+        evaluated = functools.partial(jax.eval_shape, called, dynamic, named)
+        restart = self._restart(args, kwargs) if jax_core.trace_state_clean() else None
+        return evaluated() if restart is None else restart.shapes(evaluated)
+
+    def _restart(self, args: tuple, kwargs: dict) -> Restart | None:
+        """Where a call of a `restarted` program is kept for the next process (`restarts.place`), whatever
+        block it is lowered in: the program says it alone, so each process compiles one module of a call. A
+        run that measures the launches its trace makes keeps none (`tuning_evidence.measuring`), which its
+        first process alone may do, and says so to the others (`restarts.Restart.found`)."""
+        from . import restarts, tuning_evidence
+
+        if not self.restarted:
+            return None
+        return restarts.place(self, args, kwargs, measured=tuning_evidence.captures())
+
+    def _lowered_once(self, args: tuple, kwargs: dict, relowered: Relowered) -> _Whole:
+        """The call's program lowered (`_lowered_aside`), or as an earlier process kept it, traced here no
+        more (`restarts.Restart.found`), with where it is kept."""
+        restart = self._restart(args, kwargs)
+        if restart is None or (held := restart.found()) is None:
+            return (*self._lowered_aside(args, kwargs, relowered, restart), restart)
+        _facts.replay(held[2])
+        return (*held, restart)
+
     def lower(self, *args, **kwargs) -> jax.stages.Lowered:
         """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
         aside while it traces, on the compile threads, and lowered afresh past a refused config (traced and
         lowered alone, each launch would be certified in turn on the tracing thread)."""
-        return self._lowered_aside(args, kwargs, [])[0]
+        return self._lowered_aside(args, kwargs, [], self._restart(args, kwargs))[0]
 
     def trace(self, *args, **kwargs) -> jax.stages.Traced:
         return self._snapshot_trace(args, kwargs)[0]
@@ -2041,23 +2158,29 @@ command buffer before it can replay (`dew.inference.serving_kernel.decode_progra
 
 
 def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | None = None,
-                    **arguments: Unpack[JitArguments]) -> OuterProgram:
+                    restarted: bool = False, **arguments: Unpack[JitArguments]) -> OuterProgram:
     """`function` jitted with the XLA options a program compiles with (`compiler_options`), and, in a
     training step, the step's own beside them (`step`, `dew.training.memory.step_compiler_options`), with the
     rest of `jax.jit`'s `arguments`, compiled through the kernel templates' reports (`OuterProgram`), which
     choose each lowering's GEMM backend from its own dots (`compiling.targeted`): one program for each
     function, options and arguments, which every call with the same reuses. Every outer program Dew compiles
     is one of these, but those whose owner keeps them: an objective's (`Objective.program`, for what runs its
-    modules) and a closure's or a bound method's a run makes (`owned_program`)."""
+    modules) and a closure's or a bound method's a run makes (`owned_program`). One `restarted` a process
+    started again runs as an earlier one traced it (`answering`)."""
     options = merged(compiler_options(), step)
     return _program(
-        function, tuple(sorted(options.items())),
+        function, tuple(sorted(options.items())), restarted=restarted,
         static_argnums=arguments.get("static_argnums"),
         keep_unused=arguments.get("keep_unused", False),
         static_argnames=arguments.get("static_argnames"), donate_argnums=arguments.get("donate_argnums"),
         donate_argnames=arguments.get("donate_argnames"),
         in_shardings=_Placed.of(arguments["in_shardings"]) if "in_shardings" in arguments else None,
         out_shardings=_Placed.of(arguments["out_shardings"]) if "out_shardings" in arguments else None)
+
+
+answering = functools.partial(program, restarted=True)
+"""`program` of what a request's answer waits on, a server's, a scorer's or a generation's: a process started
+again runs each as an earlier one traced it (`dew.nn.kernels.restarts`)."""
 
 
 def _fresh[**P, R](function: Callable[P, R]) -> Callable[P, R]:
@@ -2088,12 +2211,13 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
 
 
 def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | None = None,
-                          **arguments: Unpack[JitArguments]) -> OuterProgram:
+                          restarted: bool = False, **arguments: Unpack[JitArguments]) -> OuterProgram:
     """`function` compiled as `program` compiles it, through Dew's compile point, but kept by no cache of
     Dew's: its caller holds it, and it goes with its caller's last reference. A closure or bound method a
     run makes takes this one, as `program`'s process-wide cache would keep it and the run it closes over
     for good."""
-    return OuterProgram(function, compiler_options=merged(compiler_options(), step), **arguments)
+    return OuterProgram(function, restarted=restarted, compiler_options=merged(compiler_options(), step),
+                        **arguments)
 
 
 def jit[**P, R](function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterProgram:
@@ -2148,7 +2272,7 @@ class _Placed(NamedTuple):
 
 
 @functools.cache
-def _program[**P, R](function: Callable[P, R], options: tuple[tuple[str, Option], ...], *,
+def _program[**P, R](function: Callable[P, R], options: tuple[tuple[str, Option], ...], *, restarted: bool,
                      static_argnums: int | tuple[int, ...] | None = None,
                      static_argnames: str | tuple[str, ...] | None = None,
                      donate_argnums: int | tuple[int, ...] | None = None,
@@ -2171,4 +2295,4 @@ def _program[**P, R](function: Callable[P, R], options: tuple[tuple[str, Option]
         arguments["in_shardings"] = in_shardings.tree()
     if out_shardings is not None:
         arguments["out_shardings"] = out_shardings.tree()
-    return OuterProgram(function, compiler_options=dict(options), **arguments)
+    return OuterProgram(function, restarted=restarted, compiler_options=dict(options), **arguments)

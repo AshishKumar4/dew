@@ -68,26 +68,61 @@ def make_batch_of(count: int):
     (presets.EDM(P_mean=-0.4, P_std=1.0), DPMSolverSDE(seed=3)),
 ], ids=lambda value: type(value).__name__)
 def test_a_sample_compiles_ahead_for_two_gpus_none_attached(preset, solver):
-    """The objective's sample program, traced under a mesh of two compile-only GPUs as an evaluation traces
-    it, compiles there over its arguments' shapes (`collecting`): its grid, its solver's checks of the grid
-    and its solver's state, all known when it traces, are evaluated on this host's CPU (`on_host`), where
-    they were evaluated on the mesh's devices, which run nothing (row 4752's class of reds)."""
+    """The objective's preview, drawn under a mesh of two compile-only GPUs as an evaluation warmed ahead
+    draws it (`evaluation.warmed_ahead`), compiles its sample program there over its conditional batch's
+    shapes (`collecting`), the preview's rows cut where the program traces them (row 19745: cut as values,
+    a batch's shapes refused): its grid, its solver's checks of the grid and its solver's state, all known
+    when it traces, are evaluated on this host's CPU (`on_host`), where they were evaluated on the mesh's
+    devices, which run nothing (row 4752's class of reds)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.options import collecting
+    from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
     from dew.training import MeshSpec
 
     model = SimpleDiT(patch_size=4, emb_features=16, num_layers=1, num_heads=2, mlp_ratio=1)
-    objective = DiffusionObjective(model, preset, InputSpec(Field("image", (RES, RES, 3))), steps=3,
-                                   guidance=None, solver=solver)
+    inputs = InputSpec(Field("image", (RES, RES, 3)),
+                       {"textcontext": Condition(StubText.from_pretrained("stub"))})
+    objective = DiffusionObjective(model, preset, inputs, steps=3, guidance=None, solver=solver)
     mesh = MeshSpec().build(compile_only_gpus("sm90", 2))
-    replicated = NamedSharding(mesh, PartitionSpec())
-    variables = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated),
-                             jax.eval_shape(objective.init, jax.random.key(0)))
-    key = jax.ShapeDtypeStruct((), jax.random.key(0).dtype, sharding=replicated)
+    replicated, rows = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in ((), (mesh.axis_names,)))
+
+    def placed(leaf, sharding=replicated):
+        return jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype, sharding=sharding)
+
+    variables = jax.tree.map(placed, jax.eval_shape(objective.init, jax.random.key(0)))
+    batch = jax.tree.map(lambda leaf: placed(leaf, rows), make_batch_of(2 * VALIDATION_SAMPLES))
+    step = Step(placed(jnp.int32(0)), placed(jax.random.key(0)), None)
     with jax.set_mesh(mesh), collecting() as collected:
-        objective._sample(variables, objective._sampling_batch({}), key, count=2)
+        assert objective.preview(variables, batch, step) is None
+    assert len(collected) == 1
+
+
+def test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where_they_lie_whole():
+    """A conditional preview's four rows (`VALIDATION_SAMPLES`) of a sixteen-row batch an eight-way Explicit
+    axis splits, compiled under a mesh of eight compile-only GPUs as an evaluation warmed ahead draws it
+    (`collecting`): its rows are held whole before the sample program cuts its four, which no split of
+    eight divides (row 19794: JAX's Explicit slice refused the cut)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.options import collecting
+    from dew.objectives.diffusion.objective import VALIDATION_SAMPLES
+    from dew.training import MeshSpec
+
+    objective = make_objective(guidance=None)
+    mesh = MeshSpec(explicit=("data",)).build(compile_only_gpus("sm90", 8))
+    replicated, rows = (NamedSharding(mesh, PartitionSpec(*spec)) for spec in ((), ("data",)))
+
+    def placed(leaf, sharding=replicated):
+        return jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype, sharding=sharding)
+
+    variables = jax.tree.map(placed, jax.eval_shape(objective.init, jax.random.key(0)))
+    batch = jax.tree.map(lambda leaf: placed(leaf, rows), make_batch_of(4 * VALIDATION_SAMPLES))
+    step = Step(placed(jnp.int32(0)), placed(jax.random.key(0)), None)
+    with jax.set_mesh(mesh), collecting() as collected:
+        assert objective.preview(variables, batch, step) is None
     assert len(collected) == 1
 
 

@@ -117,6 +117,29 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     assert any(name.startswith("val/") for name in names), sorted(names)
 
 
+def test_a_preview_reading_its_batch_on_the_host_is_handed_each_evaluations_live_batch_alone():
+    """An objective whose `preview` reads its batch's values on the host is called on each evaluation's live
+    first batch alone: the evaluation's warm-up, which compiles its programs beside training over the
+    batches' shapes, asks the shape-only hook (`Objective.preview_programs`), never the public `preview`,
+    which crashed reading a shape's values and failed the warm (row 19796)."""
+    read = []
+
+    class HostPreview(Regression):
+        def preview(self, params, batch, step, *, scored=None):
+            values = np.asarray(batch["x"], np.float32)
+            read.append(values.shape)
+            return values
+
+    tracker = RecordingTracker()
+    trainer = make_trainer(objective=HostPreview(), tracker=tracker)
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, preview=True)
+    assert not tracker.failed(), tracker.failed()
+    first = np.asarray(next(Counting())["x"], np.float32)
+    drawn = [(step, value) for step, value in tracker.artifacts if isinstance(value, np.ndarray)]
+    assert {step for step, _ in drawn} == {2, 4} and read == [first.shape] * len(drawn), (drawn, read)
+    assert all(np.array_equal(value, first) for _, value in drawn)
+
+
 @pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
                          ids=["tuned", "tuned landing short", "warmed"])
 def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
@@ -240,9 +263,13 @@ class SlowlyFailing(FailingOnce):
 
 def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     """A midway evaluation that fails (`Evaluator.midway`) ends no run: it trains on to its last step, the
-    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), a later one scored,
-    and its seconds counted outside the run's steps (`goodput/step_fraction`, row 17013); with
-    `evaluation_faults="raise"` the failure ends the run."""
+    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), its failure and
+    traceback handed to the tracker and to the run's end (`EvaluationFailed`, `FitEnded`: a preview's failure
+    left a run with no preview saying nothing of why), a later one scored, and its seconds counted outside
+    the run's steps (`goodput/step_fraction`, row 17013); with `evaluation_faults="raise"` the failure ends
+    the run."""
+    from dew.telemetry.records import FitEnded
+
     tracker = RecordingTracker()
     SlowlyFailing.failed = False
     began = time.perf_counter()
@@ -254,6 +281,11 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
                 if "evaluation/failures" in scalars]
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
     assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
+    (failed,) = tracker.failed()
+    (ended,) = [value for _, value in tracker.artifacts if isinstance(value, FitEnded)]
+    assert failed.startswith("midway at 2: Traceback") and "CUDA_ERROR_INVALID_VALUE" in failed, failed
+    assert [(each.phase, each.step, each.error) for each in ended.evaluations_failed] == [
+        ("midway", 2, "RuntimeError: CUDA_ERROR_INVALID_VALUE at a validation graph's build")], ended
     # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
     fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
                     if "goodput/step_fraction" in scalars)

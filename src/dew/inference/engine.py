@@ -6,7 +6,7 @@ generation's kind, a slot scheduler over a resident cache, and `dew.inference.sc
 scoring's, one forward a batch, which a text-to-image task's walks are served by too
 (`TextToImage.scoring`). A kind of block or masked generation joins as one more. Each holds its
 weights resident on its mesh (`dew.inference.tasks.resident`), reloads new weights through
-`normalized` and `reloaded`, and answers each request through a `Timed` future that `settled`
+`admitted` and `reloaded`, and answers each request through a `Timed` future that `settled`
 completes. `Engine` serves kinds from one thread, a bounded step of each busy kind a turn, so none
 starves another.
 """
@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import hashlib
 import logging
 import math
 import threading
@@ -33,7 +34,7 @@ from jax.experimental.layout import Format
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
-from dew._coordination import agreed, agreeing_apart, stop_at_exit
+from dew._coordination import agreed, agreed_values, agreeing_apart, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
 from dew.distributed.regions import in_order, moved, on_every_host, read_by
@@ -73,7 +74,7 @@ def settled[T](future: Future[T], outcome: T | BaseException) -> None:
 
 def _thawed(tree: Variables) -> Variables:
     """`tree` with each frozen mapping a plain one, every other node, its static fields among them, as it
-    is (`normalized`)."""
+    is (`checked`)."""
     def thawed(node):
         if isinstance(node, FrozenDict):
             return {key: _thawed(value) for key, value in node.items()}
@@ -123,24 +124,53 @@ def _lying(leaf, own: tuple[int, ...]) -> Iterator[tuple[jax.Array | np.ndarray,
         yield leaf, own
 
 
-def reachable(variables: Variables) -> Variables:
+def admitted(lay: Callable[[], Variables], *, pooled: bool) -> Variables:
+    """What `lay` makes of the weights a reload is handed, laid out and checked, before any leaf moves: the
+    one preflight of a text server's reload and a scoring one's. This process's devices hold a part of every
+    array (`_reachable`), a server's of one process among several too. Of a server over several (`pooled`)
+    each lays its own out and says where they lie (`_places`), all in one agreement, so what one refuses every
+    one does, on the weights it served: the moves are programs and gathers every process enters, which one
+    that stopped alone would leave its peers waiting in."""
+    if not pooled:
+        return _reachable(lay())
+    incoming, places = agreed_values("the reloaded weights' parts", lambda: _reachable(lay()), _places)
+    if any(each != places[0] for each in places):
+        raise ValueError("the processes of a server reload one snapshot together, and these were handed "
+                         "weights that differ in dtype or in the devices they lie on")
+    return incoming
+
+
+def _reachable(variables: Variables) -> Variables:
     """`variables`, once this process's devices are found to hold a part of each array of them, else refused
-    (a trainer's, left on another process's alone, which this one could take no part in moving): a server over
-    several processes asks each of them, and all of them agree, before any moves a leaf (`Server.reload`), as
-    one that went on would wait in the program that joins a packed leaf's parts."""
+    (a trainer's, left on another process's alone, which this one could take no part in moving)."""
     for leaf in jax.tree.leaves(variables):
         for array, _ in _lying(leaf, np.shape(leaf)):
-            if isinstance(array, jax.Array) and not array.addressable_shards:
+            if isinstance(array, jax.Array) and not array.sharding.addressable_devices:
                 raise ValueError("every process of a server takes part in its reload, and this one's devices "
                                  f"hold no part of a weight of {list(array.shape)} it is handed")
     return variables
+
+
+def _places(variables: Variables) -> str:
+    """A digest of what the moves of `variables` are chosen by, alike on every process that is handed the same
+    ones: each array's shape, dtype and whether it is the host's or committed to its devices, and those over
+    several processes' devices their placement and the devices' order (a process's own are its to name)."""
+    def lies(array: jax.Array | np.ndarray) -> tuple:
+        if not isinstance(array, jax.Array):
+            return np.shape(array), str(np.result_type(array))
+        spread = () if array.is_fully_addressable else (
+            str(array.sharding), [device.id for device in in_order(array.sharding)])
+        return array.shape, str(array.dtype), array.committed, *spread
+
+    said = [lies(array) for leaf in jax.tree.leaves(variables) for array, _ in _lying(leaf, np.shape(leaf))]
+    return hashlib.sha256(repr(said).encode()).hexdigest()
 
 
 def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Variables:
     """`variables` (`checked`), once each host table among them handed at rows past its own (a placement's
     padding of them, the served one's among them) is found to hold zeros there (`held_past`), else refused
     (row 19596: one handed at the served rows went unread): read where they lie, each process its own shards,
-    so its server calls it where its processes agree (`Server.reload`)."""
+    so its server calls it where its processes agree (`admitted`)."""
     for new, (path, old) in zip(jax.tree.leaves(variables), jax.tree_util.tree_flatten_with_path(served)[0],
                                 strict=True):
         own = tables.own_shape(tuple(parameter_path(path)), old.shape)
@@ -152,20 +182,6 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
             raise ValueError(f"a reloaded table of {list(np.shape(new))} holds values past its own rows "
                              f"{list(own)}, which a placement's padding holds zero")
     return variables
-
-
-def normalized(variables: Variables, served: Variables, *, place: bool = False,
-               tables: HeldRows = NO_TABLES) -> Variables:
-    """`variables` checked against `served` (`checked`, a host table at its own rows where `tables` names it)
-    and each leaf cast to the served one's dtype where it lies: what packing and restacking read on the source
-    device, before stacking could promote an integer row into a float bank. With `place`, a tree already in
-    serving layout placed directly, each leaf cast as it is placed (`reloaded`)."""
-    checked(variables, served, tables)
-    if place:
-        return reloaded(variables, served)
-    incoming, given = jax.tree.flatten(variables)
-    return given.unflatten([(jnp if isinstance(new, jax.Array) else np).asarray(new, dtype=old.dtype)
-                            for new, old in zip(incoming, jax.tree.leaves(served), strict=True)])
 
 
 def _placed(new, old, borrowed: bool, form: Format | None = None):
@@ -364,7 +380,7 @@ def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None
     once, where the served leaf lies, compiled through Dew's compile point."""
     from dew.nn.kernels import options
 
-    return options.program(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
+    return options.answering(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
 
 
 def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:
@@ -386,8 +402,8 @@ def laid_formats(variables: Variables, formats: Variables | None) -> Variables |
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
              formats: Variables | None = None) -> Variables:
-    """Place a packed tree after its original layers were checked and cast by `normalized`, each leaf
-    written once into its `formats` entry where one is given (`serving_kernel.parameter_formats`)."""
+    """Place a packed tree after its original layers were checked (`checked`), each leaf cast as it is
+    written, once, into its `formats` entry where one is given (`serving_kernel.depth_formats`)."""
     leaves, structure = jax.tree.flatten(served)
     forms = [None] * len(leaves) if formats is None else structure.flatten_up_to(formats)
     return structure.unflatten([_placed(new, old, borrowed, form) for new, old, form in
@@ -399,14 +415,17 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     """Run `compiling`, a server's compile of programs its steps do not wait for, on a thread `name`d so, in
     the caller's context, its trace-affecting states and logical axes among it
     (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
-    (`context`), so a program it compiles behind is the one a step traces. As on the foreground path the
-    work owns its compilation batch, so it can measure it and try smaller shapes before returning. Over
-    several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps agree
-    beside it; every process starts a stream's work alike, and work that fails on one fails on each
+    (`context`), so a program it compiles behind is the one a step traces; its compiles take their slots
+    after any a step waits on, until one waits on their outcome (`compiling.Behind`). As on the foreground
+    path the work owns its compilation batch, so it can measure it and try smaller shapes before returning.
+    Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
+    agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
     (`stop_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
     and the future its outcome settles."""
-    settled_by: Future[T] = Future()
+    from dew.nn.kernels.templates.compiling import Behind, behind
+
+    settled_by: Future[T] = Behind()
     carried, enter = contextvars.copy_context(), _cache.carried()
 
     def said() -> None:
@@ -414,7 +433,8 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with enter(), context(), contextlib.nullcontext() if stream is None else agreeing_apart(stream):
+            with (enter(), context(), behind(settled_by),
+                  contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
                 outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:
             settled_by.set_exception(failure)

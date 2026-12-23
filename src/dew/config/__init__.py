@@ -58,13 +58,14 @@ from dew.config.trainer import (
     SourceOptionsKeywords,
     TrainerConfig as TrainerConfig,
     _artifact_name,
+    cadence,
     local_records,
 )
 from dew.data import records
 from dew.data.compile import fitted
 from dew.data.dataset import Closeable, Loader, Reader
 from dew.data.pipeline import Dataset, ObjectiveData
-from dew.data.plan import PLAN_VERSION, SCHEDULE, PlanOrderChanged, read_by
+from dew.data.plan import PLAN_VERSION, SCHEDULE, PlanChanged, PlanOrderChanged, read_by
 from dew.distributed.placement import MeshSpec
 from dew.interop.weights import AUTO
 from dew.lora import AdapterRecord, LoRA, rewrapped
@@ -184,9 +185,9 @@ class Suite:
     every: int | str | AtSteps | None = None
 
     def __post_init__(self):
-        # A step list held as its clocked record (`AtSteps`), as `TrainerConfig` holds one (row 19499).
-        if isinstance(self.every, str) and (listed := parse_step_list(self.every)) is not None:
-            object.__setattr__(self, "every", listed)
+        # Read as `trainer.eval_every` is (`cadence`): a step list held as its clocked record (`AtSteps`, row
+        # 19499), any string no validation cadence spells refused (row 19678: `update:2,4` ran on the passes).
+        object.__setattr__(self, "every", cadence(self.every, "a suite's every", "eval"))
         # A record carries every sequence as a JSON list; the field is a tuple of metrics' configs.
         if self.metrics is not None:
             object.__setattr__(self, "metrics", tuple(self.metrics))
@@ -998,15 +999,8 @@ class RunConfig:
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
-        outgoing_record = _launched_apart(self.record())
-        if target.exists():
-            from dew.checkpoints._step_records import preserve_legacy_ramp
-            from dew.data.ramp import recorded_ramp_record
-
-            preserve_legacy_ramp(str(path),
-                                 incoming_ramped=recorded_ramp_record(outgoing_record) is not None)
         # Whole or not at all: `load` reads it while a run is resumed.
-        write_atomically(target, json.dumps(outgoing_record, indent=2, sort_keys=True))
+        write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         return str(target)
 
     def record(self) -> dict[str, JSON]:
@@ -1302,7 +1296,7 @@ class RunConfig:
                                     if _holds(recorded, path)})
                 run = run._defaulted_as(recorded) if defaulting else run
         # A relaxed resume of a run saved under another version reads by this Dew's, its data started again
-        # (`dew.training.Trainer._data_resumed`); an exact one is refused by it (`read_by`).
+        # (`dew.training._fit.admitted`); an exact one is refused by it (`read_by`).
         if "data_plan_version" in built and (
                 run.data_plan_version is None or trainer.data_resume == "relaxed"):
             run = dataclasses.replace(run, data_plan_version=PLAN_VERSION)
@@ -1782,31 +1776,7 @@ class RunConfig:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
-                    from dew.checkpoints._step_records import (
-                        StepProvenance,
-                        preserve_legacy_ramp,
-                        preserved_run_directory,
-                    )
-
-                    admitted_extra: tuple[StepProvenance, ...] = ()
-                    if (admitted.step is not None and admitted.step == read.selected.step
-                            and read.selected.custom.get("ramp_stated") is not True):
-                        raw_save = read.selected.custom.get("save")
-                        admitted_extra = (StepProvenance(
-                            run_directory=checkpoints.directory,
-                            step=admitted.step,
-                            save=raw_save if isinstance(raw_save, str) else None,
-                            commit_ns=read.selected.commit_ns,
-                            is_latest=True,
-                            attestation_ns=read.selected.attestation_ns,
-                        ),)
-                    from dew.data.ramp import recorded_ramp_record
-
-                    preserve_legacy_ramp(
-                        checkpoints.directory, extra=admitted_extra,
-                        incoming_ramped=recorded_ramp_record(self.to_dict()) is not None)
-                    with preserved_run_directory(checkpoints.directory):
-                        self.save(checkpoints.directory)
+                    self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
                         tracker_json(summary or {}), steps, packages_installed(),
                         device_kind=jax.devices()[0].device_kind, devices=jax.device_count(),
@@ -1973,23 +1943,44 @@ class RunConfig:
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
         step, record, training = agreed("run resume", check_resumed)
 
-        def check_data() -> tuple[bytes | None, tuple[str, ...]] | None:
-            from dew.training.startup import resume_admitted
+        def check_position() -> Resumed:
+            from dew.training.restoring import resuming
 
             if step is None:
-                return None
-            if record is None:
-                from dew.training.restoring import cursor
+                return Resumed(None, training=training)
+            with routed():
+                saved = resuming(built, step, training)
+            if record is not None:
+                self._refuse_unstated_ramp(record, saved.position)
+            return saved
 
-                return cursor(built, step)
-            with _routed(record, self.UNSEEDED):
-                return resume_admitted(built, dataset, step)
+        def routed() -> contextlib.AbstractContextManager[None]:
+            return contextlib.nullcontext() if record is None else _routed(record, self.UNSEEDED)
 
-        # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
-        position = agreed("run data", check_data)
-        if position is None:
-            return Resumed(step, training=training)
-        return Resumed(step, *position, training=training)
+        # What its resume asks of the run read and held to the record it was saved under by every process,
+        # before any opens its data on it; then its position settled here once, which every stream of the fit
+        # is restored to.
+        saved = agreed("run resume admission", check_position)
+        if step is None:
+            return saved
+        from dew.training.startup import resume_admitted
+
+        with routed():
+            return resume_admitted(built, dataset, saved)
+
+    def _refuse_unstated_ramp(self, record: Mapping[str, object], position: bytes | None) -> None:
+        """Refuse to read on without a batch ramp from the saved `position` of a run whose `record` trained
+        under one, where the position does not state it (`dew.data.ramp.states_ramp`): it reads as an
+        unramped run's, and the run took other records."""
+        if self.trainer.batch_ramp is not None or position is None:
+            return
+        from dew.data.ramp import states_ramp
+
+        recorded = self._saved_as(record)
+        if recorded is not None and recorded.trainer.batch_ramp is not None and not states_ramp(position):
+            raise PlanChanged(("trainer.batch_ramp",), (
+                "the run to resume trained under trainer.batch_ramp, which its data position was saved too "
+                "early to state; resume it with the ramp its record holds, or train under another name"))
 
     def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
         """The training record of the checkpoint at `step` the run resumes as its admission and its fit's
@@ -2282,22 +2273,21 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     from flax.traverse_util import flatten_dict, unflatten_dict
 
     from dew.batch import FROZEN, thaw
-    from dew.interop.drawn import initialized
+    from dew.interop.drawn import declared
     from dew.nn.protocols import Looping
 
     if not isinstance(start.model, Looping):
         raise ValueError(f"this {type(start.model).__name__} runs no loop to remove")
 
-    def declared(each) -> set[tuple[str, ...]]:
-        shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
-        return set(flatten_dict(dict(shapes.get("params", {}))))
+    def parameters(each) -> set[tuple[str, ...]]:
+        return set(flatten_dict(dict(thaw(declared(each)).get("params", {}))))
 
     # The sites the loop alone declares on the base (an exit gate, the messages' merges), by their paths in
     # the store, as an adapter's record names its targets' (`params/early_exit_gate`): its targets there
     # leave with them (#5449's confirm pass), refused where none is left to train.
     loop_sites = {("params", *path) for path in (
-        declared(rewrapped(start.model, kept=lambda _: None))
-        - declared(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
+        parameters(rewrapped(start.model, kept=lambda _: None))
+        - parameters(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
 
     def surviving(record):
         if not isinstance(record, AdapterRecord):
@@ -2315,8 +2305,8 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     # The adapter, and any other wrapper, applied anew over the base without its loop: each reads the base
     # it was applied to (`dew.lora._View`), so the looped one's would read what the loop alone declared.
     model = rewrapped(start.model, lambda base: base.with_loop(None), surviving)
-    kept_paths = declared(model)
-    loops_alone = declared(start.model) - kept_paths
+    kept_paths = parameters(model)
+    loops_alone = parameters(start.model) - kept_paths
 
     def without_loops(collection) -> dict:
         flat = flatten_dict(dict(collection))

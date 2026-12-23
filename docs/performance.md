@@ -1,8 +1,6 @@
 # Performance measurements
 
-This page records performance experiments: where a training step's time goes, which kernel each hardware generation runs and why, which XLA flags and optimizer settings I tried, and how expert parallelism and rematerialization behave. Each section states its revision and settings, and its hardware if that is not an RTX 4080; some sections use an L4, an A100, 4x RTX 3090 or a TPU v6e. A result at one shape and one revision does not settle a default for every case. [Step benchmarks](benchmarks.md) compares architectures, and [Distributed training](concepts/distributed.md) describes how to configure distributed training.
-
-The timeline busy percentages below were taken before `da25a99`, which fixed the measurement window for nested kernel intervals. Before you reuse those percentages, replay the original traces. The synchronized wall-clock step times are separate measurements, and that arithmetic bug does not affect them.
+This is the measurement log that comments in Dew's code cite: where a training step's time goes, which kernel each GPU runs and why, and what XLA's options and Dew's memory plans cost. Each section states its revision and settings, and its hardware if that is not an RTX 4080. For how to profile your own run and for current step times, read [Performance](guides/performance.md). [Step benchmarks](benchmarks.md) compares architectures.
 
 Measurement tools that have since left the tree are linked at [`0bbb9fdd54`](https://github.com/AshishKumar4/dew/tree/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools), the last commit that holds them; a command below that runs one runs from a checkout of that commit.
 
@@ -124,7 +122,7 @@ Forward and training counters remain separate in prefetched batch metadata;
 the training sum rides the existing interval's single metric read, without an
 extra transfer or a hidden full-FT assumption for LoRA.
 
-## Recurrence templates against fla and mamba_ssm, 2026-11
+## Recurrence templates against fla and mamba_ssm
 
 Device milliseconds, the template against the kernel it replaces, each pair in one job on the same operands. The delta-rule rows come from [`tools/benchmark_recurrence_mosaic.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_recurrence_mosaic.py) (shapes in `tools/benchmark_recurrence.py`'s `SHAPES`, one row of 4,096 tokens, bf16):
 
@@ -133,23 +131,23 @@ XLA_FLAGS=--xla_gpu_enable_command_buffer= PYTHONPATH=src:tools python tools/ben
     --shape <qwen3.5-27b-gdn|kimi-linear-kda> --pass <forward|training> --repeats 20
 ```
 
-| Operation | GPU | Shape | Template | Reference | Receipt |
-|---|---|---|---:|---:|---|
-| Gated DeltaNet, forward | H100 80GB HBM3 | qwen3.5-27b-gdn (16 key, 48 value heads of 128) | 0.364 ms | fla port 0.514 ms | JS-solvefed-h100-92eacee68 |
-| Gated DeltaNet, forward and gradient | H100 80GB HBM3 | qwen3.5-27b-gdn | 2.46 ms | fla port 3.12 ms | JS-train80-h100-db2c4aca0 |
-| Kimi delta attention, forward | A100 SXM4 | kimi-linear-kda (32 heads of 128, a decay a key dimension) | 5.06 ms | fla port 8.81 ms | JS-kdacells-a100-a928ea2b4 |
-| Kimi delta attention, forward and gradient | A100 SXM4 | kimi-linear-kda | 11.12 ms | fla port 15.92 ms | batch-window-a100-b2ad84c61 |
+| Operation | GPU | Shape | Template | Reference |
+|---|---|---|---:|---:|
+| Gated DeltaNet, forward | H100 80GB HBM3 | qwen3.5-27b-gdn (16 key, 48 value heads of 128) | 0.364 ms | fla port 0.514 ms |
+| Gated DeltaNet, forward and gradient | H100 80GB HBM3 | qwen3.5-27b-gdn | 2.46 ms | fla port 3.12 ms |
+| Kimi delta attention, forward | A100 SXM4 | kimi-linear-kda (32 heads of 128, a decay a key dimension) | 5.06 ms | fla port 8.81 ms |
+| Kimi delta attention, forward and gradient | A100 SXM4 | kimi-linear-kda | 11.12 ms | fla port 15.92 ms |
 
 The selective scan row is the template's forward (`templates/recurrence/selective.py`, chunk 32, 16 states) against mamba_ssm's `selective_scan_fn` built from its PyPI source for the same GPU, in one job:
 
-| Operation | GPU | Shape | Template | Reference | Receipt |
-|---|---|---|---:|---:|---|
-| Mamba-1 selective scan, forward | H100 80GB HBM3 | 8 × 2048 × 5120 | 0.742 ms | mamba_ssm 1.311 ms | JS-selbar2-h100-894dfdf30 |
-| Mamba-1 selective scan, forward | A100 SXM4 | 8 × 2048 × 5120 | 1.389 ms | mamba_ssm 2.970 ms | JS-selbar-a100-894dfdf30 |
+| Operation | GPU | Shape | Template | Reference |
+|---|---|---|---:|---:|
+| Mamba-1 selective scan, forward | H100 80GB HBM3 | 8 × 2048 × 5120 | 0.742 ms | mamba_ssm 1.311 ms |
+| Mamba-1 selective scan, forward | A100 SXM4 | 8 × 2048 × 5120 | 1.389 ms | mamba_ssm 2.970 ms |
 
 ## Multi-GPU training and serving, 2026-10-21
 
-These rows come from one booking each of an 8x A100-SXM4-40GB node and a 4x H100 SXM 80GB node, both NVLink. Each training row is one run. MFU is the model's training FLOPs over the step time and the GPUs' summed bf16 peak: 312 TFLOP/s per A100 and 989 per H100. The convention is the one in [Model FLOPs, hardware FLOPs and real tokens](#model-flops-hardware-flops-and-real-tokens).
+These rows come from an 8x A100-SXM4-40GB node and a 4x H100 SXM 80GB node, both NVLink. Each training row is one run. MFU is the model's training FLOPs over the step time and the GPUs' summed bf16 peak: 312 TFLOP/s per A100 and 989 per H100. The convention is the one in [Model FLOPs, hardware FLOPs and real tokens](#model-flops-hardware-flops-and-real-tokens).
 
 ### Qwen3-8B training
 
@@ -183,115 +181,7 @@ Each mesh holds one row per FSDP shard, so the tensor-parallel rows run half the
 | 8x A100 40GB, expert 8 | 128 | 256 | 411.9 | 79.6 | 0.80 s |
 | 4x H100 80GB, expert 4 | 64 | 128 | 382.7 | 42.8 | 0.41 s |
 
-The three repeats agree to 0.1 tokens/s. From 64 to 128 slots, the A100 node does twice the requests in about the same wall time: its decode step takes as long for 128 sequences as for 64. The H100 node spent 2,040 s compiling and warming the 64-slot programs. Its 128-slot run did not finish within the job's minutes. No vLLM row on the same nodes completed, so this section has no reference comparison yet.
-
-## A CPU cluster against one GPU, 2026-10-08
-
-Could a gang of Cloudflare containers train faster or more cheaply than one A100? [`tools/cluster_vs_gpu.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/cluster_vs_gpu.py) trains
-one model the same way on both and times it to a loss, and [`tools/armada/gang_bench.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/armada/gang_bench.py) measures the gang's network.
-The containers are armada's `medium` size (Cloudflare's standard-4: 4 vCPU, 12 GiB), one process each, joined over
-the gang relay (armada 6809794 for the network and the 64-container run, 64c844c for the 8 and 32). The GPU is an
-A100-SXM4-40GB on Colab. Both run JAX 0.11.2, and the tools as of Dew 3f9e5b59e.
-
-```
-echo '[{"gang": 64}]' | armada map --commit=<sha> --items=- --size=medium -- \
-    .venv-3.12/bin/python tools/armada/gang_bench.py
-echo '[{"gang": 64}]' | armada map --commit=<sha> --items=- --size=medium -- \
-    .venv-3.12/bin/python tools/cluster_vs_gpu.py --shape dense --diloco 50 --out /tmp/dense.json
-python tools/cluster_vs_gpu.py --shape dense --out a100.json
-```
-
-Containers have no inbound address, so every connection between them goes through the Worker. Each collective
-step therefore costs about one 5 ms round trip, and a ring takes 2(n - 1) steps:
-
-| containers | round trip, p50 | one connection | every rank at once | `jax.distributed` join | sum of 4 B | sum of 64 MB |
-|---|---|---|---|---|---|---|
-| 8 | 5.4 ms | 38 to 55 MB/s | 466 MB/s | 3.9 s | 0.09 s | 9.3 s |
-| 16 | 5.3 ms | 43 to 68 MB/s | 1.1 GB/s | 6.0 s | 0.15 s | 7.0 s |
-| 32 | 4.9 ms | 41 to 67 MB/s | 2.0 GB/s | 5.9 s | 0.29 s | 7.1 s |
-| 64 | 5.1 ms | 37 to 70 MB/s | 4.4 GB/s | 6.2 s | 0.54 s | 7.5 s |
-
-The time to a training loss of 1.2 uses the `dense` shape: a 14.3M-parameter byte decoder, a global batch of 256
-rows of 256 bytes, and AdamW at 1e-3. DiLoCo (`--diloco 50`) trains each container's copy on its own share of every
-batch and averages them every 50 steps:
-
-| run | time to loss 1.2 | steps |
-|---|---|---|
-| A100, bfloat16 | 11.9 s, after 8.6 s of compilation | 208 |
-| A100, float32 | 28.1 s, after 15.5 s | 195 |
-| 64 containers, DiLoCo | 699 s | 700 |
-| 32 containers, DiLoCo | 1557 s | 600 |
-| 8 containers, DiLoCo | not reached in 4497 s (1.22 at step 450) | |
-| 8 containers, synchronous | about 85 min, from 26 s a step | |
-| 64 containers, synchronous | about 7.4 h, from 137 s a step | |
-
-A DiLoCo run's loss is the containers' mean training loss at a sync, before the outer step, and a run on one device's
-is the mean of its last ten steps. The two criteria differ, though by far less than the times do. The times leave out
-compilation on both sides.
-
-The synchronous step on 8 containers spends 5 s on one container's 32 rows. Another 18 s goes to the gradient's
-all-reduce, because XLA:CPU runs a combined all-reduce as one gloo ring for each of its 68 buffers: 17.8 s as that
-tuple, against 5.4 s for the same 57 MB as one buffer ([openxla/xla#50283](https://github.com/openxla/xla/issues/50283)).
-The `fsdp` shape (1.6B parameters) does not fit, because XLA:CPU keeps all 170 gathered weights live at once: 21.4 GB
-of temporaries on 12 GiB containers ([openxla/xla#50284](https://github.com/openxla/xla/issues/50284)). Its
-breadth-first scheduler does that: with `--xla_cpu_enable_concurrency_optimized_scheduler=false` the step holds 19.5
-GB a layer at a time, and 17.6 GB with its layers scanned (`--scanned`; 18.7 GB under the default scheduler). The rest is mostly the
-gradient, which XLA:CPU all-reduces whole, 6.2 GB, where a GPU reduce-scatters it: the CPU pipeline runs no
-`ReduceScatterCreator`. Neither fits a 12 GiB container, so Dew leaves the scheduler at XLA's default. The `moe`
-and `pipe` layouts are refused across containers: each container is its own slice, and only the data and fsdp axes
-cross slices. On the GPU, `moe` reaches the loss in 13.3 s, and `fsdp` takes 0.99 s a step. A container multiplies
-float32 matrices at 540 GFLOP/s.
-
-Packing the gradient into one buffer does not help from Dew's side: a gradient raveled after the backward pass, or
-the gradient of raveled parameters, still compiles to one all-reduce of every parameter's buffer, since the
-partitioner sums each matmul's partial gradient where it is made. One flat sum needs the data axis's reduction
-written by hand, outside the partitioner.
-
-Where the processes agree on the host (a fit's first read, a log interval, a checkpoint) or share a small host value,
-each takes one round through the coordination service, with no device computation:
-
-| `gang_bench.py`'s `agreements`, median | 8 containers | 32 containers |
-|---|---|---|
-| an agreement (`agree_process_phase`), before: a barrier and a device allgather | 143 ms | 549 ms |
-| an agreement on a value (`agreed_same`), before | 674 ms | 2121 ms |
-| an agreement now, one round | 38 ms | 91 ms |
-| an agreement on a value now | 35 ms | 89 ms |
-
-Before: jobs 20261009034328-7537edca and -6c17c0b3; now: 20261009045908-dfdb460e and -4c0f670e.
-
-Accumulating gradients (`Trainer(accumulation=K)`) does not spare those sums. The accumulated gradient is placed as
-the parameters are, whole on every replica (`Trainer.shardings`), so each of the K microbatches sums its gradient
-across the replicas before it joins the window: K all-reduces where one at the update would do. Deferring the sum
-needs JAX's unreduced shardings. On a mesh whose axes are all Explicit, a window of three microbatches compiles to one
-all-reduce; with only the data axis Explicit, JAX 0.11.2 asserts in a matmul's transpose (fixed after the release in
-[jax-ml/jax@37cd914](https://github.com/jax-ml/jax/commit/37cd914ca1)). Dew's models do train with the data axis
-Explicit (`MeshSpec.explicit`): their sharding constraints name only the Auto axes, and each operation JAX cannot
-place from its operands' types (the embedding's gather and scatter-add, a reshape or repeat across the rows, a
-contraction over them, a draw or a constant joined to them) takes its placement from the rows
-(`dew.nn.blocks.table_rows`, `dew.nn.sharding.rows_spec`, `rows_like`, `whole_spec`). Every model of
-tools/layout_parity.py's zoo matches one device under `data4_explicit` and `fsdp2_explicit`, judged against the fp64
-anchor (armada-dew2, four CPU devices), but for DiffusionGemma, whose layer scalar no layout can be judged at. Inside
-one compiled step XLA folds the window's sums into one; Dew dispatches each microbatch on its own, which keeps a
-partial window checkpointable.
-
-Cost, at list prices on 2026-10-08:
-
-- A container costs $0.000020 per vCPU-second of active CPU, $0.0000025 per GiB-second of memory and $0.00000007 per
-  GB-second of disk ([Cloudflare](https://developers.cloudflare.com/containers/pricing/)). That is $0.401 an hour for
-  a standard-4 with its CPU busy.
-- An A100 80GB on demand costs from $1.59 an hour ([RunPod](https://www.runpod.io/pricing)) to $5.07 for GCP's
-  a2-ultragpu-1g in us-central1
-  ([Google Cloud](https://cloud.google.com/products/compute/pricing/accelerator-optimized)). The run here was on an
-  A100 40GB, so the 80GB's price is an upper bound on it.
-
-| run | cost |
-|---|---|
-| 64 containers, DiLoCo, 699 s | $4.98 |
-| 32 containers, DiLoCo, 1557 s | $5.55 |
-| A100, bfloat16, 11.9 s | $0.005 to $0.017 |
-
-Here the cluster is 59 times slower than one A100 at best, and costs 300 to 1,100 times as much. It suits tests that
-need separate hosts (`tests/test_multihost.py`), not training.
+The three repeats agree to 0.1 tokens/s. From 64 to 128 slots, the A100 node does twice the requests in about the same wall time: its decode step takes as long for 128 sequences as for 64. The H100 node spent 2,040 s compiling and warming the 64-slot programs. Its 128-slot run did not finish.
 
 ## The performance gate, 2026-10-07
 
@@ -339,8 +229,7 @@ planned and compiled for one compile-only GPU of a kind's generation and memory 
 40 GiB, an H100's sm90 at 80 GiB; `dew.training.ahead.compile_ahead`), XLA's autotuning off as no
 GPU is attached, in the environment of the lock the GPU run used, every arm's every round a process
 of its own with an empty compile cache, judged as above against its 25% floor. The attention route a
-GPU takes, FlashAttention's custom call or the template, lowers on no compile-only GPU yet (ledger
-4616), so every arm compiles its step with XLA's attention in its place: the row, named `(xla
+GPU takes, FlashAttention's custom call or the template, lowers on no compile-only GPU yet , so every arm compiles its step with XLA's attention in its place: the row, named `(xla
 attention)`, is the step's compile without its attention kernel's, the same program in every arm, until
 that route lowers without a device. Its row is the planner's seconds, every compile included, for the
 unchanged step, whatever plan each arm selects; each arm's selected configuration (its split, rows,
@@ -461,12 +350,6 @@ every row:
 
 ## Training scoreboard, 2026-10-03
 
-All ratios below hold only for the named workload, shape, precision,
-implementation and device. They do not establish that Dew is generally
-faster than PyTorch, torch.compile, MaxText or vLLM. Historical rows from
-different sessions are descriptive evidence, not a pass of the required
-same-session performance gate.
-
 I ran Dew and `torch.compile` on the same models with the same batch, bf16
 compute over fp32 master weights and the same optimizer constants. Both time
 the same warm step (forward, backward, update, and the EMA where both keep
@@ -477,28 +360,6 @@ come from `tools/reference_runs/torch_lm.py` (transformers models) and
 Dew rows from `tools/reference_runs/dew_lm.py` and
 `tools/benchmark_step.py`. `tools/reference_runs/scoreboard.py` collects the
 reference-run rows into one table.
-
-### Qwen3.5-0.8B hybrid backbone, A100-80: unresolved gap
-
-| implementation | step | MFU | peak | Dew / torch throughput |
-|---|---:|---:|---:|---:|
-| torch.compile, transformers 5.3.0 + FLA/Liger, measured | 646.6 ms | 40.2% | 45.5 GiB, torch steady-window allocated peak | 1.00 |
-| Dew, estimated backbone: a full fine-tune's step minus its task head | approximately 901 ms | approximately 28.8% | not measured head-free | approximately 0.72 |
-
-The torch reference (`2dbe4094952de027d939d7b51efbbb7ddd7037c7`) measured
-the 8 x 3072 full-fine-tune workload above on an A100-SXM4-80GB. Dew's
-figure is **an estimate, not a matched rerun**: Dew's 951.7 ms step at this
-shape includes a task head over the backbone, whose profile attributed
-50.3 ms. Subtracting that gives 901.4 ms; the head-free step and its peak
-have not been measured. That step also used different data and another loss;
-the old torch run drew its rows
-with torch.randint. Shared NumPy rows apply to the new paired runner only.
-The estimate makes Dew about 0.72 times the reference's throughput, not
-faster. The next same-session pair replaces this estimate; until then no
-matched Qwen3.5 speed claim is established. The reference's recorded evidence
-is `~/.cache/dew/verification-evidence/torch_qwen35_step_result.json`.
-
-### Earlier workload-qualified scoreboard
 
 RTX 4080 16 GiB, Dew at `b3525d00` (2026-10-05, jax 0.11.2.post3), torch
 2.13.0+cu130, transformers 5.17.0, SDPA attention. The torch rows come from
@@ -649,7 +510,7 @@ MoE (its expert GEMMs). The MaxText row ran on another VM, before the
 whole-logits head took Dew's step from 161.9 to 141 ms.
 
 TPU v6e (Colab, one chip), Dew against MaxText 0.2.4 on the same VM, at
-integration `8dc05515` (jax 0.11.2.post3, libtpu 0.0.48). Dew ran
+`8dc05515` (jax 0.11.2.post3, libtpu 0.0.48). Dew ran
 `tools/reference_runs/dew_lm.py` with pretrained weights and the reference
 corpus, and MaxText ran `tools/reference_runs/maxtext_run.py` on MaxText's
 synthetic tokens. Both used bf16 compute over fp32 weights and AdamW with a
@@ -680,7 +541,7 @@ gives 94.0 against 96.0. Compiled for the v6e, the program with the clip
 writes 6.1 GiB more a step (80 to 86 GiB). The extra writes are copies of
 the gradients, which the norm holds until every one is in.
 
-Where the rest of the v6e step goes, profiled at integration `7604e5c8`
+Where the rest of the v6e step goes, profiled at `7604e5c8`
 (Colab v6e, five steps traced after ten warm ones, both frameworks on the same
 VM): Dew's Qwen3-0.6B step at 8 x 1024 took 144.9 ms against MaxText's 157.3
 (median 149.7), and Qwen3-1.7B's at 4 x 1024 153.0 against 161.6 (median
@@ -696,7 +557,7 @@ source lines:
   negate, the fp32 converts around it, and the split, about 18 ms a step
   against MaxText's 1.5. `dew.nn.rope.rotate` now rotates the halves
   as `x1 cos - x2 sin` and `x2 cos + x1 sin` without the rotated copy.
-  Two rounds alternating at integration `8485a0a8` put Qwen3-0.6B at 140.5-140.7
+  Two rounds alternating at `8485a0a8` put Qwen3-0.6B at 140.5-140.7
   ms against 145.5-145.6 (MFU 27.2% against 26.3%), and Qwen3-1.7B at
   150.0 against 153.6-153.9 (32.8% against 32.0%). The 1.7B losses and
   gradient norms were bitwise the same over 40 steps. The 0.6B losses parted
@@ -709,70 +570,6 @@ source lines:
   operands to head-major and back, about 5.6 ms. Compiled for a v6e without
   the separate scale, the wrapper kept the same four kernels, which are
   splash's layout transposes, so that was left as is.
-
-## Rounding on the TPU, 2026-10-02
-
-`import dew` turns off XLA's excess precision
-(`--xla_allow_excess_precision=false`) so that every bf16 rounding a program
-states is kept. I checked on one TPU v6e chip (Colab, jax 0.11.2.post3,
-libtpu 0.0.48, Dew at `e752e6d3`) that the policy is needed there too. With
-XLA's default, a bf16 round trip before a `tanh` or a sum is computed
-without the rounding, so a bf16 decoder's outputs depend on the program's
-shape. At Qwen3-0.6B's widths over 256 tokens, only 10% of the elements are
-equal between a batch of 4 and the same rows run one at a time. With the
-policy, all of them are equal. I could not test multi-chip layouts on one
-chip, so they are unverified.
-
-The policy cost the 176M hybrid DiT's batch-16 step 8.1% on the v6e (16.95
-to 18.29 ms); on an A100 it was neutral (45.31 to 45.42). In the traces the
-policy added 1.39 ms, 0.93 of it in the MLP's backward, where the GELU ran
-as eight bf16 elementwise steps and each kept its rounding. A further
-0.27 ms is the rounding of the residual sums the norms read, which is what
-the policy is for. The MLP's GELU (`dew.nn.dit`, and an ungated decoder's
-`gelu`) now runs in fp32 and rounds once, as torch's bf16 GELU does and as
-the gated MLPs already did (`dew.nn.activations.gated_product`). Over 2^20 bf16
-values its RMS error against float64 drops from 2.19e-3 to 1.76e-3, on the
-CPU and the RTX 4080 alike. The RTX 4080 steps are unchanged. The hybrid DiT
-at batch 16 takes 66.66/66.54 against 66.47/66.55 ms, SimpleDiT-B at 32
-takes 72.99/72.63 against 72.77/72.71, and a 3-layer GELU decoder at
-16 x 512 takes 44.40/44.30 against 44.39/44.42.
-
-On the v6e (integration `89f8e2b9`, three rounds each) the hybrid DiT's
-batch-16 step now runs in 17.25-17.29 ms against 18.25, and with XLA's
-excess precision it would run in 16.88-16.92. So the policy now costs 2.2%,
-which is the residual roundings. Those roundings change results on the TPU
-as well. An RMSNorm reading a fused bf16 residual sum matches the program
-that stores the sum on 98.8% of its outputs with excess precision, and on
-all of them without.
-
-## Sampling the hybrid DiT on the CPU, 2026-10-02
-
-The landing page's live cell samples the published 176M hybrid DiT on a
-4-vCPU container: one prompt, 15 DPM-Solver++ steps under CFG 5.0, and a
-bf16 SD VAE decode to 256 x 256. I reproduced it at `2611a217` on one P-core
-of an i9-12900K (two threads, `taskset -c 2,3`, jax 0.11.2.post3), traced
-one warm call and summed the op time by JAX scope:
-
-| scope | s |
-|---|---:|
-| MLPs (dots at about 140 GFLOP/s, YNNPACK) | 8.5 |
-| 2D fusion's depthwise convolutions | 5.7 |
-| VAE decode (bf16 convolutions at about 125 GFLOP/s) | 5.3 |
-| S5 layers, with their output projections | 2.3 |
-| attention blocks | 1.9 |
-| the rest | 0.6 |
-
-The dots and the decoder's convolutions run near the core's fp32 rate, but
-the depthwise convolutions did not. XLA:CPU runs a grouped convolution
-through YNNPACK, which took 6.4 ms for one 2 x 16 x 16 x 768 map of 7 MFLOP.
-A CPU-only route once ran a depthwise 3x3 convolution of more than 16
-features as its nine shifted products, YNNPACK's arithmetic bit for bit, at
-1.4 ms a map. Three alternating processes each way, three calls each, on a
-shared and loaded host, took the cell's median from 24.45 s to 21.37 (fastest
-22.68 to 20.51), and without the decode from 18.96 to 15.99 (17.52 to 14.91).
-Product code takes no CPU-only route (ledger 1698), so that route is retired:
-the CPU now runs lax's convolution, as every backend but CUDA does.
-Every image's sha256 is the same (`923e1b09`).
 
 ## The hybrid DiT's SSM blocks, 2026-10-01
 
@@ -811,7 +608,7 @@ filter gradient) with its grouped direct kernels, which took 3.8 ms of the
 transposes took 1.3 ms more. So on CUDA the form now depends on the dtype:
 bf16 uses the polyphase form, and fp32 uses the nine shifted products from
 before, with the fp32 input, kernel and output held in memory. The step at
-integration `9f0f3dcc` against the change, on the RTX 4080 with a fixed
+`9f0f3dcc` against the change, on the RTX 4080 with a fixed
 batch and two alternating rounds:
 
 | dtype | batch | polyphase (before) | by dtype (after) |
@@ -835,7 +632,7 @@ each). Batch 1 went from 101.0-102.0 to 97.5-98.1 ms and batch 4 from
 rounds' spread. The latents and fp32 images move by less than twice what one
 rounding of the convolutions moves them (the published-sample test).
 
-On an A100 (c15, integration `87ee760d`, two alternating rounds) the fp32
+On an A100 (c15, `87ee760d`, two alternating rounds) the fp32
 step is faster in the same way, 66.73/66.78 to 63.44/63.37 ms at batch 16
 and 117.43/117.47 to 111.03/110.97 at 32. bf16 uses the polyphase form in
 both builds, so it is the same program (42.17/42.39 and 42.12/43.01 ms,
@@ -864,7 +661,7 @@ the denoising scan alone):
 
 | device | step, batch 16 | step, batch 32 | sampler, 1 image | sampler, 4 images |
 |---|---:|---:|---:|---:|
-| RTX 4080 (integration `bcff9c5b`, two rounds) | 66.63/66.41 to 60.15/60.14 | 110.26/110.21 to 100.80/100.65 | | |
+| RTX 4080 (`bcff9c5b`, two rounds) | 66.63/66.41 to 60.15/60.14 | 110.26/110.21 to 100.80/100.65 | | |
 | A100 40 GB (Colab, `2611a217`, a first form) | 42.38 to 40.89 | 65.67 to 62.39 | | |
 | CPU (i9-12900K, 4 threads, the live sampler's `0964f573`, ABAB) | | | 17.17 to 14.19 s | |
 
@@ -978,7 +775,7 @@ The alternative, waiting on the device every step, costs 45%. The same
 simple_dit loop with `block_until_ready` after each step runs at 10.3 ms
 against 7.1, so the trainer's loop does not wait between logging ticks. Nor at them: a log's numbers are copied to the host as the
 loop takes the log, and a writer thread reads and reports them while the loop
-steps on, so a tracker or the display holds no step back (row 2313). On one
+steps on, so a tracker or the display holds no step back. On one
 H100 PCIe, a quarter-depth Dory 1.0 4B at 2 x 2048 under full remat ran
 1957.4, 1945.2 and 1941.7 ms a step logging every step, every 100 and never
 when the loop read each log itself, and 1910.0, 1940.1 and 1941.7 ms with the
@@ -1016,118 +813,6 @@ prefetch iterator's `next` (85 us), the jitted `bookkeep` (22 us), and the
 batch's shapes, its row count and the profiler regions (under 1 us each). So
 `fit` adds about 0.2 ms of host work a step, and any step that keeps the
 device busy for longer than about 0.6 ms hides it.
-
-### Antipattern audit
-
-I audited `src/dew` for nine classes of performance antipattern, measuring
-on the small preset. Each row names the cost found and what I did about it.
-
-| class | site | what was measured | verdict |
-|---|---|---|---|
-| 1 sync in hot paths | `training/trainer.py` `fit`, per-step `loss.astype`, `interval_loss + loss`, `jnp.where(finite, ...)`, `bad_run + 1`, `jnp.maximum` | `jax_log_compiles` over a 50-step fit: five one-op executables compiled and dispatched eagerly every step, no host sync; 176 us a step on the CPU backend of the i9-12900K | fixed on `systems/parallelism`: one jitted `bookkeep`, 37 us a step, a Regression fit from 756 to 702 us a step |
-| 1 sync in hot paths | `jax.stages.Compiled.__call__` in `Trainer.compile` | 1.8 ms/step of Python at 396 leaves (table above) | fixed on main in `b8d5df5` (jit dispatch) |
-| 2 recompilation | `Trainer.fit` with evaluation every 25 of 50 steps, diffusion and LM objectives | one `jit(step)`, one `jit(initial_state)`, one evaluation executable (`_sample_impl`, `scored`); no per-step or per-eval retrace | none found |
-| 3 baked constants | the compiled step's optimized HLO | simple_dit: 20 constants, 0.19 MiB, the largest the 2D sincos table bf16[256, 384]; causal_transformer: none | none found; the encoder's table moved into the state before this pass |
-| 4 dtype churn | HLO dots by output dtype and the trace's convert kernels | simple_dit: 65 bf16 dots, 40 fp32 outputs that are XLA split-K partials and the fp32 `final_proj`; parameter casts 0.15 ms/step; decoder: the fp32 head by design | none found in dew's code; XLA's split-K choice is the card's |
-| 5 redundant work | `nn/attention.py` odd-length routing to the xla kernel | hierarchical_mmdit 33.9 to 20.9 ms, simple_mmdit 12.9 to 11.0, peaks 3.50 to 1.85 and 1.43 to 1.08 GiB | fixed, `92a591c` |
-| 5 redundant work | `objectives/lm` head chunking at its default of 4 | 1.9 ms/step (2.2%) against one chunk, for 1.2 GiB | kept as the default; the sweep is in [Step benchmarks](benchmarks.md) |
-| 5 redundant work | `objectives/diffusion/objective.py:141`, `null = self.encode(...)` every step | a frozen encoder's forward on the unconditional tokens, once per step, inside the step; free with the table encoder used here, a text tower's forward at batch 1 with CLIP; not measured with CLIP | since fixed (see the correction below) |
-| 6 data path | `DevicePrefetchIterator` depth, `shard_batch` cost, main-thread placement | 0.15 to 0.25 ms/step waiting for a batch at depth 2, 8 and 32; placement 0.25 ms; the loop is bounded by dispatch, not the transfer | none found |
-| 7 sharding | the compiled step's `input_output_alias` | every state leaf aliased (396 of 396 on simple_dit, 143 of 143 on the decoder): donation happens | none found; collectives on a mesh not measured this pass |
-| 8 compile time | `Trainer.compile` | one compile per fit (class 2 row); the FLOP count reads the same executable | none found; the persistent cache was not timed this pass |
-| 9 memory | peak against the state, run-ahead against lockstep | simple_dit 0.82 GiB peak on a 303 MiB state, unchanged by run-ahead; hierarchical_mmdit 3.50 GiB on 847 MiB, 1.65 GiB of it the xla attention's fp32 logits | fixed by the class-5 row |
-
-The audit did not measure the `jax_default_matmul_precision` settings, remat
-on a step that fits in memory, XLA flags other than command buffers, or the
-cost of the class-1 eager scalars. (`bfloat16` matmul precision would change
-the numerics of the fp32 head, and the precision rule refuses it anyway.)
-
-Correction, 2026-09-22, checked against current main. The jitted `bookkeep`
-from the first class-1 row is on main (`src/dew/training/trainer.py`, called
-from `Trainer.fit`). The class-5 row about `objective.py:141` no longer
-matches the code. Correction, 2026-10-12: each step encodes the unconditional
-prompt's one row with the step's own towers (`DiffusionObjective.blank_conditions`
-in `src/dew/objectives/diffusion/objective.py`), so a restored tree conditions
-both branches; the cached encoding it replaced was baked into the step from the
-towers the objective was built with.
-
-### Comparison with PyTorch
-
-These are comparisons of the particular presets and input/timing paths
-named below, not general framework rankings. For the currently unresolved
-Qwen3.5-0.8B hybrid-backbone gap, see the scoreboard above; a new speed claim
-requires the same-session pair in the performance-gate section.
-
-[`tools/benchmark_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_torch.py) ran in a fresh venv with torch 2.14.0+cu130 and
-cuDNN 9.24. The run the week before used 2.11.0+cu128 with cuDNN 9.19. The
-flags were `--mode compile --warmup 20 --steps 100`, with the small presets
-and one process per row. The dew columns are the rows of
-`docs/benchmarks.md` and the table above:
-
-| case | dew ms/step | torch compile, reference attention | torch compile, SDPA cudnn | dew against the best torch row |
-|---|---:|---:|---:|---:|
-| simple_dit | 7.02 | 9.28 | 8.39 | 1.19x faster |
-| causal_transformer | 88.78 | 81.50 | 72.46 | 0.82x, torch faster by 18% |
-
-The week before, the decoder read 0.95x, but that figure compared the parity
-benchmark's fixed-batch decoder row (75.70) with torch's 72.18. The dew row
-here is the benchmark's own prefetching loop, at 88.78, so the two dew
-numbers are 13 ms apart. Of that, 1.9 ms is the chunked head and 3.8 ms is
-the decoder's own changes since `0653e64`. The remaining 7.6 ms is the gap
-between the fixed-batch row and this tool's loop at the same commit
-(`0653e64` reruns at 83.26 here on the same day). The DiT went from 1.16x
-the week before to 1.19x. On the newer torch, torch's SDPA row is 0.4 ms
-slower than the week before.
-
-Correction, 2026-10-01. The 0.82x row set Dew's loop, which places a fresh
-batch every step, against torch's run without `--h2d`, which keeps one batch
-on the device, and nothing showed that the 7.6 ms was loop overhead. At
-`61037036` I compared the two tools like with like: `tools/benchmark_step.py
---fixed-batch` against [`tools/benchmark_torch.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_torch.py) without `--h2d`, and Dew's
-default fresh-batch loop against `--h2d` (pinned host memory, copied every
-step). The runs used torch 2.13.0+cu130, transformers 5.17.0, `--mode
-compile --attention sdpa` and `--warmup 20 --steps 100`, with one process
-per row:
-
-| case | Dew, fixed | Dew, fresh | torch.compile, fixed | torch.compile, `--h2d` | Dew against torch, fixed / fresh |
-|---|---:|---:|---:|---:|---:|
-| causal_transformer, small preset | 63.68 | 63.63 | 49.44 (flash), 50.00 (cudnn) | 49.99 (cudnn) | 0.78x / 0.79x |
-| simple_dit, small preset | 7.46 | 7.43 | 8.53 (cudnn) | 8.07 (cudnn) | 1.14x / 1.09x |
-| simple_dit, width 768, 12 layers, batch 32 (`--size large`) | 76.09 | 76.11 | 76.40 (flash), 78.18 (cudnn) | 76.51 (flash), 78.38 (cudnn) | 1.00x / 1.01x |
-
-The torch decoder computes its head's product in bf16 (`--head-dtype
-bfloat16`, now the twin's default), as Dew's LM objective does; with the
-fp32 head the twin used before, torch ran at 72.38 ms. On these rows a fresh
-batch costs Dew nothing measurable, and `Trainer.fit` adds nothing on top
-(the host-time correction above).
-
-At `61037036` the decoder's 14 ms gap was its vocabulary head. With 8192
-tokens, vocabulary 50304 and three layers, the head is most of the step. Dew
-kept the logits in fp32 and fed their fp32 cotangent into the state product
-as two products, one of a bf16 high half and one of the rest; torch rounds
-both the logits and the cotangent to bf16. Three changes since then took the
-decoder to 52.2 ms against torch's 49.4 (the scoreboard above): the
-log-sum-exp and argmax in one pass, one bf16 copy of the cotangent for both
-products, and torch's rounding of the logits and their cotangent at the
-default precision.
-
-I traced both at `61037036`, XProf with command buffers off against
-torch.profiler. In ms per step, the forward's log-sum-exp and argmax read
-the fp32 logits in two passes, 5.1 against 1.3 for torch's fused
-log-softmax. The backward wrote the logits' cotangent three times in bf16
-(the high half, the rest, and the plain rounding for the head's own
-gradient), 6.7 against 2.7. Dew's GEMMs took 39.4 against torch's 33.9,
-about 3 of it from running the state product twice. Attention is 1.7 against
-1.3.
-
-On the large DiT the two frameworks spend the step differently (same
-profilers, ms per step). GEMMs take 44.5 against 47.2. The optimizer update
-takes 6.9 against 16.2, because XLA fuses Adam and the EMA into one pass
-over the state. Attention takes 5.3 against 4.4 for FlashAttention-2;
-cuDNN's 5.3 is its forward at 0.9, its backward at 2.9 and its two
-pre-Hopper backward helpers at 1.5. Dew's reductions and converts take 16.5
-(the bias gradients with the GELU backward 5.4, the norm statistics 1.9),
-against 5.8 for torch's elementwise and norm kernels and 8.9 for its copies.
 
 ## Attention kernels
 
@@ -1310,7 +995,7 @@ SXM at batch 2 (Mistral 1), the RTX 4080 at batch 1, jax 0.11.2, median of 20:
 | ModernBERT local layer: 8192 tokens, 12 heads of 64, 64 keys either side | xla | 46.96 | 1.12 | 26.61 | 0.40 | 47.23 | 0.59 |
 
 The 4080's backward takes no head over 192, so Gemma 3 stays off flash there. The sink rows are
-historical: flash no longer takes sinks (ledger 2410, 2026-10-29), its backward's D, `rowsum(dO O)` of
+historical: flash no longer takes sinks (since 2026-10-29), its backward's D, `rowsum(dO O)` of
 the rounded output, misreading a row a sink dominates (32 to 512 times the reference's error from
 float64 on an H100, packed with a window). 'auto' runs a whole-sequence call with sinks on the
 template where the template takes it, and on the generic path otherwise. Flash takes windows wherever its declared cell names it and it takes the call
@@ -1355,7 +1040,7 @@ tokens on a TPU v6e, and MaxText's attention took 50 ms of its own step;
 both ran at about 13% of the chip's peak. The table times the tiles on the
 forward plus backward of Qwen3-0.6B's attention (8 x 1024 tokens, 16 query
 heads over 8, 128 wide, causal, bf16), as the median of 7 rounds of 10 calls
-through `dew.nn.attention.splash_attention` at integration `89f8e2b9`:
+through `dew.nn.attention.splash_attention` at `89f8e2b9`:
 
 | forward tiles | backward tiles | backward kernels | ms |
 |---:|---:|---|---:|
@@ -1370,7 +1055,7 @@ through `dew.nn.attention.splash_attention` at integration `89f8e2b9`:
 Every configuration has the same errors against fp32 XLA at HIGHEST (out
 3.7e-3, dq 5.0e-3, dk 5.1e-3, dv 2.8e-3 of their maximum). So the kernel now
 tiles by 1024, narrowed to a divisor of each sequence, and runs its backward
-as one fused kernel. The training steps on the v6e (integration `a8a0654b`,
+as one fused kernel. The training steps on the v6e (`a8a0654b`,
 three rounds each, one batch kept on the device), in ms:
 
 | step | 512 tiles, dq and dkv apart | 1024 tiles, fused backward |
@@ -1983,7 +1668,7 @@ layers Dew unrolls, stepped in 479.4 and 479.1 ms with it and 479.5 and
 479.2 without (2a6e1d3d9's parent), and it failed XLA's schedule check
 (`hlo_schedule.cc:463`) in a two-process GPU pool's step.
 
-On the same pair, 2026-11-12, a second step (IG-SCALING-2XH100, row 5568) took the scheduler and three
+On the same pair, 2026-11-12, a second step took the scheduler and three
 all-gather thresholds: the scheduler hid about half the exposed communication, and the 1 GiB, 128 MiB and
 30 MiB thresholds stepped within 1% of each other, 128 MiB with the least peak memory.
 
@@ -2076,98 +1761,6 @@ SXMs over NVLink, land/gdn-unit 102918039, the median of steps 100 to 220:
 The profile's delta-net time fell from 175 to 95 ms over both devices, and
 every all-to-all and activation gather left the step.
 
-## UNet batch scaling
-
-These numbers show where the unet, the architecture whose step is least
-sensitive to batch, still has room to get faster. I adopted nothing from
-them.
-
-```
-python tools/benchmark_step.py --preset small --architectures unet \
-    --batch-size 16 --warmup 3 --steps 10
-```
-
-It ran once per batch size, and again with
-`--xla-flags=--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,WHILE`
-for the extended rows.
-
-| run | batch | ms/step |
-|---|---|---|
-| unet | 16 | 17.37 |
-| unet | 64 | 57.59 |
-| unet, command buffers extended | 16 | 17.12 |
-| unet, command buffers extended | 64 | 57.94 |
-
-Four times the batch costs 3.3 times the step. So about 4 ms of the 17.4 ms
-step (23%) does not scale with the batch, and 0.84 ms per sample does.
-Command buffers save 1.4% at batch 16 and nothing at batch 64.
-
-When first recorded, these rows had a utilisation column that read 1.7%, and
-the FLOP counter made it wrong. XLA's `cost_analysis()` cannot see inside
-the cuDNN convolution calls the backend emits, so it undercounted this model
-22.5 times. Counted from the optimized HLO, the unet runs at 40.5% of peak,
-as `docs/benchmarks.md` reports.
-
-## Muon against AdamW at equal tokens
-
-These rows ran on a CPU. They compare optimizers at equal token budgets, not
-accelerator speed, and the run is small enough that one workstation CPU does
-nine of them in under an hour.
-
-```
-curl -o data/shakespeare.txt --create-dirs \
-    https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
-dew data export data/shakespeare.txt data/shakespeare-byte --tokenizer byte --no-eos --read memory
-JAX_PLATFORMS=cpu taskset -c 0-5 python tools/optimizer_curve.py \
-    --dataset data/shakespeare-byte --optimizer muon --learning-rate 3e-3 \
-    --steps 2000 --emb-features 128 --num-layers 2 --num-heads 2 --seed 0 \
-    --out /tmp/muon-3e-3.json
-```
-
-The first command downloads the corpus, which is not in the repository. The
-last command ran once per arm, learning rate and seed.
-
-Conditions: `causal_transformer`, 128 wide, 2 layers, 2 heads, tied head,
-byte vocabulary of 256, sequence length 128, batch 16, 557,952 parameters,
-bf16 compute, weight decay 0.1 on both groups, no schedule, no clipping.
-2000 steps is 4,096,000 tokens, which is 3.75 passes over the 1,093,086
-training tokens of the Shakespeare corpus. 12th Gen i9-12900K, jax 0.11.1,
-`JAX_PLATFORMS=cpu`, six cores pinned per run, three runs at a time on
-disjoint cores. Every arm sees the same batches in the same order at the
-same seed, so a difference between two arms comes from the solver.
-
-There are three arms: `adamw` is AdamW, `muon` is Dew's Muon with its
-parameter groups, and `muon-unsplit` is `optax.contrib.muon` with its own
-ndim == 2 rule, which is how the 'muon' entry worked before the parameter
-groups. Final loss is the mean over the last 50 steps.
-
-| arm | lr 1e-3 | lr 3e-3 | lr 1e-2 |
-|---|---|---|---|
-| adamw | 1.4723 | 1.4842 | 1.5885 |
-| muon | 1.5229 | 1.4438 | 1.4713 |
-| muon-unsplit | 1.5762 | 1.4598 | 1.4916 |
-
-This table shows each arm at its own best learning rate, averaged over seeds
-0, 1 and 2, as the loss at five token counts:
-
-| arm | 0.51M | 1.02M | 2.05M | 3.07M | 4.10M |
-|---|---|---|---|---|---|
-| adamw, lr 1e-3 | 2.0136 | 1.7376 | 1.5737 | 1.5015 | 1.4764 |
-| muon, lr 3e-3 | 1.9885 | 1.6744 | 1.5179 | 1.4572 | 1.4386 |
-| muon-unsplit, lr 3e-3 | 2.2454 | 1.7646 | 1.5559 | 1.4812 | 1.4561 |
-
-Muon with the parameter groups reaches 1.4386 where AdamW reaches 1.4764,
-0.038 nats lower after the same tokens. The three seeds of an arm spread
-0.007 to 0.013, so the gap to AdamW is three times that noise. The gap to
-unsplit Muon is 0.018, one and a half times the noise, and the split version
-is ahead on each of the three seeds, by 0.016, 0.020 and 0.017. Raising the
-learning rate from each arm's best to 1e-2 costs Muon 0.028 (3.3 times its
-best rate) and AdamW 0.116 (10 times its best rate).
-
-These numbers say nothing about 0.4B parameters. The proposed 0.4B run
-would need a v5e-16; further measurements belong in the [roadmap](roadmap.md).
-The wall-clock times are not comparable either, because the runs shared a machine.
-
 ## Quantized training on the RTX 4080
 
 The fp8 trunk compiles and runs on the card, but the step does not get
@@ -2209,7 +1802,7 @@ Later the same day I ran the same benchmark with Dew at `1780f0a7` and vLLM
 0.30.0 in one session, alternating, two processes each. That Dew revision
 has the prefill's cuDNN attention, keeps the head's bf16 logits as bf16 and
 writes the cache as words (all described below). The table gives the range
-over every repeat. Another lane held the host's load average near 50
+over every repeat. The host's load average was near 50
 throughout:
 
 | slots | vLLM | Dew `1780f0a7` | Dew / vLLM, medians |
@@ -2244,14 +1837,14 @@ own. The kernel timings show the gain. At 64 rows over 384 slots it takes
 0.146 against 0.154 ms a layer, and 0.072 against 0.129 when every row has
 257 keys, with the same bits.
 
-Serving at integration `bcff9c5b` is consistent with that but shows no more,
+Serving at `bcff9c5b` is consistent with that but shows no more,
 because the host was loaded and the differences are inside its spread.
 Medians of 15 runs went from 5489-5510 to 5521-5619 tokens a second at 32
 slots, from 7175 to 7215 at 64, and from 8219 to 8343 at 128. Both sides had
 slow runs (the slowest 5196 and 4685 at 32 slots), and the tokens and
 log-probabilities are identical.
 
-On an A100 40 GB (Colab, jax 0.11.2) at integration `4d9d3787`, 2026-10-07,
+On an A100 40 GB (Colab, jax 0.11.2) at `4d9d3787`, 2026-10-07,
 with the Pallas paged decode kernel, Dew's two caches and vLLM 0.30.0 ran in
 one session, alternating, two rounds of two repeats, closed loop and then
 open loop at 16 requests a second on 32 slots and 32 on 128:
@@ -2290,7 +1883,7 @@ The paged kernel's own step is what remains: 5.1 against 4.1 ms a decode-only st
 ### The remaining gap, 2026-10-03
 
 At 64 slots Dew serves 7146 and 7197 tokens a second (medians of five runs,
-two processes, integration `87ee760d`) against vLLM 0.30.0's 7596-7609
+two processes, `87ee760d`) against vLLM 0.30.0's 7596-7609
 in-process (three runs, one process). The two schedule alike. Dew runs 265
 model steps a run and vLLM 267 (its scheduler's steps, counted in its engine
 process), and each admits up to 8 prompts a step next to the other rows'
@@ -2482,7 +2075,7 @@ deprecates, so I removed it; the rotation-only kernel stays on the
 `perf/prologue-bitwise` branch.
 
 Where the gap sits at 128 slots, and the prefill's attention, 2026-10-03. I
-traced a 128-slot run at integration `4f74b3a7` with command buffers off, so
+traced a 128-slot run at `4f74b3a7` with command buffers off, so
 each kernel is attributed to its program and HLO scope. Attention and GEMMs
 are at parity: cuDNN's decode attention took 259 us a call against vLLM
 FA2's 266, and the GEMMs 4.68 against 4.74 ms a step. The gap is the small
@@ -2537,7 +2130,7 @@ isolation the decode write went from 0.113 to 0.099 ms and admission's from
 0.627 to 0.277. The served tokens and log-probabilities are bitwise the same
 at 32, 64 and 128 slots, and the run's device busy time went from 2165.6 to
 2149.5 ms at 64 slots and from 3704.2 to 3649.5 ms at 128 (two traced runs
-each, integration `88a13ac4`).
+each, `88a13ac4`).
 The direct whole-word bit-identity test for this change was cut; the timings above are historical measurements.
 
 The cache's validity, derived, 2026-10-04. Each attention cache stored a
@@ -2560,7 +2153,7 @@ requests as a Poisson process at each rate (seeded per slot count) to a
 server that queues them. Time to first token (TTFT) runs from a request's
 arrival, and the token gap is each decoding row's time between consecutive
 tokens. I served Qwen3-0.6B with the same prompts and outputs on the RTX
-4080 on a quiet host, with Dew at integration `18eef8dc` and then with
+4080 on a quiet host, with Dew at `18eef8dc` and then with
 bucketed admission, in the same session as vLLM 0.30.0:
 
 | slots | rate | Dew `18eef8dc` tok/s, TTFT p50 / p99, gap p99 (ms) | Dew bucketed | vLLM |
@@ -2619,7 +2212,7 @@ then reads its row as a decode step does, and a prompt that starts its row
 reads its own keys. The decode-only program is untouched; its optimized HLO
 is identical to integration's and its device time per run is the same
 (2540.4 against 2540.0 ms at 128 slots). In one session on a quiet host, I
-compared Dew at integration `28a677b6` (bucketed admission), Dew with the
+compared Dew at `28a677b6` (bucketed admission), Dew with the
 mixed step, and vLLM 0.30.0:
 
 | slots | rate | Dew `28a677b6` TTFT p50 / p99, gap p99 (ms) | Dew mixed | vLLM |
@@ -2715,7 +2308,7 @@ alone does transpose the pools, so a probe of one layer misleads here.
 A GPU decode step now reads the pages through Dew's own Pallas decode
 kernel (`decode_attention.attend_paged`, the dense decode kernel's
 arithmetic over a page table), not cuDNN's paged attention. On the same
-A100 at integration `75c8d3e8`, two rounds alternating, the paged cache
+A100 at `75c8d3e8`, two rounds alternating, the paged cache
 served 12372-12387 tokens a second closed loop at 128 slots against
 cuDNN's 11400-11406 (+8.6%), and 7387-7397 against 7041-7265 at 32; at 32
 requests a second on 128 slots a token gap's p50 fell from 8.82-8.88 to
@@ -2868,7 +2461,7 @@ The A100 rows come from two sessions: 128 slots with three trees alternating
 and two rounds, and 32 slots, with two rounds. On the A100 at 128 slots,
 stochastic rounding serves 98.4% of the nearest rounding's throughput,
 9.1-9.7% more than the fp32 state. The RTX 4080 rows are one session on
-2026-10-07, main `c6c0b38c` (the fp32 state) against integration `27ee0685`
+2026-10-07, main `c6c0b38c` (the fp32 state) against `27ee0685`
 (the state as shipped) and vLLM 0.30.0, two rounds in alternating order. At
 128 slots Dew serves 1.10-1.16 times vLLM, against 0.83-0.86 with the fp32
 state. At 32 slots both Dew trees ran 13-25% faster in the second round than
@@ -2954,7 +2547,7 @@ row and 0.55 ms of layout copies. A one-token form of the masked conv
 row's state. And the vocabulary head's and the MLP's GEMMs run over 128
 rows, while reading their weights the same as at 32.
 
-Here is the same session against vLLM 0.30.0 at integration `092b29ed`
+Here is the same session against vLLM 0.30.0 at `092b29ed`
 (with the decode kernel, the folded attention and idle rows skipped), on a
 quiet host, with Dew and vLLM alternating over two rounds:
 
@@ -2984,7 +2577,7 @@ reproduce the Dew side, note that `tools/benchmark_lm_serving.py` asks
 refuses because it declares no `kv_cache` layout. These runs dropped that
 request; the dense cache is the default anyway.
 
-On an A100 40 GB (Colab) at integration `5fd36bf2`, with the decode kernels
+On an A100 40 GB (Colab) at `5fd36bf2`, with the decode kernels
 and idle rows skipped, Dew and vLLM 0.30.0 ran in one session, alternating,
 two rounds, except that the session ended before vLLM's second 128-slot
 round:
@@ -3008,7 +2601,7 @@ nears its throughput. vLLM's median token gap is shorter at 128 slots and
 32 slots and 8 a second (2.97-2.99 against 2.85-3.21). Its gap p99 is 61-70 ms
 against Dew's 16-23. vLLM ran its defaults through
 `tools/benchmark_lm_serving.py --backend vllm-engine`. A rerun at
-integration `4d9d3787` (2026-10-07, the session of the A100 Qwen3-0.6B table
+`4d9d3787` (2026-10-07, the session of the A100 Qwen3-0.6B table
 above) gave Dew 6419-6510 tokens a second against vLLM's 4868-5080 at 32
 slots (1.26-1.34 times) and 9597-9861 against 7856-7927 at 128 (1.21-1.26).
 Open loop at the same rates, Dew's TTFT p50 was 21-39 ms against vLLM's
@@ -3349,7 +2942,7 @@ RTX 4080, two alternating rounds, in ms:
 
 No row moved to another rung of the fit ladder. The MoE gains nothing,
 because its experts run through the grouped matmul, which reads them another
-way. On an A100 40 GB (Colab, integration `87ee760d`, copies off and on in
+way. On an A100 40 GB (Colab, `87ee760d`, copies off and on in
 one session, two alternating rounds, ms):
 
 | row | before | copies | peak GiB |
@@ -3493,13 +3086,13 @@ So a Qwen3.5-0.8B's projections (1024 wide) stay in bf16, and a 9B's attention a
 projections gain. That FP8 GEMM did not hold the accuracy gate on an H100: Hopper's FP8 tensor cores
 keep a narrower running sum, and at 512 x 4096 x 4096 its product lay 291 times the dequantized fp32
 product's distance from float64 at the highest precision (3011 times at the default), however K was
-split (ledger 1625). The product now runs on Dew's own FP8 GEMM where a GPU's tensor cores take FP8
+split. The product now runs on Dew's own FP8 GEMM where a GPU's tensor cores take FP8
 (Hopper's and Blackwell's: the GEMM template's FP8 MMA, each 128-deep step's product promoted into the
 fp32 sum apart), 2.8 to 12.8 times nearer float64 than cuBLASLt's FP8 GEMM on the same inputs
-(FS-FP8-PROOF3), at 1.36 times its time at a training shape (row 3620); elsewhere (an A100, a CPU) it
+at 1.36 times its time at a training shape; elsewhere (an A100, a CPU) it
 multiplies the codes as exact bf16 values summed in fp32. A frozen FP8 base keeps two E4M3 copies of each
 kernel, the forward's and the input gradient's, two bytes a parameter as bf16's are, so its gain is the
-products' rate: on an H100 (FS-1625-TIME1) Qwen3-8B's wide projections run in 0.89 to 0.98 times bf16's
+products' rate: on an H100 Qwen3-8B's wide projections run in 0.89 to 0.98 times bf16's
 time and its 4096 x 4096 query projection in 1.09 to 1.15 times. Which sites run FP8 is that measurement on the run's own GPU and token count
 (`measured_fp8_sites`), recorded with the generation it was taken on; another generation is
 refused rather than reusing it. The function changes by E4M3's rounding of both operands.
@@ -3535,7 +3128,7 @@ Kernel matrix, 2026-09-22, jax 0.11.2, forward plus backward medians, every cell
 ### The Mamba-2 SSD scan: `ssd_kernel_runs`
 
 [`tools/benchmark_ssd.py`](https://github.com/AshishKumar4/dew/blob/0bbb9fdd54430500517321ff787cb5cba6ae8423/tools/benchmark_ssd.py), forward plus backward, batch 1, 8 heads of 64, state 128, jax 0.11.2. These
-were timed as the gradients alone, which let XLA drop the forward's readout (ledger 1574); the benchmark
+were timed as the gradients alone, which let XLA drop the forward's readout; the benchmark
 now times the scan's outputs with their VJP, and the rows wait on a re-measure:
 
 | device | chunk | length | XLA | Pallas kernel |

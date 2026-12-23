@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import base64
 import dataclasses
-import functools
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 from dew._records import JSON, boolean, integer, json_value, listed, record, text
 
@@ -247,7 +246,20 @@ type Cursor = Global | Ramped
 """A stream's place typed, as it stands after a batch (`dew.data.dataset.Cursored`): encoded only where a
 checkpoint stores it or a stream is restored to it (`stored`), not after every batch the stream reads."""
 
-type Place = bytes | Cursor | None
+@dataclasses.dataclass(frozen=True)
+class Unread:
+    """The place of a stream a run has not opened, read where a checkpoint stores it or a branch restores it
+    (`stored`) and nowhere else: a fit at its cap already rolls an update back with no read of its data, and
+    opens its stream only where a save or a branch needs where it starts, every process together, as each
+    stores it (`read` agreed: a share one process fails to open fails all of them there)."""
+
+    read: Callable[[], Read]
+
+
+type Read = bytes | Cursor | None
+"""A stream's place as it was read: its bytes, its typed place, or none."""
+
+type Place = Read | Unread
 """A run's data position as its prefetch hands it on: a stream's bytes, its typed place, or none."""
 
 
@@ -258,8 +270,9 @@ def encoded(place: Cursor) -> bytes:
 
 def stored(place: Place) -> bytes | None:
     """`place` as the bytes a checkpoint stores and a stream restores (`encoded`), bytes and none as they
-    are: the one encoding of a run's typed place."""
-    return encoded(place) if isinstance(place, (Global, Ramped)) else place
+    are, an unread one read first (`Unread`): the one encoding of a run's typed place."""
+    read = place.read() if isinstance(place, Unread) else place
+    return encoded(read) if isinstance(read, (Global, Ramped)) else read
 
 
 def global_of(place: bytes | Cursor) -> Global:
@@ -307,8 +320,7 @@ class Phased:
     the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
     (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
     that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
-    committed tokens each finished phase ended at (`tokens`); and the count of shares the checkpoint holding
-    it proves it was read over (`shares`, `dew.data.balance.shares_held`), None where none states it."""
+    committed tokens each finished phase ended at (`tokens`)."""
 
     phase: int
     ends: tuple[int, ...]
@@ -317,7 +329,6 @@ class Phased:
     encoded: bool
     steps: int
     tokens: tuple[int, ...]
-    shares: int | None = None
     stages: str | None = None
     """The rule the run staged its phases by, None of a run an earlier Dew staged (`Global.stages`)."""
 
@@ -355,21 +366,9 @@ def phased(held: Mapping[str, object]) -> Phased:
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    shares, stages = held.get("shares"), held.get("stages")
+    stages = held.get("stages")
     return Phased(phase, ends, identities, own, encoded, steps, tokens,
-                  None if shares is None else integer(shares, "the saved count of shares"),
                   None if stages is None else text(stages, "the saved staging rule"))
-
-
-def shares_proven(position: bytes, count: int) -> bytes:
-    """`position`, a read of phases' (`STEP_PHASES`), holding `count`, the shares the checkpoint holding it
-    was read over (`Phased.shares`), which its finished phases' identities an earlier Dew saved without it
-    are read by (`dew.data.dataset.StepPhases`); whatever reader's position it holds, none on a token
-    clock's boundary among them. A position of any other kind, or one stating the count it was read over, as
-    it is."""
-    if (held := _enveloped(position, STEP_PHASES)) is None or "shares" in held:
-        return position
-    return json.dumps({STEP_PHASES: {**held, "shares": count}}).encode()
 
 
 def per_share(position: bytes) -> Mapping[str, object]:
@@ -445,96 +444,70 @@ def unplaced(order: dict[str, JSON] | list[JSON] | str | int | float | bool | No
     return order
 
 
-def place(position: bytes) -> Mapping[str, object]:
-    """The place a position any process count reads (`translates`) names, as every process that wrote it
-    holds it: the position with each order in it, a global position's, its finished phases' and its
-    data plan's, an elastic read's plan's, without its sources' descriptions (`unplaced`). Processes
-    that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
-    place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
-    reader's position are read the same way."""
-    return _walked(position, None)[1]()
+@dataclasses.dataclass(frozen=True)
+class _Enveloped:
+    """A position decoded once through every envelope a Dew read writes (row 19809: `place` and `plans` each
+    walked them apart): a read of phases' own reader's (`phases`, its reader's position decoded in `inner`), a
+    global position's (`globally`, `decode`), a ramp's read's (`ramp`, its source decoded in `inner`), else
+    the bytes as written (`written`: an elastic or per-share read's, or another reader's)."""
+
+    written: bytes
+    phases: Mapping[str, object] | None = None
+    globally: Global | None = None
+    ramp: Ramped | None = None
+    inner: _Enveloped | None = None
 
 
-def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]) -> bytes:
-    """`position` with each data plan's record it holds (`dew.data.plan.Plan.record`) rewritten by `rewrite`,
-    through every envelope a Dew read writes, as `place` reads them: a read of phases' own reader's
-    (`phased`), a global position's (`decode`; a read of phases' plans each, `_replanned`), a ramp's read's
-    (`ramped`), an elastic or per-share read's (`PLAN`, `per_share_read`); one that holds none, or whose
-    plans `rewrite` leaves as they are, as it is, byte for byte (row 17627: a share's own position read back
-    from its checkpoint was another's bytes)."""
-    return _walked(position, lambda plan, _: rewrite(plan))[0]
-
-
-type _RewriteAt = Callable[[Mapping[str, object], int | None], Mapping[str, object]]
-
-
-def replanned_at(position: bytes, rewrite: _RewriteAt) -> bytes:
-    """`replanned` passing each data plan alongside its ramp origin offset in records (`Global.origin`, each
-    phase's `start + shift` in a global phases cursor, or `Ramped.origin` for an elastic ramped cursor; None
-    for non-ramped envelopes), preserving exact bytes when `rewrite` leaves every plan unchanged."""
-    return _walked(position, rewrite)[0]
-
-
-def _replanned_global(globally: Global, rewrite: _RewriteAt) -> Mapping[str, object]:
-    assert globally.plan is not None
-    held = record(globally.plan, "saved data plan")
-    if "phases" in held:
-        shifts = globally.shifted
-
-        def phased_at(index: int, phase: JSON, key: str) -> Mapping[str, object] | None:
-            if phase is None:
-                return None
-            start = (globally.completed[index - 1][1]
-                     if index and index - 1 < len(globally.completed) else 0)
-            return rewrite(record(phase, key), start + shifts.get(index, 0))
-
-        raw = listed(held["phases"], "saved phase plans", read=lambda value, _: value,
-                     what="phases' data plans")
-        return {"phases": [phased_at(index, value, f"saved phase plans[{index}]")
-                           for index, value in enumerate(raw)]}
-    return rewrite(held, globally.origin)
-
-
-def _walked(position: bytes, rewrite: _RewriteAt | None,
-            offset: int | None = None) -> tuple[bytes, Callable[[], dict]]:
-    """The one walk of `position` through every envelope a Dew read writes (a read of phases' own reader's,
-    `phased`; a global position's, `decode`; a ramp's read's, `ramped`; an elastic or per-share read's,
-    `PLAN`, `per_share_read`), each child walked as its envelope holds it: its bytes with each data plan's
-    record rewritten by `rewrite` (`replanned`/`replanned_at`; byte for byte where none changes, or `rewrite`
-    is None), and its place, read where asked (`place`): every field its read restores by, each order and
-    plan in it unplaced (row 17823: the two walked it apart, and the ramp's place left out its origin)."""
+def _decoded(position: bytes) -> _Enveloped:
+    """`position`'s envelopes, each read once (`_Enveloped`), its phase reader's and ramp source's in turn."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
         # position table on another process count refuses a damaged one as the read would (row 17501).
         own = phased(held).position
-        if own is None:
-            return position, lambda: {STEP_PHASES: {**held, "position": None}}
-        moved, placed = _walked(own, rewrite, None)
-        if moved != own:
-            written = {**held, "position": base64.b64encode(moved).decode()}
-            position = json.dumps({STEP_PHASES: written}).encode()
-        return position, lambda: {STEP_PHASES: {**held, "position": placed()}}
+        return _Enveloped(position, phases=held, inner=None if own is None else _decoded(own))
     if (globally := decode(position)) is not None:
-        if globally.plan is not None and rewrite is not None:
-            plan = _replanned_global(globally, rewrite)
-            if plan != globally.plan:
-                globally = dataclasses.replace(globally, plan=plan)
-                position = encode(globally)
-        return position, functools.partial(_global_place, globally)
+        return _Enveloped(position, globally=globally)
     if (read := ramped(position)) is not None:
-        source, placed = _walked(read.source, rewrite, read.origin)
-        if source != read.source:
-            read = dataclasses.replace(read, source=source)
-            position = encode_ramped(read)
-        return position, lambda: {RAMPED: {**dataclasses.asdict(read), "source": placed()}}
-    if rewrite is not None and _dew_read(position) and (shared := per_share_read(position)) is not None and (
-            PLAN in shared[1]):
-        elastic, state = shared
-        plan = record(state[PLAN], "saved data plan")
-        if (rewritten := rewrite(plan, offset)) != plan:
-            state = {**state, PLAN: rewritten}
-            position = json.dumps({REPLICATED: state} if elastic else state).encode()
-    return position, functools.partial(_shared_place, position)
+        return _Enveloped(position, ramp=read, inner=_decoded(read.source))
+    return _Enveloped(position)
+
+
+def place(position: bytes) -> Mapping[str, object]:
+    """The place a position any process count reads (`translates`) names, as every process that wrote it
+    holds it: every field its read restores by, each order in it, a global position's, its finished phases'
+    and its data plan's, an elastic read's plan's, without its sources' descriptions (`unplaced`). Processes
+    that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
+    place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
+    reader's position are read the same way."""
+    return _placed(_decoded(position))
+
+
+def _placed(read: _Enveloped) -> Mapping[str, object]:
+    if read.phases is not None:
+        return {STEP_PHASES: {**read.phases, "position": None if read.inner is None else _placed(read.inner)}}
+    if read.globally is not None:
+        return _global_place(read.globally)
+    if read.ramp is not None:
+        assert read.inner is not None  # a ramp's source, decoded with it (`_decoded`)
+        return {RAMPED: {**dataclasses.asdict(read.ramp), "source": _placed(read.inner)}}
+    return _shared_place(read.written)
+
+
+def plans(position: bytes) -> Iterator[Mapping[str, object]]:
+    """Each data plan's record (`dew.data.plan.Plan.record`) `position` holds, through every envelope a Dew
+    read writes (`_decoded`): a read of phases' own reader's, a global position's (each of its phases'), a
+    ramp's read's, an elastic or per-share read's (`PLAN`); none where another reader wrote it."""
+    read: _Enveloped | None = _decoded(position)
+    while read is not None and (read.phases is not None or read.ramp is not None):
+        read = read.inner
+    if read is None:
+        return
+    if read.globally is not None:
+        if read.globally.plan is not None:
+            yield from _each_plan(read.globally.plan)
+    elif (_dew_read(read.written) and (shared := per_share_read(read.written)) is not None
+          and PLAN in shared[1]):
+        yield record(shared[1][PLAN], "saved data plan")
 
 
 def _global_place(globally: Global) -> dict:
@@ -551,26 +524,26 @@ def _shared_place(position: bytes) -> dict:
                          for name, value in _held(position, REPLICATED).items()}}
 
 
-def _replanned(plan: Mapping[str, object], rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]
-               ) -> Mapping[str, object]:
-    """A data plan's record rewritten by `rewrite`, or a read of phases' plans
-    (`dew.data.dataset.PhasedStream`: each phase's, None where it states none), each so."""
-    held = record(plan, "saved data plan")
-    if "phases" in held:
-        def phased(phase: JSON, key: str) -> Mapping[str, object] | None:
-            return None if phase is None else _replanned(record(phase, key), rewrite)
-
-        return {"phases": listed(held["phases"], "saved phase plans", read=phased, what="phases' data plans")}
-    return rewrite(held)
+def _each_plan(plan: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """The records in a data plan's record: each phase's of a read of phases (`dew.data.dataset.PhasedStream`;
+    one that states none is passed over), else itself."""
+    if "phases" not in plan:
+        return [plan]
+    phases = listed(plan["phases"], "saved phase plans", read=json_value, what="phases' data plans")
+    return [record(phase, "saved phase plan") for phase in phases if phase is not None]
 
 
 def _unplaced_plan(plan: Mapping[str, object]) -> Mapping[str, object]:
     """A data plan's record (`dew.data.plan.Plan.record`) with its order unplaced (`unplaced`), or a
-    read of phases' plans, each so (`_replanned`)."""
-    def unplacing(held: Mapping[str, object]) -> Mapping[str, object]:
-        return {**held, "order": unplaced(json_value(held["order"], "saved plan order"))}
+    read of phases' plans, each so, None where it states none."""
+    if "phases" not in plan:
+        return {**plan, "order": unplaced(json_value(plan["order"], "saved plan order"))}
 
-    return _replanned(plan, unplacing)
+    def phased_plan(phase: JSON, key: str) -> Mapping[str, object] | None:
+        return None if phase is None else _unplaced_plan(record(phase, key))
+
+    return {"phases": listed(plan["phases"], "saved phase plans", read=phased_plan,
+                             what="phases' data plans")}
 
 
 def _held(position: bytes, key: str) -> dict:

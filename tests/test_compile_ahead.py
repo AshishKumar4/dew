@@ -30,6 +30,7 @@ from dew.data.pipeline import DeviceStep
 from dew.nn.kernels.generation import chosen as attended
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
+from dew.objectives.lm.objective import Samples
 from dew.optim import AdamW, OptimConfig
 from dew.registry import models
 from dew.telemetry.compiles import Compiles
@@ -41,6 +42,16 @@ pytestmark = pytest.mark.greedy_extraction
 
 VOCAB, SEQ_LEN, BATCH = 96, 16, 8
 TINY_SHARD = 256
+PREVIEW = Samples([1, 2, 3], 4)
+"""A fine-tune's preview: four tokens drawn past a three-token prompt at each evaluation."""
+
+
+def previewing_fit(validation) -> dict:
+    """The fit a fine-tune compiled ahead is asked for and runs (`test_gpu_compile_ahead`): eight steps,
+    logged every second, evaluated on `validation` every third and previewed there, saved every third step
+    and not past the last."""
+    return {"steps": 8, "log_every": 2, "eval_every": 3, "validation": validation, "preview": True,
+            "checkpoint_every": 3, "checkpoint_final": False}
 LADDER_VOCAB = 16384
 """Choose logits large enough to distinguish tiled heads from split batches."""
 TILED_VOCAB, TILED_BATCH = 512, 4096
@@ -78,15 +89,17 @@ def gpus(generation: str, count: int = 1, limit: int = 2**36) -> tuple:
 
 
 def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None, inspection=None,
-              tracker=None, dtype: str | None = None, vocab: int = VOCAB, links=None):
-    """A tiny decoder's fine-tuning trainer on `mesh`: its attention the run's kernel (`attending`)."""
+              tracker=None, dtype: str | None = None, vocab: int = VOCAB, links=None, samples=None,
+              checkpoints=None):
+    """A tiny decoder's fine-tuning trainer on `mesh`: its attention the run's kernel (`attending`), its
+    preview drawing `samples` where given, saved to `checkpoints`."""
     fields = {**TINY_DECODER, **({} if width is None else {"emb_features": width}),
               **({} if remat is None else {"remat": remat}), **({} if dtype is None else {"dtype": dtype})}
     model = models.build("causal_transformer", vocab_size=vocab, **fields, num_kv_heads=2)
-    return Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
-                   advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD), ahead=ahead,
-                                            inspection=inspection, links=links),
-                   split=split, tracker=tracker)
+    return Trainer(LMObjective(model, SEQ_LEN, samples=samples), optax.adam(1e-3), key=jax.random.key(0),
+                   mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD), ahead=ahead,
+                                                       inspection=inspection, links=links),
+                   split=split, tracker=tracker, checkpoints=checkpoints)
 
 
 def need_ahead(trainer, rows) -> int:
@@ -125,6 +138,27 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
               if collective(op.op) == "all-reduce" and op.runs > 1]
     assert not looped, looped
 
+
+
+def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for():
+    """A fit compiled ahead asking for a preview (`previewing_fit`) compiles its previews' sampling with its
+    evaluations' programs though the trainer compiling it holds no tracker, as a run's configuration compiles
+    one ahead (`RunConfig.compiled_ahead`), whose tracked run then draws them: more programs than the same
+    fit asking for none (row 19793: they compiled on the GPU at the run's first evaluation)."""
+    from dew.data.sources.memory import Memory
+    from dew.training.ahead import compile_ahead
+
+    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
+    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+
+    def programs(*, preview: bool) -> set[str]:
+        trainer = fine_tune(MeshSpec().build(gpus("sm80")), samples=PREVIEW)
+        assert trainer.tracker is None
+        fit = {**previewing_fit(validation), "preview": preview}
+        return set(compile_ahead(trainer, batch, fit=fit).starts)
+
+    previewed, plain = programs(preview=True), programs(preview=False)
+    assert previewed > plain, (sorted(previewed - plain), sorted(plain - previewed))
 
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):

@@ -200,10 +200,11 @@ def called_on(task: TextGeneration) -> Callable[[list[list[int]], int], Draws]:
 def assert_served_as_its_forward(served: TextGeneration, serve: Callable[[list[list[int]], int], Draws],
                                  canonical: nn.Module, prompts: int, compute, steps: int = 4) -> None:
     """A served task's greedy continuation is its model's (testing.md: an argmax held at a stated margin): on
-    `prompts` prompts of two tokens drawn so that every step of each one's float64 greedy walk
-    (`model_support.greedy_walk` over `serving_truth`) clears the top-2 margin the served `compute` dtype's
-    rounding moves a logit by (`selection_margins`: MARGIN, or NARROW_MARGIN in bfloat16), the tokens `serve`
-    serves them (`Draws`) are the walk's and every generated token's log-probability is finite."""
+    `prompts` prompts of six tokens, their first four alike, drawn so that every step of each one's float64
+    greedy walk (`model_support.greedy_walk` over `serving_truth`) clears the top-2 margin the served
+    `compute` dtype's rounding moves a logit by (`selection_margins`: MARGIN, or NARROW_MARGIN in bfloat16),
+    the tokens `serve` serves them (`Draws`) are the walk's and every generated token's log-probability is
+    finite."""
     from model_support import greedy_walk
 
     wide, weights = serving_truth(served, canonical)
@@ -226,8 +227,9 @@ def assert_served_as_its_forward(served: TextGeneration, serve: Callable[[list[l
         return walks[key]
 
     def drawn(seed: int) -> np.ndarray:
-        return np.random.default_rng([0x5E7, seed]).integers(1, canonical.vocab_size, (prompts, 2)).astype(
-            np.int32)
+        rows = np.random.default_rng([0x5E7, seed]).integers(1, canonical.vocab_size, (prompts, 6))
+        rows[:, :4] = rows[0, :4]
+        return rows.astype(np.int32)
 
     rows = clearing(drawn, lambda rows: all(walked(row)[1] > least for row in rows))(0)
     for row, (tokens, length, log_probs) in zip(rows, serve([list(row) for row in rows], steps), strict=True):
@@ -471,10 +473,12 @@ PROMPTS = (1, 3)
 """A served batch's prompts: one alone, or three together."""
 
 
-SERVERS = {"paged": {"cache": PagedKV(page_size=16, pages=12)}, "speculative": {}}
-"""Each way a cell serves its prompts through a server (`Server.from_task`), each prompt a request: over a
-paged cache, pages of 16 tokens pooled over its rows; or drafting speculative blocks (its task's
-`Speculative` strategy) over the dense cache a server speculates over."""
+SERVERS = {"paged": {"slots": 2, "cache": PagedKV(page_size=4, pages=4, prefix_cache=True)},
+           "speculative": {"slots": 2, "chunk": 3}}
+"""Each way a cell serves its prompts through a server (`Server.from_task`), each prompt a request, one more
+than its two slots: over a pool of four pages of four tokens, whose first the prompts share and which two rows
+outgrow, one preempted and seated again; or drafting speculative blocks (its task's `Speculative` strategy),
+its prompts prefilled in pieces beside them."""
 SERVING = ("batch", *SERVERS)
 """Each way a cell serves its prompts: one call of its task over them all (a batch), or a server's way
 (`SERVERS`)."""
@@ -506,8 +510,11 @@ def served_through(cell: Mapping, task: TextGeneration) -> Callable[[list[list[i
         return called_on(task)
 
     def serve(prompts: list[list[int]], steps: int) -> Draws:
-        server = Server.from_task(task, slots=len(prompts), capacity=64, **SERVERS[cell["serving"]])
-        return [draws_of(generation)[0] for generation in server(prompts, steps, key=0)]
+        server = Server.from_task(task, capacity=64, **SERVERS[cell["serving"]])
+        draws = [draws_of(generation)[0] for generation in server(prompts, steps, key=0)]
+        if cell["serving"] == "paged" and len(prompts) > 1:
+            assert server.prefix_hits and server.preempted
+        return draws
     return serve
 
 
@@ -515,7 +522,7 @@ def served(cell: Mapping, root: str) -> np.ndarray:
     """The cell's served greedy continuation of its batch's prompts, served its way (`served_through`): each
     row's prompt and new tokens, one row after another."""
     task, _ = serving_task(cell)
-    prompts = [[3, 4], [5, 6], [8, 9]][:cell["prompts"]]
+    prompts = [[1, 2, 3, 4, *last] for last in ([3, 4], [5, 6], [8, 9])][:cell["prompts"]]
     with run_precision(numerics_of(cell["precision"])):
         draws = served_through(cell, task)(prompts, 4)
     return np.concatenate([tokens[:len(prompt) + length]
@@ -568,7 +575,8 @@ def assert_served_alike(task: TextGeneration, vocab: int) -> None:
     prompts, steps = [[3, 4, 5], [6, 7, 8], [9, 10, 11]], 4
     once = called_on(task)(prompts, steps)
     again = called_on(task)(prompts, steps)
-    paged = served_through({"serving": "paged"}, task)(prompts, steps)
+    server = Server.from_task(task, slots=3, capacity=64, cache=PagedKV(page_size=16, pages=12))
+    paged = [draws_of(generation)[0] for generation in server(prompts, steps, key=0)]
     for (tokens, length, log_probs), (tokens_again, length_again, log_probs_again), (
             served_tokens, served_length, served_log_probs) in zip(once, again, paged, strict=True):
         assert (length, length_again, served_length) == (steps, steps, steps)
@@ -653,6 +661,31 @@ def _pipelines() -> tuple[str, ...]:
     return tuple(PIPELINES)
 
 
+def represents(cell: Mapping, run: Path) -> None:
+    """A trained JEPA run's target encoder (the context encoder's average) moved from where the run started
+    and stands apart from the live encoder, and its trained encoder's representations of a held batch are
+    finite and not all one value (row 15211)."""
+    from test_jepa import images
+
+    from dew.batch import part
+    from dew.objectives.jepa import JepaObjective
+    from dew.training import MeshSpec
+
+    devices = cell["devices"]
+    trainer = scenario_called.jepa_trainer(cell, MeshSpec(fsdp=devices).build(jax.devices()[:devices]))
+    objective = trainer.objective
+    assert isinstance(objective, JepaObjective)
+    held, _ = Checkpoints(str(run)).restore()
+    start, target, live = (jax.tree.leaves(tree["params"]["context_encoder"]) for tree in (
+        trainer.initial_state().ema, held["ema"], held["variables"]))
+    for other in (start, live):
+        assert target and any(not np.array_equal(np.asarray(one), np.asarray(two))
+                              for one, two in zip(target, other, strict=True))
+    represented = np.asarray(objective.encode(part(held["variables"], "context_encoder"), images(batch=4)),
+                             np.float32)
+    assert np.isfinite(represented).all() and np.ptp(represented) > 0
+
+
 PRECISIONS = ("32-true", "bf16-mixed")
 """The precisions a scenario's CPU cells train at (fp8 needs widths a multiple of 128)."""
 
@@ -679,7 +712,7 @@ SCENARIOS: Mapping[str, Scenario] = {
          "devices": (1, 2)}, trained=called("diffusion_trained"), sampled="imaged", claims=diffusion),
     "Representation learning": Scenario(
         {"precision": PRECISIONS, "devices": (1, 2), "read": ("memory", "indexed", "streamed")},
-        trained=called("jepa_trained"), pauses=True),
+        trained=called("jepa_trained"), claims=represents, pauses=True),
     "Online post-training": Scenario(
         {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
         trained=online_rl_trained, apart=("method",), claims=online_rl,

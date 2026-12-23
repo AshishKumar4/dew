@@ -49,14 +49,14 @@ if TYPE_CHECKING:
     from dew.inference.tasks import SavedRun
 
 
-def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
-    return DecisionModel(backbone.model, from_record(Head, head)).initialize_head(
+def _draw(head: nn.Module, backbone: nn.Module, key: jax.Array, variables: Variables) -> Variables:
+    return DecisionModel(backbone, from_record(Head, head)).initialize_head(
         key, variables, jnp.zeros((1, 1), jnp.int32))
 
 
 def initialized_head(head: nn.Module, backbone: Pretrained) -> Variables:
     """Initial variables for a release with an optional readout tensor file."""
-    return _draw(head, backbone, jax.random.key(0), backbone.variables)
+    return _draw(head, backbone.model, jax.random.key(0), backbone.variables)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,7 +69,7 @@ class DecisionHeadSource(HeadComponent):
 
     def axes(self, head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), backbone.variables)
-        return drawn_axes(partial(_draw, head, backbone), shapes)
+        return drawn_axes(partial(_draw, head, backbone.model), shapes)
 
     def build(self, backbone: Pretrained | None, dtype: str, *,
               shapes: Mapping[str, tuple[int, ...]] | None) -> Head:

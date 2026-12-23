@@ -1363,16 +1363,22 @@ def decode_step(hooks: recurrence.Hooks, state: jax.Array, query: jax.Array, key
     """A decode token's `(output, state')` through the shared recurrence, its operands as
     `stepped_per_shard` takes them: the step kernel per shard where `decode_kernel` picks it, else the
     portable step (`recurrence.step_reference`) in the operands' own precision, which the compiler
-    partitions."""
-    chosen = decode_kernel(state, groups=key.shape[1], fuses=False,
-                           io_dtype=value.dtype, hooks=hooks)
+    partitions. Streams of one dtype step in it; mixed streams in the step's working dtype, the value's and
+    the state's at least fp32 (`recurrence.step_reference`'s), the dtype the selector prices; the output in
+    the value's dtype either way."""
+    returned = value.dtype
+    mixed = len({query.dtype, key.dtype, value.dtype}) > 1
+    work = at_least_fp32(jnp.promote_types(value.dtype, state.dtype)) if mixed else value.dtype
+    query, key, value = (x.astype(work) for x in (query, key, value))
+    chosen = decode_kernel(state, groups=key.shape[1], fuses=False, io_dtype=work, hooks=hooks)
     if chosen in ('rime', 'step'):
-        return stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
-                                 skip=skip, kernel=chosen)
-    out, _, final = recurrence.step_reference(hooks, recurrence.Step(
-        state, query=query, key=key, value=value, log_decay=log_decay, beta=beta, active=active, rate=rate,
-        skip=skip))
-    return out, final
+        out, final = stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
+                                       skip=skip, kernel=chosen)
+    else:
+        out, _, final = recurrence.step_reference(hooks, recurrence.Step(
+            state, query=query, key=key, value=value, log_decay=log_decay, beta=beta, active=active,
+            rate=rate, skip=skip))
+    return out.astype(returned), final
 
 
 def decode_delta_rule(query, key, value, g, beta, state=None, *, starts=None):
@@ -1414,8 +1420,12 @@ class DecodeCase:
 
 
 def _rime_decode_plan(case: DecodeCase, sm: str) -> bool:
-    return (case.tokens == 1
-            and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm))
+    """Whether Rime steps a decode token of `case` alone between its caller's conv and norm on `sm`:
+    `rime.recurrence_step` where it plans one, else the staged step of that one token (a bf16 state's,
+    `recurrence.rime_token_plan`)."""
+    return case.tokens == 1 and (
+        recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm)
+        or recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype))
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:
@@ -1477,7 +1487,8 @@ def _decode_preferred(case: DecodeCase) -> str:
 
 RIME_DECODE = _rime_rows.rime_kernel(
     (), _rime_decode_plan,
-    "rime.recurrence_step requires fp32 state admitted by the native recurrence planner")
+    "Rime's decode step (rime.recurrence_step, or rime.recurrence_step_staged of the one token) admitted "
+    "by its native planner")
 
 DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
     Kernel('fused', (*_LAUNCH, _widths(fused=True),
@@ -1871,7 +1882,8 @@ class GatedDeltaNet(nn.Module):
         """A decode token's conv, gates, update and gated norm in one launch (`fused_token`), `held_scan`'s
         `token` over a token's own operands (its `sides`): the layer's gate pre-activations and output gate
         a row's, its decay's rate and bias a head's, its output read back in `operand` before the norm, as
-        the unfused token's."""
+        the unfused token's, and written in `operand`, the dtype its out projection reads it in (`__call__`),
+        so the launch rounds it once (Rime's staged step writes it in its tokens' dtype alone)."""
         hooks, taps = self._fused_hooks(operand), self.conv1d()[0]
 
         def built(sides, valid, starts):
@@ -1881,7 +1893,7 @@ class GatedDeltaNet(nn.Module):
                 widths=(self.head_k_dim, self.head_k_dim, self.head_v_dim),
                 per_row={'gate': sides['a'], 'beta': sides['b'], 'z': sides['z']},
                 per_head={'log_a': self.A_log, 'bias': self.dt_bias},
-                weight=lambda: self.norm.variables['params']['weight'], valid=valid, dtype=self.norm.dtype)
+                weight=lambda: self.norm.variables['params']['weight'], valid=valid, dtype=operand)
         return built
 
     @nn.compact

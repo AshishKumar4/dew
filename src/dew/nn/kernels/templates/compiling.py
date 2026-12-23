@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -159,16 +160,15 @@ class Attempt:
     several (`attempts`) knows which raised it."""
 
 
-def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-              background: bool = False) -> Attempt:
+def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Attempt:
     """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
     process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`CompileSlots`); its kernels'
-    binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
-    executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
-    step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
+    runs it (`compiled_at_once`); its kernels' binaries are read where it is kept (`settled`), in its
+    caller's thread, as reading them walks the executable's MLIR (`binaries`), which two threads at once
+    failed in (a Qwen3.5-4B step and its sampled step for a compile-only H100: `MLIRError: Failure while
+    executing pass pipeline`)."""
     try:
-        return Attempt(xla_compiled(lowered, options, background=background))
+        return Attempt(xla_compiled(lowered, options))
     # `Untuned` and its `CompiledOnDevice`, the latter raised before XLA compiles, held as XLA's own errors
     # are (the review of 3606, F3: one escaped several compiles unnamed).
     except (jax.errors.JaxRuntimeError, Untuned) as error:
@@ -381,56 +381,113 @@ def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
     return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
+_CHANGED = threading.Condition()
+"""Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`)."""
+
+
+class Behind[T](Future[T]):
+    """What work that no step waits on leaves (`behind`): once one waits on it, for its result or its
+    failure, the work's compiles are a step's own (`CompileSlots`), as are those of the work it is part of
+    (`within`, held while it runs by that work alone: a program holds its compile for the process, and must
+    not hold with it what a server's work left)."""
+
+    def __init__(self, within: "Behind | None" = None) -> None:
+        super().__init__()
+        self.awaited, self.within = False, (lambda: None) if within is None else weakref.ref(within)
+
+    def _waited_on(self) -> None:
+        if not self.done():
+            with _CHANGED:
+                self.awaited = True
+                _CHANGED.notify_all()
+            if (within := self.within()) is not None:
+                within._waited_on()
+
+    def result(self, timeout: float | None = None) -> T:
+        self._waited_on()
+        return super().result(timeout)
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        self._waited_on()
+        return super().exception(timeout)
+
+
+_BEHIND: contextvars.ContextVar[Behind | None] = _cache.untraced(
+    contextvars.ContextVar("dew_compiles_behind", default=None))
+
+
+@contextlib.contextmanager
+def behind(leaves: Behind) -> Iterator[None]:
+    """Work no step waits on, until one waits on what it `leaves`: each compile within the block, on this
+    thread or one it starts, takes a slot only where one is free, and holds none from a compile a step waits
+    on (`CompileSlots`)."""
+    with _records.scoped(_BEHIND, leaves):
+        yield
+
+
+def reserved() -> Behind:
+    """What a program's compile begun here leaves, part of the work behind the steps it is begun in."""
+    return Behind(_BEHIND.get())
+
+
 class CompileSlots:
-    """Share the process's compile capacity. Foreground callers get the next free slot before queued
-    background callers; an already running compile is never preempted. No holder waits for another process: a
+    """Share the process's compile capacity. A compile a step waits on waits for its own kind alone: one
+    behind the steps (`behind`), never preempted, holds no slot from it, or a step that met a small program
+    first as a larger pool's steps compiled waited those out on a host of one slot. One behind the steps
+    waits for both kinds, until a step waits on it (`Behind.awaited`). No holder waits for another process: a
     program over several takes no slot (`xla_compiled`), so there a compile behind the steps gives way to
     none, and compiles on several threads run at once."""
 
     def __init__(self, capacity: Callable[[], int]):
-        self._free, self._waiting = 1, 0
+        self._slots, self._waited, self._behind, self._waiting = 1, 0, 0, 0
         self._capacity: Callable[[], int] | None = capacity
-        self._changed = threading.Condition()
 
     @contextlib.contextmanager
-    def held(self, *, background: bool) -> Iterator[None]:
-        """A slot held for the block, taken as its priority allows."""
-        with self._changed:
+    def held(self) -> Iterator[None]:
+        """A slot held for the block, as its kind may take one: behind the steps within `behind`."""
+        leaves = _BEHIND.get()
+        with _CHANGED:
             # One compile fits on every host. Read the quota only when another compile wants its slot.
-            if self._free == 0 and self._capacity is not None:
-                self._free = self._capacity() - 1
-                self._capacity = None
-            if background:
-                self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
+            if self._waited + self._behind == self._slots and self._capacity is not None:
+                self._slots, self._capacity = self._capacity(), None
+            if leaves is not None:
+                _CHANGED.wait_for(lambda: leaves.awaited or (
+                    self._waited + self._behind < self._slots and self._waiting == 0))
+            behind = leaves is not None and not leaves.awaited
+            if behind:
+                self._behind += 1
             else:
                 self._waiting += 1
                 try:
-                    self._changed.wait_for(lambda: self._free > 0)
+                    _CHANGED.wait_for(lambda: self._waited < self._slots)
                 finally:
                     self._waiting -= 1
-            self._free -= 1
-            self._changed.notify_all()
+                self._waited += 1
+            _CHANGED.notify_all()
         try:
             yield
         finally:
-            with self._changed:
-                self._free += 1
-                self._changed.notify_all()
+            with _CHANGED:
+                if behind:
+                    self._behind -= 1
+                else:
+                    self._waited -= 1
+                _CHANGED.notify_all()
 
 
 _COMPILE_SLOTS = CompileSlots(compile_threads)
 
 
-def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-                 background: bool = False) -> jax.stages.Compiled:
+def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
+                 ) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`CompileSlots`, `background` where no step waits on it), but for a program over several
-    processes, whose compile waits for each of them to enter it (JAX asks whether every one's persistent
-    cache holds it): of two threads' programs, one held the only slot of one process and the other that of
-    its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no device run
-    has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run, is refused
-    before XLA compiles (`CompiledOnDevice`). Within
-    `compiled_once`, a program it compiled there already is its executable then."""
+    compile slots (`CompileSlots`, where one is free if no step waits on it: `behind`), but for a program
+    over several processes, whose compile waits for each of them to enter it (JAX asks whether every one's
+    persistent cache holds it): of two threads' programs, one held the only slot of one process and the other
+    that of its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no
+    device run has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run,
+    is refused before XLA compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there
+    already is its executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
         raise CompiledOnDevice(lowered)
@@ -441,7 +498,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
     def compile() -> jax.stages.Compiled:
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
-        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held(background=background)
+        slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
             with slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))
@@ -569,6 +626,28 @@ def read_offline() -> Iterator[None]:
         yield
 
 
+_PICKS_READ: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("dew_picks_read", default=None)
+
+
+@contextlib.contextmanager
+def picks_read() -> Iterator[list[str]]:
+    """Within the block, a GPU compile for a device's run measures nothing on the device: it takes each
+    tuned choice from the autotune cache the run's own compiles wrote, every one required (`targeted`), as a
+    compile-only one does, so a compile beside the run's steps (its validation warm,
+    `dew.training.evaluation.Evaluator.warmed`) adds no candidate kernel's memory or timing beside a step
+    (row 19705). The list it yields names each program holding a choice no compile measured yet
+    (`Untuned`), which compiles where it first runs instead (`dew.nn.kernels.options.OuterProgram`'s
+    collected call)."""
+    deferred: list[str] = []
+    with _records.scoped(_PICKS_READ, deferred):
+        yield deferred
+
+
+def deferred_picks() -> list[str] | None:
+    """The programs `picks_read` left to compile where they first run, None outside it."""
+    return _PICKS_READ.get()
+
+
 _KERNELS_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_kernels_read", default=False)
 
 
@@ -607,16 +686,19 @@ def autotuned(devices: Sequence) -> bool:
 def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
              ) -> jax.stages.CompilerOptions | None:
     """`options` for the target `lowered` compiles for. On compile-only GPUs
-    (`deviceless`) nothing runs to autotune a product on: a program a device will run (`for_devices`) takes
-    each tuned choice the device's runs left in the autotune cache, every one required
+    (`deviceless`) nothing runs to autotune a product on, and a compile beside a run's steps (`picks_read`)
+    measures nothing beside them: a program a device will run (`for_devices`) takes each tuned choice the
+    device's runs left in the autotune cache, every one required
     (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
     compile makes under the same key; one only read for its memory or text (a plan offline, a validation,
     a step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key,
     which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program
     holding a dot XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its
     GEMMs on cuBLAS, on a device or for one alike, read from the program and its device alone, opening no
-    backend. A run's own XLA_FLAGS setting keeps `options` as given. Every program compiled here takes it, a
-    run's step and every program it compiles ahead alike."""
+    backend. A run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run
+    asks, and a deviceless one or one beside the steps reads the cache alone at that level, which its level
+    0 turns off. Every program compiled here takes it, a run's step and every program it compiles ahead
+    alike."""
     devices = target_devices(lowered)
     if devices is None:
         return options
@@ -627,7 +709,9 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}
-    if deviceless(device) and xla_flag("xla_gpu_autotune_level") is None:
+    if (deviceless(device) or _PICKS_READ.get() is not None) and xla_flag("xla_gpu_autotune_level") != "0":
+        # At the level the run asks, its own `xla_gpu_autotune_level` kept: a run naming one still measures
+        # nothing beside its steps or where no device runs (row 19753).
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
                 "xla_gpu_require_complete_aot_autotune_results": True}
     return options
@@ -774,18 +858,20 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     if not modules:
         raise SettledWritten("a compile of no executable states no program to check its settled reads in")
     (module,) = modules
-    walked = hlo.walk(module)
-    instructions = {each.id: each for computation in walked.computations for each in computation.instructions}
-    within = {each.id: computation.id
-              for computation in walked.computations for each in computation.instructions}
+    if not hlo.states(module, SETTLED):
+        return
+    computations = hlo.computations_held(module)
+    ahead = [(each, places) for computation in computations for each in computation.instructions
+             if each.opcode == "custom-call" and each.custom_call_target == "mosaic_gpu_v2"
+             and (places := dict(each.frontend_attributes.map).get(SETTLED))]
+    instructions = {each.id: each for computation in computations for each in computation.instructions}
+    within = {each.id: computation.id for computation in computations for each in computation.instructions}
     callers: dict[int, list] = {}
     for each in instructions.values():
         for called in each.called_computation_ids:
             callers.setdefault(called, []).append(each)
-    written = ({entry.parameter_number for entry in walked.input_output_alias.entries}
-               | {entry.parameter_number for entry in walked.buffer_donor.entries})
-    entry = walked.entry_computation_id
-    roots = {computation.id: computation.root_id for computation in walked.computations}
+    written, entry = hlo.parameters_written(module), hlo.entry_computation(module)
+    roots = {computation.id: computation.root_id for computation in computations}
 
     def parameter(operand: int) -> int | None:
         # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
@@ -822,11 +908,8 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
                 else:
                     return None
 
-    for each in instructions.values():
-        if each.opcode != "custom-call" or each.custom_call_target != "mosaic_gpu_v2":
-            continue
-        declared = dict(each.frontend_attributes.map).get(SETTLED)
-        for place in map(int, declared.split(",") if declared else ()):
+    for each, places in ahead:
+        for place in map(int, places.split(",")):
             source = parameter(each.operand_ids[place])
             if source is None or source in written:
                 how = "computes" if source is None else f"writes over (parameter {source})"

@@ -1179,8 +1179,6 @@ class _Build:
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
-    balance_dealing: str = WorkBalance.DEALING
-    """Resolved `WorkBalance` dealing rule for training reads (row 19267)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1202,15 +1200,15 @@ class _Build:
                      and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
                      for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
-        dealt = {stage.balance.rule for chain in chains(pipeline) for stage in chain.stages
-                 if self.training and isinstance(stage, BatchStage) and stage.balance is not None}
+        balanced = self.training and any(isinstance(stage, BatchStage) and stage.balance is not None
+                                         for chain in chains(pipeline) for stage in chain.stages)
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": self.balance_dealing} if WorkBalance.DEALING in dealt else {})}
+                **({"balance": WorkBalance.DEALING} if balanced else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -2181,12 +2179,10 @@ class _Build:
         """This share's batches, through the stages after the batch."""
         return iter(self.made(pipeline, partition, fill=fill).read)
 
-    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True,
-             balance_dealing: str | None = None) -> Lowered:
+    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *,
+             fill: bool = True) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
-        making = dataclasses.replace(
-            self, noted={},
-            balance_dealing=self.balance_dealing if balance_dealing is None else balance_dealing)
+        making = dataclasses.replace(self, noted={})
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 

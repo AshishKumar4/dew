@@ -2,7 +2,7 @@
 
 `dew.Checkpoints(directory)` manages the checkpoints of one run. When you pass it to a `Trainer`, `fit` saves the training state and the data iterator's position every `checkpoint_every` steps and at the end of the run. A later `fit` with the same directory resumes from the newest step.
 
-A training checkpoint holds the model variables, the optimizer state and three step counters: attempted batches, accepted microbatches and optimizer updates. It also holds the root key, the EMA copy when the objective keeps one, the loss scaler's history, and any half-filled gradient accumulation window.
+A training checkpoint holds the model variables, the optimizer state and three step counters: attempted batches, accepted microbatches and optimizer updates. It also holds the root key, the EMA copy when the objective keeps one, and the loss scaler's history. It never holds a half-filled gradient accumulation window. With `accumulation=n`, a save, an evaluation or a cooldown that falls inside an update happens at the step that commits the update, `n - 1` steps later at most: an update always spans `n` steps, a rejected microbatch's among them. An optimizer that holds updates back itself, such as `optax.MultiSteps`, keeps what it has taken in its own state, which a checkpoint saves whole. When a run with checkpoints runs out of steps or data inside an update, it ends at the last step that committed: with `steps=3` and `accumulation=2`, the state it returns and its final checkpoint are step 2's, and a longer run reads the batches after that step again. A run bounded in examples commits a shorter last update instead.
 
 ## Example
 
@@ -144,7 +144,15 @@ state = trainer.fit(data, steps=100_000, metrics=[fid, clip],
                     best=fid, stop=Plateau(fid, evals=5, min_delta=0.01))
 ```
 
-With no selector, a run with validation ranks checkpoints by the objective's validation loss, and a run without validation ranks them by its training loss; that best step is kept as its model alone once it is no longer among the latest, as `Best(..., weights_only=True)` keeps one, since a resume reads the latest full states (pass `best=Best(..., weights_only=False)` to keep it whole). A validation pass always scores the checkpoint's own state, including its EMA overlay when evaluation uses averaged weights, so a save never inherits a score from earlier weights. A checkpoint saved between evaluations is scored only for the policies that need it, and only by what they read: a `best` or `stop` that reads a training scalar, or a suite that runs on no cadence of its own, scores it by the splits it names, the suites a summary it ranks by weighs, or every suite where a `best` ranks by a score function, which names none. A policy whose suites all run on cadences ranks the steps their evaluations score and saves its winners there, so a checkpoint between those evaluations stays an unscored recovery save. A run with validation and neither saves its recovery checkpoints unscored and unranked, waiting neither on validation nor on its next batch; its scheduled evaluations and its last step rank its steps, and a pause scores the suite it ranks by, so a resume of it that restores its best finds the paused step ranked. A checkpoint that turns out to be the run's last, its stream found to end past it, takes the scores of every suite the last step scores and the rankings they give: they are published beside it, in `scores/<step>.json`, which every reader of the run's checkpoints and their retention merge into its record, and its saved state is never written again.
+With no selector, a run with validation ranks checkpoints by the objective's validation loss, and a run without validation ranks them by its training loss. Once the best step is no longer among the latest, only its model stays on disk, because a resume reads the latest full states. Pass `best=Best(..., weights_only=False)` to keep it whole.
+
+A validation pass scores the checkpoint's own state, with its EMA when evaluation uses averaged weights, so a save never takes a score from earlier weights. When a checkpoint falls between evaluations:
+
+- It is scored only if a `best` or `stop` needs it: one that reads a training scalar, a suite with no cadence of its own, or a score function.
+- When every suite runs on a cadence, the ranking comes from those evaluations, and a checkpoint between them stays unscored. It still serves a resume.
+- With no `best` or `stop`, saves wait for neither validation nor the next batch. Scheduled evaluations and the last step rank the run, and a pause scores the suite it ranks by.
+
+If a checkpoint turns out to be the run's last because the data ended, it gets the scores the last step would have. They go to `scores/<step>.json` beside it, which every reader merges in, and the saved state itself is not rewritten.
 
 When the validation metrics do not already report a loss, ranking by the default objective loss adds a forward pass. That pass computes only loss statistics. Its program is compiled once per objective for each mesh and batch shape and then reused, and it never compiles or runs an optimizer gradient. An explicit metric selector uses the existing metric pass and avoids the extra forward pass.
 
@@ -266,18 +274,11 @@ averaged = checkpoints.posthoc_ema(0.07, step=40000)
 
 `posthoc_ema` returns the `params` collection as host arrays, in the weights' structure and dtypes. It reads one snapshot at a time and weights every snapshot up to the step by the least-squares solve of the paper's Algorithm 3 (`dew.averaging.coefficients`). On the paper's setting, those weights match NVlabs' `phema.py` to the last bit.
 
-The accuracy depends on how many snapshots there are. In a 96-step CPU run tracking 0.05 and 0.10, I rebuilt an average of 0.07 and compared it with one tracked directly, on weights of scale 2. From snapshots every 4 steps the two differed by at most 1.2e-7, from every 8 steps by 4.8e-7, and from every 16 steps by 5.7e-6. For comparison, the tracked 0.05 average was 1.3e-4 from the directly tracked 0.07.
+The more snapshots there are, the closer a rebuilt average is to one tracked directly. On weights of scale 2, snapshots every 4 steps rebuilt an average to within 1.2e-7, and every 16 steps to within 5.7e-6.
 
-Each profile holds one more copy of the weights in memory. With fp32 weights, an ordinary EMA, fp32 Adam moments, two power profiles and no accumulation buffers, a 176M model holds six weight-sized trees per snapshot, about 4.2 GB before compression. A 1.35M-update run saving every 10k updates keeps 135 snapshots: about 570 GB raw as whole steps, about 190 GB as the two averages each older snapshot keeps. A separate checkpoint manager for the averages added blocking setup and a gap between commits, so the averages stay an item of the same atomic step. With empty `ema_profiles`, the ordinary `keep` policy applies.
+Each profile holds one more copy of the weights in memory. With fp32 weights, an ordinary EMA, fp32 Adam moments, two power profiles and no accumulation buffers, a 176M model holds six weight-sized trees per snapshot, about 4.2 GB before compression. A 1.35M-update run saving every 10k updates keeps 135 snapshots: about 570 GB raw as whole steps, about 190 GB as the two averages each older snapshot keeps. With empty `ema_profiles`, the ordinary `keep` policy applies.
 
-In paired, interleaved CPU saves of an 8.4M-parameter fp32 tree, the same state blocked for a median of 14.9 ms with snapshot retention and 15.2 ms without it, over six warmed pairs. A snapshot transfers and serializes no extra parameter bytes. On an NVIDIA A100 at integration commit `f41039b9`, with JAX 0.11.2 and 175.6M fp32 parameters, snapshot retention also added no measured blocking cost. The full state held weights, EMA, Adam moments and two power profiles. The variants were interleaved for five saves each, and the table gives medians of attempts 1 to 4. I did not time restores for this comparison.
-
-| Retention | Full checkpoint | Save blocks the step | Save becomes durable |
-|---|---|---|---|
-| Inline profiles, no snapshot retention | 3762.1 MB | 1.41 s | 14.80 s |
-| Checkpoint retained as a snapshot | 3762.1 MB | 1.38 s | 14.71 s |
-
-Both variants wrote the same bytes. Snapshot retention only changes which steps stay on disk.
+Keeping snapshots adds no blocking time to a save. It only changes which steps stay on disk.
 
 ## Preemption
 
@@ -285,9 +286,7 @@ A scheduler stops a job with SIGTERM and kills it after a grace period, such as 
 
 If nothing catches `Preempted`, the program exits with status 143, the status for SIGTERM, so the scheduler sees a stopped job and not a finished one. A Kubernetes pod failure policy can ignore that code. Run the same command again to resume from the checkpoint.
 
-On a GPU, `--xla_gpu_deterministic_ops=true` orders the reductions, so a resumed run can match the uninterrupted one to the bit. With jax 0.11.2 it also stops XLA timing GEMM and convolution kernels at compile time ([XLA's determinism notes](https://openxla.org/xla/determinism)): each takes the first configuration that compiles, so a resumed process compiles the same kernels. XLA would take a pick stored in its per-fusion cache over that one, and Dew's Pallas kernels the picks stored beside it over their heuristic configurations, so a run under deterministic ops reads neither, and another run measuring kernels into the same cache between the two leaves them as they were. Deterministic ops also take Triton out of XLA's GEMM configurations while XLA still fuses dots for Triton, and a dot cuBLAS cannot take back fails to compile ("No supported config found", as the mean-flow hybrid DiT's jvp dot over a concatenation does); `--xla_gpu_enable_triton_gemm=false` beside it keeps every dot a cuBLAS call. Dew's CUDA test lane also turns autotuning off (`--xla_gpu_autotune_level=0`), so eight processes sharing one GPU choose no configuration, but a run does not need it, and it leaves cuBLAS and cuDNN calls with the configuration they were emitted with, which cuDNN refuses for an fp8 convolution on an H100.
-
-Two runs of a CIFAR-10 LADD distillation with deterministic ops alone differed from an uninterrupted run at one step, by 3.5e-14 in the patch convolution's gradient, and Adam grew that difference to 8e-6. They ran while deterministic runs still read stored picks, and whether that was the cause is not known. 20 fresh processes training a DiT with deterministic ops alone all agreed to the bit, and `tests/test_trainer.py` holds two processes of one to the bit with another run measuring kernels into their cache between them.
+On a GPU, `--xla_gpu_deterministic_ops=true` orders the reductions, so a resumed run can match the uninterrupted one to the bit. XLA then takes the first configuration of each GEMM and convolution that compiles instead of timing them ([XLA's determinism notes](https://openxla.org/xla/determinism)), and Dew reads no stored kernel picks, so a resumed process compiles the same kernels. If a dot fails to compile with "No supported config found", add `--xla_gpu_enable_triton_gemm=false`, which keeps every dot a cuBLAS call.
 
 On a CPU with performance and efficiency cores, such as Intel's hybrid parts, XLA's float32 convolution rounds one of two ways for the life of a process. The core type that ran the process's first convolution decides which ([openxla/xla#50022](https://github.com/openxla/xla/issues/50022)), so a resumed process can get the other one. Pinning the run to one core type with `taskset` removes the choice.
 
@@ -295,12 +294,12 @@ The grace period has to cover one step and one checkpoint write. When `dew launc
 
 ## A full disk
 
-A save fails for lack of room when its error, or an error behind it, is an `OSError` with `ENOSPC` or `EDQUOT`. An error with any other errno, such as `EACCES` (no permission) or `EROFS` (a read-only filesystem), is not a full disk, and the save raises it. A failure that carries no errno counts as one only when it came from writing to storage, such as a TensorStore error that wraps a write, and the directory's free bytes are below the bytes the save writes plus 64 MiB, or the filesystem has no inodes left. A failure before the save writes anything, such as a ranking whose direction changed or a leaf no handler can serialize, is raised whatever the free space. Free bytes and inodes are read from `os.statvfs`; on Windows, free bytes are read from `shutil.disk_usage` and inodes are not checked. The bytes a save writes are its arrays and any frozen collection it stores for the first time; a frozen base already in the frozen store is not counted again. Every process agrees on whether any process's save failed this way, so the whole pool recovers together.
+When the disk fills up, the run keeps training by default (`Checkpoints(directory, faults="continue")`). The save removes its partial files. If there is still not enough room, it deletes older checkpoints, oldest first, and tries once more. It never deletes the newest checkpoint a resume can read, anything newer, or the frozen store the checkpoints share. If the second try also fails:
 
-With `Checkpoints(directory, faults="continue")`, the default, the save removes its partial write (`*.orbax-checkpoint-tmp*`). It then deletes committed steps older than the last step a resume can read, oldest first, until the free bytes show room for the save, and tries once more. A quota failure that the free bytes do not show (they already show room) deletes nothing. That last step, newer steps and the frozen store the steps share are never deleted. If the retry is also short of room:
+- A save in the middle of the run is skipped. The tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it.
+- The run's last save waits for room, for up to `wait` seconds (3600 by default). It tries again when space appears, and otherwise after 15 seconds, then twice as long each time, up to 10 minutes. After you free space you can make it try at once: press Enter at its terminal, or send SIGUSR1 to process 0 with the `kill` command it prints. Windows has no SIGUSR1. With `wait=0` the save raises instead.
 
-- A save in the middle of the run is skipped. The run keeps training, the tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it. A save that was still being written when the disk filled is skipped the same way when the run next waits for it.
-- The run's last save waits up to `wait` seconds (3600 by default) for room. It tries again with waits that double from 15 seconds up to 10 minutes. In a pool, process 0 keeps the clock and every process tries again or stops when it does. A wait ends early when the directory shows more free bytes than at the last failed attempt, when process 0 receives SIGUSR1 (`kill -USR1 <pid>`, which the message prints), or when you press Enter at its terminal. Windows has no SIGUSR1, so there a wait ends only on room or its timer. With `wait=0` the save raises at once.
+A full disk or quota is an `OSError` with `ENOSPC` or `EDQUOT`, or a storage error while the directory has less room than the save needs plus 64 MiB. Any other failure, such as a missing permission or a read-only filesystem, is raised at once. When one process of a pool runs out of room, all of them recover together. A quota that the free space does not show deletes nothing.
 
 `faults="raise"` ends the run at the first save that is short of room and deletes nothing.
 
@@ -372,29 +371,50 @@ while True:
 
 A committed step can still be removed by the run's retention (`keep`) before the worker reads it. A worker that must read every step gives the run a retention that keeps them, such as `Keep(every=...)` at the evaluation cadence.
 
-## Reading a checkpoint with Orbax alone
+## Reading a checkpoint yourself
 
-A step directory is an Orbax checkpoint of PyTree items (`model` holds the counters, variables, and EMA; `profiles` holds post-hoc EMA averages; `resume` holds every other field a resume reads; a step kept for some readers alone lists its items in `projected.json`; an older or mapping checkpoint is one item, `default`). Under the default `PlaneCodec` (`dew.checkpoints.CODEC`), floating-point tensors of at least 64 KiB are split into standard Zarr planes (`<leaf>/exp`, `<leaf>/mant`, or `<leaf>/hi` + `<leaf>/lo`) indexed by a `_planes` manifest beside `_sharding`, so opening default checkpoints through Orbax uses `dew.checkpoints._handler()` (or pass `codec=BloscCompression(...)` when saving if plain `ocp.PyTreeCheckpointHandler()` without Dew must open every large tensor at a single array path):
+To look inside a checkpoint, call `restore` without a template. It returns every array on the host, whatever machine wrote it:
+
+```python
+from dew import Checkpoints
+
+state, position = Checkpoints(run_directory).restore()
+print(state["variables"]["params"].keys())
+```
+
+To use the weights in another library, `dew export <run> <dest>` writes them in their published layout.
+
+A step directory is an Orbax checkpoint, so Orbax can read it without Dew if the run saved plain arrays. By default Dew stores each large floating-point array as several smaller ones, which compress better (`PlaneCodec`). Train with `--trainer.checkpoint-codec blosc` to store them whole:
 
 ```python
 import orbax.checkpoint as ocp
-from dew.checkpoints._handlers import _handler  # or ocp.PyTreeCheckpointHandler() when saved with BloscCompression
 
 items = ("model", "resume")
-manager = ocp.CheckpointManager(directory, item_handlers={name: _handler() for name in items})
+manager = ocp.CheckpointManager(directory, item_handlers={name: ocp.PyTreeCheckpointHandler() for name in items})
 step = manager.latest_step()
 read = manager.restore(step, args=ocp.args.Composite(**{name: ocp.args.PyTreeRestore() for name in items}))
 tree = {name: value for item in items for name, value in dict(read[item]).items()}
 custom = manager.metadata(step).custom_metadata
 ```
 
-`tree` holds, by name, the train-state fields a checkpoint persists (`dew.state.CHECKPOINTED`) and, when the data iterator reported one, `position`. Orbax returns `key` as its key data: Dew saves with a handler that writes no array metadata store, which Orbax types keys by, and records each key's implementation in `custom["keys"]` by its dtype's name instead, so `jax.random.wrap_key_data(tree["key"], impl=impl)`, with the one `impl` of `custom["keys"]` a run's state holds, gives back the run's key. Where the run keeps post-hoc EMA profiles, their averages are the `profiles` item's `averages`, and the optimizer state at `custom["profiles"]["at"]` holds none in their place. Two things in it are Dew's encodings, each named in `custom`:
+A step holds up to three items:
 
-- An EMA leaf whose path `custom["deltas"]["ema"]` lists holds byte planes (above): under `custom["delta_encoding"] == "zigzag"` (current default), each float is mapped to an order-preserving unsigned integer before taking the ZigZag-encoded difference from its weight (older checkpoints omit `delta_encoding` or set `"xor"`, where the average's bits are its weight's bits XOR the planes' bytes, plane `k` shifted left by `8 * k`). A DiLoCo run's groups keep their own EMA beside their own weights, under `inner`, listed as `custom["deltas"]["inner/ema"]`. A step an earlier Dew wrote lists the EMA's alone, as `custom["ema_deltas"]`. Post-hoc EMA profiles (`profiles` item) similarly chain ZigZag deltas across `averages[1:]` (`custom["profile_deltas"]`) while keeping `averages[0]` standalone so profile-only snapshots restore without `model`.
-- A collection of the variables or the EMA other than `params` (and `ema["params"]` for RL objectives whose EMA is a frozen reference, such as DPO/GRPO/PPO) lives in the run's `frozen/` store, one Orbax PyTree checkpoint per content digest; `custom["frozen"]` maps each tree's collection names to their digests, a DiLoCo group's trees named `inner/variables` and `inner/ema`.
-- Large floating-point tensors (`>= 64 KiB` in `bfloat16`, `float16`, or `float32`) saved under the default `PlaneCodec` (`dew.checkpoints.CODEC`) rotate their IEEE-754 bits left by 1 (`rotl1`) and store standard Zarr planes (`exp`/`mant` for 16-bit, `exp`/`hi`/`lo` for 32-bit, compressing compressible planes with Zstd-1 and storing incompressible mantissa planes raw) indexed by a `_planes` JSON manifest beside `_sharding`. `Checkpoints.restore`, `Checkpoints.stored`, and `dew.checkpoints._handler()` read both plane-encoded and legacy Zstd/Blosc checkpoints transparently; set `codec=BloscCompression(...)` when every large tensor must be a single stock-Orbax Zarr array.
+| Item | Holds |
+|---|---|
+| `model` | The counters, the variables and the EMA |
+| `resume` | Every other field a resume reads |
+| `profiles` | The post-hoc EMA averages, where the run keeps them |
 
-`Checkpoints.restore` reads all of this into a template's dtypes and placements, so a Dew run resumes through it; Orbax alone suits inspecting a run or carrying its weights elsewhere.
+A step kept only for its model or its profiles lists its items in `projected.json`. A checkpoint of a plain mapping, or one from an older Dew, is a single item named `default`.
+
+`tree` holds the saved fields of the train state by name (`dew.state.CHECKPOINTED`), and `position` when the data iterator reported one. Its `key` is raw key data. `custom["keys"]` names the key's implementation, so `jax.random.wrap_key_data(tree["key"], impl=impl)` gives back the run's key. The optimizer state at `custom["profiles"]["at"]` has no averages in it, since they are in the `profiles` item.
+
+Without Dew, you decode these yourself:
+
+- **Large arrays.** A `bfloat16`, `float16` or `float32` array of 64 KiB or more has its bits rotated left by one and is stored as Zarr planes: `exp` and `mant` for 16-bit types, and `exp`, `hi` and `lo` for `float32`. Planes that compress use Zstd, and the rest are stored raw. A `_planes` JSON manifest beside `_sharding` lists them.
+- **The EMA.** `custom["deltas"]["ema"]` lists the EMA arrays stored as a difference from their weights. When `custom["delta_encoding"]` is `"zigzag"`, the default, each float is mapped to an unsigned integer that keeps its order, and the ZigZag-encoded difference of the two integers is stored. When it is `"xor"` or missing, in older checkpoints, the average's bits are the weight's bits XOR the stored bytes, with plane `k` shifted left by `8 * k`. A DiLoCo run lists its groups' EMAs under `custom["deltas"]["inner/ema"]`, and the oldest checkpoints use `custom["ema_deltas"]`.
+- **Post-hoc averages.** `averages[0]` is stored whole, so a snapshot restores without its `model`. Each later average is a ZigZag difference (`custom["profile_deltas"]`).
+- **Weights no step moves.** Collections other than `params`, and the frozen reference of a DPO, GRPO or PPO run, are in the run's `frozen/` directory, one Orbax checkpoint per content digest. `custom["frozen"]` maps each collection to its digest.
 
 ## Several hosts
 
@@ -402,7 +422,7 @@ Every process of a pool writes its own shards of a persistent checkpoint. Proces
 
 The first time a pool uses `Checkpoints`, process 0 writes a file into the directory and every process checks that it can see it. If any process cannot, every process raises an error that names the ones that cannot. Buckets skip this check. Each host's own disk can still hold the local checkpoints, next to the shared directory.
 
-[Distributed training](../concepts/distributed.md) covers topology requirements and [Cloud TPUs](../tpu.md) remote setup. A local save and restore does not show that cross-host recovery or remote storage work.
+[Distributed training](../concepts/distributed.md) covers topology requirements and [Cloud TPUs](../tpu.md) remote setup.
 
 ## What a checkpoint does not save
 
@@ -412,4 +432,4 @@ The first time a pool uses `Checkpoints`, process 0 writes a file into the direc
 
 Resume with the same model, optimizer, accumulation length and scaler configuration the run trained with. The trainer refuses a different accumulation length. When the loss scaler rejects a step's gradients, the attempt still counts and its whole accumulation window is dropped, as torch's AMP skips the whole update: the window's accepted microbatches go with it and the next microbatch begins a window ([core API: accumulation](../reference/core-api.md)). The committed optimizer state and EMA are those of the last update, and the mutable collections the window's microbatches wrote keep what they wrote. Restoring keeps the scaler's streak of finite steps and its scale, including a partially filled window. If the checkpoint has already reached the target step, resuming reads no data and does no evaluation, compilation or saving.
 
-Deterministic CPU tests cover checkpoints taken in the middle of a window and after rejected attempts, including composite replay. They do not cover cross-host recovery on GPU or TPU, or replaying the side effects of external rollouts. The per-fit counter that stops a run after repeated non-finite losses is not checkpointed. A training checkpoint without the step counters and accumulation fields cannot resume through this interface, but its parameters can still be loaded alone.
+The per-fit counter that stops a run after repeated non-finite losses is not checkpointed. A training checkpoint without the step counters and accumulation fields cannot resume through this interface, but its parameters can still be loaded alone.

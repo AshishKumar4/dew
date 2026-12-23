@@ -19,7 +19,16 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from dew._rime import facts as unit_cost
 from dew.nn import categorical
 from dew.nn.kernels import generation, grouped_launch, selection, targets, tuning, xla_products
-from dew.nn.kernels.templates import bundles, mosaic, mosaic_sm100, outputs, resources, rings, tail as tail_of
+from dew.nn.kernels.templates import (
+    bundles,
+    hooks,
+    mosaic,
+    mosaic_sm100,
+    outputs,
+    resources,
+    rings,
+    tail as tail_of,
+)
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, side_staging
@@ -784,26 +793,46 @@ def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, c
     return jnp.where(columns[None, :] == targets[:, None], target, share)
 
 
+@dataclasses.dataclass(frozen=True)
+class _WithBeside(hooks.FieldHook):
+    """`_logits_cotangent` and a loss's further cotangent of the same logits added at each element
+    (`head_tile_gradients`' `beside`): `beside(logits, *its_sides)` over the logits as `_logits_cotangent`
+    reads them, its sides past the cross entropy's."""
+
+    beside: Callable[..., jax.Array]
+
+    def __call__(self, acc, targets, peaks, masses, rests, d_loss, d_partition, columns, *sides) -> jax.Array:
+        logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
+        return (_logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns)
+                + self.beside(logits, *sides))
+
+
 def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array, peaks: jax.Array,
                         masses: jax.Array, rests: jax.Array, d_loss: jax.Array,
-                        d_partition: jax.Array) -> tuple[jax.Array, jax.Array]:
+                        d_partition: jax.Array, *, beside: hooks.Hook | None = None
+                        ) -> tuple[jax.Array, jax.Array]:
     """A bf16 head's gradients at one vocabulary tile (`takes_head_gradients`): the states' `[tokens,
     features]` share and the tile's own `[columns, features]`, both fp32, from its logits' cotangent
     (`_logits_cotangent`) formed in the epilogue of the tile's product over every token and rounded to bf16
     as the head's backward reads it, then its two products (`gemm`, `gemm_t`): the template's walks, no
     fp32 logits held. `states` and `matrix` (the tile's `[columns, features]` rows of the head) bf16,
-    `targets` each row's target counted from the tile's first column."""
+    `targets` each row's target counted from the tile's first column. `beside`, a loss's further cotangent
+    of the tile's logits (a distillation's forward KL), is added to the cross entropy's in the same epilogue
+    (`_WithBeside`), its sides read past the cross entropy's."""
     from dew.nn.kernels import gemm
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     rows = tuple(Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
+    # No further cotangent where `beside` is none or no hook (`NO_HOOK`): the cross entropy's program alone.
+    epilogue = (Hook(_logits_cotangent, (*rows, columns)) if beside is None or beside.fn is None
+                else Hook(_WithBeside(beside.fn), (*rows, columns, *beside.sides)))
     # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), its target the
     # interpreted GPU's, as its launches.
     with xla_products.interpreted_context(interpret_on_cpu=True):
         d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                             epilogue=Hook(_logits_cotangent, (*rows, columns)), interpret_on_cpu=True)
+                             epilogue=epilogue, interpret_on_cpu=True)
         d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
         d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
     return d_states, d_matrix

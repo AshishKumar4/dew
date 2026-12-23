@@ -26,6 +26,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -212,13 +213,13 @@ def agreed_count[T](phase: str, operation: Callable[[], T], counted: Callable[[T
     return held[0], count
 
 
-def agreed_same[T](phase: str, find: Callable[[], T]) -> T:
+def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] | None = None) -> T:
     """What each rank finds for itself, refused when the ranks differ.
 
     For what every process reads or looks up on its own and the pool must
     share, such as its data, its newest checkpoint or the plan of a gather.
-    `find` returns a JSON value, and the ranks compare a digest of it, so a
-    large one costs no more to agree than a small one. A failure in `find`
+    `find` returns a JSON value, or `said` one of what it found, and the ranks compare a digest of it, so
+    a large one costs no more to agree than a small one. A failure in `find`
     is agreed as in `agreed`; a rank that found something else than process
     0 is refused on every rank, both values named, which takes a second
     round. On one process this is a plain call.
@@ -234,7 +235,7 @@ def agreed_same[T](phase: str, find: Callable[[], T]) -> T:
             raise error
         assert held is not None
         return held[0]
-    found = "" if held is None else json.dumps(held[0], sort_keys=True)
+    found = "" if held is None else json.dumps(held[0] if said is None else said(held[0]), sort_keys=True)
     digests = _agree(phase, error, hashlib.sha256(found.encode()).hexdigest())
     other = next((rank for rank, digest in enumerate(digests) if digest != digests[0]), None)
     if other is not None:
@@ -334,6 +335,63 @@ def agreeing_apart(stream: str) -> Iterator[None]:
         yield
     finally:
         _stream.name = held
+
+
+def _place() -> str:
+    """The next of this thread's stream's meetings (`agreeing_apart`), as every process names it."""
+    stream = _stream.name
+    return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
+
+
+def first_ready(ready: Callable[[], bool], changed: threading.Event, *, phase: str) -> None:
+    """Return on every process of a pool once `ready` holds on one of them, all waiting here together, at one
+    place among their agreements. A process that waited by itself for work of its own would hold one that goes
+    on at their next agreement (row 19762).
+
+    Whoever changes what `ready` reads sets `changed` and no more: this thread alone tells the pool, so what
+    the service takes or refuses is the wait's, and no caller's who gave the work (row 19768). A process that
+    fails here ends the others' wait, and none returns before they agree none failed (`agreed`): each raises
+    otherwise, where a peer that went on would meet the failed one at nothing after (row 19778). As patient as
+    an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
+    client, key = _client(), f"dew/ready/{_place()}"
+    heard: Future[str] = Future()
+
+    def listen() -> None:
+        try:
+            heard.set_result(client.blocking_key_value_get(key, int(_patience_seconds * 1000)))
+        except BaseException as failure:
+            heard.set_exception(failure)
+        changed.set()
+
+    told = watched_seconds()[0]
+    telling = threading.Timer(told, _log.warning, (
+        "every process has waited %g s for %s: none of them is ready to go on", told, phase))
+    telling.daemon = True
+
+    def waited() -> None:
+        try:
+            threading.Thread(target=listen, name="dew-first-ready", daemon=True).start()
+            telling.start()
+            while True:
+                # Cleared before the look, so what comes after it ends the wait below.
+                changed.clear()
+                if heard.done():
+                    break
+                if ready():
+                    # A peer may have said so first.
+                    client.key_value_set(key, "", allow_overwrite=True)
+                    break
+                changed.wait()
+            heard.result()
+        except BaseException:
+            with contextlib.suppress(RuntimeError):  # The service itself may be what failed.
+                client.key_value_set(key, "", allow_overwrite=True)
+            raise
+        finally:
+            telling.cancel()
+
+    agreed(phase, waited)
+    _forgotten(key)
 
 
 def agree_process_phase(error: BaseException | None, *, phase: str,
@@ -465,17 +523,26 @@ def _round(word: str, phase: str) -> list[str]:
     stream (`agreeing_apart`), its number and its place in the service the
     stream's own.
     """
-    client, stream = _client(), _stream.name
-    place = f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
-    directory, patience = f"dew/agreement/{place}", int(_patience_seconds * 1000)
+    client = _client()
+    directory, patience = f"dew/agreement/{_place()}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)
     with _watched(directory, phase):
         client.wait_at_barrier(directory, patience)
     said = dict(client.key_value_dir_get(directory))
     client.wait_at_barrier(f"{directory}/read", patience)
-    if jax.process_index() == 0:
-        client.key_value_delete(directory)
+    _forgotten(directory)
     return [said[f"{directory}/{index}"] for index in range(jax.process_count())]
+
+
+def _forgotten(key: str) -> None:
+    """Have process 0 delete `key`, a directory's too, which every process has read. A service that refuses is
+    said and the key left there: it decides nothing, where process 0 alone would leave on it."""
+    if jax.process_index() == 0:
+        try:
+            _client().key_value_delete(key)
+        except jax.errors.JaxRuntimeError as refused:
+            _log.warning("the coordination service keeps %s, which every process has read: %s", key,
+                         str(refused))
 
 
 FAILURE_DIRECTORY = "dew/failure/"

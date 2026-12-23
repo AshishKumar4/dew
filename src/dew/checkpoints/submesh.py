@@ -52,7 +52,6 @@ from dew.checkpoints._planes import (
     open_validated_plane_stores,
     place_plane_slice,
     plane_names_for,
-    plane_storage_name,
     plane_store_prefix,
     read_json_manifest,
     read_plane_slice,
@@ -223,7 +222,11 @@ def _split_manifest_indices(params: Sequence[ocp.type_handlers.ParamInfo],
 
 async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
     """Shared metadata reader for `SubmeshArrays` and `PlaneNumpyArrays`, combining standard Zarr
-    metadata with `PLANES_MANIFEST` dtype and optional `_sharding` entries."""
+    metadata with `PLANES_MANIFEST` dtype and optional `_sharding` entries: a plane-coded array's read off
+    its planes opened and validated once (`open_validated_plane_stores`), its chunks its exponent plane's,
+    as Orbax states a stored array's (row 19692: the exponent plane was opened again for them)."""
+    from orbax.checkpoint._src.metadata import value as value_metadata
+
     if not infos:
         return []
     manifest = await read_json_manifest(infos[0], PLANES_MANIFEST, validate_planes=True)
@@ -235,35 +238,27 @@ async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
         for i, meta in zip(std_slots, await base_metadata([infos[i] for i in std_slots]), strict=True):
             out[i] = meta
     if plane_slots:
-        exp_params = []
         plane_descs: list[Mapping[str, object]] = []
         for i in plane_slots:
             desc = manifest[manifest_key(infos[i].name)]
             assert isinstance(desc, Mapping)
             plane_descs.append(desc)
-            exp_params.append(infos[i].replace(name=plane_storage_name(infos[i].name, "exp", desc)))
         validated_coro = asyncio.gather(*(
             open_validated_plane_stores(infos[i], desc)
             for i, desc in zip(plane_slots, plane_descs, strict=True)))
         if with_sharding:
-            exp_metas, validated, sharding_map = await asyncio.gather(
-                ocp.type_handlers.NumpyHandler().metadata(exp_params),
-                validated_coro,
-                read_json_manifest(infos[0], SHARDINGS))
+            validated, sharding_map = await asyncio.gather(validated_coro,
+                                                           read_json_manifest(infos[0], SHARDINGS))
         else:
-            exp_metas, validated = await asyncio.gather(base_metadata(exp_params), validated_coro)
-            sharding_map = {}
-        for i, exp_meta, (domain_shape, dtype, _, _) in zip(
-                plane_slots, exp_metas, validated, strict=True):
-            key = manifest_key(infos[i].name)
-            extra = {}
-            if with_sharding:
-                raw_sharding = sharding_map.get(key)
-                sharding = (_parse_sharding_metadata(raw_sharding)
-                            if isinstance(raw_sharding, str | Mapping) else None)
-                extra["sharding"] = sharding
-            out[i] = dataclasses.replace(
-                exp_meta, name=infos[i].name, shape=domain_shape, dtype=dtype, **extra)
+            validated, sharding_map = await validated_coro, {}
+        for i, (domain_shape, dtype, _, stores) in zip(plane_slots, validated, strict=True):
+            raw_sharding = sharding_map.get(manifest_key(infos[i].name))
+            sharding = (_parse_sharding_metadata(raw_sharding)
+                        if isinstance(raw_sharding, str | Mapping) else None)
+            out[i] = value_metadata.ArrayMetadata(
+                name=infos[i].name, directory=infos[i].parent_dir, shape=domain_shape, sharding=sharding,
+                dtype=dtype, storage=value_metadata.StorageMetadata(
+                    chunk_shape=stores["exp"].chunk_layout.read_chunk_template.shape))
     return out
 
 

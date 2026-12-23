@@ -44,11 +44,11 @@ class _Laid:
     frozen_ema: bool = False
 
     def held(self, state: TrainState, *, weights_only: bool) -> TrainState:
-        """Cut the stage rows of retained fields, omitting empty windows and derived copies."""
-        from dew.state import held_fields, without_empty_window
+        """Cut the stage rows of retained fields, omitting the empty window and derived copies."""
+        from dew.state import held_fields, without_window
 
         kept = held_fields(weights_only=weights_only)
-        whole = state if weights_only else without_empty_window(state)
+        whole = state if weights_only else without_window(state)
         selected = dataclasses.replace(whole, **{field.name: None for field in dataclasses.fields(whole)
                                                  if field.name not in kept})
         return selected if self.staging is None else self.staging.saved(selected)

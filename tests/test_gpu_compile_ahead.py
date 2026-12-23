@@ -104,7 +104,7 @@ TRAIN_REFUSED = """
 import sys
 
 import jax
-from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune
+from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune
 from token_support import token_rows
 
 from dew.training import Inspection, MeshSpec
@@ -115,7 +115,7 @@ from dew.nn.kernels.generation import chosen
 # The fine-tune's attention XLA's (`chosen`), as `fine_tune(xla=True)` named it before row 11938.
 with chosen(attention="xla"):
     run = fine_tune(MeshSpec().build(jax.devices()[:1]), ahead=AheadOfTime.load(sys.argv[1]), split=2,
-                    inspection=Inspection(every=2), dtype="bfloat16")
+                    inspection=Inspection(every=2), dtype="bfloat16", samples=PREVIEW)
     try:
         run.fit(token_rows(VOCAB, BATCH, SEQ_LEN + 1), steps=1, log_every=1)
     except ValueError:
@@ -127,12 +127,13 @@ must refuse as it loads it: a trainer handed a step loads it at its first step's
 made."""
 QUIET_BUILD = """
 import sys
+import tempfile
 
-from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune
+from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune, previewing_fit
 from token_support import token_rows
 
 from dew.data import Memory
-from dew.training import Inspection, MeshSpec
+from dew.training import Inspection, LocalTracker, MeshSpec
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.ahead import compile_ahead
 
@@ -144,15 +145,16 @@ with chosen(attention="xla"):
     # Planned at the loading run's share (argv[5]), which its pool takes of the GPU's memory.
     target = MeshSpec().build(compile_only_gpus(generation, 1, memory, multiprocessors=multiprocessors,
                                                 share=float(sys.argv[5])))
-    trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16")
+    # A tracker its previews go to, as the run's.
+    trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16", samples=PREVIEW,
+                        tracker=LocalTracker(tempfile.mkdtemp()))
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
-    fit = {"steps": 6, "log_every": 5, "eval_every": 3, "validation": validation}
-    compile_ahead(trainer, batch, fit=fit).save(path)
+    compile_ahead(trainer, batch, fit=previewing_fit(validation)).save(path)
 """
 """A step of two microbatches, sampled every second step, compiled ahead for the GPU argv[1] names, with
-argv[3] multiprocessors and argv[4] bytes of memory, with the programs of its fit's evaluations, and saved
-at argv[2], in a process that sees no GPU."""
+argv[3] multiprocessors and argv[4] bytes of memory, with the programs of its fit's evaluations and of their
+previews' sampling, and saved at argv[2], in a process that sees no GPU."""
 SAMPLED_BUILD = """
 import sys
 
@@ -205,35 +207,81 @@ assert not compiled, compiled
 """A fresh process whose sampled run trains four steps from the step at argv[1] (`SAMPLED_BUILD`'s), each
 microbatch at its drawn count, compiling nothing."""
 
-QUIET = """
+FINE_TUNE = """
+import hashlib
+import json
+import pathlib
 import sys
 
 import jax
-from test_compile_ahead import BATCH, SEQ_LEN, VOCAB, fine_tune
+import numpy as np
+from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune, previewing_fit
 from token_support import token_rows
 
+from dew.artifacts import TextSamples
+from dew.checkpoints import Checkpoints
 from dew.data import Memory
+from dew.nn.kernels.generation import chosen
 from dew.telemetry.compiles import Compiles
-from dew.training import Inspection, MeshSpec
+from dew.telemetry.records import EvaluationFailed
+from dew.training import Inspection, LocalTracker, MeshSpec
 from dew.training.ahead import AheadOfTime
 
-from dew.nn.kernels.generation import chosen
+arm, root = sys.argv[1], pathlib.Path(sys.argv[2])
+ahead = None if arm == "plain" else AheadOfTime.load(sys.argv[3])
+heard, drawn, failed, timed = [], [], [], {}
+
+
+class Heard(LocalTracker):
+    # Each log's step and the threads of the programs compiled by then; each preview's step and failed
+    # evaluation; the start's and the evaluation warm-up's times.
+    def log(self, scalars, step):
+        super().log(scalars, step)
+        heard.append((step, [program.thread for program in compiles.programs if program.kind == "compiled"]))
+        timed.update({name: float(value) for name, value in scalars.items()
+                      if name in ("startup/result_seconds", "warm/begin_s")})
+
+    def artifact(self, value, step):
+        super().artifact(value, step)
+        if isinstance(value, TextSamples):
+            drawn.append(step)
+        if isinstance(value, EvaluationFailed):
+            failed.append(f"{value.phase} at {value.step}: {value.traceback}")
+
+
+def digest(tree) -> str:
+    return hashlib.sha256(b"".join(np.asarray(leaf).tobytes() for leaf in jax.tree.leaves(tree))).hexdigest()
+
 
 # The fine-tune's attention XLA's (`chosen`), as `fine_tune(xla=True)` named it before row 11938.
-with chosen(attention="xla"):
-    run = fine_tune(MeshSpec().build(jax.devices()[:1]), ahead=AheadOfTime.load(sys.argv[1]), split=2,
-                    inspection=Inspection(every=2), dtype="bfloat16")
+with chosen(attention="xla"), Compiles(None) as compiles:
+    # The resumed run continues the one compiled ahead from its last save.
+    saved = root / ("ahead" if arm == "resumed" else arm)
+    run = fine_tune(MeshSpec().build(jax.devices()[:1]), ahead=ahead, split=2, inspection=Inspection(every=2),
+                    dtype="bfloat16", samples=PREVIEW, tracker=Heard(root / f"{arm}-tracked"),
+                    checkpoints=Checkpoints(str(saved)))
+    # Four batches an epoch, so each step's rows are where the run's cursor stands.
+    data = Memory(token_rows(VOCAB, 4 * BATCH, SEQ_LEN + 1, seed=2)).batch(BATCH)
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
-    with Compiles(None) as compiles:
-        state = run.fit(token_rows(VOCAB, BATCH, SEQ_LEN + 1), steps=6, log_every=5, eval_every=3,
-                        validation=validation)
-    assert int(state.step) == 6 and run.plan["narrow"]
-    compiled = [(program.name, program.where) for program in compiles.programs if program.kind == "compiled"]
-    assert not compiled, compiled
+    fit = previewing_fit(validation)
+    state = run.fit(data, resume="require" if arm == "resumed" else "auto", **fit)
+compiled = [(program.name, program.where, program.thread) for program in compiles.programs
+            if program.kind == "compiled"]
+# Its bf16 step's plan compiled ahead keeps its narrow copies, which the programs compiled with it make.
+assert int(state.step) == fit["steps"] and (run.plan["narrow"] or arm == "plain"), (state.step, run.plan)
+plan = {key: run.plan[key] for key in ("remat", "split", "narrow", "head_tile")}
+(root / f"{arm}.json").write_text(json.dumps({"digest": digest(state.variables), "plan": plan,
+                                              "compiled": compiled, "heard": heard, "drawn": drawn,
+                                              "failed": failed,
+                                              "timed": timed}))
 """
-"""A fresh process training six steps of two microbatches from the step at argv[1], sampled every second
-step, two samples to a log, evaluated every third step, compiling nothing on its GPU: its bf16 step's plan
-keeps its narrow copies, which the programs compiled with it make (row 4777)."""
+"""A fresh process training the fine-tune eight steps of two microbatches over four batches an epoch (its
+`previewing_fit`), sampled every second step, logged every second, evaluated and previewed every third and
+saved every third (none past the last): the arm argv[1] names, `ahead` from the step at argv[3], `resumed`
+continuing that run from its last save with that step, `plain` compiling its own, under argv[2], where it
+writes its final variables' digest, its plan's rung, the programs it compiled, each with its thread, its
+tracker's logs (each step and the threads of the programs compiled by then), its previews' steps and its
+start's and evaluation warm-up's times."""
 COMPUTING = "--xla_gpu_enable_fast_min_max=true"
 """An XLA flag that changes what a program computes, which a process loading programs compiled without it is
 refused for (`BuildTarget.held`)."""
@@ -359,15 +407,20 @@ def test_programs_built_with_no_gpu_run_on_this_gpu_with_nothing_compiled_bit_fo
 def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused_where_xla_computes_otherwise(
         tmp_path):
     """A run handed its step compiled ahead for this GPU where no GPU is visible, two microbatches a step and
-    sampled every second step, trains six steps logged twice and evaluated twice in a fresh process
-    compiling nothing on the GPU: its start, its window's allocation, its split step's whole, its counters,
-    its latest sample, its log's copies, its logged tokens' sum and its evaluations' keys, loss, sums and
-    reduction were compiled with the step (`AheadOfTime.starts`; row 4752), and its bf16 compute's narrow
-    copies, which it makes, were too (row 4777). A fresh process whose XLA
-    computes otherwise is refused that step by the trainer's loader: the one rule every loader holds (row
-    3606)."""
+    sampled every second step, trains eight steps, evaluated, previewed and saved every third, in a fresh
+    process compiling nothing on the GPU: its start, its window's allocation, its split step's whole, its
+    counters, its latest sample, its log's copies, its logged tokens' sum, its evaluations' keys, loss, sums
+    and reduction and its previews' sampling (the evaluation warm-up's one program list,
+    `evaluation.warmed_ahead`, T83) were compiled with the step (`AheadOfTime.starts`; row 4752), and its
+    bf16 compute's narrow copies, which it makes, were too (row 4777); the evaluation warm-up starts past its
+    first step's result. A fresh process resuming it from its sixth step's save reads its cursor and its rung
+    there and ends on the same weights, bit for bit. The run compiling its own programs (`plain`) compiles its
+    evaluations' and previews' on the warm-up's thread beside training: past its second step its own thread
+    compiles nothing, the evaluating steps' none. A fresh process whose XLA computes otherwise is refused that
+    step by the trainer's loader: the one rule every loader holds (row 3606)."""
     own = BuildTarget.of(jax.devices()[:1])
-    for name, text in (("quiet_build.py", QUIET_BUILD), ("quiet.py", QUIET), ("refused.py", TRAIN_REFUSED)):
+    for name, text in (("quiet_build.py", QUIET_BUILD), ("fine_tune.py", FINE_TUNE),
+                       ("refused.py", TRAIN_REFUSED)):
         (tmp_path / name).write_text(text)
     environment = environment_of(tmp_path)
     # Its memory stated as the GPU's own (`CompileAhead.memory`, a capacity), which the build takes the
@@ -379,8 +432,25 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     build = [sys.executable, str(tmp_path / "quiet_build.py"), own.generation, str(tmp_path / "step.dew-aot"),
              str(own.multiprocessors), str(round(own.memory / pool_share())), str(pool_share())]
     subprocess.run(build, env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
-    subprocess.run([sys.executable, str(tmp_path / "quiet.py"), str(tmp_path / "step.dew-aot")],
-                   env=environment, check=True)
+    arms = {}
+    for arm in ("ahead", "resumed", "plain"):
+        subprocess.run([sys.executable, str(tmp_path / "fine_tune.py"), arm, str(tmp_path),
+                        str(tmp_path / "step.dew-aot")], env=environment, check=True)
+        arms[arm] = json.loads((tmp_path / f"{arm}.json").read_text())
+    ahead, resumed, plain = arms["ahead"], arms["resumed"], arms["plain"]
+    # The run handed its programs compiled ahead, and the one resuming it from its sixth step's save, compile
+    # nothing on the GPU, its previews' sampling none (row 19810).
+    assert not ahead["compiled"] and not resumed["compiled"], (ahead["compiled"], resumed["compiled"])
+    for run, drawn in ((ahead, [3, 6, 8]), (plain, [3, 6, 8]), (resumed, [8])):
+        # Each evaluation drew its preview and none failed.
+        assert run["failed"] == [] and run["drawn"] == drawn, (run["failed"], run["drawn"])
+    for run in (ahead, plain):
+        # The warm-up began past the first step's result.
+        assert run["timed"]["warm/begin_s"] >= run["timed"]["startup/result_seconds"], run["timed"]
+    assert resumed["digest"] == ahead["digest"] and resumed["plan"] == ahead["plan"], (resumed, ahead)
+    main = [threads.count("MainThread") for _, threads in plain["heard"]]
+    warmed = {thread for _, _, thread in plain["compiled"] if thread != "MainThread"}
+    assert len(set(main)) == 1 and any(thread.startswith("dew-evaluation") for thread in warmed), plain
     subprocess.run([sys.executable, str(tmp_path / "refused.py"), str(tmp_path / "step.dew-aot")],
                    env=computing_otherwise(environment), check=True)
 
@@ -404,6 +474,49 @@ def test_a_sampled_run_compiled_ahead_for_this_gpu_compiles_none_of_its_counts_o
     subprocess.run(build, env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
     subprocess.run([sys.executable, str(tmp_path / "sampled.py"), str(tmp_path / "step.dew-aot")],
                    env=environment, check=True)
+
+
+PICKS_READ = """
+import jax
+import jax.numpy as jnp
+
+from dew.nn.kernels.templates import compiling
+
+lowered = jax.jit(jnp.matmul).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                                      for shape in ((1004, 1020), (1020, 1036))))
+with compiling.picks_read():
+    try:
+        compiling.xla_compiled(lowered, None)
+    except compiling.Untuned:
+        pass
+    else:
+        raise SystemExit("a compile beside a run's steps measured a product no compile had measured")
+compiling.xla_compiled(lowered, None)
+"""
+"""A fresh process on this GPU compiling a product no compile measured (an odd-shaped bf16 GEMM) within
+`compiling.picks_read`, then outside it."""
+
+
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+@pytest.mark.parametrize("level", [None, "4"], ids=["xlas-level", "a-runs-level"])
+def test_a_compile_beside_a_runs_steps_on_this_gpu_measures_no_product(level, tmp_path):
+    """A program compiled for this GPU within `compiling.picks_read` (a validation warm beside a run's steps,
+    `Evaluator.warmed`) takes each tuned choice from the autotune cache alone: in a fresh process on this
+    GPU, the autotuner on and its picks a store of its own, a product no compile measured is untuned
+    (`compiling.Untuned`), where the same compile outside it measures it; at XLA's autotune level and at a
+    run's own (row 19753). Its GPU attached, the compile no deviceless one, the picks read alone keep it
+    from measuring (row 19803)."""
+    (tmp_path / "picks_read.py").write_text(PICKS_READ)
+    environment = environment_of(tmp_path)
+    picks, mode = "--xla_gpu_per_fusion_autotune_cache_dir", "--xla_gpu_experimental_autotune_cache_mode"
+    # The lane's level 0 and deterministic ops left out (under which XLA measures nothing), every other flag
+    # kept; a store of picks and a compilation cache of its own, which no other process's compile serves.
+    flags = without_flags(environment.get("XLA_FLAGS", ""), "--xla_gpu_autotune_level",
+                          "--xla_gpu_deterministic_ops", picks, mode)
+    level_flag = () if level is None else (f"--xla_gpu_autotune_level={level}",)
+    environment["XLA_FLAGS"] = " ".join((flags, f"{picks}={tmp_path / 'picks'}", *level_flag))
+    environment["JAX_COMPILATION_CACHE_DIR"] = str(tmp_path / "cache")
+    subprocess.run([sys.executable, str(tmp_path / "picks_read.py")], env=environment, check=True)
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)

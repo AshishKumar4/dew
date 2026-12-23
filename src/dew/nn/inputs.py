@@ -1344,13 +1344,26 @@ def host_rows(leaf: jax.typing.ArrayLike, rows: int | None) -> np.ndarray:
     return local_rows(leaf)[:rows]
 
 
-def request_key(key: int | jax.Array | None) -> jax.Array:
+@overload
+def request_key(key: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+
+
+@overload
+def request_key(key: int | jax.Array | None) -> jax.Array: ...
+
+
+def request_key(key: int | jax.Array | jax.ShapeDtypeStruct | None) -> jax.Array | jax.ShapeDtypeStruct:
     """Normalize an integer seed or a single JAX key to one typed PRNG key. A seed's key under JAX's
     threefry implementation, the default, is its words as JAX derives them (`seeded_words`), wrapped
     on the host, so making it compiles no program: a run compiled ahead compiles none of its start on its
-    devices (`dew.training.ahead`)."""
+    devices (`dew.training.ahead`). A typed key's shape (a program compiled ahead of its key,
+    `dew.nn.kernels.options.collecting`) is itself."""
     if key is None or isinstance(key, bool):
         raise ValueError("key must be an integer seed or a single JAX PRNG key")
+    if isinstance(key, jax.ShapeDtypeStruct):
+        if key.shape != () or not jnp.issubdtype(key.dtype, jax.dtypes.prng_key):
+            raise ValueError("key must be a single JAX PRNG key")
+        return key
     if isinstance(key, (int, np.integer)):
         if str(jax.config.jax_default_prng_impl) == "threefry2x32":
             return jax.random.wrap_key_data(jax.device_put(seeded_words(int(key))), impl="threefry2x32")
@@ -1543,7 +1556,13 @@ class RowPlan:
 
         return jax.tree.map(put, tree)
 
-    def keys(self, key: jax.Array) -> jax.Array:
+    @overload
+    def keys(self, key: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+
+    @overload
+    def keys(self, key: jax.Array) -> jax.Array: ...
+
+    def keys(self, key: jax.Array | jax.ShapeDtypeStruct) -> jax.Array | jax.ShapeDtypeStruct:
         """Return one key per placed row, folded from `key` by global row index.
 
         A pool of processes therefore draws the same values as one process does
@@ -1554,24 +1573,30 @@ class RowPlan:
         sharding = self.sharding
         start = self.process * self.rows
         indices = np.arange(start, start + self.count, dtype=np.uint32)
+        # A key's shape (a program compiled ahead of its key, `options.collecting`) folds as its shape: the
+        # fold traced over its inputs' shapes, its program compiled and run on nothing.
+        shaped = isinstance(key, jax.ShapeDtypeStruct)
         if sharding is None:
-            return jax.vmap(lambda row: jax.random.fold_in(key, row))(jax.device_put(indices, key.sharding))
+            def folded(root, rows):
+                return jax.vmap(lambda row: jax.random.fold_in(root, row))(rows)
+            if shaped:
+                return jax.eval_shape(folded, key, jax.ShapeDtypeStruct(indices.shape, indices.dtype))
+            return folded(key, jax.device_put(indices, key.sharding))
         # Each process's rows fold from its own root (processes may hold different seeds, which a request
         # does not agree on): each row shard's device holds its process's root's words, put there from the
         # root's own device with no computation outside the fold (none runs on one device under the mesh in
         # context) and no host read, and the fold repeats each shard's root over its rows.
-        from dew.nn.kernels.options import program
-
-        words = jax.random.key_data(key.addressable_data(0))
         mesh = self.mesh
         assert mesh is not None
         shards = math.prod(mesh.shape[axis] for axis in request_axes(mesh))
+        if shaped:
+            return _folded_shape(key, shards, self.global_rows, mesh)
+        words = jax.random.key_data(key.addressable_data(0))
         laid = (shards * words.shape[0], *words.shape[1:])
         roots = jax.make_array_from_single_device_arrays(laid, sharding, [
             jax.device_put(words, device) for device in sharding.addressable_devices_indices_map(laid)])
         placed = jax.make_array_from_process_local_data(sharding, indices)
-        return program(_row_keys, static_argnames=("impl", "mesh"), out_shardings=sharding)(
-            roots, placed, impl=jax.random.key_impl(key), mesh=mesh)
+        return _fold(sharding)(roots, placed, impl=jax.random.key_impl(key), mesh=mesh)
 
     @contextlib.contextmanager
     def running(self) -> Iterator[None]:
@@ -1589,6 +1614,31 @@ class RowPlan:
     def host(self, leaf) -> np.ndarray:
         """Return this process's real rows of a result leaf as a host array."""
         return host_rows(leaf, self.rows)
+
+
+def _fold(sharding: jax.sharding.NamedSharding):
+    """`RowPlan.keys`' fold of each row's key over a mesh (`_row_keys`), its results placed as the rows."""
+    from dew.nn.kernels.options import program
+
+    return program(_row_keys, static_argnames=("impl", "mesh"), out_shardings=sharding)
+
+
+def _folded_shape(key: jax.ShapeDtypeStruct, shards: int, rows: int,
+                  mesh: jax.sharding.Mesh) -> jax.ShapeDtypeStruct:
+    """`RowPlan.keys`' fold over a typed key's shape (a program compiled ahead of its key,
+    `options.collecting`): its program over its inputs' shapes, `shards` roots' words and `rows` indices
+    placed over `mesh`'s row axes, the key's words and implementation as tracing its shape reads them."""
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(request_axes(mesh)))
+    impls = []
+
+    def words_of(traced: jax.Array) -> jax.Array:
+        impls.append(jax.random.key_impl(traced))
+        return jax.random.key_data(traced)
+
+    words = jax.eval_shape(words_of, key)
+    roots = jax.ShapeDtypeStruct((shards * words.shape[0], *words.shape[1:]), words.dtype, sharding=sharding)
+    placed = jax.ShapeDtypeStruct((rows,), np.uint32, sharding=sharding)
+    return _fold(sharding)(roots, placed, impl=impls[0], mesh=mesh)
 
 
 def _row_keys(roots: jax.Array, rows: jax.Array, impl, mesh: jax.sharding.Mesh) -> jax.Array:

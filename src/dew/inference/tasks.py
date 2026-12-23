@@ -76,7 +76,15 @@ from dew.interop.weights import Storage, decoding_storage
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store
 from dew.nn.host_memory import fetched_with_layers
-from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
+from dew.nn.inputs import (
+    Media,
+    ModelInputs,
+    default_placement,
+    local_rows,
+    mesh_of,
+    pad_token_rows,
+    request_key,
+)
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
@@ -90,20 +98,13 @@ from dew.nn.protocols import (
     TokenModel,
     cache_ceiling,
     logits_width,
+    prediction_depths,
     refuse_prefix,
 )
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
 from dew.sampling.solvers import Solver
-from dew.sampling.text import (
-    Generation,
-    Sampling,
-    decoded_rows,
-    generate,
-    prediction_depths,
-    refuse_redrawn,
-    row_texts,
-)
+from dew.sampling.text import Generation, Sampling, decoded_rows, generate, refuse_redrawn, row_texts
 from dew.telemetry.profile import region
 
 if TYPE_CHECKING:
@@ -311,18 +312,20 @@ def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
 
 def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
     """Return `inputs` left-padded to `width` slots, with the filler marked invalid, laid out again
-    (`ModelInputs.laid`)."""
+    (`ModelInputs.laid`): this process's rows (`local_rows`, never a row another holds), padded on the host
+    as `generate`'s check reads them there, so padding one runs no program on the devices (a preview's,
+    compiled ahead with its run, `options.collecting`)."""
     extra = width - inputs.tokens.shape[1]
     if extra < 1:
         return inputs
+    tokens = local_rows(inputs.tokens)
     valid = token_validity(inputs.token_fields)
-    if valid is None:
-        valid = jnp.ones(inputs.tokens.shape, bool)
+    valid = np.ones(tokens.shape, bool) if valid is None else local_rows(valid)
     positions = token_positions(inputs.token_fields)
     left = ((0, 0), (extra, 0))
-    fields = {VALIDITY_FIELD: jnp.pad(valid, left),
-              **({} if positions is None else {POSITIONS_FIELD: jnp.pad(positions, left)})}
-    return replace(inputs, tokens=jnp.pad(inputs.tokens, left), token_fields=fields).laid()
+    fields = {VALIDITY_FIELD: np.pad(valid, left),
+              **({} if positions is None else {POSITIONS_FIELD: np.pad(local_rows(positions), left)})}
+    return replace(inputs, tokens=np.pad(tokens, left), token_fields=fields).laid()
 
 
 @functools.cache
@@ -351,6 +354,17 @@ def merge_sized(model: nn.Module, capacity: int) -> nn.Module:
 
 
 def _requested(generated: Generation, budget: int, padding: int) -> Generation:
+    """`_cut` of `generated` to `budget` tokens past its first `padding` slots, through a program of Dew's,
+    which a run compiles ahead with the generation it cuts (`options.collecting`); `generated` itself where
+    neither cuts."""
+    if not padding and generated.behavior_log_probs.shape[1] == budget:
+        return generated
+    from dew.nn.kernels.options import program
+
+    return program(_cut, static_argnames=("budget", "padding"))(generated, budget=budget, padding=padding)
+
+
+def _cut(generated: Generation, budget: int, padding: int) -> Generation:
     """Return `generated` cut back to the shapes the caller asked for.
 
     A bucket pads the prompt on the left and scans past the budget, so the
@@ -360,8 +374,6 @@ def _requested(generated: Generation, budget: int, padding: int) -> Generation:
     which is what the unbucketed scan reports for it.
     """
     trips = generated.behavior_log_probs.shape[1]
-    if not padding and trips == budget:
-        return generated
     lengths = generated.lengths
     return replace(generated,
                    tokens=generated.tokens[:, padding:generated.tokens.shape[1] - trips + budget],
@@ -662,18 +674,17 @@ class SavedRun:
         """How `step_held`, the step's stored leaves (`Checkpoints.stored`), holds the model's leaves an
         earlier Dew wrote otherwise (`checkpoints._legacy.migration`) and, for each leaf it holds more rows
         of, its path in the step and the model's shape of it: the model drawn as shapes
-        (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
+        (`interop.drawn.declared`) only for a step holding such a leaf (`holds_legacy`); none else."""
         from dew.checkpoints._legacy import Migration, holds_legacy, migrated_paths, migration
         from dew.checkpoints._packed import _names
-        from dew.interop.drawn import initialized
+        from dew.interop.drawn import declared
 
         stored = step_held["variables"]
         held = self.objective.model_tree(stored)
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
         model = saved_model(self.record, None).build()
-        # Its key drawn inside the shapes' trace: a load reading metadata runs nothing on a device.
-        shapes = jax.eval_shape(lambda: initialized(model, jax.random.key(0)))
+        shapes = declared(model)
         found = migration(shapes, held)
         if not found.rows:
             # Renames and drops alone: no leaf it holds more rows of to find in the step.

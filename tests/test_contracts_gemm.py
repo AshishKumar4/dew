@@ -28,7 +28,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
-from dew.nn.sharding import automatic_axes, gathered_whole
+from dew.nn.sharding import automatic_axes, gathered_over, gathered_whole
 from dew.quantization import packed_values
 
 
@@ -791,6 +791,91 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
 
     assert_contract(layer, primals, direction, cotangent, "a CPU sum of products",
                     plain_fn=lambda lhs, rhs: jnp.matmul(lhs, rhs))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placement", ["no positions", "columns", "features", "positions", "stated output",
+                                       "gathered kernel", "named precision", "configured precision"])
+def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
+    """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
+    context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
+    kernel's columns split over an Explicit tensor axis, each device's columns' program's bits, placed as the
+    kernel is, where any Explicit split kept XLA:CPU's host-sized sum (row 19736); with the kernel's rows and
+    the input's features it contracts split over the tensor axis alike, whose product lands where it says it
+    does, the same (row 19758: the stated placement kept the host's sum); with its positions split over an
+    Explicit data axis, each device's own blocks summed over the two, the sum of each half's whole
+    gradient, its output stated whole too (row 19758: its cotangent, whole, met half the positions), and its
+    kernel an FSDP shard gathered whole and `reduced` over the data axis (`sharding.gathered_over`,
+    `Loop(gathered='sharded')`'s), each device's blocks a partial its gather's transpose sums back to its
+    shard (row 19781: a reduced kernel kept XLA:CPU's host-sized sum); its
+    tangent (forward over reverse) at a precision the layer names (`highest`); and the gradient
+    at the precision the run configured where it was traced (F16_F16_F32, its operands rounded to fp16),
+    lowered past the setting, where the CPU's blocks read the setting as they lowered."""
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    positions = 0 if placement == "no positions" else 80
+    lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
+    named = "highest" if placement == "named precision" else None
+
+    def kernel_gradient(lhs, rhs, cotangent, **stated):
+        _, pulled = jax.vjp(lambda lhs, rhs: precision.float32_dot_general(
+            lhs, rhs, (((2,), (0,)), ((), ())), precision=named, **stated), lhs, rhs)
+        return pulled(cotangent)[1]
+
+    whole = jax.jit(kernel_gradient)
+    if placement == "no positions":
+        np.testing.assert_array_equal(np.asarray(whole(lhs, rhs, cotangent)), np.zeros((16, 6), np.float32))
+        return
+    if placement == "named precision":
+        # The gradient is bilinear in the input and the cotangent: along themselves, its tangent is twice it.
+        _, tangent = jax.jit(lambda *operands: jax.jvp(kernel_gradient, operands, operands))(
+            lhs, rhs, cotangent)
+        exact = 2 * np.einsum("btk,btn->kn", np.asarray(lhs, np.float64), np.asarray(cotangent, np.float64))
+        assert_rows_near(tangent, exact, placement, scaled=1e-5)
+        return
+    if placement == "configured precision":
+        # Traced under F16_F16_F32, which rounds every operand to fp16, and lowered past the setting (ahead of
+        # time), so only the precision the trace read reaches the CPU's blocks.
+        with jax.default_matmul_precision("F16_F16_F32"):
+            traced = jax.jit(kernel_gradient).trace(lhs, rhs, cotangent)
+        found = traced.lower().compile()(lhs, rhs, cotangent)
+        rounded = (np.asarray(x, np.float16).astype(np.float64) for x in (lhs, cotangent))
+        exact = np.einsum("btk,btn->kn", *rounded)
+        assert_rows_near(found, exact, placement, scaled=1e-5)
+        return
+    split_positions = placement in ("positions", "stated output", "gathered kernel")
+    axis = "data" if split_positions else "tensor"
+    mesh = jax.make_mesh((2,), (axis,), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    spec = jax.sharding.PartitionSpec
+    specs = {"columns": (spec(), spec(None, axis), spec(None, None, axis)),
+             "features": (spec(None, None, axis), spec(axis), spec()),
+             "positions": (spec(axis), spec(), spec(axis)),
+             "stated output": (spec(axis), spec(), spec()),
+             "gathered kernel": (spec(axis), spec(axis), spec(axis))}[placement]
+    stated = {"out_sharding": spec()} if placement == "stated output" else {}
+    gradient = functools.partial(kernel_gradient, **stated)
+    if placement == "gathered kernel":
+        def gradient(lhs, shard, cotangent):
+            _, pulled = jax.vjp(lambda lhs, shard: precision.float32_dot_general(
+                lhs, gathered_over(shard, specs[1], axis), (((2,), (0,)), ((), ()))), lhs, shard)
+            return pulled(cotangent)[1]
+    with jax.set_mesh(mesh):
+        split = jax.jit(gradient)(
+            *(jax.device_put(x, jax.sharding.NamedSharding(mesh, placed))
+              for x, placed in zip((lhs, rhs, cotangent), specs, strict=True)))
+    assert split.sharding.is_equivalent_to(jax.sharding.NamedSharding(mesh, specs[1]), split.ndim)
+    # Each device's share computed alone at its own shapes, which XLA:CPU lowers alike: its columns' or
+    # features' half of the whole program's products vectorizes otherwise on a host of 256-bit vectors
+    # (AVX2), whose lanes hold three columns' one way and six's another.
+    halves = (slice(0, 3), slice(3, 6)) if placement == "columns" else (slice(0, 8), slice(8, 16))
+    if split_positions:
+        expected = whole(lhs[:2], rhs, cotangent[:2]) + whole(lhs[2:], rhs, cotangent[2:])
+    elif placement == "columns":
+        expected = jnp.concatenate(
+            [whole(lhs, rhs[:, half], cotangent[..., half]) for half in halves], axis=1)
+    else:
+        expected = jnp.concatenate([whole(lhs[..., half], rhs[half], cotangent) for half in halves],
+                                   axis=0)
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(expected))
 
 
 def test_a_once_rounded_biased_layer_holds_every_order():

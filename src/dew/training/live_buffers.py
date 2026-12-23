@@ -218,6 +218,9 @@ class Assignment:
         self.uses: dict[int, list[tuple[Any, int]]] | None = None
         # Each computation's parameter ids by number (`parameter`), built where a fusion is walked into.
         self.bound: dict[tuple[int, int], int] | None = None
+        # Each fused computation's fusion by the computation's name (`fused_by`), built where a fused
+        # parameter is walked out of.
+        self.fusions: dict[str, Any] | None = None
         # The named values each fusion parameter's body makes from it (`made_within`), each read once.
         self.within: dict[int, frozenset[Fused]] = {}
         # Each instruction's computation's root (`roots`), built where a fusion's body is read.
@@ -582,6 +585,56 @@ class Assignment:
                 pending.append((view, ()))
         return tuple(sorted(names))
 
+    def passed_on(self, instruction, index: tuple[int, ...]) -> tuple[str, tuple[str, ...]]:
+        """The op name and checkpoint names of the value `instruction` makes at `index` where XLA's own op
+        made it, stating no name of JAX's (a copy, a layout's transpose or bitcast, an async copy's halves, a
+        tuple's element, a fusion of them): the value it moves, followed upstream through each such op, a
+        fusion's root to the parameter it binds and on to the fusion's operand, to the first maker stating
+        an op name, its names beside it (dataflow, never a guess: row 19633's peak held 91 buffers of 2.02 GiB
+        no name read). "" and none where the walk reaches an op making a value of its own unnamed."""
+        at: tuple[int, ...] = tuple(index)
+        value, seen = instruction, set()
+        while (value.id, at) not in seen:
+            seen.add((value.id, at))
+            if value.metadata.op_name:
+                return value.metadata.op_name, _result_name(value, at)
+            moved = self.moved_from(value, at)
+            if moved is None:
+                return "", ()
+            value, at = self.instructions[moved[0]], moved[1]
+        return "", ()
+
+    def moved_from(self, value, at: tuple[int, ...]) -> tuple[int, tuple[int, ...]] | None:
+        """The id of the instruction whose value `value`'s output at `at` holds as it is, moved or laid out
+        anew (`_VIEWS`, an async copy, a tuple's element, a fusion's root over its parameters), with its
+        index there; None where `value` computes a value of its own."""
+        operands = value.operand_ids
+        if value.opcode in _VIEWS and not at:
+            return operands[0], ()
+        # An async copy's start holds its operand and its copy, its done the copy (`copy-start`, `copy-done`).
+        if value.opcode == "copy-done" and not at:
+            return operands[0], (0,)
+        if value.opcode == "copy-start" and at in ((0,), (1,)):
+            return operands[0], ()
+        if value.opcode == "get-tuple-element":
+            return operands[0], (value.tuple_index, *at)
+        if value.opcode == "tuple" and at:
+            return operands[at[0]], at[1:]
+        if value.opcode == "parameter" and (fusion := self.fused_by(value)) is not None:
+            return fusion.operand_ids[value.parameter_number], at
+        if value.opcode == "fusion":
+            return self.computations[value.called_computation_ids[0]].root_id, at
+        return None
+
+    def fused_by(self, parameter):
+        """The fusion whose fused computation binds `parameter`, None for a parameter of any other
+        computation (a loop's body, the entry): each fused computation's one fusion, indexed once and
+        kept (`fusions`)."""
+        if self.fusions is None:
+            self.fusions = {self.computations[each.called_computation_ids[0]].name: each
+                            for each in self.instructions.values() if each.opcode == "fusion"}
+        return self.fusions.get(self.computation_of[parameter.id])
+
     def parameter(self, fusion, slot: int) -> int:
         """The id of `fusion`'s fused computation's parameter its operand `slot` binds, each computation's
         parameters indexed once and kept (`bound`)."""
@@ -598,7 +651,7 @@ class Assignment:
             return None
         buffer = self.buffers[buffer_id]
         instruction = self.instructions[buffer.defined_at.instruction_id]
-        index = tuple(buffer.defined_at.shape_index)
+        index: tuple[int, ...] = tuple(buffer.defined_at.shape_index)
         shape, dims = instruction.shape, self.descended.get(instruction.id)
         for position in index:
             shape = shape.tuple_shapes[position]
@@ -633,6 +686,10 @@ class Assignment:
         # assigned (row 12463: read as the loop's or its initializer's, a scanned decoder's stacks lay in no
         # rung's scope, so no remat was priced to drop them; train 1474's P-F3).
         op_name = ((scoped.scope if scoped is not None else "") or metadata.op_name or made.metadata.op_name)
+        if not op_name:
+            # XLA's own op, no name of JAX's: the value it moves, its maker's (`passed_on`, row 19633).
+            op_name, carried = self.passed_on(instruction, index)
+            named = named or carried
         return {"bytes": buffer.size, "shape": tuple(shape.dimensions),
                 "dtype": self.types.values_by_number[shape.element_type].name.lower(), "kind": kind,
                 "instruction": instruction.name, "op_name": op_name,

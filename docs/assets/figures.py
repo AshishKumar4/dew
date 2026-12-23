@@ -1356,7 +1356,7 @@ def architecture_pass_figure():
     """The compile-time algebra pass, from a traced jaxpr to the program XLA compiles."""
     label = ("The compile-time algebra pass. The traced jaxpr's arithmetic becomes terms, the rest opaque "
              "leaves; windows form around each head a rule can cheapen, and each cluster of them saturates "
-             "under facts and the identities, linear and joined rule sets within a budget; egglog's greedy "
+             "under facts and the identities, linear and joined rule sets within a budget; Rime's greedy "
              "DAG extraction picks each form by its price in seconds; a region's forms go in only where "
              "it costs less, and the outer jit lowers the result for XLA.")
     parts = [
@@ -1413,13 +1413,13 @@ def architecture_derived_figure():
 
 def architecture_cost_figure():
     """One cost vocabulary, two schedules."""
-    label = ("One cost vocabulary, two schedules. templates.cost.Work counts tensor-core FLOPs, fp32 "
+    label = ("One cost vocabulary, two schedules. Rime's Work counts tensor-core FLOPs, fp32 "
              "operations, SFU exponentials, conversions and device and shared bytes, over the device facts "
              "of GpuTarget. cost.fused, XLA's fusion, prices the compile-time pass; cost.walk, the "
              "template's tile walk, prices derived forms.")
     parts = [
         ("GpuTarget + Architecture", ["rates, bandwidth, clock, SMs"], "plain", (230, 16, 300, 62), 0),
-        ("templates.cost.Work", ["tensor FLOPs, fp32 ops, SFU exp,", "conversions, device, shared bytes"],
+        ("Work, from Rime", ["tensor FLOPs, fp32 ops, SFU exp,", "conversions, device, shared bytes"],
          "dew", (170, 104, 420, 81), 1),
         ("cost.fused: XLA's fusion", ["whole-device rates, in series", "with memory: prices the pass"], "dew",
          (16, 229, 350, 81), 2),

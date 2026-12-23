@@ -46,6 +46,7 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.autoencoders.kl import posterior_latent
 from dew.nn.flops import ConditionWork, MissingFlopsCount
 from dew.nn.inputs import DenoisingCondition
+from dew.nn.kernels.options import collected
 from dew.nn.mp import Uncertainty
 from dew.nn.programs import on_host
 from dew.nn.protocols import (
@@ -60,7 +61,7 @@ from dew.nn.protocols import (
     CountedVideo,
     RequiresText,
 )
-from dew.nn.sharding import LogicalAxes, drawn_axes
+from dew.nn.sharding import LogicalAxes, drawn_axes, explicit_spec
 from dew.objectives.base import (
     OMITTED,
     TEACHER,
@@ -1038,6 +1039,10 @@ class DiffusionObjective(Objective[Ratio]):
         return self.end_to_end.tuned(self.autoencoder, variables)
 
     def _sample_impl(self, params, batch, key, *, count: int):
+        # The batch's first `count` rows, cut where the program traces them: a call over shapes (`collecting`,
+        # a preview compiled ahead) compiles the program a call over arrays runs. Rows an Explicit axis splits
+        # are held whole first: its slice keeps their split, which `count` need not divide (row 19794).
+        batch = jax.tree.map(lambda value: _whole_rows(value)[:count], batch)
         given, unconditional = self._conditions(params, batch, key)
         process, times = sampling_grid(self.process, self.steps, self.grid)
         noise_key, sample_key = jax.random.split(key)
@@ -1058,17 +1063,14 @@ class DiffusionObjective(Objective[Ratio]):
 
         The weights are the EMA copy when the step carries one and it is not
         the objective's reference (`ema_is_reference`), else the live ones.
-        `limit` caps the rows drawn, which is what a preview takes. Returns
-        the samples and the condition tokens behind them.
+        `limit` caps the rows drawn, which is what a preview takes, the sample program cutting them
+        (`_sample_impl`). Returns the samples and the batch's condition tokens, its first rows behind them.
         """
         weights = self.evaluation_variables(params, step)
 
         def setup() -> tuple[int, dict]:
-            count, selected = self._rows(batch), self._sampling_batch(batch)
-            if limit is not None:
-                count = min(limit, count)
-                selected = jax.tree.map(lambda value: value[:count], selected)
-            return count, selected
+            count = self._rows(batch)
+            return count if limit is None else min(limit, count), self._sampling_batch(batch)
 
         count, selected = agreed("diffusion sample setup", setup)
         samples = agreed("diffusion sample generation",
@@ -1089,16 +1091,35 @@ class DiffusionObjective(Objective[Ratio]):
         None.
         """
         drawn = self._draw(params, batch, step, VALIDATION_SAMPLES)
+        if collected():
+            # Its programs compiled ahead of the evaluation that draws it (`collecting`), nothing drawn.
+            return None
         hosted = collective_host(drawn, phase="diffusion preview", held_by="first")
         if hosted is None:
             return None
         samples, tokens = hosted
         captions = ()
         for keyword, condition in self.inputs.conditions.items():
-            captions = condition.encoder.captions(tokens[keyword])
+            captions = condition.encoder.captions(
+                jax.tree.map(lambda value: value[:len(samples)], tokens[keyword]))
             if captions:
                 break
         return self._grid(samples, captions)
+
+    def preview_programs(self, params, batch, step: Step, *, scored: bool) -> None:
+        """Its sampler's programs (`Objective.preview_programs`): its own preview's, which draws nothing while
+        they compile (`collected`), whatever a subclass's `preview` reads."""
+        DiffusionObjective.preview(self, params, batch, step)
+
+
+def _whole_rows(value: jax.Array) -> jax.Array:
+    """`value`, its rows whole where an Explicit axis splits them (`explicit_spec`), every other dimension
+    placed as it was."""
+    placed = explicit_spec(value)
+    if placed is None or placed.spec[0] is None:
+        return value
+    whole = jax.sharding.PartitionSpec(None, *placed.spec[1:])
+    return jax.sharding.reshard(value, jax.sharding.NamedSharding(placed.mesh, whole))
 
 
 class FlowDistillationObjective(DiffusionObjective):

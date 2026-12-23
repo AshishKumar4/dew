@@ -468,6 +468,32 @@ def assert_export_recomputes(forward, reader, draw, label: str) -> None:
                     draw, label, seeds=EXPORT_SEEDS, truth_fn=as_given(reader(wide=True)))
 
 
+def assert_trained_exports(loaded, objective, batch, directory, *, forward, call, draw, label: str):
+    """A published source `loaded` trains a step through its `objective` over `batch` and resumes
+    (`trained_step`); its export (under `directory`) reloads to the trained model, every leaf of it and its
+    sample's geometry; and Diffusers' own classes read the export, every component cleanly, the pipeline
+    whole, and its denoiser (`call(model, tensor, *inputs)`, as `diffusers_consumer.denoiser` takes it)
+    recomputing the trained `forward(variables, *inputs)` over what the seeds `draw`. Returns the state the
+    step began at and the one it left."""
+    from dew.checkpoints import Checkpoints
+    from dew.interop.pretrained import Pretrained, PretrainedPipeline
+
+    initial, state = trained_step(objective, batch, Checkpoints(str(directory / "run")))
+    export = directory / "export"
+    loaded.save(export, variables=state.variables)
+    again = Pretrained.load(str(export), dtype="float32")
+    assert isinstance(again, PretrainedPipeline)
+    assert again.model == loaded.model and again.inputs.sample.shape == loaded.inputs.sample.shape
+    jax.tree.map(np.testing.assert_array_equal, again.variables, state.variables)
+    # Read last: it restores the transformers names Diffusers' pipeline modules read.
+    from tools import diffusers_consumer as consumer
+
+    consumer.assert_components_load(export)
+    assert_export_recomputes(jax.jit(functools.partial(forward, state.variables)),
+                             lambda wide: consumer.denoiser(export, call, wide=wide), draw, label)
+    return initial, state
+
+
 class RowsRead:
     """A metric over a deterministic objective's representations (`DeterministicObjective.evaluate`'s): the
     rows an evaluation read, which it scores by reading its split."""

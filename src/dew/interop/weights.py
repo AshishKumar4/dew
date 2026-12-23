@@ -12,7 +12,7 @@ import numpy as np
 from dew import _records
 from dew.batch import FROZEN, unboxed
 from dew.interop.unread import Stored, equal, held, valued
-from dew.nn.sharding import abstract
+from dew.nn.sharding import abstract_draw
 from dew.registry import dtype_name, resolve_dtype, storage_name
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ def check_tree(variables: Mapping[str, object], module: nn.Module, *inputs) -> M
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
     # A module's draw boxes the parameters it declares the axes of; their shapes are their values'.
-    drawn = abstract(module.init, jax.random.key(0), *inputs)
+    drawn = abstract_draw(module.init, jax.random.key(0), *inputs)
     check_shapes(shapes(unboxed(dict(variables))).items(), shapes(unboxed(drawn)))
     return drawn
 
@@ -169,19 +169,46 @@ def decoding_storage(model: nn.Module, variables: Mapping) -> Mapping:
     theirs, and so do the layers a `SafetensorsBanks` streams, which read at
     the storage its own `param_dtype` states. A caller casts before its
     program, not inside it, so the program is the one a load at that storage
-    runs."""
+    runs. Leaves on the devices cast in one program of Dew's (`_cast`), which a
+    run compiles ahead with the programs that read them (a preview's,
+    `options.collecting`, their shapes cast as shapes), so its call compiles
+    nothing; host leaves cast on the host."""
     storage = Storage.decoded(model)
     if storage.decoding is None:
         return variables
 
-    def stored(path: tuple[jax.tree_util.KeyEntry, ...], leaf):
+    def target(path: tuple[jax.tree_util.KeyEntry, ...], leaf) -> str | None:
         dtype = np.dtype(leaf.dtype)
         if jax.tree_util.keystr(path[:1], simple=True) != "params" or not jnp.issubdtype(dtype, jnp.floating):
-            return leaf
-        target = storage.leaf(path, dtype)
-        return leaf if target == dtype else leaf.astype(target)
+            return None
+        cast = storage.leaf(path, dtype)
+        return None if cast == dtype else np.dtype(cast).name
 
-    return jax.tree_util.tree_map_with_path(stored, variables)
+    paths, tree = jax.tree_util.tree_flatten_with_path(variables)
+    leaves = [leaf for _, leaf in paths]
+    targets = [target(path, leaf) for path, leaf in paths]
+    on_devices = [at for at, (leaf, cast) in enumerate(zip(leaves, targets, strict=True))
+                  if cast is not None and isinstance(leaf, jax.Array | jax.ShapeDtypeStruct)
+                  and (leaf.sharding is None or leaf.sharding.memory_kind in (None, "device"))]
+    if on_devices:
+        from dew.nn.kernels.options import program
+
+        # Each cast where its leaf lies, nothing resharded.
+        held_leaves = tuple(leaves[at] for at in on_devices)
+        cast = program(_cast, static_argnames=("dtypes",),
+                       out_shardings=tuple(leaf.sharding for leaf in held_leaves))(
+            held_leaves, dtypes=tuple(targets[at] for at in on_devices))
+        leaves = [*leaves]
+        for at, leaf in zip(on_devices, cast, strict=True):
+            leaves[at] = leaf
+    held = set(on_devices)
+    return jax.tree.unflatten(tree, [leaf if cast is None or at in held else leaf.astype(cast)
+                                     for at, (leaf, cast) in enumerate(zip(leaves, targets, strict=True))])
+
+
+def _cast(leaves: tuple[jax.Array, ...], dtypes: tuple[str, ...]) -> tuple[jax.Array, ...]:
+    """`leaves` each cast to its dtype in `dtypes` (`decoding_storage`'s on the devices)."""
+    return tuple(leaf.astype(dtype) for leaf, dtype in zip(leaves, dtypes, strict=True))
 
 
 def checkpoint_array(tensor: Stored, param_dtype: str = "float32") -> Stored:

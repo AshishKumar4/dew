@@ -74,7 +74,7 @@ from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
-from dew._stated import Unestablished, traceback_frames
+from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import options
 from dew.nn.kernels.generation import (
@@ -208,23 +208,6 @@ def topology_memory(serialized: bytes) -> int | None:
         message = found[0]
     stated = assembled.proto_fields(message).get(14, [])
     return stated[0] if len(stated) == 1 and isinstance(stated[0], int) and stated[0] > 0 else None
-
-
-@dataclasses.dataclass(frozen=True)
-class HeldTraceback:
-    """A traceback a program's trees hold, as its file holds it: its frames as text. A checkified program's
-    error tree holds each check's (`jax.experimental.checkify`'s `FailedCheckError.traceback_info`), which
-    no pickle holds as JAX holds it; its check's message is its own, so a loaded program's failed check
-    says what the kept one's would."""
-
-    frames: tuple[str, ...]
-
-    def __str__(self) -> str:
-        return "\n".join(self.frames)
-
-    def as_python_traceback(self) -> None:
-        """No Python traceback, which a failed check's error is raised with (checkify's `check_impl`): its
-        frames are text, which no live frame stands behind; the error says its check's message alone."""
 
 
 def _held_traceback(traceback: Traceback) -> tuple[type[HeldTraceback], tuple[tuple[str, ...]]]:
@@ -1654,11 +1637,10 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
     objective's input is declared over that batch and its optimizer's horizon set by `steps`; the start that
     builds the step validates its state, under its target (row 16562: validated here too, its state was
     traced twice)."""
-    from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
     from dew.training._fit import Resumed, committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
-    from dew.training.restoring import admit_checkpoint, reset_objective
+    from dew.training.restoring import admit_checkpoint, reset_objective, resuming
     from dew.training.startup import resumed_step
 
     checkpoints = trainer.checkpoints
@@ -1684,9 +1666,7 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
                 # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
                 return committed_place(loader, partition, position, committed_tokens(held.control(step)))
 
-            saved = DataPartition.of(trainer.device_mesh)
-            return resumed_first(loader, partition, lambda: held.position(step, saved),
-                                 resume=trainer.data_resume, step=step, placed=placed)
+            return resumed_first(loader, partition, resuming(trainer, step), placed=placed)
 
     trainer._declare_input(first)
     trainer._horizon(None if steps is None else steps // trainer.accumulation)
