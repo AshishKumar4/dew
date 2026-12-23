@@ -807,6 +807,11 @@ class SegmentLayout(Layout):
                                        metadata={QUESTION_ROW: True, _records.ADDED: True})
     """Whether a question of a row of several (`shared_state`) also reads the ones before it in its row,
     whole (`dew.decision.shared_state.fork_depth`); off, each reads the shared part and itself."""
+    streamed: bool = dataclasses.field(default=False, repr=False,
+                                       metadata={QUESTION_ROW: True, "record": False})
+    """Whether its rows over one state stand in streams, as a data plan before 12 laid them, where they
+    now stand as documents continuing the shared part; the plan's version states which, no record of the
+    layout does (`dew.decision.shared_state`)."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -818,7 +823,7 @@ class SegmentLayout(Layout):
         if self.max_state_tokens is not None:
             raise ValueError("max_state_tokens caps the joint row's state; a row a question holds its state "
                              "to what its question leaves")
-        if self.shared_state is not None or self.siblings:
+        if self.shared_state is not None or self.siblings or self.streamed:
             from dew.decision.shared_state import check_sharing
 
             check_sharing(self)
@@ -911,10 +916,12 @@ class SegmentLayout(Layout):
     @property
     def shares(self) -> bool:
         """Whether a request's questions share one copy of its state in their rows as documents
-        continuing it (`shared_state`, stated past one)."""
+        continuing it (`shared_state`, stated past one); rows in streams share it otherwise
+        (`streamed`)."""
         from dew.decision.shared_state import forkable
 
-        return self.shared_state is not None and self.shared_state > 1 and forkable(self)
+        return (self.shared_state is not None and self.shared_state > 1 and not self.streamed
+                and forkable(self))
 
     @property
     def spans_in_context(self) -> bool:
@@ -925,8 +932,11 @@ class SegmentLayout(Layout):
 
     @property
     def attention(self) -> "tuple[tuple[tuple[int, ...], ...], int] | None":
-        """Its rows' reads over their streams (`streamed_attention`)."""
-        return streamed_attention(self.reads, self.written)
+        """Its rows' reads over their streams (`streamed_attention`), or of rows in streams over one state
+        (`streamed`, `dew.decision.shared_state.stream_reads`)."""
+        from dew.decision.shared_state import stream_reads
+
+        return stream_reads(self) if self.streamed else streamed_attention(self.reads, self.written)
 
     def rows(self, encoder: Tokenizer, specials: Specials, state: JSON, questions: Mapping[str, Question],
              *, orders: Mapping[str, Sequence[int]] | None = None, media: Sequence[int] = (),

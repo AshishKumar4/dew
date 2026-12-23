@@ -802,6 +802,9 @@ def packing(layout: Layout, bounds: Bounds, context_window: int | None = None, g
     forked = per_question(layout) and layout.shares
     # With siblings, each question's document continuing the one before it (`Encoded.forked_parents`).
     chained = forked and per_question(layout) and layout.siblings
+    # Rows in streams over one state lay each question at its own row's positions too
+    # (`SegmentLayout.streamed`).
+    positioned = parallel or forked or (per_question(layout) and layout.streamed)
     blocked = isinstance(layout, SegmentLayout) and layout.blocks
     streamed = layout.attention is not None
     along = tuple((name, bounds.questions) for name in _along(layout, grouped, trained))
@@ -813,7 +816,7 @@ def packing(layout: Layout, bounds: Bounds, context_window: int | None = None, g
     if grouped:
         # A unit of rows packs as one document, one entry a row on an axis of the window's rows.
         along = (*along, ("unit_rows", bounds.segments))
-    fields = ("tokens", *(("positions",) if parallel or forked else ()), *(("slots",) if parallel else ()),
+    fields = ("tokens", *(("positions",) if positioned else ()), *(("slots",) if parallel else ()),
               *(("blocks",) if blocked else ()),
               *(("streams",) if streamed else ()), *(("forked",) if forked else ()),
               *(("forked_parents",) if chained else ()),

@@ -19,6 +19,7 @@ import numpy as np
 
 from dew.data.forked_rows import over_prefix
 from dew.decision.layout import (
+    HOWS,
     AnswerCue,
     Encoded,
     Instructions,
@@ -39,10 +40,12 @@ if TYPE_CHECKING:
 
 
 def check_sharing(layout: SegmentLayout) -> None:
-    """Refuse `layout`'s sharing where its rows cannot ask questions over one state: siblings with no
-    `shared_state`, a `shared_state` under one, or several questions a row it cannot lay (`forkable`)."""
+    """Refuse `layout`'s sharing where its rows cannot ask questions over one state: siblings or rows in
+    streams with no `shared_state`, a `shared_state` under one, or several questions a row it cannot lay
+    (`forkable`)."""
     if layout.shared_state is None:
-        raise ValueError("siblings are of the questions a row over one state asks; give shared_state=")
+        raise ValueError("siblings, and rows in streams, are of the questions a row over one state asks; "
+                         "give shared_state=")
     if layout.shared_state < 1:
         raise ValueError(f"shared_state is at least 1, got {layout.shared_state}")
     if layout.shared_state > 1 and not forkable(layout):
@@ -55,26 +58,27 @@ def over_one_state(own: Sequence[Encoded], layout: SegmentLayout) -> list[Encode
     """Each question's `own` row, in order, in the first row over one shared part that takes it (`takes`)
     within `layout`'s `max_len` and `shared_state` questions, or a row of its own, where it shares
     (`SegmentLayout.shares`); with siblings, each question in a row continuing the one before it
-    (`merged`). `own` as it stands where it shares none."""
-    count = layout.shared_state
-    if count is None or not layout.shares:
+    (`merged`). Rows in streams (`SegmentLayout.streamed`) are merged so at any `shared_state`, one
+    question's too, as the plans that laid them did. `own` as it stands where it shares none."""
+    if layout.shared_state is None or not (layout.shares or layout.streamed):
         return list(own)
+    max_len, count, streamed = layout.max_len, layout.shared_state, layout.streamed
     rows: list[list[Encoded]] = []
     for row in own:
-        taken = next((held for held in rows if takes(held, row, layout.max_len, count)), None)
+        taken = next((held for held in rows if takes(held, row, max_len, count, empty=streamed)), None)
         if taken is None:
             rows.append([row])
         else:
             taken.append(row)
-    return [merged(held, chained=layout.siblings) for held in rows]
+    return [merged(held, chained=layout.siblings, streamed=streamed) for held in rows]
 
 
-def takes(held: Sequence[Encoded], row: Encoded, max_len: int, count: int) -> bool:
+def takes(held: Sequence[Encoded], row: Encoded, max_len: int, count: int, *, empty: bool = False) -> bool:
     """Whether the row of `held`'s questions takes `row`'s: both hold the whole state and write alike before
     their questions, fewer than `count` asked, and room for its part within `max_len`. A row writing
-    nothing before its question shares nothing."""
+    nothing before its question shares nothing, unless `empty`, as rows in streams took it."""
     shared = held[0].questions[0].span[0]
-    if not shared:
+    if not shared and not empty:
         return False
     return (len(held) < count and held[0].state_kept == held[0].state_tokens
             and row.state_kept == row.state_tokens and row.questions[0].span[0] == shared
@@ -82,13 +86,15 @@ def takes(held: Sequence[Encoded], row: Encoded, max_len: int, count: int) -> bo
             and len(row.tokens) + sum(len(each.tokens) - shared for each in held) <= max_len)
 
 
-def merged(rows: Sequence[Encoded], *, chained: bool = False) -> Encoded:
+def merged(rows: Sequence[Encoded], *, chained: bool = False, streamed: bool = False) -> Encoded:
     """`rows`, each one question's own, as one row: their shared part once (document 1), then each one's own
     part (documents 2...), each token at its own row's position; its cuts its questions', its state's
     once. Each question's document continues the shared part, or where `chained` the question's before it
-    (`Encoded.forked_parents`), which it then reads whole (`SegmentLayout.siblings`)."""
+    (`Encoded.forked_parents`), which it then reads whole (`SegmentLayout.siblings`). Where `streamed`,
+    the shared part is the row's stream 0 and each question's own part a stream of its own
+    (`Encoded.streams`), which the layout's `attention` reads (`SegmentLayout.streamed`)."""
     shared = rows[0].questions[0].span[0]
-    if not shared:
+    if not shared and not streamed:
         # Nothing before the question to share (`takes`): the row alone, one document.
         [row] = rows
         alone = (0,) * len(row.tokens)
@@ -102,7 +108,7 @@ def merged(rows: Sequence[Encoded], *, chained: bool = False) -> Encoded:
     for member, begin, end, parent in over_prefix(shared, [len(row.tokens) for row in rows]):
         tokens += rows[member].tokens[begin:end]
         positions += range(begin, end)
-        documents += [member + 2 if parent else 1] * (end - begin)
+        documents += [1 if shared and not parent else member + 2] * (end - begin)
     # Each row's question, a row laying no token past the state's included (`over_prefix` lays none of
     # it), moved past the rows' own tokens before it.
     questions = []
@@ -115,13 +121,14 @@ def merged(rows: Sequence[Encoded], *, chained: bool = False) -> Encoded:
             readout=None if laid.readout is None else laid.readout + moved))
         moved += len(row.tokens) - shared
     first = rows[0]
+    branches = tuple(document - 1 for document in documents) if streamed or chained else None
     return Encoded(tuple(tokens), tuple(questions), tuple(positions), None, first.state_tokens,
                   first.state_kept, instructions_cut=sum(row.instructions_cut for row in rows),
                   options_cut=sum(row.options_cut for row in rows), state_cut=first.state_cut,
                   state_characters_cut=first.state_characters_cut,
                   options_alike=any(row.options_alike for row in rows),
-                  forked=tuple(documents),
-                  forked_parents=tuple(document - 1 for document in documents) if chained else None)
+                  streams=branches if streamed else None, forked=None if streamed else tuple(documents),
+                  forked_parents=branches if chained and not streamed else None)
 
 
 def fork_depth(layout: Layout) -> int:
@@ -172,10 +179,26 @@ def asked_over(documents: jax.Array, parents: jax.Array, depth: int) -> jax.Arra
     return jnp.maximum(asks + over, held.astype(jnp.float32))
 
 
+def stream_reads(layout: SegmentLayout) -> tuple[tuple[tuple[int, ...], ...], int]:
+    """The reads of `layout`'s rows in streams over one state (`SegmentLayout.streamed`), as
+    `SegmentLayout.attention` gives a row's: stream 0, the shared part, reads itself causally; each
+    question's stream itself causally, the shared part whole and, with `siblings`, the questions' before
+    it whole; with the streams' count less one."""
+    count = layout.shared_state
+    assert count is not None, "rows in streams state their shared_state (`check_sharing`)"
+    questions = tuple((HOWS["causal"], HOWS["whole"],
+                       *(HOWS["whole"] if layout.siblings and other < own else 0
+                         for other in range(1, count + 1)))
+                      for own in range(1, count + 1))
+    return ((HOWS["causal"], *[0] * (count + 1)), *questions), count + 1
+
+
 def over_one_state_row(row: Encoded) -> bool:
-    """Whether `row` asks several questions over one state (`merged`), each a document of its own
-    continuing the shared part, which a head reading across its row's questions would join."""
-    return row.forked is not None and len(row.questions) > 1
+    """Whether `row` asks several questions over one state (`merged`): each a document of its own
+    continuing the shared part, or a stream of its own at its own row's positions, which a head reading
+    across its row's questions would join."""
+    apart = row.forked is not None or (row.streams is not None and row.positions is not None)
+    return apart and len(row.questions) > 1
 
 
 def forkable(layout: SegmentLayout) -> bool:
@@ -205,7 +228,7 @@ def shared_for(layout: SegmentLayout, backbone: nn.Module | TokenModel, head: He
         if layout.siblings and layout.shared_state is not None and layout.shared_state > 1:
             raise ValueError("refinement needs an independent walk for each row; sibling questions "
                              "read each other's states")
-        return dataclasses.replace(layout, shared_state=1) if layout.shares else layout
+        return dataclasses.replace(layout, shared_state=1) if layout.shares or layout.streamed else layout
     if layout.siblings and layout.shares:
         refusal = (backbone.fork_refusal() if isinstance(backbone, ForkedCalls)
                    else f"a {type(backbone).__name__} runs no forks (ForkedCalls)")
