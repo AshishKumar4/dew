@@ -7,20 +7,6 @@ import numpy as np
 import pytest
 from reference_error import GateFailure, assert_as_exact
 
-
-def _cancelling(seed):
-    """Three outputs, +-2^127 (1 + u) and 3 2^-126 (1 + u'), of equal masses."""
-    rng = np.random.default_rng(seed)
-    large = np.float32(2.0 ** 127 * (1 + rng.uniform()))
-    tiny = np.float32(3.0 * 2.0 ** -126 * (1 + rng.uniform()))
-    return np.asarray([large, -large, tiny], np.float32), np.ones(3, np.float32)
-
-
-def _combined(outputs, totals):
-    """The outputs' convex combination by their masses."""
-    return jnp.sum(totals / jnp.sum(totals) * outputs)[None, None]
-
-
 DIVISOR = np.float32(1.3 * 2.0 ** 127)
 """A divisor whose reciprocal lies below float32's least normal, 2^-126: XLA's algebraic simplifier rewrites a
 quotient by it, a constant, as a product by its reciprocal (`HandleDivide`'s `A / Const`, which it takes
@@ -107,4 +93,3 @@ def test_a_written_comparisons_bound_decides_its_own_look():
     assert over
     ((over, unresolved),), stopped, _ = staged_site([drawn], 64, ["written"], [2])
     assert not over and not unresolved and stopped == looks(64)[0]
-

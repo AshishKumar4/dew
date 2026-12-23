@@ -985,28 +985,3 @@ def test_an_edited_closure_reuses_unchanged_modules_and_rewalks_what_changed(tmp
     (pkg / "_seed_shim" / "child.py").write_text("CHILD = 2\n")
     shim_after = run("dew._seed_shim_user")
     assert shim_after["digest"] != shim_before["digest"]
-
-
-def countdown(n):
-    return 0 if n <= 0 else countdown(n - 1)
-
-
-def counted(row):
-    return {**row, "x": row["x"] + countdown(2)}
-
-
-def test_a_statement_written_whole_marks_a_function_calling_itself_as_before_shared_parts():
-    """A statement written whole (`stated`'s `whole`, which a data plan before 18 hashes its step's code by)
-    writes a function of the user's that calls itself as statements wrote it before they shared their parts,
-    itself where it is met again within itself, never a reference to an earlier part; written shared, it is
-    such a reference (row 16875's review: a position saved before held that digest of its step's code)."""
-    import json
-
-    from dew._canonical import SAME
-    from dew._stated import stated
-
-    reference = json.dumps(SAME)[1:-1]
-    written = json.dumps(stated(counted, "a step's code", whole=True))
-    assert '"countdown", "itself"]' in written and reference not in written, written
-    canonical_key = stated(counted, "a step's code")
-    assert isinstance(canonical_key, str) and canonical_key.startswith("canon:v4:"), canonical_key

@@ -4,7 +4,6 @@ tests' reference, and tests/fixtures/hf/dory-1.0-4b holds the released config an
 own engine computes of the release on a GPU (tools/dory_vllm_reference.py)."""
 
 import dataclasses
-import itertools
 import json
 from pathlib import Path
 
@@ -33,7 +32,6 @@ from residual_orders import model_axes
 from tool_support import load as load_tool
 
 from dew.checkpoints import Checkpoints
-from dew.data.dataset import Loader, replayed
 from dew.decision import Choice, DecisionModel, DecisionObjective, Example, JointSchemaHead
 from dew.decision.layout import SegmentLayout
 from dew.inference import TextGeneration
@@ -53,7 +51,6 @@ from dew.training import Trainer
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'dory-tiny'
-RELEASED = FIXTURES / 'dory-1.0-4b'
 REFERENCE = np.load(TINY / 'reference.npz')
 TOOL = load_tool('dory_reference')
 
@@ -621,29 +618,6 @@ def test_a_cut_loops_backward_memory_falls_with_its_backprop_steps():
     assert held[0] > held[1] > held[2], held
 
 
-PROJECTIONS = ('q_proj', 'k_proj', 'v_proj', 'o_proj', 'g_proj', 'gate_proj', 'up_proj', 'down_proj')
-"""Every projection of a Dory layer by its checkpoint name: an attention's four and its output
-gate's (`g_proj`), and a feed-forward's three."""
-
-
-def train(objective, directory: Path, steps: int):
-    """`objective` trained `steps` steps on one batch of ids, checkpointing each step under `directory`,
-    resuming from what it holds."""
-    batch = {'text': np.asarray(np.concatenate([REFERENCE['input_ids']] * 4)[:, :9], np.int32)}
-    data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=8, records=None)
-    checkpoints = Checkpoints(str(directory))
-    state = Trainer(objective, optax.adam(1e-2), key=0, checkpoints=checkpoints).fit(
-        data, steps=steps, log_every=1, checkpoint_every=1)
-    checkpoints.wait()
-    return jax.device_get(state.variables)
-
-
-def keyed(tree, key: jax.Array):
-    """A key for each leaf of `tree`, split from `key`, in its structure."""
-    leaves, structure = jax.tree.flatten(tree)
-    return jax.tree.unflatten(structure, list(jax.random.split(key, len(leaves))))
-
-
 INTENT = Choice('which team?', {'billing': 'payments', 'technical': 'outages', 'sales': 'pricing'})
 EXAMPLES = [Example(state, {'team': INTENT}, {'team': label})
             for state, label in (('charged twice', 'billing'), ('site is down', 'technical'),
@@ -964,4 +938,3 @@ def test_the_release_qualification_holds_dew_to_a_reference_kept_as_row_distance
                 lambda seed, truth=truth: {'log_probabilities': truth}, {'log_probabilities': 'float32'})
         model = with_cache(loaded.model, mode).with_cache_capacity(32)
         assert_decodes_as_recorded(stored, mode, model, host, config, parts, f'tiny Dory, {mode}')
-
