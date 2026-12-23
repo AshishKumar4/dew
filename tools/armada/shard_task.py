@@ -814,22 +814,20 @@ def payload() -> dict[str, Any]:
     return json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"])))
 
 
-def uploaded() -> list[str] | None:
-    """The artifacts this run holds so far; None where GitHub does not answer, which is said."""
+def uploaded(prefix: str, *, name: str = "") -> list[tuple[str, int, int]] | None:
+    """The artifacts this run holds so far whose name starts with `prefix`, or those of one `name`: each when
+    it was made, its id and the number its name ends with, first the one made first; None where GitHub does not
+    answer, which is said."""
     of = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts"
-    listed = subprocess.run(["gh", "api", "--paginate", f"{of}?per_page=100", "--jq", ".artifacts[].name"],
-                            capture_output=True, text=True, check=False)
+    listed = subprocess.run(
+        ["gh", "api", "--paginate", f"{of}?per_page=100{name and f'&name={name}'}",
+         "--jq", ".artifacts[]|[.created_at,.id,.name]|@tsv"], capture_output=True, text=True, check=False)
     if listed.returncode:
         print(f"::warning::the bundles taken could not be listed: {listed.stderr.strip()}", file=sys.stderr)
         return None
-    return listed.stdout.split()
-
-
-def bundles(names: list[str] | None, prefix: str) -> list[int] | None:
-    """The bundles the artifacts `names` say are taken, each `prefix` and its number; None as `names`."""
-    if names is None:
-        return None
-    return [int(name.removeprefix(prefix)) for name in names if name.startswith(prefix)]
+    rows = [line.split("\t") for line in listed.stdout.splitlines()]
+    return sorted((made, int(number), int(each.removeprefix(prefix)))
+                  for made, number, each in rows if each.startswith(prefix))
 
 
 def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> int | None:
@@ -852,8 +850,8 @@ def pick(runner: int, asked: list[int], taken: Callable[[], Sequence[int]]) -> i
 
 def main(argv: Sequence[str]) -> None:
     """One step of a runner (.github/actions/bundle): the `pythons` the bundles need, the bundle it is to
-    `pick`, why it was `refused` one, or its `run`. `asked.json` keeps those it asked for, got or not, or
-    None once none was left, which no later step finds otherwise; and those it was told were taken."""
+    `pick`, whether its `claim` on one, the artifact of that id, was the first, or its `run`. `asked.json`
+    keeps those it asked for, got or not, or None once none was left, which no later step finds otherwise."""
     temp = Path(os.environ["RUNNER_TEMP"])
     state = temp / "asked.json"
     match argv:
@@ -861,26 +859,21 @@ def main(argv: Sequence[str]) -> None:
             tasks = [task for bundle in payload()["shards"] for task in bundle["tasks"]]
             print(*sorted({str(task["python"]) for task in tasks}))
         case ["pick", runner, prefix]:
-            kept = json.loads(state.read_text()) if state.is_file() else {"asked": [], "taken": None}
-
-            def taken() -> Sequence[int]:
-                if kept["taken"] is None:
-                    kept["taken"] = bundles(uploaded(), prefix)
-                return kept["taken"] or []
-
-            bundle = None if kept["asked"] is None else pick(
-                int(runner), [*kept["asked"], *(kept["taken"] or [])], taken)
-            kept["asked"] = None if bundle is None else [*kept["asked"], bundle]
-            state.write_text(json.dumps(kept))
+            asked = json.loads(state.read_text()) if state.is_file() else []
+            bundle = None if asked is None else pick(
+                int(runner), asked, lambda: [number for _, _, number in uploaded(prefix) or []])
+            state.write_text(json.dumps(None if bundle is None else [*asked, bundle]))
             print(f"bundle={'' if bundle is None else bundle}")
-        case ["refused", prefix, number]:
-            held = bundles(uploaded(), prefix)
-            state.write_text(json.dumps({**json.loads(state.read_text()), "taken": held}))
-            print(f"::warning::{prefix}{number} failed, and GitHub does not say whether a runner has it"
-                  if held is None else
-                  f"{prefix}{number}: another runner has it" if int(number) in held else
-                  f"::warning::{prefix}{number} failed, and no runner has it: another's to take, or the "
-                  "fleet's")
+        case ["claim", prefix, number, claim]:
+            # Where GitHub does not say, the bundle is run: run twice it costs a runner its time, and run by
+            # none the train.
+            claims = uploaded(prefix, name=prefix + number) if claim else []
+            first = bool(claim) and (not claims or claims[0][1] == int(claim))
+            print(f"first={str(first).lower()}")
+            if not first:
+                print(f"{prefix}{number}: another runner has it" if claim else
+                      f"::warning::{prefix}{number} could not be uploaded: another's to take, or the fleet's",
+                      file=sys.stderr)
         case ["run", number, cpu_class]:
             given = payload()
             [bundle] = [each for each in given["shards"] if each["id"] == int(number)]
