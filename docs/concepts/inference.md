@@ -315,7 +315,18 @@ A request whose prefix is on disk waits for its pages to be read, while the requ
 
 Each set of weights has its own directory, named by the weights' values, the model's settings, the precision, the kernels named for its ops (`dew.kernels.use`) and the point of training it is served at, the kind of its devices, and the code that runs it. So a server never reads pages that other weights, settings, code or kinds of GPU computed, `Server.reload` switches directories, and an upgrade of Dew or jaxlib starts an empty one, as does serving on another kind of GPU. All CPUs count as one kind, so two CPU servers with different instruction sets share pages, whose values can differ in their last bits. Servers can share a store: an entry that another server evicted, or that a crash or a disk damaged, is computed again. Together they hold no more than `store_bytes`, and they never touch a file under the path that isn't the store's. A model with a setting no other process could name, such as a function typed into a notebook, is refused.
 
-A decoder tells the server what its layers allow through `dew.nn.protocols.Serving`: `inference_projection_groups` names the projection groups a decode step reads packed (a model that does not decode autoregressively names none), `cache_rebuild_position` is where LongRoPE's cached keys go stale, which refuses paged and mixed serving, `mixed_admission_refusal` says why one mixed prefill-and-decode forward would compute differently, and `split_prefill_refusal` says why a prompt must be prefilled whole, which refuses `chunk` and `prefix_cache`. `CausalTransformer` implements it. A custom decoder that does not implement it packs no projections (`dew.nn.projections.projection_groups`) and runs prefill and decode as separate forwards (`dew.inference.serving_kernel.mixed_refusal`), and the server takes its prefill as safe to split (`dew.inference.serving`), so a decoder whose prefill depends on seeing the prompt whole implements `Serving` and says so in `split_prefill_refusal`. A task loaded from a source or a saved run packs a decoder's projection groups once, after placing its weights, and keeps one copy. A task over a live objective's weights packs them inside each generation's compiled call, outside its per-token step, and frees them when the call returns. A group packs only where its members share one placement that leaves their output axis whole, so a tensor-parallel layout that splits the heads keeps the query, key and value apart. A server serves the weights its task holds, and `reload` packs a canonical tree as the served one is packed.
+If you serve a decoder of your own, it can tell the server what its layers allow by implementing `dew.nn.protocols.Serving`. `CausalTransformer` does. Each member answers one question:
+
+| Member | Question | Without `Serving` |
+|---|---|---|
+| `split_prefill_refusal` | Why must a prompt be computed whole? A reason turns off `chunk` and `prefix_cache`. | The server may split it |
+| `mixed_admission_refusal` | Why can a prompt and running rows not share one forward? | They run as separate forwards |
+| `cache_rebuild_position` | From which position are cached keys stale, as with LongRoPE? A position turns off paged and mixed serving. | Not checked |
+| `inference_projection_groups` | Which projections can one matrix product compute together? | None |
+
+So implement it if your decoder needs to see the whole prompt at once.
+
+Packing projections, such as the query, key and value, saves work at each step. A task loaded from a checkpoint packs them once and keeps one copy. A task over a live objective's weights packs them for each call. Projections stay apart where a tensor-parallel layout splits the heads. `Server.reload` packs new weights the same way.
 
 `KVCache` (`dew.nn.kv_cache`) sets a model's cache layout, a `CausalTransformer`'s `kv_cache` field, which `TextGeneration` decodes over and a server keeps unless its `cache` lays another:
 
