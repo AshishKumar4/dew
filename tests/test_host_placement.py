@@ -1118,7 +1118,8 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     alone: no value of the table's shape is formed or brought from the host, nor by the labels' rows a
     decision head's untied readout draws, which are the decoded table's (row 19631: the head decoded the
     whole table, every row of a host one crossing, before taking a label's columns; row 19652: its label
-    rows so)."""
+    rows so); and so of the decoded table held uncoded in host memory, its few rows the host's gather's
+    (row 19660: such a table crossed whole)."""
     from arm_arithmetic import widened
     from arm_forms import dew_path
     from flax.traverse_util import flatten_dict, unflatten_dict
@@ -1137,6 +1138,11 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     hosted = {**coded, "quantization": jax.tree.map(
         lambda leaf: jax.device_put(leaf, leaf.sharding.with_memory_kind("pinned_host")),
         coded["quantization"])}
+    # The decoded table itself, uncoded, in host memory (row 19660).
+    table = held.decoded()
+    table = jax.device_put(table, table.sharding.with_memory_kind("pinned_host"))
+    plain = {**decoded, "params": unflatten_dict({**flatten_dict(decoded["params"]),
+                                                  ("embed_tokens", "embedding"): table})}
 
     labels = ((3, 17), (5, 29))
 
@@ -1165,7 +1171,7 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
     def label_rows(tree):
         return head_table(model, tree).rows(ids)
 
-    for where, placed in (("device", coded), ("pinned_host", hosted)):
+    for where, placed in (("device", coded), ("pinned_host", hosted), ("pinned_host uncoded", plain)):
         # The labels' columns and their rows, a decision head's untied labels' (row 19652), read alone.
         for read in (jax.make_jaxpr(functools.partial(label_logits, model, ids=labels))(placed, hidden),
                      jax.make_jaxpr(label_rows)(placed)):
@@ -1174,7 +1180,8 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
             assert not whole, (where, whole)
         np.testing.assert_array_equal(np.asarray(jax.jit(label_rows)(placed)), np.asarray(jax.jit(
             lambda tree: head_table(model, tree).rows())(decoded))[np.asarray(ids)])
+    for where, placed in (("device", coded), ("pinned_host", hosted)):
         assert_as_exact(lambda *drawn, placed=placed: run(placed, *drawn),
                         dew_path(lambda *drawn: run(decoded, *drawn)), draw,
-                        f"a tied head's codes in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
+                        f"a tied head's table in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
                         held=None if dtype is None else on_grid)

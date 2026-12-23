@@ -690,10 +690,27 @@ class Jump(NamedTuple):
     closest: bool = False
     """Whether no place cleared its shortfall where the schedule priced every one: this the place priced to
     free the most, asked once, a miss of it the search's refusal (row 19633)."""
-    defaults: Rung | None = None
-    """A closest place's own at other options (XLA's defaults or effort, the ladder's first such), which no
-    schedule prices (`kept_at`: a pair of compiles measures what options change), asked where the closest
-    misses, before the search refuses."""
+    defaults: tuple[Rung, ...] = ()
+    """A closest place's own at each other options setting the ladder holds, which no schedule prices
+    (`kept_at`: a pair of compiles measures what options change): XLA's default effort first, then XLA's
+    defaults, each asked where those before it miss, before the search refuses (`asked_closest`)."""
+
+
+class Ask(Protocol):
+    """A search's ask of a place (`FitSearch.climbed`'s): `rung` compiled from `candidates[first]`, walked
+    past a fit down to `candidates[coarsest]` and on to finer splits past a miss (`walked`), `said` logged
+    with its name; `once`, at `candidates[first]` alone (a closest place's, `Jump.closest`). The split it
+    fits at, else None."""
+
+    def __call__(self, rung: Rung, said: str, first: int = 0, coarsest: int = 0, *,
+                 once: bool = False) -> int | None: ...
+
+
+class Parted(Protocol):
+    """A search's ask of a rung's parted Newton-Schulz variant where its last miss leaves it so
+    (`FitSearch.climbed`'s `parted`), from `candidates[first]` (`once`: there alone)."""
+
+    def __call__(self, rung: Rung, first: int = 0, *, once: bool = False) -> int | None: ...
 
 
 class Lower(Protocol):
@@ -1431,17 +1448,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
         return None if split is None else self.gathered_beside(self.rung_now(), split)
 
-    def at_default_effort(self, start: Rung, ask: Callable[[Rung, str, int, int], int | None]) -> int | None:
-        """A start missing at XLA's effort asked at its own place at the default effort, before any jump or
-        recomputation: the same program, scheduled without the buffers its pipelined collectives and
-        twice-unrolled loops hold. The split it fits at, else None, the search back at `start`."""
-        if not start.pipelined or start.xla_defaults or not pipelines(self.mesh.devices.size):
+    def at_default_effort(self, place: Rung, ask: Ask) -> int | None:
+        """A place missing at XLA's effort, the start or the one its jumps reached (`jumps`), asked at the
+        default effort: the same program, scheduled without the buffers its pipelined collectives and
+        twice-unrolled loops hold. The split it fits at, else None."""
+        if not place.pipelined or place.xla_defaults or not pipelines(self.mesh.devices.size):
             return None
-        split = ask(dataclasses.replace(start, pipelined=False), "the step does not fit the devices at XLA's "
-                    "effort O1; compiling it again at XLA's default effort (%s)", 0, 0)
-        if split is None:
-            self.at(start)
-        return split
+        return ask(dataclasses.replace(place, pipelined=False), "the step does not fit the devices at XLA's "
+                   "effort O1; compiling it again at XLA's default effort (%s)")
 
     def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
                 named: list[str]) -> int | None:
@@ -1450,24 +1464,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         batch's arguments alone are read past the devices' room as it climbs (`ruled_out`)."""
         after = functools.partial(self.after, candidates)
 
-        def ask(rung: Rung, said: str, first: int = 0, coarsest: int = 0) -> int | None:
-            # From `candidates[first]` past a fit down to `candidates[coarsest]`; the search ended where the
-            # whole batch's arguments alone were read past the devices' room.
+        def ask(rung: Rung, said: str, first: int = 0, coarsest: int = 0, *,
+                once: bool = False) -> int | None:
+            # From `candidates[first]` past a fit down to `candidates[coarsest]`, or there alone (`once`); the
+            # search ended where the whole batch's arguments alone were read past the devices' room.
             if self.ruled_out(1):
                 raise _NoneFits
             self.asked.append(rung)
             self.at(rung)
             named.append(self.rung())
             _log.warning(said, named[-1])
-            return self.kept_walked(candidates, first, rung, after, coarsest)
+            return self.kept_walked(candidates, first, rung, (lambda _: None) if once else after,
+                                    first if once else coarsest)
 
         narrow, group = self.narrow, self.ns_group
         parting = self.parting = Parting(self.stacks_count() if group is None else 0, self.gather)
 
-        def parted(rung: Rung) -> int | None:
+        def parted(rung: Rung, first: int = 0, *, once: bool = False) -> int | None:
             # `rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it
-            # so; a miss of it measures what parting freed against the joined rung's at the same split
-            # (`Parting.measured`), none where either measured nothing there.
+            # so, from `candidates[first]` (there alone, `once`); a miss of it measures what parting freed
+            # against the joined rung's at the same split (`Parting.measured`), none where either measured
+            # nothing there.
             at = named[self.asked.index(rung)]
             short, updating = self.missed_with_update(at)
             variant = parting.after(rung, short, updating)
@@ -1478,7 +1495,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             split = ask(variant, f"the step does not fit the devices with its Newton-Schulz stacks joined, "
                         f"short by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
                         f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
-                        "one at a time (%s)")
+                        "one at a time (%s)", first, first if once else 0, once=once)
             if split is None and (last := self.last_probe(named[-1])) is not None:
                 parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
@@ -1659,41 +1676,58 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return split
 
     def jumps(self, start: Rung, narrow: bool, group: int | None,
-              candidates: Sequence[int], named: list[str], ask: Callable[[Rung, str, int, int], int | None],
-              parted: Callable[[Rung], int | None]) -> tuple[int | None, list[Rung]]:
-        """Ask the start at XLA's default effort where it missed at XLA's effort (`at_default_effort`); then
-        price one jump from the starting miss, and on a miss there, one from that new schedule. A jump to the
-        place priced closest where none cleared (`Jump.closest`) that misses asks that place at XLA's default
-        options where the ladder holds it, which no schedule prices (`Jump.defaults`), and a miss there too
-        refuses (`_NoneFits`): compiles measured them, where a refusal on the price alone would refuse
-        whenever the price erred (row 19633). Where no jump reads a place, the climb asks on (`climbed`)."""
+              candidates: Sequence[int], named: list[str], ask: Ask,
+              parted: Parted) -> tuple[int | None, list[Rung]]:
+        """Price one jump from the starting miss, at the split and narrow copies it missed with, and ask it:
+        its place walked past a fit (`asked_jump`), its Newton-Schulz stacks parted where its miss leaves
+        them so (`parted`); on a miss, one jump from that new schedule. A jump to the place priced closest
+        where none cleared is the last the search asks (`asked_closest`). Past the jumps' misses, or where no
+        jump reads a place, the place they reached at XLA's default effort (`at_default_effort`: an effort
+        change only past the remat jump's miss, row 19657), then the climb (`climbed`)."""
         jumped: list[Rung] = []
-        if (split := self.at_default_effort(start, ask)) is not None:
-            return split, jumped
         source = start
         for _ in range(2):
             jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
             if jump is None:
                 break
-            if (split := self.asked_jump(jump, candidates, named, ask)
-                    or (None if jump.closest else parted(jump.rung))) is not None:
-                return split, jumped
-            if jump.defaults is not None:
-                self.at(jump.defaults)
-                self.jump["defaults"] = self.current()
-                twin = jump._replace(rung=jump.defaults)
-                if (split := self.asked_jump(twin, candidates, named, ask)) is not None:
-                    return split, jumped
             if jump.closest:
-                raise _NoneFits
+                return self.asked_closest(jump, start, candidates, named, ask, parted), jumped
+            if (split := self.asked_jump(jump, candidates, named, ask)
+                    or parted(jump.rung, jump.first)) is not None:
+                return split, jumped
             jumped.append(jump.rung)
             # A release of the copies alone that missed gives them back: the next jump is priced from their
             # source, where one from the release charged a place keeping them their whole bank, whatever less
             # the release measured them to hold (a GPU's step casts its weights whole without them).
             if jump.rung != dataclasses.replace(source, narrow=False):
                 source = jump.rung
+        if (split := self.at_default_effort(source, ask)) is not None:
+            return split, jumped
         self.at(start)
         return None, jumped
+
+    def asked_closest(self, jump: Jump, start: Rung, candidates: Sequence[int], named: list[str], ask: Ask,
+                      parted: Parted) -> int:
+        """The split a jump to the place priced closest where none cleared (`Jump.closest`) fits at: the
+        start's stacks parted first where its miss reads that clearing it, which no schedule prices and which
+        recomputes nothing; then that place, its parting fed that place's own miss, and that place at each
+        other options setting the ladder holds (`Jump.defaults`), each once at the split it was priced at
+        (row 19658: their walks compiled finer splits, which the price had read); a miss of all refuses
+        (`_NoneFits`; row 19659: a Muon run its parting cleared refused): compiles measured them, where a
+        refusal on the price alone would refuse whenever the price erred (row 19633)."""
+        if (split := parted(start)) is not None:
+            return split
+        if (split := self.asked_jump(jump, candidates, named, ask)
+                or parted(jump.rung, jump.first, once=True)) is not None:
+            return split
+        twins: list[JSON] = []
+        for place in jump.defaults:
+            self.at(place)
+            twins.append(self.current())
+            self.jump["defaults"] = twins
+            if (split := self.asked_jump(jump._replace(rung=place), candidates, named, ask)) is not None:
+                return split
+        raise _NoneFits
 
     def gathers(self, executable: jax.stages.Compiled | None) -> Mapping[str, float] | None:
         """The weights a frontier's compile gathers (`weight_gathers`), the variables among its step's
@@ -1715,14 +1749,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         return functools.partial(self.objective.tiled_logits, product=candidate.head_product)
 
-    def asked_jump(self, jump: Jump, candidates: Sequence[int], named: list[str],
-                   ask: Callable[[Rung, str, int, int], int | None]) -> int | None:
+    def asked_jump(self, jump: Jump, candidates: Sequence[int], named: list[str], ask: Ask) -> int | None:
         """The split `jump`'s place fits at, asked from the split it was read at (`ask`, `named` naming each
-        rung asked), None where it fits at none; where its own split misses, what its assumption moved,
-        recorded beside it (`moved`, `jump`'s `missed_by`), whatever compile follows."""
+        rung asked; a closest place's there alone, `Jump.closest`), None where it fits at none; where its own
+        split misses, what its assumption moved, recorded beside it (`moved`, `jump`'s `missed_by`), whatever
+        compile follows."""
         self.jumping = jump.rung
         split = ask(jump.rung, "the step does not fit the devices; compiling it again at the place its "
-                    "schedule reads as fitting, %s", jump.first, jump.coarsest)
+                    "schedule reads as fitting, %s", jump.first, jump.coarsest, once=jump.closest)
         self.jumping = None
         at = named[self.asked.index(jump.rung)]
         if (missed := self.shortfall_at(at, candidates[jump.first])) is not None:
@@ -1979,7 +2013,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return seen
 
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
-                       parted: Callable[[Rung], int | None]) -> tuple[int | None, bool]:
+                       parted: Parted) -> tuple[int | None, bool]:
         """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies."""
         dropped = dataclasses.replace(start, narrow=False)
         split = None if dropped in self.asked else ask(
@@ -1997,7 +2031,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def past_copies(self, rungs: list[Rung], start: Rung, named: list[str],
                     ask: Callable[[Rung, str], int | None],
-                    parted: Callable[[Rung], int | None]) -> int | None:
+                    parted: Parted) -> int | None:
         """The split the first of `rungs` that fits fits at, in the ladder's order, each place the search's
         measurements predict short (`predicted_short`) asked after the rest; None where none fits. `named`
         names each rung asked so far (`asked`), `ask` asks one and `parted` its parted variant."""
@@ -2222,11 +2256,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "copies, at %d microbatches: %s", "nearest fitting" if closest else "fitting",
                   keeping.stated(jump.modules), jump.tile, "with" if jump.narrow else "without",
                   candidates[index], json.dumps(self.jump, sort_keys=True))
-        # The closest place as the ladder holds it first at other options (`ladder`), unasked.
-        defaults = next((place for place in places
-                         if closest and place.options != jump.options and place not in self.asked
-                         and dataclasses.replace(place, xla_defaults=jump.xla_defaults,
-                                                 pipelined=jump.pipelined) == jump), None)
+        # The closest place as the ladder holds it at each other options setting, unasked: XLA's default
+        # effort first (its options but the effort), then XLA's defaults.
+        defaults = tuple(sorted((place for place in places
+                                 if closest and place.options != jump.options and place not in self.asked
+                                 and dataclasses.replace(place, xla_defaults=jump.xla_defaults,
+                                                         pipelined=jump.pipelined) == jump),
+                                key=lambda place: place.xla_defaults != jump.xla_defaults))
         return Jump(jump, index, frees, short, coarsest, closest, defaults)
 
     def quoted(self, start: Rung, places: list[Rung], profiles: Mapping[int, LiveProfile],

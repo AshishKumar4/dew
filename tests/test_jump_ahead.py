@@ -34,11 +34,12 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
-def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
+def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1,
+            devices: int = 1) -> Trainer:
     model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
                     max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
     trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=split)
+                      mesh=MeshSpec(fsdp=devices).build(gpus("sm90", devices, limit=limit)), split=split)
     if tiled:
         trainer.objective.tile_head()
     return trainer
@@ -119,24 +120,36 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
 def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
     """A tight start whose whole schedule, or a missed jump's, prices every place of its ladder and reads none
     as fitting at any split asks the place priced nearest clearing its shortfall once, its narrow copies as
-    the start holds them, then that place at XLA's default options, which no schedule prices, and refuses
-    where both miss, naming them (`Jump.closest`, `Jump.defaults`): two compiles past the start and its
-    missed jump, where a refusal on the price alone would refuse whenever the price erred, and the climb
-    compiled every rung one after another (row 19633; row 16533: a large MoE step far past its devices'
-    memory compiled every rung of its ladder for hours before it refused). A device holds the decoder's
-    arguments and not one tile of its logits."""
+    the start holds them, then that place at other options, which no schedule prices, and refuses where both
+    miss, naming them (`refused_at_closest`), where a refusal on the price alone would refuse whenever the
+    price erred, and the climb compiled every rung one after another (row 19633; row 16533: a large MoE step
+    far past its devices' memory compiled every rung of its ladder for hours before it refused). Two devices,
+    which compile at XLA's effort O1 (`memory.pipelines`), each hold the decoder's arguments and not one tile
+    of its logits; its split the search's, which a closest place's compile keeps (row 19658)."""
     from dew.training.planning import PlanRefused
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     with pytest.raises(PlanRefused) as refused:
-        planned(decoder(2**28), TEXT)
-    probes, jump = refused.value.probes, refused.value.jump
-    assert jump["closest"] and "missed_by" in jump, jump
-    asked = 2 + ("missed" in jump) + ("defaults" in jump)
-    assert len(probes) == asked and not any(probe.fits for probe in probes), (probes, jump)
-    closest = probes[asked - 1 - ("defaults" in jump)].rung
-    assert closest == jump["rung"] and closest["narrow"] == probes[0].rung["narrow"], (probes, jump)
-    assert "defaults" not in jump or probes[-1].rung == jump["defaults"], (probes, jump)
+        planned(decoder(2**28, split="auto", devices=2), TEXT)
+    refused_at_closest(refused.value)
+
+
+def refused_at_closest(refused) -> None:
+    """`refused` (`PlanRefused`) asked last the place its jump priced nearest fitting where none cleared
+    (`Jump.closest`), its narrow copies as the start held them, then that place at each other options setting
+    the ladder holds (`Jump.defaults`, XLA's default effort among them), each at the split it was priced at
+    alone (row 19658), and no compile fit; its jump records the miss. Its second compile is a jump's place at
+    the start's options, an effort change only past a jump's miss (row 19657: the start at XLA's default
+    effort)."""
+    asked, jump = refused.probes, refused.jump
+    assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
+    assert all(asked[1].rung.get(key) == asked[0].rung.get(key) for key in ("pipelined", "xla_defaults")
+               ) and asked[0].rung.get("pipelined"), asked
+    twins = jump.get("defaults", [])
+    last = asked[-1 - len(twins):]
+    assert last[0].rung == jump["rung"] and last[0].rung["narrow"] == asked[0].rung["narrow"], (asked, jump)
+    assert [probe.rung for probe in last[1:]] == twins and not twins[0].get("pipelined"), (asked, jump)
+    assert {probe.split for probe in last} == {jump["split"]}, (asked, jump)
 
 
 HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
@@ -301,14 +314,15 @@ def _tight_looped_start():
     trainer, batch = looped_decoder(room, heavy=True)
     plan = planned(trainer, batch)
     jump = plan["jump"].get("missed", plan["jump"])
-    # The start missed at XLA's effort and at its default effort (`at_default_effort`), then the jump.
-    start, effortless, placed = read(plan)[:3]
+    # The start missed at XLA's effort, then the jump at it (row 19657: an effort change only past its miss).
+    start, placed = read(plan)[:2]
     frees = jump["freed"] + (jump["copy"] if placed[1] else 0)
-    assert start == effortless == (False, False) and jump["jumped"]
+    assert start == (False, False) and jump["jumped"]
+    assert plan["probes"][0].get("pipelined") and plan["probes"][1].get("pipelined"), plan["probes"]
     assert jump["rung"].get("loop_gathered", False) == placed[1]
     assert placed[0] == ("missed_by" not in jump), jump
     if not placed[0]:
-        assert jump["missed_by"] == -plan["probes"][2]["headroom"]
+        assert jump["missed_by"] == -plan["probes"][1]["headroom"]
     fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
     assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
                for probe in plan["probes"])
@@ -348,9 +362,10 @@ def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_pla
     sharded, gathered = roomy["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
     plan = planned(*looped_decoder(room))
-    # Its start, missing at XLA's effort, is asked at the default effort before its jump (at_default_effort).
-    assert read(plan) == [(False, False), (False, False), (True, True)] and plan.get("loop_gathered") is True
-    assert plan["probes"][0].get("pipelined") and not plan["probes"][1].get("pipelined"), plan["probes"]
+    # Its start, missing at XLA's effort, jumps at that effort, an effort change only past the jump's miss
+    # (row 19657: the start at XLA's default effort was its second compile).
+    assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, read(plan)
+    assert all(probe.get("pipelined") for probe in plan["probes"]), plan["probes"]
     assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]
 
 
@@ -377,10 +392,11 @@ HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 102
 
 
 def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, layers: int = 2,
-           routed: tuple[int, ...] = (1,)) -> Trainer:
+           routed: tuple[int, ...] = (1,), devices: int = 1) -> Trainer:
     """A bf16 decoder of gated delta net layers, each fourth layer (the last of two) an attention layer, whose
-    feed-forwards at `routed` route 32 experts, two a token, on a compile-only B300: its experts' weights,
-    which each microbatch reads whole, outweigh its activations."""
+    feed-forwards at `routed` route 32 experts, two a token, on compile-only B300s (`devices` of them, its
+    weights split over them): its experts' weights, which each microbatch reads whole, outweigh its
+    activations."""
     from dew.registry import models
 
     delta = {"class": "gated_delta_net", "fields": {
@@ -396,7 +412,7 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto", *, l
                          mixture={"experts": 32, "top_k": 2, "layers": routed},
                          **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
     return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                   mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
+                   mesh=MeshSpec(fsdp=devices).build(gpus("sm103", devices, limit=limit)), split=split)
 
 
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
@@ -438,18 +454,20 @@ first no recurrence either; a decoder marking neither of those two values stands
 def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the_context_rung(
         tmp_path, monkeypatch):
     """An eight-layer hybrid MoE decoder, three gated delta net layers to an attention layer and experts
-    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight: its start, on a
-    device holding its step at the context rung and not at the rung that recomputes its delta rule's memory
-    alone, misses, and its second compile, priced off the start's whole schedule, is the context rung, its
-    narrow copies and split as the start's, and fits; on a device short of every rung by more than recomputing
-    everything frees, its second compile is the place priced nearest fitting, which misses, and the search
-    refuses (`Jump.closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full' without
-    its copies, recomputing every expert's products, where the context rung fit with 28 GiB to spare)."""
+    routed in every layer (`hybrid`, one microbatch), as a 35B-A3B hybrid's first eight, over two GPUs, which
+    compile at XLA's effort O1 (`memory.pipelines`): its start, on devices holding its step at the context
+    rung and not at the rung that recomputes its delta rule's memory alone, misses, and its second compile,
+    priced off the start's whole schedule, is the context rung, its narrow copies, effort and split as the
+    start's, and fits (row 19657: the second compile was the start at XLA's default effort); on devices short
+    of every rung by more than recomputing everything frees, the search asks the place priced nearest fitting
+    and refuses (`refused_at_closest`; row 19633: the 35B's start read no rung as fitting and compiled 'full'
+    without its copies, recomputing every expert's products, where the context rung fit with 28 GiB to
+    spare)."""
     from dew.nn.kernels.generation import chosen
     from dew.training.planning import PlanRefused
 
     def cut(limit: int, remat: str | None = None) -> Trainer:
-        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)))
+        return hybrid(limit, remat, 1, layers=8, routed=tuple(range(8)), devices=2)
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
@@ -464,10 +482,6 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
     assert probes[1]["remat"] in CONTEXT and plan["remat"] == probes[1]["remat"], (probes, plan.get("jump"))
-    assert probes[1]["narrow"] == probes[0]["narrow"] and probes[1]["split"] == probes[0]["split"], probes
-    asked, jump = refused.value.probes, refused.value.jump
-    assert jump["closest"] and "missed_by" in jump, jump
-    count = 2 + ("missed" in jump) + ("defaults" in jump)
-    assert len(asked) == count and not any(probe.fits for probe in asked), (asked, jump)
-    closest = asked[count - 1 - ("defaults" in jump)].rung
-    assert closest == jump["rung"] and closest["narrow"] == asked[0].rung["narrow"], (asked, jump)
+    assert all(probes[1].get(key) == probes[0].get(key)
+               for key in ("narrow", "split", "pipelined", "xla_defaults")), probes
+    refused_at_closest(refused.value)

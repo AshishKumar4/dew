@@ -113,7 +113,7 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         # Priced from the release, the place keeping them is charged their bank: the one without them clears.
         rung = (dataclasses.replace(recomputing, narrow=False) if not source.narrow
                 else release if release not in fake.asked else recomputing)
-        return SimpleNamespace(rung=rung, closest=False, defaults=None)
+        return SimpleNamespace(rung=rung, closest=False, defaults=(), first=0)
 
     def asked_jump(jump, candidates, named, ask):
         fake.asked.append(jump.rung)
@@ -121,11 +121,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
-    # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
     fake.at = lambda rung: None
-    fake.at_default_effort = lambda start, ask: None
     split, _ = FitSearch.jumps(fake, start, narrow=True, group=None, candidates=(1,), named=["start"],
-                               ask=None, parted=lambda rung: None)
+                               ask=None, parted=lambda rung, first=0, *, once=False: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
 
 

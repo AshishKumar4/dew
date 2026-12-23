@@ -249,18 +249,29 @@ class OutputTable:
         return dataclasses.replace(self, matrix=matrix, copy=None, stored=False)
 
     def decoded(self) -> Self:
-        """The table as its products over every row read it: a matrix held as its rows' codes decoded once
-        (`decoded_matrix`), so a pass's reads of it share one decode; itself otherwise."""
-        if not isinstance(self.matrix, CodedRows):
-            return self
-        return dataclasses.replace(self, matrix=self.decoded_matrix())
+        """The table as its products over every row read it (`decoded_matrix`): a matrix held as its rows'
+        codes, or in host memory, brought to the device whole once, so a pass's reads of it share one decode
+        or fetch; itself otherwise."""
+        matrix = self.decoded_matrix()
+        return self if matrix is self.matrix else dataclasses.replace(self, matrix=matrix)
 
     def decoded_matrix(self) -> jax.Array:
-        """Its matrix, every stored row: one held as its rows' codes decoded whole in float32 on the device
-        (`host_memory.decoded_whole`), the matrix itself otherwise."""
-        from dew.nn.host_memory import decoded_whole
+        """Its matrix, every stored row, on the device: one held as its rows' codes decoded whole in float32
+        (`host_memory.decoded_whole`), one in host memory brought whole (`host_memory.fetched`), the matrix
+        itself otherwise."""
+        from dew.nn.host_memory import decoded_whole, fetched, on_host
 
-        return decoded_whole(self.matrix) if isinstance(self.matrix, CodedRows) else self.matrix
+        if isinstance(self.matrix, CodedRows):
+            return decoded_whole(self.matrix)
+        return fetched(self.matrix) if on_host(self.matrix) else self.matrix
+
+    def _held_apart(self) -> bool:
+        """Whether a read of some of its rows reads them where its matrix lies (`_held_rows`), which a product
+        over every row brings whole (`decoded_matrix`): one held as its rows' codes, or vocabulary-major in
+        host memory (a tied table's)."""
+        from dew.nn.host_memory import on_host
+
+        return isinstance(self.matrix, CodedRows) or (self.vocab_major and on_host(self.matrix))
 
     @property
     def dtype(self) -> jnp.dtype:
@@ -325,21 +336,25 @@ class OutputTable:
 
     def _selected(self, index: jax.Array | np.ndarray, states: jax.Array | None = None) -> jax.Array:
         """Its scored rows at `index` alone, `[len(index), features]` whatever its layout, as a product over
-        `states` reads them (`product_matrix`), as stored where none: a matrix held as its rows' codes those
-        rows' codes alone read and decoded (`_coded_rows`), any other's rows taken from it. `columns`' product
-        reads these, and `rows` of some tokens, so no reader of a few rows decodes or reads the whole table
-        (row 19652: a decision head's two label rows decoded a 151,936-row coded table whole)."""
-        if isinstance(self.matrix, CodedRows):
-            return self._coded_rows(index)
-        matrix = self.scored_matrix() if states is None else self.product_matrix(states)
-        return jnp.take(matrix, index, axis=0) if self.vocab_major else jnp.take(matrix, index, axis=1).T
+        `states` reads them (`product_matrix`), as stored where none: a matrix held apart (`_held_apart`)
+        those rows alone read where they lie (`_held_rows`), a stored one in host memory narrowed as the
+        product narrows the whole (`narrows`; a copy's bits are its cast's), any other's rows taken from it.
+        `columns`' product reads these, and `rows` of some tokens, so no reader of a few rows decodes or reads
+        the whole table (row 19652: a decision head's two label rows decoded a 151,936-row coded table whole;
+        row 19660: a tied table in host memory crossed whole)."""
+        if not self._held_apart():
+            matrix = self.scored_matrix() if states is None else self.product_matrix(states)
+            return jnp.take(matrix, index, axis=0) if self.vocab_major else jnp.take(matrix, index, axis=1).T
+        rows = self._held_rows(index)
+        # Their cast alone, outside `NARROW_READ`'s scope: a plan gives no copy of the whole for a few rows.
+        narrowed = states is not None and not isinstance(self.matrix, CodedRows) and self.narrows(states)
+        return rows.astype(jnp.bfloat16) if narrowed else rows
 
-    def _coded_rows(self, index: jax.Array | np.ndarray) -> jax.Array:
-        """Its scored rows at `index` of a matrix held as its rows' codes (a tied table's, vocabulary-major),
-        those rows' codes and scales alone read, from host memory where they lie there, and decoded
-        (`host_memory.rows_at`): what both of `columns`' products read, the decoded rows, which hold no copy
-        and no stored narrowing (`product_matrix`). An index past the scored rows reads NaN, as `jnp.take`'s
-        of the scored matrix does."""
+    def _held_rows(self, index: jax.Array | np.ndarray) -> jax.Array:
+        """Its scored rows at `index` of a matrix held apart (`_held_apart`: a tied table's, vocabulary-
+        major), those rows alone read where they lie, by the host's own gather in host memory, a coded table's
+        codes and scales decoded (`host_memory.rows_at`), as stored. An index past the scored rows reads NaN,
+        as `jnp.take`'s of the scored matrix does."""
         from dew.nn.host_memory import rows_at
 
         vocab, held = self.vocab, self.matrix.shape[0]
@@ -371,19 +386,23 @@ class OutputTable:
         (`rounds_to_bf16`), the copy's bits read and the cast's derivative its pullback, or, the parameter as
         stored with no copy (`stored`), its cast under `NARROW_READ`; the stored matrix otherwise, an exact
         product's widening of it among them."""
-        compute, copy = states.dtype if self.compute is None else self.compute, self.copy
-        matrix = self.decoded_matrix()
-        if not rounds_to_bf16(compute, self.precision):
+        matrix, copy = self.decoded_matrix(), self.copy
+        if not self.narrows(states):
             return self._scored(matrix)
         if copy is not None and copy.dtype == jnp.bfloat16:
             from dew.nn.copies import compute_read
 
             return self._scored(compute_read(matrix, copy))
-        if not self.stored:
-            return self._scored(matrix)
         # The product's own rounding of the stored matrix, read where a plan finds a copy's place.
         with jax.named_scope(NARROW_READ):
             return self._scored(matrix.astype(jnp.bfloat16))
+
+    def narrows(self, states: jax.Array) -> bool:
+        """Whether a product over `states` reads the matrix narrowed to bf16 (`product_matrix`): rounding its
+        operands to bf16 (`rounds_to_bf16`), through the step's bf16 copy or the parameter as stored."""
+        compute, copy = states.dtype if self.compute is None else self.compute, self.copy
+        return rounds_to_bf16(compute, self.precision) and (
+            (copy is not None and copy.dtype == jnp.bfloat16) or self.stored)
 
     def _scored(self, matrix: jax.Array) -> jax.Array:
         if self.scored is None:
