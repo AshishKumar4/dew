@@ -119,11 +119,11 @@ def packed_and_alone(layout: SegmentLayout, rows: Sequence[Example]) -> list[Dec
 # 2026-10-30, two lettered ones at base 7853cfdf6.
 @attending("reference")
 @pytest.mark.parametrize(("layout", "rows"), [
-    pytest.param(joint("context"), asked(SCHEMAS), id="schema in context",
+    pytest.param(joint("context"), asked(SCHEMAS), id="schema-in-context",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
-    pytest.param(JOINT, asked([JOINT_QUESTIONS])[:6], id="joint streams",
+    pytest.param(JOINT, asked([JOINT_QUESTIONS])[:6], id="joint-streams",
                  marks=pytest.mark.check1_shards(seeds=16, per_task=16)),
-    pytest.param(LETTERED, examples(), id="lettered streams",
+    pytest.param(LETTERED, examples(), id="lettered-streams",
                  marks=pytest.mark.check1_shards(seeds=128, per_task=128)),
 ])
 def test_packed_rows_read_their_questions_apart_and_decide_each_row_as_the_row_alone(layout, rows, request):
