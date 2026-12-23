@@ -27,7 +27,7 @@ from typing import NamedTuple, Protocol
 import jax
 
 from dew import _environment
-from dew._builds import dew_cache_dir
+from dew._builds import dew_cache_dir, rime_compiler_identity
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
 from dew._files import is_uri, publisher, write_atomically, written_once
@@ -429,12 +429,17 @@ def uncached() -> Iterator[None]:
 @functools.cache
 def plugin_builds() -> str:
     """The build of each CUDA PJRT plugin installed, in order of the builds' names (an order any other reader
-    of the installed wheels can take): `-<build>-<version>` each. The GPU compile, XLA's, Triton's and Mosaic
-    GPU's, runs in the plugin, and Dew builds its plugins again under one jax and jaxlib, a version each
+    of the installed wheels can take): `-<build>-<version>` each, followed by `-rime-<version>-<digest>`
+    identifying both the installed `rime` planner wheel and the active `librime_xla.so` DSO
+    (`dew._builds.rime_compiler_identity`). The GPU compile, XLA's, Triton's, Mosaic GPU's and Rime's, runs
+    in the plugin and Rime, and Dew builds its plugins again under one jax and jaxlib, a version each
     (row 3560). Read once: a process installs none while it runs, and each read scans the installed
     distributions' metadata (row 11803: a kernel pick's every store and read named its file through it)."""
-    return "".join(f"-{build}-{importlib.metadata.version(f'jax-{build}-pjrt')}"
-                   for build in sorted(cuda_builds()))
+    builds = sorted(cuda_builds())
+    suffix = "".join(f"-{build}-{importlib.metadata.version(f'jax-{build}-pjrt')}" for build in builds)
+    rime_ver, rime_digest = rime_compiler_identity()
+    parts = [part for part in (rime_ver, rime_digest[:16] if rime_digest else None) if part]
+    return f"{suffix}-rime-{'-'.join(parts)}" if parts else suffix
 
 
 def cuda_libraries() -> tuple[tuple[str, int | None], ...]:

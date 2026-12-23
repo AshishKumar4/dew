@@ -589,6 +589,60 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
     np.testing.assert_array_equal(np.asarray(y_gkn), np.asarray(y_gmm))
 
 
+def _check_sm103_post35_native_contracts() -> None:
+    """Verify post35 native sm103 contracts: masked decode step, host S(5) intermediates, and S(7) EP GEMM."""
+    from jax.experimental.compute_on import compute_on
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.nn import linear
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import assembled
+    from dew.training import MeshSpec
+
+    gpu1 = generation.compile_only_gpus("sm103", 1, 2**36)
+    mesh1 = jax.sharding.Mesh(np.asarray(gpu1), ("data",))
+    step_specs = (
+        jax.ShapeDtypeStruct((2, 2, 16, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((2, 2, 16), jnp.bfloat16),) * 3,
+        *(jax.ShapeDtypeStruct((2, 2), jnp.float32),) * 2,
+        jax.ShapeDtypeStruct((2,), jnp.bool_),
+    )
+    with jax.set_mesh(mesh1), generation.assumed("sm103"):
+        act_bins = [b for b in assembled.binaries(jax.jit(
+            lambda h, q, k, v, g, b, act: linear.decode_step(linear.STEP, h, q, k, v, g, b, act)
+        ).lower(*step_specs).compile()) if b.kind == "rime"]
+    assert any("_act" in b.kernel for b in act_bins) and all(b.spills == 0 for b in act_bins), act_bins
+
+    h_sharding = NamedSharding(mesh1, P(), memory_kind="pinned_host")
+    h_spec = jax.ShapeDtypeStruct((1024, 256), jnp.float32, sharding=h_sharding)
+    on_host = compute_on(compute_type="device_host", out_memory_spaces=jax.memory.Space.Host)
+    h_mul = on_host(lambda x: x * jnp.float32(2.0))
+    h_add = on_host(lambda x, y: x + y)
+    h_mem = jax.jit(
+        lambda t: h_add(h_mul(t), t), in_shardings=h_sharding, out_shardings=h_sharding,
+    ).lower(h_spec).compile().memory_analysis()
+    assert h_mem is not None and h_mem.temp_size_in_bytes < (1024 * 256 * 4) // 4, h_mem
+
+    mesh2 = MeshSpec(fsdp=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
+    s_row = NamedSharding(mesh2, P("fsdp", None))
+    s_off = NamedSharding(mesh2, P("fsdp"))
+    ep_in_specs = (P("fsdp", None), P("fsdp", None), *(P("fsdp"),) * 4, P())
+    ep_bins = [b for b in assembled.binaries(jax.jit(
+        lambda x, o, io_, ss_, oo_, rs_, w: jax.shard_map(
+            lambda xl, ol, a, b_, c, d, wl: composites.gemm(
+                jax.lax.ragged_all_to_all(xl, ol, a, b_, c, d, axis_name="fsdp"),
+                wl, b_layout="kn", output_dtype="bf16"),
+            mesh=mesh2, in_specs=ep_in_specs, out_specs=P("fsdp", None),
+        )(x, o, io_, ss_, oo_, rs_, w)
+    ).lower(
+        jax.ShapeDtypeStruct((256, 128), jnp.bfloat16, sharding=s_row),
+        jax.ShapeDtypeStruct((256, 128), jnp.bfloat16, sharding=s_row),
+        *(jax.ShapeDtypeStruct((4,), jnp.int32, sharding=s_off),) * 4,
+        jax.ShapeDtypeStruct((128, 128), jnp.bfloat16, sharding=NamedSharding(mesh2, P())),
+    ).compile()) if b.kind == "rime"]
+    assert ep_bins and all(b.spills == 0 for b in ep_bins), ep_bins
+
+
 @COMPILES_ON_CPU
 @pytest.mark.mesh(devices=2)
 def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
@@ -623,13 +677,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
         selected = {(route.choice, route.kernel) for route in routes}
         if supported:
             assert ("swiglu", "rime") in selected, (scan_mode, selected)
-            with generation.chosen(layer_scan=scan_mode):
-                data_lowered = lowered_step(model, "sm103", 2, MeshSpec(), 16)
-            data_compiled = data_lowered.compile()
-            rime_bins = [b for b in assembled.binaries(data_compiled) if b.kind == "rime"]
-            assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, rime_bins)
-            assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, rime_bins)
-            assert all(b.spills == 0 for b in rime_bins), (scan_mode, rime_bins)
+            for spec in (MeshSpec(), MeshSpec(stage=2)):
+                with generation.chosen(layer_scan=scan_mode):
+                    step_lowered = lowered_step(model, "sm103", 2, spec, 16)
+                step_compiled = step_lowered.compile()
+                rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
+                assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
+                assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
+                assert all(b.spills == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
         else:
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
 
@@ -644,6 +699,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
     if supported:
         from flax import linen as nn
+
+        _check_sm103_post35_native_contracts()
 
         from dew.mesh import DEFAULT_RULES
 
@@ -685,11 +742,10 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
                     np.asarray(got, np.float32).reshape(-1, 1),
                     np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
 
-        # Data-parallel scanned decoder: verify `rime.swiglu` fwd+bwd composites and parity.
+        # Data-parallel and pipelined `MeshSpec(stage=2)` scanned decoder: verify `rime.swiglu`
+        # fwd+bwd composites and gradient parity across size-1 stage `vmap`.
         check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
-        # Pipelined `MeshSpec(stage=2)`: parity-only witness on post34 (native stage-local
-        # composite preservation across size-1 `vmap` rides the next JAX fork `_composite_batch` fix).
-        check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=False)
+        check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=True)
 
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
     w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)

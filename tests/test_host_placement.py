@@ -784,8 +784,17 @@ def table_copies(opt_state, table) -> list:
             if tuple(parameter_path(path))[-(len(table) - 1):] == table[1:]]
 
 
+HOST_TABLE_SEEDS: dict[tuple[str, int], int] = {("adamw", 1): 32, ("muon", 1): 128, ("adamw", 2): 8}
+"""Each host-table case's declared seeds for check 1 (`layouts_agree`), by optimizer and window: the most
+`seeds_for` sized paired (`dew_fn`, the host arm) on armada's CPUs and on GitHub's AMD runners. The host run
+sums a duplicated row's gradient in another order than the device run (one scatter of the window's rows
+against the device's per-shard scatters and their all-reduce), and three updates carry that rounding into the
+hyper-connections' few-valued leaves, whose paired draws spread past what the default eight draws, extended
+to forty, resolve on AMD's arithmetic (row 19627)."""
+
+
 @pytest.mark.mesh
-@pytest.mark.parametrize("spec, accumulation", [("adamw", 1), ("muon", 1), ("adamw", 2)])
+@pytest.mark.parametrize("spec, accumulation", list(HOST_TABLE_SEEDS))
 def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory_beside_it(
         spec, accumulation):
     """A run that trains its n-gram table of 168 rows, its layout keeping the table in host memory over five
@@ -839,7 +848,7 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         return unflatten_dict({**held, table[1:]: np.asarray(held[table[1:]])[:168]}), copies
 
     layouts_agree(run, lambda seed: (np.int32(seed),), f"three {spec} updates of a host table, a window of "
-                  f"{accumulation}", "host", "device")
+                  f"{accumulation}", "host", "device", seeds=HOST_TABLE_SEEDS[spec, accumulation])
     hosted = last["host"]
     copies = [flatten_dict(hosted.variables)[table], *table_copies(hosted.opt_state, table)]
     assert len(copies) >= 3, copies

@@ -20,7 +20,9 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
+import importlib.metadata
 import ipaddress
+import json
 import os
 import re
 import shlex
@@ -31,7 +33,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Annotated, TextIO
 
@@ -578,8 +580,8 @@ def free_port(host: str) -> int:
     return int(found.stdout)
 
 
-STUCK = re.compile(r"rendezvous\.cc:\d+\] This thread has been waiting for `([^`]*)` for \d+ seconds "
-                   r"and may be stuck")
+STUCK = re.compile(r"rendezvous\.cc:\d+\] (?:\[id=\d+\] )?This thread has been waiting for `([^`]*)` "
+                   r"for \d+ seconds and may be stuck")
 """What XLA's rendezvous logs of a device thread it has waited for past its warning (20 s by default, before
 it aborts the process at its termination timeout, 40 s), the rendezvous it waits at named: `StackWatch` asks
 every rank for its stacks on it, once a rendezvous; an application's line saying the words is not it
@@ -597,47 +599,52 @@ ASK_SECONDS = 30.0
 
 
 class StackWatch:
-    """Every rank's stacks read once, as the pool may be stuck: the first line of any rank that XLA's
-    rendezvous logs a device thread waiting past its warning on (`STUCK`) has the launcher ask each rank's
-    reader of its stacks (`dew._faults.answers_stacks`, its pid said) for them, on its host, over ssh
-    where that is another: the reader has its rank write its Python stacks, every thread's, and reads its
-    native stacks, every OS thread's, into the rank's output, before XLA aborts the ranks. A rank's line that
-    says nothing of either is its own."""
+    """Every rank's stacks read once, as the pool may be stuck: local ranks notify the launcher on a
+    structured non-blocking `XLA_RENDEZVOUS_STALL_FD` channel (`stall`, immune to application log text),
+    and remote SSH ranks fall back to XLA's `STUCK` log warning. Either triggers asking each rank's reader
+    of its stacks (`dew._faults.answers_stacks`, its pid said) for them, on its host, over ssh where that
+    is another: the reader has its rank write its Python stacks, every thread's, and reads its native
+    stacks, every OS thread's, into the rank's output, before XLA aborts the ranks."""
 
-    def __init__(self, processes: Sequence[Process]):
+    def __init__(self, processes: Sequence[Process], *, structured_ranks: Iterable[int] = ()):
         self.processes = processes
+        self.structured_ranks = frozenset(structured_ranks)
         self.readers: dict[int, int] = {}
         self.stuck: set[str] = set()
-        """The rendezvous a rank's line said the pool may be stuck at, its readers asked: under `lock` with
-        `readers`, so each reader is asked once a rendezvous, by its stuck line where it was ready before it,
-        else as it says so."""
+        """The rendezvous a rank reported the pool may be stuck at, its readers asked: under `lock` with
+        `readers`, so each reader is asked once a rendezvous, by its stall event where it was ready before
+        it, else as it says so."""
         self.lock = threading.Lock()
 
+    def stall(self, rank: int, rendezvous: str) -> None:
+        """Ask every rank's reader for its stacks once for `rendezvous`, triggered by `rank`."""
+        with self.lock:
+            if rendezvous in self.stuck:
+                return
+            self.stuck.add(rendezvous)
+            readers = dict(self.readers)
+        emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
+             "stacks")
+        silent = [process.rank for process in self.processes if process.rank not in readers]
+        if silent:
+            emit(f"ranks {silent} have said no reader of their stacks yet; each is asked as it says one")
+        for each, reader in readers.items():
+            threading.Thread(target=self.ask, args=(self.processes[each], reader), daemon=True).start()
+
     def line(self, rank: int, text: str) -> None:
-        """Note what `rank`'s line `text` says of its stacks' reader (`ANSWERED`) and of the pool's being
-        stuck, each wherever the line says it, a line holding both read as both, its reader first."""
+        """Note what `rank`'s line `text` says of its stacks' reader (`ANSWERED`) and, for ranks without a
+        structured stall channel, of XLA's `STUCK` warning, each wherever the line says it."""
         if (said := ANSWERED.search(text)) is not None:
             reader = int(said.group(1))
             with self.lock:
                 self.readers[rank] = reader
                 late = bool(self.stuck)
-            # A reader ready only after the pool's stuck line (a rank's own, its reader still starting) is
+            # A reader ready only after the pool's stuck event (a rank's own, its reader still starting) is
             # asked as it says so.
             if late:
                 threading.Thread(target=self.ask, args=(self.processes[rank], reader), daemon=True).start()
-        if (stall := STUCK.search(text)) is not None:
-            with self.lock:
-                if stall.group(1) in self.stuck:
-                    return
-                self.stuck.add(stall.group(1))
-                readers = dict(self.readers)
-            emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
-                 "stacks")
-            silent = [process.rank for process in self.processes if process.rank not in readers]
-            if silent:
-                emit(f"ranks {silent} have said no reader of their stacks yet; each is asked as it says one")
-            for each, reader in readers.items():
-                threading.Thread(target=self.ask, args=(self.processes[each], reader), daemon=True).start()
+        if rank not in self.structured_ranks and (stall := STUCK.search(text)) is not None:
+            self.stall(rank, stall.group(1))
 
     def ask(self, process: Process, reader: int) -> None:
         """Ask `process`'s reader of its stacks (pid `reader`) for them, where it runs (`Process.reach`)."""
@@ -657,6 +664,82 @@ def _relay(rank: int, stream: TextIO, tail: collections.deque[str], watch: Stack
         tail.append(text)
         emit(f"[{rank}] {text}")
         watch.line(rank, text)
+
+
+def _structured_stall_supported() -> bool:
+    """Whether this machine's JAX/XLA runtime emits structured rendezvous stalls on `XLA_RENDEZVOUS_STALL_FD`.
+
+    Non-x86_64 builds stay on `post31` until rebuilt, so keep XLA's `STUCK` log warning active there.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        from packaging.version import Version
+
+        return Version(importlib.metadata.version("jaxlib")) >= Version("0.12.2.post35")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return False
+
+
+def _watch_stalls(rank: int, sock: socket.socket, watch: StackWatch) -> None:
+    """Read structured JSON rendezvous-stall notifications emitted on `XLA_RENDEZVOUS_STALL_FD`.
+
+    XLA's `id` is a per-participant ordinal, so deduplicate across participants and transports by
+    the shared rendezvous `name`.
+    """
+    with sock, sock.makefile("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            rendezvous_id = record.get("id")
+            name = record.get("name")
+            if (isinstance(rendezvous_id, int) and not isinstance(rendezvous_id, bool)
+                    and isinstance(name, str) and name):
+                watch.stall(rank, name)
+
+
+def _start_rank(process: Process, cwd: str | None,
+                *, structured_fd: bool) -> tuple[subprocess.Popen, socket.socket | None]:
+    """Start one rank process, wiring its non-blocking `XLA_RENDEZVOUS_STALL_FD` channel when local and
+    supported, and returning `(child, read_sock)` so the caller registers `child` before starting threads."""
+    read_sock: socket.socket | None = None
+    write_sock: socket.socket | None = None
+    pass_fds: tuple[int, ...] = ()
+    env: dict[str, str] | None = None
+    if process.local:
+        env = {"PYTHONUNBUFFERED": "1", **os.environ, **process.env}
+        if structured_fd:
+            read_sock, write_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            write_sock.settimeout(0.0)
+            pass_fds = (write_sock.fileno(),)
+            env["XLA_RENDEZVOUS_STALL_FD"] = str(write_sock.fileno())
+    try:
+        # Started with a lifeline (`dew._cleanup.start`), which ends the rank's group when this
+        # launcher goes however it goes: one killed outright runs no `_stop`, and its ranks,
+        # silent in a collective, kept their accelerators with no one left to stop them.
+        child = start(
+            process.argv, cwd=cwd if process.local else None,
+            # Unbuffered, so a local Python rank's prints reach the relay when they happen and in
+            # order with its warnings; a remote rank writes to the terminal ssh -tt gives it,
+            # which Python line-buffers already.
+            env=env,
+            pass_fds=pass_fds,
+            # A rank over ssh is stopped through its terminal, which its ssh's input feeds.
+            stdin=subprocess.DEVNULL if process.local else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace")
+    except BaseException:
+        if read_sock is not None:
+            read_sock.close()
+        raise
+    finally:
+        if write_sock is not None:
+            write_sock.close()
+    return child, read_sock
 
 
 def _interrupted(child: subprocess.Popen) -> bool:
@@ -752,7 +835,11 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     running: list[subprocess.Popen] = []
     relays: list[threading.Thread] = []
     tails = [collections.deque[str](maxlen=TAIL_LINES) for _ in processes]
-    watch = StackWatch(processes)
+    has_structured_fd = _structured_stall_supported()
+    watch = StackWatch(
+        processes,
+        structured_ranks=(process.rank for process in processes if process.local and has_structured_fd),
+    )
     handlers = {signum: signal.signal(signum, _raise_stopped) for signum in STOP_SIGNALS}
     forced = threading.Event()
     # The OOM kills the launcher's cgroup counted before its ranks, so a rank killed by the kernel is said.
@@ -760,22 +847,17 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     kills_before = cgroups.oom_kills(group)
     try:
         for process in processes:
-            # Started with a lifeline (`dew._cleanup.start`), which ends the rank's group when this launcher
-            # goes however it goes: one killed outright runs no `_stop`, and its ranks, silent in a
-            # collective, kept their accelerators with no one left to stop them.
-            child = start(
-                process.argv, cwd=cwd if process.local else None,
-                # Unbuffered, so a local Python rank's prints reach the relay
-                # when they happen and in order with its warnings; a remote
-                # rank writes to the terminal ssh -tt gives it, which Python
-                # line-buffers already.
-                env={"PYTHONUNBUFFERED": "1", **os.environ, **process.env} if process.local
-                else None,
-                # A rank over ssh is stopped through its terminal, which its ssh's input feeds.
-                stdin=subprocess.DEVNULL if process.local else subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace")
+            child, read_sock = _start_rank(process, cwd, structured_fd=has_structured_fd)
             running.append(child)
+            if read_sock is not None:
+                try:
+                    stall_thread = threading.Thread(
+                        target=_watch_stalls, args=(process.rank, read_sock, watch), daemon=True)
+                    stall_thread.start()
+                except BaseException:
+                    read_sock.close()
+                    raise
+                relays.append(stall_thread)
             stdout = child.stdout
             if stdout is None:
                 raise RuntimeError(f"{process.argv[0]} opened without the pipe it was asked for")

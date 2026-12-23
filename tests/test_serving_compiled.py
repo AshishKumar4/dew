@@ -129,6 +129,37 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
             model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
+    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
+    16-key pages, compiled for `target`: its forward reads the pool through its table, each key tile whole
+    pages its cp.async row copies gather, on a B200's or B300's 64-row tcgen05 tiles at the swizzle their
+    products' halves read (row 19742: at the widest, Mosaic's layout inference found none)."""
+    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
+                         admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
+    mesh, _, placed = on_gpus(target)
+    variables, model, rest = placed(server.variables), server.model, step_rest(server)
+    shapes = placed(serving_kernel.joined(server._resident, server._carried))
+    with compiling_for(target, mesh):
+        formats, _ = serving_kernel.resident_formats(
+            model, variables, server.pad_id, server.rows.placement, 1, shapes,
+            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
+            server.sizes.whole]})[0]
+        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+            model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
+            placed(call.admission), *rest))
+    # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
+    (module,) = hlo.compiled_modules(compiled)
+    ops = list(hlo.instructions(module))
+    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
+             for each in ops}
+    table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
+    launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
+    assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+
+
 @pytest.mark.parametrize("dtype, layout", [
     ("bfloat16", DenseKV()), ("float32", PagedKV(page_size=16, pages=4)),
     ("bfloat16", PagedKV(page_size=16, pages=4))], ids=["bf16", "fp32, paged", "bf16, paged"])

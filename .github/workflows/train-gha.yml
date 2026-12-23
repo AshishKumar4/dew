@@ -540,7 +540,7 @@ jobs:
               "exit": proc.returncode,
               "seconds": elapsed,
               "tail": tail,
-              "conclusion": "success" if proc.returncode == 0 else "failure",
+              "conclusion": {0: "success", 75: "infra"}.get(proc.returncode, "failure"),
           }
           out_dir = runner_tmp / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
@@ -804,7 +804,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         with:
-          name: compiled-${{ steps.runner-class.outputs.class }}-${{ matrix.shard_id }}
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.shard_id }}
           path: ${{ runner.temp }}/compiled.tar
           if-no-files-found: ignore
           compression-level: 1
