@@ -15,7 +15,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import inspect
-import itertools
+import io
 import json
 import logging
 import os
@@ -91,6 +91,8 @@ class _Kept(Protocol):
     def get(self, key: str) -> bytes | None: ...
 
     def put(self, key: str, value: bytes) -> None: ...
+
+    def delete(self, key: str) -> None: ...
 
 
 def _refused(launch: str) -> frozenset:
@@ -300,21 +302,32 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
 
 
 class _Held(NamedTuple):
-    """A record of a call's (`Restart._held`) whose facts hold here: its bytes' digest, what it says, and the
-    program JAX exported."""
+    """A program JAX exported, `written`, and what its record says of it (`Restart._keep`)."""
 
-    digest: str
     record: dict[str, Any]
     written: bytes
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(json.dumps(self.record, sort_keys=True).encode() + self.written).hexdigest()
+
+    def stands_for(self, other: "_Held") -> bool:
+        """Whether it holds wherever `other` does (`Restart._held`): its facts the same, and each of its
+        launches one of `other`'s, refused no config there that it was not here."""
+        refused = dict(other.record["refused"])
+        return self.record["facts"] == other.record["facts"] and all(
+            launch in refused and _configs(refused[launch]) <= _configs(configs)
+            for launch, configs in self.record["refused"])
 
 
 @dataclasses.dataclass
 class Restart:
-    """One call of a program (`place`), `kept` where JAX keeps its executables, by `key`: first the questions
-    its trace asked of the process (`_facts.traced_fact`), then, by their answers, the program. One with a key
-    compiles through its export (`lowered`), kept or not: a file of programs made where JAX's cache was off
-    (`dew.training.ahead.keeping`) holds the module a process beside a cache looks for. No function it hands
-    JAX closes over it: JAX's caches keep those, and with it a server's weights past their release."""
+    """One call of a program (`place`), `kept` where JAX keeps its executables, by `key`: in one entry
+    (`name`), each program a process traced of it, with the questions its trace asked of the process and
+    their answers (`_facts.traced_fact`). One with a key compiles through its export (`lowered`), kept or
+    not: a file of programs made where JAX's cache was off (`dew.training.ahead.keeping`) holds the module a
+    process beside a cache looks for. No function it hands JAX closes over it: JAX's caches keep those, and
+    with it a server's weights past their release."""
 
     program: "OuterProgram"
     args: tuple
@@ -335,6 +348,11 @@ class Restart:
     tree."""
 
     @property
+    def name(self) -> str:
+        """The entry of JAX's cache the call is kept in."""
+        return f"dew-{self.kind}-{self.key}"
+
+    @property
     def agreeing(self) -> bool:
         """Whether the processes of a program over several agree their cache reads, as JAX's do
         (`jax_agree_cache_reads_between_hosts`)."""
@@ -342,72 +360,72 @@ class Restart:
                 and jax.config.jax_agree_cache_reads_between_hosts
                 and distributed.global_state.client is not None)
 
-    def _read(self, name: str) -> Iterator[bytes | None]:
-        """What is kept by `name`, one record after another, None for a part of one: JAX's cache writes in
-        place, so a process ended as it wrote leaves a part, and never writes over a name. A cache that fails
-        is JAX's to raise or warn of."""
-        if self.kept is None:
-            return
-        for turn in itertools.count():
-            try:
-                held = self.kept.get(f"{name}-{turn}")
-            except Exception as failure:
-                if compiler._should_raise_persistent_cache_error(failure):
-                    raise
-                _log.warning("the programs kept for a restart cannot be read: %s", str(failure))
-                return
-            if held is None:
-                return
-            digest, _, whole = held.partition(b"\n")
-            yield whole if hashlib.sha256(whole).hexdigest().encode() == digest else None
+    def _failed(self, doing: str, failure: Exception) -> None:
+        """A cache that fails is JAX's to raise or warn of."""
+        if compiler._should_raise_persistent_cache_error(failure):
+            raise failure
+        _log.warning("%s cannot be %s a restart: %s", self.program.called, doing, str(failure))
 
-    def _write(self, name: str, whole: bytes) -> None:
-        """Keep `whole` by `name`, past the records kept there (`_read`)."""
-        held = list(self._read(name))
-        if self.kept is None or whole in held:
-            return
+    def _programs(self) -> list[_Held]:
+        """What is kept of the call, the latest first: each program traced of it, by the facts its trace read.
+        One entry of the cache holds them all, which it evicts whole: no record outlives what finds it. None
+        in a part of one, which a process ended as it wrote leaves where JAX's cache writes in place."""
         try:
-            self.kept.put(f"{name}-{len(held)}", hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
+            entry = None if self.kept is None else self.kept.get(self.name)
+        except FileNotFoundError:
+            # Another process is replacing it (`_write`).
+            return []
         except Exception as failure:
-            if compiler._should_raise_persistent_cache_error(failure):
-                raise
-            _log.warning("%s cannot be kept for a restart: %s", self.program.called, str(failure))
+            self._failed("read for", failure)
+            return []
+        digest, _, whole = (entry or b"").partition(b"\n")
+        if hashlib.sha256(whole).hexdigest().encode() != digest:
+            return []
+        head, _, programs = whole.partition(b"\n")
+        written = io.BytesIO(programs)
+        return [_Held(record, written.read(size)) for record, size in json.loads(head)]
+
+    def _write(self, made: _Held) -> None:
+        """Keep `made` beside the programs kept of the call, but any it stands for."""
+        held = self._programs()
+        if self.kept is None or any(each.stands_for(made) for each in held):
+            return
+        held = [made, *(each for each in held if not made.stands_for(each))]
+        head = json.dumps([[each.record, len(each.written)] for each in held]).encode()
+        whole = b"\n".join([head, b"".join(each.written for each in held)])
+        try:
+            # JAX's cache never writes over an entry.
+            self.kept.delete(self.name)
+            self.kept.put(self.name, hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
+        except Exception as failure:
+            self._failed("kept for", failure)
 
     def _answered(self, name: str, answer: Hashable) -> _records.JSON:
         """What the fact `name` answers, stated as the call is (`place`)."""
         return _stated.stated(answer, f"what {name} answers", installed=True, here=len(self.processes) == 1)
 
-    def _questions(self) -> list[tuple[str, _records.JSON]] | None:
-        """The questions of whichever process kept the call first, which every later one asks."""
-        whole = (held for held in self._read(f"dew-{self.kind}-asked-{self.key}") if held is not None)
-        kept = next(whole, None)
-        return None if kept is None else [(name, question) for name, question in json.loads(kept)]
-
-    def _answering(self, questions: Sequence[tuple[str, _records.JSON]]) -> str:
-        """The name the program is kept by where `questions` are answered as they are here."""
-        answers = [self._answered(name, _asks(name, question)()) for name, question in questions]
-        return f"dew-{self.kind}-{_digest(self.key, answers)}"
-
     def _held(self) -> _Held | None:
         """What is kept of the call where each fact its trace read answers here as it did there, and no
         launch of it is refused here a config it was not there; nothing in a block that collects what traces
         decide (`generation.routes`), which hears it of a trace alone."""
-        if _cache.KERNEL_ROUTES.value or (questions := self._questions()) is None:
+        if _cache.KERNEL_ROUTES.value:
             return None
-        try:
-            for held in self._read(self._answering(questions)):
-                if held is None:
-                    continue
-                head, _, written = held.partition(b"\n")
-                record = json.loads(head)
-                if (all(self._answered(name, _asks(name, question)()) == answer
-                        for name, question, answer in record["facts"])
+
+        @functools.cache
+        def answer(name: str, question: str) -> _records.JSON:
+            return self._answered(name, _asks(name, json.loads(question))())
+
+        for held in self._programs():
+            try:
+                if (all(answer(name, json.dumps(question)) == answered
+                        for name, question, answered in held.record["facts"])
                         and all(_refused(launch) <= _configs(refused)
-                                for launch, refused in record["refused"])):
-                    return _Held(hashlib.sha256(held).hexdigest(), record, written)
-        except Unestablished as unstated:
-            # A fact answers here what no process states: no record kept under another answer is this one's.
-            _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
+                                for launch, refused in held.record["refused"])):
+                    return held
+            except Unestablished as unstated:
+                # A fact answers here what no process states: no record kept under another answer is this
+                # one's.
+                _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
         return None
 
     def _agreed(self, held: _Held | None) -> bool:
@@ -519,11 +537,8 @@ class Restart:
         except (TypeError, Unestablished) as unstated:
             _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
             return
-        if self._questions() is None:
-            self._write(f"dew-{self.kind}-asked-{self.key}",
-                        json.dumps([fact[:2] for fact in record["facts"]]).encode())
-        if (questions := self._questions()) is not None:
-            self._write(self._answering(questions), json.dumps(record).encode() + b"\n" + written)
+        # As the next process reads it: a tuple a list.
+        self._write(_Held(json.loads(json.dumps(record)), written))
 
     def _called(self, exported: jax.export.Exported, tree) -> jax.stages.Lowered:
         """The call lowered through `exported`, whose results are `tree`'s leaves, under the program's own
