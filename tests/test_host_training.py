@@ -632,20 +632,39 @@ def state_need() -> int:
 
 
 @functools.cache
+def refused_choice(limit: int):
+    """The layout choice of a fresh fit on GPUs (the host's CPUs standing in for H100s) of an allocator limit
+    of `limit` bytes, which hold no plan of the decoder's step, whether its Adam state stays on them or is
+    kept in the host's memory (`Layout(host=("opt_state",))`, whose chunks the commit fetches a CPU's compile
+    counts among the step's temporaries) or its parameters are streamed. The fit is refused, having tried its
+    optimizer state in the host's memory first (`streaming._spilled_taken`, the commit's fields the state
+    holds: no EMA here), and its choice records the field set it tried (`Choice.spilled`)."""
+    from model_support import memory_limited_to
+
+    from dew.mesh import LayoutRefused
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.planning import PlanRefused
+
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(limit)):
+        refused = streaming_decoder(optimizer=STREAMING_ADAM)
+        with pytest.raises((PlanRefused, LayoutRefused)):
+            refused.fit(streaming_data(), steps=1, log_every=100)
+    choice = refused.layout_choice
+    assert choice is not None and choice.spilled == (("opt_state",),) and not choice.held, choice
+    return choice
+
+
+@functools.cache
 def streaming_needs() -> tuple[int, int, int]:
     """The decoder's needs of a stand-in H100's allocator limit (`memory_limited_to`, `stand_in_gpus`) as the
     planner's own checks read them, each a stated limit less the headroom its check found: its state between
     steps in the given layout (`state_need`), which the fit refuses first; the step that
     streams its parameters from the host (its fit check, `Choice.streamed_headroom`), weighed on devices that
     hold the state alone, where no device plan is held to keep (a held plan no datasheet prices, a float32
-    step's, compiles no streamed step); and the device plan's compiled rung (its plan's probe) on roomy
-    ones."""
-    from model_support import memory_limited_to
-
+    step's, compiles no streamed step) and the fit is refused once it has tried its optimizer state in the
+    host's memory (`refused_choice`); and the device plan's compiled rung (its plan's probe) on roomy ones."""
     from dew._devices import DEW_SHARE, allocator_limit
-    from dew.mesh import LayoutRefused
     from dew.training.ahead import stand_in_gpus
-    from dew.training.planning import PlanRefused
 
     roomy_memory = 80 * 2 ** 30
     limit = allocator_limit(roomy_memory, DEW_SHARE)
@@ -656,12 +675,8 @@ def streaming_needs() -> tuple[int, int, int]:
     (fitted,) = [probe for probe in roomy.plan["probes"] if probe["fits"]]
     state = state_need()
     assert max(roomy.validation.device_bytes.values()) == state
-    with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(state)),
-          contextlib.suppress(PlanRefused, LayoutRefused)):
-        held = streaming_decoder(optimizer=STREAMING_ADAM)
-        held.fit(streaming_data(), steps=1, log_every=100)
-    choice = held.layout_choice
-    assert choice is not None and not choice.held and choice.streamed_headroom is not None, choice
+    choice = refused_choice(state)
+    assert choice.streamed_headroom is not None, choice
     return state, state - choice.streamed_headroom, limit - fitted["headroom"]
 
 
@@ -722,30 +737,13 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("short", [0, 4], ids=["no-plan", "no-room-for-the-state"])
-def test_a_fit_its_devices_hold_no_plan_of_tries_its_optimizer_state_on_the_host_before_it_refuses(short):
-    """A fresh fit on GPUs (the host's CPUs standing in for H100s) that hold no plan of the decoder's step,
-    whether its Adam state stays on them or is kept in the host's memory (`Layout(host=("opt_state",))`,
-    whose chunks the commit fetches a CPU's compile counts among the step's temporaries) or its parameters
-    are streamed, tries the optimizer state in the host's memory before it refuses
-    (`streaming._spilled_taken`, the commit's fields the state holds: no EMA here), and its choice records
-    the field set it tried (`Choice.spilled`): on devices that hold its state between steps, whose plan's
-    search was refused, and on devices short of a quarter of it (`short`), which refuse its layout
-    (`Overfull`) and hold it with its optimizer state in the host's memory."""
-    from model_support import memory_limited_to
-
-    from dew.mesh import LayoutRefused
-    from dew.training.ahead import stand_in_gpus
-    from dew.training.planning import PlanRefused
-
+def test_a_fit_its_devices_have_no_room_for_tries_its_optimizer_state_on_the_host_before_it_refuses():
+    """A fresh fit on devices short of a quarter of its state between steps, which refuse its layout
+    (`Overfull`) and hold it with its optimizer state in the host's memory, tries that before it is refused
+    (`refused_choice`); one on devices that hold the state, whose plan's search is refused, is the fit the
+    streamed test measures its needs by (`streaming_needs`)."""
     state = state_need()
-    limit = state - (state // short if short else 0)
-    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(limit)):
-        refused = streaming_decoder(optimizer=STREAMING_ADAM)
-        with pytest.raises((PlanRefused, LayoutRefused)):
-            refused.fit(streaming_data(), steps=1, log_every=100)
-    choice = refused.layout_choice
-    assert choice is not None and choice.spilled == (("opt_state",),) and not choice.held, choice
+    refused_choice(state - state // 4)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

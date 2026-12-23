@@ -72,12 +72,13 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     real = np.broadcast_to(np.arange(2 * DOCUMENT) < ends, ids.shape)
     padding = {"valid": jnp.asarray(real), "right_padded": True} if layout == "padded" else {}
     packed = coordinates(segments=segments, positions=places, max_segments=2, **padding)
-    drawn = looped.init(jax.random.key(0), ids, coordinates=packed)
+    drawn = jax.jit(lambda key: looped.init(key, ids, coordinates=packed))(jax.random.key(0))
     gate = np.random.default_rng(0x17537).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
     # Each document's chance to exit at its first pass, its tokens' alike.
-    _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
+    sown = jax.jit(lambda values: looped.apply(values, ids, coordinates=packed,
+                                               mutable=[EXITS])[1])(variables)
     first = np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]
     assert np.array_equal(first[:, :DOCUMENT], np.repeat(first[:, :1], DOCUMENT, axis=1))
     compacting = _compacting(1 / (1 + np.exp(-first[:, ::DOCUMENT])), devices)

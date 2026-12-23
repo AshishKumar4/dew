@@ -20,7 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from float64_terms import float32_values, float64_forward
+from float64_terms import float32_values, float64_terms
+from interop_support import assert_restores
 from model_support import attending, moved_apart
 from multimodal_families import (
     DRAWN,
@@ -87,11 +88,7 @@ def test_trainer_update_exports_and_reloads_the_complete_model(source, tmp_path)
     assert not np.array_equal(np.asarray(output)[valid], np.asarray(untrained)[valid])
     loaded.save(tmp_path, variables=state.variables)
     reloaded = Pretrained.load(tmp_path, dtype="float32")
-    for actual, wanted in zip(jax.tree.leaves(reloaded.variables), jax.tree.leaves(state.variables),
-                              strict=True):
-        np.testing.assert_array_equal(actual, wanted)
-    restored = _logits(reloaded.model)(reloaded.variables, inputs)
-    np.testing.assert_array_equal(np.asarray(restored)[valid], np.asarray(output)[valid])
+    assert_restores(loaded.model, state.variables, reloaded)
     assert reloaded.processor is not None
     assert loaded.processor is not None
     assert reloaded.processor.decode(inputs.tokens) == loaded.processor.decode(inputs.tokens)
@@ -364,20 +361,19 @@ def test_training_reaches_the_gemma3n_vision_drop_path():
     loaded, inputs, _ = _family("gemma3n")
     dropping = loaded.model.clone(vision=dataclasses.replace(loaded.model.vision, drop_path_rate=0.4))
 
-    def forward(model, train, seed):
-        return np.asarray(jax.jit(lambda variables: model.apply(
-            variables, inputs.tokens, **inputs.kwargs(), train=train,
-            rngs={"dropout": jax.random.key(seed)}))(loaded.variables))
+    def forwards(model, *seeds, train):
+        """`model`'s logits under each seed's dropout key, one program for them all."""
+        run = jax.jit(lambda variables, key: model.apply(
+            variables, inputs.tokens, **inputs.kwargs(), train=train, rngs={"dropout": key}))
+        return [np.asarray(run(loaded.variables, jax.random.key(seed))) for seed in seeds]
 
     valid = np.asarray(inputs.token_fields["attention_mask"])
-    np.testing.assert_array_equal(forward(loaded.model, train=True, seed=1),
-                                  forward(loaded.model, train=True, seed=2))
-    first = forward(dropping, train=True, seed=1)
-    np.testing.assert_array_equal(first, forward(dropping, train=True, seed=1))
+    np.testing.assert_array_equal(*forwards(loaded.model, 1, 2, train=True))
+    one, other = forwards(dropping, 1, 2, train=True)
     # Another seed is a structural change: exact inequality says enough.
-    assert not np.array_equal(first[valid], forward(dropping, train=True, seed=2)[valid])
-    np.testing.assert_array_equal(forward(dropping, train=False, seed=1),
-                                  forward(loaded.model, train=False, seed=1))
+    assert not np.array_equal(one[valid], other[valid])
+    np.testing.assert_array_equal(*forwards(dropping, 1, train=False),
+                                  *forwards(loaded.model, 1, train=False))
 
 
 @functools.cache
@@ -427,23 +423,30 @@ def test_a_gemma4_audio_models_prediction_depths_read_its_audio_frames():
     the language model's depth over the main forward's own prepared embeddings, bitwise."""
     loaded, inputs, _ = _audio("gemma-4-audio-tiny")
     model = loaded.model.clone(language_model=loaded.model.language_model.clone(num_nextn_predict_layers=1))
-    variables = model.init(jax.random.key(0), inputs.tokens, **inputs.kwargs())
-    hidden, sown = model.apply(variables, inputs.tokens, **inputs.kwargs(), method="hidden_states",
-                               mutable=["embeddings"])
-    depths = model.apply(variables, hidden, inputs.tokens, **inputs.kwargs(), method="mtp_hidden_states")
-    language = {collection: tree["language_model"] for collection, tree in variables.items()
-                if "language_model" in tree}
+    objective = LMObjective(model, inputs.tokens.shape[1] - 1, ema_decay=None, pad_id=0, mtp_weight=1.0)
     fields = {name: value for name, value in inputs.kwargs().items()
               if name not in ("conditioning", "image_indices", "audio_indices")}
-    prepared = sown["embeddings"]["language_model"]["prepared"]
-    over_prepared = model.language_model.apply(language, hidden, inputs.tokens, method="mtp_hidden_states",
-                                               input_embeddings=prepared, **fields)
+
+    @jax.jit
+    def read(key):
+        """The depth's states, the language model's own over the prepared embeddings, and a step's loss."""
+        variables = model.init(key, inputs.tokens, **inputs.kwargs())
+        hidden, sown = model.apply(variables, inputs.tokens, **inputs.kwargs(), method="hidden_states",
+                                   mutable=["embeddings"])
+        depths = model.apply(variables, hidden, inputs.tokens, **inputs.kwargs(), method="mtp_hidden_states")
+        language = {collection: tree["language_model"] for collection, tree in variables.items()
+                    if "language_model" in tree}
+        over_prepared = model.language_model.apply(
+            language, hidden, inputs.tokens, method="mtp_hidden_states",
+            input_embeddings=sown["embeddings"]["language_model"]["prepared"], **fields)
+        statistics, _ = objective.loss(variables, {"text": inputs},
+                                       Step(step=jnp.int32(0), key=jax.random.key(1), ema=None))
+        return depths, over_prepared, objective.reduce_loss(statistics)[0]
+
+    depths, over_prepared, loss = read(jax.random.key(0))
+    assert len(depths) == 1 and np.isfinite(float(loss))
     for mine, theirs in zip(depths, over_prepared, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-    objective = LMObjective(model, inputs.tokens.shape[1] - 1, ema_decay=None, pad_id=0, mtp_weight=1.0)
-    statistics, _ = objective.loss(variables, {"text": inputs},
-                                   Step(step=jnp.int32(0), key=jax.random.key(1), ema=None))
-    assert np.isfinite(float(objective.reduce_loss(statistics)[0]))
 
 
 @attending("reference")
@@ -458,24 +461,6 @@ def test_source_processor_and_cached_generation_match_reference(family_source):
     np.testing.assert_array_equal(inputs.tokens, np.load(directory / "input_ids.npy"))
     generated = loaded.text_generation()(inputs, 3, key=jax.random.key(1), sampling=Sampling(temperature=0))
     np.testing.assert_array_equal(generated.tokens[:, -3:], np.load(directory / "continuation.npy"))
-
-
-@attending("reference")
-def test_source_forward_matches_reference(source_draw):
-    """The valid logits are as exact as the reference's (`assert_as_exact_as_the_reference`), the truth
-    its float64 twin's; each family's characteristic slip fails the same rule."""
-    family, loaded, inputs, directory = source_draw
-    logits = jax.jit(lambda variables: loaded.model.apply(
-        variables, inputs.tokens, **inputs.kwargs()))(loaded.variables)
-    valid = np.asarray(inputs.token_fields["attention_mask"])
-    expected, truth = np.load(directory / "logits.npy"), np.load(directory / "logits_f64.npy")
-    assert_as_exact_as_the_reference(np.asarray(logits)[valid], expected[valid], truth[valid],
-                                     f"{family} logits")
-    wrong_inputs = _wrong_inputs(family, inputs)
-    wrong = loaded.model.apply(loaded.variables, wrong_inputs.tokens, **wrong_inputs.kwargs())
-    with pytest.raises(GateFailure):
-        assert_as_exact_as_the_reference(np.asarray(wrong)[valid], expected[valid], truth[valid],
-                                         f"{family} logits of a slip")
 
 
 def _stepped(model, variables, inputs):
@@ -506,16 +491,29 @@ def _trained(variables, gradient):
 
 
 @attending("reference")
-def test_source_backward_matches_reference(source_draw):
-    """Loss, pixel gradient and all-parameter SGD against the reference backward.
+def test_source_steps_match_reference(source_draw):
+    """Logits, loss, pixel gradient and all-parameter SGD against the reference's forward and backward.
 
-    The loss, the pixel gradient and the post-SGD logits are each as exact as the
+    The valid logits, the loss, the pixel gradient and the post-SGD logits are each as exact as the
     reference's (`assert_as_exact_as_the_reference`), the truth the reference's float64 twin taking
-    the same step, and the rule still fails one layer's gradient with its sign flipped. Whatever
-    order a backend sums Gemma 3n's layer-scale gradients in moves Dew's error and the reference's
-    alike, so no margin for it is chosen.
+    the same step, and the rule still fails the family's characteristic slip in its inputs and one
+    layer's gradient with its sign flipped. Whatever order a backend sums Gemma 3n's layer-scale
+    gradients in moves Dew's error and the reference's alike, so no margin for it is chosen.
     """
     family, loaded, inputs, directory = source_draw
+    valid = np.asarray(inputs.token_fields["attention_mask"])
+
+    def forward_over(given):
+        # Compiled, where op by op the forwards took a third of the test (ledger 3894).
+        run = jax.jit(lambda variables: loaded.model.apply(variables, given.tokens, **given.kwargs()))
+        return lambda variables: np.asarray(run(variables))[valid]
+
+    forward = forward_over(inputs)
+    expected, truth = (np.load(directory / name)[valid] for name in ("logits.npy", "logits_f64.npy"))
+    assert_as_exact_as_the_reference(forward(loaded.variables), expected, truth, f"{family} logits")
+    with pytest.raises(GateFailure):
+        assert_as_exact_as_the_reference(forward_over(_wrong_inputs(family, inputs))(loaded.variables),
+                                         expected, truth, f"{family} logits of a slip")
     value, gradient, pixels = jax.jit(lambda variables: _stepped(loaded.model, variables, inputs))(
         loaded.variables)
     expected = json.loads((directory / "training.json").read_text())
@@ -526,50 +524,42 @@ def test_source_backward_matches_reference(source_draw):
                                      np.load(directory / "pixel_gradient.npy"),
                                      np.load(directory / "pixel_gradient_f64.npy"),
                                      f"{family} pixel gradient")
-    valid = np.asarray(inputs.token_fields["attention_mask"])
     reference = np.load(directory / "updated_logits.npy")[valid]
     updated = np.load(directory / "updated_logits_f64.npy")[valid]
-    # Compiled, where op by op the forwards took a third of the test (ledger 3894).
-    forward = jax.jit(lambda variables: loaded.model.apply(variables, inputs.tokens, **inputs.kwargs()))
+
+    wide = ModelConfig.from_model(loaded.model).with_dtype("float64").build()
+
+    def exact(variables):
+        return wide.apply(variables, inputs.tokens, **inputs.kwargs())
 
     def terms(variables):
         """Each valid logit's float64 terms over the step, which size its row's rounding: the whole
-        model widened, its language model and towers with the wrapper."""
-        wide = ModelConfig.from_model(loaded.model).with_dtype("float64").build()
-        _, sized = float64_forward(wide, variables, inputs.tokens, **inputs.kwargs())
-        return np.asarray(sized)[valid]
+        model widened, its language model and towers with the wrapper, one trace of it for both calls."""
+        with jax.enable_x64(new_val=True):
+            return np.asarray(float64_terms(exact, widened(variables))[1])[valid]
 
     stepped = _trained(loaded.variables, gradient)
-    assert_as_exact_as_the_reference(np.asarray(forward(stepped))[valid], reference, updated,
+    assert_as_exact_as_the_reference(forward(stepped), reference, updated,
                                      f"{family} post-SGD logits", terms=terms(stepped))
     # The rule still catches one layer's gradient with its sign flipped.
     slip = _trained(loaded.variables, _one_layer_negated(gradient))
     with pytest.raises(GateFailure):
-        assert_as_exact_as_the_reference(np.asarray(forward(slip))[valid], reference, updated,
+        assert_as_exact_as_the_reference(forward(slip), reference, updated,
                                          f"{family} post-SGD logits of a slip", terms=terms(slip))
 
 
 @attending("reference")
 def test_source_trained_export_and_frozen_buffers_match_reference(family_source, tmp_path):
     """The model with every parameter moved, each leaf by a draw of its own as a step of training moves it,
-    exports under the source's tensor names and reloads to the logits the moved model computes, and every
-    non-parameter collection (Gemma4's standardization and clipping buffers) survives bitwise. Qwen3.5's
-    root tie_word_embeddings=False overrides its nested text flag: tying the head keeps the initial logits
-    but misses this move. The gradient a step takes is test_source_backward_matches_reference's; moved by
-    one here, Gemma 3n's took 129 s (row 14080)."""
-    _, loaded, inputs, _ = family_source
+    exports under the source's tensor names and reloads to the moved model, every leaf of it, its
+    non-parameter collections (Gemma4's standardization and clipping buffers) as loaded. Qwen3.5's root
+    tie_word_embeddings=False overrides its nested text flag: tying the head misses this move. The gradient a
+    step takes is test_source_steps_match_reference's; moved by one here, Gemma 3n's took 129 s (row
+    14080)."""
+    _, loaded, _, _ = family_source
     stepped = {**loaded.variables, "params": moved_apart(loaded.variables["params"], jax.random.key(7), 1e-2)}
-    forward = jax.jit(lambda model, variables: model.apply(variables, inputs.tokens, **inputs.kwargs()),
-                      static_argnums=0)
     loaded.save(tmp_path / "trained", variables=stepped)
-    restored = Pretrained.load(tmp_path / "trained", dtype="float32")
-    np.testing.assert_array_equal(np.asarray(forward(restored.model, restored.variables)),
-                                  np.asarray(forward(loaded.model, stepped)))
-    for collection, tree in restored.variables.items():
-        if collection != "params":
-            for actual, original in zip(jax.tree.leaves(tree),
-                                        jax.tree.leaves(loaded.variables[collection]), strict=True):
-                np.testing.assert_array_equal(actual, original)
+    assert_restores(loaded.model, stepped, Pretrained.load(tmp_path / "trained", dtype="float32"))
 
 
 SEEDS = {"gemma3": 256, "llama4": 512}

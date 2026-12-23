@@ -178,7 +178,7 @@ def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
             return module.apply(variables, ids, conditioning=conditioning, mutable=["intermediates"],
                                 capture_intermediates=lambda each, method: True)[0]
         return jax.jit(run)
-    assert_as_exact(scored(model, captured=False), scored(model, captured=True),
+    assert_as_exact(scored(model, captured=False), dew_path(scored(model, captured=True)),
                     _gated(plain, model.emb_features, 0xE9E),
                     "a row exit over cross-attention", seeds=SEEDS["cross rows"],
                     truth_fn=scored(model.clone(dtype=jnp.float64), captured=True))
