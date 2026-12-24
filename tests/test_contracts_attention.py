@@ -308,7 +308,7 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
 
     tokens, width = 16, 32
     cos, sin = rotary_freqs(jnp.zeros(tokens), width, 10000.0, dtype=jnp.float32)
-    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=True)
+    norm = RowNorm(1e-6, "bfloat16", scale_offset=False, scale_after_cast=True)
     keys = jax.random.split(jax.random.key(0), 3)
     query, key = (jax.random.normal(each, (2, tokens, 2, width)).astype(jnp.bfloat16) for each in keys[:2])
     weight = (1.0 + 0.1 * jax.random.normal(keys[2], (width,))).astype(jnp.bfloat16)
@@ -321,23 +321,24 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
 
 
 def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys():
-    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`), the decode selector
-    naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a dense cache
-    (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode (check 1)."""
+    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), the decode
+    selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a
+    dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode
+    (check 1)."""
     with ahead_on_the_host(wherever=True):
-        lengths = jnp.asarray([9, 16], jnp.int32)
+        lengths = jnp.asarray([9, 32], jnp.int32)
 
     def stepped(implementation):
         def call(query, key, value):
-            with generation.chosen(decode=implementation):
+            with generation.assumed("sm90"), generation.chosen(decode=implementation):
                 return attention.scaled_dot_product_attention(query, key, value,
                                                               key_value_seq_lengths=lengths)
         return call
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 3)
-        return tuple(jax.random.normal(each, (2, tokens, 2, 16)).astype(jnp.bfloat16)
-                     for each, tokens in zip(keys, (1, 16, 16), strict=True))
+        return tuple(jax.random.normal(each, (2, tokens, 2, 64)).astype(jnp.bfloat16)
+                     for each, tokens in zip(keys, (1, 32, 32), strict=True))
 
     names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
     assert names and all(name.startswith("rime.attention_decode") for name in names), names
