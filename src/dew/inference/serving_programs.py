@@ -45,6 +45,7 @@ from dew.inference.serving_kernel import (
     Held,
     Placement,
     PoolPrograms,
+    Settling,
     Slots,
     admitted_types,
     compiled_for,
@@ -154,6 +155,9 @@ class Programs:
         """The programs over the pool the server holds (`open`, `grown`)."""
         self.bindings: Bindings = {}
         """The steps bound to the weights served now, which a server drops as it gives those up."""
+        self._settling = Settling(learns=not self.pooled), Settling(learns=not self.pooled)
+        """Whether its decoding steps and its admitting ones compile stating their weights settled, over every
+        size of its pool."""
         self.movers: dict[str, Callable] = {}
         """The programs that move the pool's pages and tables and its rows' states, by name."""
         self.ready: dict[int, PoolPrograms] = {}
@@ -315,10 +319,11 @@ class Programs:
             model, weights, self.pad_id, self.rows.placement, self.sizes.decode_steps, shapes,
             lies, self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.head, pooled=self.pooled,
-            bindings=self.bindings)
+            bindings=self.bindings, settling=self._settling[0])
         step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
-                                      bindings=self.bindings)
-                           for program in decode_programs(formats, self._admitted, compiler_options()))
+                                      bindings=self.bindings, settling=settling)
+                           for program, settling in zip(decode_programs(
+                               formats, self._admitted, compiler_options()), self._settling, strict=True))
         # The compile that chose the layout is the decoding step: compiling it again at the
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
@@ -379,32 +384,24 @@ class Programs:
         this process (`compile_row_keys`); and first, with `movers`, the programs that change its state
         between them (`_moving`). Each is lowered in turn and all compile at once, as many as the host's cores
         compile well (`options.compiled_together`), but a prefill mesh's own programs, which compile in turn:
-        one after another, a server prepared for one prompt waited out every step's compile. The movers
-        compile apart from the steps, a few small programs, some alike over every pool (`entry_programs`): a
-        step that runs one as a larger pool compiles behind it waits for those alone, and no step's failure
-        is theirs. Where one of several is refused for the devices' memory each compiles in turn, which says
-        which (`_compiled_in_turn`), as every step of a pool of processes does: one refused on a process alone
-        is known to the rest before the next. What else compiles here does within an agreement too, so where
-        one process fails every one raises."""
-        from dew.nn.kernels.templates.compiling import out_of_device_memory
-
+        one after another, a server prepared for one prompt waited out every step's compile. Where one's
+        compile writes a weight ahead of a read (`Settling`), the rest of its kind compile again at once,
+        stating none. The movers compile apart from the steps, a few small programs, some alike over every
+        pool (`entry_programs`): a step that runs one as a larger pool compiles behind it waits for those
+        alone, and no step's failure is theirs. Where one of several is refused for the devices' memory each
+        compiles in turn, which says which (`_compiled_in_turn`), as every step of a pool of processes does:
+        one refused on a process alone is known to the rest before the next. What else compiles here does
+        within an agreement too, so where one process fails every one raises."""
         calls, rows = [call for call in calls if call.size not in over.refused], set[int]()
         if movers:
             self.agreed("a server's movers", functools.partial(self._compile_movers, over), int)
-        try:
-            with compiled_together():
-                for call in calls if len(calls) > 1 and not self.pooled else ():
-                    step = over.taken(call.placement, call.admission)
-                    if isinstance(step, Dispatched):
-                        step.lowered(*self._arguments(over, call))
-        except jax.errors.JaxRuntimeError as refused:
-            if not out_of_device_memory(refused.error_code_string, refused.payloads):
-                raise
-            _log.info("a server's steps compile one at a time: %s", str(refused))
+        stated = self._lowered_together(over, calls)
         for call in calls:
             if call.size in over.refused:
                 continue
             self._compiled_in_turn(over, call)
+            if stated != tuple(kind.stated for kind in self._settling):
+                stated = self._lowered_together(over, calls)
             if call.admission is not None:
                 rows.add(call.admission.slots.shape[0] // self.groups * len(self.local))
 
@@ -415,6 +412,24 @@ class Programs:
             return len(rows)
 
         self.agreed("a server's row keys", keyed, int)
+
+    def _lowered_together(self, over: PoolPrograms, calls: Sequence[Call]) -> tuple[bool, ...]:
+        """Compile at once each step of `calls` not compiled yet, and whether each kind then states its weights
+        settled (`Settling`). A pool's processes compile in turn; so does a server where one of several is
+        refused for the devices' memory."""
+        from dew.nn.kernels.templates.compiling import out_of_device_memory
+
+        try:
+            with compiled_together():
+                for call in calls if len(calls) > 1 and not self.pooled else ():
+                    step = over.taken(call.placement, call.admission)
+                    if isinstance(step, Dispatched) and call.size not in over.refused:
+                        step.lowered(*self._arguments(over, call))
+        except jax.errors.JaxRuntimeError as refused:
+            if not out_of_device_memory(refused.error_code_string, refused.payloads):
+                raise
+            _log.info("a server's steps compile one at a time: %s", str(refused))
+        return tuple(kind.stated for kind in self._settling)
 
     def _compile_movers(self, over: PoolPrograms) -> int:
         """Compile the programs that change `over`'s state between its steps (`_moving`), all at once: how

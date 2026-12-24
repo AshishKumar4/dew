@@ -28,6 +28,7 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Piece,
     Placement,
+    Settling,
     apart_program,
     narrow_shapes,
 )
@@ -55,7 +56,8 @@ class PrefillMesh:
         self.mesh, self.tables = mesh, tables
         """`tables`: the host tables the server holds, padded or not (`HeldRows`, row 19475), which the
         mesh holds at its own multiple of their rows (`on_mesh`)."""
-        self.program = Dispatched(apart_program(), varying=Dispatched.APART)
+        self.program = Dispatched(apart_program(), varying=Dispatched.APART,
+                                  settling=Settling(learns=len(spans) == 1))
         self.variables = self.copied(variables)
         self._narrow: dict[tuple[int, int], tuple] = {}
         """The shapes a dense cache's rows are cut to as they are lent, by their slots and their count."""

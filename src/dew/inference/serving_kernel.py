@@ -1403,8 +1403,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False, bindings: Bindings | None = None
-                      ) -> tuple[Formats, Step | None]:
+                      pooled: bool = False, bindings: Bindings | None = None,
+                      settling: Settling | None = None) -> tuple[Formats, Step | None]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
     step that chose it where it takes the state in that layout.
 
@@ -1438,7 +1438,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
-        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments)
+        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
+        settling=settling)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats, bindings)
 
@@ -1480,24 +1481,46 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     return step
 
 
-def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple
-                       ) -> tuple[jax.stages.Compiled, bool]:
+@dataclasses.dataclass
+class Settling:
+    """Whether the next of a server's steps of a kind, decoding or admitting, compiles stating its weights
+    settled (`settled_executable`): each does until XLA writes a weight before some launch of one reads it.
+    The kind's steps launch the same products over the same weights, so what XLA lays or moves in one it does
+    in the next, and those after compile once, stating none: each compiled twice, its first program thrown
+    away. A server over several processes learns nothing (`learns`), as its compiles behind the steps end
+    sooner on one process than on another, which would then compile another program than its peers."""
+
+    learns: bool = True
+    stated: bool = True
+
+    def refused(self) -> None:
+        """A step's compile wrote a weight before a launch read it."""
+        self.stated = self.stated and not self.learns
+
+
+def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
+                       settling: Settling | None = None) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
     (`bodies.settled`: each kernel reading one as its matrix copies its first stages before its launch's
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
-    weight); else, the refusal logged, its executable stating none. The executable and whether it states
-    them, its experts' tokens exchanged as inference does."""
+    weight); else, the refusal logged, its executable stating none, as does each of its kind the server
+    compiles from then on (`settling`). The executable and whether it states them, its experts' tokens
+    exchanged as inference does."""
+    settling = Settling() if settling is None else settling
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
     with inference_exchanges():
+        if not settling.stated:
+            return compiled_by(*unstated), False
         compiled = compiled_by(*stated)
         try:
             compiling.settled_reads(compiled)
         except compiling.SettledWritten as written:
             # Its text: a log that keeps its records would keep the exception's frames, and their arrays.
             _log.warning("a serving step reads its weights after each launch's wait: %s", str(written))
+            settling.refused()
             return compiled_by(*unstated), False
         return compiled, True
 
@@ -1858,9 +1881,10 @@ class Dispatched:
     its rows are lent any state, the slots it runs over, and its admission."""
 
     def __init__(self, program: OuterProgram, *, varying: tuple[int, ...] = STEP, read_picks: bool = False,
-                 pooled: bool = False, bindings: Bindings | None = None):
+                 pooled: bool = False, bindings: Bindings | None = None, settling: Settling | None = None):
         self.program, self.varying, self.read_picks, self.pooled = program, varying, read_picks, pooled
         self.bindings = bindings
+        self.settling = Settling(learns=not pooled) if settling is None else settling
         self._executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
 
     def _key(self, arguments: tuple) -> Hashable:
@@ -1881,8 +1905,8 @@ class Dispatched:
         Nothing where it is compiled already. A pool's processes compile in turn (`Programs.compile`)."""
         if self._key(arguments) in self._executables:
             return
-        # Its weights stated settled, as `settled_executable` compiles it first.
-        settled = (*arguments, True)
+        # Its weights stated settled or not, as `settled_executable` compiles it first.
+        settled = (*arguments, self.settling.stated)
         with self._reading(), inference_exchanges():
             self.program(*settled)
 
@@ -1904,9 +1928,10 @@ class Dispatched:
 
         if self.read_picks and self.pooled:
             return settled_executable(
-                functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments)
+                functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments,
+                settling=self.settling)
         with self._reading():
-            return settled_executable(self.program.executable, arguments)
+            return settled_executable(self.program.executable, arguments, settling=self.settling)
 
     def __call__(self, *arguments):
         executable, settled = self.prepared(*arguments)
