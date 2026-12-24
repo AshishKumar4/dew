@@ -95,7 +95,8 @@ class PrefillMesh:
                    ) -> tuple:
         """What the program takes for `admission`'s pieces, prefilled as the step's `placement` would: its
         rows and what they are `lent` on the mesh, or with `shapes` those there, split over the mesh's row
-        groups where they divide, else each device's all."""
+        groups where they divide, else each device's all. An admission's own `prefilled` rows are what the
+        program leaves, and none of what it takes."""
         split = admission.slots.shape[0] % row_groups(self.mesh) == 0
         there = NamedSharding(self.mesh, P(batch_axes(self.mesh) or None) if split else P())
         place = functools.partial(_shaped if shapes else moved, sharding=there)
@@ -105,7 +106,8 @@ class PrefillMesh:
         # A compile behind the steps holds no weight a release would free (row 19583).
         weights = shapes_of(self.variables) if shapes else self.variables
         return (model, weights, pad_id, placement, piece.slots,
-                place(admission, phase="an admission to the prefill mesh"), progress,
+                place(dataclasses.replace(admission, prefilled=None),
+                      phase="an admission to the prefill mesh"), progress,
                 None if lent is None else place(lent, phase="rows to the prefill mesh"))
 
     def prefilled(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
