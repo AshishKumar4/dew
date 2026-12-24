@@ -34,6 +34,7 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
+from dew._rime.rows_dispatch import rime_kernel
 from dew.algebra import scan, setting
 from dew.algebra.derive import FORMS_HELD
 from dew.algebra.scan import Reads
@@ -65,10 +66,16 @@ from dew.nn.sharding import (
     with_partitions,
 )
 
-from dew._rime.rows_dispatch import rime_kernel
-
-from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, rime_delta
-from . import targets
+from . import (
+    fla_gdn,
+    fla_kda,
+    generation,
+    mamba_ssd,
+    recurrence,
+    recurrence_algebra as algebra,
+    rime_delta,
+    targets,
+)
 from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
