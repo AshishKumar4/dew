@@ -120,13 +120,12 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
     blocks = jnp.asarray([1, 0, 2, 1], jnp.int32)
     table = jnp.asarray(rng.integers(0, 300, 512), jnp.int32)
     gathered = dataclasses.replace(tokens, codes=tokens.codes[table], scales=tokens.scales[table])
-    named = generation.chosen(**{choice: "mosaic"})
+    named = generation.chosen(**{choice: "rime"})
     with generation.assumed("sm100"), named, generation.routes() as routes:
-        got = jax.jit(lambda: product(tokens, matrices, blocks, out_dtype=jnp.float32, interpret_on_cpu=True,
+        got = jax.jit(lambda: product(tokens, matrices, blocks, out_dtype=jnp.float32,
                                       gather=table))()
-        expected = jax.jit(lambda: product(gathered, matrices, blocks, out_dtype=jnp.float32,
-                                           interpret_on_cpu=True))()
-    assert {route.kernel for route in routes if route.choice == choice} == {"mosaic"}, routes
+        expected = jax.jit(lambda: product(gathered, matrices, blocks, out_dtype=jnp.float32))()
+    assert {route.kernel for route in routes if route.choice == choice} == {"rime"}, routes
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
     held = form.quantized(jnp.asarray(rng.normal(size=(384, 256)), jnp.float32), tiled=True)
     picks = jnp.asarray(rng.integers(0, 384, 512), jnp.int32)
@@ -135,14 +134,13 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
 
     def planned(lhs, table):
         layouts = (formats.Laid.of(v.codes, v.codes.dtype, transpose=False) for v in (lhs, matrices))
-        plan = gemm.scaled_plan(*layouts, blocks, interpret=True, dtypes=(jnp.float32,), whole=True,
-                                gather=table)
+        plan = gemm.scaled_plan(*layouts, blocks, dtypes=(jnp.float32,), gather=table)
         return plan(lhs, matrices)[0]
 
-    for kernel in ("mosaic", "xla"):
+    for kernel in ("rime", "xla"):
         with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):
             got, expected = (jax.jit(lambda lhs, table: product(lhs, matrices, blocks, out_dtype=jnp.float32,
-                                                                interpret_on_cpu=True, gather=table))(*each)
+                                                                gather=table))(*each)
                              for each in ((held, picks), (picked, None)))
             np.testing.assert_array_equal(np.asarray(jax.jit(planned)(held, picks)), np.asarray(expected))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
@@ -161,7 +159,7 @@ def test_a_gathered_nvfp4_expert_bank_reads_whole_bytes_at_every_depth_step():
     inputs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
               jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16),
               jax.ShapeDtypeStruct((256,), jnp.int32), jax.ShapeDtypeStruct((65536,), jnp.int32))
-    with generation.chosen(nvfp4_block="mosaic"):
+    with generation.chosen(nvfp4_block="rime"):
         lowered_for(project, inputs, "sm103").compile()
 
 

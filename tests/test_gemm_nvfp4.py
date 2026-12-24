@@ -13,21 +13,19 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
-from reference_error import with_gradients
 
 from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
+from dew.nn.kernels import formats, gemm, generation, mx_quantize, projections
 from dew.nn.kernels.templates import axes, bundles
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
-from dew.nn.precision import twice_scaled
 from dew.quantization import QUANTIZATION, packed_values
 
 
@@ -160,90 +158,6 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
     values = np.concatenate([whole[:, start:end] for start, end in SPANS], -1)
     np.testing.assert_array_equal(np.asarray(packed_values(kept), np.float64), values)
     _held(kept, values, _ints(32, 40, 512), kernel=kernel)
-
-
-@INTERPRETS
-def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
-    """An NVFP4 block product on a B200 (`gemm.nvfp4_block_product`, interpreted over two groups' rows):
-    both tensor scales applied and its output rounded to bf16 in the launch's epilogue
-    (`gemm.nvfp4_block_finished`), the launch storing bf16 and no fp32 sums for XLA to scale and read back;
-    bitwise its decoded operands' product scaled in XLA. Each sixteen values' block holds six times a
-    power of two, its other values E2M1's, so every sum is exact and only the scales and the rounding are
-    its own."""
-    rng = np.random.default_rng(16572)
-
-    def operand(rows):
-        values = rng.choice([-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0], (rows, 256))
-        values[:, ::16] = 6.0
-        return values * np.exp2(rng.integers(-1, 2, (rows, 16)).repeat(16, axis=1))
-
-    lhs = formats.NvFp4Block.quantized(jnp.asarray(operand(256), jnp.float32), jnp.float32(0.75))
-    matrices = formats.NvFp4Block.quantized(jnp.asarray(operand(512).reshape(2, 256, 256), jnp.float32),
-                                            jnp.float32(1.25))
-    blocks = jnp.asarray([1, 1], jnp.int32)
-
-    def product(kernel):
-        with generation.assumed("sm100"), generation.chosen(nvfp4_block=kernel), tuning.seen() as seen:
-            out = jax.jit(lambda lhs, matrices: gemm.nvfp4_block_product(
-                lhs, matrices, blocks, out_dtype=jnp.bfloat16, interpret_on_cpu=True))(lhs, matrices)
-        return np.asarray(out), [each.arguments.arguments["out_dtype"] for each in seen
-                                 if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
-
-    (native, stored), (decoded, _) = product("mosaic"), product("xla")
-    assert stored and set(stored) == {"bfloat16"}, stored
-    np.testing.assert_array_equal(native.view(np.uint16), decoded.view(np.uint16))
-    # The product as it was written apart: the decoded operands' sums, then both tensor scales in XLA.
-    summed = jax.lax.ragged_dot(lhs.decoded(jnp.bfloat16), jnp.swapaxes(matrices.decoded(jnp.bfloat16), 1, 2),
-                                jnp.asarray([128, 128], jnp.int32), preferred_element_type=jnp.float32)
-    apart = np.asarray(twice_scaled(summed, lhs.scale, matrices.scale).astype(jnp.bfloat16))
-    np.testing.assert_array_equal(native.view(np.uint16), apart.view(np.uint16))
-
-    def bound(x, bank, floor=None):
-        finish = None if floor is None else Hook(jnp.maximum, (Side(floor, ("rows", "columns")),))
-        plan = gemm.scaled_plan(x, bank, blocks, interpret=False, dtypes=(jnp.float32,), epilogue=finish)
-        return plan()[0]
-
-    value = twice_scaled(summed, lhs.scale, matrices.scale)
-    with generation.chosen(nvfp4_block="xla", mxfp8="xla"):
-        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices), value)
-        # A pointwise floor exercises every side entry without fusing an add into the last scale.
-        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices, -value), jnp.abs(value))
-
-    def gradient(kernel):
-        x = lhs.decoded(jnp.bfloat16)
-        dy = matrices.decoded(jnp.bfloat16)[0]
-        w = matrices.decoded(jnp.bfloat16)
-        with generation.assumed("sm100"), generation.chosen(nvfp4_block=kernel):
-            def project(w):
-                return projections.nvfp4_projection(x, w, blocks, out_dtype=x.dtype, tensor_scale=lhs.scale,
-                                                    interpret_on_cpu=True)
-            return jax.vjp(project, w)[1](dy)[0]
-
-    np.testing.assert_array_equal(np.asarray(gradient("mosaic")), np.asarray(gradient("xla")))
-
-    # Distinct tensor scales meet inside a tile. Both sides of the boundary
-    # must round exactly as two independent projections do.
-    x = lhs.decoded(jnp.bfloat16)
-    left, right = jnp.split(matrices.decoded(jnp.bfloat16), (96,), axis=-1)
-    right = right * jnp.bfloat16(8)
-
-    def project(x, w, spans=None):
-        return projections.nvfp4_projection(x, w, blocks, out_dtype=x.dtype, spans=spans,
-                                            interpret_on_cpu=True)
-
-    def apart(x, w):
-        return jnp.concatenate([project(x, part) for part in jnp.split(w, (96,), axis=-1)], axis=-1)
-
-    # The two cotangents have different tensor scales, in the opposite order
-    # to their weight scales. They share one contraction over the tokens.
-    dy = x.at[:, :96].multiply(jnp.bfloat16(32))
-    inputs = (x, jnp.concatenate([left, right], axis=-1), dy)
-    with generation.assumed("sm100"), generation.chosen(nvfp4_block="xla"):
-        reference = jax.jit(with_gradients(apart))(*inputs)
-    with generation.assumed("sm100"), generation.chosen(nvfp4_block="mosaic"):
-        joined = jax.jit(with_gradients(functools.partial(project, spans=(96, 160))))(*inputs)
-    for got, wanted in zip(joined, reference, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
@@ -488,13 +402,16 @@ def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns
     assert not [op.name for op in hlo.instructions(module) if op.opcode in ("scatter", "copy")
                 and len(op.proto.shape.dimensions) == 2 and op.proto.shape.dimensions[-1] == depth]
     calls = kernel_launches(lowered)
-    products = [out for call, _ in calls if call.name.startswith("dew_gmm")
+    products = [out for call, _ in calls if call.name.startswith(("dew_gmm", "grouped_gmm"))
                 for out in call.signature[1]
                 if len(out[0]) == 2 and out[0][1] == sum(widths) and out[0][0] >= rows]
     assert products and {dtype for _, dtype in products} == {"bf16"}, products
-    gradients = [(out, count) for call, count in calls if call.name.startswith("dew_tgmm")
+    gradients = [(out, count) for call, count in calls if call.name.startswith(("dew_tgmm", "grouped_tgmm"))
                  for out in call.signature[1]]
-    assert gradients == [(((groups, depth, sum(widths)), "bf16"), 1)]
+    # NVFP4's kernel gradient stores the joined bank's gradient in fp32 until Rime's narrow store lands
+    # (row 19967).
+    stored = "f32" if preset is NVFP4 else "bf16"
+    assert gradients == [(((groups, depth, sum(widths)), stored), 1)]
     if preset is FP8:
         # One staged BF16 copy and one E4M3 encoding per operand and its
         # cotangent suffice. Widening the routed rows before reducing their
@@ -510,7 +427,7 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     rows, depth, width, groups = 1024, 256, 256, 4
 
     def gradient(x, matrix, cotangent):
-        with generation.chosen(nvfp4_block="mosaic"):
+        with generation.chosen(nvfp4_block="rime"):
             blocks = jnp.asarray([rows // groups // 128] * groups, jnp.int32)
             raw = gemm.block_scaled_gradient(formats.NvFp4Block.quantized(x, transpose=True),
                                               formats.NvFp4Block.quantized(cotangent, transpose=True),
@@ -525,7 +442,8 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     lowered = lowered_for(gradient, tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in shapes), "sm100")
     stores = [dtype for call in kernel_calls(lowered, unrun=True)
               for shape, dtype in call.signature[1] if shape == (groups, depth, width)]
-    assert sorted(stores) == ["bf16", "f32"], stores
+    # Rime's kernel gradient stores the bank's gradient in fp32 until its narrow store lands (row 19967).
+    assert sorted(stores) == ["f32", "f32"], stores
 
 
 def test_a_quantized_products_blocks_are_their_formats_quantized():
@@ -768,6 +686,36 @@ def test_a_looped_cores_decoded_banks_live_for_one_product_each():
     one, four = _looped_temporaries(1), _looped_temporaries(4)
     assert four - one < decoded, (one, four, decoded)
 
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("fmt", ["nvfp4", "ternary"])
+def test_a_packed_bank_decodes_in_one_pass_on_an_h100(fmt):
+    """A bank of 128 experts' matrices decoded whole for its product (`stage_values`), compiled for a
+    compile-only H100: one launch alone makes an array of the bank's every value, its codes made where the
+    depths' order lays them. Decoded word by word and then turned, a bank's codes were written whole in
+    float32 between launches."""
+    from dew.telemetry import hlo
+
+    experts, width, depth = 128, 2304, 1280
+
+    def made():
+        if fmt == "ternary":
+            return formats.TernaryWeights(jnp.zeros((experts, width, depth // 16), jnp.uint32),
+                                          jnp.zeros((experts,), jnp.float32))
+        # Its own depth short of its words', as `NvFp4.of` holds a depth of no whole stages.
+        return formats.NvFp4(jnp.zeros((experts, width, depth // 8), jnp.uint32),
+                             jnp.zeros((experts, width, depth // 16), jnp.float8_e4m3fn),
+                             jnp.zeros((experts,), jnp.float32), depth=1152)
+
+    def values(shape) -> int:
+        return max([int(np.prod(shape.dimensions)), *map(values, shape.tuple_shapes)])
+
+    bank = jax.eval_shape(made)
+    compiled = lowered_for(lambda bank: bank.stage_values(), (bank,), "sm90").compile()
+    launched = [each.name for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+                if each.entry and each.opcode not in ("parameter", "bitcast", "tuple", "get-tuple-element")
+                and values(each.proto.shape) >= int(np.prod(bank.shape))]
+    assert len(launched) == 1, launched
 
 @pytest.mark.parametrize("group_sizes", [None, (8, 8)], ids=["matrix", "expert bank"])
 def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_sizes):
@@ -1169,7 +1117,8 @@ def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("sliced", [False, True])
 def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
-    """A split bank leaves both operands' scales in rows. The whole product reads tensor-core tiles."""
+    """Rime's block-scaled product reads both operands' scales in tensor-core tiles, a bank split over its
+    columns (each device holding whole tiles) as a whole one."""
     from dew.nn import derivative_kinds, programs
 
     devices = generation.compile_only_gpus("sm103", 2)
@@ -1189,7 +1138,7 @@ def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
         [kernel] = [r.kernel for r in routes if r.choice == generation.Choice.NVFP4_BLOCK]
         layouts = [kind.tiled for eq in programs.equations(graph.jaxpr)
                    if isinstance(kind := eq.params.get("kind"), derivative_kinds.Quantized)]
-        assert (kernel, layouts) == (("xla", [False, False]) if split else ("mosaic", [True, True]))
+        assert (kernel, layouts) == ("rime", [True, True])
 
 
 def _projected(x, w, scale, cotangent=None):

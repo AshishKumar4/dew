@@ -299,7 +299,7 @@ class TilesTemplate(base.Template[Tiles]):
     def eligible_tile(self, ba, target) -> Tiles | None:
         """The tile the launch takes the call at on `target` (`derived`), None where it takes none or the call
         is none it can run: what `eligible` asks, derived once for a caller that reads the tile too
-        (`gemm._planned`)."""
+        (`linear_ce`'s plan)."""
         return self.holding(ba, target, self.derivable(ba, target))
 
     def derivable(self, ba, target) -> Tiles | None:
