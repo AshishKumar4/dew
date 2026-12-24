@@ -25,7 +25,7 @@ from dew._rime.op_work import eight
 from . import generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
-from .templates.gemm import gather_rows
+from .grouped_rows import gather_rows
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 

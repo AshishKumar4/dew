@@ -62,7 +62,7 @@ from .kernels.projections import (
     squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
-from .kernels.templates.gemm import launched_whole
+from .sharding import launched_whole
 from .kernels.templates.hooks import NO_HOOK
 from .sharding import on_shards
 

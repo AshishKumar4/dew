@@ -14,7 +14,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import _UNBUILT, _abstract, decoded_matrix, rime_refusal, wide_transpose
-from dew.nn.kernels.templates.gemm import as_groups, grouped_spec, product_sizes
+from dew.nn.kernels.grouped_rows import as_groups, grouped_spec, product_sizes
 
 
 @dataclasses.dataclass(frozen=True)

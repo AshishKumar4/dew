@@ -22,7 +22,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels.routed import gather_sum, routed_kernel
-from dew.nn.kernels.templates.gemm import Gather, rows_permuted
+from dew.nn.kernels.grouped_rows import Gather, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.precision import at_least_fp32, widened_reduction
 

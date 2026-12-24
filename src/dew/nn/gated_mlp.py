@@ -38,7 +38,8 @@ from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides, wide
+from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
+from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared

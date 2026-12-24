@@ -46,6 +46,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 import jax
+from jax.core import Tracer
 import jax.numpy as jnp
 import optax
 from flax import linen as nn
@@ -2022,6 +2023,33 @@ def automatic_axes() -> tuple[str, ...]:
     mesh = jax.sharding.get_abstract_mesh()
     newly = _newly_manual_axes(mesh)
     return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name in newly)
+
+
+def launched_whole(*operands) -> bool:
+    """Whether a kernel launched on `operands` (arrays or pytrees of them) reads each whole on every device
+    that runs it, as a launch with no partitioning rule does: no mesh axis the context leaves automatic
+    splits them (`automatic_axes`), and no operand is split across devices by its own type (an
+    Explicit axis of more than one device, `explicit_spec`; a traced one's Auto axes of more than
+    one device, which its type leaves out of its spec) or, a concrete array, by its sharding.
+    A launch on operands placed so would have XLA gather each whole to every device: a resident window's
+    planes, split by their columns across processes (`quantization._resident_window`), lost their
+    residency on its Mosaic route, or were refused where no process holds them whole (row 13724); XLA's
+    own product partitions them."""
+    if automatic_axes():
+        return False
+    for operand in jax.tree.leaves(operands):
+        placed = explicit_spec(operand)
+        if placed is not None and not placed.is_fully_replicated:
+            return False
+        if isinstance(operand, Tracer):
+            # A jitted argument placed over Auto axes outside the mesh's context: its type keeps the mesh and
+            # leaves the Auto axes out of its spec, so any of more than one device may split it.
+            mesh = jax.typeof(operand).sharding.mesh
+            if any(mesh.shape[name] > 1 for name in mesh.auto_axes):
+                return False
+        elif isinstance(operand, jax.Array) and not operand.sharding.is_fully_replicated:
+            return False
+    return True
 
 
 def per_shard(kernel: str) -> None:

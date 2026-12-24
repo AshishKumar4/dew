@@ -11,7 +11,8 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
-from dew.nn.kernels.templates.gemm import gather_rows, hooks, quantized, routed_rows, scattered, sides
+from dew.nn.kernels.grouped_rows import gather_rows, routed_rows, scattered
+from dew.nn.kernels.templates.gemm import hooks, quantized, sides
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
@@ -99,7 +100,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     one (`_grouped`), sliced out, as XLA's ragged dot reads a matrix a group, a pair's second stack's alike;
     with `beside`, each of those matrices' products too, an output each. Groups sharing one matrix
     (`shares_matrix`) multiply it as one group of their routed rows, their sides each group's still."""
-    from dew.nn.kernels.templates.gemm import routed_group, shares_matrix
+    from dew.nn.kernels.grouped_rows import routed_group, shares_matrix
 
     transpose_rhs, precision, compute, dense = (config.transpose_rhs, config.precision, config.compute,
                                                 config.dense)

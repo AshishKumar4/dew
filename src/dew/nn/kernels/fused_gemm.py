@@ -63,7 +63,8 @@ from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, 
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates import bodies, emission, swizzling
-from dew.nn.kernels.templates.gemm import gather_rows, locality, quantized, rows_permuted
+from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
+from dew.nn.kernels.templates.gemm import locality, quantized
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,

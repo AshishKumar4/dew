@@ -16,7 +16,7 @@ from dew.nn.precision import at_least_fp32
 from . import generation
 from .generation import INHERENT
 from .selection import Kernel, Op, Requirement, select
-from .templates.gemm import launched_whole
+from dew.nn.sharding import launched_whole
 
 
 @dataclasses.dataclass(frozen=True)

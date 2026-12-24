@@ -79,25 +79,23 @@ from dew.nn.kernels.gemm_xla import (
 from dew.nn.kernels.grouped_cells import NVFP4_DECODE_ROWS
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
-from dew.nn.kernels.templates.gemm import (
+from dew.nn.kernels.grouped_rows import (
     Gather,
     as_given,
     as_groups,
     banks_shared,
-    epilogue_vjp,
     gather_rows,
     gradient_groups,
     grouped_shape,
     grouped_spec,
-    launched_whole,
     layer_matrices,
     product_sizes,
-    quantized,
     routed_rows,
     rows_gathered_wide,
     scattered,
-    sides as hook_sides,
 )
+from dew.nn.kernels.templates.gemm import epilogue_vjp, quantized, sides as hook_sides
+from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,

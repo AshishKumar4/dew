@@ -21,7 +21,7 @@ from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kernels.templates.gemm import launched_whole
+from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.product import MXFP8
 
 DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))

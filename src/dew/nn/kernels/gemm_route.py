@@ -30,7 +30,9 @@ from dew.nn.kernels.gemm import (
     _pulled_by,
     _summed_dtype,
 )
-from dew.nn.kernels.templates.gemm import Gather, launched_whole, routed_rows, sides as hook_sides
+from dew.nn.kernels.grouped_rows import Gather, routed_rows
+from dew.nn.kernels.templates.gemm import sides as hook_sides
+from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
