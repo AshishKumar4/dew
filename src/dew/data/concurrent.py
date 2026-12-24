@@ -140,11 +140,16 @@ def absl_flags_parsed() -> None:
         flags.FLAGS.mark_as_parsed()
 
 
-def started_worker(*index: int) -> None:
-    """A Grain worker's start (`worker_init_fn`): Abseil's flags parsed (`absl_flags_parsed`), and its end
-    tied to its parent's (`dies_with_parent`)."""
+def started_worker(*index: int, reports: str | None = None) -> None:
+    """A Grain worker's start (`worker_init_fn`): Abseil's flags parsed (`absl_flags_parsed`), its end tied
+    to its parent's (`dies_with_parent`), and its own bytes noted in its read's `reports` where given
+    (`dew.data.workers.reported`), which sizes the read's workers past the first (`Loading.kept_up`)."""
     absl_flags_parsed()
     dies_with_parent(*index)
+    if reports is not None:
+        from dew.data.workers import reported
+
+        reported(reports)
 
 
 def dies_with_parent(*_: int) -> None:

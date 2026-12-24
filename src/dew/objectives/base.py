@@ -1393,20 +1393,21 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     @property
     def initializer(self) -> Initializer:
-        """`init` as one value a JIT can take, with the held arrays as its arguments.
+        """`init` as one value a JIT can take, with the held arrays as its arguments (`initializer_of`).
 
-        The trainer builds the initial state inside one JIT. If that JIT took a
-        function with no arguments, every concrete array the body reads would
-        be captured as a compiled constant. For a loaded checkpoint, the whole
-        parameter tree would then be embedded in the executable: 2.2 GiB for
-        a 0.6B model, a module too large for the compilation cache to store.
-
-        This property is the one place where held variables enter that JIT as data. `Partial` is a pytree
-        whose bound arguments are its children, so they arrive as JIT arguments however deeply `init` nests
-        its own compilation, and the call always goes through the public `init`. Its structure holds the
-        objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
+        The trainer builds the initial state inside one JIT. Were the held arrays captured, each would be a
+        compiled constant: a loaded 0.6B model's 2.2 GiB embedded in the executable, too large for the
+        compilation cache to store. `Partial` is a pytree whose bound arguments are its children, so they
+        arrive as JIT arguments however deeply `init` nests its own compilation, and the call always goes
+        through the public `init`. Its structure holds the objective weakly, as caches keyed by it outlive the
+        fit; the value keeps it alive (`bound_draw`).
         """
-        held = held_traced(self.held_variables())
+        return self.initializer_of(self.held_variables())
+
+    def initializer_of(self, held: Variables | None) -> Initializer:
+        """`initializer` over `held`, the held tree laid out as a run holds it (each scanned run of a frozen
+        model it nests one bank, `dew.training.execution.held_banks`), which `init` passes through."""
+        held = held_traced(held)
         return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:

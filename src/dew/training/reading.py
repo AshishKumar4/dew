@@ -89,9 +89,11 @@ def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Pla
     trainer._display.note(
         f"The training read reopens at step {run.current} in {workers} workers, as many as keep up with "
         f"its {step * 1e3:.1f} ms step at {python * 1e3:.1f} ms of Python a batch, where it read in one")
+    from dew.training._fit import stream_reopened
+
     run.train.close()
     run.ahead = None
-    run.train = trainer._prefetched(plan, run, plan.dataset.train(run.partition), stored)
+    run.train = trainer._prefetched(plan, run, stream_reopened(run, plan.dataset, run.partition), stored)
     trainer._report(ReadTimed(run.current, step, python, workers), run.current)
 
 

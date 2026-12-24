@@ -1,14 +1,19 @@
 """What a loading worker of this process costs to start (`worker_start`): its seconds and the bytes it holds
 alone, measured once as Grain's spawned workers run, which automatic loading sizes its workers by
-(`dew.data.dataset.Host`, `Loading.resolved`)."""
+(`dew.data.dataset.Host`, `Loading.resolved`); and what a read's own workers hold as they start
+(`reported`, `measured`), its main module run as Grain runs it, which sizes a reopened read past its first
+worker (`Loading.kept_up`)."""
 
 import base64
 import functools
 import logging
 import math
+import os
 import pickle
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
@@ -72,3 +77,34 @@ def worker_start() -> tuple[float, int]:
         _log.warning("a loading worker cannot start here (%s): the run reads in its process",
                      said[-1] if said else str(failed))
     return math.inf, WORKER_PROCESS_BYTES
+
+
+@functools.cache
+def _reports_root() -> tempfile.TemporaryDirectory:
+    """The directory this process's reads' worker reports lie under (`worker_reports`), gone as it exits."""
+    return tempfile.TemporaryDirectory(prefix="dew-workers-")
+
+
+def worker_reports() -> str:
+    """A directory of a read's own, where each of its workers notes its own bytes as it starts (`reported`,
+    `measured`)."""
+    return tempfile.mkdtemp(dir=_reports_root().name)
+
+
+def reported(directory: str) -> None:
+    """Note in `directory` this process's private bytes (USS), a loading worker's as it starts: its main
+    module run as Grain's spawned workers run it (module tables and guarded imports among it), before it
+    holds a batch. Staged, then moved into place, so a reader reads none half written."""
+    import psutil
+
+    path = Path(directory) / str(os.getpid())
+    staged = path.with_suffix(".staged")
+    staged.write_text(str(psutil.Process().memory_full_info().uss))
+    os.replace(staged, path)
+
+
+def measured(directory: str) -> int | None:
+    """The most private bytes a worker of the read noted in `directory` as it started (`reported`); None
+    before any has started."""
+    return max((int(path.read_text()) for path in Path(directory).iterdir() if path.suffix != ".staged"),
+               default=None)

@@ -486,6 +486,23 @@ def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_name
     assert launch_names.kernel_identity(priced[0]) is not None
 
 
+def test_a_pricing_trace_reads_the_compile_only_gpu_its_caller_is_placed_on():
+    """A pricing trace (`launches.priced_trace`) of a program placed on a compile-only H100's mesh, no GPU
+    assumed, reads that H100 as its target though it holds no mesh. Read off the host's default device, a CPU
+    has no launch of the template's to price, so a step compiled ahead raised as its picks were read."""
+    mesh = jax.sharding.Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
+    read = []
+
+    def pricing(tile):
+        read.append((generation.gpu_target(), jax.sharding.get_abstract_mesh().empty))
+        return tile
+
+    with jax.set_mesh(mesh):
+        placed = generation.gpu_target()
+        launches.priced_trace(pricing, TILE)
+    assert placed.generation == "sm90" and read == [(placed, True)]
+
+
 def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
     """A launch's kernel named where launches read stored picks (`tuning.reading`: a tuned server's calls)
     is named as outside such a run, its pick's config being part of its name already, and keyed for every
