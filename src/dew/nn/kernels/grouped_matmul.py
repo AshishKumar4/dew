@@ -214,6 +214,10 @@ def _rime_epilogue(case: GroupedCase) -> str | None:
         return None
     if case.kind.made is Made.KERNEL_GRADIENT:
         raise rime_hooks.Untranslatable("a kernel gradient's epilogue")
+    if case.paired:
+        # Its hook reads each product's accumulator, one lane each, which Rime's GEMM of a matrix in parts
+        # hands a program (rows 19962, 19966).
+        raise rime_hooks.Untranslatable("an epilogue of several products' accumulators")
     return epilogue_program(options['hooks'], args[4], options['out_dtype'])
 
 

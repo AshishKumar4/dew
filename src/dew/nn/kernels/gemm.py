@@ -123,7 +123,7 @@ from dew.nn.kernels.templates.product import (
     declared,
     formed,
 )
-from dew.nn.precision import at_least_fp32, stated_algorithm
+from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import launched_whole, varying_like
 
@@ -1213,9 +1213,11 @@ def _layer_decoded(words, scales, sizes, first, rows: jax.Array, *,
 
 
 def _packed_portable(rows, words, scales, sizes, gather, first, *, bank: Callable = _undeferred) -> jax.Array:
-    """The packed product's portable arm: the rows (`gather`'s) times the matrices decoded, each product
-    exact (the default precision the exact one's), summed in fp32."""
+    """The packed product's portable arm: the rows (`gather`'s) rounded to bfloat16 as Rime's read reads them
+    (`rime_read`; `rounded_operand`, its tangent the rows' own), times the matrices decoded, each product exact
+    (the default precision the exact one's), summed in fp32."""
     matrices = _layer_decoded(words, scales, sizes, first, rows, bank=bank)
+    rows = rounded_operand(rows, jnp.bfloat16)
     return xla_products.xla_ragged_dot(rows if gather is None else rows[gather], matrices, sizes,
                                        precision=jax.lax.Precision.DEFAULT,
                                        preferred_element_type=jnp.float32)
