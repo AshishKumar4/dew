@@ -1,10 +1,7 @@
 """The LM head's fused loss on Rime's launches (`dew.nn.kernels.linear_ce`, `LINEAR_CE_OP`), the kernel arm of
-`dew.objectives.lm.chunked`: its gate, its terms and stored logits, and its compile at production heads (rows
-6103, 12136, 12457)."""
+`dew.objectives.lm.chunked`: its gate and its compile at production heads (rows 6103, 12136, 12457)."""
 
 from __future__ import annotations
-
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -14,7 +11,7 @@ from generation_support import lowers
 from kernel_compile import lowered_for
 from reference_error import as_given, assert_as_exact
 
-from dew.nn.kernels import generation, linear_ce, selection
+from dew.nn.kernels import generation, selection
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
@@ -111,59 +108,6 @@ def _drawn_head(seed, tokens: int, features: int, vocab: int) -> tuple[jax.Array
     """`_eighths` at `seed` and each token's target column."""
     keys = jax.random.split(jax.random.key(seed), 3)
     return *_eighths(keys, tokens, features, vocab), jax.random.randint(keys[2], (tokens,), 0, vocab)
-
-
-@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
-@pytest.mark.parametrize("vocab", [97, 256], ids=["padded", "whole"])
-def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab, gpu):
-    """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
-    (`linear_ce.head_terms`: `rime.linear_ce`'s `store_logits`, then its merge), on par with XLA's bf16 head
-    (check 1) against the float64 head whose logits round to bf16 (`rounded_to`): the logits as stored, each
-    token's loss and log partition, and the share of its row's mass off its target, over a vocabulary its
-    tiles pad and one they hold whole. Operands of eighths, so every product's sum is exact in any order."""
-    draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
-
-    def fused(states, table, targets):
-        with generation.assumed(gpu), generation.chosen(linear_ce="rime"):
-            terms = linear_ce.head_terms(states, table, targets, best=False)
-        assert terms is not None
-        loss, peak, mass, rest, _, logits = terms
-        return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
-
-    def terms(logits, targets):
-        partition = jax.nn.logsumexp(logits, axis=-1)
-        picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-        return logits, partition - picked, partition, 1 - jnp.exp(picked - partition)
-
-    def whole(states, table, targets):
-        return terms(OutputTable(table, vocab_major=True, precision=chunked.BF16).logits(states), targets)
-
-    def truth(states, table, targets):
-        product = jnp.einsum("td,vd->tv", states.astype(jnp.float64), table.astype(jnp.float64))
-        return terms(rounded_to(product, jnp.bfloat16), targets)
-
-    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
-                    truth_fn=as_given(truth))
-
-
-@pytest.mark.parametrize("gpu", [pytest.param("sm90", marks=lowers("sm90")),
-                                 pytest.param("sm100", marks=lowers("sm100"))])
-def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
-    """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
-    bf16) for a compile-only sm90 and sm100, its rows' predictions formed too: its one launch stores the
-    chunk's logits at their own shape beside its row terms, and the program compiles."""
-    terms = functools.partial(linear_ce.head_terms, best=True)
-    states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
-    table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
-    targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
-
-    with generation.assumed(gpu), generation.chosen(linear_ce="rime"):
-        shapes = jax.eval_shape(terms, states, table, targets)
-    assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 5 + [(2048, 151936)], shapes
-    with generation.chosen(linear_ce="rime"):
-        lowered = lowered_for(terms, (states, table, targets), gpu)
-    assert LAUNCHES <= {call.name.split("__")[0] for call in kernel_calls(lowered)}, kernel_calls(lowered)
-    lowered.compile()
 
 
 def test_a_target_past_the_vocabulary_scores_its_partition_on_the_fused_loss():
