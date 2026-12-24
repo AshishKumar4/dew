@@ -858,7 +858,9 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
     choice_inputs = [v for v in packers[0].invars if selection_sized(v)]
     assert len(choice_inputs) == 1, (choice_inputs, packers[0])
     cur = choice_inputs[0]
-    while cur in by_out and by_out[cur].primitive.name in ("reshape", "squeeze", "stop_gradient", "name"):
+    # Through views and the tags a value carries (a launch's output dimensions, `set_xla_metadata`).
+    while cur in by_out and by_out[cur].primitive.name in ("reshape", "squeeze", "stop_gradient", "name",
+                                                         "xla_metadata_value"):
         cur = by_out[cur].invars[0]
     handoff = by_out.get(cur)
     assert (handoff is not None and programs.is_rime_composite(handoff)
