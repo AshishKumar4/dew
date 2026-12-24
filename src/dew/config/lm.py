@@ -73,7 +73,8 @@ class PromptRollout:
     default), a completion that runs out of its budget trained as `truncation` says, and `admit` of a
     batch's prompts' groups trained on (every one by default). A step short of its groups after dynamic
     sampling (dapo's) draws the run's next prompt batches too, `generation_batches` in all at most
-    (`RolloutScheduler.generation_batches`).
+    (`RolloutScheduler.generation_batches`). Each call scores its packed rows `rescore_chunk` at a time where
+    given, all at once by default (`RolloutScheduler`'s).
 
     `method` names a composition (`dew.objectives.rl.methods`: grpo, dapo, dr_grpo, gspo, cispo, gmpo,
     reinforce_pp, rloo), which fixes the objective's settings it names, stated as the objective's fields
@@ -101,6 +102,7 @@ class PromptRollout:
     admit: int | None = None
     overlong_cache: int | None = None
     generation_batches: int = 1
+    rescore_chunk: int | None = None
     served: Annotated[ServedRollout, tyro.conf.subcommand("served")] | None = None
 
     def __post_init__(self) -> None:
@@ -126,6 +128,8 @@ class PromptRollout:
             raise ValueError("admit is a positive number of each batch's prompts' groups, or None for all")
         if type(self.generation_batches) is not int or self.generation_batches < 1:
             raise ValueError("generation_batches is the most prompt batches a step draws, at least its own")
+        if self.rescore_chunk is not None and (type(self.rescore_chunk) is not int or self.rescore_chunk < 1):
+            raise ValueError("rescore_chunk is the packed rows a call scores at a time, positive, or None")
         if self.overlong_cache is not None and (
                 self.method is None or not method(self.method).overlong
                 or type(self.overlong_cache) is not int
@@ -168,7 +172,7 @@ class PromptRollout:
                                     "max_new_tokens": self.max_new_tokens, "truncation": self.truncation,
                                     "sampling": self.sampling, "admit": self.admit,
                                     "generation_batches": self.generation_batches,
-                                    **self.scheduler_settings()}
+                                    "rescore_chunk": self.rescore_chunk, **self.scheduler_settings()}
         served = self.served
         if served is None:
             return RolloutScheduler.sampled(objective, reward, **settings)

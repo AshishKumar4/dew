@@ -457,7 +457,8 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         old_values = jnp.where(real, jnp.asarray(batch[OLD_VALUES_KEY], values.dtype), 0)
         terms = clipped_value_loss_terms(values, returns, old_values, self.value_clip)
         critic = Ratio(jnp.sum(jnp.where(mask != 0, terms, 0) * mask), jnp.sum(mask))
-        metrics = {**aux.metrics, "critic/loss": critic}
+        # The actor's statistics as it states them (`Aux.pooled`), so a split step pools them as its own.
+        metrics = {**aux.metrics, **aux.pooled, "critic/loss": critic}
         qk = None if aux.qk_stats is None else {"policy": aux.qk_stats}
         if critic_qk is not None:
             qk = {**(qk or {}), "critic": critic_qk}
@@ -573,6 +574,13 @@ class PPORollout:
     @property
     def shown(self) -> Mapping[str, Shown]:
         return self.rollout.shown
+
+    @property
+    def splits_rows(self) -> bool:
+        """As its scheduler packs its rows (`RolloutScheduler.splits_rows`, `dew.training.rollout.RowSplit`):
+        the critic's values and targets it adds are one entry a packed row's position, its advantages
+        whitened over the whole batch before any step reads them."""
+        return self.rollout.splits_rows
 
     def branch(self, name: str) -> contextlib.AbstractContextManager[None]:
         """The cooldown branch `name`'s calls (`dew.training.rollout`), as its scheduler draws them

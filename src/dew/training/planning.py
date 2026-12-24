@@ -33,7 +33,7 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
+from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
@@ -102,21 +102,17 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout, rollout: Rollout | None,
-               mesh: MeshSpec | Mesh) -> str | None:
+def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
+               rollout: Rollout | None) -> str | None:
     """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`): a
     custom `step`, a layout that keeps the variables on the host where the run states no split (no plan splits
-    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` that
-    does not state its batches split by row (`dew.training.rollout.RowSplit`) or an Explicit mesh axis that
-    splits the devices (`typed_axes`; a singleton types no row). Refuses the arguments no Trainer takes
-    together."""
-    # Split under an Explicit axis, a step met a cotangent the split typed float32[16@data,16,16] against its
-    # forward's float32[16,16,16].
+    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), or a `rollout`
+    that does not state its batches split by row (`dew.training.rollout.RowSplit`). Refuses the arguments no
+    Trainer takes together."""
     whole = ("a custom step owns its execution" if step is not None else
              "the layout keeps the variables on the host" if "variables" in layout.host and split is None else
              "the rollout states no batch a step may split by row (RowSplit)"
-             if rollout is not None and not rows_split(rollout) else
-             "an Explicit mesh axis types the step's rows" if typed_axes(mesh) else None)
+             if rollout is not None and not rows_split(rollout) else None)
     if split is not None and whole is not None and split > 1:
         raise ValueError(f"split reads each step's batch in that many microbatches, only 1 where {whole}; "
                          f"got {split}")
@@ -127,15 +123,6 @@ def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: La
         )
     return whole
 
-
-def typed_axes(mesh: MeshSpec | Mesh) -> tuple[str, ...]:
-    """`mesh`'s Explicit axes (`explicit_axes`) that split its devices, those an array's type splits: a built
-    mesh's of more than one device; a spec's that state more, or its data axis, whose devices its build
-    counts (`MeshSpec.build`), which a trainer's construction reads no backend for. One of one device
-    splits nothing."""
-    if isinstance(mesh, MeshSpec):
-        return tuple(axis for axis in explicit_axes(mesh) if getattr(mesh, axis, 2) > 1)
-    return tuple(axis for axis in explicit_axes(mesh) if mesh.shape[axis] > 1)
 
 
 def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, microbatches: int,
