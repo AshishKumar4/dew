@@ -1076,9 +1076,19 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 """The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
 
+RIME_FORMS = Requirement(
+    'forms', lambda case: fast_rounding(case.dtype),
+    "the run's accurate forms, which keep a call's states and scores whole and an fp32 call's products "
+    "whole: Rime's chunked launches round them at the upstream's points (each product's operands in the "
+    "tokens' dtype, an fp32 call's TF32), the fast forms' numbers; the ports' whole forms and the portable "
+    "math compute the accurate ones", row=INHERENT, kind='handoff')
+"""What Rime's chunked launches need of a run (`fast_rounding`): its fast forms, whose numbers they compute;
+a run's accurate forms hand the call on, never rounded past its declaration."""
+
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
+    RIME_FORMS,
     Requirement('form', lambda case: (case.delta and case.readout and not (case.apart or case.turns)
                                       and case.erase in ('tied', 'read', 'untied')
                                       and (not case.forked or case.slots is not None)),
@@ -1091,8 +1101,8 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "the tokens' dtype", row=INHERENT, kind='handoff'),
 )
 """What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
-precision, the form its launches compute and an output in the tokens' dtype; Rime's own planner admits the
-rest at the call's operands (`_rime_delta_plan`)."""
+precision under its fast forms, the form its launches compute and an output in the tokens' dtype; Rime's own
+planner admits the rest at the call's operands (`_rime_delta_plan`)."""
 
 
 def _rime_delta_plan(case: PortCase, sm: str) -> bool:
