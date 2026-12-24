@@ -3,6 +3,7 @@ record keys the file's row in the test cache (tools/armada/ci.py's `cache_key`):
 read, imported and started, for the process's whole life, and its children's."""
 
 import json
+import time
 
 import pytest
 import wheels
