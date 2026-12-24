@@ -92,7 +92,7 @@ import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -161,7 +161,7 @@ from dew.inference.serving_rows import (
     group_spans,
     piece_end,
 )
-from dew.inference.serving_sizes import StepSizes, reads_to_reach
+from dew.inference.serving_sizes import Step, StepSizes, reads_to_reach
 from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs
 from dew.interop.drawn import held_tables
 from dew.layout import laid_coordinates, token_positions, token_validity
@@ -187,6 +187,18 @@ Prompt = str | Sequence[int] | ArrayLike | ModelInputs
 
 
 _log = logging.getLogger(__name__)
+
+
+class _InFlight(NamedTuple):
+    """A step's call whose draws no step has read yet: its device checks, its draws, each row it `ran` by its
+    place in them, with the seat it ran in, as a row may move or be seated again before they are read, the
+    `step` it is and when it was `launched`."""
+
+    error: checkify.Error
+    told: Told
+    ran: list[tuple[int, Row, int]]
+    step: Step
+    launched: float
 
 
 class Server:
@@ -273,9 +285,8 @@ class Server:
         """The requests a last step with nothing to run left its prefix store at work for (`awaiting`)."""
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
         self._rows: dict[int, Row] = {}
-        self._pending: tuple[checkify.Error, Told, list[tuple[int, Row, int]]] | None = None
-        """The call in flight: its device checks, its draws, and each row it ran by its place in them, with
-        the seat it ran in, as a row may move or be seated again before they are read (`_settle`)."""
+        self._pending: _InFlight | None = None
+        """The call in flight, whose draws the next step reads (`_settle`)."""
         self.rows = rows
         self.grammar = grammar
         self.prefix_hits = 0
@@ -338,13 +349,14 @@ class Server:
         return self.programs.progress
 
     def prepare(self, prompts: Iterable[int | Prompt] = ()) -> None:
-        """Compile now what serving would compile as it met it: the decoding step at every reach its rows'
-        slots take (`Dense.reach`) and every width its blocks do (`Dense.width`), the admitting step for
-        `prompts`, each a count of tokens or a prompt as `submit` takes it, at every number of them it seats
-        a step (`_sized`), each over every row, and both over every size the server's pool grows to
-        (`PagedKV.pages`), with the moves between them. The step over fewer rows compiles behind the ones
-        that come to it (`Paged.rows`), and here for a repeatable server, whose steps wait for it. A served
-        step of those then waits on no compile, however far its rows draw. What a step compiles for is a
+        """Compile now what serving would wait on as it met it: the decoding step, and the admitting step for
+        `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
+        seats, both over every size the server's pool grows to (`PagedKV.pages`), with the moves between them.
+        They read every slot of every row and feed each the plan's whole block, so a served step waits on no
+        compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
+        fewer rows or seats another number compiles behind them once they have spent as long in its place as
+        its compile takes (`serving_sizes.Padding`). A repeatable server, whose steps run what their batch
+        alone takes, waits for each: it compiles every one here. What a step compiles for is a
         prompt's length and whether it carries image or block groups: name one of each that matters, a
         program each. A request with a count of passes of its own still compiles at its first step.
         Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
@@ -366,14 +378,22 @@ class Server:
                     sizes.setdefault(size, set()).update(held)
             return sizes
 
-        # What the room is judged by compiles at once, before each is judged in turn.
-        self.programs.judged(admitted(fitted=False))
+        # What the room is judged by compiles at once, before each is judged in turn: one prompt's steps, and
+        # two's where every number compiles.
+        judges = 2 if self.sizes.repeatable else 1
+        self.programs.judged(size for size in admitted(fitted=False) if size.rows <= judges)
         sizes = admitted(fitted=True)
-        # As many rows as a step has room for, worked up to from one as a step does.
         fitting: list[AdmittedSize] = []
         for _, more in itertools.groupby(sorted(sizes, key=lambda size: (size[1:], size.rows)),
                                          key=lambda size: size[1:]):
             fits: list[AdmittedSize] = []
+            if not self.sizes.repeatable:
+                # One prompt, and the most the devices have room for together.
+                one, *_ = every = list(more)
+                if (most := self.programs.fitting(every[::-1])[0]) is not None:
+                    fitting += dict.fromkeys((one, most))
+                continue
+            # As many rows as a step has room for, worked up to from one as a step does.
             for size in more:
                 if self.programs.fitting([size, *reversed(fits)])[0] != size:
                     break
@@ -1131,6 +1151,7 @@ class Server:
             self._anew()
         waiting_step: AdmittedSize | None = None
         while True:
+            timed = self.programs.padding.last
             (pending, _), said = self.programs.agreed("serving step", self._seated, lambda held: held[1])
             retired = sorted({slot for held in said for slot in held["retired"]})
             if retired:
@@ -1224,18 +1245,20 @@ class Server:
                 call, self.variables, self._resident, self._carried)
             # On its way home as it is made, so the step that reads it waits for no copy.
             told.words.copy_to_host_async()
+            made = _InFlight(error, told, ran, self.programs.step_of(call), time.perf_counter())
             self._capture(captures)
             self._captures = []
-        self.programs.extent = max(held["reach"] for held in said)
+        if timed is not None:
+            self.programs.padding.timed(timed[0], max(held["took"] for held in said))
         if ahead := max(held["ahead"] for held in said):
             self.programs.compile_ahead(ahead, self._sizes_said(said))
-        self.programs.call_ahead(said, call.size, waiting_step)
+        self.programs.call_ahead(said, call, waiting_step)
         self.steps += self.sizes.iterations(call.size)
         self._settle(landing=False)
         # The call just made draws nothing at a withdrawn row's slot (`_stopped`), and the one before it has
         # been read: the slot is free for the next seating.
         self._retiring.clear()
-        self._pending = error, told, ran
+        self._pending = made
 
     def _finished_said(self) -> JSON:
         """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
@@ -1443,6 +1466,7 @@ class Server:
                                      for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
                          "refuses": self.programs.refuses(),
+                         "took": 0.0 if (last := self.programs.padding.last) is None else last[1],
                          "calls_behind": self.programs.compiles_behind, "moves": moves,
                          "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
 
@@ -1671,7 +1695,7 @@ class Server:
         block, opening = self.sizes.block, self.sizes.opening
         if opening is None:
             return block
-        unread = self.decode_steps + (0 if self._pending is None else self._pending[1].iterations) - 1
+        unread = self.decode_steps + (0 if self._pending is None else self._pending.told.iterations) - 1
         depths = [opening if row.acceptance is None else row.acceptance for row in self._rows.values()]
         return min(block, max((int(depth[2]) for depth in depths), default=1) + unread)
 
@@ -1709,9 +1733,11 @@ class Server:
         prefilling = [(row, self._pieces(row, start=row.prefilled)) for row in self._rows.values()
                       if row.prefilled < len(row.prompt)]
         waiting = list(self._waiting.queue)[:self.slots]
-        return [tuple(size) for size in self.sizes.admitted(
-            [*prefilling, *((row, each) for row in waiting for each in pieces(row))],
-            len(prefilling) + len(waiting))]
+        sizes = self.sizes.admitted([*prefilling, *((row, each) for row in waiting for each in pieces(row))],
+                                    len(prefilling) + len(waiting))
+        # One prompt and as many as wait, which take every number between, as `prepare` compiles them.
+        numbers = {size.rows for size in sizes}
+        return [tuple(size) for size in sizes if size.rows in (min(numbers), max(numbers))]
 
     @staticmethod
     def _sizes_said(said: Sequence[Mapping]) -> list[AdmittedSize]:
@@ -1873,16 +1899,16 @@ class Server:
         over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
-        error, told, ran = self._pending
+        error, told, ran, step, launched = self._pending
         failed, draws = told.read(held_here(told.words))
-        self._pending = None
+        self._pending, now = None, time.perf_counter()
+        self.programs.padding.ran(step, launched, now)
         if failed:
             try:
                 jax.tree.map(held_here, error).throw()
             except BaseException as failure:
                 self.fail(failure)
                 raise
-        now = time.perf_counter()
         drew: dict[int, Row] = {}
         if draws is None:
             return

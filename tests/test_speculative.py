@@ -589,9 +589,10 @@ def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_
 @pytest.mark.parametrize("top", [None, 5])
 def test_a_block_runs_its_chain_once_a_distribution_and_drafts_among_its_few_tokens(top):
     """A speculative block runs its chain once for each distribution it reads: the scores each candidate and
-    its last token are judged by, and those it drafted by, none again for the token a rejection draws (row
-    19437). It draws noise as wide as the vocabulary for the target's first token and the one that ends the
-    block, and for each candidate its draft proposes under a top-k over the `k` alone."""
+    its last token are judged by, and in the loop that drafts them those each was drafted by, none again for
+    the token a rejection draws (row 19437). It draws noise as wide as the vocabulary for the target's first
+    token and the one that ends the block, and for each candidate its draft proposes under a top-k over the
+    `k` alone."""
     runs, block = [], 4
 
     @struct.dataclass
@@ -611,11 +612,30 @@ def test_a_block_runs_its_chain_once_a_distribution_and_drafts_among_its_few_tok
             if equation.primitive.name == "random_bits"
             for out in equation.outvars if isinstance(out.aval, ShapedArray)]
     widths = collections.Counter(shape[-1] for shape in drew if shape)
-    drafts = block - 1
+    # The drafts' one loop body beside the verify's slots.
     if top is None:
-        assert len(runs) == (block + 1) + drafts and widths[model.vocab_size] == drafts + 2, (runs, widths)
+        assert len(runs) == (block + 1) + 1 and widths[model.vocab_size] == 1 + 2, (runs, widths)
     else:
-        assert (widths[model.vocab_size], widths[top]) == (2, drafts), widths
+        assert (widths[model.vocab_size], widths[top]) == (2, 1), widths
+
+
+@pytest.mark.parametrize("model, plan", [
+    (lambda: predictor(), {}), (lambda: predictor(num_nextn_predict_layers=2), {}),
+    (lambda: looping(), {"draft_passes": 1})], ids=["a depth", "two depths", "a loop's first pass"])
+def test_a_blocks_program_holds_a_draft_step_once_however_many_tokens_it_drafts(model, plan):
+    """A block that drafts six tokens holds as many matrix products as one that drafts four: each prediction
+    depth's block, or the loop's first passes, one body its drafts share (row 19928: unrolled, a program held
+    one for every token a block drafts, more than a scanned stack's own layers)."""
+    decoder, prompt = model(), jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = initialized(decoder, prompt)
+
+    def products(block: int) -> int:
+        policy = Sampling(temperature=0, strategy=Speculative(block=block, **plan))
+        traced = jax.make_jaxpr(checkify.checkify(one_block(decoder, params, policy),
+                                                  errors=checkify.user_checks))(prompt)
+        return sum(each.primitive.name == "dot_general" for each in programs.equations(traced.jaxpr))
+
+    assert products(7) == products(5)
 
 
 @pytest.mark.parametrize("counts, state, folds", [

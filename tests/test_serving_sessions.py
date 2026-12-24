@@ -173,8 +173,9 @@ def test_pages_go_to_the_host_a_call_at_a_time_and_a_hit_on_the_device_copies_no
 def test_a_sleeping_sessions_pages_leave_the_device_first_and_a_closed_ones_leave_no_copy():
     """Two requests' pages in a pool of eight. The session of the first put to sleep, its three pages go to
     the host two a step, no page reclaimed yet; the next request takes them with no copy and leaves the
-    second's, and the session's next request reads its own back. Closed instead, they are taken as
-    they are, copied nowhere."""
+    second's, and the session's next request reads its own back. Seated before any of them went, the next
+    request takes them all the same, ahead of a page idle for longer. Closed instead, they are taken as they
+    are, copied nowhere."""
     pages = Pages(8, 4, prefix_cache=True, host=8, batch=2)
     seated(pages, 0, NAME)
     seated(pages, 1)
@@ -182,6 +183,16 @@ def test_a_sleeping_sessions_pages_leave_the_device_first_and_a_closed_ones_leav
     assert [len(pages.drained().spills) for _ in range(3)] == [2, 1, 0]
     assert seated(pages, 2) == (0, Transfers())
     assert seated(pages, 1) == (8, Transfers())
+    shared, back = seated(pages, 0, NAME)
+    assert shared == 8 and back.uploads
+
+    pages = Pages(8, 4, prefix_cache=True, host=8, batch=2)
+    seated(pages, 1)
+    seated(pages, 0, NAME)
+    pages.asleep(NAME)
+    seated(pages, 2)
+    shared, back = seated(pages, 1)
+    assert shared == 8 and not back.uploads
     shared, back = seated(pages, 0, NAME)
     assert shared == 8 and back.uploads
 
