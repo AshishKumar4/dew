@@ -2483,9 +2483,9 @@ def quote_launches(
 
 def price_launches(
     found: Sequence[tuple[jax_core.JaxprEqn, Launched]], target: targets.GpuTarget,
-    family: str | None, *, planned: Callable[[jax_core.JaxprEqn], int] | None = None,
+    family: str, *, planned: Callable[[jax_core.JaxprEqn], int] | None = None,
 ) -> float:
-    """Price emitted launches via `facts.price_emitted`, quoting only active calibration cells."""
+    """What the emitted launches in `found` of `family` are quoted at (`facts.price_emitted`)."""
     emitted = tuple(emitted_launch(k, c, target, planned=planned)[0] for k, c in found)
     return price_emitted(emitted, target, family)
 

@@ -250,20 +250,6 @@ def extract_quote_features(
     return tuple(features)
 
 
-def calibration_active(
-    target: TargetLike | str,
-    family: str,
-    *,
-    calibrator: ResidualCalibrator | None = None,
-) -> bool:
-    """Whether Layer 2 GBDT residual calibration is active for `(target, family)`."""
-    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    if sku is None:
-        return False
-    cal = default_calibrator() if calibrator is None else calibrator
-    return bool(cal.gbdt_active_for(sku=sku, family=family))
-
-
 def silicon_profile(
     target: TargetLike | str,
     *,
@@ -423,30 +409,23 @@ def calibrated_seconds(
     launches: Sequence[LaunchFeatureDict],
     physics_seconds: float,
     *,
-    calibrator: ResidualCalibrator | None = None,
-    sm_clock_mhz: float | None = None,
     profile: NodeSiliconProfile | None = None,
 ) -> float:
-    """Calibrated expected runtime in seconds when Layer 2 GBDT is active for `(sku, family)` or a live
-    `NodeSiliconProfile` adjusts the estimate; returns `physics_seconds` unchanged otherwise."""
-    if physics_seconds <= 0 or not launches:
+    """What `launches` of `family` on `target` are quoted at: Rime's quote (`rime_facts::quote::quote`, the
+    calibration Rime ships, never under the launches' physics bound) of their analytic `physics_seconds`, on a
+    node `profile` measured, when given. Every native launch's price is this one: which SKUs and families
+    the calibration quotes, and how, is Rime's rule (a SKU without pinned facts is quoted at its analytic
+    price), the SKU the catalog names the target's device; a device it names none of is quoted at its analytic
+    price."""
+    sku = sku_for_device(_device_kind_of(target))
+    if physics_seconds <= 0 or not launches or sku is None:
         return physics_seconds
-    gbdt_active = calibration_active(target, family, calibrator=calibrator)
-    if not gbdt_active and profile is None:
-        return physics_seconds
-    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    cal = default_calibrator() if calibrator is None else calibrator
-    features = extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
-    if gbdt_active and features is not None:
-        assert sku is not None
-        est = cal.predict(physics_seconds, sku=sku, family=family, features=features)
-    elif profile is not None:
-        est = ResidualEstimate.from_lognormal(physics_seconds, math.log(physics_seconds), 0.0)
-    else:
-        return physics_seconds
-    if profile is not None:
-        est = profile.adjust_estimate(est, features=features, launch_count=len(launches))
-    return est.mu_seconds
+    seconds = _rime.facts_quote(sku, family, launches, physics_seconds)
+    if profile is None:
+        return seconds
+    estimate = ResidualEstimate.from_lognormal(seconds, math.log(seconds), 0.0)
+    features = extract_quote_features(target, launches, physics_seconds)
+    return profile.adjust_estimate(estimate, features=features, launch_count=len(launches)).mu_seconds
 
 
 class EmittedLaunch(NamedTuple):
@@ -485,8 +464,6 @@ class NativeQuote(NamedTuple):
         profile: NodeSiliconProfile | None = None,
     ) -> float:
         """Calibrated whole-product seconds on `target` for `family`."""
-        if profile is None:
-            return calibrated_seconds(target, family, self.launches, self.seconds)
         return calibrated_seconds(target, family, self.launches, self.seconds, profile=profile)
 
 
@@ -515,15 +492,9 @@ def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> Nati
     return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
 
 
-def price_emitted(launches: Sequence[EmittedLaunch], target: TargetLike, family: str | None) -> float:
-    """Price `launches` on `target` through one analytical/residual path, constructing residual feature
-    quotes only when `(target, family)` has an active Layer 2 model (row 18948)."""
-    if family is not None and calibration_active(target, family):
-        return quote_emitted(launches, target).calibrated(target, family)
-    return sum(
-        launch_seconds(emitted.work, emitted.programs, target, warps=emitted.warps, resident=emitted.resident)
-        for emitted in launches
-    )
+def price_emitted(launches: Sequence[EmittedLaunch], target: TargetLike, family: str) -> float:
+    """What `launches` of `family` on `target` are quoted at: their `quote_emitted`, calibrated."""
+    return quote_emitted(launches, target).calibrated(target, family)
 
 
 @functools.cache
