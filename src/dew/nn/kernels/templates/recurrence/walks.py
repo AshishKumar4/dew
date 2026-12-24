@@ -1,5 +1,5 @@
-"""A channel walk on Mosaic GPU, the recurrences whose state is a few values a channel (the diagonal scan,
-`diagonal`; RWKV4's WKV, `wkv4`): a program takes a row, a span of its tokens and a block of channels, each
+"""A channel walk on Mosaic GPU, the recurrences whose state is a few values a channel (RWKV4's WKV, `wkv4`;
+the diagonal scan walks on Rime's channel walk, `dew.nn.kernels.diagonal`): a program takes a row, a span of its tokens and a block of channels, each
 thread its channels walking the span's tokens in order, the short conv's layout (`conv`): each token's
 channels read in whole lines, no exchange between threads. A call over several spans summarises each,
 XLA's associative scan joins the summaries for each span's entering state, and a launch walks each span
@@ -215,24 +215,6 @@ def fresh(shape: Walk, starts):
     return padded.reshape(shape.rows, shape.spans, shape.span).any(axis=-1)[..., None]
 
 
-RAISES = (64, 32, 16, 8, 4, 2, 1)
-"""The powers of two a product's mantissa is raised by in turn where it falls below `2^(1 - power)`
-(`normalised`), which bring any normal mantissa back to `[1, 2)`."""
-
-
-def normalised(mantissa, exponent):
-    """A product's mantissa raised back to `[1, 2)` by `RAISES`' powers of two, its exponent (fp32, whole)
-    lowered with each, every step exact: a factor at most one that is normal alone then multiplies a mantissa
-    of at least one, and the product stays normal (a mantissa raised only to `[1/2, 1]` times a decay of
-    e^-87.25 fell below float32's least normal, ReviewRecurrenceBatch). Zero stays zero, its exponent lowered,
-    which `extended` reads as zero."""
-    for power in RAISES:
-        low = mantissa < 2.0 ** (1 - power)
-        mantissa = jnp.where(low, mantissa * 2.0 ** power, mantissa)
-        exponent = jnp.where(low, exponent - float(power), exponent)
-    return mantissa, exponent
-
-
 LARGE = 2.0 ** 64
 """The magnitude past which a running sum is lowered by 2^64 (`summed_on`)."""
 
@@ -320,17 +302,6 @@ def multiplied(first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
 def added(first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
     """Two scaled values' sum (`scaled.add`), held (`held`)."""
     return held(scaled.add(first, second))
-
-
-def chosen(condition, first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
-    """`first` where `condition`, else `second` (`scaled.where`), held."""
-    return held(scaled.where(condition, first, second))
-
-
-def zero_decay(decay: scaled.Scaled):
-    """Whether a span's decay is numerically zero (a gate of -inf): not a cut, which a flag carries (an
-    infinite value entering it is NaN, as the walk's `0 inf`)."""
-    return decay.significand == 0
 
 
 def valued(value: scaled.Scaled):

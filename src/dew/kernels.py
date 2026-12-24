@@ -44,7 +44,7 @@ class Kernels:
     decode: Literal['cudnn', 'reference', 'template', 'xla'] | None = None
     delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
-    diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None
+    diagonal_scan: Literal['rime', 'xla'] | None = None
     gate_up: Literal['apart', 'joined'] | None = None
     gated_delta_rule: Literal['fla', 'mosaic_gpu', 'tpu', 'xla'] | None = None
     gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
