@@ -738,3 +738,36 @@ def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, preci
     assert (declared.refusal is None) is (refused is None)
 
 
+def test_a_matrix_a_mosaic_product_reads_ahead_is_refused_where_its_program_writes_over_it():
+    """`compiling.settled_reads`: Hopper's Mosaic grouped product reads a settled matrix (`bodies.settled`, an
+    engine's weights) ahead of its wait. Compiled for a compile-only H100, the matrix an entry parameter its
+    program never writes, or a loop's state carried unchanged, takes it; donated and written over by an
+    output, refused (`SettledWritten`)."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates import bodies, compiling
+
+    launch = grouped_matmul.MosaicGmm()
+    shapes = (((1, 2048), jnp.bfloat16), ((1, 2048, 2048), jnp.bfloat16), ((1,), jnp.int32))
+    options = {"out_dtype": "bfloat16", "trans_rhs": False, "interpret": False, "dense": True}
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        bound = launch.bind(*(jax.ShapeDtypeStruct(*each) for each in shapes), **options)
+        target = generation.gpu_target()
+        plain = dataclasses.replace(launch.derived(bound, target), swapped=False, splits=1)
+        assert launch.legal(bound, plain, target)
+
+    def stated(x, matrix, sizes):
+        with bodies.settled(matrix):
+            return launch.replace(config=plain)(x, matrix, sizes, **options)
+
+    on_gpu = jax.sharding.NamedSharding(Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",)),
+                                        jax.sharding.PartitionSpec())
+    placed = [jax.ShapeDtypeStruct(*each, sharding=on_gpu) for each in shapes]
+    looped = jax.jit(lambda x, matrix, sizes: jax.lax.fori_loop(
+        0, sizes[0], lambda _, rows: stated(rows, matrix, sizes), x))
+    donated = jax.jit(lambda x, matrix, sizes: (stated(x, matrix, sizes), matrix * 2), donate_argnums=1)
+    with generation.assumed("sm90"):
+        compiling.settled_reads(jax.jit(stated).trace(*placed).lower().compile())
+        compiling.settled_reads(looped.trace(*placed).lower().compile())
+        with pytest.raises(compiling.SettledWritten):
+            compiling.settled_reads(donated.trace(*placed).lower().compile())
