@@ -1489,7 +1489,7 @@ def lowering_capability() -> tuple[int, int] | None:
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
     GPU, or interpreted, and on Rime's PJRT plugin (`RIME_PLATFORMS`), which runs none of XLA's kernel
     languages (Triton, Mosaic GPU, cuDNN): Rime's kernels' is `rime_capability`."""
-    found = _lowering_generation()
+    found = lowering_generation()
     return None if found is None else capability(found)
 
 
@@ -1508,13 +1508,14 @@ def rime_capability() -> tuple[int, int] | None:
 def lowering_architecture() -> Architecture | None:
     """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
     lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
-    found = _lowering_generation()
+    found = lowering_generation()
     return None if found is None else architecture(found)
 
 
-def _lowering_generation() -> str | None:
-    """The assumed or placed GPU target, before any conversion to a CUDA capability.
-    A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
+def lowering_generation() -> str | None:
+    """The generation of the GPU a call's kernels lower for: the assumed one's, or the placed device's
+    (`placed_device`, concrete or a compile-only mesh's), before any conversion to a CUDA capability
+    (`lowering_capability`). A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
     if (found := assumption()) is not None:
         return None if found.interpreted else found.generation
     device = placed_device()
@@ -1552,7 +1553,7 @@ def triton_runs() -> bool:
     Its CUDA compiler requires sm80. A schedule using CUDA instructions or CUDA resource
     assumptions checks `cuda_at_least` instead; a ROCm lowering needs its own PJRT to execute.
     """
-    name = _lowering_generation()
+    name = lowering_generation()
     if name == 'rocm':
         from jax.experimental.pallas import triton
 

@@ -106,6 +106,8 @@ from .visibility import window_sides
 if TYPE_CHECKING:
     from dew._rime import composites
 
+    from .activations import Gated
+
     from .rope import RimePrologued
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
@@ -487,6 +489,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     from dew._rime import composites
 
     from . import attention_rime
+    from .activations import Gated
     from .kernels.templates.hooks import output_hooked_rows, prologued
     from .rope import rime_prologues
 
@@ -540,10 +543,16 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and _values_kept(launched, value.shape[-1])
             fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
                      "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
+        # Rime's launch gates its output (`_rime_gate`); any other declared entrywise hook its output takes
+        # past it, once, as the decode's and the quantized launch's do.
+        launched_gate = (_rime_gate(gate.fn, gate.sides) if gate is not None and isinstance(gate.fn, Gated)
+                         else None)
         out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                        dropout=dropping, sinks=sinks, softcap=softcap,
-                                       value_dim=value.shape[-1] if keyed else None,
-                                       gate=None if gate is None else _rime_gate(gate), **fused)
+                                       value_dim=value.shape[-1] if keyed else None, gate=launched_gate,
+                                       **fused)
+        if gate is not None and launched_gate is None:
+            out = output_hooked_rows(out, gate.fn, gate.sides)
         return out.astype(value.dtype)
     # Rime's launches have no partitioning rule, so each shard runs them on its own rows and heads. A
     # dropping call's draw takes each shard's global rows and heads from the query's own split
@@ -624,17 +633,13 @@ def _values_kept(launched: "RimePrologued", width: int) -> bool:
     return launched.key_rope[1] == "trailing" and spared >= width
 
 
-def _rime_gate(hook: Hook) -> "composites.Gate":
-    """An output hook as Rime's launch takes it: its epilogue's gate (`activations.Gated`, over its one side's
-    values); another hook raises, as Rime's launch gates by no other function."""
+def _rime_gate(gated: "Gated", sides: tuple[Side, ...]) -> "composites.Gate":
+    """An output gate (`activations.Gated`, over its one side's values) as Rime's launch takes it, in its
+    epilogue."""
     from dew._rime import composites
 
-    from .activations import Gated
-
-    if not isinstance(hook.fn, Gated):
-        raise ValueError(f"Rime's attention takes an output gate (`activations.Gated`), not {hook.fn!r}")
-    (side,) = hook.sides
-    return composites.Gate(side.value, hook.fn.activation)
+    (side,) = sides
+    return composites.Gate(side.value, gated.activation)
 
 
 def _sided(hook: Hook, site: str, sides: dict) -> Hook:
@@ -2037,7 +2042,6 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         # jax.nn's xla attention rounds float64 softmax to fp32 and names BF16_BF16_F32 on pre-sm80 GPUs.
         narrows=(query.dtype == jnp.float64 or (
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
-        folds=folds(query, key, bias, mask, causal, sliding_window),
         splash_mask=False, shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
         quantized=quantized_rule(sinks is not None, dropout), filled=filled,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
@@ -2181,5 +2185,5 @@ def _masked_kernel(implementation: AttentionImpl, named: str | None, query, key,
         attention_case(query, key, dtype=dtype, precision=precision,
                        force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
                        sinks=True if sinks else None, wide_logits=wide_logits, named=implementation),
-        folds=False, **form)
+        **form)
     return attention_implementation(selected(ATTENTION, case, named, preference=preference).name)

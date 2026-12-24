@@ -115,8 +115,10 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
              for probe in plan["probes"]]
     place = tuple(json.dumps(jump["rung"].get(name)) for name in fields)
     assert jump["split"] > 1 and (jump["split"], True, place) in asked, (jump, asked)
+    # The pricing read the place short at a finer split (one row a microbatch, where the start was measured
+    # short), and the walk asked it at none of those.
     short = [split for split, _, rung in asked if rung == place and split in jump["short_at"]]
-    assert not short, (jump, asked)
+    assert jump["short_at"] and not short, (jump, asked)
 
 
 def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
