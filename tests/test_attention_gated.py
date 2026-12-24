@@ -117,6 +117,10 @@ def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic
         timing = dataclasses.replace(_timed(1.0), metadata={"program": program})
         _held_picks(monkeypatch, tmp_path, keyed, {target.device_kind: tuning.Timings({wide: timing})})
         assert tuning._pick(op, keyed).fastest_config == wide
+    # A plan reads the pick before its launch's map, under a mesh whose axis is automatic.
+    split = jax.sharding.AbstractMesh((2,), ("tensor",), axis_types=(jax.sharding.AxisType.Auto,))
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(split, target)):
+        assert tuning._pick(op, keyed).fastest_config == wide
 
     rows, width = cfg.block_q, 256
     carried = [(rows, width, jnp.float32)]

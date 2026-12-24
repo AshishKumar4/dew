@@ -702,6 +702,34 @@ def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(c
         serving={"slots": 2, "capacity": 64, **serving}, budget=8, seeds=marked_seeds(request), hits=hits)
 
 
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("spec", [MeshSpec(tensor=2), MeshSpec(fsdp=2)], ids=["tensor", "fsdp"])
+def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_keys(spec):
+    """A server over FP8 pages on a two-device mesh types its rows' states as it starts
+    (`serving_kernel.admitted_types`), tracing a prefill whose attention asks the paged selector for an H100's
+    launch under the server's mesh, its axis automatic: the template takes the step, its split walks' merge
+    priced there with no mesh in context (`launches.priced_trace`), and the states are typed as on any
+    device. The merge's launch traced under the server's mesh was refused (`sharding.per_shard`), so no such
+    server started (row 19910)."""
+    from dew.inference.serving_kernel import admitted_types
+    from dew.nn.kernels import generation
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_layers=1, num_heads=4, num_kv_heads=2,
+                              head_dim=64, mlp_features=128, max_seq_len=4096, dtype="bfloat16")
+    bound = placed(TextGeneration(model, initialized(model), sampling=GREEDY), spec.build(jax.devices()[:2]))
+    server = Server.from_task(bound, slots=2, capacity=4096, cache=PagedKV(
+        layout=KVCache(page_size=64, quantized="float8_e4m3fn")))
+    programs = server.programs
+    # Inside the server's context, which holds the devices its programs were made for.
+    with programs.context(), generation.assumed("sm90"), generation.routes() as routes:
+        types = admitted_types(server.model, server.variables, server.pad_id,
+                               programs.blank(programs.sizes.share, 1, ()), programs.rows.placement,
+                               server.progress)
+    assert types == programs.types
+    assert {route.kernel for route in routes
+            if route.choice is generation.Choice.PAGED_DECODE} == {"template"}, routes
+
 @pytest.mark.mesh(devices=4)
 def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():
     """Weights placed on a mesh of FSDP and tensor axes serve on it, the slots and the pool's pages split over

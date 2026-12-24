@@ -412,8 +412,10 @@ def _erased(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Mad
         if params.get("dimensions") is not None:
             return None
         target = tuple(size for size in out.shape if size != 1)
-        core = inner[0] if jnp.shape(inner[0]) == target else jax.lax.reshape(inner[0], target)
-        return [_unsqueezed(core, out.shape, squeezed)]
+        placed = _unit_erased_sharding(params, out.shape).get("sharding")
+        core = (inner[0] if jnp.shape(inner[0]) == target and _placed_as(inner[0], placed)
+                else jax.lax.reshape(inner[0], target, out_sharding=placed))
+        return [_unsqueezed(core, out.shape, squeezed, stated_placement(params))]
     elif any(jnp.shape(value) != () and jnp.shape(value) != out.shape for value in operands):
         if any(jnp.ndim(value) not in (0, len(out.shape)) for value in operands):
             return None
@@ -422,13 +424,57 @@ def _erased(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Mad
         inner = [_broadcast(value, out.shape, squeezed, laid) if jnp.ndim(value) else value
                  for value in operands]
     # Its erased value's type, its sharding's spec of that value's rank (an Explicit mesh's: the whole
-    # result's spec on it raised).
+    # result's spec on it raised), and its value laid back out on the placement its equation states.
+    stated = stated_placement(params)
+    params = _unit_erased_sharding(params, out.shape)
     core = jax.eval_shape(lambda *values: bound(equation, values, params)[0], *inner)
     inner_equation = equation.replace(params=params, outvars=[jcore.Var(out.update(shape=core.shape,
                                                                                   sharding=core.sharding))])
     core = _normal(inner_equation, inner, widened, laid, entrywise_of)[0]
-    return [_unsqueezed(core, out.shape, squeezed)]
+    return [_unsqueezed(core, out.shape, squeezed, stated)]
 
+
+_PLACEMENTS = ("out_sharding", "sharding")
+"""The parameters an equation states its result's sharding in: a product's and a reduction's
+`out_sharding`, a broadcast's and a reshape's `sharding`."""
+
+
+def stated_placement(params: dict) -> jax.sharding.NamedSharding | None:
+    """The sharding an equation's `params` state of its result (an Explicit mesh's, `_PLACEMENTS`), None where
+    they state none and JAX places it as its operands are."""
+    return next((placed for name in _PLACEMENTS
+                 if isinstance(placed := params.get(name), jax.sharding.NamedSharding)), None)
+
+
+def _respecified(placed: jax.sharding.NamedSharding | None, partitions: Sequence):
+    """`placed` with its spec's `partitions`, its reduced and unreduced axes kept (a product's partial sums
+    stay partial); None for None."""
+    return None if placed is None else placed.update(spec=placed.spec.update(partitions=tuple(partitions)))
+
+
+def _entries(placed: jax.sharding.NamedSharding, rank: int) -> tuple:
+    """`placed`'s spec's entry for each of `rank` axes, an axis it leaves out unsplit."""
+    partitions = placed.spec.partitions
+    return (*partitions, *(None,) * (rank - len(partitions)))
+
+
+def _placed_as(value, placed: jax.sharding.NamedSharding | None) -> bool:
+    """Whether `value` lies as `placed` states (every value where it states nothing)."""
+    return placed is None or jax.typeof(value).sharding == placed
+
+
+def _unit_erased_sharding(params: dict, shape: tuple[int, ...]) -> dict:
+    """`params` with the sharding its equation states of its result (`_PLACEMENTS`) spread over the axes of
+    `shape` of more than one element alone, as `_erased` computes it, its partial sums' axes kept: an axis of
+    one element is split along no mesh axis, and its spec's entry for it, kept, typed the erased value at the
+    whole result's rank, which JAX refuses (an FSDP step's gathered loop over two GPUs raised in its
+    recognition, row 19913)."""
+    erased = dict(params)
+    for name in _PLACEMENTS:
+        if isinstance(placed := params.get(name), jax.sharding.NamedSharding):
+            erased[name] = _respecified(placed, [entry for entry, size in zip(
+                _entries(placed, len(shape)), shape, strict=True) if size != 1])
+    return erased
 
 def _broadcast(value, shape: tuple[int, ...], squeezed: _Made, laid: _Made):
     """`value`, of the rank of `shape` and one element along each axis it does not share, broadcast to
@@ -444,7 +490,7 @@ def _broadcast(value, shape: tuple[int, ...], squeezed: _Made, laid: _Made):
     with _beside(value):
         made = jax.lax.broadcast_in_dim(source, target, dimensions)
     if made is not source and isinstance(made, jax_core.Tracer):
-        laid[made] = (source, (target, dimensions))
+        laid[made] = (source, (target, dimensions, None))
     return made
 
 
@@ -476,16 +522,21 @@ def _unit_round_trip(equation: jcore.JaxprEqn, operands: list, squeezed: _Made) 
     equation."""
     if not ordered_reshape(equation):
         return None
-    core = squeezed.get(operands[0])
-    return [core] if core is not None and jnp.shape(core) == aval(equation.outvars[0]).shape else None
+    core, out = squeezed.get(operands[0]), aval(equation.outvars[0])
+    return ([core] if core is not None and jnp.shape(core) == out.shape
+            and jax.typeof(core).sharding == out.sharding else None)
 
 
-def _unsqueezed(core, shape: tuple[int, ...], squeezed: _Made):
-    """`core` laid out to `shape`, its axes of one element restored, recorded as `core`'s (`squeezed`)."""
-    if jnp.shape(core) == tuple(shape):
+def _unsqueezed(core, shape: tuple[int, ...], squeezed: _Made,
+                placed: jax.sharding.NamedSharding | None = None):
+    """`core` laid out to `shape`, its axes of one element restored, on the placement `placed` states where it
+    states one (an equation's result's, `stated_placement`), recorded as `core`'s (`squeezed`)."""
+    shape = tuple(shape)
+    if jnp.shape(core) == shape and _placed_as(core, placed):
         return core
-    made = jax.lax.reshape(core, tuple(shape))
-    squeezed[made] = core
+    made = jax.lax.reshape(core, shape, out_sharding=placed)
+    if jnp.shape(core) != shape:
+        squeezed[made] = core
     return made
 
 
@@ -526,7 +577,8 @@ def _zero(value) -> bool:
 
 def _laid(equation: jcore.JaxprEqn, value, laid: _Made):
     """A broadcast's or a reshape's result, a reshape that only adds unit axes written as the broadcast it
-    is, recorded in `laid` by its source and layout (`_lifted`)."""
+    is, on the placement it states, recorded in `laid` by its source and layout, that placement among it
+    (`_lifted`)."""
     shape = aval(equation.outvars[0]).shape
     if equation.primitive is jax.lax.reshape_p:
         ordered = equation.params.get("dimensions") is None
@@ -535,14 +587,14 @@ def _laid(equation: jcore.JaxprEqn, value, laid: _Made):
             return bound(equation, [value])[0]
     else:
         dimensions = tuple(equation.params["broadcast_dimensions"])
-    out = aval(equation.outvars[0])
+    out, placed = aval(equation.outvars[0]), stated_placement(equation.params)
     if (isinstance(value, jax_core.Tracer) and jnp.shape(value) == shape
             and dimensions == tuple(range(len(shape))) and jnp.result_type(value) == out.dtype
             and jax.typeof(value).sharding == out.sharding):
         return value
-    made = jax.lax.broadcast_in_dim(value, shape, dimensions)
+    made = jax.lax.broadcast_in_dim(value, shape, dimensions, out_sharding=placed)
     if made is not value and isinstance(made, jax_core.Tracer):
-        laid[made] = (value, (shape, dimensions))
+        laid[made] = (value, (shape, dimensions, placed))
     return made
 
 
@@ -555,7 +607,7 @@ def _can_push_transpose(value, inv: tuple[int, ...], laid: _Made, entrywise_of: 
     if value in memo:
         return memo[value]
     if value in laid:
-        _, (_, dimensions) = laid[value]
+        _, (_, dimensions, _) = laid[value]
         moved = tuple(inv[axis] for axis in dimensions)
         ok = all(a < b for a, b in itertools.pairwise(moved))
     elif value in entrywise_of:
@@ -576,15 +628,19 @@ def _push_transpose(value, perm: tuple[int, ...], inv: tuple[int, ...],
     if value in memo:
         return memo[value]
     if value in laid:
-        source, (bcast_shape, dimensions) = laid[value]
+        source, (bcast_shape, dimensions, placed) = laid[value]
         new_shape = tuple(bcast_shape[axis] for axis in perm)
         moved = tuple(inv[axis] for axis in dimensions)
-        if jnp.shape(source) == new_shape and moved == tuple(range(len(new_shape))):
+        # Its stated placement's entries moved with their axes.
+        turned = None if placed is None else _respecified(
+            placed, [_entries(placed, len(perm))[axis] for axis in perm])
+        if (jnp.shape(source) == new_shape and moved == tuple(range(len(new_shape)))
+                and _placed_as(source, turned)):
             made = source
         else:
-            made = jax.lax.broadcast_in_dim(source, new_shape, moved)
+            made = jax.lax.broadcast_in_dim(source, new_shape, moved, out_sharding=turned)
             if made is not source and isinstance(made, jax_core.Tracer):
-                laid[made] = (source, (new_shape, moved))
+                laid[made] = (source, (new_shape, moved, turned))
         memo[value] = made
         return made
     inner_eqn, inner_ops = entrywise_of[value]
@@ -632,23 +688,24 @@ def _unit_axes(before: tuple[int, ...], after: tuple[int, ...]) -> tuple[int, ..
 
 def _lifted(equation: jcore.JaxprEqn, operands: list, widened: _Made, laid: _Made,
             entrywise_of: _Made):
-    """An elementwise equation whose every operand but scalars one layout made, from sources of one shape:
-    the equation over the sources, then the layout; None where its operands are laid otherwise."""
+    """An elementwise equation whose every operand but scalars one layout made (its placement among it), from
+    sources of one shape and one placement: the equation over the sources, then the layout; None where its
+    operands are laid otherwise."""
     layouts = {laid[value][1] for value in operands if value in laid}
     sources = [laid[value][0] if value in laid else value for value in operands]
     if len(layouts) != 1 or any(value not in laid and jnp.ndim(value) != 0 for value in operands):
         return None
-    if len({jnp.shape(source) for source, value in zip(sources, operands, strict=True)
-            if value in laid}) != 1:
+    if len({(jnp.shape(source), jax.typeof(source).sharding)
+            for source, value in zip(sources, operands, strict=True) if value in laid}) != 1:
         return None
-    (shape, dimensions), = layouts
+    (shape, dimensions, placed), = layouts
     source = jax.typeof(next(source for source, value in zip(sources, operands, strict=True)
                              if value in laid))
     inner = equation.replace(outvars=[jcore.Var(equation.outvars[0].aval.update(shape=source.shape,
                                                                                  sharding=source.sharding))])
     made = _normal(inner, sources, widened, laid, entrywise_of)[0]
-    spread = jax.lax.broadcast_in_dim(made, shape, dimensions)
-    laid[spread] = (made, (shape, dimensions))
+    spread = jax.lax.broadcast_in_dim(made, shape, dimensions, out_sharding=placed)
+    laid[spread] = (made, (shape, dimensions, placed))
     return spread
 
 

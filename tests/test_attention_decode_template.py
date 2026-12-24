@@ -105,7 +105,8 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted():
 def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_steps():
     """`attention_decode.priced_step`: bytes and span grow with keys, and seconds never fall (a step whose
     grid leaves the GPU idle splits more keys over more programs at a launch's latency); a paged pool walks
-    no fewer steps than a dense cache."""
+    no fewer steps than a dense cache; and a step on a mesh, whose axis is automatic, costs what it does off
+    one."""
     target = generation.gpu_target("sm90")
 
     def priced(keys, page_size=None):
@@ -117,6 +118,9 @@ def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_ste
     assert dense.kernels >= 1 and dense.device_bytes > 0
     assert longer.device_bytes > dense.device_bytes and longer.span >= dense.span and paged.span >= dense.span
     assert cost.seconds(longer, target) >= cost.seconds(dense, target) > 0
+    mesh = jax.sharding.AbstractMesh((2,), ("tensor",), axis_types=(jax.sharding.AxisType.Auto,))
+    with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+        assert priced(1024) == dense
 
 
 def _split_work(form: str, queries: int, keys: int, consumers: int, splits: int):

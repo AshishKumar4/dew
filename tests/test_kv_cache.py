@@ -319,6 +319,25 @@ def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mes
     assert not launches(traced.jaxpr, prune=conditional)
 
 
+
+@pytest.mark.parametrize("axis", ["fsdp", "tensor"])
+def test_a_paged_pools_kernel_is_chosen_on_a_mesh_as_off_it(axis):
+    """A paged step's selector (`KVStore.paged_route`) is asked before the step's map, under the caller's
+    mesh, its axis automatic. Over a long pool of FP8 pages the attention template splits an H100's keys,
+    pricing the walks and their merge with no mesh in context (`launches.priced_trace`), and takes the step
+    there as it does with no mesh (row 19910)."""
+    from dew.nn.kernels.selection import decided
+    from dew.nn.kv_cache import PAGED, PagedCase
+
+    case = PagedCase(heads=8, kv_heads=2, head_dim=128, value_dim=128, dtype=jnp.bfloat16,
+                     pool=jnp.float8_e4m3fn, page_size=64, quantized="float8_e4m3fn", groups=1, head_shards=1,
+                     softcap=None, arithmetic=False, named="auto", rows=1, queries=1, keys=8192)
+    mesh = jax.sharding.AbstractMesh((2,), (axis,), axis_types=(jax.sharding.AxisType.Auto,))
+    with generation.assumed("sm90"):
+        with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")):
+            split = decided(PAGED, case)
+        assert split == decided(PAGED, case) and split.kernel == "template", split
+
 @COMPILES_ON_CPU
 def test_the_paged_kernel_over_block_scaled_codes_spills_nothing():
     """Dew's paged kernel over an MXFP8 pool (`KVCache(quantized="mxfp8")`, a scale of a power of two a
