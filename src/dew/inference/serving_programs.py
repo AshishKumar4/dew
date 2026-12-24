@@ -936,8 +936,10 @@ class Programs:
         wanted += [(size, needed)] if runs != needed else []
         wanted = [step for step in wanted
                   if step not in self._uncompiled and step[0] not in self.over.refused]
-        ran, chosen = self.step_of(call), next((step for step in wanted if step[0] == waiting), None)
-        if chosen is None or size is not None:
+        ran = self.step_of(call)
+        if waiting is not None and size is None and (waiting, self.sizes.whole) in wanted:
+            chosen = waiting, self.sizes.whole
+        else:
             chosen = self.padding.paid(ran, {step: self.sizes.spared(ran, step) for step in wanted})
         if chosen is None:
             return

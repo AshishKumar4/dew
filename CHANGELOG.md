@@ -50,6 +50,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   running a larger one in its place has cost as long as the compile takes. It compiled each size as its traffic
   first came to it, every product of the three. `Server.prepare` compiles the steps your prompts would
   otherwise wait for, not every size they could run in.
+- A speculative server's step wider than `Speculative.schedule` gives its rows, run while the narrower one
+  compiles, feeds each no more than the schedule does. It drafted the plan's whole block.
+- A session put to sleep (`Server.sleep_session`) gives its idle pages up at once: a request seated beside it
+  took other prefixes' first. Over several processes a server waited for a page's copy to the host it took to
+  have landed.
 - A speculative block's program holds each prediction depth, or the loop's passes that draft, once, however
   many tokens it drafts. It held one for every token drafted, each traced and compiled apart. A block copies no
   drafted layer's keys and values to keep them as they were before the draft.

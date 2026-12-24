@@ -945,6 +945,11 @@ class Speculative(_Speculating):
         """The most tokens a block feeds each of `rows` rows that step together (`schedule`)."""
         return next((block for least, block in reversed(self.schedule) if rows >= least), self.block)
 
+    def fed(self, rows: jax.Array) -> jax.Array:
+        """`scheduled` of a count the device holds."""
+        least, blocks = zip((0, self.block), *self.schedule, strict=True)
+        return jnp.asarray(blocks)[jnp.searchsorted(jnp.asarray(least), rows, side="right") - 1]
+
     def refused(self, ops: DecodeOps) -> None:
         """Refuse a model with no draft or no verify (`refuse_undrafted`), a draft of a loop's first passes
         (`draft_passes`) of a model that loops none of its layers, or a shared selection
@@ -1118,11 +1123,10 @@ class _Candidate(NamedTuple):
 
 def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepState,
              keys: jax.Array, base: jax.Array, active: jax.Array, budget: int | jax.Array,
-             transform, stopping, pending: jax.Array, block_size: int) -> _Drafted:
+             transform, stopping, pending: jax.Array, block_size: int, most: jax.Array | None) -> _Drafted:
     """One block's `block_size` candidates: the row's pending token (`DecoderState.pending`, -1 for none),
     which its history holds, or an ordinary target draw, then the draft's, chained through the prediction
-    depths or drawn as a block drafter's pass reaches each position, as many as the row's own depth takes
-    (`DecoderState.acceptance`)."""
+    depths or drawn as a block drafter's pass reaches each position, the row's `most` at most where given."""
     held = pending >= 0
     origin = step.step - held.astype(jnp.int32)
 
@@ -1146,10 +1150,10 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
 
     def reached(chain: _Chain, depth: jax.Array) -> tuple[_Chain, jax.Array]:
         """`chain` at `depth`, once the criteria saw the candidate before it, and where they ended a row: the
-        rows still drafting are those drawing there, no deeper than each one's own depth."""
+        rows still drafting are those drawing there, no deeper than each one's `most`."""
         ended = stopping(chain.step, chain.token).done
         there = after(depth, chain.step, ended)
-        within = True if state.acceptance is None else depth < state.acceptance[:, 2]
+        within = True if most is None else depth < most
         return chain._replace(step=there, live=chain.live & there.active & within), ended
 
     def drawn(chain: _Chain, ended: jax.Array, logits: jax.Array, key: jax.Array
@@ -1562,9 +1566,10 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     the block's one (ledger 3703: two rebuilds a block, each a whole prefill, compiled 27 s of DSpark's
     program): the row walks a token a block until its candidates are past it.
 
-    `width` is the tokens the step feeds a row, `plan.block` where None: as few as its deepest row drafts by
-    (`DecoderState.acceptance`), which draws the same tokens at any width that holds it, each slot's keys its
-    place's in the plan's own block; or fewer, where the plan's `schedule` cuts every row's block to it."""
+    `width` is the most tokens the step feeds a row, `plan.block` where None: as few as its deepest row drafts
+    by (`DecoderState.acceptance`), which draws the same tokens at any width that holds it, each slot's keys
+    its place's in the plan's own block; or fewer, where the plan's `schedule` cuts every row's block to it.
+    A step wider than the schedule gives the rows that draw in it feeds each no more than that."""
     plan.refused(ops)
     verify, block_size = ops.verify, plan.block if width is None else width
     assert verify is not None
@@ -1583,18 +1588,22 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     walking = (jnp.zeros(rows, bool) if ops.crosses is None or state.lengths is None else
                ops.crosses(state.lengths, state.lengths + plan.block))
 
-    if state.acceptance is not None and not plan.schedule:
-        checkify.check(jnp.all(~active | (state.acceptance[:, 2] <= block_size)),
-                       "a row drafts deeper than its step is wide")
+    # The tokens each row's block takes at most, None where the step's width alone bounds it.
+    most = None if state.acceptance is None else state.acceptance[:, 2]
+    if most is not None and not plan.schedule:
+        checkify.check(jnp.all(~active | (most <= block_size)), "a row drafts deeper than its step is wide")
+    if any(least <= rows and block < block_size for least, block in plan.schedule):
+        fed = jnp.broadcast_to(plan.fed(jnp.sum(active)), rows)
+        most = fed if most is None else jnp.minimum(most, fed)
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending,
-                       block_size)
+                       block_size, most)
     state, states, candidates = drafted.state, drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
     # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
     # token, which ends the row, is fed by none, and a row writes no slot past its footprint
     # (`dew.inference.serving_rows.written_slots`), nor feeds one past its own depth.
     fed = jnp.stack([active & (origin + at + 1 < budget) & ((at == 0) | ~walking)
-                     & (state.acceptance is None or at < state.acceptance[:, 2])
+                     & (most is None or at < most)
                      for at in range(block_size)], axis=1)
     after, verified, seen = verify(state, proposed, fed, staging=True)
 

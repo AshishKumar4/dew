@@ -248,6 +248,26 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
         stepped(server)
     assert widths() == {4, 2, 1}
     assert_drawn_alone(tickets, lone, requests)
+
+    # Steps as wide as the plan's block, over weights whose every draft is kept: each block feeds a row as
+    # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.
+    server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=64,
+                              cache=DenseKV())
+    reads: list[dict[int, int]] = []
+    for key in range(4):
+        server.submit((5, 6, 7), 20, key=key).add_tokens_callback(
+            lambda ticket, key=key: reads[-1].update({key: len(ticket.tokens)}))
+    while server.busy:
+        reads.append({})
+        server.step()
+    held = dict.fromkeys(range(4), 0)
+    for read in reads:
+        for key, drawn in read.items():
+            most = {1: 4, 2: 2, 3: 2, 4: 1}[len(read)] + (held[key] == 0)
+            assert drawn - held[key] == most or drawn == 20 < held[key] + most, reads
+            held[key] = drawn
+    assert {len(read) for read in reads} >= {1, 2, 4}, reads
+    assert {call.placement.width for call in server.programs.calls.values()} == {None}
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
         with pytest.raises(ValueError):
             Speculative(block=4, schedule=schedule)

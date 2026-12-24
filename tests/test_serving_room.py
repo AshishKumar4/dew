@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import threading
+import types
 from pathlib import Path
 
 import jax
@@ -249,9 +250,12 @@ def test_a_place_spilled_and_read_back_in_one_step_comes_back_as_it_was():
         np.testing.assert_array_equal(pool[back], kept)
 
 
-def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other():
+@pytest.mark.parametrize("processes", [1, 2])
+def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other(processes):
     """Pages on their way to the host as one is read back: only the copy out that fills its slot is waited for
-    (row 19899), and a slot two were sent to keeps the later one's page, though the earlier lands after it."""
+    (row 19899), and a slot two were sent to keeps the later one's page, though the earlier lands after it.
+    Over several processes the pages read are computed, and their copies' array says so, before the part of
+    them this process holds has landed."""
     from dew.inference.pages import Transfers
     from dew.inference.serving_moves import Places
 
@@ -260,7 +264,7 @@ def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other():
     class Late:
         """A copy out still on its way, which reading it waits for."""
 
-        is_fully_addressable = True
+        is_fully_addressable, shape, dtype = True, (1, 1, 1), np.dtype(np.float32)
 
         def __init__(self, page):
             self.page = page
@@ -272,10 +276,23 @@ def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other():
             waited.append(self.page)
             return np.full((1, 1, 1), self.page, np.float32)
 
+    class Spanning:
+        """The array over two processes this one's part of the pages is, computed already."""
+
+        is_fully_addressable, shape, dtype = False, (2, 1, 1), np.dtype(np.float32)
+
+        def __init__(self, page):
+            self.addressable_shards = [types.SimpleNamespace(
+                index=(slice(0, 1), slice(None), slice(None)), data=Late(page))]
+
+        def is_ready(self):
+            return True
+
     places = Places("page", 1, [0], {"keys": jax.ShapeDtypeStruct((1, 1), jnp.float32)}, None)
+    leaf = Late if processes == 1 else Spanning
 
     def step(**owed):
-        places.move(*places.owed({0: Transfers(**owed)}), read=lambda at: {"keys": Late(int(at[0, 0]))},
+        places.move(*places.owed({0: Transfers(**owed)}), read=lambda at: {"keys": leaf(int(at[0, 0]))},
                     home=list, write=lambda at, held: written.append(float(held["keys"][0][0, 0, 0])),
                     placed=lambda rows: [rows])
 
