@@ -15,6 +15,7 @@ import pytest
 from generation_support import runnable
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
+from reference_error import assert_fp32_reduction_bound
 
 from dew.nn import precision, programs
 from dew.nn.kernels import gemm, generation, xla_products
@@ -274,6 +275,11 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
     def placed(matrix, *spec):
         return jax.device_put(matrix, NamedSharding(mesh, PartitionSpec(*spec)))
 
+    groups = np.repeat(np.arange(3), np.asarray(sizes))
+    x = np.asarray(rows, np.float64)
+    products = np.abs(np.einsum("rd,rwd->rw", x, np.asarray(stack, np.float64)[groups]))
+    magnitudes = np.stack([8 * products[groups == g].T @ np.abs(x[groups == g]) for g in range(3)])
+
     for summed, compute in itertools.product((precision.FP32_SUMS, None), (None, jnp.bfloat16)):
         def stated(summed=summed):
             return contextlib.nullcontext() if summed is None else jax.default_matmul_precision(summed)
@@ -288,11 +294,10 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
         assert d_stack.sharding.is_equivalent_to(split.sharding, 3), d_stack.sharding
         np.testing.assert_array_equal(d_rows, swapped[0], err_msg=f"{summed} {compute}")
         np.testing.assert_array_equal(d_stack, jnp.swapaxes(swapped[1], 1, 2), err_msg=f"{summed} {compute}")
-        # Each device's width its own sum over the rows: the stack's gradient the unsplit stack's, within
-        # fp32's bound on a sum of the 12 rows (a CPU's blocks, so its sums' order, follow a product's width).
-        bound = rows.shape[0] * np.finfo(np.float32).eps * np.abs(np.asarray(whole[1])).max()
-        np.testing.assert_allclose(d_stack, whole[1], rtol=0, atol=bound,
-                                   err_msg=f"{summed} {compute} unsplit")
+        # Each device's width its own sum over the rows: the stack's gradient the unsplit stack's within
+        # fp32's bound on two orders of its sums (a CPU's blocks, so its sums' order, follow a product's
+        # width), the gradient 8 (x m^T)^T x of each group's rows x.
+        assert_fp32_reduction_bound(d_stack, whole[1], magnitudes, terms=sum(rows.shape))
 
 
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
