@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -375,6 +375,15 @@ def counted(call: Callable, passes: int | None, what: str) -> dict[str, int]:
     return {"loop_passes": passes}
 
 
+@runtime_checkable
+class DatedDraws(Protocol):
+    """What a rollout server that can say how old a pending draw is has beside `RolloutServer`'s methods:
+    `drawing_version`, the version `draw` reports once it ends, None while a load would still change it. A
+    draw of a server without it counts from the version it was submitted under."""
+
+    def drawing_version(self, draw: Future[Draw]) -> int | None: ...
+
+
 class RolloutServer(Protocol):
     """Samples continuations of token prompts under a versioned policy whose weights can be reloaded.
 
@@ -385,8 +394,8 @@ class RolloutServer(Protocol):
     `VLLMGenerateServer` disconnects its request, which vLLM aborts. `load`
     replaces the served weights and sets `version`, every process of a pool
     calling it at one point of its run, and draws submitted after it report
-    that version or a later one. `drawing` says which one a
-    pending draw reports, None while a load would still change it.
+    that version or a later one. Every server of Dew's also says which one a
+    pending draw reports (`DatedDraws`), which a server of your own may leave out.
     """
 
     @property
@@ -397,8 +406,6 @@ class RolloutServer(Protocol):
 
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]: ...
-
-    def drawing(self, draw: Future[Draw]) -> int | None: ...
 
     def load(self, variables: Variables, version: int) -> None: ...
 
@@ -491,13 +498,14 @@ class NativeRolloutServer:
                              "(`load`), and this server draws at the run's end; build it from the task at "
                              "the version's progress (LMObjective.policy(..., Progress(version)), "
                              "Server.from_task)")
-        self._server: Server | None = server
         self._version = version
         # A server whose mesh spans several processes is stepped by every one of them together, on the
         # run's own thread (`waited`); one of one process by an engine's thread.
         self._engine: Engine | None = None if server.pooled else Engine(server, name="dew-rollout-server")
         if server.pooled:
             server.arrived = self._woken.set
+        # Last: a load on another thread takes a server it finds here as one that serves.
+        self._server: Server | None = server
 
     @property
     def sampling(self) -> Sampling:
@@ -590,7 +598,7 @@ class NativeRolloutServer:
             del self._outstanding[future]
             return True
 
-    def drawing(self, draw: Future[Draw]) -> int | None:
+    def drawing_version(self, draw: Future[Draw]) -> int | None:
         with self._futures:
             ticket = self._outstanding.get(draw)
             return None if ticket is None or ticket.first is None else self._reported.get(ticket)
@@ -604,8 +612,10 @@ class NativeRolloutServer:
             with self._futures:
                 if self._closed:
                     raise RuntimeError("the rollout server is closed")
-                self._served(self._build(owned, version), version)
-            return
+                # Another thread's load may have built the server by now, which takes this one's weights next.
+                if self._server is None:
+                    self._served(self._build(owned, version), version)
+                    return
         server, engine = self._server, self._engine
         # A version is the updates the run committed (`Snapshot.updates`), which a model that reads the
         # run's progress draws at (`Server.reload`).
@@ -1000,7 +1010,8 @@ class _RequestServer:
     sent, and one in flight ends (`_Request.abort`), its thread free for the
     next. A draw reports the version served as it is sent, not as it was
     queued, and no push overtakes it: `load` waits until the engine has each
-    draw sent before it, and none is sent until the new weights serve. vLLM
+    draw sent before it, and none is sent until the new weights serve; a load
+    another thread begins meanwhile waits for that one's push to end. vLLM
     answers a draw once, as it ends, so a push waits for its draws in flight,
     as the engine's own pause does; SGLang streams one, which its first chunk
     says it has.
@@ -1031,6 +1042,8 @@ class _RequestServer:
         self._sent: set[_Request] = set()
         """The requests sent whose engine has not said it has them."""
         self._pushing = False
+        self._publishing = threading.Lock()
+        """Held by the one load that pushes, from before it holds draws back until its version is served."""
         self._unserved: str | None = None
         """What failed the last push, None where it succeeded."""
 
@@ -1107,7 +1120,7 @@ class _RequestServer:
             self._sent.discard(request)
             self._changed.notify_all()
 
-    def drawing(self, draw: Future[Draw]) -> int | None:
+    def drawing_version(self, draw: Future[Draw]) -> int | None:
         with self._changed:
             return self._outstanding.get(draw)
 
@@ -1117,18 +1130,19 @@ class _RequestServer:
                 self._pushing = True
                 self._changed.wait_for(lambda: not self._sent)
 
-        try:
-            # A pool's first process pushes for every one, whose draws its engines draw too.
-            agreed("rollout draws sent", sent)
-        except BaseException:
-            self._pushed(self._version, self._unserved)
-            raise
-        try:
-            self._weights(variables, version)
-        except BaseException as failure:
-            self._pushed(self._version, f"{type(failure).__name__}: {failure}")
-            raise
-        self._pushed(version, None)
+        with self._publishing:
+            try:
+                # A pool's first process pushes for every one, whose draws its engines draw too.
+                agreed("rollout draws sent", sent)
+            except BaseException:
+                self._pushed(self._version, self._unserved)
+                raise
+            try:
+                self._weights(variables, version)
+            except BaseException as failure:
+                self._pushed(self._version, f"{type(failure).__name__}: {failure}")
+                raise
+            self._pushed(version, None)
 
     def _pushed(self, version: int, unserved: str | None) -> None:
         """A push ended, its engines serving `version`, or none whole for `unserved`: draws go on, or fail."""

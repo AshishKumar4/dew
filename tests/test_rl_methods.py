@@ -22,7 +22,7 @@ from dew.config import ObjectiveConfig
 from dew.config.lm import PromptRollout
 from dew.objectives.rl import RolloutScheduler, Synchronous
 from dew.objectives.rl.grpo import GRPOObjective
-from dew.objectives.rl.sessions import Call, Session, Status
+from dew.objectives.rl.sessions import Call, Session, Status, Task
 from dew.training import Trainer, TrainerAdvanced
 
 
@@ -159,7 +159,7 @@ class Served:
     def cancel(self, futures):
         del futures
 
-    def oldest(self, future):
+    def oldest_version(self, future):
         return self.began.get(future)
 
 
@@ -220,8 +220,21 @@ def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_i
 def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
     """Three rollouts submitted under version 0, two updates of lag allowed: at the third update the one
     drawing since version 0 is stale, and neither the one that waited for version 2 to begin nor the one
-    still waiting is."""
+    still waiting is. A source that says no version its sessions draw by, or a server that says none of its
+    draws', has them count from the one they were submitted under (row 19922)."""
+    from dew.data.prompts import PromptRecord
     from dew.objectives.rl.scheduler import Asynchronous, _Sample
+    from dew.objectives.rl.sources import PromptSource
+
+    class Undated:
+        """A session source, or a rollout server, of the methods its protocol asks for alone."""
+
+        def submit(self, task, samples, **named):
+            del task, samples, named
+            return Future()
+
+        def cancel(self, futures):
+            del futures
 
     began = {Future(): 0, Future(): 2, Future(): None}
     served = Served({}, began)
@@ -229,6 +242,14 @@ def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
     acquisition = Asynchronous(served, served, objective, width=16, rows=4, max_lag=2)
     samples = [_Sample(index, 0, 0, future) for index, future in enumerate(began)]
     assert [acquisition.stale(sample, 3) for sample in samples] == [True, False, False]
+
+    acquisition = Asynchronous(Undated(), served, objective, width=16, rows=4, max_lag=2)
+    assert [acquisition.stale(_Sample(0, 0, version, Future()), 3) for version in (0, 1)] == [True, False]
+    prompts = PromptSource(Undated(), lambda text, record: 0.0, decode=str, max_new_tokens=4)
+    (rollout,) = prompts.submit(Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), 1, version=1,
+                                key=jax.random.key(0))
+    assert prompts.oldest_version(rollout) == 1
+    prompts.close()
 
 
 SPLIT_STEPS = 3

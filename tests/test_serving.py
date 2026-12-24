@@ -430,6 +430,34 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
             NativeRolloutServer(Server.from_task(task(policy), slots=2, capacity=128))
 
 
+def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
+    """A server built at its first load, a second thread loading a later version as the first still builds:
+    one server is built, and the later version is the one it serves and its draws report (row 19921)."""
+    import threading
+
+    from dew.inference.rollouts import NativeRolloutServer
+
+    lone, building, built = task(Sampling(temperature=0.0)), threading.Event(), []
+
+    def build(variables, version):
+        building.set()
+        built.append(version)
+        threading.Event().wait(0.5)  # The second load begins meanwhile.
+        return Server.from_task(lone.bind(variables), slots=1, capacity=128)
+
+    server = NativeRolloutServer.deferred(build, lone.sampling)
+    first = threading.Thread(target=server.load, args=(lone.variables, 0))
+    first.start()
+    try:
+        assert building.wait(60)
+        server.load(lone.variables, 1)
+        first.join(60)
+        assert (built, server.version) == ([0], 1)
+        assert server.submit((1, 2, 3), 2, key=0).result(timeout=120).version == 1
+    finally:
+        server.close()
+
+
 def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
     """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
     first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
@@ -452,7 +480,7 @@ def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
         while inner.steps < 2:
             time.sleep(0.001)
         server.load(lone.variables, 1)
-        assert [source.oldest(rollout) for rollout in rollouts] == [0, None]
+        assert [source.oldest_version(rollout) for rollout in rollouts] == [0, None]
         sessions = [rollout.result() for rollout in rollouts]
     finally:
         source.close()
@@ -468,7 +496,7 @@ def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
         while inner.steps < 2:
             time.sleep(0.001)
         server.load(lone.variables, 1)
-        assert server.drawing(draw) is None
+        assert server.drawing_version(draw) is None
         assert draw.result().version == 1
     finally:
         server.close()

@@ -50,9 +50,10 @@ rollout is admitted or replaced according to its status:
   training it incomplete.
 - A rollout whose oldest call is more than `max_lag` updates behind is
   discarded and resubmitted. One still running once its oldest call falls
-  past that bound (`SessionSource.oldest`) is cancelled without waiting for
+  past that bound (`DatedSessions.oldest_version`) is cancelled without waiting for
   it to finish; one whose first call still waits for the engine is drawn by
-  the weights served then, however long ago it was submitted.
+  the weights served then, however long ago it was submitted. A source that
+  says no such version has its rollouts count from their submission.
 
 The scheduler keeps no clock of its own: a deadline belongs to the
 operation that can stop when it passes. The remote rollout servers bound
@@ -174,6 +175,7 @@ from .sessions import (
     SUPPORT_KEY,
     TOKEN_REWARDS_KEY,
     Collector,
+    DatedSessions,
     Moments,
     Planned,
     SampledCalls,
@@ -567,7 +569,9 @@ class Asynchronous:
             self.source.cancel([sample.future for sample in samples])
 
     def stale(self, sample: _Sample, updates: int) -> bool:
-        oldest = self.source.oldest(sample.future)
+        source, oldest = self.source, sample.submitted
+        if isinstance(source, DatedSessions):
+            oldest = source.oldest_version(sample.future)
         return oldest is not None and updates - oldest > self.lag
 
     def waited(self, pending: Callable[[], Sequence[Future[Session]]]) -> None:

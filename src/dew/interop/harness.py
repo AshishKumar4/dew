@@ -294,7 +294,7 @@ class HarnessSource:
                 record.cancelled = True
                 self._interrupt(record)
 
-    def oldest(self, future: Future[Session]) -> int | None:
+    def oldest_version(self, future: Future[Session]) -> int | None:
         """The version a running trial was submitted under, None for one still queued: its agent's calls reach
         the engine through the gateway, which tells their versions once the trial ends."""
         with self._lock:

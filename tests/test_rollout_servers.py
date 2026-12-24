@@ -628,14 +628,14 @@ def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_we
         answers.put("hold")
         (episode,) = episodes.submit(Task("episode"), 1, version=1, key=jax.random.key(0))
         arrived.get(timeout=30)
-        assert episodes.oldest(episode) == 1
+        assert episodes.oldest_version(episode) == 1
         episodes.cancel([episode])
         assert left.get(timeout=30) == b"" and episode.result(timeout=30).status is Status.CANCELLED
 
         rollouts = prompts.submit(Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), 2, version=1,
                                   key=jax.random.key(1))
         arrived.get(timeout=30)
-        assert [prompts.oldest(rollout) for rollout in rollouts] == [1, None]
+        assert [prompts.oldest_version(rollout) for rollout in rollouts] == [1, None]
         loading, raised = begun(lambda: server.load({}, 2))
         loading.join(0.5)
         assert loading.is_alive() and token_route.serves == 1
@@ -656,8 +656,9 @@ def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_we
 def test_no_push_overtakes_a_draw_and_one_that_fails_sends_none(token_route):
     """A draw stamped with its version as a load begins, its request not sent yet, reaches the engine before
     the new weights do (row 19884). One that waits while they are pushed ends as it is cancelled, the push
-    still running (row 19885). After a push that failed partway, draws fail as their infrastructure's, none
-    sent, until a push succeeds (row 19886)."""
+    still running (row 19885), and another thread's load pushes nothing until that one has ended (row 19921).
+    After a push that failed partway, draws fail as their infrastructure's, none sent, until a push succeeds
+    (row 19886)."""
     import time
     from concurrent.futures import wait
 
@@ -679,7 +680,7 @@ def test_no_push_overtakes_a_draw_and_one_that_fails_sends_none(token_route):
         pushing.set()
         if version == 2:
             assert pushed.wait(30)
-        if version == 3:
+        if version == 4:
             raise RuntimeError("one of two replicas took it")
 
     server = token_server(token_route, pushes, Late)
@@ -694,20 +695,23 @@ def test_no_push_overtakes_a_draw_and_one_that_fails_sends_none(token_route):
         waiting = server.submit((1, 3), 4, key=2)
         time.sleep(0.5)  # Its thread takes it, and waits for the push.
         assert waiting.cancel() and not wait([waiting], timeout=10).not_done
-        assert loading.is_alive()
+        following, late = begun(lambda: server.load({}, 3))
+        following.join(0.5)
+        assert loading.is_alive() and following.is_alive() and token_route.serves == 2
         pushed.set()
-        loading.join(30)
-        assert not loading.is_alive() and not raised
+        for each in (loading, following):
+            each.join(30)
+        assert not following.is_alive() and not raised + late and server.version == 3
 
         with pytest.raises(RuntimeError):
-            server.load({}, 3)
+            server.load({}, 4)
         token_route.arrived.get(timeout=30)
         assert isinstance(server.submit((1, 3), 4, key=3).exception(timeout=30), InfrastructureError)
         assert token_route.arrived.empty()
-        server.load({}, 4)
+        server.load({}, 5)
         token_route.answers.put("answer")
         last = server.submit((1, 3), 4, key=4).result(timeout=30)
-        assert (last.version, last.tokens[0]) == (4, 14)
+        assert (last.version, last.tokens[0]) == (5, 15)
     finally:
         pushed.set()
         server.close()
