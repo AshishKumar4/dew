@@ -1711,6 +1711,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         group_sizes = held(group_sizes)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, beside)
+        if not whole and gather is None and scatter is None and paired is None and not beside:
+            mapped = on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+            if mapped is not None:
+                return mapped
         call, product = _gemm_call(
             lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
             epilogue_axes, dtypes, several=several, transpose_rhs=transpose_rhs, interpret=interpret,
@@ -1732,6 +1736,56 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             return portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                             scatter, beside, direct_bf16=direct)
         return launch()
+
+    def on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
+        # A call a mesh splits by its rows alone (`gemm_route.device_rows`), each device's rows its own call
+        # where Rime's GEMMs take that call: no exchange of a matrix every device holds, where the whole
+        # call, split, ran XLA's program (row 19864). Elsewhere None, the call as it is.
+        from dew.nn.kernels.gemm_route import device_rows
+        from dew.nn.kernels.projections import rows_split
+
+        split = rows_split(lhs)
+        if split is None or not _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
+                                            first):
+            return None
+        count = len(prologue_arrays)
+
+        def local(lhs, rhs, sizes, *rest):
+            return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
+                         rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
+                         transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
+                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived)
+
+        return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
+                           (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
+
+    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first) -> bool:
+        # Whether Rime's GEMMs take a device's call: its rows a device's share, every operand abstract.
+        from dew.nn.kernels.projections import device_rows as rows_held
+
+        rows = rows_held(lhs, split).shape[0]
+
+        def device_share(value, axes=None):
+            if value is None:
+                return None
+            shape = tuple(rows if axis == 'rows' else extent
+                          for axis, extent in zip(axes or (None,) * value.ndim, value.shape, strict=True))
+            return jax.ShapeDtypeStruct(shape, value.dtype)
+
+        sizes = jax.ShapeDtypeStruct((1 if dense else group_sizes.shape[0],), jnp.int32)
+        call, product = _gemm_call(
+            device_share(lhs, ('rows', None)), device_share(rhs), sizes, prologue,
+            tuple(map(device_share, prologue_arrays, prologue_axes)), prologue_axes, epilogue,
+            tuple(map(device_share, epilogue_arrays, epilogue_axes)), epilogue_axes, dtypes, several=several,
+            transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
+            first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
+        case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+        try:
+            with _cache.trial():
+                return grouped_matmul._chosen(case, selected=None).kernel == grouped_matmul.RIME.name
+        except selection.KernelRefused:
+            # A device's call no kernel takes as asked: the whole call raises it as it is.
+            return False
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):

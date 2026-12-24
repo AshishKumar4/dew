@@ -128,7 +128,21 @@ def _walk(builder, jaxpr, env: dict) -> None:
             for out, var in zip(eqn.outvars, inner.outvars, strict=True):
                 env[out] = _read(builder, scope, var)
             continue
-        env.update(zip(eqn.outvars, _made(builder, eqn, name, args), strict=True))
+        made = _made(builder, eqn, name, args)
+        if name not in _SHAPING and name != "convert_element_type":
+            # Each result in its own type, as XLA's program rounds an operation of narrow floats: a bf16
+            # square subtracted from an fp32 side rounds the square first.
+            made = [_narrowed(builder, value, var.aval.dtype) for value, var in zip(made, eqn.outvars,
+                                                                                    strict=True)]
+        env.update(zip(eqn.outvars, made, strict=True))
+
+
+def _narrowed(builder, value: int, dtype) -> int:
+    """`value`, held as FP32, rounded to `dtype` where that is a narrower float (its program's `round`)."""
+    dtype = jnp.dtype(dtype)
+    if not jnp.issubdtype(dtype, jnp.floating) or dtype.itemsize >= 4:
+        return value
+    return builder.round(tag(dtype), value)
 
 
 def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
@@ -148,7 +162,7 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
     if name == "select_n" and len(args) == 3:
         return [builder.select(args[0], args[2], args[1])]
     if name == "integer_pow":
-        return [_power(builder, args[0], eqn.params["y"])]
+        return [_power(builder, args[0], eqn.params["y"], eqn.outvars[0].aval.dtype)]
     if name == "square":
         return [builder.binary("mul", args[0], args[0])]
     if name == "convert_element_type":
@@ -158,13 +172,14 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
     raise Untranslatable(f"a hook reading {name}, which is no entrywise operation of an element program")
 
 
-def _power(builder, value: int, exponent: int) -> int:
-    """`value ** exponent` as products (a reciprocal of them where negative)."""
+def _power(builder, value: int, exponent: int, dtype) -> int:
+    """`value ** exponent` as products (a reciprocal of them where negative), each rounded to `dtype` as XLA's
+    program multiplies it (`_narrowed`)."""
     if exponent == 0:
         return builder.constant(1.0)
     made = value
     for _ in range(abs(exponent) - 1):
-        made = builder.binary("mul", made, value)
+        made = _narrowed(builder, builder.binary("mul", made, value), dtype)
     return builder.unary("recip", made) if exponent < 0 else made
 
 

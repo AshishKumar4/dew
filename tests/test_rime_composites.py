@@ -644,39 +644,147 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
                          scaled=2e-2)
 
 
+
 @COMPILES_ON_CPU
 @NATIVE_RIME
-def test_a_prologue_side_laid_against_the_launchs_order_keeps_xlas_product():
-    """A prologue's side whose axes name the depth before the rows (`[depth, rows]`, its hook reading its tile
-    as it lies), where Rime's element program reads every side in the launch's order (`Hooks.sides_in_order`):
-    Rime's GEMM is never handed it (a B300 compile-only), the product XLA's, and interpreted its value is
-    the program's, each row scaled by its own column of the side."""
+def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_rimes_gemm():
+    """An epilogue whose side is one value a row (`('rows',)`, a vector), its hook broadcasting it across the
+    columns itself (`broadcast_to(scale[:, None], acc.shape)`): Rime's element program traces the side at the
+    rank a launch hands it (`Hooks.side_tiles`), so Rime's GEMM takes the product (a B300 compile-only), and
+    interpreted its value is the program's, each row scaled by its own value."""
     from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.templates.hooks import Hook, Side
 
-    size, width = 128, 64
+    rows, depth, width = 128, 256, 64
 
     def project(x, scale, w):
-        prologue = Hook(lambda tile, side: tile * side.T, (Side(scale, ("depth", "rows")),))
-        return gemm.gemm(x, w, None, transpose_rhs=True, prologue=prologue, out_dtype=jnp.float32)
+        epilogue = Hook(lambda acc, scale: acc * jnp.broadcast_to(scale[:, None], acc.shape),
+                        (Side(scale, ("rows",)),))
+        return gemm.gemm(x, w, None, transpose_rhs=True, epilogue=epilogue, out_dtype=jnp.float32)
 
-    specs = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((size, size), (size, size),
-                                                                           (width, size)))
-    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
-          generation.routes() as routes):
+    specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
+        ((rows, depth), jnp.bfloat16), ((rows,), jnp.float32), ((width, depth), jnp.bfloat16)))
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
         lowered = jax.jit(project).lower(*specs)
-    assert not [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
-    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
-    assert products and all(route.kernel != "rime" for route in products), products
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
 
-    rng = np.random.default_rng(1964)
-    x, scale = (jnp.asarray(rng.standard_normal(spec.shape), jnp.bfloat16) for spec in specs[:2])
-    w = jnp.asarray(rng.standard_normal(specs[2].shape) * 0.1, jnp.bfloat16)
+    rng = np.random.default_rng(19862)
+    x = jnp.asarray(rng.standard_normal((rows, depth)), jnp.bfloat16)
+    scale = jnp.asarray(0.5 + rng.random(rows), jnp.float32)
+    w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
     with generation.assumed("sm103", interpreted=True):
         got = jax.jit(project)(x, scale, w)
-    made = (np.asarray(x, np.float64) * np.asarray(scale, np.float64).T).astype(jnp.bfloat16)
-    want = np.asarray(made, np.float64) @ np.asarray(w, np.float64).T
-    assert_rows_near(np.asarray(got, np.float64), want, "a side against the launch's order", scaled=1e-2)
+    want = (np.asarray(x, np.float64) @ np.asarray(w, np.float64).T) * np.asarray(scale, np.float64)[:, None]
+    assert_rows_near(np.asarray(got, np.float64), want, "an epilogue's vector of its rows", scaled=1e-2)
+
+
+def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
+    """An epilogue computing in bf16 between fp32 values (its accumulator rounded to bf16, squared there, the
+    square widened and subtracted from an fp32 side): Rime's element program rounds the square to bf16 as the
+    hook's program states it, so its value (`hooks.apply`, the composites' decomposition, the kernel's same
+    program) is that arithmetic's bit for bit, each operation rounded to its own type (NumPy's)."""
+    from dew._rime import hooks
+
+    def epilogue(acc, side):
+        return side - jnp.square(acc.astype(jnp.bfloat16)).astype(jnp.float32) * 3.0
+
+    rows, cols = 64, 96
+    rng = np.random.default_rng(19863)
+    acc = (1.0 + rng.random((rows, cols))).astype(np.float32)
+    side = rng.standard_normal((rows, cols)).astype(np.float32)
+    tile = jax.ShapeDtypeStruct(hooks.TILE, jnp.float32)
+    program = hooks.program(epilogue, 1, [(tile, ("rows", "columns"))], ("rows", "columns"), jnp.float32,
+                            (jnp.float32,))
+    (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(side)], rows=jnp.arange(rows)[:, None],
+                         cols=jnp.arange(cols)[None, :])
+    narrow = acc.astype(jnp.bfloat16).astype(np.float32)
+    square = (narrow * narrow).astype(jnp.bfloat16).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(got), side - square * np.float32(3.0))
+
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rimes_gemm():
+    """Rows an Explicit data axis splits over two B300s (compile-only), the matrix every device holds: each
+    device's rows its own call on Rime's GEMM (`gemm_route.device_rows`), the step exchanging nothing,
+    where the call split whole ran XLA's program (row 19864)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import gemm, generation
+
+    mesh = Mesh(generation.compile_only_gpus("sm103", 2), ("data",), axis_types=(AxisType.Explicit,))
+    rows = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec("data")))
+    matrix = jax.ShapeDtypeStruct((128, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16)
+
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        lowered = jax.jit(project).lower(rows, matrix)
+        text = lowered.compile().as_text()
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
+    exchanges = [op for op in ("all-gather", "all-reduce", "reduce-scatter", "all-to-all") if op in text]
+    assert not exchanges, exchanges
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
+    """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last
+    rows no group's): Rime's grouped GEMM takes it (a B300 compile-only), and interpreted every row past the
+    groups holds the epilogue of a zero sum at the last group's place, as XLA's program of the call does,
+    where Rime's kernel writes zeros there (row 19865)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, depth, width = 96, 128, 64
+
+    def product(x, bank, sizes, bias):
+        epilogue = Hook(lambda acc, bias: acc + 1.0 + bias, (Side(bias, ("groups", "columns")),))
+        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=epilogue,
+                         precision=jax.lax.Precision.DEFAULT)
+
+    specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
+        ((rows, depth), jnp.bfloat16), ((2, depth, width), jnp.bfloat16), ((2,), jnp.int32),
+        ((2, width), jnp.float32)))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        lowered = jax.jit(product).lower(*specs)
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["grouped_gmm"]
+
+    rng = np.random.default_rng(19865)
+    x = jnp.asarray(rng.standard_normal((rows, depth)) / 8, jnp.bfloat16)
+    bank = jnp.asarray(rng.standard_normal((2, depth, width)) / 8, jnp.bfloat16)
+    sizes = jnp.asarray([40, 30], jnp.int32)
+    bias = jnp.asarray(rng.standard_normal((2, width)), jnp.float32)
+    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="rime"):
+        got = np.asarray(jax.jit(product)(x, bank, sizes, bias), np.float64)
+    groups = np.repeat([0, 1, 1], [40, 30, rows - 70])
+    sums = np.einsum("rd,rdw->rw", np.asarray(x, np.float64), np.asarray(bank, np.float64)[groups])
+    sums[70:] = 0.0
+    want = sums + 1.0 + np.asarray(bias, np.float64)[groups]
+    assert_rows_near(got, want, "a grouped epilogue past its traced groups", scaled=1e-2)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
+    """A product whose epilogue the call names fused (`gemm_epilogue="fused"`, the stage its launch must run)
+    on Rime's GEMMs named too: Rime's GEMM runs the epilogue in its launch, the stage credited to the plan
+    that admits it (a B300 compile-only), never refused for a launch that runs it (row 19866)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                         epilogue=Hook(lambda acc: acc * 2.0), stages=(generation.Choice.GEMM_EPILOGUE,))
+
+    specs = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((128, 512), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime", gemm_epilogue="fused")):
+        lowered = jax.jit(project).lower(*specs)
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
 
 
 @COMPILES_ON_CPU

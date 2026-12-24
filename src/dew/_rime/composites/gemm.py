@@ -363,6 +363,23 @@ def _scattered(outputs: tuple[jax.Array, ...], rows_at: jax.Array | None) -> tup
     return tuple(jnp.zeros_like(value).at[rows_at].set(value, unique_indices=True) for value in outputs)
 
 
+def unrouted_rows(made, group_offsets: jax.Array, hook: str, sides: tuple[jax.Array, ...],
+                  scatter: jax.Array | None = None):
+    """`grouped_gmm`'s outputs `made` (one array or a tuple) through its epilogue program `hook` over `sides`,
+    each row no group holds (past the last bound: a capacity's dropped rows) its program of a zero sum, at the
+    last group's place, as XLA's program of the same call has it (`templates.axes.at_rows`), where the kernel
+    writes zero there; at the output's row it lands at where `scatter` places the product's rows."""
+    outputs = made if isinstance(made, tuple) else (made,)
+    rows, width = outputs[0].shape
+    group_ids, routed = _row_groups(group_offsets, rows)
+    zeros = jnp.zeros((rows, width), jnp.float32)
+    tails = _epilogue_through(zeros, "plain", hook, sides, None, group_ids[:, None])
+    (routed,), tails = _scattered((routed,), scatter), _scattered(tails, scatter)
+    held = tuple(jnp.where(routed[:, None], value, tail.astype(value.dtype))
+                 for value, tail in zip(outputs, tails, strict=True))
+    return held if isinstance(made, tuple) else held[0]
+
+
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                 epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
                 accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,

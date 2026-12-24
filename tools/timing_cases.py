@@ -4,11 +4,11 @@
 `dense`: the dense cells of real model projections at a training step's tokens, each product a consumer
 launches: the forward (x @ W) and input gradient (dy @ W.T) in bf16, and the kernel gradient (x.T @ dy) into
 a training master's fp32 (`gemm_t`'s out_dtype, XLA's preferred_element_type). `implementation` is "xla"
-(XLA's dot, cuBLAS) or a grouped matmul's kernel by name ("mosaic", "triton"), chosen while the call
-lowers, which is when a choice acts.
+(XLA's dot, cuBLAS) or a grouped matmul's kernel by name ("rime"), chosen while the call lowers, which is
+when a choice acts.
 
     {"builder": "tools/timing_cases.py:dense", "cells": [{"shape": "llama-3-8b qkv", "product": "forward"}],
-     "arms": [{"name": "xla", "implementation": "xla"}, {"name": "mosaic", "implementation": "mosaic"}]}
+     "arms": [{"name": "xla", "implementation": "xla"}, {"name": "rime", "implementation": "rime"}]}
 
 `fused`: a SwiGLU projection's two products with their biases and gating, through the program Dew compiles,
 the algebra pass's fusion on ("pass") or off ("nopass").
@@ -126,8 +126,7 @@ def _products(implementation: str) -> dict:
 
 def dense(cell: dict, implementation: str) -> tuple:
     """`cell`'s product (`cell["product"]`) at its shape (`cell["shape"]`, `DENSE`), compiled for
-    `implementation` at the template's tile the cell names where it names one (`_pinned`), and its one draw
-    of inputs (seed 0)."""
+    `implementation`, and its one draw of inputs (seed 0)."""
     from dew.nn.kernels import generation
 
     width_in, width_out = DENSE[cell["shape"]]
@@ -137,30 +136,17 @@ def dense(cell: dict, implementation: str) -> tuple:
     dy = jnp.asarray(rng.normal(size=(TOKENS, width_out)), jnp.bfloat16)
     chosen = (generation.chosen() if implementation == "xla"
               else generation.chosen(grouped_matmul=implementation))
-    with chosen, _pinned(cell):
+    with chosen:
         compiled = jax.jit(_products(implementation)[cell["product"]]).lower(x, w, dy).compile()
     return compiled, lambda index: (x, w, dy)
-
-
-def _pinned(cell: dict):
-    """The template's tile a dense cell names (`tile`: `[block_m, block_n, block_k]`, a TPU core's two-slot
-    ring), pinned for its product's launch while it lowers; none where it names none."""
-    if "tile" not in cell:
-        return contextlib.nullcontext()
-    from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm import tiling
-
-    block_m, block_n, block_k = cell["tile"]
-    launch = grouped_matmul.MosaicTgmm if cell["product"] == "kernel_gradient" else grouped_matmul.MosaicGmm
-    return tuning.pinned({launch: tiling.Tiles(block_m, block_n, block_k, 2, 1, family="mxu")})
 
 
 def fused(cell: dict, implementation: str) -> tuple:
     """A SwiGLU projection at `cell`'s shape (`cell["shape"]`, `DENSE`: each of its gate and up products),
     each product with its bias, silu(x @ W_gate + b_gate) * (x @ W_up + b_up), compiled as Dew compiles a
-    program (`dew.nn.kernels.options.program`) under the GEMM template's launch (grouped_matmul
-    "mosaic"), the algebra pass on (`implementation` "pass": each product fused with its consumers where
-    the template takes them, `dew.algebra.fusion`) or off ("nopass"), and its one draw of inputs (seed 0).
+    program (`dew.nn.kernels.options.program`) on Rime's GEMMs (grouped_matmul "rime"), the algebra pass on
+    (`implementation` "pass": each product fused with its consumers where the launch takes them,
+    `dew.algebra.fusion`) or off ("nopass"), and its one draw of inputs (seed 0).
     The pass acts as the program traces, so every call holds its switch."""
     from dew.algebra.program import passes
     from dew.nn.kernels import generation
@@ -180,7 +166,7 @@ def fused(cell: dict, implementation: str) -> tuple:
     compiled = program(swiglu)
 
     def call(*arguments):
-        with passes(on=implementation == "pass"), generation.chosen(grouped_matmul="mosaic"):
+        with passes(on=implementation == "pass"), generation.chosen(grouped_matmul="rime"):
             return compiled(*arguments)
 
     jax.block_until_ready(call(*inputs))
@@ -189,7 +175,7 @@ def fused(cell: dict, implementation: str) -> tuple:
 
 def gated(cell: dict, implementation: str) -> tuple:
     """The model's dense SwiGLU layer with a named MLP route, compiled at a production width."""
-    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
+    choices = {"grouped_matmul": "rime"} if implementation == "fused" else {}
     return _mlp(cell, "gated_mlp", implementation, {"gated_mlp": implementation, **choices})
 
 
@@ -228,7 +214,7 @@ def experts(cell: dict, implementation: str) -> tuple:
         return moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
 
     layer, x = (gathered, tokens) if cell.get("gathered") else (sorted_rows, tokens[rows])
-    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
+    choices = {"grouped_matmul": "rime"} if implementation == "fused" else {}
     with recomputing((), retained=tuple(cell.get("retained", ()))):
         return _taken(cell, layer, (x, *stacks), rng, "gated_mlp", implementation,
                       {"gated_mlp": implementation, **choices})
@@ -278,7 +264,8 @@ def normed(cell: dict, implementation: str) -> tuple:
         return jnp.asarray(rng.normal(size=shape) * scale, dtype)
 
     def seam(x, branch, scale):
-        return norms.stream_rms_normalized(x, branch, scale, EPSILON, jnp.bfloat16, True, False, True,
+        return norms.stream_rms_normalized(x, branch, scale, EPSILON, jnp.bfloat16, scale_offset=True,
+                                           scale_after_cast=False, fp32_statistics=True,
                                            implementation=implementation)
 
     def gated_norm(x, gate, scale):

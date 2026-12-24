@@ -305,36 +305,53 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
-    """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is) with
-    a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their axes
-    and its outputs' dtypes): their results, where the plain product runs on Rime's GEMMs and the hooked one
-    runs there too, both asked as `_gemm` emits them (`_launched`), at the rows a launch reads: on each device
-    where a mesh splits them (`projections.rows_split`), each device's call its own (`sharding.on_shards`)
-    over its share of each group (`projections.local_sizes`: a group crossing a device's edge its rows on each
-    side, an empty group none), its matrix, the sizes and each side spanning no rows whole there; else refused
-    (`KernelRefused`), the program kept as written (a product XLA runs gains nothing of a hook)."""
+    """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
+    with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their
+    axes and its outputs' dtypes): their results, where the plain product runs on Rime's GEMMs and the hooked
+    one runs there too, both asked as `_gemm` emits them (`_launched`), at the rows a launch reads: on each
+    device where a mesh splits them alone (`device_rows`); else refused (`KernelRefused`), the program kept
+    as written (a product XLA runs gains nothing of a hook)."""
+    hook, sides, axes, dtypes = consumers
+    if launched_whole(d, matrix, *sides):
+        return _consumed(consumers, d, matrix, group_sizes, stored, summed, options)
+
+    def local(d, matrix, sizes, *sides):
+        return _consumed((hook, sides, axes, dtypes), d, matrix, sizes, stored, summed, options)
+
+    mapped = device_rows(local, d, matrix, group_sizes, sides, axes, dense=options['dense'])
+    if mapped is None:
+        raise _unconsumed("where a mesh splits its rows alone")
+    return mapped
+
+
+def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes: tuple, *, dense: bool,
+                extra: tuple = ()):
+    """`run(lhs, matrix, sizes, *sides, *extra)` on each device's rows where a mesh splits `lhs`'s rows alone
+    (`projections.rows_split`): each device's call its own (`sharding.on_shards`) over its share of each
+    group (`projections.local_sizes`: a group crossing a device's edge its rows on each side, an empty group
+    none; a dense product's one group its rows), its matrix, the sizes, `extra` and each side spanning no
+    rows whole there, no exchange made of a matrix every device holds. None where no mesh splits the rows
+    alone, or a side spans them past its leading dimension, which a device's share does not lie along."""
     from dew.mesh import mesh_axes
     from dew.nn.kernels.projections import local_sizes, rows_split
     from dew.nn.sharding import on_shards
 
-    hook, sides, axes, dtypes = consumers
-    if launched_whole(d, matrix, *sides):
-        return _consumed(consumers, d, matrix, group_sizes, stored, summed, options)
-    split = rows_split(d)
-    if split is None:
-        raise _unconsumed("where a mesh splits its rows alone")
+    split = rows_split(lhs)
+    if split is None or any('rows' in axes[1:] for axes in side_axes):
+        return None
     # A dense product's one group a device's rows, known as it traces; a grouped one's its share of each.
-    table = () if options['dense'] else (group_sizes,)
+    table = () if dense else (group_sizes,)
 
-    def local(d, matrix, *rest):
-        sizes = (np.full((1,), d.shape[0], np.int32) if options['dense']
-                 else local_sizes(rest[0], d.shape[0], mesh_axes(split[0])))
-        return _consumed((hook, rest[len(table):], axes, dtypes), d, matrix, sizes, stored, summed, options)
+    def local(lhs, matrix, *rest):
+        sizes = (np.full((1,), lhs.shape[0], np.int32) if dense
+                 else local_sizes(rest[0], lhs.shape[0], mesh_axes(split[0])))
+        return run(lhs, matrix, sizes, *rest[len(table):])
 
-    rowless = tuple(place for place, side_axes in enumerate(axes, start=2 + len(table))
-                    if 'rows' not in side_axes)
-    whole = (1, *range(2, 2 + len(table)), *rowless)
-    return on_shards(local, split, (d, matrix, *table, *sides), whole=whole)
+    start = 2 + len(table)
+    rowless = tuple(at for at, axes in enumerate(side_axes, start=start) if 'rows' not in axes)
+    extras = tuple(range(start + len(sides), start + len(sides) + len(extra)))
+    return on_shards(local, split, (lhs, matrix, *table, *sides, *extra),
+                     whole=(1, *range(2, start), *rowless, *extras))
 
 
 def _consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
