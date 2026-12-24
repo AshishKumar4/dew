@@ -3,29 +3,17 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
-import itertools
 from collections.abc import Callable, Mapping
 from typing import Protocol, runtime_checkable
 
 import jax
-import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.nn.kernels import generation, targets
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates.hooks import lowers
-from dew.nn.programs import held_bytes, on_first_read
-
-
-def formation_pairs(counts: tuple[int, int]):
-    """BF16 products in accumulation order, both for in-kernel and explicit formation."""
-    from dew.nn.kernels.templates.product import parts, terms
-
-    if min(counts) < parts(jnp.float32):
-        left, right = counts
-        return sorted(itertools.product(range(left), range(right)), key=sum, reverse=True)
-    return terms(*counts)
+from dew.nn.programs import held_bytes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,21 +147,10 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
             prologue.parts)
 
 
-def lazily_called(fn, first, loads: tuple):
-    """`fn(first, *values)`, each of `loads` (`(aval, load)`: a value's abstract type and the call reading it)
-    read where `fn`'s program first uses it, not before the call (`on_first_read`): a prologue's side
-    tiles each loaded from shared memory at its first use, so a sum of many ranges holds a few of them at
-    once (`held_tiles`)."""
-    closed = jax.make_jaxpr(fn)(first, *(aval for aval, _ in loads))
-    (formed,) = on_first_read(closed.jaxpr, closed.consts, (first,), [load for _, load in loads])
-    return formed
-
-
 def held_tiles(fn, operands: tuple) -> int:
     """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
-    tiles) holds at once (`programs.held_bytes`, each such value one): its side tiles from their first use
-    (`lazily_called`'s loads), its tile from the start, each to its last use: what a launch's registers hold
-    of a prologue's tiles."""
+    tiles) holds at once (`programs.held_bytes`, each such value one): its side tiles from their first use,
+    its tile from the start, each to its last use: what a launch's registers hold of a prologue's tiles."""
     closed = jax.make_jaxpr(fn)(*operands)
     jaxpr, shape = closed.jaxpr, operands[0].shape
     return held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:],
@@ -455,43 +432,6 @@ class PulledPrologue:
 
 
 @dataclasses.dataclass(frozen=True)
-class PulledCombined(PulledPrologue):
-    """`gemm_route.combined_pulled`'s epilogue: a combined product's input gradient (`combined.Combined`'s,
-    each slot's token's cotangent through the matrix, its accumulator `combined.pulled`'s `product`), its
-    sides the prologue's tiles, then the slots' weights (`[rows]`, `Combined.scales`), then a grouped call's
-    row mask: the accumulator times its slot's weight pulled back through the prologue (`PulledPrologue`'s,
-    `gradients` outputs: the rows' and each side's), the operand it formed times the weight (the kernel
-    gradient's rows, `combined.scaled_operand`'s), and each `block`-column block's sum of the accumulator
-    against the operand (fp32, one a block a row, transposed: `out_forms`), the partial sums of each slot's
-    weight's cotangent (`combined.routed_weights`), each at the working width `combined.pulled` sums at."""
-
-    gradients: int
-    block: int
-
-    @property
-    def out_forms(self) -> tuple:
-        from dew.nn.kernels.templates.gemm.quantized import Form
-
-        return (None,) * (self.gradients + self.emit_operand) + (
-            Form(self.block, transposed=True, summed=True),)
-
-    def __call__(self, acc, *sides):
-        tiles, scales, active = ((sides[:-2], sides[-2], sides[-1]) if self.grouped
-                                 else (sides[:-1], sides[-1], None))
-        weight = jnp.reshape(scales, (scales.shape[0], 1))
-        wide = jnp.result_type(acc.dtype, weight.dtype)
-        product, weighed = acc.astype(wide), weight.astype(wide)
-        operand, pull = jax.vjp(self._formed, *tiles)
-        rows = ((operand.astype(wide) * weighed).astype(self.dtype),) if self.emit_operand else ()
-        outputs = (*pull((product * weighed).astype(acc.dtype).astype(self.dtype)),
-                   *rows, product * operand.astype(wide))
-        if active is None:
-            return outputs
-        live = jnp.reshape(active, (active.shape[0], 1)) != 0
-        return tuple(jnp.where(live, each, 0) for each in outputs)
-
-
-@dataclasses.dataclass(frozen=True)
 class RowsCotangent:
     """A pullback's hook on its rows' cotangent as its input gradient's epilogue (`gemm`'s
     `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
@@ -616,41 +556,9 @@ def held_entries(hooks: Hooks, family, tile, dtypes: tuple, target, registers: C
                       weight=lambda var: weights.get(var, 0))
 
 
-def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:
-    """The bits of `tiles` (`(rows, columns, dtype)` each) in floats of 32 bits or wider."""
-    return sum(rows * columns * jax.dtypes.itemsize_bits(dtype) for rows, columns, dtype in tiles
-               if jnp.issubdtype(dtype, jnp.floating) and jax.dtypes.itemsize_bits(dtype) >= 32)
-
-
 def hook_lowers(hook, tiles: tuple, target) -> bool:
     """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
     return _lowers(hook, tiles, (), target, dtype, epilogue=True)
 
-
-def hooks_lower(ba, dtype, target) -> bool:
-    """Whether `target`'s Mosaic launches take a bound launch's hooks (`_lowers`, `hooks.lowers`), traced on
-    128-wide tiles: the primitives a hook makes do not depend on its tile's extents."""
-    hooks = ba.arguments['hooks']
-
-    from .locality import dense_hook_shape
-
-    def lower(name, operands, count, kind, *, epilogue):
-        fn = getattr(hooks, name)
-        shape = dense_hook_shape(fn, (128, 128))
-        args = (jax.ShapeDtypeStruct(shape, kind),) * count
-        dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
-        sides = hooks.side_tiles(name, dims, [side.dtype for side in ba.arguments.get(operands, ())])
-        tile_hook = hooks.after() if epilogue else hooks.before()
-        return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
-    from .locality import effective_hooks, epilogue_restriction
-
-    # A grouped call's epilogue no fragment computes is handed its whole output once the route is chosen
-    # (`grouped_matmul._output_launch`): no launch lowers it; one that restricts lowers as it is emitted.
-    handed = (not ba.arguments.get('dense') and hooks.epilogue is not None
-              and epilogue_restriction(ba) is None)
-    hooks = hooks if handed else effective_hooks(ba)
-    return (lower('prologue', 'prologue_operands', 1, dtype, epilogue=False)
-            and (handed or lower('epilogue', 'epilogue_operands', hooks.accumulators, jnp.float32,
-                                 epilogue=True)))

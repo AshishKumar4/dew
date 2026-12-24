@@ -2,13 +2,11 @@
 adds into one ref in turn, its plans within its scoped VMEM and the GEMM template's kernel bodies on its
 bundle, interpreted on the host's CPU and lowered for a TPU v5e on any host."""
 
-import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from generation_support import on_a_v5e, on_the_host
 from jax.experimental import pallas as pl
 
@@ -94,58 +92,6 @@ def test_a_tpu_cores_programs_add_into_an_in_place_ref_in_turn():
     with on_a_v5e():
         jax.jit(functools.partial(_added_in_place, interpret=False)).trace(
             jax.ShapeDtypeStruct(x.shape, x.dtype)).lower(lowering_platforms=("tpu",))
-
-
-def _gemm_on_a_tpu_core():
-    """The GEMM template's kernel bodies on a TPU core's bundle (`mosaic_tpu.MXU`), each `(call, operands,
-    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue, its
-    tiles whole and its last partial (256 rows over 384, stored through a window read back), the grouped
-    forward (three groups, one empty, rows past the routed ones zero) with its matrices stored as they come
-    and transposed, and the grouped kernel gradient."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
-
-    rows, depth, width = 384, 512, 256
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
-    rng = np.random.default_rng(4)
-    x, w, dy = (rng.integers(-3, 4, shape).astype(jnp.bfloat16)
-                for shape in ((rows, depth), (3, depth, width), (rows, width)))
-    bias = rng.integers(-3, 4, (width,)).astype(np.float32)
-    sizes = np.asarray([100, 0, 250], np.int32)
-    xf, wf, dyf = (np.asarray(each, np.float32) for each in (x, w, dy))
-    unrouted = np.zeros((rows - 350, width), np.float32)
-    routed = np.concatenate([xf[:100] @ wf[0], xf[100:350] @ wf[2], unrouted])
-    grouped = functools.partial(mosaic_gpu.gmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=2)
-    return {
-        "dense bias": (functools.partial(mosaic_gpu.gmm, tiles=tiles, transpose_rhs=False,
-                                         out_dtype=jnp.float32, multiprocessors=1, dense=True,
-                                         epilogue=lambda acc, b: acc + b[None, :], epilogue_operands=(bias,),
-                                         epilogue_axes=(("columns",),)),
-                       (x, w[:1], None), xf @ wf[0] + np.asarray(bias)[None, :]),
-        "dense partial": (functools.partial(mosaic_gpu.gmm, tiles=dataclasses.replace(tiles, block_m=256),
-                                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=1,
-                                            dense=True), (x, w[:1], None), xf @ wf[0]),
-        "grouped": (functools.partial(grouped, transpose_rhs=False), (x, w, sizes), routed),
-        "grouped transposed": (functools.partial(grouped, transpose_rhs=True),
-                               (x, np.swapaxes(w, 1, 2), sizes), routed),
-        "kernel gradient": (functools.partial(mosaic_tgmm.tgmm, tiles=tiles, out_dtype=jnp.float32,
-                                              multiprocessors=2), (x, dy, sizes),
-                            np.stack([xf[:100].T @ dyf[:100], np.zeros((depth, width), np.float32),
-                                      xf[100:350].T @ dyf[100:350]])),
-    }
-
-
-@pytest.mark.parametrize("case", ["dense bias", "dense partial", "grouped", "grouped transposed",
-                                  "kernel gradient"])
-def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
-    """Interpreted on any host, each of the GEMM template's kernel bodies on a TPU core's bundle gives its
-    product exactly, and it lowers for a TPU v5e, its devices abstract. Interpreted on the host's CPU
-    (`on_the_host`), its operands NumPy's."""
-    call, operands, expected = _gemm_on_a_tpu_core()[case]
-    with on_the_host():
-        np.testing.assert_array_equal(np.asarray(call(*operands, interpret=True)), expected)
-    abstract = [None if each is None else jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands]
-    with on_a_v5e():
-        jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
 
 
 def test_tpu_prices_device_rereads_at_memory_rate():

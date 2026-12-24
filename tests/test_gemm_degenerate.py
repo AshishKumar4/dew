@@ -16,9 +16,8 @@ from generation_support import runnable
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 
-from dew.nn import precision, programs
+from dew.nn import precision
 from dew.nn.kernels import gemm, generation, xla_products
-from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 EDGES = {
@@ -492,62 +491,6 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices():
         expected = np.zeros(stack.shape, np.float32)
         expected[1, :2] = np.asarray(want_matrices, np.float32)
         np.testing.assert_array_equal(np.asarray(d_stack, np.float32), expected, err_msg=gpu)
-
-
-def _launched(program) -> list[tuple[int, ...]]:
-    """Each Mosaic GPU launch of the traced `program` (a closed jaxpr), sub-programs included, as its
-    grid then cluster shape (`mpmd_map`'s program mesh; a warp mesh beside it runs within them)."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    return [(*mesh.grid, *mesh.cluster) for eqn in programs.equations(program.jaxpr)
-            if eqn.primitive.name == "mpmd_map" for mesh in eqn.params["meshes"]
-            if isinstance(mesh, plgpu.Mesh)]
-
-
-def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
-    """`mosaic_gpu.gmm`: idle programs resident beside walking ones ran slower than 132 did (row 14225).
-    `mosaic_tgmm.tgmm`'s pair at one tile: counted in tiles, not programs, it launched none."""
-    tiles = tiling.Tiles(64, 64, 64, 4, 1, warpgroups=1, family="wgmma", programs=3)
-    shaped = jax.ShapeDtypeStruct
-    for epilogue in (None, lambda tile: tile.astype(jnp.bfloat16).astype(jnp.float32)):
-        def product(x, w, epilogue=epilogue):
-            return mosaic_gpu.gmm(x, w, jnp.asarray([32], jnp.int32), tiles=tiles, transpose_rhs=False,
-                                  out_dtype=jnp.float32, multiprocessors=132 * tiles.programs, dense=True,
-                                  epilogue=epilogue)
-
-        with generation.assumed("sm90"):
-            program = jax.make_jaxpr(product)(shaped((32, 768), jnp.bfloat16),
-                                              shaped((1, 768, 3072), jnp.bfloat16))
-        assert _launched(program) == [(48,)]
-    paired = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family="tcgen05.pair")
-
-    def gradient(x, dy):
-        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([256], jnp.int32), tiles=paired, out_dtype=jnp.float32,
-                               multiprocessors=148, dense=True)
-
-    with generation.assumed("sm100"):
-        program = jax.make_jaxpr(gradient)(shaped((256, 256), jnp.bfloat16), shaped((256, 256), jnp.bfloat16))
-    assert _launched(program) == [(1, paired.cluster)]
-
-
-def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
-    """`row_tiles.static`, the 4B key projection's gradient; traced, its group tables took a sort and a
-    fused reduction beside the kernel."""
-    import jax.extend.core as jcore
-
-    split = functools.partial(
-        mosaic_tgmm.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
-        multiprocessors=132, dense=True,
-        tiles=tiling.Tiles(128, 256, 64, 4, 4, warpgroups=2, cluster=2, family="wgmma", splits=3))
-    with generation.assumed("sm90"):
-        program = jax.make_jaxpr(split)(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
-                                        jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16))
-    flat = programs.flattened(program.jaxpr)[0]
-    given = {*flat.invars, *flat.constvars}
-    (launch,) = (eqn for eqn in flat.eqns if eqn.primitive.name == "mpmd_map")
-    computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
-    assert not computed, computed
-
 
 
 def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():

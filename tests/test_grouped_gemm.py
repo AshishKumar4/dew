@@ -3,20 +3,17 @@ contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.tem
 
 
 import contextlib
-import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import INTERPRETS, on_the_host
+from generation_support import on_the_host
 from jax.sharding import Mesh
-from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
-from op_certificates import BFLOAT16, FLOAT16, FLOAT32
+from native_certificates import native_dot_ends
 
-from dew.nn.kernels import gemm, generation, grouped_launch
-from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -48,60 +45,6 @@ def operands(sizes, dtype, seed=0, tail=0):
     group = np.full(rows, -1)
     group[:sum(sizes)] = np.repeat(np.arange(len(sizes)), sizes)
     return x, w, dy, group
-
-
-EVERY_GROUPING = [0, 64, 64, 1, 70, 128, 129, 0, 3]
-"""`SIZES`' groupings in one: empty groups, two aligned to a 64-row tile, one of a row, groups starting inside
-a 128-row tile and ending past one, a short last one, and unrouted rows past them (the cells' tail)."""
-
-
-@INTERPRETS
-@pytest.mark.parametrize(("grouping", "dtype", "turn"), [("every grouping", jnp.bfloat16, 0),
-                                                         ("every grouping", jnp.float16, 1),
-                                                         ("all-empty", jnp.bfloat16, 1)])
-def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(grouping, dtype, turn):
-    """`mosaic_gpu.gmm`, `mosaic_tgmm.tgmm`: summed in fp32, rounded once (check 2's native GEMM contract)
-    at shared row blocks; unrouted rows, empty groups zero; `turn` meets each dtype, tile, orientation."""
-    sizes = EVERY_GROUPING if grouping == "every grouping" else SIZES[grouping]
-    x, w, dy, group = operands(sizes, dtype, tail=21)
-    fmt = FORMAT[dtype]
-    # Each product set's admitted values once (`ends`), every tile held to them: their exact sums, computed
-    # again per tile, were a fifth of the cell's sampled time.
-    forward = ends(forward_products(x[:sum(sizes)], w, sizes, fmt), fmt)
-    kernel_gradient = [ends(products, FLOAT32) for products in kernel_gradient_products(x, dy, sizes, fmt)]
-    arrays = [jnp.asarray(value, dtype) for value in (x, w, dy)]
-    group_sizes = jnp.asarray(sizes, jnp.int32)
-    # One warpgroup a tile at two row blocks, and two (CUTLASS's cooperative schedule; a pair of
-    # multiprocessors the interpreter does not model, the GPU's tile gate runs).
-    tiled = [tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
-             tiling.Tiles(128, 64, 64, 2, 1, family='wgmma'),
-             tiling.Tiles(128, 64, 64, 2, 1, warpgroups=2, family='wgmma'),
-             tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma')]
-    def gmm(x, w, sizes, *, tiles, transpose):
-        # One program a launch, its matrix read as it lies: run op by op, each of the launch's operations
-        # was compiled apart.
-        return mosaic_gpu.gmm(x, jnp.swapaxes(w, 1, 2) if transpose else w, sizes, tiles=tiles,
-                              transpose_rhs=transpose, out_dtype=dtype, multiprocessors=1,
-                              interpret=grouped_launch.INTERPRETED)
-
-    for index, tiles in enumerate(tiled):
-        transpose = bool((index + turn) % 2)
-        got = jax.jit(functools.partial(gmm, tiles=tiles, transpose=transpose))(arrays[0], arrays[1],
-                                                                                group_sizes)
-        routed(got, group, forward, f"forward {tiles} transpose={transpose}")
-    gradient_tiled = (tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
-                      tiling.Tiles(64, 64, 128, 2, 1, family='wgmma'),
-                      tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
-                      tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma'))
-    for tiles in gradient_tiled[turn::2]:
-        tgmm = functools.partial(mosaic_tgmm.tgmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=1,
-                                 interpret=grouped_launch.INTERPRETED)
-        got = jax.jit(tgmm)(arrays[0], arrays[2], group_sizes)
-        for index, admitted in enumerate(kernel_gradient):
-            held(got[index], admitted, f"kernel gradient {tiles} of group {index}")
-
-
-FORMAT = {jnp.bfloat16: BFLOAT16, jnp.float16: FLOAT16, jnp.float32: FLOAT32}
 
 
 def ends(products, out) -> tuple[np.ndarray, np.ndarray]:

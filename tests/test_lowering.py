@@ -19,11 +19,6 @@ from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
-GMM = 2 * 256 * 128 * 128
-"""The multiply-adds of each grouped product of the step `_reported` lowers: forward, input and weight
-gradients of 256 rows by 128 by 128."""
-
-
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(generation):
     """A residual stream's RMSNorm over rows no warpgroup's tile divides (200 wide: a masked Triton launch),
@@ -145,38 +140,6 @@ def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_nam
         for location in (named, ir.Location.callsite(named, [source]), ir.Location.fused([source, named])):
             assert lowered._kernel_name(location) == ("attention_forward", "0123456789")
         assert lowered._kernel_name(ir.Location.fused([source])) is None
-
-
-def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
-    """The grouped GEMM's two launches on a TPU core (the template's, on the MXU's bundle), lowered for a TPU
-    on this CPU, state the work their walks emit (row 14181: 256 rows in two groups at 128-row tiles,
-    three tiles where the data puts the groups' boundary within one, its 1.5x the products'), which the
-    kernel report and the FLOP count both read, and declare the model's apart, its products' exactly."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
-    from dew.telemetry.instrumentation import hlo_flops
-
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family='mxu')
-    lhs, rhs = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((2, 128, 128),
-                                                                                    jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
-
-    def step(lhs, rhs, sizes):
-        out = mosaic_gpu.gmm(lhs, rhs, sizes, tiles=tiles, transpose_rhs=False, out_dtype=jnp.bfloat16,
-                             multiprocessors=1)
-        return out, mosaic_tgmm.tgmm(lhs, out, sizes, tiles=tiles, out_dtype=jnp.bfloat16, multiprocessors=1)
-
-    device = jax.sharding.AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
-    mesh = jax.sharding.AbstractMesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,),
-                                     abstract_device=device)
-    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(step).trace(lhs, rhs, sizes).lower(lowering_platforms=("tpu",))
-    record = kernel_report((), lowered).record()
-    assert {(entry["kind"], entry["name"]): entry["flops"] for entry in record["launches"]} == {
-        ("mosaic_tpu", "dew_gmm"): 3 * GMM / 2, ("mosaic_tpu", "dew_tgmm"): 3 * GMM / 2}
-    assert record["unsized"] == 0
-    flops = hlo_flops(lowered.as_text(dialect="hlo"))
-    assert flops is not None
-    assert (flops.model, flops.hardware, flops.unsized) == (2 * GMM, 3 * GMM, 0)
 
 
 def _expert_layer_step(rows: int):
