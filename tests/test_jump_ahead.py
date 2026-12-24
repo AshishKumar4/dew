@@ -100,11 +100,13 @@ def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_cle
 
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
     """A start whose schedule reads its jump's place as fitting first at two microbatches or more, which fits
-    there, compiles no coarser split of that place past its fit: the jump's pricing read each short (a 4B
-    loop's search checked its fitting place at one microbatch, short by 55 GB, after it fit at two)."""
+    there, compiles no coarser split of that place past its fit that the jump's pricing read short (a 4B
+    loop's search checked its fitting place at one microbatch, short by 55 GB, after it fit at two); one it
+    priced none at (a head tile's at a split no step traced) its walk may ask."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    # A byte short of its step at one row a microbatch: its schedule reads the place without copies there.
-    room = need_ahead(decoder(ROOMY, split=32), TEXT) - 1
+    # Short of its step at one row a microbatch by 4 MiB, past what XLA's memory-aware schedule saves on the
+    # tighter device itself (655,104 bytes here): its schedule reads the place without copies there.
+    room = need_ahead(decoder(ROOMY, split=32), TEXT) - 2**22
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
     plan = planned(decoder(room, split="auto"), TEXT)
     jump = plan["jump"]
@@ -113,7 +115,8 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
              for probe in plan["probes"]]
     place = tuple(json.dumps(jump["rung"].get(name)) for name in fields)
     assert jump["split"] > 1 and (jump["split"], True, place) in asked, (jump, asked)
-    assert not [split for split, _, rung in asked if rung == place and split < jump["split"]], (jump, asked)
+    short = [split for split, _, rung in asked if rung == place and split in jump["short_at"]]
+    assert not short, (jump, asked)
 
 
 def test_a_start_no_place_fits_asks_the_place_priced_nearest_once_and_refuses(tmp_path, monkeypatch):
