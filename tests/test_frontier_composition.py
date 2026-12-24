@@ -572,7 +572,7 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.generation import chosen, compile_only_gpus
     from dew.nn.kernels.templates import assembled, axes as side_axes
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed, boxed_axes, placing
@@ -649,12 +649,16 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         logits = out[0] if isinstance(out, tuple) else out
         return jnp.mean(jnp.asarray(logits, jnp.float32) ** 2)
 
+    # Its linear layers' gated delta rule on the recurrence template, whose launches its bounds were measured
+    # on: on Rime's chunked launches this looped step's states' walk lowers to its decomposition where Rime's
+    # pass declines it, 46.5 GB of temporaries (the switch's own head bounds Rime's route).
     with (
         compiling_for("sm103", built),
         nn.logical_axis_rules(DEFAULT_RULES),
         boxed(boxed_axes(drawn)),
         placing(Layout(min_shard=1)),
         jax.default_matmul_precision("tensorfloat32"),
+        chosen(gated_delta_rule="mosaic_gpu"),
     ):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids, seg, pos).lower()
         launched_calls = kernel_calls(lowered, unrun=True)
