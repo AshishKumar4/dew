@@ -1300,8 +1300,10 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
     if programs.kept is None:
         raise ValueError(f"{path} holds programs compiled ahead by name, none kept by its program "
                          "(`keeping`)")
-    here = BuildTarget.of(jax.devices())
-    differences = ([] if here.cpu is not None or jax.devices()[0].platform != "cpu"
+    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on.
+    devices = programs.target.own_devices()
+    here = BuildTarget.of(devices)
+    differences = ([] if here.cpu is not None or devices[0].platform != "cpu"
                    else ["this host states no processor"]) + programs.target.differences(here)
     if differences:
         _log.warning("the programs kept at %s were compiled for another target than this process's, and "
@@ -2156,7 +2158,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
+    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin's lowers none of XLA's kernel languages.
+    rime = not on_tpus and compiler_of(devices) == "rime"
+    with under_numerics(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)

@@ -253,6 +253,38 @@ def test_a_call_on_xlas_gpu_where_rimes_plugin_is_the_default_reads_its_gpus_gen
         assert generation.device_generation() == "sm90"
 
 
+def test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_default(monkeypatch):
+    """A process whose default backend is the host's CPU (`JAX_PLATFORMS=cpu,cuda`) places a call on a device
+    of XLA's CUDA backend that it runs on: the call reads that GPU's generation, not its platform's name."""
+    import jax
+
+    class Client:
+        platform_version = "cuda 13.4"
+        runtime_type = "stream_executor"
+
+    class CudaDevice:
+        """An H100 of XLA's CUDA backend, as a call's placement reads it."""
+
+        platform = "gpu"
+        compute_capability = "9.0"
+        client = Client()
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    with jax.default_device(CudaDevice()):
+        assert generation.device_generation() == "sm90"
+
+
+def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages():
+    """A step planned ahead for Rime's plugin (`assumed(..., rime=True)`) lowers for Rime's composites on its
+    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers."""
+    with generation.assumed("sm100"):
+        assert generation.xla_lowers() and generation.lowering_platform() == "cuda"
+        assert generation.lowering_capability() == (10, 0)
+    with generation.assumed("sm100", rime=True):
+        assert not generation.xla_lowers() and generation.lowering_platform() == "rime_cuda"
+        assert generation.lowering_capability() is None and generation.rime_capability() == (10, 0)
+
+
 def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
     """Each CUDA lowering's branch (`generation.lowered_by_each`) prices its kernels for its own compiler: a
     price states which, so neither branch's kernels are priced and lowered afresh, and one's kept kernels are
