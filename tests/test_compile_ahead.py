@@ -1723,18 +1723,18 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation):
-    """A training step compiled ahead for a compile-only GPU of `generation` on this host, which has no GPU
-    attached: its attention the route the GPU takes (FlashAttention where the cell declares it, its FFI
-    targets lowered for the target the wheel is told, `attention_kernels.flash_target`), and the template's
-    where it is named, lowered here, where a kernel this host could not lower would refuse the step
+    """A bf16 training step, its heads 64 wide, compiled ahead for a compile-only GPU of `generation` on this
+    host, which has no GPU attached: its attention the route the GPU takes (FlashAttention where the cell
+    declares it, its FFI targets lowered for the target the wheel is told, `attention_kernels.flash_target`),
+    and Rime's where it is named, lowered here, where a kernel this host could not lower would refuse the step
     (`selection.Unlowerable`; row 4616: every compile ahead's attention once ran as XLA's, and each GPU job
-    compiled its own step at run time). A generation whose own route is the template's compiles that step
-    once: named, it is the same program."""
+    compiled its own step at run time). A generation whose own route is Rime's compiles that step once:
+    named, it is the same program."""
     from dew.nn.kernels.generation import routes
     from dew.training.ahead import compile_ahead
 
     def attention(*named: str) -> set[str]:
-        trainer = fine_tune(MeshSpec().build(gpus(generation)))
+        trainer = fine_tune(MeshSpec().build(gpus(generation)), width=256, dtype="bfloat16")
         with routes() as taken, attended(attention=named[0]) if named else contextlib.nullcontext():
             compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
         return {route.kernel for route in taken if route.choice == "attention"}

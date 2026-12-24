@@ -72,8 +72,11 @@ def flash_architectures() -> tuple[str, ...] | None:
 
 
 def flash_target() -> tuple[str, int] | None:
-    """Target `(generation, multiprocessors)` for an assumed FlashAttention lowering, else None."""
-    if generation.assumption() is None:
+    """Target `(generation, multiprocessors)` a FlashAttention lowering is told: the GPU its call lowers for
+    (`generation.lowering_capability`: an assumed one's, or the compile-only device a step compiled ahead is
+    placed on, which the wheel cannot ask a device of this process about), None off a GPU or where its
+    resources are unknown."""
+    if generation.lowering_capability() is None:
         return None
     target = generation.gpu_target()
     return None if target.multiprocessors is None else (target.generation, target.multiprocessors)
@@ -779,13 +782,12 @@ def _attention_preferred(case: AttentionCase) -> str:
 
 
 def unlowered(kernel: str) -> str | None:
-    """Reason this host cannot compile-only lower `kernel` for the assumed target, or None."""
-    if gpu_placed():
+    """Reason this host cannot compile-only lower `kernel` for the GPU a call lowers for (an assumed one, or
+    a compile-only device it is placed on: `generation.lowering_capability`), or None."""
+    if gpu_placed() or kernel != 'cudnn' or generation.lowering_capability() is None:
         return None
     found = generation.assumption()
-    if kernel != 'cudnn' or found is None:
-        return None
-    if found.portable:
+    if found is not None and found.portable:
         return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
                 f"compiled for any {found.generation}: compile it for the run host's own GPUs "
                 "(`dew.training.ahead.host_gpus`)")
