@@ -28,7 +28,7 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
     from .chunked import _plain_bf16_head, _row_terms, _whole_logits, _widened, _without
 
     if not differentiable and unit_temp and _plain_bf16_head(precision, cap, excluded, 1.0, columns):
-        from dew.nn.kernels.templates.gemm import linear_ce
+        from dew.nn.kernels import linear_ce
 
         stored = linear_ce.head_terms(states, matrix, labels - first, best=predict)
         if stored is not None:

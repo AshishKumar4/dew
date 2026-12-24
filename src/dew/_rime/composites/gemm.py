@@ -554,7 +554,8 @@ def syrk(a: jax.Array, *extra: jax.Array, accumulate: bool = False, uses_pdl: bo
 
 
 def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, emit_best: bool,
-                      accurate: bool, uses_pdl: bool, requested_tile_n: int) -> tuple[jax.Array, ...]:
+                      accurate: bool, uses_pdl: bool, requested_tile_n: int,
+                      store_logits: bool = False) -> tuple[jax.Array, ...]:
     del accurate, uses_pdl
     x, w, targets = operands[0], operands[1], operands[2]
     bias = operands[3] if has_bias else None
@@ -584,19 +585,25 @@ def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, 
         best_local = jnp.argmax(tiled, axis=-1).astype(jnp.int32)
         best_global = (jnp.arange(col_tiles, dtype=jnp.int32)[None, :] * requested_tile_n + best_local).T
         out.append(best_global)
+    if store_logits:
+        out.append(logits.astype(x.dtype))
     return tuple(out)
 
 
 def linear_ce(x: jax.Array, w: jax.Array, targets: jax.Array, *, bias: jax.Array | None = None,
               round_logits: bool = False, emit_best: bool = False, accurate: bool = False,
-              uses_pdl: bool = False, requested_tile_n: int | None = None) -> tuple[jax.Array, ...]:
-    """Emit `rime.linear_ce` returning tile summary tensors `[col_tiles, M]`."""
+              uses_pdl: bool = False, requested_tile_n: int | None = None,
+              store_logits: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.linear_ce` returning tile summary tensors `[col_tiles, M]`, each vocabulary tile's best
+    column too where `emit_best`, and where `store_logits` the `[M, V]` logits after them in `x`'s dtype,
+    each as its softmax read it (rounded where `round_logits`, its bias added)."""
     tile_n = int(requested_tile_n) if requested_tile_n is not None else (128 if w.shape[0] >= 128 else 64)
     ops = [a for a in (x, w, targets, bias) if a is not None]
     return _emit(
         "rime.linear_ce", _linear_ce_decomp, *ops,
         has_bias=bias is not None, round_logits=round_logits, emit_best=emit_best,
-        accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n)
+        accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n,
+        store_logits=True if store_logits else None)
 
 
 def _linear_ce_merge_decomp(*operands: jax.Array, vocab_size: int, emit_best: bool,

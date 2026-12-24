@@ -28,6 +28,7 @@ from .common import (
     SCAN_TILE_ELEMS,
     CompositeOut,
     declined,
+    declined_here,
     planned,
     rime_composites_supported,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "block_quantize",
     "chunked_prefix_scan",
     "declined",
+    "declined_here",
     "depthwise_conv1d_bwd",
     "depthwise_conv1d_fwd",
     "diagonal_scan",

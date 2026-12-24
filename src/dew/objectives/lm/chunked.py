@@ -495,11 +495,11 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
     table = table.astype(operands)
     if (not predict and excluded is None and temperature == 1.0 and columns.scale is None
             and not picked and softcap is None):
-        from dew.nn.kernels.templates.gemm import linear_ce
+        from dew.nn.kernels import linear_ce
 
         # Its selector reads the operands' dtype: an unsupported one keeps this program, or refuses a
-        # `linear_ce='mosaic'` pin (`LINEAR_CE_OP`'s `dtype`).
-        ran = linear_ce.mosaic_linear_ce(
+        # `linear_ce='rime'` pin (`LINEAR_CE_OP`'s `dtype`).
+        ran = linear_ce.fused_linear_ce(
             flat.astype(operands), table, labels, bias=columns.bias, precision=precision)
         if ran is not None:
             loss, peak, mass, rests = ran
@@ -737,7 +737,7 @@ def _accumulate_vocab_tile_bwd(
     write_columns: Callable[[_Columns, _Columns, int | jax.Array], _Columns] | None = None,
 ):
     """Shared vocabulary-tile backward accumulator for `_bounded_head_bwd` and `_distill_bwd`: where `fused`,
-    each token tile's gradients through the template's products (`linear_ce.head_tile_gradients`), the
+    each token tile's gradients through Rime's GEMMs (`linear_ce.head_tile_gradients`), the
     further cotangent of its logits a loss adds (`beside` of the tile's first token and its size: a
     distillation's forward KL) formed in the same epilogue; else through `extra_cotangent`, added to the
     cross entropy's over the logits recomputed in `work`."""
@@ -759,7 +759,7 @@ def _accumulate_vocab_tile_bwd(
             tile_labels = raw_labels if map_labels is None else map_labels(raw_labels)
             h_slice = jax.lax.dynamic_slice_in_dim(flat, start, size)
             if fused:
-                from dew.nn.kernels.templates.gemm import linear_ce
+                from dew.nn.kernels import linear_ce
 
                 states_tile, matrix_tile = linear_ce.head_tile_gradients(
                     h_slice.astype(operands), product_matrix, tile_labels - first_col,
@@ -891,7 +891,7 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
     wherever its fused loss takes it (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
     if not _plain_bf16_head(precision, softcap, excluded, temperature, columns, picked, group):
         return False
-    from dew.nn.kernels.templates.gemm import linear_ce
+    from dew.nn.kernels import linear_ce
 
     return linear_ce.takes_head_gradients(states, table, labels, dtype=operands, precision=precision)
 
@@ -978,7 +978,7 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     table = table.astype(operands)
     stored = None
     if _plain_bf16_head(precision, softcap, excluded, temperature, columns, picked, group):
-        from dew.nn.kernels.templates.gemm import linear_ce
+        from dew.nn.kernels import linear_ce
 
         with jax.named_scope(HEAD_SCOPE):
             stored = linear_ce.head_terms(flat, table, labels, best=predict)
@@ -1294,7 +1294,7 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
         targets = jax.lax.dynamic_slice_in_dim(labels, start, size)
         given, stored = (sliced.astype(operands) if templated else None), None
         if given is not None:
-            from dew.nn.kernels.templates.gemm import linear_ce
+            from dew.nn.kernels import linear_ce
 
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
             stored = linear_ce.head_terms(given, product_matrix, targets, best=predict)

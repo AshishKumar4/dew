@@ -116,6 +116,19 @@ def declined(target_sm: str, launch: Callable, *operands) -> str | None:
     return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
 
 
+def declined_here(launch: Callable, *operands) -> str | None:
+    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: the
+    active JAX lowers no Rime composite, no target names Rime's GPU, or its planner declines them
+    (`declined`); None where they run."""
+    from dew._rime.rows_dispatch import target_sm
+
+    if not rime_composites_supported():
+        return "the active JAX build does not lower Rime composites"
+    if (sm := target_sm()) is None:
+        return "no target names Rime's GPU"
+    return declined(sm, launch, *operands)
+
+
 def _verdict(plan: XlaCompositePlanDict) -> str | None:
     """The planner's reason for refusing a composite's `plan` (`composite_plan`); None where it takes it."""
     return None if plan["admitted"] else (plan["reason"] or "declined")
