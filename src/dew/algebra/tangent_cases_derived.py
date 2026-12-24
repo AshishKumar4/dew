@@ -5,7 +5,7 @@ Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cas
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
   dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash, dew.algebra.tangent_cases.unit_rows.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-rime 0.2.3; measured on cpu.
+Measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU

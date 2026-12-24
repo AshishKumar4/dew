@@ -115,9 +115,11 @@ def started(code, offset):
         write(owner(), f"{STARTED}unfollowed")
         noted(starting=True)
         return None
-    if code.co_name == followed.OPENED[0] and code.co_filename.endswith(followed.OPENED[1]):
-        # Registered after jax's own clean-up, so it reads the pool before the backend closes.
-        if sys._getframe(1).f_locals.get("platform") in followed.GPUS:
+    if (given := followed.gpu(code, sys._getframe(1).f_locals.get("platform"))) is not None:
+        if given:
+            write(owner(), followed.RIME_LIBRARY)
+        if given == "pool":
+            # Registered after jax's own clean-up, so it reads the pool before the backend closes.
             atexit.register(peaked)
         return None
     name = code.co_filename

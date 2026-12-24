@@ -184,6 +184,25 @@ def distribution(name: str) -> bytes:
     return hashlib.sha256("\n\n".join(held).encode()).digest() if held else MISSING
 
 
+def rime_part(name: str) -> bytes:
+    """What a run that took public name `name` of the installed `rime`, or read the library `name` of it,
+    takes of it (followed.py's `RIME`): the digest of the sources that name rests on, which its wheel carries
+    (`rime/parts.json`), or `MISSING` where it has none of that name. All of the package, its pins
+    (`distribution`), for no name and for a wheel that carries no table."""
+    tables = sorted(Path(".").glob(".venv-*/lib/python3*/site-packages/rime/parts.json"))
+    if not name or not tables:
+        return distribution("rime")
+    held = _parts(str(tables[-1]), tables[-1].stat().st_mtime_ns).get(name)
+    return MISSING if held is None else held.encode()
+
+
+@functools.lru_cache(maxsize=2)
+def _parts(path: str, stamp: int) -> dict[str, str]:
+    """The digests in the table at `path`, read once while its modification time is `stamp`."""
+    table = json.loads(Path(path).read_text())
+    return table["names"] | table["files"]
+
+
 @functools.lru_cache(maxsize=16)
 def _locked(path: str, stamp: int) -> dict[str, str]:
     """The pins of the lock at `path` (`pins`), read once while its modification time is `stamp`."""
@@ -365,7 +384,8 @@ def contents(name: str) -> bytes:
     `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
     finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
-    is its pins in the locks (`distribution`)."""
+    is its pins in the locks (`distribution`), and a name it took of rime (`RIME`), that name's part of the
+    wheel (`rime_part`)."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -376,6 +396,8 @@ def contents(name: str) -> bytes:
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
+    if name.startswith(followed.RIME):
+        return rime_part(name.removeprefix(followed.RIME))
     if followed.CODE in name:
         path, _, executed = name.partition(followed.CODE)
         if not Path(path).is_file():
