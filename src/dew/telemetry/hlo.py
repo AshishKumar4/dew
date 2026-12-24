@@ -447,9 +447,12 @@ def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule]:
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
     """Whether Rime's PJRT plugin compiled `compiled` (`RIME_PLATFORMS`): to a plan of its own, of which no
-    HLO module is."""
-    executable = compiled.runtime_executable()
-    return executable is not None and executable.client.platform in RIME_PLATFORMS
+    HLO module is. A program compiled for devices this process has not (`communicators.loaded_program`) XLA
+    compiled."""
+    from dew.communicators import loaded_program
+
+    loaded = loaded_program(compiled)
+    return loaded is not None and any(device.platform in RIME_PLATFORMS for device in loaded.devices)
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:
