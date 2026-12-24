@@ -124,7 +124,7 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, held: int, decay: str, del
 
 
 def _forward(query, key, value, g, beta, state, reads, chunks, forks, scale: float, decay: str, keep: bool,
-             held: int, delta: bool):
+             held: int, delta: bool, readout: tuple[str, int]):
     begins = _segment_begins(chunked.dense_table(*value.shape[:2]) if chunks is None else chunks,
                              value.shape[1])
     exps = None if g is None else _cumulated(g, begins)
@@ -133,12 +133,13 @@ def _forward(query, key, value, g, beta, state, reads, chunks, forks, scale: flo
     w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, reads, chunks, forks, held,
                                                  decay, delta)
     out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks=chunks,
-                                              decay=decay)
+                                              decay=decay, readout=readout[0], ranks=readout[1])
     memory = checkpoint_name((w, inverse, states, corrected), Residual.DELTA_MEMORY) if keep else None
     return (out, final), (scaled, key, value, beta, exps, begins, state, reads, chunks, forks, memory)
 
 
-def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, residual, cotangent):
+def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int],
+              residual, cotangent):
     scaled, key, value, gates, exps, begins, state, reads, chunks, forks, memory = residual
     dout, dfinal = cotangent
     if memory is None:
@@ -151,10 +152,11 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, resi
     # A forked call's given memories' gradients in the entering state's place (`composites.chunked`).
     exits, dh0, dcorrected, *_ = _rime_composites.recurrence_chunk_bwd_dq_dh(
         scaled, key, dout, w, exps, dfinal.astype(jnp.float32), chunks=chunks, forks=forks,
-        given=0 if forks is None else state.shape[1], held=held, decay=decay, delta_rule=delta)
+        given=0 if forks is None else state.shape[1], held=held, decay=decay, delta_rule=delta,
+        readout=readout[0], ranks=readout[1])
     dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
-        decay=decay, delta_rule=delta)
+        decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1])
     dk, dreads = dk.astype(jnp.float32), None
     if delta:
         # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and
@@ -180,14 +182,15 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, resi
 
 
 def _primal(query, key, value, g, beta, state, reads, chunks, forks, scale: float, decay: str, keep: bool,
-            held: int, delta: bool):
-    return _forward(query, key, value, g, beta, state, reads, chunks, forks, scale, decay, keep, held,
-                    delta)[0]
+            held: int, delta: bool, readout: tuple[str, int]):
+    return _forward(query, key, value, g, beta, state, reads, chunks, forks, scale, decay, keep, held, delta,
+                    readout)[0]
 
 
 rule = derivatives.bind(
     derivatives.Statement("test_the_rime_delta_rule_holds_its_orders",
-                          law=derivatives.Reverse(_forward, _backward), nondiff_argnums=(9, 10, 11, 12, 13)),
+                          law=derivatives.Reverse(_forward, _backward),
+                          nondiff_argnums=(9, 10, 11, 12, 13, 14)),
     derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 """The chunked delta rule on Rime's launches, `(out, final)`, or the linear rule's (`delta` false, `S' = D S +
 beta k v^T`: no WY form, its values written at their gate as the states' launch takes them): queries and keys
@@ -199,13 +202,14 @@ Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + bet
 a packed row's chunk table (`chunk_table`) or None, and a forked call's forks table (`fork_table`) or None;
 `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the backward reads the forward's
 memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's documents leave their finals in,
-`delta` the rule. A forked call's `state` is its given memories `[B, S', Hv, Dk, Dv]` fp32, each document
-entering its slot of them or of the held. The output in the values' dtype, the final state fp32 (a forked
-call's row's last document's)."""
+`delta` the rule, `readout` the state each query reads (`local_rule`'s). A forked call's `state` is its given
+memories `[B, S', Hv, Dk, Dv]` fp32, each document entering its slot of them or of the held. The output in the
+values' dtype, the final state fp32 (a forked call's row's last document's)."""
 
 
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, loads=None, stores=None, *,
-               segments: int | None, scale: float, held: int = 0, delta: bool = True):
+               segments: int | None, scale: float, held: int = 0, delta: bool = True,
+               readout: tuple[str, int] = ("after", 1)):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]` at most `segments` a row, each a sequence of its own, the row's first
@@ -213,11 +217,13 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, loads
     erases along them, read in the keys' dtype as the WY launch reads its keys. A forked call's documents
     (`loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`) each enter their slot of `state`'s
     given memories `[B, S', Hv, Dk, Dv]` or of those they leave. The linear rule's where not `delta`, its
-    write gate `beta` or None."""
+    write gate `beta` or None. Each query reads the state `readout` names, `(form, ranks)`
+    (`composites.chunked.READOUTS`: after its token's update, before it, or apart from each group of `ranks`
+    tokens' writes)."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     chunks = None if starts is None else chunk_table(starts, segments)
     forks = None if loads is None else fork_table(chunks, starts, loads, stores)
     wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     return rule(query, key, value, *wide, reads, chunks, forks, scale, decay, not recomputed_memory(), held,
-                delta)
+                delta, readout)

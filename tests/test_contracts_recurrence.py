@@ -246,22 +246,25 @@ def _chunked_delta_arms(packed: bool) -> tuple:
 
 def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value_heads: int, width: int,
                     length: int, per_key: bool, unit_keys: bool = False, fixture: int | None = None,
-                    memory: bool = True):
+                    memory: bool = True, own: bool = False):
     """A delta rule's operands `(query, key, value, g, beta, state)`, their direction and the outputs'
     cotangents, a cell's draws 0 to 2 at `seed` (`draw_stream`, its `salt`; seed zero's from `fixture` where
     another cell's fixture is its own): queries, values and memory at `scale`, keys at it or of unit norm, a
-    log decay in (-inf, 0) a head or a key dimension, write gates in (0, 1)."""
+    log decay in (-inf, 0) a head or a key dimension, write gates in (0, 1), and with `own` a weight of a
+    token's own write `[Hv, Dk]` (RWKV6's bonus) after them."""
     def stream(at):
         return draw_stream(salt, seed, at, fixture=None if fixture is None else fixture + at)
 
     q = (1, length, key_heads, width)
     v = (1, length, value_heads, width)
     state = ((1, value_heads, width, width),) if memory else ()
-    query, key, value, decay, gate, *initial = normal_draw(
-        stream(0), q, q, v, v if per_key else v[:-1], v[:-1], *state)
+    weights = ((value_heads, width),) if own else ()
+    query, key, value, decay, gate, *rest = normal_draw(
+        stream(0), q, q, v, v if per_key else v[:-1], v[:-1], *state, *weights)
+    initial, weight = rest[:len(state)], rest[len(state):]
     key = key / jnp.linalg.norm(key, axis=-1, keepdims=True) if unit_keys else key * scale
     primals = (query * scale, key, value * scale, -jax.nn.softplus(decay), jax.nn.sigmoid(gate),
-               *(x * scale for x in initial))
+               *(x * scale for x in initial), *(0.5 * x for x in weight))
     drawn = normal_draw(stream(1), *(x.shape for x in primals))
     direction = tuple(along * (scale if at in (0, 2, 5) or (at == 1 and not unit_keys) else 1.0)
                       for at, along in enumerate(drawn))
@@ -1026,17 +1029,27 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
                           seeds=seeds)
 
 
-RIME_DELTA_UNITS = tuple(itertools.product((True, False), (False, True), (False, True),
-                                           PRODUCT_ORDER_SETS))
+RIME_READOUTS = ((False, True, True, 'before', True), (False, False, True, 'apart', False),
+                 (True, False, False, 'before', False))
+"""The Rime chunked rules' cells reading another state than after each update (the rule, a key dimension's
+decay, packed documents, the readout, an own write's weight): the linear rule before the update along a key
+dimension's decay, its own write weighed (RWKV6's), apart from its own write under a head's (Mamba-3's), and
+the delta rule before the update."""
+
+RIME_DELTA_UNITS = (
+    tuple((delta, per_key, packed, 'after', False, taken) for delta, per_key, packed, taken
+          in itertools.product((True, False), (False, True), (False, True), PRODUCT_ORDER_SETS))
+    + tuple((*cell, taken) for cell in RIME_READOUTS for taken in PRODUCT_ORDER_SETS))
 """The Rime chunked rules' cells: the delta rule or the linear rule, a head's decay or a key dimension's, a
-row whole or packed documents, over the order sets a rule bound per product runs (`PRODUCT_ORDER_SETS`)."""
+row whole or packed documents, read after each update or in `RIME_READOUTS`' readouts, over the order sets a
+rule bound per product runs (`PRODUCT_ORDER_SETS`)."""
 
 RIME_DELTA_CUTS = (0, 30, 101)
 """The packed cells' documents' first tokens over 130: a tail alone, a chunk and a tail, a tail; the row's
 first continuing its entering state."""
 
 
-@pytest.mark.shards(units=16, per_task=2)
+@pytest.mark.shards(units=22, per_task=2)
 def test_the_rime_delta_rule_holds_its_orders():
     """The chunked delta rule on Rime's launches (`rime_delta.rule`; its composites' decompositions off a GPU,
     lowered for an H100) as a layer's route reaches it (`recurrence_chunk.chunk_gated_delta_rule`, the route
@@ -1044,61 +1057,70 @@ def test_the_rime_delta_rule_holds_its_orders():
     linear rule's as GLA's and Mamba-2's reach it (`recurrence_chunk.chunk` without the delta rule, its
     write at its gate): two value heads reading one key head of 64, from an entering state, over 130 tokens
     (two chunks and a tail), whole or as packed documents each a chunk table's chunks of its own
-    (`RIME_DELTA_CUTS`), a head's decay or a key dimension's; its output and final state against the token
-    recurrence, beside the portable route's on the same operands, at unit inputs and near float32's least
-    normal."""
-    def check(delta, per_key, packed, taken):
+    (`RIME_DELTA_CUTS`), a head's decay or a key dimension's, each query reading the state after its token's
+    update, before it (its own write weighed, RWKV6's) or apart from its own write (`RIME_READOUTS`); its
+    output and final state against the token recurrence, beside the portable route's on the same operands,
+    at unit inputs and near float32's least normal."""
+    def check(delta, per_key, packed, readout, own, taken):
         for edge in ("normal", "near the least normal"):
-            assert_rime_delta_contract(per_key, packed, edge, taken, SIZED_SEEDS, delta=delta)
+            assert_rime_delta_contract(per_key, packed, edge, taken, SIZED_SEEDS, delta=delta,
+                                       readout=readout, own=own)
 
     _order_cells("the Rime delta rule's units", RIME_DELTA_UNITS, check)
 
 
 def assert_rime_delta_contract(per_key: bool, packed: bool, edge: str, taken: str, seeds: int, *,
-                               delta: bool = True) -> None:
+                               delta: bool = True, readout: str = 'after', own: bool = False) -> None:
+    salt = 2690 + 2 * per_key + packed + 4 * (not delta) + 8 * ('after', 'before', 'apart').index(readout)
+
     def draw(seed, scale):
         primals, direction, cotangent = delta_rule_draw(
-            2690 + 2 * per_key + packed + 4 * (not delta), seed, scale, key_heads=1, value_heads=2, width=64,
-            length=130, per_key=per_key)
+            salt, seed, scale, key_heads=1, value_heads=2, width=64, length=130, per_key=per_key, own=own)
         return primals, direction, jnp.concatenate([part.ravel() for part in cotangent])
 
-    rule, portable, recurrent = _rime_delta_arms(packed, delta)
+    rule, portable, recurrent = _rime_delta_arms(packed, delta, readout, own)
     form = ('kda' if per_key else 'gdn') if delta else f"linear ({'key' if per_key else 'head'} decay)"
-    label = f"the rime {form} rule{' of packed documents' if packed else ''} {edge}"
+    label = (f"the rime {form} rule read {readout}{', its own write weighed' if own else ''}"
+             f"{' of packed documents' if packed else ''} {edge}")
     assert_drawn_contract(rule, draw, SCALES[edge], label, truth_fn=recurrent, plain_fn=portable,
                           taking=PRODUCT_ORDER_SETS[taken], seeds=seeds)
 
 
 @functools.cache
-def _rime_delta_arms(packed: bool, delta: bool = True) -> tuple:
-    """The Rime delta rule's arms, or the linear rule's (`delta` false), `(rule, portable, recurrence)`, each
-    its output and final state flattened, jitted once a process for its documents (`packed`: a site
-    constant), so the order programs `contract_support` makes once a function serve every edge and order
-    set: Rime's route and the portable one on the queries, keys and values a layer hands a kernel, in bf16,
-    and the token recurrence."""
+def _rime_delta_arms(packed: bool, delta: bool = True, readout: str = 'after', own: bool = False) -> tuple:
+    """The Rime delta rule's arms, or the linear rule's (`delta` false), each query reading the state
+    `readout` names, its own write weighed by the last operand where `own` (`Hooks.own_weight`), `(rule,
+    portable, recurrence)`, each its output and final state flattened, jitted once a process for its
+    documents (`packed`: a site constant), so the order programs `contract_support` makes once a function
+    serve every edge and order set: Rime's route and the portable one on the queries, keys and values a
+    layer hands a kernel, in bf16, and the token recurrence."""
     starts = (jnp.zeros((1, 130), bool).at[0, list(RIME_DELTA_CUTS[1:])].set(True) if packed else None)
     segments = len(RIME_DELTA_CUTS) if packed else None
 
     def routed(kernel):
-        def run(query, key, value, g, beta, state):
+        def run(query, key, value, g, beta, state, *weight):
             tokens = tuple(x.astype(jnp.bfloat16) for x in (query, key, value))
             with (generation.assumed("sm90" if INTERPRETED else None),
                   generation.chosen(gated_delta_rule=kernel)):
-                if delta:
+                if delta and readout == 'after':
                     out, final = recurrence_chunk.chunk_gated_delta_rule(
                         *tokens, g, beta, state, starts=starts, max_segments=segments)
                 else:
-                    hooks = recurrence.Hooks(scale=query.shape[-1] ** -0.5, delta=False, write_gate=True,
-                                             decay='vector' if g.ndim == 4 else 'scalar')
+                    hooks = recurrence.Hooks(scale=query.shape[-1] ** -0.5, delta=delta, write_gate=not delta,
+                                             decay='vector' if g.ndim == 4 else 'scalar', reads=readout,
+                                             own_weight=own)
+                    gated = dict(log_decay=g, beta=beta, **({'own': weight[0]} if own else {}))
                     out, final = recurrence_chunk.chunk(
-                        hooks, recurrence_chunk.Chunk(*tokens, state=state, starts=starts, log_decay=g,
-                                                      beta=beta), max_segments=segments)
+                        hooks, recurrence_chunk.Chunk(*tokens, state=state, starts=starts, **gated),
+                        max_segments=segments)
             return out.astype(jnp.float32), final
 
         return jax.jit(flattened(run))
 
     def recurrent(*operands):
-        rule = functools.partial(delta_rule_support.rule_math, delta=delta)
+        operands, weight = operands[:6], operands[6:]
+        rule = functools.partial(delta_rule_support.rule_math, delta=delta, readout=readout,
+                                 own=weight[0] if own else None)
         cuts = (RIME_DELTA_CUTS,) if packed else None
         return delta_rule_support.recurrence(*operands, cuts=cuts, rule=rule)
 
