@@ -17,7 +17,7 @@ import rime as _rime
 
 from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
-from dew._rime.rows_dispatch import accepts, target_sm
+from dew._rime.rows_dispatch import accepts, rime_ready, target_sm
 
 from .kernels import generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
@@ -613,7 +613,10 @@ FLASH = Kernel[AttentionCase]('flash', (*FLASH_SUPPORTS, *FLASH_BACKWARD), rever
 CUDNN_NEEDS = (_FAST, *CUDNN_SUPPORTS)
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
 XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
-RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, TF32_PRODUCTS))
+_RIME_RUNTIME = _Need('rime_runtime', lambda case: rime_ready(),
+                      "the active JAX build carries no `rime.*` composite across its transformations (vmap, "
+                      "checkify), as every Rime launch requires (`rows_dispatch.rime_ready`)", row=INHERENT)
+RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, TF32_PRODUCTS, _RIME_RUNTIME))
 FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (*FLASH_SUPPORTS, *RIME_SUPPORTS))
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *RIME_SUPPORTS))
 
@@ -796,7 +799,7 @@ DECODE_QUERIES = 16
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, PRODUCTS)),
+    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, PRODUCTS, _RIME_RUNTIME)),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, PRODUCTS), reverse_only=True),
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True),
