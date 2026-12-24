@@ -1,6 +1,7 @@
 """A run of a small language model that keeps its step for its next process (`test_kept_steps`), alone or as
 one process of a pool."""
 
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -28,7 +29,9 @@ def mode_run(args) -> dict:
     it took and the candidates it says it judged. `args.phased`, over two phases of data, its middle layer
     running one pass in the first (two steps) and two in the second; `args.diloco`, over two groups of a
     device each, which meet every two updates. With `args.failing`, the last process cannot `get` the steps
-    the cache holds, or the first `replace` one in it, and what each process raised is its report."""
+    the cache holds, or the first `replace` one in it, and what each process raised is its report; with
+    `first`, the first step's write alone fails and the next takes seconds, and the report counts those begun
+    and those ended by the time the run raised."""
     # Read once this process joined its pool, which must be before it reads its devices, as that module does.
     from test_plan import LIMIT, windows
 
@@ -45,6 +48,24 @@ def mode_run(args) -> dict:
     rows = Memory([{"text": np.full(33, row, np.int32)} for row in range(16)]).repeat().batch(4)
     data = (compile(phases(Phase(rows, Steps(2)), Phase(rows)), read="indexed", loading=Loading(workers=0))
             if args.phased else windows(SimpleNamespace(train=args.train, val=args.val), seq_len=32))
+    if args.failing == "first":
+        replace, begun, ended = LRUCache.replace, [], []
+
+        def late(cache, key, *written):
+            if key.startswith("dew-step-"):
+                begun.append(key)
+                if len(begun) == 1:
+                    raise OSError("the cache's disk is gone")
+                time.sleep(5)
+            replace(cache, key, *written)
+            ended.append(key)
+
+        with mock.patch.object(LRUCache, "replace", late):
+            try:
+                trainer.fit(data, steps=args.steps, log_every=100)
+            except OSError as failure:
+                return {"raised": type(failure).__name__, "begun": len(begun),
+                        "ended": sum(key.startswith("dew-step-") for key in ended)}
     if args.failing:
         held = getattr(LRUCache, args.failing)
         failing = 0 if args.failing == "replace" else jax.process_count() - 1
@@ -81,5 +102,5 @@ if __name__ == "__main__":
     parser.add_argument("--accumulation", type=int, required=True)
     parser.add_argument("--phased", action="store_true")
     parser.add_argument("--diloco", action="store_true")
-    parser.add_argument("--failing", choices=("get", "replace"))
+    parser.add_argument("--failing", choices=("get", "replace", "first"))
     serve_mode(MODES, parser.parse_args())

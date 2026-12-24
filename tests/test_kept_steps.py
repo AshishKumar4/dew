@@ -169,6 +169,14 @@ def test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded(r
     assert not resumed["missed"], resumed["missed"]
 
 
+def test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written(ran):
+    """A run over two phases whose cache refuses the first phase's step and is slow to take the second's: it
+    raises that refusal, as JAX is asked to, once the second is written. It raised at the first of the writes
+    to fail, and left the other's thread writing past the run."""
+    (report,) = ran("run", 4, accumulation=1, phased=True, failing="first")
+    assert report == {"raised": "OSError", "begun": 2, "ended": 1}
+
+
 def test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh(ran):
     """A run whose devices had less room than the first to keep a step, so its search took another split or
     recomputed: resumed, it takes the step that search settled on, the one candidate it says it judged, and

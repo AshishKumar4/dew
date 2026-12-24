@@ -1588,10 +1588,11 @@ class StepCompiler[L, E](Ladder[L, E]):
         return kept
 
     def steps_kept(self) -> None:
-        """Wait for each step kept for the run's next process to be written, raising the first failure of a
-        cache whose errors JAX is asked to raise (`kept_steps.keep`): a run's cleanup, which its processes
-        agree on, so each raises."""
+        """Wait for every step kept for the run's next process to be written or to fail, then raise the first
+        failure of a cache whose errors JAX is asked to raise (`kept_steps.keep`): a run's cleanup, which its
+        processes agree on, so each raises, and which leaves none of its threads writing."""
         writing, self._keeps = self._keeps, []
+        futures.wait(writing)
         for written in writing:
             written.result()
 

@@ -506,15 +506,17 @@ def mode_refused_server(args) -> dict:
     """One server over the pool's devices, each stated to hold a GPU's memory, prepared for prompts of two
     widths and then serving two on each process, where the last process's compiler alone refuses each program
     that takes two prompts a group for want of it, with `prefill` their prefill on a mesh of its own, of two
-    devices a process, before their step; then, each device stated to hold more and none refused, serving two
-    more. The admissions this process holds a step of and those it has refused before that, the most prompts a
-    step admitted after, and what its prompts drew."""
+    devices a process, before their step; then, each device stated to hold more and none refused, serving
+    two as the last process's room is gone each time a step is asked for again in it, and two more as it
+    stays. The admissions this process holds a step of and those it has refused before that, the most
+    prompts a step admitted while its room went and after, and what its prompts drew."""
     import jax
     import pytest
     from model_support import initialized, serving_task
     from serving_support import narrowing
     from test_serving_room import admits, refused_for_memory, sizes_run
 
+    from dew.inference import serving_programs
     from dew.inference.loading import place
     from dew.inference.serving import Server
     from dew.interop.decoder_parts import decoder_axes
@@ -552,12 +554,19 @@ def mode_refused_server(args) -> dict:
             server.programs.over.refused))
         serve(server)
     with stand_in_gpus(jax.devices(), 1 << 41, share=1.0):
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == processes - 1:
+                patch.setattr(serving_programs, "least_spare",
+                              lambda devices: (1 << 41) * bool(server.programs.over.refused))
+            serve(server)
+            server.programs.drained()
+            going = max(size.rows for size in sizes_run(server))
         for _ in range(2):
             server.programs.calls.clear()
             serve(server)
             server.programs.drained()
-    return {"held": held, "refused": refused, "most": max(size.rows for size in sizes_run(server)),
-            "drawn": drawn}
+    return {"held": held, "refused": refused, "going": going,
+            "most": max(size.rows for size in sizes_run(server)), "drawn": drawn}
 
 
 def mode_crossed_loads(args) -> dict:
