@@ -922,19 +922,6 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     if taken is not None:
         return _scattered(taken, scatter)
     tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute, hooked=not packed)
-    if isinstance(stack, formats.MxFp8Bank):
-        from dew.nn.kernels import mxfp8_grouped
-
-        apart = _sums_after(scatter, packed)
-        b_in = None if bias is None else jnp.asarray(rounded_operand(bias, compute), compute)
-        with _named(implementation):
-            mx_val, ran = mxfp8_grouped.project_or_decode(
-                tokens, stack, group_sizes, compute=compute, precision=precision, layer=layer, gather=rows,
-                scatter=None if (apart or isinstance(scatter, Combined)) else scatter, bias=b_in,
-                weight_axes=weight_axes)
-        if ran:
-            return _combined_with(mx_val, scatter) if isinstance(scatter, Combined) and apart else mx_val
-        stack, layer, packed = mx_val, None, False
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
         # layer or biased (`combined.Combined`'s), or a partial sum, whose rows are summed after
@@ -982,22 +969,6 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
     return first_rows, second_rows
 
 
-def _mxfp8_gated(x, gate_stack: formats.MxFp8Bank, up_stack: formats.MxFp8Bank, down,
-                 gate_layer, group_sizes, compute, implementation, precision, activation: str,
-                 limit, scatter) -> jax.Array:
-    from dew.nn.kernels import mxfp8_grouped
-
-    tokens, rows = _streamed(_plain_rows(x, compute), compute, hooked=False)[:2]
-    with _named(implementation):
-        hid = mxfp8_grouped.mxfp8_grouped_gated(
-            tokens, gate_stack, up_stack, group_sizes, activation=activation, limit=limit,
-            compute=compute, precision=precision, layer=gate_layer, gather=rows, out_dtype=compute,
-            weight_axes=EXPERT_AXES['gate_proj'])
-    return _computed(expert_projection(
-        hid, down, group_sizes, compute, implementation, precision, scatter=scatter,
-        weight_axes=EXPERT_AXES['down_proj']), compute)
-
-
 def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
                   up: _ExpertKernel | Layered, down: _ExpertKernel | Layered, group_sizes: jax.Array,
                   dtype: Dtype | None, implementation: str, precision: PrecisionLike,
@@ -1009,7 +980,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                   partial: tuple[str, ...] = ()) -> jax.Array:
     """A gated expert MLP's output (gate, up, down projections of `x`'s expert-sorted rows with `activation`,
     clamped by `limit`), fusing gate+up+activation when `gated_mlp.fuses_grouped` chooses fused (via the GEMM
-    template's `gated_hook` or prepacked `MxFp8Bank` `mxfp8_grouped_gated`), else running apart (`_apart` +
+    template's `gated_hook`), else running apart (`_apart` +
     `gated_product` + `expert_projection`) or through a recipe chain (`_recipe_chain`). Outputs keep
     `compute` dtype; `scatter`, `scales`, `noted`, and `adapted` match `expert_projection`. Where a mesh axis
     the partitioner holds splits the hidden features, each device runs the whole MLP over its own share of
@@ -1032,37 +1003,26 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
             else gated_hook(activation, limit))
     gate_stack, gate_layer = (gate.stack, gate.layer) if isinstance(gate, Layered) else (gate, None)
     up_stack, up_layer = (up.stack, up.layer) if isinstance(up, Layered) else (up, None)
-    mxfp8_pair = (isinstance(gate_stack, formats.MxFp8Bank) and isinstance(up_stack, formats.MxFp8Bank)
-                  and gate_layer is up_layer and scales is None and noted is None)
     packed = isinstance(gate_stack, _PACKED_EXPERTS)
     with _named(implementation):
         # Asked of every call so the selector reports each grouped MLP's route; `whole` tracks whether the
-        # launches read every operand whole (or packed-sharded across aligned automatic axes for MxFp8Bank).
+        # launches read every operand whole.
         tokens, rows, prologue = (paired[:3] if paired is not None else
                                   (x.tokens, x.rows, {}) if isinstance(x, Gathered) else
                                   (x.codes, None, {}) if isinstance(x, formats.MxFp8) else (x, None, {}))
         permutation = None if isinstance(scatter, Combined) else scatter
-        from dew.nn.kernels import mxfp8_grouped
-
-        whole = (mxfp8_grouped.admits_sharding(
-            tokens, (gate_stack, up_stack), group_sizes, gate_layer, rows, None, None,
-            EXPERT_AXES['gate_proj'])
-            if mxfp8_pair else launched_whole(paired, down_stack, group_sizes, permutation))
+        whole = launched_whole(paired, down_stack, group_sizes, permutation)
         fused = fuses_grouped(
             jax.ShapeDtypeStruct(tokens.shape, compute),
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
                                  None if isinstance(down_stack, _PACKED_EXPERTS) else
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
             precision, None if isinstance(activation, Situ) else (activation, limit),
-            paired=(paired is not None and down_layer is paired[-1]) or mxfp8_pair,
+            paired=paired is not None and down_layer is paired[-1],
             down_prologue=not recipe_takes_experts(down_stack),
             whole=whole, group_sizes=group_sizes,
-            gather=rows, scatter=permutation, layer=gate_layer if mxfp8_pair else down_layer,
-            prologue=prologue.get('prologue'), adapted=adapted is not None, packed_mx=mxfp8_pair)
-    if (mxfp8_pair and fused and isinstance(activation, str)
-            and isinstance(gate_stack, formats.MxFp8Bank) and isinstance(up_stack, formats.MxFp8Bank)):
-        return _mxfp8_gated(x, gate_stack, up_stack, down, gate_layer, group_sizes, compute, implementation,
-                            precision, activation, limit, scatter)
+            gather=rows, scatter=permutation, layer=down_layer,
+            prologue=prologue.get('prologue'), adapted=adapted is not None)
     # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
     # `hook` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):

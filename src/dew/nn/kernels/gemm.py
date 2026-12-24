@@ -115,6 +115,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import (
+    MXFP8 as MXFP8_BLOCKS,
     NVFP4 as NVFP4_BLOCKS,
     SCALE_DEPTH,
     bf16_part_count,
@@ -644,22 +645,71 @@ def _packed_takes(refused: tuple) -> bool:
 
 def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, epilogue: Hook,
                   out_dtype, layer, gather, scatter, interpret_on_cpu: bool) -> tuple:
-    """Route `MxFp8Bank` through the single shared `mxfp8_grouped.project_or_decode` adapter: returns
-    `(rhs, layer, out)` directly when packed grouped execution ran, `(decoded, None, None)` when decoded for
-    ordinary `gemm`, or `(rhs, layer, None)` unchanged for any other matrix."""
+    """An `MxFp8Bank`'s product as its planes lie: `(rhs, layer, out)` where Rime's GEMM reads the codes and
+    scales where they lie (`_rime_mxfp8`, a plain product its planner takes: no hook, no combine), else
+    `(decoded, None, None)`, the bank's call's layer decoded in `compute` for this product alone
+    (`launches.tied`) for the ordinary product; `(rhs, layer, None)` for any other matrix."""
+    del precision
     if not isinstance(rhs, MxFp8Bank):
         return rhs, layer, None
-    from dew.nn.kernels import mxfp8_grouped
+    from dew.nn.kernels import launches
 
     compute_dt = jnp.dtype(lhs.dtype if compute is None else compute)
-    scatter_idx = None if isinstance(scatter, combined.Combined) else scatter
-    direct = (group_sizes is not None and epilogue.fn is None and _packed_takes(refused)
-              and not isinstance(scatter, combined.Combined))
-    projected, ran = mxfp8_grouped.project_or_decode(
-        lhs, rhs, group_sizes if direct else None, compute=compute_dt, precision=precision,
-        layer=layer, gather=gather, scatter=scatter_idx if direct else None, out_dtype=out_dtype,
-        interpret=interpret_on_cpu)
-    return (rhs, layer, projected) if ran else (projected, None, None)
+    dense = group_sizes is None
+    if (epilogue.fn is None and _packed_takes(refused) and not isinstance(scatter, combined.Combined)
+            and compute_dt == jnp.dtype(jnp.bfloat16)):
+        sizes = jnp.asarray([lhs.shape[0]] if dense else group_sizes, jnp.int32)
+        first = None if layer is None else jnp.asarray(layer, jnp.int32) * rhs.codes.shape[1]
+        table = None if gather is None else gather_rows(gather)
+        operands = _abstract(lhs, grouped_spec(rhs.codes), grouped_spec(rhs.scales), sizes, table, first)
+        if rime_refusal(functools.partial(_rime_mxfp8, dense=dense), operands) is None:
+            run = functools.partial(_rime_mxfp8, dense=dense)
+            out = _interpreted(run, interpret_on_cpu, lhs, rhs.codes, rhs.scales, sizes, table, first)
+            return rhs, layer, scattered(out, scatter).astype(out_dtype or compute_dt)
+    selected = rhs.layer(layer) if layer is not None else rhs
+    return launches.tied(selected.admitted(), lhs).decoded(compute_dt), None, None
+
+
+@functools.cache
+def _mxfp8_read(*, grouped: bool) -> str:
+    """The program Rime's GEMM reads an `MxFp8Bank`'s codes through, its elements: each E4M3 code (its lane,
+    widened exactly) times its 32-deep block's E8M0 scale (`bits.e8m0_decoded`, a side over the bank's rows
+    and blocks of its depth, a bank's by its group), exact in bfloat16."""
+    from dew._rime import hooks as rime_hooks
+
+    from .templates.axes import depth_blocks
+
+    axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(MXFP8_BLOCKS.depth))
+    tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint8)
+    return rime_hooks.program(lambda code, scale: code * bits.e8m0_decoded(scale), 1, [(tile, axes)],
+                              ('rows', 'depth'), jnp.float32, (jnp.bfloat16,))
+
+
+def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
+                dense: bool) -> jax.Array:
+    """The rows (bfloat16, `gather`'s where given) times each group's MXFP8 matrix read where its codes and
+    scales lie on Rime's GEMM (`_mxfp8_read`), a stack's layer's from `first`, in fp32: each value its code
+    times its block's scale, exact. Rime reads a bank's codes from `first` and its read's sides by the call's
+    groups, so the block scales are the call's groups' alone."""
+    from dew._rime import composites as rime
+
+    codes = jax.lax.stop_gradient(as_groups(codes))
+    scales = jax.lax.stop_gradient(as_groups(jax.lax.bitcast_convert_type(scales, jnp.uint8)))
+    rows = rows.astype(jnp.bfloat16)
+    if dense:
+        made = rime.gemm(rows, codes[0], scales[0], output_dtype=jnp.dtype(jnp.float32),
+                         prologue_b=_mxfp8_read(grouped=False))
+    else:
+        if first is not None:
+            scales = jax.lax.dynamic_slice_in_dim(scales, first, sizes.shape[0])
+        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
+        tables = () if gather is None else (gather.astype(jnp.int32),)
+        made = rime.grouped_gmm(rows, codes, offsets, *tables, scales, output_dtype=jnp.dtype(jnp.float32),
+                                gather_mode='gathered_rows' if tables else 'none',
+                                prologue_b=_mxfp8_read(grouped=True),
+                                first=None if first is None else jnp.reshape(first, (1,)))
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made
 
 
 def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple, *,
