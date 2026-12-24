@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import psutil
-from check1_wire import CELL, DRAWS, LATER, POOL, RECORDS
+from check1_wire import CELL, DRAWS, LATER, POOL, RECORDS, STAGES, judged
 from tool_support import load
 
 HOST = load("host", "tools/armada")
@@ -189,6 +189,8 @@ def sharded[P](label: str, payload: Callable[[int, int], P], units: int | None =
         if held is not None:
             for start, stop, found in pooled:
                 held(start, stop, found)
+        if units is not None:
+            judged(os.environ.get(STAGES), label=label, look=units)
         return [found for _, _, found in pooled]
     if units is None:
         raise ValueError(f"{label}: a run whole of a sharded site takes its units' count")
