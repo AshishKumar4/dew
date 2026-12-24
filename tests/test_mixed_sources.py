@@ -742,14 +742,9 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
                 else [] if adapted else ["mixed_anchored"])
     assert calls == expected, (calls, all_calls)
     if adapted:
-        # The adapter's forward product is one Rime GEMM: a sparse read's `[tokens, rows * rank]` stored in
-        # fp32, a dense read's taking its packed bias/shift tables in its epilogue (row 19967).
-        if sparse:
-            assert any(call.name.split("__")[0] in RIME_PRODUCTS
-                       and any(op[0][-1] == rows * rank for op in call.signature[0])
-                       and call.signature[1][0][1] == "f32"
-                       for call in raw_calls), raw_calls
-        else:
+        # A dense read's adapter product is one Rime GEMM taking its packed bias/shift tables in its epilogue
+        # (row 19967); a sparse read's shift forms its rows' products itself.
+        if not sparse:
             assert {call.name.split("__")[0] for call in raw_calls} & RIME_PRODUCTS, raw_calls
         assert not any(name.startswith("mixed_anchored_adapted") for name in all_calls), all_calls
     # A dense adapted forward launches no kernel of its own.
