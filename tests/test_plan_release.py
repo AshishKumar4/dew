@@ -98,6 +98,10 @@ def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
     # fewer frees is what it holds less than the rung's own group: from four, two free 200 and three 100.
     assert parting.after(dataclasses.replace(rung, ns_group=7), 100) == dataclasses.replace(rung, ns_group=6)
     assert parting.after(dataclasses.replace(rung, ns_group=4), 150) == dataclasses.replace(rung, ns_group=2)
+    # A release measured from four at a time to one, 200 freed where four hold 400 of the joins' 800, stands
+    # for all joined freeing 400: from four, two then free 100.
+    parting.measured(500, 300, 4)
+    assert (parting.estimate, parting.frees(2, 4)) == (400, 100)
     assert parting.after(dataclasses.replace(rung, ns_group=1), 100) is None
 
 
