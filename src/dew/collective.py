@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Callable, Iterator
+import math
+from collections.abc import Callable, Iterator, Sequence
 from typing import Literal, overload
 
 import jax
@@ -39,7 +40,7 @@ runs, as `process_allgather` replicated each leaf.
 """
 
 
-def _mesh(leaf: jax.Array) -> jax.sharding.Mesh | None:
+def _mesh(leaf: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.Mesh | None:
     """The concrete mesh `leaf` is laid out on, if it is laid out on one."""
     mesh = leaf.sharding.mesh if isinstance(leaf.sharding, NamedSharding) else None
     return mesh if isinstance(mesh, jax.sharding.Mesh) else None
@@ -49,29 +50,37 @@ def _identity(*values: jax.Array) -> tuple[jax.Array, ...]:
     return values
 
 
-def _gather_groups(leaves: list[jax.Array]) -> list[list[int]]:
+def gather_groups(leaves: Sequence[jax.Array | jax.ShapeDtypeStruct]) -> list[list[int]]:
     """`leaves`' positions in consecutive groups on one mesh, each of at most
     GATHER_BYTES or one larger leaf (`byte_groups`). The same on every rank: it reads the
-    shapes, dtypes and shardings the ranks agreed in the gather plan."""
-    return byte_groups(leaves, GATHER_BYTES, nbytes=lambda leaf: leaf.nbytes,
+    shapes, dtypes and shardings the ranks agreed in the gather plan, a leaf's or its shape's alike (a gather
+    compiled ahead, `replicated_whole`)."""
+    return byte_groups(list(leaves), GATHER_BYTES,
+                       nbytes=lambda leaf: math.prod(leaf.shape) * np.dtype(leaf.dtype).itemsize,
                        joins=lambda first, leaf: _mesh(leaf) is not None and _mesh(leaf) == _mesh(first))
 
 
-def _gathered(group: list[jax.Array], held: bool) -> list[np.ndarray] | None:
-    """`group`'s global arrays whole, on this host where `held`. One mesh's
-    arrays are replicated by one computation; a leaf on another sharding
-    goes alone through `process_allgather`. A rank that holds nothing still
-    completes the computation, which is a collective."""
+def replicated_whole(group: Sequence[jax.Array | jax.ShapeDtypeStruct]) -> tuple:
+    """`group`, one mesh's leaves (`gather_groups`'), replicated whole by one computation: what a gather of
+    them runs on every rank, a collective, and compiles over their shapes."""
     # The compile point read where a mesh's leaves are gathered, never at load: the data readers, inputs and
     # checkpoints import this module, and the test cache keys a row on every module it loads (the compile
     # point loads the kernels and the algebra).
     from dew.nn.kernels.options import program
 
     mesh = _mesh(group[0])
-    if mesh is None:
+    assert mesh is not None, "a gather group lies on one mesh (gather_groups)"
+    return program(_identity, out_shardings=(NamedSharding(mesh, PartitionSpec()),) * len(group))(*group)
+
+
+def _gathered(group: list[jax.Array], held: bool) -> list[np.ndarray] | None:
+    """`group`'s global arrays whole, on this host where `held`. One mesh's
+    arrays are replicated by one computation (`replicated_whole`); a leaf on another sharding
+    goes alone through `process_allgather`. A rank that holds nothing still
+    completes the computation, which is a collective."""
+    if _mesh(group[0]) is None:
         return [np.asarray(multihost_utils.process_allgather(group[0], tiled=True))]
-    replicated = NamedSharding(mesh, PartitionSpec())
-    outputs = program(_identity, out_shardings=(replicated,) * len(group))(*group)
+    outputs = replicated_whole(group)
     if not held:
         jax.block_until_ready(outputs)
         return None
@@ -155,7 +164,7 @@ def collective_host[T](value: T, *, phase: str, held_by: Literal["every", "first
         return plan
 
     agreed_same(f"{phase} global array gather plan", preflight)
-    for group in _gather_groups([leaves[index] for index in global_indices]):
+    for group in gather_groups([leaves[index] for index in global_indices]):
         indices = [global_indices[position] for position in group]
         error = None
         try:

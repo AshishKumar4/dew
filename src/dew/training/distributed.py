@@ -411,7 +411,8 @@ def marked(partition: DataPartition, prepare: Callable[[Batch], Batch] | None = 
 
 
 def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Variables],
-                      mesh: Mesh, shared: Mapping[int, NamedSharding] | None = None) -> tuple[Held, Held]:
+                      mesh: Mesh, shared: Mapping[int, NamedSharding] | None = None,
+                      owned: frozenset[int] = frozenset()) -> tuple[Held, Held]:
     """A copy of `held` on `mesh` as two trees, each None where the other holds
     an array: the arrays a state of `variables` placed by `shardings` takes
     over, each where the state keeps the variable of its path and shape
@@ -423,21 +424,24 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
     the free memory a step's temporaries need in one block
     (`step_headroom`). Placed where the state keeps them and donated
     (`taking_over`), they become the state's buffers. The copy leaves the
-    objective's own arrays alone. The held leaves whose ids `shared` maps to
-    where the state keeps them, which it keeps as they are and no step donates
-    (its frozen tree, `apart`, wherever its init moves them), are placed there
-    as they are, the same arrays where they are placed already, and kept: no
-    copy of them is made."""
+    objective's own arrays alone. The held leaves whose positions among its
+    leaves `shared` maps to where the state keeps them, which it keeps as they
+    are and no step donates (its frozen tree, `apart`, wherever its init moves
+    them), are placed there as they are, the same arrays where they are placed
+    already, and kept: no copy of them is made. The leaves at the positions
+    `owned` names, the caller's own arrays no one else holds (a frozen model's
+    banks the start made, `dew.training.execution.held_initializer`), are
+    taken over as they are, where they lie already."""
     where, takes = _placements(held, variables, shardings, mesh, shared)
     shared = shared or {}
     copies: dict[tuple[int, Sharding], jax.Array] = {}
 
-    def placed(leaf, target, take: bool):
-        if id(leaf) in shared or not isinstance(leaf, jax.Array):
+    def placed(position: int, leaf, target, take: bool):
+        if position in shared or not isinstance(leaf, jax.Array):
             return jax.device_put(leaf, target)
         if take:
             # Donated to the state (`taking_over`): each its own buffers, as no buffer is donated twice.
-            return transferred_copy(leaf, target)
+            return leaf if position in owned else transferred_copy(leaf, target)
         # An array the tree keeps at several places copied once: a bank whose rows a placed run left its
         # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
         copied = copies.get((id(leaf), target))
@@ -445,7 +449,10 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
             copied = copies[id(leaf), target] = transferred_copy(leaf, target)
         return copied
 
-    return _split(takes, jax.tree.map(placed, held, where, takes))
+    leaves, structure = jax.tree.flatten(held)
+    return _split(takes, structure.unflatten([
+        placed(position, *each) for position, each in enumerate(zip(
+            leaves, jax.tree.leaves(where), jax.tree.leaves(takes), strict=True))]))
 
 
 def transferred_copy(leaf: jax.Array, target: Sharding | None = None) -> jax.Array:
@@ -471,7 +478,8 @@ def held_shapes[Held](held: Held, variables: Variables, shardings: Placement[Var
 def _placements[Held](held: Held, variables: Variables, shardings: Placement[Variables], mesh: Mesh,
                       shared: Mapping[int, NamedSharding] | None) -> tuple[Held, Held]:
     """Where each leaf of `held` goes (`placed_held`), and whether the state takes it over: a leaf of a
-    variable's path and shape, placed where the state keeps it, that `shared` does not keep as it is."""
+    variable's path and shape, placed where the state keeps it, that `shared` does not keep as it is, by its
+    position among `held`'s leaves."""
     shared = shared or {}
     kept = {path: (sharding, leaf.shape) for (path, leaf), sharding in zip(
         jax.tree_util.tree_leaves_with_path(variables), jax.tree.leaves(shardings), strict=True)}
@@ -486,11 +494,12 @@ def _placements[Held](held: Held, variables: Variables, shardings: Placement[Var
                                    (None, None))
         return sharding if shape == np.shape(leaf) else None
 
-    where = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: shared.get(id(leaf)) or variable(path, leaf) or replicated, held)
-    takes = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: variable(path, leaf) is not None and id(leaf) not in shared, held)
-    return where, takes
+    leaves, structure = jax.tree_util.tree_flatten_with_path(held)
+    where = [shared.get(position) or variable(path, leaf) or replicated
+             for position, (path, leaf) in enumerate(leaves)]
+    takes = [variable(path, leaf) is not None and position not in shared
+             for position, (path, leaf) in enumerate(leaves)]
+    return structure.unflatten(where), structure.unflatten(takes)
 
 
 def _split[Held](takes: Held, placed: Held) -> tuple[Held, Held]:
@@ -547,7 +556,9 @@ def start_program[Held, Result](function: Callable[[Held, jax.Array], Result], s
 class StartBuild:
     """How a fresh state is built and placed (`start_build`), whether its arrays or their shapes are placed:
     the function its program runs over the held tree and the key, where that program puts its results, the
-    held leaves the state keeps as they are (`shared`, by id, where it keeps them), and where the init
+    held leaves the state keeps as they are (`shared`, by their positions among its leaves, where it keeps
+    them: any held tree of its shapes, a start's drawn over a frozen model's banks' shapes and placed over the
+    banks, `dew.training.execution.held_banks`), and where the init
     passes some frozen leaves through (`through`), the frozen tree's placements and structure and the
     leaves the program builds (`built`, by index among the frozen tree's leaves). Its program is built once
     (`program`), so the start a run compiles beside its step (`start_compiling`) and the one it places
@@ -570,7 +581,7 @@ class StartBuild:
         return self.programs[structure]
 
 
-def start_build(initial_state: Callable[[Initializer, jax.Array], TrainState], initializer: Initializer,
+def start_build(initial_state: Callable[[Initializer, jax.Array], TrainState],
                 shardings: Placement[TrainState], through: Mapping[int, int], built: tuple[int, ...], *,
                 kept: bool) -> StartBuild:
     """The one way a fresh state is built and placed, which a run's start runs (`placed_start`) and a run
@@ -578,33 +589,30 @@ def start_build(initial_state: Callable[[Initializer, jax.Array], TrainState], i
     builds the state; where it does, the passed leaves are the held arrays placed where the state keeps them,
     and the program builds the rest (`drawn_rest`), the frozen leaves at `built` among it (`traced_draw`'s
     `TracedDraw.built`). One build a process keeps for each init it `kept` (a refit's start traced once,
-    `traced_draw`; by the object itself), placement and held arrays it passes through, held weakly (`Held`,
-    `_cache.holding`), so a trainer's refits compile and lower its program once (PF03): their start's
-    program keeps the executable their call runs (`start_compiling`). An init no process keeps is traced
-    afresh each fit, so its build is read once and kept by none, where it took a kept one's place among the
-    `KEPT_STARTS`."""
+    `traced_draw`; by the object itself, held weakly, `Held`, `_cache.holding`), placement and held leaves'
+    positions it passes through, so a trainer's refits compile and lower its program once (PF03): their
+    start's program keeps the executable their call runs (`start_compiling`). An init no process keeps is
+    traced afresh each fit, so its build is read once and kept by none, where it took a kept one's place among
+    the `KEPT_STARTS`."""
     if not kept:
-        return _built(initial_state, initializer, shardings, through, built)
-    inputs = jax.tree.leaves(initializer)
+        return _built(initial_state, shardings, through, built)
     where = jax.tree.flatten(shardings)
-    passed = tuple((index, Held(inputs[given])) for index, given in sorted(through.items()))
-    return holding(_BUILDS, (Held(initial_state), where[1], tuple(where[0]), passed),
-                   lambda: _built(initial_state, initializer, shardings, through, built), KEPT_STARTS)
+    return holding(_BUILDS, (Held(initial_state), where[1], tuple(where[0]), tuple(sorted(through.items()))),
+                   lambda: _built(initial_state, shardings, through, built), KEPT_STARTS)
 
 
-def _built(initial_state: Callable[[Initializer, jax.Array], TrainState], initializer: Initializer,
+def _built(initial_state: Callable[[Initializer, jax.Array], TrainState],
            shardings: Placement[TrainState], through: Mapping[int, int], built: tuple[int, ...]
            ) -> StartBuild:
     """`start_build`'s build, made."""
     moving, frozen = apart(shardings)
     if not frozen or not through:
         return StartBuild(initial_state, shardings, {}, through)
-    inputs = jax.tree.leaves(initializer)
     where, structure = jax.tree.flatten(frozen)
     # Each passed leaf is placed once, where the state keeps it, whatever path the init moves it to.
     return StartBuild(drawn_rest(initial_state, HELD_APART, built),
                       (moving, tuple(where[index] for index in built)),
-                      {id(inputs[given]): where[index] for index, given in through.items()}, through,
+                      {given: where[index] for index, given in through.items()}, through,
                       (where, structure), built)
 
 
@@ -654,15 +662,17 @@ _BUILDS: collections.OrderedDict[Hashable, _facts.Held[StartBuild]] = collection
 
 
 def placed_start(start: StartBuild, initializer: Initializer, key: jax.Array, abstract: TrainState,
-                 shardings: Placement[TrainState], mesh: Mesh) -> TrainState:
+                 shardings: Placement[TrainState], mesh: Mesh, owned: frozenset[int] = frozenset()
+                 ) -> TrainState:
     """A fresh state on `mesh`, built by `initial_state` from the objective's held tree (`placed_held`).
     The frozen leaves the objective's init passes through as they are (`through`, `traced_draw`),
     which no step donates (`apart`), are the held arrays themselves, placed where the state keeps
     them, the same arrays where they are placed already: the run and the objective then hold one
     frozen tree between them. One program builds the rest, a frozen leaf the init builds among it,
     taking the other held arrays over (`start_build`), the program the start compiled beside the step
-    where it did (`StartBuild.program`)."""
-    taken, kept = placed_held(initializer, abstract.variables, shardings.variables, mesh, start.shared)
+    where it did (`StartBuild.program`); the held leaves at the positions `owned` names, the caller's own
+    (`placed_held`), taken over as they are."""
+    taken, kept = placed_held(initializer, abstract.variables, shardings.variables, mesh, start.shared, owned)
     built = taking_over(start.program(taken), taken, kept)(key)
     if start.frozen is None:
         return built

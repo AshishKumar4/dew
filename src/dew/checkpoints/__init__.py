@@ -82,7 +82,16 @@ from dew.checkpoints._handlers import (
 )
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
-from dew.checkpoints._legacy import Migration, asked, asked_fields, migrated, migrated_fields, migration
+from dew.checkpoints._legacy import (
+    Migration,
+    _paths,
+    asked,
+    asked_fields,
+    banked_read,
+    migrated,
+    migrated_fields,
+    migration,
+)
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -425,14 +434,6 @@ def _keys(snapshot: _StepFacts) -> Mapping[str, str]:
     """The implementation of each key a step holds, by its dtype's name (`key_record`); none for a
     step an earlier Dew wrote."""
     return (snapshot.custom_metadata or {}).get("keys") or {}
-
-
-def _paths(tree) -> set[str]:
-    """`tree`'s leaves' paths by their names alone (`keystr`'s simple form): a registered dataclass's
-    fields (a packed bank's, `dew.nn.kernels.formats.NvFp4`) are attributes in a tree and keys in Orbax's
-    metadata of it, the same leaves at the same paths."""
-    return {jax.tree_util.keystr(path, simple=True, separator="/")
-            for path, _ in jax.tree_util.tree_flatten_with_path(tree)[0]}
 
 
 def _refuse_lacking(lacking: set[str], where: str, unread: Set[str] = frozenset()) -> None:
@@ -1641,6 +1642,9 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
+                # A frozen model's runs this run holds banked that an earlier Dew stored on their layers, read
+                # over their layers and stacked (`banked_read`), as a local step's inline trees are.
+                template, stack = banked_read(template, stored)
                 # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
                 # clock's of a row a knot), asked as the store holds it and handed back as the template holds
                 # it (rows 17203, 17181).
@@ -1676,7 +1680,10 @@ class Checkpoints:
                 if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
-                values[name] = migrated(tree, legacy, None if templates is None else templates.get(name))
+                values[name] = migrated(tree, legacy, None if templates is None else
+                                        templates.get(name) if stack is None else template)
+                if stack is not None:
+                    values[name] = stack(values[name])
         return values
 
     def profile_steps(self) -> list[int]:
@@ -1892,7 +1899,7 @@ class Checkpoints:
         The subtrees at `unread`'s paths are neither placed nor read
         (`dew._records.UNREAD`).
         """
-        from dew.batch import FROZEN, without
+        from dew.batch import without
         from dew.distributed.placement import (
             Layout as DefaultLayout,
             MeshSpec as DefaultMesh,
@@ -1926,41 +1933,36 @@ class Checkpoints:
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
         placement = self._read_placement(step, template, device_mesh, chosen_layout)
-        # A CPU-owned run stores its frozen collection banked: each bank reads onto its first layer's
-        # placement.
-        frozen = template["variables"].get(FROZEN)
-        if frozen is not None:
-            placement["variables"] = {**placement["variables"], FROZEN: banked_placement(
-                frozen, placement["variables"][FROZEN])}
+        # Each frozen tree's banks (`dew.training.execution.banked_frozen`) read onto their first layer's.
+        frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
+        placement["variables"] = {**placement["variables"], **{
+            name: banked_placement(tree, placement["variables"][name]) for name, tree in frozen.items()}}
         params = self.materialized(template, placement, step=step, param_dtype=param_dtype,
                                    parameter_roots=parameter_roots)
-        if frozen is not None:
-            params = {**params, FROZEN: spread(params[FROZEN], placed_rows)}
+        params = {**params, **{name: spread(params[name], placed_rows) for name in frozen}}
         return jax.device_get(params) if on_host else params
 
     def _read_placement(self, step: int, template: Mapping[str, Variables], mesh, layout,
                         kept: Variables | None = None) -> dict[str, Variables]:
         """Each tree of a read's `template` (`variables`') placed onto `layout` over `mesh` under the axes the
         step's modules boxed (`boxed_axes`), at the step's own paths and collections, its frozen collection a
-        layer's row at a time, as the layout places a CPU-owned run's banked one (`spread`), each row of a
+        layer's row at a time, as the layout places a run's banked one (`spread`), each row of a
         bank where its first layer's places the bank (`banked_placement`) and a restored bank's rows land
         (`placed_rows`), the variables' placement checked (`Layout.check`) over the leaves of them `kept`
         names where given (a host tree a caller places, `placed`), else over all: the one placement a read of
         the step restores onto (`variables`) and a host read of it is placed by (`placement`)."""
-        from dew.batch import FROZEN
         from dew.inference.banks import banked_placement, narrowed, row_sharding, shape_rows, spread
 
-        frozen = template["variables"].get(FROZEN)
-        rows = template if frozen is None else {
-            **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
+        frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
+        rows = {**template, "variables": {**template["variables"], **{
+            name: spread(tree, shape_rows) for name, tree in frozen.items()}}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
         with sharding.boxed(self.boxed_axes(step)):
             placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
             layout.check(checked, narrowed(placement["variables"], checked), mesh)
-        if frozen is not None:
-            banks = banked_placement(frozen, placement["variables"][FROZEN])
-            placement["variables"] = {**placement["variables"], FROZEN: spread(
-                banks, lambda bank, count: [row_sharding(bank)] * count)}
+        placement["variables"] = {**placement["variables"], **{
+            name: spread(banked_placement(tree, placement["variables"][name]),
+                         lambda bank, count: [row_sharding(bank)] * count) for name, tree in frozen.items()}}
         return placement
 
     def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
@@ -2189,6 +2191,12 @@ class Checkpoints:
         held = _held_apart(state_tree, frozen)
         if frozen_top:
             state_tree = {k: v for k, v in state_tree.items() if k not in frozen_top or v}
+        # A frozen model's runs this run holds banked that an earlier Dew's step holds on their layers in its
+        # own tree (a local step's, `save_local`, which holds no frozen store), read over their layers and
+        # stacked as the frozen store's are (`banked_read`, `_frozen_values`; row 19826).
+        reads = {name: banked_read(value, metadata[name]) if isinstance(value, Mapping) and name in metadata
+                 else (value, None) for name, value in state_tree.items()}
+        state_tree = {name: read for name, (read, _) in reads.items()}
         recovery = self._recovering(step) if from_local else None
         placement = (snapshot.custom_metadata or {}).get("placement", {})
         if from_local:
@@ -2235,7 +2243,9 @@ class Checkpoints:
             restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                             deltas[path], local=from_local,
                                                             encoding=encoding))
-        return _decode_profile_averages_device(restored, p_plan, encoding), held, legacy
+        restored = {name: value if (stack := reads.get(name, (None, None))[1]) is None else stack(value)
+                    for name, value in _decode_profile_averages_device(restored, p_plan, encoding).items()}
+        return restored, held, legacy
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
         """Restore every leaf (or `asked`) as host arrays, decoding EMA and chained profile deltas."""
