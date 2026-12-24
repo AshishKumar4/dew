@@ -236,7 +236,14 @@ def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_joi
     import numpy as np
     import optax
 
-    from dew.newton_schulz import NEWTON_SCHULZ, joined_bytes, joined_held, ns_operands, orthogonalized, released
+    from dew.newton_schulz import (
+        NEWTON_SCHULZ,
+        joined_bytes,
+        joined_held,
+        ns_operands,
+        orthogonalized,
+        released,
+    )
     from dew.nn.kernels import generation
 
     bank = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
