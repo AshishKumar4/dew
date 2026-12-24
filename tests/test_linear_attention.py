@@ -664,10 +664,11 @@ def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads
 def test_the_fused_step_compiles_within_each_gpus_resources(target):
     """The fused decode step, the recurrence template's step on Mosaic GPU, at Qwen3.5-0.8B's widths (16
     value heads over 16 key heads of 128, a conv of 4 taps over an fp32 history, a bf16 state) and at
-    Qwen3.5-9B's value heads over half as many key heads, a token named onto it (Rime's staged step takes
-    it where Rime runs, `recurrence._rime_staged`) and a staged call's three keeping the last state alone
-    (`recurrence.steps`, a verify's, which it serves), lowered for each GPU on this CPU and compiled by its
-    compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
+    Qwen3.5-9B's value heads over half as many key heads, a token and a staged call's three keeping the last
+    state alone (`recurrence.steps`, a verify's, which it serves) named onto it (`kernel` 'step': Rime's
+    staged step takes them where Rime runs, `recurrence._rime_staged`, a launch Rime's emitter certifies),
+    lowered for each GPU on this CPU and compiled by its compiler spill-free within its block
+    (`kernel_compile.mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -691,8 +692,8 @@ def test_the_fused_step_compiles_within_each_gpus_resources(target):
         hooks = layer._fused_hooks(jnp.bfloat16)
 
         def run(*operands):
-            return fused_step(hooks, *operands, dtype=jnp.bfloat16, several=bool(staged),
-                              **({"last": True} if staged else {"kernel": "step"}))
+            return fused_step(hooks, *operands, dtype=jnp.bfloat16, several=bool(staged), kernel="step",
+                              **({"last": True} if staged else {}))
         return run, specs
 
     cases = [KernelCase(f"fused/{key}x{value}{staged}",

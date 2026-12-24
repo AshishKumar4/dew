@@ -42,6 +42,7 @@ import jax.numpy as jnp
 from flax import linen as nn, struct
 from jax import lax
 
+from dew._devices import on_cuda
 from dew.batch import Variables
 from dew.diffusion.process import Denoiser
 from dew.diffusion.schedules import expand
@@ -384,7 +385,7 @@ def _root(value: jax.Array) -> jax.Array:
         with jax.enable_x64(new_val=True):
             return jnp.sqrt(value.astype(jnp.float64)).astype(value.dtype)
 
-    return lax.platform_dependent(value, cuda=wide, default=jnp.sqrt)
+    return lax.platform_dependent(value, **on_cuda(wide), default=jnp.sqrt)
 
 
 @struct.dataclass

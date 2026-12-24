@@ -636,14 +636,16 @@ class Parting:
     sets: tuple[newton_schulz.JoinedSet, ...] = ()
     """The stacks the step joins (`FitSearch.stacks_agreed`), which say what joining fewer at a time frees."""
 
-    def frees(self, group: int) -> int:
-        """What joining `group` stacks at a time frees of what the joined stacks hold (`estimate`, a count or
-        a parted rung's measure): the share of the joins' copies a join of `group` holds no more
-        (`JoinedSet.held`), all of them one at a time."""
+    def frees(self, group: int, current: int | None = None) -> int:
+        """What joining `group` stacks at a time frees, where the step joins `current` at a time (all where
+        None, a resumed plan's partial group else), of what the joined stacks hold (`estimate`, a count or a
+        parted rung's measure): the share of the joins' copies a join of `current` holds and one of `group`
+        no more (`JoinedSet.held`), none where it holds as much."""
         whole = sum(joined.held(None) for joined in self.sets)
-        if group == 1 or not whole:
+        if not whole:
             return self.estimate
-        return self.estimate - self.estimate * sum(joined.held(group) for joined in self.sets) // whole
+        held = [sum(joined.held(at) for joined in self.sets) for at in (current, group)]
+        return max(0, self.estimate * (held[0] - held[1]) // whole)
 
     def group(self, shortfall: int | None, below: int | None = None) -> int:
         """The most stacks joined at a time, fewer than `below` (all where None), whose release covers
@@ -655,7 +657,7 @@ class Parting:
             return 1
         short = max(shortfalls)
         most = max((joined.stacks for joined in self.sets), default=1) if below is None else below
-        return next((group for group in range(most - 1, 1, -1) if self.frees(group) >= short), 1)
+        return next((group for group in range(most - 1, 1, -1) if self.frees(group, below) >= short), 1)
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
         """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
@@ -665,24 +667,28 @@ class Parting:
             return None
         group = self.group(shortfall, rung.ns_group)
         parted = dataclasses.replace(rung, ns_group=group)
-        frees = self.frees(group) if updating is None else min(self.frees(group), updating)
+        frees = self.frees(group, rung.ns_group)
+        frees = frees if updating is None else min(frees, updating)
         if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
             self.deferred.append(dataclasses.replace(rung, ns_group=1))
             return None
         return parted
 
-    def measured(self, joined: int | None, parted: int | None) -> None:
-        """A rung's parted variant missed by `parted` where the rung joined missed by `joined` at the same
-        split (None where either measured nothing there): what parting freed, the least any process measured,
-        stands in for the count; none freed on some process makes parting futile; a process that measured
-        nothing leaves both as they were, every process alike."""
+    def measured(self, joined: int | None, parted: int | None, current: int | None = None) -> None:
+        """A rung's variant parted one at a time missed by `parted` where the rung, joining `current` stacks
+        at a time (all where None, a resumed plan's partial group else), missed by `joined` at the same split
+        (None where either measured nothing there): what parting freed, the least any process measured, stands
+        in for the count, as all joined would have freed it, by the share of the joins' copies a join of
+        `current` holds (`JoinedSet.held`); none freed on some process makes parting futile; a process that
+        measured nothing leaves both as they were, every process alike."""
         freed = self.gather(None if joined is None or parted is None else joined - parted)
         if any(value is None for value in freed):
             return
         if any(value <= 0 for value in freed):
             self.futile = True
-        else:
-            self.estimate = min(freed)
+            return
+        whole, held = (sum(joined.held(at) for joined in self.sets) for at in (None, current))
+        self.estimate = min(freed) * whole // held if held else min(freed)
 
 
 type Quotes = dict[tuple[int, int], tuple[int, int, int]]
@@ -2177,7 +2183,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return split
         split = ask(alone, said(1), first, first if once else 0, once=once)
         if split is None and (last := self.last_probe(named[-1])) is not None:
-            parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
+            parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split),
+                             rung.ns_group)
         return split
 
     def stacks_joined(self) -> tuple[newton_schulz.JoinedSet, ...]:

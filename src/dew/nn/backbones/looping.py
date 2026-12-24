@@ -45,9 +45,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import lift
 from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_filter_empty
-from flax.linen.transforms import lift_direct_transform
 
 from dew import _cache, _records
 from dew.batch import sows_appended
@@ -105,7 +103,7 @@ from ..precision import at_least_fp32
 from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_body, scan_counts
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, BankedStacks, VisitDrafting
 from ..qsa import pass_selection
-from ..scoped import drawn_streams, split_rng, with_rngs
+from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
 from ..sharding import over_replicas
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, weights_on_host
 from .layer_names import group_layers
@@ -408,7 +406,8 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    # The block's like layers one scan a pass where the run names no layer scan (`_part`).
+    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
+    # holds them (`_part`).
     with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
@@ -597,7 +596,7 @@ def _scan_reads(module) -> bool:
     (`decoder_stack._run_store`)."""
     from .decoder_stages import scanned
 
-    return (scanned() and not module.is_initializing()
+    return (scanned(module) and not module.is_initializing()
             and not module.drops_masks and not adapter_dropout()
             and not weights_on_host(module.variables)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
@@ -966,8 +965,8 @@ def _part(model, x, *, decode: bool, **stack):
     block, its coda after the last pass or a pass's exit, a piece of a walk run piece by piece), its like
     layers one scan and a period of unlike layers repeated (a hybrid's) one scan of its period where the run
     names no layer scan (`decoder_stages.LOOPED`): unrolled, a looped decoder's step traced, lowered and
-    compiled every layer of every part, and of every pass again (rows 16223, 16551). Decode keeps its layers
-    apart."""
+    compiled every layer of every part, and of every pass again (rows 16223, 16551). A decode's layers run as
+    its store holds them (`decoder_stages.scanned`)."""
     from .decoder_stages import LOOPED
 
     with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
@@ -2205,7 +2204,7 @@ class _Passes:
         variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`,
         each pass's where it `ran`, under a count given per call). When `differentiated` holds in training
         under a host-offloading rung (`offloads`), the outer pass scan is unrolled before AD
-        (`_unrolled_outer_scan`) so each pass's inner span/layer scan or `recomputed_pass` endpoint allocates
+        (`_rebind_top_scan`) so each pass's inner span/layer scan or `recomputed_pass` endpoint allocates
         its own host buffer directly rather than routing host buffers through an outer while loop."""
         view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after, ran=ran)
         shared = self.shared is not None
@@ -2225,7 +2224,7 @@ class _Passes:
                        length=len(steps), metadata_params={nn.PARTITION_NAME: None},
                        check_constancy_invariants=check_constancy)
         if differentiated and self.train and not self.model.is_initializing() and offloads(self.model):
-            scan = _unrolled_outer_scan(scan)
+            scan = staged_scan(scan, _rebind_top_scan)
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
                                 trans_out_fn=view.outside if kept is None else functools.partial(kept, view),
                                 mutable=True)(self.model, carry, xs)
@@ -2284,31 +2283,6 @@ def _rebind_top_scan(equation, operands):
         n_ys = len(body.jaxpr.outvars) - n_carry
         ys = [jnp.stack([row[output] for row in ys_rows], axis=0) for output in range(n_ys)]
     return [*carry, *ys]
-
-
-def _unrolled_outer_scan(scan: Callable) -> Callable:
-    """Stage Flax's `nn.scan` before AD and replay it with its top-level `scan_p` unrolled
-    (`_rebind_top_scan`), preserving Flax's exact RNG splitting, counter updates, broadcast checks,
-    collection stacking, and carried cache."""
-    def transform(fn, scope, carry, xs):
-        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
-            def pure(v_groups, r_groups, c_in, xs_in):
-                s = scope_fn(v_groups, r_groups)
-                out = fn(s, c_in, xs_in)
-                return out, repack_fn(s)
-
-            closed, out_shape = jax.make_jaxpr(pure, return_shape=True)(
-                variable_groups, rng_groups, carry, xs)
-            flat_in = jax.tree.leaves((variable_groups, rng_groups, carry, xs))
-            flat_out = interpreted(closed.jaxpr, closed.consts, flat_in, _rebind_top_scan)
-            return jax.tree.unflatten(jax.tree.structure(out_shape), flat_out)
-
-        return lift.pack(inner, (True,), (True,), (True,), name='unrolled_scan')(scope)
-
-    def run(module, carry, xs):
-        return lift_direct_transform(transform, (scan,), module, carry, xs)
-
-    return run
 
 
 def _drafted_passes(model) -> int:

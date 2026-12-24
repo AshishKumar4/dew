@@ -838,7 +838,11 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     """A scanned stack whose later layers read the keys and values an earlier one provides, its
     layers in host memory, read by a caller that keeps every layer's output: decoding a prompt
     through its cache, it computes the resident stack's tokens and keeps the same layer outputs,
-    the providers' writes carried out of the lifted scope that fetches them."""
+    the providers' writes carried out of the lifted scope that fetches them. No loop over layers of
+    either stack, the ones that read an earlier layer's keys among them, works out the token's rotary
+    angles again for each (row 19974)."""
+    from dew.nn import programs
+
     model = SHAPES["gemma4"]()
     tokens = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), tokens))
@@ -865,6 +869,17 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     for (ours, our_paths), (theirs, their_paths) in zip(hosted, resident, strict=True):
         np.testing.assert_array_equal(ours, theirs)
         assert our_paths == their_paths
+
+    def stepped(tree, cache, position):
+        return model.apply({**tree, **cache}, tokens[:, position:position + 1], decode=True,
+                           mutable=["cache"])[1]
+
+    steps = [jax.make_jaxpr(functools.partial(stepped, tree, position=1))(stepped(tree, {}, 0))
+             for tree in (on_host, variables)]
+    loops = [programs.scan_body(each) for step in steps for each in programs.equations(step.jaxpr)
+             if each.primitive is jax.lax.scan_p]
+    worked = {each.primitive.name for loop in loops for each in programs.equations(loop.jaxpr)}
+    assert loops and not {"cos", "sin"} & worked, worked
 
 
 @attending("reference")
