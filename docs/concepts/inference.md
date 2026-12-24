@@ -286,19 +286,39 @@ Calling the server with a batch submits every prompt, steps until they all finis
 | `chunk` | Prefill a long prompt in pieces of at most this many tokens, one piece a step. Over a dense cache it needs a model whose prompts prefill in the rows' own step (`Server.mixed_refusal`), or a `prefill_mesh`. |
 | `PagedKV.prefix_cache` | Share the full prompt pages of an earlier request that began with the same tokens, and a finished request's whole history (its prompt and every draw its cache holds) with a later prompt that continues it, its full pages. Needs a paged cache. None, the default, keeps it wherever the layout pages and the model computes a split prompt as a whole one; a request draws what it draws without it. |
 | `prefill_mesh` | Prefill the admitted prompts on a mesh of their own, as disaggregated serving does: the server keeps a copy of its weights there and moves each admission's prefilled rows to the decoding mesh, where they decode. Every cache takes it: a prompt that goes on from its own pieces (`chunk`) or an earlier prompt's pages is sent what its row holds so far, so a prompt cut into many pieces sends its earlier pages with each. Over several processes the two meshes span the same ones, and each process copies its shards between its own devices; an array laid out so that a process needs parts another holds is gathered to every host first, so give the two meshes the same split over processes. |
-| `PagedKV.host_pages` | Keep that many more prefix pages in host memory: a cached page the pool reclaims is copied to the host first, and a request that shares it reads it back into a fresh page before its prefill. Needs `prefix_cache`. A model whose rows keep a state beside their pages sends a state that gives way to the host too, as many states as the bytes of `host_pages` pages hold. |
+| `PagedKV.host_pages` | Keep that many prefix pages in host memory: a cached page the pool reclaims is copied to the host first, along with the next few to be reclaimed, and a request that shares it reads it back into a fresh page. A request waiting for a slot has its pages read back while it waits. Needs `prefix_cache`. A model whose rows keep a state beside their pages sends a state that gives way to the host too, as many states as the bytes of `host_pages` pages hold. |
 | `PagedKV.prefix_store` | Keep prefix pages in files under this local directory, for this server and the next ones over the same model and weights. See [below](#keeping-prefixes-on-disk). Needs `prefix_cache`. |
 | `PagedKV.store_bytes` | The most bytes `prefix_store` holds; the least recently read pages give way. Servers that share a store hold it to the smallest number any of them names while they run. By default it fills its disk up to 2 GiB of free space. |
-| `decode_steps` | Decode iterations per device call (default 1). |
+| `PagedKV.session_ttl` | Close a [session](#sessions) once it has gone this many seconds with no request running or waiting. By default a session lasts until it is closed. Needs `prefix_cache`. |
+| `decode_steps` | Decode iterations per device call that admits no prompt (default 1). |
 | `repeatable` | Step each batch of requests, those a server serves until it is idle, as a new server would: the pool begins at its first size, no earlier batch's prefix is read, and every step is sized by the batch alone. Their likelihoods then repeat bit for bit where the device's arithmetic does (a CPU, or a GPU under `--xla_gpu_deterministic_ops`), and a step of a new size waits for its compile, which `Server.prepare` makes ahead. `with server.batch():` makes one batch of requests that come in turns. By default no step waits: a wider one already compiled runs meanwhile, with the same tokens and likelihoods rounded as its width rounds them. A served episode cohort is one repeatable batch by default (`EpisodeCollector.repeatable`). A `prefix_store` holds pages earlier runs left, which change the bits, so it needs `repeatable=False`. |
 
-A server compiles a step the first time it needs one: for each number and width of prompts it admits together, for each power of two its rows' lengths reach, and for each size its page pool grows to. Running rows don't wait for it. The step compiles on another thread while the rows use one that is ready, and a prompt whose step isn't ready waits in its slot. `server.prepare(prompts)` compiles them before serving, `prompts` the token counts to expect or prompts themselves, so no later step of those waits on a compile. Over a paged cache, a step runs only as many rows as are busy, rounded up to a power of two. Those narrower steps always compile while serving. A prompt that carries image or block groups compiles a step of its own, so name one of each kind you serve:
+A server compiles a step the first time it needs one: for each number and width of prompts it admits together, for each power of two its rows' lengths reach, and for each size its page pool grows to. Running rows don't wait for it. The step compiles on another thread while the rows use one that is ready, and a prompt whose step isn't ready runs in one that is: padded to its width, or in pieces of it. It waits in its slot only where no ready step can take it, such as the first prompt that carries an image. `server.prepare(prompts)` compiles them before serving, `prompts` the token counts to expect or prompts themselves, so no later step of those waits on a compile. Over a paged cache, a step runs only as many rows as are busy, rounded up to a power of two. Those narrower steps always compile while serving. A prompt that carries image or block groups compiles a step of its own, so name one of each kind you serve:
 
 ```python
 server.prepare([128, 512, 2048])
 ```
 
+Compiling shares the host with the steps, so a server draws more slowly until it has what it needs. To measure one, run your requests once and time them the second time.
+
 Without it, a pool that names no `pages` compiles its next size, for the steps it has run and the prompts that wait, on a background thread once its rows hold half of the current one, and the steps go on in the pool they have. If a row needs more pages before that size is ready, the row seated last gives up its pages and prefills again later, with the same draws.
+
+### Sessions
+
+Name the conversation or agent a request belongs to, and the server keeps its pages until you say it is over:
+
+```python
+server = Server.from_task(task, slots=16, capacity=8192,
+                          cache=PagedKV(prefix_cache=True, host_pages=4096, session_ttl=600))
+ticket = server.submit(prompt, 256, key=0, session_id="chat-17")
+server.run()
+server.sleep_session("chat-17")  # its next request is a while off
+server.close_session("chat-17")
+```
+
+Any string names a session, and there is nothing to open. The pages its requests read and wrote, including the whole history of a finished one, give way after every other cached page, on the device and in the host tier, so the next turn still finds them after a long tool call. `close_session` makes the pages only that session read the first to go, and copies none of them. A page another request read too, such as a shared system prompt's, stays like any cached prefix. A request of the session that is still running finishes as usual. `sleep_session` moves the session's pages to the host tier over the next steps and frees their room on the device; its next request reads them back. Both can be called from any thread and take effect at the next step.
+
+A session changes what is kept, never what is drawn. A server without a prefix cache refuses `session_id`, because it has nothing to keep. Where rows keep a state beside their pages, a finished turn's state takes only room no prompt's state holds, so give a server of many conversations enough `prefix_states`.
 
 ### Keeping prefixes on disk
 
@@ -394,7 +414,7 @@ Qwen3-1.7B in bf16, with 256-token prompts and 128 greedy draws each, on the sam
 | tensor 4 | 256 | 2,719 |
 | tensor 2 × data 2 | 512 | 6,149 |
 
-`decode_steps=k` runs k decode iterations in one device call, so the host launches the step once per k tokens. Requests are seated, and draws reach the host, only at call boundaries, so a request waits up to k iterations for its slot; the draws are the same for any k. A larger k helps where the host's launches limit the step, as on a tensor axis. On the NVLink pair, k=4 cut a decode iteration from 20.9 ms to 13.8 ms at 128 slots, while the time to first token grew from 0.17 s to 0.64 s. The default is 1.
+`decode_steps=k` runs k decode iterations in one device call, so the host launches the step once per k tokens. Requests are seated, and draws reach the host, only at call boundaries, so a request waits up to k iterations for its slot; the draws are the same for any k. A call that admits prompts runs one iteration, whatever k is, so the slots fill and a first token is read as early as at k=1. A larger k helps where the host's launches limit the step, as on a tensor axis. On the NVLink pair, k=4 cut a decode iteration from 20.9 ms to 13.8 ms at 128 slots. The time to first token grew from 0.17 s to 0.64 s in those runs, whose calls that admitted prompts ran k iterations too. The default is 1.
 
 ## Other runtimes
 

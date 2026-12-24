@@ -95,7 +95,8 @@ class PrefillMesh:
                    ) -> tuple:
         """What the program takes for `admission`'s pieces, prefilled as the step's `placement` would: its
         rows and what they are `lent` on the mesh, or with `shapes` those there, split over the mesh's row
-        groups where they divide, else each device's all."""
+        groups where they divide, else each device's all. An admission's own `prefilled` rows are what the
+        program leaves, and none of what it takes."""
         split = admission.slots.shape[0] % row_groups(self.mesh) == 0
         there = NamedSharding(self.mesh, P(batch_axes(self.mesh) or None) if split else P())
         place = functools.partial(_shaped if shapes else moved, sharding=there)
@@ -105,7 +106,8 @@ class PrefillMesh:
         # A compile behind the steps holds no weight a release would free (row 19583).
         weights = shapes_of(self.variables) if shapes else self.variables
         return (model, weights, pad_id, placement, piece.slots,
-                place(admission, phase="an admission to the prefill mesh"), progress,
+                place(dataclasses.replace(admission, prefilled=None),
+                      phase="an admission to the prefill mesh"), progress,
                 None if lent is None else place(lent, phase="rows to the prefill mesh"))
 
     def prefilled(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
@@ -116,17 +118,27 @@ class PrefillMesh:
             left = self.program(*arguments)
         return moved(left, onto, phase="prefilled rows to the decoding mesh")
 
-    def prepared(self, *call, onto: Sharding
-                 ) -> tuple[jax.stages.Compiled, tuple[DecoderState, jax.Array], int]:
-        """The executable `prefilled` runs, compiled and not run; the shapes of what it leaves; and the bytes
-        each device of the mesh is sent for it, the admission and what its rows are lent."""
+    def prepared(self, *call) -> tuple[jax.stages.Compiled, int]:
+        """The executable `prefilled` runs, compiled and not run, and the bytes each device of the mesh is
+        sent for it, the admission and what its rows are lent."""
+        *static, admission, progress, lent = self._arguments(*call, shapes=True)
+        with self.running():
+            executable, _ = self.program.prepared(*static, admission, progress, lent)
+        return executable, placed_bytes((admission, lent))
+
+    def dropped(self, *call) -> None:
+        """Keep no executable of `prepared`'s, which its next call compiles again (`Dispatched.dropped`)."""
+        arguments = self._arguments(*call, shapes=True)
+        with self.running():
+            self.program.dropped(*arguments)
+
+    def left(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
+        """The shapes of what `prefilled` returns; it compiles nothing."""
         model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
         with self.running():
-            executable, _ = self.program.prepared(model, params, pad_id, placement, slots, *dynamic)
             left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
                 model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
-        admission, _, lent = dynamic
-        return executable, _shaped(left, onto), placed_bytes((admission, lent))
+        return _shaped(left, onto)
 
 
 def _shaped[T](tree: T, sharding: Sharding, *, phase: str = "") -> T:
