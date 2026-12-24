@@ -207,9 +207,15 @@ def _rime_epilogue(case: GroupedCase) -> str | None:
     lanes, its side operands the call's epilogue operands over the output's rows and columns, its outputs the
     call's), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say it (a
     broadcast or formed output, or an operation they lack), so a call never runs without its hook."""
+    from dew._rime import hooks as rime_hooks
+
     _, options = case.stated
     if options['hooks'].epilogue is None:
         return None
+    if case.paired:
+        # Its hook reads each product's accumulator, one lane each, which Rime's GEMM of a matrix in parts
+        # hands a program (rows 19962, 19966).
+        raise rime_hooks.Untranslatable("an epilogue of several products' accumulators")
     return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'])
 
 
