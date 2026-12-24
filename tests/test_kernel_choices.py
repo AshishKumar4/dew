@@ -166,7 +166,8 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
         def holds(_) -> bool:
             asked.append(name)
             return True
-        return selection.Kernel(name, (selection.Requirement("takes", holds, row=generation.INHERENT),), **flags)
+        takes = selection.Requirement("takes", holds, row=generation.INHERENT)
+        return selection.Kernel(name, (takes,), **flags)
 
     choice = generation.Choice("grouped_matmul")
     mosaic, triton = kernel("mosaic"), kernel("vector", generic=True)
@@ -190,4 +191,5 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
     else:
         raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the program")
     monkeypatch.undo()
-    assert selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles").kernel == "mosaic"
+    compiled_by_xla = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles")
+    assert compiled_by_xla.kernel == "mosaic"
