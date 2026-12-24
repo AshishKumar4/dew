@@ -893,6 +893,33 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                     truth_fn=wide)
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
+    """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
+    each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
+    `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
+    memory and every operand's gradient, the given memories' included, against each document a sequence of
+    its own the recurrence a token at a time (check 1): the states' walk taking up a slot, and the gradient's
+    walk adding a document's entering gradient to its slot's and a held slot's to its leaver's final."""
+    from dew.nn.kernels import rime_delta
+
+    def ours(operands):
+        forked = entering_documents(operands)
+        out, final = rime_delta.local_rule(
+            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state, forked.starts,
+            None, forked.loads, forked.stores, segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def theirs(operands):
+        out, final = document_by_document(hooks, operands)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
+                    functools.partial(entered_draw, hooks), f"rime {hooks} a forked call's documents", seeds=8,
+                    truth_fn=jax.jit(with_gradients(theirs)))
+
+
 @pytest.mark.check1_shards(seeds=80, per_task=40)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
