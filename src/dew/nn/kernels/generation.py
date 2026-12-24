@@ -198,7 +198,6 @@ class Choice(enum.StrEnum):
     SPARSE_ATTENTION = 'sparse_attention'
     SSD = 'ssd'
     SWIGLU = 'swiglu'
-    SYRK = 'syrk'
     TOP_K = 'top_k'
     WKV4 = 'wkv4'
 
@@ -208,9 +207,8 @@ CHOICES = frozenset(choice.value for choice in Choice)
 
 PARITY = 1.05
 """The measured ratio to a reference within which a route is at parity with it, unrounded, the one bound every
-default selection reads (5% either way is no reason to hold a route off), its peak memory measured beside it
-where measured: only a loss past it keeps a route off (`grouped_cells.Measured.at_parity`), a kind's products
-read as a whole (`grouped_cells.Scoreboard.winner`)."""
+default selection reads (5% either way is no reason to hold a route off): only a loss past it keeps a route
+off (`routed`'s scheduled sums)."""
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
@@ -848,12 +846,11 @@ def routes(*, alone: bool = False) -> Iterator[list[Route]]:
 def probing() -> Iterator[list[Route]]:
     """A block tracing a call only to read it (its routes, declarations or types, its trace discarded): the
     routes it selects its own (`routes`' `alone`), yielded; its launches no program's, none recorded as seen
-    (`KERNEL_SEEN`) nor bound into a block reading the calls a program's traces bind (`KERNEL_BOUND`), the
-    program's own trace binding each it emits. Every shape-only probe of a dispatch's (a capability, a held
-    decision, a fused product's discovery, a layer's types) runs so."""
+    (`KERNEL_SEEN`). Every shape-only probe of a dispatch's (a capability, a held decision, a fused product's
+    discovery, a layer's types) runs so."""
     from dew import _cache
 
-    with routes(alone=True) as found, _cache.KERNEL_SEEN(None), _cache.KERNEL_BOUND(None):
+    with routes(alone=True) as found, _cache.KERNEL_SEEN(None):
         yield found
 
 
@@ -1307,36 +1304,6 @@ def kernel_named(choice: Choice) -> str | None:
     from dew import _cache
 
     return dict(_cache.KERNEL_CHOICES.value).get(choice)
-
-
-@_fact
-def cutlass_architecture(major: int, minor: int) -> str | None:
-    """The generation of the installed dew_cutlass's kernels a GPU of compute capability `major`.`minor` runs,
-    as the wheel dispatches on it (`dew_cutlass.architecture`, the one statement of it), None where it runs
-    none or the wheel is not installed: what CUTLASS's eligibility reads (`cutlass_build`). A call's route
-    reads the wheel's presence and its build, so a program lowered without it, or with another build, is
-    another program, which no executable kept for the first is handed for (training.md §6)."""
-    import importlib.util
-
-    spec = importlib.util.find_spec('dew_cutlass')
-    return _cutlass_architecture_of(None if spec is None else spec.origin, major, minor)
-
-
-def cutlass_build(target: GpuTarget) -> str | None:
-    """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_architecture` of its
-    compute capability, a GPU no target names among them), None where it runs none or the wheel is not
-    installed: what CUTLASS's eligibility and tile read."""
-    found = capability(target.generation)
-    return None if found is None else cutlass_architecture(*found)
-
-
-@functools.cache
-def _cutlass_architecture_of(origin: str | None, major: int, minor: int) -> str | None:
-    """`cutlass_architecture` for the dew_cutlass found at `origin` (None, none installed): read once a
-    build and capability."""
-    import importlib
-
-    return None if origin is None else importlib.import_module('dew_cutlass').architecture(major, minor)
 
 
 @_fact

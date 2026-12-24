@@ -45,7 +45,6 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.grouped_gmm",
     "rime.grouped_tgmm",
     "rime.splitk_gemv",
-    "rime.splitk_gemv_merge",
     "rime.linear_ce",
     "rime.linear_ce_merge",
     "rime.attention",

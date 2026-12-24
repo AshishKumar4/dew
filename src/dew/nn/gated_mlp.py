@@ -15,12 +15,10 @@ The fused MLP runs where its selector (`GATED_MLP`) takes it: named (`generation
 """
 
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,7 +28,6 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew import _cache
 from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
@@ -132,13 +129,11 @@ class GatedCase:
                 None if self.gated is None else self.gated[0])
         if self.kernels is None or self.hook is None:
             return Refusal('launched', "the call holds no kernels a launch reads, or no hook")
-        # A dense MLP runs under its template backend (`gated_mlp`), as it is admitted.
-        with contextlib.nullcontext() if self.grouped else _template_backend():
-            return _paired_refusal(
-                self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
-                dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
-                scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
-                biases=self.biases)
+        return _paired_refusal(
+            self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
+            dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
+            scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
+            biases=self.biases)
 
     def wide_refusal(self) -> Refusal | None:
         """Why the GEMM template does not launch the wide split-epilogue product (`wide.gated_product`) and
@@ -160,7 +155,7 @@ class GatedCase:
         bias = jax.eval_shape(_wide_bias, self.biases[:2])
         epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names), bias.fn)
         down_bias = self.biases[2]
-        with generation.probing(), _template_backend():
+        with generation.probing():
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue,
@@ -174,12 +169,12 @@ class GatedCase:
                 # A packed SwiGLU's pullback is XLA's (`_packed_pull`), and its down product XLA's but where
                 # the call names its products' kernel: then its down and the down's gradient that kernel's.
                 packed = _packed_pull(self.unclamped_swiglu)
-                if not packed or _callers_products() is not None:
+                if not packed or forced(Choice.GROUPED_MATMUL) is not None:
                     if not (projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole)
                             and (down_bias is None or gemm.epilogue_capable(
                                 hidden, down, out_dtype=self.dtype, precision=self.precision,
                                 epilogue=down_bias))):
-                        return Refusal('wide_launched', "no launch of the template takes the down product, "
+                        return Refusal('wide_launched', "no launch of Rime's GEMMs takes the down product, "
                                        "with its bias where it takes one")
                     widths = (None if packed else 2 * gate.shape[-1], down.shape[-1])
                     if (refused := _gradients_refusal(self.rows, hidden, *widths, self.dtype, self.precision,
@@ -191,37 +186,6 @@ class GatedCase:
         if not hook_lowers(self.hook, (tile, tile), gpu_target()):
             return Refusal('wide_launched', "the gated product's hook lowers on no launch of this target")
         return None
-
-
-_BACKEND_NAMED: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar("gated_mlp_backend_named", default=False))
-"""Whether the grouped products' kernel named here is `_template_backend`'s own, no caller's: a trace reads
-it (`_callers_products`), a kernel's price does not."""
-
-
-@contextlib.contextmanager
-def _template_backend():
-    """A fused MLP composes Mosaic launches, its children's derivatives among them (`gemm.gemm`'s execution
-    bound to the grouped selector, which a deferred pullback runs under): a bare product's measured fallback
-    does not price the whole MLP (a GH200's dense down dW, an XLA cell, under the retained GH200 paired cell,
-    row 15167); an explicit product choice still controls both admission and execution, and stays the
-    caller's within (`_callers_products`)."""
-    if forced(Choice.GROUPED_MATMUL) is not None:
-        yield
-        return
-    token = _BACKEND_NAMED.set(True)
-    try:
-        with chosen(grouped_matmul="mosaic"):
-            yield
-    finally:
-        _BACKEND_NAMED.reset(token)
-
-
-def _callers_products() -> str | None:
-    """The kernel the call names for its grouped products (`generation.chosen`), None where it names none:
-    the template `_template_backend` names for the fused MLP's own launches is no caller's (row 16968: an
-    A100's packed SwiGLU ran its down product on XLA under a call naming the template)."""
-    return None if _BACKEND_NAMED.get() else forced(Choice.GROUPED_MATMUL)
 
 
 def _packed_pull(unclamped_swiglu: bool) -> bool:
@@ -422,19 +386,18 @@ def _route(case) -> Route:
 
 
 def _untaken(route: Route, what: str) -> Refusal | None:
-    """Why the GEMM selector's `route` for `what` takes another kernel than the template, None where it takes
-    the template: the run naming that other kernel for grouped products (`chosen`); else the template's own
-    refusal its route holds, its detail naming `what`, under the row of the GEMM requirement that gives it
-    (`selection.Requirement.check` keeps it), or the measured preference over it; else the selector's
-    preference."""
+    """Why the GEMM selector's `route` for `what` takes another kernel than Rime's GEMMs, None where it takes
+    them: the run naming that other kernel for grouped products (`chosen`); else Rime's own refusal its route
+    holds, its detail naming `what`, under the row of the GEMM requirement that gives it
+    (`selection.Requirement.check` keeps it); else the selector's preference."""
     from dew.nn.kernels import grouped_matmul
 
-    template = grouped_matmul.MOSAIC.name
-    if route.kernel == template:
+    launched = grouped_matmul.RIME.name
+    if route.kernel == launched:
         return None
-    if route.forced not in (None, template):
+    if route.forced not in (None, launched):
         return Refusal('named', f"{what}: the run names {route.forced} for grouped products")
-    if route.preferred == template and route.refusal is not None:
+    if route.preferred == launched and route.refusal is not None:
         return dataclasses.replace(route.refusal, detail=f"{what}: {route.refusal.detail}")
     return Refusal('launched', f"the GEMM selector prefers {route.kernel} for {what} here")
 
@@ -442,12 +405,10 @@ def _untaken(route: Route, what: str) -> Refusal | None:
 def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int | None,
                        down_width: int, dtype: jnp.dtype, precision: PrecisionLike, *,
                        whole: bool) -> Refusal | None:
-    """Why a dense fused MLP's kernel gradients do not run on the template its backend names
-    (`_template_backend`, under which its backward runs too), None where they do: the gate and up
-    projections' (`rows` times their cotangent, `gate_width` wide; none where None, a packed pullback's,
+    """Why a dense fused MLP's kernel gradients do not run on Rime's GEMMs, None where they do: the gate and
+    up projections' (`rows` times their cotangent, `gate_width` wide; none where None, a packed pullback's,
     XLA's) and the down projection's (`hidden` times the output's), as the backward forms them
-    (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on mma.sync and no kernel gradient there, so
-    it is not fused. A refusal raises, as the forwards' does."""
+    (`gemm._gemm_t`). A refusal raises, as the forwards' does."""
     from dew.nn.kernels import grouped_matmul
 
     product = declared(dtype, precision, outputs=(dtype,), operands=(dtype, dtype))
@@ -472,7 +433,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                     biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)
                     ) -> Refusal | None:
     """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables: None
-    where each runs on the template, else the selector's own refusal under its row (`_untaken`). Dense down
+    where each runs on Rime's GEMMs, else the selector's own refusal under its row (`_untaken`). Dense down
     reads the pair's formed value. Grouped admission checks the side hook as well, so a grouped target
     without the needed prologue will not enter the fused chain. Each launch is weighed with the biases its
     epilogue adds (`biases`, `GatedCase`'s), their sides abstract. A packed down bank's (`down` None) is the
@@ -519,26 +480,15 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
             paired=None, first=first, gather=None, scatter=table, summed_as=())
         return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
-    def untabled(case, table, retry, what: str) -> Refusal | None:
-        # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
-        # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
-        route = _route(case)
-        if route.kernel == grouped_matmul.XLA.name and table is not None:
-            route = _route(retry())
-        return _untaken(route, what)
-
     with generation.probing():
         try:
-            sorted_lhs = (sorted_rows, rows.shape[-1])
-            refused = untabled(pair_case(rows, gather, epilogue, output_dtypes), gather,
-                               lambda: pair_case(jax.ShapeDtypeStruct(sorted_lhs, dtype), None, epilogue,
-                                                 output_dtypes), "the paired product")
+            refused = _untaken(_route(pair_case(rows, gather, epilogue, output_dtypes)), "the paired product")
             if refused is None and isinstance(epilogue, _RetainedPair):
                 refused = _untaken(_route(pair_case(rows, None, epilogue.unsaved(),
                                                     output_dtypes[epilogue.residuals:])),
                                    "the paired product's recomputed form")
             if refused is None and down_3d is not None:
-                refused = untabled(down_case(scatter), scatter, lambda: down_case(None), "the down product")
+                refused = _untaken(_route(down_case(scatter)), "the down product")
             if refused is None and dense and down_3d is not None:
                 refused = _gradients_refusal(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
                                              precision, whole=whole)
@@ -620,32 +570,22 @@ WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 
 def priced(case: GatedCase) -> str:
     """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
-    product, in the epilogue and outputs the call executes under its remat policy (`_paired_epilogue`: a
-    dense one's `fused_products`, a grouped expert bank's `moe.gated_experts`, the three it keeps), below the
-    two products apart and the gated product after them (`fused_gemm.priced`, on the target's rates, so per
-    family and shape: the down product is plain either way); apart where it does not, and with nothing
-    traced where neither fused form could take the call (unpaired, of unlike projections, of no kernels a
-    launch reads, or of no hook made from an activation: each a requirement both forms state). Biases are
-    priced in neither arm: each adds them alike, the fused pair in its epilogue, each projection apart in
-    its own launch's (`projections.bias_hook`). A
-    grouped call is priced as its launch runs it: the rows it gathers, every expert's matrices read. Held
-    receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
-    behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
-    one activation, epilogue form, shape, dtype and precision on one target (`_paired_price`)."""
-    if case.packed_mx:
-        return 'fused' if case.launch_refusal() is None else 'apart'
-    operands = _price_operands(case)
-    return 'fused' if operands is not None and _paired_price(*operands).fused else 'apart'
-
-
-def paired_walks(case: GatedCase) -> tuple[float | None, float | None] | None:
-    """The launches `priced` weighs a fused MLP's paired product by: its fused pair through the epilogue the
-    call declares, and the projections apart, each at its own tile (the gate's and the up's launches,
-    summed), each launch's seconds at the tile it derives on the target (`fused_gemm.launch_seconds`), over
-    the rows, groups, gather and prologue it runs with; None where the price weighs none (`priced`'s early
-    refusals)."""
-    operands = _price_operands(case)
-    return None if operands is None else _paired_price(*operands).walks
+    product, in the epilogue and outputs the call executes under its remat policy (`_paired_epilogue`: a dense
+    one's `fused_products`, a grouped expert bank's `moe.gated_experts`, the three it keeps), below the two
+    products apart and the gated product after them (`fused_gemm.priced`, on the target's rates, so per family
+    and shape: the down product is plain either way); apart where it does not, and with nothing traced where
+    neither fused form could take the call (unpaired, of unlike projections, of no kernels a launch reads, or
+    of no hook made from an activation: each a requirement both forms state). Biases are priced in neither
+    arm: each adds them alike, the fused pair in its epilogue, each projection apart in its own launch's
+    (`projections.bias_hook`). A grouped call is priced as its launch runs it: the rows it gathers, every
+    expert's matrices read. The price is shared by every layer of one activation, epilogue form, shape, dtype
+    and precision on one target (`_paired_price`). Either way it prefers the fused MLP only where a launch
+    takes the pair (`GatedCase.launch_refusal`): a packed MXFP8 bank's today, Rime's GEMMs taking no pair."""
+    if not case.packed_mx:
+        operands = _price_operands(case)
+        if operands is None or not _paired_price(*operands):
+            return 'apart'
+    return 'fused' if case.launch_refusal() is None else 'apart'
 
 
 def _price_operands(case: GatedCase) -> tuple | None:
@@ -659,11 +599,10 @@ def _price_operands(case: GatedCase) -> tuple | None:
         return None
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),
-    # reading every bank of its `[..., experts, depth, hidden]` stack, one local expert's too (a grouped
-    # launch's walk); a dense one its rows and one matrix.
-    gathered = None
+    # reading every bank of its `[..., experts, depth, hidden]` stack, one local expert's too; a dense one its
+    # rows and one matrix.
     if case.grouped and case.gather is not None:
-        gathered, rows = rows, case.gather.shape[0]
+        rows = case.gather.shape[0]
     groups = case.kernels[0].shape[-3] if case.grouped else None
     precision = precision_values.effective_precision(case.precision)
     # The epilogue form the call declares under its remat policy and the gate's and up's biases (abstract:
@@ -672,83 +611,38 @@ def _price_operands(case: GatedCase) -> tuple | None:
     executed = _paired_form(case.rows, case.kernels[1], dense=not case.grouped,
                             unclamped_swiglu=case.unclamped_swiglu,
                             biased=any(bias is not None and bias.fn is not None for bias in biases))
-    return (case.gated, executed, biases, rows, depth, hidden, groups, gathered, case.prologue, case.dtype,
-            precision, pricing_key(gpu_target()))
-
-
-class _PairedPrice(NamedTuple):
-    """A fused MLP's paired product as `priced` weighs it (`_paired_price`)."""
-
-    walks: tuple[float | None, float | None]
-    """The fused pair's launch seconds and the projections apart's, each at its own tile (the gate's and the
-    up's, summed; `paired_walks`)."""
-    fused: bool
-    """Whether the fused pair prices below the products apart."""
+    return (case.gated, executed, biases, rows, depth, hidden, groups, case.dtype, precision,
+            pricing_key(gpu_target()))
 
 
 @functools.lru_cache(maxsize=256)
 def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook | None, ...], rows: int,
-                  depth: int, hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
-                  dtype: jnp.dtype, precision: jax.lax.PrecisionLike, target: GpuTarget) -> _PairedPrice:
-    """The paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP, `groups`
-    None; each of `groups` experts' for a grouped one, its rows gathered from `gathered` tokens where it
-    gathers them, through `prologue` where it scales them) on `target` in its executed `form`
-    (`_paired_form`), its gate's and up's `biases` added in its epilogue (abstract hooks, `GatedCase`'s), its
-    epilogue the launch's (`_paired_launch`): one forming `gated`'s product (the rounded pair's,
-    `activations.rounded_gated`) but in the plain form, whose gated product runs after it. Its walks: the
-    fused pair's launch through that epilogue into its outputs, and the projections apart as they run
-    (`fused_gemm.launch_seconds`, reading each epilogue's sides: a fused pair whose epilogue holds narrower
-    columns walks more of them): a dense MLP's side by side, the plain pair into its two outputs (its biases
-    added alike; `mlp.MLP._gate_and_up`'s one launch over both kernels' columns, `joined.BESIDES`); a
-    grouped one's each its own unpaired launch at the tile it derives, its bias its epilogue, one output, None
-    where either derives no tile (no beside path: a pair's second matrix and outputs staged beside its first
-    can leave it a narrower tile than either projection's alone, a B300's gathered 256-expert pair 64
-    columns of shared memory where apart took 128 or more); and whether the fused one prices below the
-    products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. The plain form's pair is
-    the projections' own launch side by side, so it weighs nothing against itself: never fused, its walk the
-    apart one's. Neither walked nor fused where `target` states no tensor rate, the hook untraced."""
+                  depth: int, hidden: int, groups: int | None, dtype: jnp.dtype,
+                  precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
+    """Whether the paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP,
+    `groups` None; each of `groups` experts' for a grouped one, its rows those it gathers) on `target` in its
+    executed `form` (`_paired_form`), its gate's and up's `biases` added in its epilogue, its epilogue the
+    launch's (`_paired_launch`: one forming `gated`'s product, the rounded pair's,
+    `activations.rounded_gated`), prices below the products apart and the gated product after them
+    (`fused_gemm.priced`). The plain form's pair is the projections' own launch side by side, so it weighs
+    nothing against itself: never fused. Never fused where `target` states no tensor rate, the hook untraced.
+    """
     from dew._rime import facts as cost
     from dew.nn.kernels import fused_gemm
 
-    if cost.rates(target, device=True).tensor is None:
-        return _PairedPrice((None, None), fused=False)
+    if form == 'plain' or cost.rates(target, device=True).tensor is None:
+        return False
     hook = activations.gated_hook(*gated)
-
-    def walked(after: Hook | None, dtypes: tuple, *, paired: bool) -> float | None:
-        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=paired,
-                                         epilogue=after, out_dtypes=dtypes, target=target,
-                                         groups=groups, gathered=gathered, prologue=prologue)
-
-    apart = _apart_walk(walked, hook, dtype, biases, dense=groups is None and gathered is None)
-    if form == 'plain':
-        # One program both ways: two walks of it, derived apart, would decide it by their last bit.
-        return _PairedPrice((apart, apart), fused=False)
-    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    _, output_dtypes = _paired_launch(hook, dtype, form, biases)
     rounded = activations.rounded_gated(hook, dtype)
     paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
     consumers = jax.make_jaxpr(lambda pair: rounded(pair[:, :hidden], pair[:, hidden:]))(paired).jaxpr
-    walks = (walked(launch, output_dtypes, paired=True), apart)
     outputs = len(output_dtypes)
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
-        consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
-        launches=walks)
-    return _PairedPrice(walks, fused=fused_gemm.priced(region, target)[2])
-
-
-def _apart_walk(walked: Callable, hook, dtype: jnp.dtype, biases: tuple[Hook | None, ...], *, dense: bool
-                ) -> float | None:
-    """The seconds a gated MLP's projections apart walk (`_paired_price`'s second arm) as they run: a dense
-    one's side by side, one plain pair (`walked(.., paired=True)`) into its two outputs; a grouped one's each
-    its own launch (`paired=False`), its bias its epilogue (`projections.bias_hook`), one output, summed, None
-    where either walks none."""
-    if dense:
-        plain, plain_dtypes = _paired_launch(hook, dtype, 'plain', biases)
-        return walked(plain, plain_dtypes, paired=True)
-    gate, up = (walked(None if bias is None or bias.fn is None else bias, (dtype,), paired=False)
-                for bias in biases[:2])
-    return None if gate is None or up is None else gate + up
+        consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize))
+    return fused_gemm.priced(region, target)[2]
 
 
 GATED_MLP: Op[GatedCase] = Op(
@@ -984,11 +878,10 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     # Each device reads its own rows and gathers the kernels and biases, so gradients are reduce-scattered
     # back, a bias's summed over the devices where a gathered loop holds it replicated.
     placement = case.placement
-    with _template_backend():
-        if placement is None:
-            return products(inputs, *kernels, *carried)
-        split, gathered, _ = placement
-        return on_shards(products, split, (inputs, *kernels, *carried), gathered=gathered)
+    if placement is None:
+        return products(inputs, *kernels, *carried)
+    split, gathered, _ = placement
+    return on_shards(products, split, (inputs, *kernels, *carried), gathered=gathered)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1128,7 +1021,7 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
         if packed_pull:
             hidden = _wide_packed_rule(spec, rows, combined, bias)
             # Its down product XLA's beside the packed pullback, but where the call names the kernel.
-            with chosen(grouped_matmul=_callers_products() or "xla"):
+            with chosen(grouped_matmul=forced(Choice.GROUPED_MATMUL) or "xla"):
                 out = _down_product(named_gated_product(hidden), kernels[2], down_bias, precision,
                                     interpret_on_cpu, squares)
         else:

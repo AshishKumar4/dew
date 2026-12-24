@@ -1044,7 +1044,7 @@ def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temp
     def read(choice: str):
         def loss(states, table):
             heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16) for leaf in (table, theirs))
-            with generation.assumed("sm90"), generation.chosen(linear_ce=choice, grouped_matmul=choice):
+            with generation.assumed("sm90"), generation.chosen(linear_ce=choice):
                 (losses, top, _), read = chunked.head_distillation(
                     states, next(heads), targets, weights, reference, next(heads), weights > 0, temperature,
                     tile=(8, 128), predict=True, gate=gate)
@@ -1076,7 +1076,7 @@ def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_wh
             def loss(states, table):
                 heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16)
                          for leaf in (table, theirs))
-                with generation.assumed("sm90"), generation.chosen(linear_ce=choice, grouped_matmul=choice):
+                with generation.assumed("sm90"), generation.chosen(linear_ce=choice):
                     _, read = chunked.head_distillation(states, next(heads), targets, weights, reference,
                                                         next(heads), weights > 0, temperature, tile=(8, 128),
                                                         predict=False, gate="none")

@@ -109,6 +109,7 @@ import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
 from dew.nn.kernels import gemm, generation
+from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
 
@@ -118,16 +119,17 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
+window = Bf16Window.of(jnp.ones((256, 256), jnp.bfloat16))
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
-with generation.chosen(grouped_matmul="mosaic"), generation.assumed("sm90"), \\
-        jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
         token = opaque.set(object()) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                jax.jit(lambda a, b: gemm.gemm(a, b, None, out_dtype=jnp.bfloat16) + at).trace(x, x).lower()
+                product = jax.jit(lambda a: gemm.window_product(a, window, out_dtype=jnp.bfloat16) + at)
+                product.trace(x).lower()
         finally:
             if token is not None:
                 opaque.reset(token)

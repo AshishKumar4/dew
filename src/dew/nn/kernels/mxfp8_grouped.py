@@ -28,7 +28,6 @@ from dew.nn.kernels import formats, generation, launches, selection
 from dew.nn.kernels.formats import MxFp8Bank
 from dew.nn.kernels.templates import outputs, product
 from dew.nn.kernels.templates.gemm import Gather, gather_rows, launched_whole
-from dew.nn.kernels.templates.gemm.routed_vectors import _activate
 from dew.nn.sharding import automatic_axes, manual_map, ordered_axes, typed_mesh
 
 BLOCK_M = 16
@@ -39,6 +38,17 @@ _NATIVE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 _DEFAULT_PRECISIONS = (None, jax.lax.Precision.DEFAULT)
 _GATED_ACTIVATIONS = frozenset({"swiglu", "geglu", "geglu_exact"})
 _NAMED_KERNELS = (None, "xla", "vector")
+
+
+def _activated(values, dtype, activation, limit):
+    """A paired tile's gated activation of its accumulators (`values`, the gate's and the up's) rounded to
+    `dtype`, its hook's program inlined on the tile."""
+    from dew.nn.kernels.fused_gemm import _inlined
+
+    hook = activations.relu2 if activation == "relu2" else activations.gated_hook(activation, limit)
+    args = tuple(value.astype(dtype) for value in values)
+    program = jax.make_jaxpr(hook)(*(jax.ShapeDtypeStruct(v.shape, dtype) for v in args))
+    return _inlined(program, *args)[0]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,7 +113,7 @@ and supported on T4/sm75 and CPU)."""
 
 def admits_named() -> bool:
     """Whether the active `GROUPED_MATMUL` selection targets `MXFP8_GROUPED` rather than another named
-    grouped kernel (such as `'mosaic'`, `'rime'`, or `'cutlass'`)."""
+    grouped kernel (such as `'rime'` or `'mosaic'`)."""
     return generation.kernel_named(generation.Choice.GROUPED_MATMUL) in _NAMED_KERNELS
 
 
@@ -190,7 +200,7 @@ def _xla_grouped_gemm(
     and scatter (row 19527)."""
     from dew.nn.kernels import xla_products
 
-    selected = bank.layer(layer) if layer is not None else bank
+    selected = launches.tied(bank.layer(layer) if layer is not None else bank, x)
     rows = x[gather] if gather is not None else x
     live_mask = jnp.arange(total_rows, dtype=jnp.int32) < jnp.sum(sizes_i32)
     summed = xla_products.xla_ragged_dot(
@@ -276,7 +286,7 @@ def _launch_mxfp8_grouped(
             accs = jax.lax.fori_loop(0, k_steps, body, (zero,) * len(banks))
             if paired:
                 assert activation is not None
-                out_tile = _activate(accs, compute_dt, activation, limit, tile=True).astype(out_dt)
+                out_tile = _activated(accs, compute_dt, activation, limit).astype(out_dt)
             else:
                 acc = accs[0]
                 if b_ref is not None:
@@ -639,7 +649,8 @@ def project_or_decode(
     """Single format-aware adapter shared by `moe.expert_projection` and `gemm.gemm`: runs
     `mxfp8_grouped_gemm` (normalizing `Gather` tables via `gather_rows`) when grouped and `GROUPED_MATMUL`
     targets `MXFP8_GROUPED` (returning `(out, True)`), else selects the single active layer and decodes into
-    `compute` for handoff to ordinary `gemm` (dense or explicitly named grouped kernels)."""
+    `compute` for these `tokens` alone (`launches.tied`) for handoff to ordinary `gemm` (dense or explicitly
+    named grouped kernels)."""
     if group_sizes is not None and (interpret or admits_named()):
         gather_idx = None if gather is None else gather_rows(gather)
         return mxfp8_grouped_gemm(
@@ -649,4 +660,4 @@ def project_or_decode(
             weight_axes=weight_axes,
         ), True
     selected = bank.layer(layer) if layer is not None else bank
-    return selected.admitted().decoded(compute), False
+    return launches.tied(selected.admitted(), tokens).decoded(compute), False

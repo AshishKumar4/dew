@@ -77,7 +77,7 @@ class GptOssProjection:
         gate_scale, down_scale = (next(scales) if delayed else None for delayed in self.delayed)
         projected = jnp.asarray(expert_projection(
             tokens, gate_up, sizes, self.dtype, self.implementation, self.precision, bias=gate_bias,
-            tensor_scale=gate_scale))
+            tensor_scale=gate_scale, weight_axes=FUSED_EXPERT_AXES['gate_up_proj']))
         # The dense MLP's residual names, the interleaved gate and up one product as a packed MLP's
         # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS).
         projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
@@ -85,7 +85,7 @@ class GptOssProjection:
         activated = named_gated_product((up + 1) * quick_gelu(gate))
         output = jnp.asarray(expert_projection(
             activated, down, sizes, self.dtype, self.implementation, self.precision, bias=down_bias,
-            tensor_scale=down_scale))
+            tensor_scale=down_scale, weight_axes=FUSED_EXPERT_AXES['down_proj']))
         observed = tuple(admitted_amax(rows, sizes, self.dtype)
                          for rows, delayed in zip((tokens, activated), self.delayed, strict=True) if delayed)
         return checkpoint_name(output, Residual.DOWN_PROJ), observed
