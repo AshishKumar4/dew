@@ -1794,7 +1794,7 @@ def _paged_preferred(case: PagedCase) -> str:
 PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
     RIME_PAGED,
     Kernel('tpu', TPU_PAGED_SUPPORTS),
-    Kernel('gathered', (), generic=True),
+    Kernel('gathered', (), generic=True, portable=True),
 ), _paged_preferred)
 """The paged selector: a decode step over a paged pool (or a quantized cache's codes) reads it on a GPU
 through Rime's decode where its requirements and its plan hold (`RIME_PAGED`), on a TPU through jax's paged

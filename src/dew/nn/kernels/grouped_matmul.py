@@ -419,7 +419,7 @@ class Apart:
 
 APART = Apart()
 
-XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
+XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
     _Need('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
@@ -429,13 +429,13 @@ RIME = selection.Kernel[GroupedCase]('rime', (
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
     *SUPPORTS,
     _Need('rime', lambda case: isinstance(case.rime, RimeLaunch), lambda case: str(case.rime), row=INHERENT),
-), generic=True)
+), generic=True, rime=True)
 """Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
 (`rime_composites_supported`, as every Rime selector reads it) and Rime's own planner takes the launch."""
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),
-    generic=True)
+    generic=True, portable=True)
 """A paired call's or products' in one launch: each product its own call (`APART`), the launches that take
 each its own."""
 

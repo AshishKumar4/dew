@@ -79,13 +79,13 @@ INDEXER_SCORES: Op[LaunchCase] = Op(Choice.INDEXER_SCORES, (
     Kernel('triton', (*_TRITON_LAUNCH, Requirement(
         'dtypes', lambda case: case.narrow, "the launch reads 16-bit queries and keys; others' agreements "
         "are summed in XLA's program (`index_agreements`, `index_scores`)", row=INHERENT, kind='handoff'))),
-    Kernel('xla', (), generic=True)))
+    Kernel('xla', (), generic=True, portable=True)))
 """The summed agreements' selector (`summed_agreements`): Pallas Triton's launch (`indexer_scores`) of 16-bit
 operands on a GPU, its heads' agreements never in memory; else, and in a model's draw of its variables
 (`generation.drawing`, `selection.select`), XLA's program of them."""
 
 SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (Kernel('triton', _TRITON_LAUNCH),
-                                                          Kernel('xla', (), generic=True)))
+                                                          Kernel('xla', (), generic=True, portable=True)))
 """The selected keys' packing's selector (`selected_bits`): Pallas Triton's launch (`packed_bits`) on a GPU;
 else, and in a model's draw of its variables (`generation.drawing`, `selection.select`), XLA's, each row by
 its own."""
@@ -238,7 +238,7 @@ TOP_K: Op[TopKCase] = Op(
     (rows_dispatch.rime_kernel(TOP_K_SUPPORTS,
                                lambda case, sm: rows_dispatch.top_k_mask_planned(sm, case.top_k),
                                lambda case: f"rime.top_k_mask's planner declined top-{case.top_k}"),
-     Kernel('xla', (), generic=True)),
+     Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if rows_dispatch.target_sm() is not None else 'xla')
 """The top-k mask's selector (`top_k_keys`): on a GPU Rime's launch (`rime.top_k_mask`, `_top_k_rime`), no
 sort; elsewhere, or for a call it refuses (its refusal on the route), XLA's `top_k` of the keys
@@ -652,7 +652,7 @@ SPARSE: Op[SparseCase] = Op(Choice.SPARSE_ATTENTION, (
         RIME_SPARSE_SUPPORTS, _rime_planned,
         lambda case: f"Rime's plan admits no decode over {case.top_k} selected latents "
                      f"{case.rank + case.rope} wide on this GPU"),
-    Kernel('xla', (), generic=True),
+    Kernel('xla', (), generic=True, portable=True),
 ), _sparse_preferred)
 """The sparse latent attention's selector: on a GPU Rime's decode reads each query's selected latents
 through its table (`rime_context`), where its requirements and plan hold (`RIME_SPARSE_SUPPORTS`); else the

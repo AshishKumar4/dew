@@ -614,11 +614,11 @@ FLASH_BACKWARD = (
 FLASH = Kernel[AttentionCase]('flash', (*FLASH_SUPPORTS, *FLASH_BACKWARD), reverse_only=True)
 CUDNN_NEEDS = (_FAST, *CUDNN_SUPPORTS)
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
-XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
+XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True, portable=True)
 _RIME_RUNTIME = _Need('rime_runtime', lambda case: rime_ready(),
                       "the active JAX build carries no `rime.*` composite across its transformations (vmap, "
                       "checkify), as every Rime launch requires (`rows_dispatch.rime_ready`)", row=INHERENT)
-RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, TF32_PRODUCTS, _RIME_RUNTIME))
+RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, TF32_PRODUCTS, _RIME_RUNTIME), rime=True)
 FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (*FLASH_SUPPORTS, *RIME_SUPPORTS))
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *RIME_SUPPORTS))
 
@@ -755,7 +755,7 @@ ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     CUDNN,
     Kernel[AttentionCase]('tpu', TPU_SUPPORTS, reverse_only=True),
     XLA,
-    Kernel[AttentionCase]('reference', (), generic=True),
+    Kernel[AttentionCase]('reference', (), generic=True, portable=True),
     RIME,
     FLASH_INFERENCE,
     CUDNN_INFERENCE,
@@ -801,10 +801,10 @@ DECODE_QUERIES = 16
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, PRODUCTS, _RIME_RUNTIME)),
+    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, PRODUCTS, _RIME_RUNTIME), rime=True),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, PRODUCTS), reverse_only=True),
     XLA,
-    Kernel[AttentionCase]('reference', (), generic=True),
+    Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered, DECODE_DECLARED)
 
 

@@ -53,8 +53,8 @@ def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:
                 f"a mesh axis or its operands' placement splits them: {reference} partitions them, which a "
                 "launch reads whole", row),
             selection.Requirement('rime', lambda case: case.rime is None, lambda case: str(case.rime), row),
-        )),
-        selection.Kernel('xla', (), generic=True),
+        ), rime=True),
+        selection.Kernel('xla', (), generic=True, portable=True),
     ))
 
 
