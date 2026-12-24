@@ -2142,11 +2142,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return False
 
     def parted(self, rung: Rung, parting: Parting, named: list[str], ask: Callable[..., int | None],
-               split: int, first: int = 0, *, once: bool = False) -> int | None:
+               asked_at: int, first: int = 0, *, once: bool = False) -> int | None:
         """`rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it so
         (`Parting.after`), from `candidates[first]` (there alone, `once`): joining as many stacks at a time as
-        the count says cover its miss at that `split` (`candidates[first]`), there alone, then each alone as
-        before, straight away where it measured no miss at that split. A miss of each alone
+        the count says cover its miss at that split (`asked_at`), there alone, then each alone as before,
+        straight away where it measured no miss at that split. A miss of each alone
         measures what parting freed against the joined rung's at the same split (`Parting.measured`), none
         where either measured nothing there; a rung parted one at a time already parts no further."""
         alone = dataclasses.replace(rung, ns_group=1)
@@ -2160,10 +2160,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if variant.ns_group != 1:
             # Joined as many as cover the miss at the split it is asked at, which may not be the last it
             # missed at; each alone where that split measured none.
-            here = self.shortfall_at(at, split)
+            here = self.shortfall_at(at, asked_at)
             variant = dataclasses.replace(rung, ns_group=parting.group(here, rung.ns_group))
 
-        def said(group: int) -> str:
+        def said(group: int | None) -> str:
             # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
             # measured it) and what the miss's peak held of the update's own values.
             return (f"the step does not fit the devices with its Newton-Schulz stacks joined, short by "
@@ -2172,8 +2172,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
         # A partial join at the miss's own split alone: walked to a finer one, it could settle the plan there
         # where each stack alone at this split was never asked.
-        if variant.ns_group != 1 and (split := ask(variant, said(variant.ns_group), first, first,
-                                                   once=True)) is not None:
+        if variant.ns_group != 1 and variant not in self.asked and (
+                split := ask(variant, said(variant.ns_group), first, first, once=True)) is not None:
             return split
         split = ask(alone, said(1), first, first if once else 0, once=once)
         if split is None and (last := self.last_probe(named[-1])) is not None:
