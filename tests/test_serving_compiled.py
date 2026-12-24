@@ -158,6 +158,19 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     assert _reads_its_table(admitting_compiled(server, "sm80"), (2, 1024 // 64))
 
 
+@pytest.mark.parametrize("target", ["sm80", "sm90", "sm100"])
+@pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
+def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
+        target, heads, kv_heads):
+    """A server of 64-wide heads, grouped over fewer key heads, over 16-key pages: its admitting step compiled
+    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 a row
+    of five (a Hopper's template copy of a 64-wide head's 16-row page raised its tile count)."""
+    decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
+    server = bf16_server(decoder, 4, capacity=1024, admission=1,
+                         cache=PagedKV(page_size=16, prefix_cache=False))
+    assert _reads_its_table(admitting_compiled(server, target), (5, 1024 // 16)), target
+
+
 @pytest.mark.skipif(not composites.rime_composites_supported(),
                     reason="this JAX build lowers no composite to Rime's native kernels")
 def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_stored():
