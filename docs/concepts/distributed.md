@@ -241,7 +241,7 @@ In a training step, scanning compiles faster but can run slower and use more mem
 
 A task that loads its own weights, from `dew.pipeline` or `from_run`, stores scanned layers stacked, under `stages`. `dew.nn.backbones.layer_names.stored_layers` reads either form layer by layer.
 
-A model a run nests that trains nothing, such as a distillation's teacher, scans too, and the state stores each of its runs as one bank, stacked on the host a bank at a time as the run starts, so its scan gathers each layer behind the one before and no step stacks it again. A checkpoint that holds such a teacher on its layers restores into its banks.
+A model a run nests that trains nothing, such as a distillation's teacher, scans wherever its loss runs, and the state stores each of its runs as one bank, stacked on the host a bank at a time as the run starts, so its scan gathers each layer behind the one before and no step stacks it again. `layer_scan="plain"` named around a trainer keeps the teacher's layers its own. A checkpoint that holds such a teacher on its layers restores into its banks.
 
 Either way, `init` draws each run of two or more like layers under one scan, so its program has one draw per run instead of one per layer. At a given seed those layers get new values from the same distribution, and the draw depends on `bank_layers`, which splits the runs. So a run recorded with a Dew version that initialized layer by layer starts from different weights at the same seed. Init under a stage mesh or with `decode=True` still runs the plain loop.
 
