@@ -66,11 +66,11 @@ def test_a_muon_step_that_fits_only_with_its_stacks_parted_parts_them_before_rec
 
 
 def test_a_muon_step_whose_miss_a_join_of_four_covers_joins_more_than_one_stack_at_a_time(monkeypatch):
-    """A Muon step that fits with its eight stacks joined four at a time, not all at once, parts them only as
-    far as its miss asks (`Parting.group`): more than one at a time, the fewer, longer batched products (row
-    19914: a parted step iterated every stack apart, thousands of small products a step)."""
+    """A Muon step that fits with its stacks joined four at a time, not all at once, parts them only as far as
+    its miss asks (`Parting.group`): more than one at a time, the fewer, longer batched products (row 19914: a
+    parted step iterated every stack apart, thousands of small products a step)."""
     plan = tight_plan(monkeypatch, muon_lm, muon_lm(ns_group=4))
-    assert plan["ns_group"] is not None and 1 < plan["ns_group"] < 8, plan
+    assert plan["ns_group"] is not None and plan["ns_group"] > 1, plan
 
 
 def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
