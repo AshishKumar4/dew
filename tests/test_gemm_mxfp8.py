@@ -343,6 +343,29 @@ def test_a_mapped_mxfp8_recipe_rounds_each_master_bank_as_each_devices_quantize_
         assert not narrowed, (form, narrowed)
 
 
+@pytest.mark.parametrize("asked", ["unnamed", "xla", "highest"])
+def test_an_mxfp8_banks_product_runs_the_grouped_kernel_and_precision_its_call_asks(asked):
+    """An `MxFp8Bank`'s product is the grouped products' choice (`gemm.MXFP8_BANK`): Rime's read of its planes
+    where they lie unnamed on a Blackwell, XLA's product of its decoded matrices where `grouped_matmul='xla'`
+    names it (an `ExpertMLP`'s `implementation='xla'`) or the call asks its fp32 sums above the default
+    precision; every route the decoded bank's product."""
+    keys = jax.random.split(jax.random.key(7), 2)
+    bank = formats.MxFp8Bank.of(jax.random.normal(keys[0], (2, 128, 128), jnp.float32))
+    rows = jax.random.normal(keys[1], (64, 128), jnp.float32).astype(jnp.bfloat16)
+    sizes = jnp.asarray([24, 40], jnp.int32)
+    precision = jax.lax.Precision.HIGHEST if asked == "highest" else None
+    named = generation.chosen(grouped_matmul="xla") if asked == "xla" else contextlib.nullcontext()
+    with generation.assumed("sm100"), named, generation.routes() as routes:
+        out = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32, precision=precision)
+    grouped = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
+    assert grouped == ({"rime"} if asked == "unnamed" else {"xla"}), routes
+    matrices = bank.decoded(jnp.float32)
+    owner = np.repeat(np.arange(2), np.asarray(sizes))
+    want = jnp.einsum("rk,rkn->rn", rows.astype(jnp.float32), matrices[owner],
+                      precision=jax.lax.Precision.HIGHEST)
+    np.testing.assert_allclose(np.asarray(out), np.asarray(want), rtol=2e-6, atol=2e-5)
+
+
 def test_a_block_scaled_projection_runs_rime_unnamed_on_a_blackwell():
     """`gemm.MXFP8`'s preference: on a Blackwell an MX projection's product, unnamed, is Rime's.
     `dew.jit`'s algebra pass, rewriting a recipe's body, keeps Rime's launch, its operands quantized by
