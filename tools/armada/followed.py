@@ -42,7 +42,7 @@ SPAWNS = {"subprocess.Popen", "_posixsubprocess.fork_exec", "os.posix_spawn", "o
 """Audit events of a process start; a multiprocessing child's is executed.py's `CHILD_START`'s."""
 FORK = "os.fork"
 """The audit event of a fork: a followed child's own child goes on in what it ran, and records itself
-(`follow`'s `begun`)."""
+(`Log.begun`)."""
 CHILD_START = os.path.join("multiprocessing", "process.py"), "BaseProcess.start"
 """Where every multiprocessing context starts a child, by its file's end and qualified name: Python 3.12
 audits no spawn or forkserver start."""
@@ -793,6 +793,51 @@ def missed(write: Callable[[str], None], root: str):
     return Missed
 
 
+class Log:
+    """A followed child's log in `directory`, by its process's id: each line of a kind and its value once, as
+    it happens (`follow`)."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.lines: set[str] = set()
+        self.forking = False
+        """Whether this process forks a child the audit named (`FORK`)."""
+        self.open()
+
+    def open(self) -> None:
+        self.file = (self.directory / f"{os.getpid()}.log").open("a", buffering=1)
+
+    def write(self, kind: str, value: object) -> None:
+        line = f"{kind}\t{value}"
+        if line not in self.lines:
+            self.lines.add(line)
+            self.file.write(line + "\n")
+
+    def start(self, kind: str) -> None:
+        """A child started that records itself, by how it counts (`start`)."""
+        self.file.write(f"start\t{kind}\n")
+
+    def forks(self) -> None:
+        self.forking = True
+        self.start("followed")
+
+    def forked(self) -> None:
+        self.forking = False
+
+    def begun(self) -> None:
+        """In a forked child: a log of its own, which holds all this process ran and read before it, as the
+        child goes on from there and nothing that ran here is seen again. A fork of a start's own (a
+        `preexec_fn`'s), which no `FORK` named, is no child of this process's to follow."""
+        if self.forking:
+            before = [line for line in self.lines if not line.startswith("began\t")]
+            self.lines.clear()
+            self.open()
+            self.write("began", time.time())
+            for line in before:
+                self.write(*line.split("\t", 1))
+        self.forked()
+
+
 def follow() -> None:
     """Log this child for the process that started it, as it runs, once: though the environment processes
     its site-packages' `.pth` files twice (a uv environment's `site` adds the directory again), a second
@@ -803,20 +848,9 @@ def follow() -> None:
     if holder == FOLLOWER:
         return
     directory, root = Path(os.environ[CHILDREN]), os.environ["DEW_EXECUTED_ROOT"]
-    where = str(directory)
-
-    def opened():
-        return (directory / f"{os.getpid()}.log").open("a", buffering=1)
-
-    log = opened()
-    logged: set[str] = set()
+    where, log = str(directory), Log(directory)
+    write = log.write
     seen: set[str] = set()
-
-    def write(kind: str, value: object) -> None:
-        line = f"{kind}\t{value}"
-        if line not in logged:
-            logged.add(line)
-            log.write(line + "\n")
 
     def recorded(name: str) -> None:
         path = name.partition(CODE)[0]
@@ -835,7 +869,7 @@ def follow() -> None:
         if child_start(code):
             starting = sys._getframe(1)
             if (kind := child_kind(starting)) == "launched":
-                log.write("start\tlaunched\n")
+                log.start(kind)
             elif kind is not None:
                 write("unfollowed", 1)
                 noted(lambda: write("why", described(root, starting=starting)))
@@ -875,35 +909,17 @@ def follow() -> None:
             if (taken := coded(event, args, root)) is not None:
                 recorded(taken)
         elif event == FORK:
-            placing.forks = True
-            log.write("start\tfollowed\n")
+            log.forks()
         elif event in SPAWNS:
             if (listed := linker_cache(event, args)) is not None:
                 write("file", listed)
                 return
             kind = start(event, args, where)
             if kind in ("followed", "launched"):
-                log.write(f"start\t{kind}\n")
+                log.start(kind)
             elif kind == "unfollowed":
                 write("unfollowed", 1)
                 noted(lambda: write("why", described(root, event, args)))
-
-    def begun() -> None:
-        """In a forked child: a log of its own, which holds all this process ran and read before it, as the
-        child goes on from there and nothing that ran here is seen again. A fork of a start's own (a
-        `preexec_fn`'s), which no `FORK` named, is no child of this process's to follow."""
-        nonlocal log
-        if getattr(placing, "forks", False):
-            log = opened()
-            before = [line for line in logged if not line.startswith("began\t")]
-            logged.clear()
-            write("began", time.time())
-            for line in before:
-                write(*line.split("\t", 1))
-        forked()
-
-    def forked() -> None:
-        placing.forks = False
 
     def closing() -> None:
         write("ended", time.time())
@@ -923,7 +939,7 @@ def follow() -> None:
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(FOLLOWER_TOOL, sys.monitoring.events.PY_START)
     sys.addaudithook(audited)
-    os.register_at_fork(after_in_parent=forked, after_in_child=begun)
+    os.register_at_fork(after_in_parent=log.forked, after_in_child=log.begun)
 
 
 def gpu_memory(backend: str = "gpu") -> tuple[int, int] | str:
