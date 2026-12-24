@@ -284,9 +284,10 @@ def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(p
     product's rows, whose small products are their reduction (`xla_products.small_product`): a router's
     logits over 256 experts and a loop read's mix of its three knots' tables (`portable_departure`), 4096
     wide. Compiled for two compile-only A100s, each device's program reads its own tokens and the weights
-    whole, moving none between them (no collective), forms no cuBLAS product, and sums its product in its
-    reduction, never writing out the broadcast of its every row by every weight (its temporaries under that
-    broadcast's bytes; row 19907)."""
+    whole, moving none between them (no collective), and forms no cuBLAS product; its temporaries hold its own
+    tokens' work alone: the router's under the broadcast of its rows by every expert's weights, which its
+    reduction never writes, and the read's under its sources stacked over the whole batch's tokens (row
+    19907)."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
@@ -318,10 +319,12 @@ def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(p
     if product == "router":
         params = jax.tree.map(lambda leaf: whole(leaf.shape), nn.unbox(
             jax.eval_shape(router.init, jax.random.key(0), jnp.ones((16, width), jnp.float32)))["params"])
-        step, args, broadcast = routed, (params, tokens), 8 * width * experts * 4
+        # The broadcast of a device's 8 rows by every expert's weights, which its reduction never writes.
+        step, args, bound = routed, (params, tokens), 8 * width * experts * 4
     else:
+        # Its three sources stacked over the whole batch's 16 tokens, where a device holds its own 8.
         step, args = read, ((tokens,) * 3, whole((knots,)), whole((knots, width)), whole((knots, 3, width)))
-        broadcast = 8 * knots * width * 4
+        bound = 3 * 16 * width * 4
     with compiling_for("sm80", mesh), nn.logical_axis_rules(DEFAULT_RULES):
         compiled = jax.jit(step).lower(*args).compile()
     (module,) = hlo.compiled_modules(compiled)
@@ -331,7 +334,7 @@ def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(p
                 if (each.custom_call_target or "").startswith("__cublas")]
     memory = compiled_memory(compiled)
     assert not moved and not products, (moved, products)
-    assert memory is not None and memory.temp < broadcast, (memory, broadcast)
+    assert memory is not None and memory.temp < bound, (memory, bound)
 
 def _expert_layer(kind: str):
     """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so
