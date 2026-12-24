@@ -36,6 +36,7 @@ class RoutedCase:
     has_initial: bool = False
     is_dot: bool = False
     matching_dtypes: bool = False
+    out_dtype: jnp.dtype | None = None
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -59,13 +60,14 @@ def _rime_routed_plan(case: RoutedCase, sm: str) -> bool:
     if not case.matching_dtypes or case.rows_dtype is None or case.routes < 1:
         return False
     tag = _rime_rows.io_dtype_tag(case.rows_dtype)
-    if tag is None:
+    out = _rime_rows.io_dtype_tag(case.rows_dtype if case.out_dtype is None else case.out_dtype)
+    if tag is None or out is None:
         return False
     kind = "gather_dot" if case.is_dot else "gather_sum"
     return _rime_rows.gather_row_planned(
         sm, tag, kind, case.routes,
         False if case.is_dot else case.has_weights,
-        False if case.is_dot else case.has_initial)
+        False if case.is_dot else case.has_initial, out)
 
 
 def _preferred(case: RoutedCase) -> str:
@@ -110,7 +112,8 @@ def _preferred(case: RoutedCase) -> str:
 
 RIME_ROUTED = _rime_rows.rime_kernel(
     ROUTED_SUPPORTS, _rime_routed_plan,
-    "rime.gather_row requires matching operand dtypes admitted by the native planner",
+    "rime.gather_row reads a dot's operands in one dtype and a sum's initial in its output's, the rows' and "
+    "output's dtypes admitted by the native planner",
     kind='handoff')
 
 ROUTED: Op[RoutedCase] = Op(
@@ -136,15 +139,17 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
         dtypes.add(jnp.dtype(output))
     out_dt = rows_dt if output is None else jnp.dtype(output)
     is_dot = against is not None
+    # Rime's launches read a dot's `against` as its rows and a sum's initial as its output; the planner
+    # admits the rows' and the output's dtypes (`_rime_routed_plan`).
     if is_dot:
-        matching = jnp.dtype(against.dtype) == rows_dt and out_dt == jnp.dtype(jnp.float32)
+        matching = jnp.dtype(against.dtype) == rows_dt
     else:
-        matching = out_dt == rows_dt and (initial is None or jnp.dtype(initial.dtype) == rows_dt)
+        matching = initial is None or jnp.dtype(initial.dtype) == out_dt
     routes = int(table.shape[-1]) if table.ndim >= 1 else 0
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
                       frozenset(dtypes), pull, routes=routes, rows_dtype=rows_dt,
                       has_weights=weights is not None, has_initial=initial is not None,
-                      is_dot=is_dot, matching_dtypes=matching)
+                      is_dot=is_dot, matching_dtypes=matching, out_dtype=out_dt)
     return select(ROUTED, case).kernel
 
 
@@ -162,7 +167,7 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
     if kernel == 'rime':
         w = None if weights is None else weights.astype(jnp.float32)
         return _rime_composites.gather_row(
-            rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial)
+            rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial, dtype=dtype)
     from .templates.rows import gather_sum as launched
 
     return launched(rows, table, weights, initial=initial, dtype=dtype, name=name, interpret=interpreted())
@@ -172,9 +177,8 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *,
                dtype, name: str, kernel: str = 'pallas') -> jax.Array:
     """Dot each routed row of `rows` at `table` with `against` (`kernel='rime'` or `'pallas'`)."""
     if kernel == 'rime':
-        dots = _rime_composites.gather_row(
-            rows, table.astype(jnp.int32), kind="gather_dot", against=against)
-        return dots if dots.dtype == jnp.dtype(dtype) else dots.astype(dtype)
+        return _rime_composites.gather_row(
+            rows, table.astype(jnp.int32), kind="gather_dot", against=against, dtype=dtype)
     from .templates.rows import gather_dot as launched
 
     return launched(rows, table, against, dtype=dtype, name=name, interpret=interpreted())

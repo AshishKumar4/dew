@@ -370,9 +370,12 @@ PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "
 lane adds its ops here."""
 
 
-PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv")}
+PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv"),
+                     "expert layer": ("dew_",)}
 """The name prefixes of an op's own kernels, where its step launches others too (a layer's projections, the
-GEMM's)."""
+GEMM's; an expert layer's combine of its routes, the routed sum's own selector's, which weighs a device's
+tokens: an H100's 384 fill Rime's one block a token in three waves of its 132 multiprocessors, a split's 192
+in two at 1.4 times their stream, which XLA's sum takes, `routed._preferred`)."""
 
 
 def _own_launches(lowered: jax.stages.Lowered, prefixes: tuple[str, ...] = ("",)) -> list:
@@ -486,23 +489,19 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
         return tuning_run.tune(lower)
 
 
-@pytest.mark.parametrize(("step", "kind"), [(lambda rows: _norm_step(rows, 2048), "triton"),
-                                            (lambda rows: _swiglu_step(rows, 2048), "mosaic_gpu")],
-                         ids=["norm", "swiglu"])
-def test_two_layers_of_a_row_kernel_lower_its_launches_once(step, kind):
-    """Two same-shape layers of a fused row op, forward and backward, lowered for an H100 at a width whose
+def test_two_layers_of_a_row_kernel_lower_its_launches_once():
+    """Two same-shape layers of a fused norm, forward and backward, lowered for an H100 at a width whose
     tiles are whole, each on its launch (a plain norm's one wide row a program on Triton's masked launch,
-    `norm_swiglu._row_warps`; SwiGLU's on Mosaic GPU's warpgroups): as many as one layer's, which both layers
-    call (`tuning.lowered_once`)."""
-    loss, args = step(384)
+    `norm_swiglu._row_warps`): as many as one layer's, which both layers call (`tuning.lowered_once`)."""
+    loss, args = _norm_step(384, 2048)
 
     def launched(layers: int) -> list:
         def stacked(*operands):
             return sum(loss(*(operand * (layer + 1) for operand in operands)) for layer in range(layers))
-        return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm", "swiglu"))[0]
+        return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm",))[0]
 
     one = launched(1)
-    assert any(call.kind == kind for call in one) and len(launched(2)) == len(one), one
+    assert any(call.kind == "triton" for call in one) and len(launched(2)) == len(one), one
 
 
 def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():

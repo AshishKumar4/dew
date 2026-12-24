@@ -327,20 +327,34 @@ ATTENTION_KERNEL_HOLDERS = (
 """The classes that held an attention kernel (`attention_impl`), the run's since row 11938
 (`Diagnostics.kernels`, `generation.chosen(attention=...)`), never a model's."""
 
-RETIRED_KERNELS = frozenset({"generated"})
-"""The kernel choices Dew retired since records were saved pinning them: `generated`, which ran the
-algebra's checked twins of a template's written math where a call's exact case was declared (rows 3272,
-6109: on measurement the twins run in no program), so a saved record that pinned it runs the written math, as
-every run does now. A saved record's kernel choices are read without them (`DECODED_REMOVED`, a release's
-and a saved run's step's pins `retired_kernels`); a live choice naming one is refused."""
+RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
+    "generated": None, "router": frozenset({"fused"}), "sinkhorn": frozenset({"pallas"}),
+    "swiglu": frozenset({"pallas"})}
+"""The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
+`generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
+declared (rows 3272, 6109: on measurement the twins run in no program); and a choice's kernels it no longer
+offers: the Mosaic router and the Pallas Sinkhorn and SwiGLU, whose calls Rime's launches take since the rows
+switch where they plan them. A saved record's pin of a retired kernel reads as no pin (`DECODED_REMOVED`, a
+release's and a saved run's step's pins `retired_kernels`): its choice selects as an unpinned run's does,
+stating any refusal on its route; a live choice naming one is refused."""
+
+
+def retired[V](choice: str, kernel: V, retiring: Mapping[str, frozenset[str] | None] = RETIRED_KERNELS,
+               accepted: Collection[str] = ()) -> bool:
+    """Whether a saved record's `kernel` for `choice` names a kernel retired since (`retiring`): its choice
+    retired whole where its reader does not accept the name (`accepted`), or a kernel its choice no longer
+    offers."""
+    if choice not in retiring:
+        return False
+    kernels = retiring[choice]
+    return choice not in accepted if kernels is None else kernel in kernels
 
 
 def retired_kernels[V](pins: Mapping[str, V]) -> Mapping[str, V]:
     """A saved record's kernel pins by choice (a release's `dew_release.json`, a saved run's step's) without
-    the choices retired since (`RETIRED_KERNELS`); `pins` itself where it holds none."""
-    if RETIRED_KERNELS.isdisjoint(pins):
-        return pins
-    return {choice: kernel for choice, kernel in pins.items() if choice not in RETIRED_KERNELS}
+    the kernels retired since (`retired`); `pins` itself where it holds none."""
+    held = {choice: kernel for choice, kernel in pins.items() if not retired(choice, kernel)}
+    return pins if len(held) == len(pins) else held
 
 
 _SAVED: contextvars.ContextVar[bool] = contextvars.ContextVar("reading_saved", default=False)
@@ -356,18 +370,17 @@ def reading_saved(*, saved: bool = True) -> contextlib.AbstractContextManager[No
 
 
 def saved_fields[V](member: type, fields: Mapping[str, V], accepted: Collection[str]) -> Mapping[str, V]:
-    """`fields`, a record of the class `member`, read as a saved record is
-    (`reading_saved`), without the fields `member` or a base lost since (`DECODED_REMOVED`, by each class's
-    import path in `member`'s order of resolution) that its reader does not accept (`accepted`, the names the
-    decoder takes for it: a subclass that records a retired name keeps it); `fields` itself outside a saved
-    record's reading, or where it holds none."""
+    """`fields`, a record of the class `member`, read as a saved record is (`reading_saved`), without the
+    fields `member` or a base lost since, or holding a value retired since (`DECODED_REMOVED`, by each
+    class's import path in `member`'s order of resolution; `retired`), but those of the names its reader
+    accepts (`accepted`, the names the decoder takes for it: a subclass that records a retired name keeps
+    it); `fields` itself outside a saved record's reading, or where it holds none."""
     if not _SAVED.get():
         return fields
-    removed = frozenset().union(*(DECODED_REMOVED.get(f"{kind.__module__}:{kind.__qualname__}", frozenset())
-                                  for kind in member.__mro__)) - frozenset(accepted)
-    if removed.isdisjoint(fields):
-        return fields
-    return {name: value for name, value in fields.items() if name not in removed}
+    paths = (f"{kind.__module__}:{kind.__qualname__}" for kind in reversed(member.__mro__))
+    retiring = {name: kernels for path in paths for name, kernels in DECODED_REMOVED.get(path, {}).items()}
+    held = {name: value for name, value in fields.items() if not retired(name, value, retiring, accepted)}
+    return fields if len(held) == len(fields) else held
 
 
 REMOVED_FIELDS: Mapping[str, frozenset[str]] = {
@@ -394,11 +407,12 @@ digests of a plan's parts, of a mix's members (`earlier_spelled`) and of a corpu
 on stating it: a position saved before the field went compares equal. An entry goes with the plan version
 (`dew.data.plan.PLAN_VERSION`)."""
 
-DECODED_REMOVED: Mapping[str, frozenset[str]] = {"dew.kernels:Kernels": RETIRED_KERNELS}
-"""The fields a saved record's class lost since that the decoder reads out of a saved record wherever its
-field's type reads the class (`saved_fields`): a run's kernel choices retired since (`RETIRED_KERNELS`),
-which only a field typed as kernel choices holds, never data that looks like them. `REMOVED_FIELDS` stay
-`earlier_fields`' alone."""
+DECODED_REMOVED: Mapping[str, Mapping[str, frozenset[str] | None]] = {
+    "dew.kernels:Kernels": RETIRED_KERNELS}
+"""The fields a saved record's class lost since, or the values of them it no longer takes, that the decoder
+reads out of a saved record wherever its field's type reads the class (`saved_fields`, `retired`): a run's
+kernels retired since (`RETIRED_KERNELS`), which only a field typed as kernel choices holds, never data that
+looks like them. `REMOVED_FIELDS` stay `earlier_fields`' alone."""
 
 
 MOVED_CLASSES: Mapping[tuple[str, str], tuple[str, ...]] = {

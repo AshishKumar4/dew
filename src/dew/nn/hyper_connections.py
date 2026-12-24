@@ -222,19 +222,20 @@ def sinkhorn(comb, iters: int, eps: float):
 @sums_first
 def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
     """Each row's softmax of `logits` `[..., H, H]` plus `eps`, normalised alternately `iters` times
-    (`sinkhorn`): one launch a pass where the selector runs the fused kernel (`norm_swiglu.softmax_sinkhorn`,
-    each matrix's every step in registers), XLA's loop of fusions over the whole tensor otherwise, of the
-    logits' sums where they hold a contraction's partial ones (`sharding.sums_first`). `axes`, the
-    logits' logical axes, their tokens' and each matrix's whole (`(..., None, None)`), place the kernel on a
-    mesh of automatic axes, as the selector asks and the launch runs on each shard."""
+    (`sinkhorn`): one launch a pass where the selector runs Rime's (`norm_swiglu.softmax_sinkhorn`), XLA's
+    loop of fusions over the whole tensor otherwise, of the logits' sums where they hold a contraction's
+    partial ones (`sharding.sums_first`). `axes`, the logits' logical axes, their tokens' and each matrix's
+    whole (`(..., None, None)`), place the kernel on a mesh of automatic axes, as the selector asks and the
+    launch runs on each shard. No alternation normalizes the columns once, as one does (`sinkhorn`)."""
     from .kernels import norm_swiglu
+
+    iters = max(iters, 1)
 
     def portable(logits):
         return sinkhorn(jax.nn.softmax(logits, axis=-1) + eps, iters, eps)
 
-    chosen = norm_swiglu.sinkhorn_kernel('auto', logits, iters, axes=axes)
-    if chosen in ('rime', 'pallas'):
-        return norm_swiglu.softmax_sinkhorn(logits, iters, eps, portable, axes=axes, kernel=chosen)
+    if norm_swiglu.sinkhorn_kernel('auto', logits, iters, axes=axes) == 'rime':
+        return norm_swiglu.softmax_sinkhorn(logits, iters, eps, portable, axes=axes)
     return portable(logits)
 
 
