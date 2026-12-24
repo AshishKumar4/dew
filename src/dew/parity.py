@@ -846,7 +846,7 @@ def row_errors(value, truth, terms=None) -> tuple[np.ndarray, np.ndarray]:
     return _row_sizes(truth, held)[1], _scaled_rms(np.reshape(errors, (-1, truth.shape[-1])))
 
 
-def _row_sizes(truth, terms=None, *, xp=np) -> tuple:
+def _row_sizes(truth, terms=None, *, xp=np, squares=None) -> tuple:
     """A float64 truth leaf's rows, of rank one or more (a vector one row, `_width`): each row's own RMS
     (`_scaled_rms`), and its size,
     the RMS or, with the leaf's float64 `terms` (`float64_terms`), the larger of it and its terms' RMS,
@@ -855,9 +855,10 @@ def _row_sizes(truth, terms=None, *, xp=np) -> tuple:
     against a leaf sized by what it sums (ledger 2442: check 1 sizes by terms
     as the one-draw rule's `row_errors` does). The gate's one sizing of a row: one draw's (`row_errors`)
     and check 1's own (`_truth_rows`), in NumPy or in `xp`, as `_computed_here` computes a draw's
-    statistics (on its GPUs where it has one, an array a GPU holds where it is, else in NumPy)."""
+    statistics (on its GPUs where it has one, an array a GPU holds where it is, else in NumPy); `squares`,
+    its rows' `_row_squares` where the caller read them already."""
     rows = truth.reshape(-1, truth.shape[-1])
-    own, leaf = _scaled_rms(rows, xp), xp.sqrt(xp.mean(xp.square(xp.abs(truth))))
+    own, leaf = _scaled_rms(rows, xp, squares), xp.sqrt(xp.mean(xp.square(xp.abs(truth))))
     if terms is None:
         return own, xp.where(own > RESOLUTION * leaf, own, 0.0)
     sized = xp.maximum(own, _scaled_rms(terms.reshape(rows.shape), xp))
@@ -976,10 +977,9 @@ def _computed_here(program, *trees):
     (testing.md: a float64 truth's array math is a GPU's where one is booked; on a GPU host they ran its
     sites' statistics in NumPy for half an hour, ledger 6795); else in numpy, on a CPU (XLA:CPU reads a
     subnormal float64 as zero, `1e-310 != 0` false there, and a TPU has no float64)."""
-    arrays = [leaf for leaf in jax.tree.leaves(trees) if leaf is not None]
-    gpu = next((device for device in jax.local_devices() if device.platform == "gpu"), None)
-    if not arrays or gpu is None:
+    if _on_host(*trees):
         return program(*trees, xp=np)
+    gpu = next(device for device in jax.local_devices() if device.platform == "gpu")
 
     def placed(leaf):
         # Its host values put uncommitted on this process's first GPU, so the program lays them beside the
@@ -990,6 +990,13 @@ def _computed_here(program, *trees):
     with jax.enable_x64(new_val=True), jax.default_device(gpu):
         held = jax.tree.map(placed, trees, is_leaf=lambda leaf: leaf is None)
         return jax.device_get(_compiled(program)(*held))
+
+
+def _on_host(*trees) -> bool:
+    """Whether `_computed_here` computes over `trees` in NumPy on this host: it holds no GPU, or `trees` no
+    array."""
+    return (not any(leaf is not None for leaf in jax.tree.leaves(trees))
+            or not any(device.platform == "gpu" for device in jax.local_devices()))
 
 
 @functools.cache
@@ -1022,16 +1029,18 @@ def _laid(leaf, xp):
             else jnp.asarray(leaf, _wide(leaf)))
 
 
-def _truth_rows(truths, terms, *, xp):
+def _truth_rows(truths, terms, *, xp, squares=None):
     """Each truth leaf's rows' own RMS and size (`_row_sizes`, with the leaf's float64 terms where `terms`
-    holds them), and whether its every value is finite. A scalar leaf has no rows (`_width`)."""
+    holds them), and whether its every value is finite. A scalar leaf has no rows (`_width`). `squares`,
+    each leaf's rows' `_row_squares` where the caller read them already (`_LaidTruths.of`)."""
     found = []
-    for truth, term in zip(truths, terms, strict=True):
+    for at, (truth, term) in enumerate(zip(truths, terms, strict=True)):
         truth = _laid(truth, xp)
         if not _width(truth):
             found.append((np.zeros(0), np.zeros(0), xp.isfinite(truth).all()))
             continue
-        own, sizes = _row_sizes(truth, None if term is None else _laid(term, xp), xp=xp)
+        own, sizes = _row_sizes(truth, None if term is None else _laid(term, xp), xp=xp,
+                                squares=None if squares is None else squares[at])
         found.append((own, sizes, xp.isfinite(truth).all()))
     return found
 
@@ -1074,27 +1083,29 @@ def residual(arm, truth, xp=np):
     return _laid(arm, xp) - _laid(truth, xp) if errors is None else errors
 
 
-def _laid_residual(arm, truth, xp):
+def _laid_residual(arm, truth, xp, laid=None):
     """`arm` and `truth` laid as the gate lays them (`_laid`) and `arm`'s error from its truth
-    (`residual`'s rule), each leaf widened once."""
-    values, laid = _laid(arm, xp), _laid(truth, xp)
+    (`residual`'s rule), each leaf widened once: `laid`, the truth laid where the caller laid it already."""
+    values, laid = _laid(arm, xp), _laid(truth, xp) if laid is None else laid
     errors = _discrete_errors(arm, truth, xp)
     return values, laid, values - laid if errors is None else errors
 
 
-def _error_rows(references, truths, *, xp):
+def _error_rows(references, truths, *, xp, laid=None, truth_squares=None):
     """Each reference leaf against its truth: its mean squared error's log (`log_mean_square`), whether
     its every value is finite, and its error's rows' RMS (`_scaled_rms`) and largest share
-    (`_largest_share`)."""
+    (`_largest_share`). `laid` and `truth_squares`, each truth laid (`_laid`) and its rows' `_row_squares`
+    where the caller read them already (`_LaidTruths.of`), None where it did not."""
     found = []
-    for reference, truth in zip(references, truths, strict=True):
-        values, truth, errors = _laid_residual(reference, truth, xp)
+    for at, (reference, truth) in enumerate(zip(references, truths, strict=True)):
+        values, truth, errors = _laid_residual(reference, truth, xp, None if laid is None else laid[at])
         width = _width(truth)
         rows = errors.reshape(-1, width) if width else xp.zeros((0, 1))
         truth_rows = truth.reshape(-1, width) if width else xp.zeros((0, 1))
         squares = _row_squares(rows, xp)
+        held = None if truth_squares is None else truth_squares[at]
         found.append((log_mean_square(errors, xp), xp.isfinite(values).all(), _scaled_rms(rows, xp, squares),
-                      _largest_share(rows, xp, squares), _collinear_share(squares, truth_rows, xp)))
+                      _largest_share(rows, xp, squares), _collinear_share(squares, truth_rows, xp, held)))
     return found
 
 
@@ -1118,11 +1129,12 @@ def _largest_share(rows, xp=np, squares=None):
     return xp.where(total > 0, 1.0 / xp.where(total > 0, total, 1.0), 0.0)
 
 
-def _collinear_share(squares, truth_rows, xp):
+def _collinear_share(squares, truth_rows, xp, truth_squares=None):
     """Each row's squared error along the truth, |<e,t>|² / (<e,e> <t,t>). For complex rows,
-    keep the Hermitian products' rounding distinct from squaring the magnitude."""
+    keep the Hermitian products' rounding distinct from squaring the magnitude. `truth_squares`, the truth
+    rows' `_row_squares` where the caller read them already."""
     eu, _, _, ee = squares
-    tu, _, _, tt = _row_squares(truth_rows, xp)
+    tu, _, _, tt = _row_squares(truth_rows, xp) if truth_squares is None else truth_squares
 
     def conj(value):
         return xp.conj(value) if xp.iscomplexobj(value) else value
@@ -1143,7 +1155,10 @@ class _LaidTruths:
     program a draw (`_truth_rows`, `_computed_here`: on its GPUs where it has one, an array a GPU holds where
     it is, else in NumPy): only these rows' statistics leave the device. `truths` is every leaf as given,
     `laid` the leaves that are not empty, `counts` each laid leaf's rows, `own` and `sizes` their rows' own
-    RMS and size, and `finite` whether each laid leaf's every value is."""
+    RMS and size, and `finite` whether each laid leaf's every value is. Read in NumPy (`_on_host`), each laid
+    leaf as the gate lays it (`wide`, `_laid`) and its rows' `_row_squares` (`squares`, None for a scalar),
+    which every arm's evidence reads (`_summaries`) where they were laid and squared again an arm; None where
+    a GPU reads them."""
 
     truths: list
     laid: list[int]
@@ -1151,6 +1166,8 @@ class _LaidTruths:
     own: np.ndarray
     sizes: np.ndarray
     finite: np.ndarray
+    wide: list | None = None
+    squares: list | None = None
 
     @staticmethod
     def of(truths, terms=None) -> "_LaidTruths":
@@ -1158,13 +1175,21 @@ class _LaidTruths:
         (`float64_terms`), by the larger of it and its terms' RMS, as `row_errors` sizes a row that
         cancels (`assert_as_exact`'s `terms`); a leaf no sum made is its own size."""
         laid = [at for at, truth in enumerate(truths) if np.size(truth)]
-        found = _computed_here(_truth_rows, [truths[at] for at in laid],
-                               [None if terms is None else terms[at] for at in laid])
+        leaves = [truths[at] for at in laid]
+        term_leaves = [None if terms is None else terms[at] for at in laid]
+        wide = squares = None
+        if _on_host(leaves, term_leaves):
+            wide = [_laid(leaf, np) for leaf in leaves]
+            squares = [_row_squares(leaf.reshape(-1, _width(leaf))) if _width(leaf) else None
+                       for leaf in wide]
+            found = _truth_rows(wide, term_leaves, xp=np, squares=squares)
+        else:
+            found = _computed_here(_truth_rows, leaves, term_leaves)
         return _LaidTruths(truths, laid, np.asarray([np.size(truths[at]) // _width(truths[at])
                                                      if _width(truths[at]) else 0 for at in laid], np.int64),
                            np.concatenate([np.zeros(0), *(np.asarray(own) for own, _, _ in found)]),
                            np.concatenate([np.zeros(0), *(np.asarray(sizes) for _, sizes, _ in found)]),
-                           np.asarray([finite for _, _, finite in found], bool))
+                           np.asarray([finite for _, _, finite in found], bool), wide, squares)
 
 
 def _summaries(references, held: _LaidTruths) -> list[RecordedLeaf | None]:
@@ -1191,9 +1216,10 @@ def _summaries(references, held: _LaidTruths) -> list[RecordedLeaf | None]:
     if not any(read):
         return summaries
     # A leaf of no reference lies as its truth, a zero error never read.
-    found = _computed_here(_error_rows, [references[at] if ok else held.truths[at]
-                                         for ok, at in zip(read, held.laid, strict=True)],
-                           [held.truths[at] for at in held.laid])
+    arms = [references[at] if ok else held.truths[at] for ok, at in zip(read, held.laid, strict=True)]
+    truths = [held.truths[at] for at in held.laid]
+    found = (_computed_here(_error_rows, arms, truths) if held.wide is None
+             else _error_rows(arms, truths, xp=np, laid=held.wide, truth_squares=held.squares))
     log_mse = np.asarray([log_mse for log_mse, *_ in found], np.float64)
     finite = np.asarray([finite for _, finite, *_ in found], bool)
     rows = np.concatenate([np.zeros(0), *(np.asarray(rows) for _, _, rows, _, _ in found)])
