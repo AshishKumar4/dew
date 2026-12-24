@@ -20,6 +20,7 @@ from dew.batch import Variables
 from dew.inference.loading import place
 from dew.inference.serving import Server
 from dew.inference.serving_rows import PagedRows
+from dew.inference.serving_sizes import Padding
 from dew.inference.tasks import RunProcessor, TextGeneration
 from dew.interop.decoder_parts import decoder_axes
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -121,7 +122,7 @@ def flow_task(kind: str) -> TextGeneration:
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
         "ring drafter": lambda: plain.clone(block_draft=MarkovBlockDraft(
-            layers=2, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32, block_size=3, taps=(0, 1),
+            layers=2, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32, block_size=3, taps=(0, 2),
             markov_rank=4, rope_theta=1e4, norm_eps=1e-6, local_layers=(0,), window=6)),
         "loop": lambda: plain.clone(**looped), "looped hybrid": lambda: hybrid_model().clone(**looped),
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
@@ -216,6 +217,8 @@ class Flow:
     admission: int = 2
     mesh: str | None = None
     apart: bool = False
+    narrows: bool = False
+    """Whether each step runs what its rows take from the next on (`narrowing`), not once that pays."""
     hits: int | tuple[int, ...] | None = None
     idle: int = 0
     preempts: bool = False
@@ -244,6 +247,27 @@ class Flow:
                                              **options})
 
 
+class _Free(Padding):
+    """A server's ledger of what its padding costs, every compile free: a smaller step is paid for as rows
+    first come to it."""
+
+    def paid(self, ran, smaller):
+        return next(iter(smaller), None)
+
+
+def narrowing(server: Server) -> Server:
+    """`server`, each smaller step compiling behind the others as its rows first come to it (`_Free`)."""
+    server.programs.padding = _Free()
+    return server
+
+
+def stepped(server: Server) -> None:
+    """One step of `server`, and what it left compiling behind it waited for."""
+    server.step()
+    if server.programs.behind is not None:
+        server.programs.behind[1].result()
+
+
 def assert_draws_alone(tickets: Sequence, flow: Flow, requests: Sequence[tuple], first: int = 0) -> None:
     """Each of `submitted`'s tickets drew what `flow`'s task draws of its request alone (`drawn_alone`)."""
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
@@ -261,6 +285,8 @@ def assert_flows(flow: Flow) -> Server:
 
     with kernels_of(flow.target), kernels.chosen(**flow.chosen):
         server, tickets, shared = flow.opened(), [], []
+        if flow.narrows:
+            narrowing(server)
         if flow.prepared:
             server.prepare({len(prompt) for requests in flow.rounds for prompt, _ in requests})
         with compiled_while(Server, "step") as compiled:
@@ -282,7 +308,7 @@ def assert_flows(flow: Flow) -> Server:
                 # A step that runs draws a token at least, some again after a preemption.
                 drawn = sum(budget for each in flow.rounds[:at + 1] for _, budget in each)
                 while server.busy:
-                    server.step()
+                    (stepped if flow.narrows else Server.step)(server)
                     assert_holds_what_it_writes(server)
                     assert server.steps <= 4 * server.decode_steps * drawn, "a request never ends"
                 shared.append(server.prefix_hits)

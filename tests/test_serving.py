@@ -34,10 +34,12 @@ from serving_support import (
     flow_task,
     hybrid_model,
     hybrid_task,
+    narrowing,
     paged_rows,
     parallel_hybrid_model,
     placed,
     served,
+    stepped,
     submitted,
 )
 from sharded import assert_sharded
@@ -212,7 +214,7 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     draws, whose every block is as wide as the plan's."""
     requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
     server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
-                               admission=1, preempts=True, prepared=True))
+                               admission=1, preempts=True, narrows=True))
     calls = [call for call in server.programs.calls.values() if (call.placement.width or 6) < 6]
     assert {call.size is not None for call in calls} == {True, False}
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
@@ -230,18 +232,18 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     lone = dataclasses.replace(lone, sampling=dataclasses.replace(
         lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
     requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
-    server = Server.from_task(lone, slots=4, capacity=128, cache=DenseKV())
-    server.prepare([3])
+    server = narrowing(Server.from_task(lone, slots=4, capacity=128, cache=DenseKV()))
 
     def widths() -> set[int]:
         return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
 
     tickets = submitted(server, requests[:1])
     for _ in range(3):
-        server.step()
+        stepped(server)
     assert widths() == {4}
     tickets += submitted(server, requests[1:], first=1)
-    server.run()
+    while server.busy:
+        stepped(server)
     assert widths() == {4, 2, 1}
     assert_drawn_alone(tickets, lone, requests)
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
@@ -292,13 +294,11 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     old = dataclasses.replace(old, sampling=dataclasses.replace(old.sampling, temperature=0.0))
     new = old.bind(initialized(old.model, jnp.ones((1, 4), jnp.int32), key=1))
     requests = [((*SHARED, 4, 5, 6), 20), ((*SHARED, 9), 20), ((5, 6), 20)]
-    server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
+    server = narrowing(Server.from_task(old, slots=2, capacity=64, admission=2, **options))
     tickets = submitted(server, requests)
     # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
     while not tickets[0].tokens:
-        server.step()
-        if server.programs.behind is not None:
-            server.programs.behind[1].result()
+        stepped(server)
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
     # Over shared pages the second prompt waits for the first one's, and the third takes its slot.

@@ -8,8 +8,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers: every layer
-  leaves the device before the first stack is placed, where each run's left gaps no stack fitted. The host holds
-  the stacked layers meanwhile.
+  leaves the device before the first stack is placed, where each run's left gaps no stack fitted. The host
+  holds the stacked layers meanwhile.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
   It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
   weight.
@@ -41,6 +41,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A cold server on a device that states its memory compiles the one step that takes its first prompts, where it
   compiled two smaller ones first to judge its room by. Later, a prompt whose own step is not compiled yet runs
   at once in a compiled one, padded to its width or in pieces of it.
+- A server compiles a step for fewer rows, shorter rows, or another number or width of prompts only once
+  running a larger one in its place has cost as long as the compile takes. It compiled each size as its traffic
+  first came to it, every product of the three. `Server.prepare` compiles the steps your prompts would
+  otherwise wait for, not every size they could run in.
 - A speculative block's program holds each prediction depth, or the loop's passes that draft, once, however
   many tokens it drafts. It held one for every token drafted, each traced and compiled apart. A block copies no
   drafted layer's keys and values to keep them as they were before the draft.
