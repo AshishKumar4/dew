@@ -254,6 +254,29 @@ def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, 
 
 
 @functools.lru_cache(maxsize=512)
+def diagonal_planned(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
+                     gate_group: int, has_starts: bool) -> bool:
+    """Whether Rime's native channel walk admits the diagonal recurrence's forward and backward
+    (`rime.diagonal_scan` and `_bwd`) on `sm`, a log decay serving `gate_group` channels."""
+    return all(
+        _accepts(_rime.codegen_emit_diagonal_scan_ptx, sm, batch, seq_len, channels, io_dtype=io_dtype,
+                 gate_dtype=gate_dtype, gate_group=gate_group, has_starts=has_starts, backward=backward)
+        for backward in (False, True))
+
+
+@functools.lru_cache(maxsize=512)
+def diagonal_span(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
+                  gate_group: int, has_starts: bool) -> int:
+    """The tokens of a span of Rime's channel walk on `sm` (its layout's), at which the forward returns each
+    span's entering state: the composites' `span_tokens`, which Rime refuses where its layout derives
+    another."""
+    walk = _rime.codegen_emit_diagonal_scan_ptx(sm, batch, seq_len, channels, io_dtype=io_dtype,
+                                                gate_dtype=gate_dtype, gate_group=gate_group,
+                                                has_starts=has_starts)
+    return int(walk["layout"]["tokens"])
+
+
+@functools.lru_cache(maxsize=512)
 def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value_dim: int,
                             io_dtype: str, *, decay: str = "per_head", delta_rule: bool = True,
                             has_skip: bool = False) -> bool:
