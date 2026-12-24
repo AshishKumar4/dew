@@ -999,9 +999,8 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
 
     with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
         drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries))
-        assert_forked_on_par('rime', hooks, drawn,
-                             f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route",
-                             seeds=8, alone=True)
+        site = f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route"
+        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
