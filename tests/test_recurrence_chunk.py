@@ -545,7 +545,7 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     with generation.assumed("sm90" if interprets() else None):
         out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
         every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
-    assert out.shape == given.query.shape[:3] + given.value.shape[-1:]
+    assert out.shape == given.query.shape[:2] + given.value.shape[2:]
     np.testing.assert_array_equal(np.asarray(out), np.asarray(every[:, 1::2]))
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 

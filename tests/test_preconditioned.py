@@ -201,15 +201,16 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
                     truth_fn=jax.jit(with_gradients(read_erased)))
 
 
-def test_a_read_erase_on_rimes_launches_is_as_exact_as_on_the_template():
+def test_a_read_erase_on_rimes_launches_is_as_exact_as_on_the_portable_route():
     """A 16-bit delta rule erasing along reads of its own through the chunked op on Rime's chunked launches
     (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
-    over two value heads, `TEMPLATED`), on par from float64 with the template's (check 1, the truth its
-    recurrence a token at a time): its output, final memory and every operand's gradient, the reads' among
-    them through the WY launch's backward."""
+    over two value heads, `TEMPLATED`), on par from float64 with the portable route's under the run's fast
+    forms, which rounds a 16-bit call's intermediates as fla's kernels do (`recurrence_chunk.fast_rounding`;
+    check 1, the truth its recurrence a token at a time): its output, final memory and every operand's
+    gradient, the reads' among them through the WY launch's backward."""
     assert_as_exact(jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="rime"))),
-                    jax.jit(with_gradients(read_erased_on_the_template)), sixteen_bit_read_erase,
-                    "a read erase on Rime's launches", seeds=SEEDS,
+                    jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="xla"))),
+                    sixteen_bit_read_erase, "a read erase on Rime's launches", seeds=SEEDS,
                     truth_fn=jax.jit(with_gradients(read_erased)))
 
 
