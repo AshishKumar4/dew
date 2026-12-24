@@ -125,8 +125,9 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
     kernels' maps do, where the axis the context leaves automatic left every product to XLA's
     (`projections.rows_split`), the norms' and attention's launches beside them; its mixers' and MLPs' MXFP8
     recipe products alike, their map placed as the layer's tokens lie (`projections._recipe_map`), each
-    device's scaled products reading their codes and each MLP one chain (`GatedMLP._chained`), the launch
-    forming its gate's and up's products writing its hidden activation's codes."""
+    device's scaled products reading their codes, each MLP's hidden activation coded by its own launch
+    (`MX_QUANTIZE`) until Rime's GEMM stores an epilogue's MX codes, the gate's and up's product's then (row
+    20046)."""
     from test_frontier_composition import SEQ, SHAPE, VOCAB, lowered_step
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -160,7 +161,8 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
     coded = [call for call in calls if any(kind.startswith("f8") for _, kind in call.signature[0])]
     plain = [call for call in calls if reads(call.signature[0]) and not reads(call.signature[1])]
     assert (coded if recipe else plain) and bool(coded) == (recipe is not None), calls
-    # Projections apart leave the hidden activation to a quantizer of its own, its products' launches bf16.
+    # No product's launch writes codes: a recipe's hidden activation is coded by a quantizer of its own (row
+    # 20046), as projections apart leave it, their products' launches bf16.
     gated = [call for call in calls
              if any(kind == "ui8" or kind.startswith("f8") for _, kind in call.signature[1])]
-    assert bool(gated) == (recipe is not None), gated
+    assert not gated, gated
