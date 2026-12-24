@@ -710,7 +710,8 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     target, named, rows, document, padded = FUSED[case]
     loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="token", exit_threshold=0.5)
     length = 128 + (PADDING if padded else 0)
-    looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length)
+    # Heads 16 wide (64 over four), a width each fused route plans (Rime's in steps of 16).
+    looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length, emb_features=64)
     ids = jnp.zeros((rows, length), jnp.int32)
     slots = jnp.arange(length)
     segments = jnp.broadcast_to(jnp.minimum(slots, 127) // document + 1, ids.shape)
