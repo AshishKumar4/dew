@@ -147,7 +147,7 @@ def rime_ready() -> bool:
 
 def target_sm() -> str | None:
     """Native CUDA SM tag (`sm_80`, `sm_90a`, `sm_100a`, ...) for the active lowering target, or None."""
-    cap = generation.lowering_capability()
+    cap = generation.rime_capability()
     if cap is None or cap < (8, 0):
         return None
     major, minor = cap

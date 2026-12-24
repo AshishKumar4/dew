@@ -23,7 +23,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -1467,9 +1467,20 @@ def lowering_capability() -> tuple[int, int] | None:
     """The CUDA compute capability a call's kernels lower for, as Mosaic GPU infers its architecture:
     within a non-interpreted `assumed`, its generation's; else the placed device's (`placed_device`,
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
-    GPU, or interpreted."""
+    GPU, or interpreted, and on Rime's PJRT plugin (`RIME_PLATFORMS`), which runs none of XLA's kernel
+    languages (Triton, Mosaic GPU, cuDNN): Rime's kernels' is `rime_capability`."""
     found = _lowering_generation()
     return None if found is None else capability(found)
+
+
+def rime_capability() -> tuple[int, int] | None:
+    """The CUDA compute capability Rime's kernels (`rime.*` composites) lower for: `lowering_capability`'s,
+    which XLA's CUDA backend compiles them for, or the placed device's on Rime's PJRT plugin, which compiles
+    the same composites itself."""
+    if (found := lowering_capability()) is not None or assumption() is not None:
+        return found
+    device = placed_device()
+    return capability(_generation(device)) if device.platform in RIME_PLATFORMS else None
 
 
 def lowering_architecture() -> Architecture | None:
