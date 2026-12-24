@@ -39,7 +39,7 @@ from .common import (
     planned,
     rime_composites_supported,
 )
-from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv, splitk_gemv_merge
+from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv
 from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
@@ -118,7 +118,6 @@ __all__ = [
     "row_norm_fwd",
     "sinkhorn",
     "splitk_gemv",
-    "splitk_gemv_merge",
     "swiglu",
     "top_k_mask",
 ]

@@ -18,7 +18,8 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.templates import axes, refusals
 
 from . import generation, targets, tuning
-from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_rows
+from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides
+from .grouped_matmul import walked_rows
 from .grouped_mosaic_registers import consumer_registers
 from .templates import copies
 from .templates.gemm import tiling

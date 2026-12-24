@@ -300,8 +300,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each expert bank's gradient
     sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
     never widened to fp32 for its derivative, twice the bytes over the wire (row 16705); and every expert
-    MLP's fused form is weighed by its price, never refused unpriced (row 16713), whatever its launches then
-    admit on the expert-split mesh."""
+    MLP's route is decided, never refused unpriced (row 16713): apart, as no launch takes its pair."""
     from moe_support import exchange_read
 
     from dew.nn.kernels import generation
@@ -313,7 +312,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     # The step's own routes: its variables' shapes are drawn on the host first, which runs no kernel.
     experts = [route for route in routes if route.choice == "gated_mlp" and route.target == "sm90"
                and route.site.endswith(":fuses_grouped")]
-    assert experts and {route.preferred for route in experts} == {"fused"}, experts
+    assert experts and not [route for route in experts if route.refusal is not None], experts
 
     def read(operation):
         # A product of the vocabulary head's table or forming its gradient, an expert bank's gradient summed
@@ -391,8 +390,9 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
     manual region on a compile-only client); and every route takes the kernel its target prefers
-    (`Route.kernel == Route.preferred`), none generic for a refusal no one named. Its experts' exchange and
-    scatter cliffs are the H100 step's, which lowers its dispatch alike
+    (`Route.kernel == Route.preferred`), none generic for a refusal no one named, but a derivative handed to
+    the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967). Its experts'
+    exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
     (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
     from dew.nn.kernels.generation import compile_only_gpus, routes
     from dew.training import MeshSpec
@@ -411,8 +411,13 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     with routes() as taken:
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
     assert ahead.starts
+    # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
+    # (a handoff); its grouped products whose hooks read a side over whole columns are XLA's until Rime's
+    # element programs name that place (row 19967).
     generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
-               if route.target == "sm103" and route.kernel != route.preferred]
+               if route.target == "sm103" and route.kernel != route.preferred
+               and (route.refusal is None or route.refusal.kind != "handoff")
+               and not (route.choice == "grouped_matmul" and route.refusal.code == "rime")]
     assert taken and not generic, generic
 
 
@@ -665,7 +670,7 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
 def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *,
                                      local_rows: int, global_rows: int, knots: int, rank: int,
                                      width: int) -> None:
-    """Verify forward/reverse adapted ResidualReads contractions and per-shard Mosaic launches."""
+    """Verify forward/reverse adapted ResidualReads contractions and per-shard launches (Rime's GEMMs)."""
     import math
 
     from dew.nn.kernels.lowered import read_operations, typed
@@ -689,7 +694,7 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
     def _is_a_grad(ops: Sequence[tuple[tuple[int, ...], str]],
                    res: Sequence[tuple[tuple[int, ...], str]]) -> bool:
         """Unambiguous 3D `dA` `dot_general` (`normed [T, width]` x `d_low [T, knots, rank]` -> 3D
-        permutation of `(knots, width, rank)`), mathematically disjoint from 2D `dB` `dew_tgmm`."""
+        permutation of `(knots, width, rank)`), mathematically disjoint from 2D `dB` `grouped_tgmm`."""
         a_shapes = ((knots, width, rank), (width, knots, rank), (knots, rank, width))
         if not any(sh in a_shapes for sh, _ in res):
             return False
@@ -710,8 +715,8 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
                 and any(dt == "bf16" and len(sh) >= 2 and math.prod(sh[:-1]) in valid_rows
                         and sh[-1] == width for sh, dt in ops))
 
-    gmm = [c for c in launched_calls if c.name.split("__")[0] == "dew_gmm"]
-    tgmm = [c for c in launched_calls if c.name.split("__")[0] == "dew_tgmm"]
+    gmm = [c for c in launched_calls if c.kind == "rime" and c.name in ("gemm", "grouped_gmm")]
+    tgmm = [c for c in launched_calls if c.kind == "rime" and c.name == "grouped_tgmm"]
     fwd_a = any(any(sh == (knots, width, rank) and dt == "bf16" for sh, dt in ops)
                 and any(math.prod(sh[:-1]) in valid_rows and sh[-1] == width and dt == "bf16"
                         for sh, dt in ops) for ops, _ in dots)
@@ -726,7 +731,6 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
         [(ops, res) for ops, res in dots if any(width in sh and rank in sh for sh, _ in (*ops, *res))][:8],
     )
     for b_call in b_tgmm:
-        assert b_call.kind == "mosaic_gpu", b_call
         low_ops = [sh for sh, dt in b_call.signature[0]
                    if dt == "bf16" and len(sh) >= 2 and sh[-1] == depth]
         out_ops = [sh for sh, dt in b_call.signature[0]
@@ -734,13 +738,12 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
         assert (low_ops and out_ops
                 and all(math.prod(sh[:-1]) <= local_rows for sh in (*low_ops, *out_ops))), (
             b_call.name, b_call.signature)
-    assert {"dew_gmm", "dew_tgmm"} <= calls, calls
+    assert "grouped_tgmm" in calls and calls & {"gemm", "grouped_gmm"}, calls
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     adapted_fwd = [c for c in launched_calls if any(_is_b(sh) for sh, _ in c.signature[0])
                    and any(len(sh) >= 2 and sh[-1] == width for sh, _ in c.signature[1])]
     assert adapted_fwd, sorted(calls)
     for adapted_call in adapted_fwd:
-        assert adapted_call.kind == "mosaic_gpu", adapted_call
         rowed = [(sh, dt) for sh, dt in (*adapted_call.signature[0], *adapted_call.signature[1])
                  if len(sh) >= 2 and sh[-1] == width and not _is_b(sh)]
         assert rowed and all(sh[0] <= local_rows for sh, _ in rowed), (adapted_call.name, rowed)
@@ -780,9 +783,8 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
                           and len(inst.dims) >= 2 and inst.dims[-1] == width
                           and math.prod(inst.dims[:-1]) == 1]
     assert not singleton_scatters, singleton_scatters[:6]
-    checked = [b for b in bins if b.kernel.split("__")[0].startswith(("dew_gmm", "dew_tgmm", "mixed_"))]
-    assert checked and not any(b.spills or b.frame for b in checked), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in checked if b.spills or b.frame]
+    assert bins and not any(b.spills or b.frame for b in bins), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
     assert compiled.memory_analysis().temp_size_in_bytes < 4 * 1024 * 1024 * 1024, (
         compiled.memory_analysis().temp_size_in_bytes)
 

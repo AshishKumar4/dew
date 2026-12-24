@@ -1,0 +1,126 @@
+"""An expert layer's products over banks a mesh splits along their matrices' own widths (tensor parallelism),
+each device's launch over its share of every bank.
+
+A grouped launch reads its operands whole on the device that runs it (`launched_whole`). A bank split over
+a mesh axis left to XLA's partitioner has no such device, so its product was XLA's ragged one, whose experts
+multiply one after another in a loop. Here the axis is held by a map (`manual_map`) in which each device
+holds its share of every expert's matrix: a share of a matrix's columns gives that share of the output's,
+and a share of its depth a partial sum of the whole output, added over the devices in at least fp32 before
+its one rounding (`summed_shares`), as a product on one device rounds once.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from flax.typing import Dtype
+from jax.sharding import PartitionSpec as P
+
+from dew.mesh import LogicalAxes, mesh_axes, spec_partitions
+
+from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_takes_experts
+from .expert_routes import Gathered
+from .kernels import formats
+from .kernels.combined import Combined
+from .precision import at_least_fp32, rounded_to
+from .sharding import automatic_axes, manual_map
+
+type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered
+
+
+class Shares(NamedTuple):
+    """The mesh axes splitting each matrix of an expert bank `[experts, depth, width]`, its experts whole on
+    every device: along its depth and along its width."""
+
+    depth: tuple[str, ...]
+    width: tuple[str, ...]
+
+    def placed(self, bank: Bank) -> P | Layered:
+        """`bank` as the map takes it, a stack's at its layer where it is one."""
+        matrix = self.depth or None, self.width or None
+        if isinstance(bank, Layered):
+            return bank.replace(stack=P(None, None, *matrix), layer=P())
+        return P(None, *matrix)
+
+
+def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
+    """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
+    hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
+    (`_parameter_specs`). None where no axis is left, so a launch reads the bank whole already; where one
+    splits its experts, which a launch reads together; and for a packed bank or one a run's recipe takes,
+    whose products map themselves."""
+    automatic = set(automatic_axes())
+    stack = bank.stack if isinstance(bank, Layered) else bank
+    if not automatic or not isinstance(stack, jax.Array) or recipe_takes_experts(stack):
+        return None
+    explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
+    (spec, *_), _ = _parameter_specs(bank, (axes,), automatic, explicit=explicit)
+    experts, depth, width = spec_partitions(spec, stack.ndim)[-3:]
+    if mesh_axes(experts) or spec.reduced or spec.unreduced:
+        return None
+    return Shares(mesh_axes(depth), mesh_axes(width))
+
+
+def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:
+    """`bank_shares` of a gated expert MLP's three banks where one map runs the whole of it: its rows whole,
+    each device computing its own share of the hidden features, which the down projection contracts there.
+    None where a bank has none, where an axis splits the rows' width, whose sums the activation reads whole,
+    or where the banks are stacks read at layers of their own."""
+    banks = gate, up, down
+    layers = {id(bank.layer) if isinstance(bank, Layered) else None for bank in banks}
+    found = [bank_shares(bank, axes) for bank, axes in zip(banks, EXPERT_AXES.values(), strict=True)]
+    shares = tuple(each for each in found if each is not None)
+    if len(shares) < len(banks) or len(layers) > 1:
+        return None
+    gates, ups, downs = shares
+    hidden = not gates.depth and not ups.depth and gates.width == ups.width == downs.depth
+    return shares if hidden else None
+
+
+def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gathered, banks: tuple[Bank, ...],
+              group_sizes: jax.Array, scatter: jax.Array | Combined | None = None,
+              bias: jax.Array | None = None) -> jax.Array:
+    """`product(x, banks, group_sizes, scatter, bias)` on each device over its `shares` of `banks`: the rows
+    `x` split as the first bank's depth, the output's columns, with a `bias`'s and a combine's initial term,
+    as the last's width, and the rest whole. The rows enter in at least fp32 (`_widened`), so the devices'
+    shares of their gradient add in fp32 and round once, as one device's product rounds it."""
+    rows, columns = P(None, shares[0].depth or None), P(None, shares[-1].width or None)
+
+    def whole(value):
+        """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
+        return jax.tree.map(lambda _: P(), value)
+
+    tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
+    landed = (whole(scatter)._replace(initial=None if scatter.initial is None else columns)
+              if isinstance(scatter, Combined) else whole(scatter))
+    placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
+              None if bias is None else columns)
+    return manual_map(product, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
+
+
+def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
+    """`x`'s rows in at least fp32, a map's operand whose gradient each device holds a share of, summed over
+    the devices before its one rounding; a product inside reads them at its compute dtype, which holds them
+    exactly."""
+    if isinstance(x, Gathered):
+        return x._replace(tokens=x.tokens.astype(at_least_fp32(x.tokens.dtype)))
+    return x.astype(at_least_fp32(x.dtype))
+
+
+def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> jax.Array:
+    """The rows each device's share of the depth sums to in part, `partial` in at least fp32, added over
+    `axes` and rounded once to `dtype`; `partial` as it is where nothing splits the depth."""
+    if not axes:
+        return partial
+    return rounded_to(jax.lax.psum(partial, axes), dtype).astype(dtype)
+
+
+def own_bias(bias: jax.Array | None, axes: tuple[str, ...]) -> jax.Array | None:
+    """`bias` on the first of the devices whose partial sums `summed_shares` adds over `axes`, zero on the
+    rest, so the sum holds it once."""
+    if bias is None or not axes:
+        return bias
+    return jnp.where(jax.lax.axis_index(axes) == 0, bias, jnp.zeros_like(bias))

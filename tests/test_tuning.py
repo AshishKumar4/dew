@@ -675,32 +675,6 @@ def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
     assert launches, "no launch recorded: the premise fails"
 
 
-def test_a_paired_products_pullback_through_an_entrywise_prologue_records_no_tracer():
-    """A dense paired product of rows an entrywise prologue scales, differentiated within a launch record
-    (`tuning.seen`): its rows' cotangent forms in the epilogue of its cotangents' products, the paired one's
-    added (`gemm._prologue_pulled`'s `prior`), whose hook held that traced sum past its trace where it read
-    only whether one was given, which `jax.checking_leaks` reports."""
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.templates.hooks import Hook, Side
-
-    def scaled(rows, scale):
-        return rows * scale
-
-    def loss(rows, gate, up, scale):
-        first, second = gemm.gemm(rows, gate, prologue=Hook(scaled, (Side(scale, ("depth",)),)), paired=up,
-                                  out_dtype=jnp.float32, out_dtypes=(jnp.float32,) * 2)
-        return jnp.sum(first * second)
-
-    bf16 = jnp.bfloat16
-    shapes = (jax.ShapeDtypeStruct((256, 512), bf16), jax.ShapeDtypeStruct((512, 256), bf16),
-              jax.ShapeDtypeStruct((512, 256), bf16), jax.ShapeDtypeStruct((512,), bf16))
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches,
-          jax.checking_leaks()):
-        jax.eval_shape(jax.jit(jax.grad(loss, argnums=(0, 3))), *shapes)
-    assert any(each.arguments.arguments.get("trans_rhs") and each.arguments.arguments["hooks"].epilogue
-               is not None for each in launches), "no operand's pullback launched: the premise fails"
-
-
 def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_block():
     """The launches and routes a block recorded are the caller's alone once it ends: a function traced within
     it, whose trace JAX's cache keeps for as long as that function lives keyed on the block's collections,
@@ -922,91 +896,6 @@ def test_a_launch_and_its_pullback_are_ranked_as_two_sweeps():
     assert forward != pulled
 
 
-@lowers("sm90")
-def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_from_calibration():
-    """`tuning_run._priced` accounts for candidate-dependent XLA padding/casts via `programs.flattened` +
-    `algebra.program.priced` (row 17848): pricing padded replays strictly above plain launches, matching
-    `jax.jit`-wrapped pad+cast identically to inline pad+cast, charging an inner padded tensor when it also
-    escapes, returning `None` on unpriceable XLA work (`gather`), and versioning `priced_seconds` so legacy
-    unversioned pick-store records do not enter calibration."""
-    with generation.assumed("sm90"):
-        mosaic_op, specs, fill, tiles = _mosaic_recurrence_replay()
-        plain = tuning_run._timed(mosaic_op, fill, tiles, None)
-        assert plain is not None
-
-        def padded(*arrays):
-            o, h = plain(*arrays)
-            return jnp.pad(o, ((0, 0), (0, 256), (0, 0), (0, 0))), h
-
-        def inline_pad_cast(*arrays):
-            o, h = plain(*arrays)
-            return jnp.pad(o, ((0, 0), (0, 256), (0, 0), (0, 0))).astype(jnp.float32), h
-
-        @jax.jit
-        def jit_pad(y):
-            return jnp.pad(y, ((0, 0), (0, 256), (0, 0), (0, 0)))
-
-        def wrapped_pad_cast(*arrays):
-            o, h = plain(*arrays)
-            return jit_pad(o).astype(jnp.float32), h
-
-        def escaping_pad_and_cast(*arrays):
-            o, h = plain(*arrays)
-            y = jit_pad(o)
-            return y, y.astype(jnp.float32), h
-
-        def unpriceable(*arrays):
-            o, h = plain(*arrays)
-            return o[:, jnp.arange(256)], h
-
-        p_plain = tuning_run._priced(plain, specs)
-        p_padded = tuning_run._priced(padded, specs)
-        p_inline = tuning_run._priced(inline_pad_cast, specs)
-        p_wrapped = tuning_run._priced(wrapped_pad_cast, specs)
-        p_both = tuning_run._priced(escaping_pad_and_cast, specs)
-        p_unpriceable = tuning_run._priced(unpriceable, specs)
-    assert p_plain is not None and p_padded is not None and p_padded.seconds > p_plain.seconds, (
-        p_plain, p_padded)
-    assert p_inline is not None and p_wrapped is not None and p_wrapped.seconds == p_inline.seconds, (
-        p_inline, p_wrapped)
-    assert p_both is not None and p_both.seconds > p_wrapped.seconds, (p_both, p_wrapped)
-    assert p_unpriceable is None, p_unpriceable
-    legacy = tokamax.BenchmarkData(
-        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
-        metadata={"priced_seconds": p_padded.seconds})
-    missing_code = tokamax.BenchmarkData(
-        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
-        metadata={"priced_seconds": p_plain.seconds, "price_version": tuning_run.PRICE_VERSION})
-    current = tokamax.BenchmarkData(
-        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
-        metadata={"priced_seconds": p_plain.seconds, "price_version": tuning_run.PRICE_VERSION,
-                  "calibration_code": "code-v1"})
-    assert tuning_run._measured_row("H100", "rows", legacy, expected_code="code-v1") is None
-    assert tuning_run._measured_row("H100", "rows", missing_code, expected_code="code-v1") is None
-    assert tuning_run._measured_row("H100", "rows", current, expected_code="code-v1") is not None
-
-    # A CUDA replay through `xla_products.dispatched` (`platform_dependent` `cond_p`) resolves its known
-    # arm once for both native launch discovery and XLA segment pricing; a replay whose schedule reports
-    # nonzero unpriced work (`erf_inv` -> `Work.unpriced_operations`) returns None instead of a partial price.
-    from dew.nn.kernels import gemm
-
-    g_specs = (jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128, 128), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        p_gemm = tuning_run._priced(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
-        p_gemm_pad = tuning_run._priced(
-            lambda a, b: jnp.pad(gemm.gemm(a, b, out_dtype=jnp.bfloat16), ((0, 128), (0, 0))), g_specs)
-    assert p_gemm is not None and p_gemm_pad is not None and p_gemm_pad.seconds > p_gemm.seconds, (
-        p_gemm, p_gemm_pad)
-
-    def unpriced_schedule_xla(a, b):
-        return jax.lax.erf_inv(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
-
-    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
-        p_b200_plain = tuning_run._priced(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
-        p_b200_unpriced = tuning_run._priced(unpriced_schedule_xla, g_specs)
-    assert p_b200_plain is not None and p_b200_unpriced is None, (p_b200_plain, p_b200_unpriced)
-
-
 def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     """`tuning_run._clock_reader` obtains the GPU's PCI bus via `_devices.gpu_place` rather than duplicating
     CUDA driver lookup (row 17866), forwarding the bus id to NVML and returning None cleanly on absence or
@@ -1035,16 +924,18 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
 
 
 def _trace_native_gemm(m: int, k: int, n: int):
-    """Trace a direct `MosaicGmm` launch on `sm100` without high-level wrapper XLA ops."""
+    """A direct `MosaicGmm` launch (the template mainloop the word-packed products run) bound on the assumed
+    GPU as a dense product's call binds it (`grouped_matmul.gmm_call`), without high-level wrapper XLA ops:
+    its timed program, its specs and its bound arguments."""
     from dew.nn import programs
-    from dew.nn.kernels import gemm, grouped_mosaic
+    from dew.nn.kernels import grouped_matmul, grouped_mosaic
 
-    a = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
-    b = jax.ShapeDtypeStruct((k, n), jnp.bfloat16)
-    with tuning.seen() as seen_ops:
-        jax.eval_shape(lambda x, y: gemm.gemm(x, y, out_dtype=jnp.bfloat16), a, b)
-    op, ba = seen_ops[0].launch
-    assert isinstance(op, grouped_mosaic.MosaicGmm)
+    rows, matrix = jax.ShapeDtypeStruct((m, k), jnp.bfloat16), jax.ShapeDtypeStruct((1, k, n), jnp.bfloat16)
+    _, arguments, options = grouped_matmul.gmm_call(rows, matrix, jax.ShapeDtypeStruct((1,), jnp.int32),
+                                                    out_dtype=jnp.bfloat16, trans_rhs=False, interpret=False,
+                                                    dense=True)
+    op = grouped_mosaic.MosaicGmm()
+    ba = op.bind(*arguments, **options)
     tiles = op.derived(ba, generation.gpu_target())
     assert tiles is not None
     specs, fill = programs.holes(
@@ -1070,7 +961,7 @@ def _featured(*at: int) -> tuple[float, ...]:
 def priced_gemms():
     """A small B200 GEMM's bound call, and the prices of its native launch, a large one's, and the small one
     beside an XLA pad."""
-    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed("sm100"):
         timed, specs, bound = _trace_native_gemm(256, 128, 128)
         large, large_specs, _ = _trace_native_gemm(4096, 2048, 2048)
         prices = (tuning_run._priced(timed, specs), tuning_run._priced(large, large_specs),
@@ -1215,7 +1106,7 @@ jax.default_backend = lambda: "tpu"
 _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path
 
-with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+with generation.assumed("sm100"):
     timed_small, small_specs, ba = _trace_native_gemm(256, 128, 128)
     p_native = tuning_run._priced(timed_small, small_specs)
     cfg = list(ba.autotuning_configs)[0]

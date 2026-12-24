@@ -1,6 +1,5 @@
 # Builds kernels/flash_attn's wheels, FlashAttention-2 for JAX, for each CUDA
-# major on x86_64 and on aarch64 (the GH200's Grace), through cuda-wheels.yml,
-# which kernels/cutlass's wheels share.
+# major on x86_64 and on aarch64 (the GH200's Grace), through cuda-wheels.yml.
 # The wheels are this run's artifacts. It runs for a release tag or by hand: a
 # build takes about an hour, so a kernel change builds its wheel on a GPU node
 # or the PC while its lane works, and a branch push builds none.

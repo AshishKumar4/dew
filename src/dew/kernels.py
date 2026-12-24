@@ -51,7 +51,7 @@ class Kernels:
     gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'rime', 'vector', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'mosaic', 'rime', 'vector', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
@@ -77,7 +77,6 @@ class Kernels:
     sparse_attention: Literal['rime', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
     swiglu: Literal['rime', 'xla'] | None = None
-    syrk: Literal['mosaic', 'xla'] | None = None
     top_k: Literal['mosaic', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
     # End of the kernel choices.

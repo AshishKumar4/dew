@@ -1490,9 +1490,6 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
         return None
     # Whether a block around it collects what its trace selects or prices, never which collection: a held
     # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
-    # A block collecting the calls it binds holds none (`_cache.binding`): each call binds where it is made.
-    if _cache.binding():
-        return None
     with _cache.collecting_as_stated():
         context = options.trace_context(facts_apart=True)
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,

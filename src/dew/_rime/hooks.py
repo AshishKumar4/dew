@@ -69,25 +69,22 @@ def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple
     return "groups" in axes, along(row), along(col)
 
 
-def program(fn: Callable, lanes: int, sides: Sequence[tuple[jnp.dtype, Sequence[str | None]]],
+def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence) -> str:
-    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` and of each side's tile
-    (`sides`, each its dtype and its axes), its outputs stored as `out_dtypes`, the tile lying on `tile_axes`
-    (an epilogue's `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
+    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`) and of
+    each side's tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of
+    one and blocks of the depth one value wide, and the launch axes the side lies on, which say where each
+    element reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
+    `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
+    places = [_side_index(axes, tile_axes) for _, axes in sides]
     tiles = [jax.ShapeDtypeStruct(TILE, tile_dtype)] * lanes
-    laid = []
-    for dtype, axes in sides:
-        group, row, col = _side_index(axes, tile_axes)
-        del group
-        laid.append(jax.ShapeDtypeStruct((TILE[0] if row == "*" else 1, TILE[1] if col == "*" else 1), dtype))
-    traced = jax.make_jaxpr(fn)(*tiles, *laid)
+    traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
     builder = _rime.HookBuilder(lanes)
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    for (dtype, axes), var in zip(sides, traced.jaxpr.invars[lanes:], strict=True):
-        group, row, col = _side_index(axes, tile_axes)
-        env[var] = builder.side(tag(dtype), group, row, col)
+    for (tile, _), place, var in zip(sides, places, traced.jaxpr.invars[lanes:], strict=True):
+        env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
@@ -131,7 +128,21 @@ def _walk(builder, jaxpr, env: dict) -> None:
             for out, var in zip(eqn.outvars, inner.outvars, strict=True):
                 env[out] = _read(builder, scope, var)
             continue
-        env.update(zip(eqn.outvars, _made(builder, eqn, name, args), strict=True))
+        made = _made(builder, eqn, name, args)
+        if name not in _SHAPING and name != "convert_element_type":
+            # Each result in its own type, as XLA's program rounds an operation of narrow floats: a bf16
+            # square subtracted from an fp32 side rounds the square first.
+            made = [_narrowed(builder, value, var.aval.dtype) for value, var in zip(made, eqn.outvars,
+                                                                                    strict=True)]
+        env.update(zip(eqn.outvars, made, strict=True))
+
+
+def _narrowed(builder, value: int, dtype) -> int:
+    """`value`, held as FP32, rounded to `dtype` where that is a narrower float (its program's `round`)."""
+    dtype = jnp.dtype(dtype)
+    if not jnp.issubdtype(dtype, jnp.floating) or dtype.itemsize >= 4:
+        return value
+    return builder.round(tag(dtype), value)
 
 
 def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
@@ -151,7 +162,7 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
     if name == "select_n" and len(args) == 3:
         return [builder.select(args[0], args[2], args[1])]
     if name == "integer_pow":
-        return [_power(builder, args[0], eqn.params["y"])]
+        return [_power(builder, args[0], eqn.params["y"], eqn.outvars[0].aval.dtype)]
     if name == "square":
         return [builder.binary("mul", args[0], args[0])]
     if name == "convert_element_type":
@@ -161,13 +172,14 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
     raise Untranslatable(f"a hook reading {name}, which is no entrywise operation of an element program")
 
 
-def _power(builder, value: int, exponent: int) -> int:
-    """`value ** exponent` as products (a reciprocal of them where negative)."""
+def _power(builder, value: int, exponent: int, dtype) -> int:
+    """`value ** exponent` as products (a reciprocal of them where negative), each rounded to `dtype` as XLA's
+    program multiplies it (`_narrowed`)."""
     if exponent == 0:
         return builder.constant(1.0)
     made = value
     for _ in range(abs(exponent) - 1):
-        made = builder.binary("mul", made, value)
+        made = _narrowed(builder, builder.binary("mul", made, value), dtype)
     return builder.unary("recip", made) if exponent < 0 else made
 
 

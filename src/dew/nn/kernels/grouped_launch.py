@@ -18,6 +18,7 @@ from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import tiling
 
 from . import tuning
+from .grouped_matmul import tgmm_gather
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.hooks import TRACED_TILE
@@ -52,28 +53,6 @@ def _sizes(groups: int, seed: int, rows: int) -> jax.Array:
     sizes = np.floor(shares / shares.sum() * rows).astype(np.int32)
     sizes[-1] += rows - sizes.sum()
     return jnp.asarray(sizes)
-
-
-def walked_rows(tokens, gather, *, gradient: bool) -> int:
-    """The rows a grouped call's product walks: its `tokens`', or its `gather` table's where it gathers its
-    tokens; a kernel gradient's (`gradient`) its tokens' table (`gather`'s first), else its cotangent's, the
-    tokens then whole. Its callers read a bound call's arguments by name: tokamax builds a bound call's
-    positional arguments afresh at each read, a pricing's per config."""
-    if gradient:
-        return next((table for table in gather or () if table is not None), tokens).shape[0]
-    return (tokens if gather is None else gather).shape[0]
-
-
-def tgmm_gather(gather: tuple | None) -> tuple | None:
-    """A kernel gradient's `gather` as every reader of its call takes it (its op, `grouped_matmul.tgmm_call`;
-    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_tgmm.tgmm`): its pair of tables, or None
-    where it has no table for either operand, an empty pair of them gathering no rows (row 15607)."""
-    if gather is None:
-        return None
-    if len(gather) != 2:
-        raise ValueError(f"a kernel gradient's gather is a table or None for each of its two operands, not "
-                         f"{len(gather)} of them")
-    return None if all(table is None for table in gather) else tuple(gather)
 
 
 def epilogue_extent(hooks: Hooks) -> int:
@@ -181,7 +160,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
     def dense_hook_geometry(self, ba, config, target) -> bool:
         """Whether `config`'s fragment spans every axis the call's hooks need whole: every one, for a
-        launch whose fragments run no hook program (CUTLASS's contract refuses one apart)."""
+        launch whose fragments run no hook program."""
         del ba, config, target
         return True
 

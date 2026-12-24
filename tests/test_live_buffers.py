@@ -178,7 +178,6 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
         (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
 
 
-
 def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
     """Rows routed by a sort of their keys (an expert dispatch's argsort, which XLA's GPU compile makes a CUB
     sort custom call) and summed cumulatively (a gated delta net's cumulative decay, a `scan`) keep the rows
@@ -446,13 +445,10 @@ def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[i
 
 
 def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
-    """Each buffer a Mosaic GPU or Rime launch makes states whether it scales with the step's rows (row
-    16716): a causal attention step's on Rime's launches (its forward's, its delta's and its backward's, as
-    its decomposition makes them); a Muon Gram's, of its matrix's axes; a scattered projection's, its stored
-    rows those it scatters. None unknown, which a fit search reads as a microbatch's rows scaling it."""
+    """Each buffer a Rime launch makes states whether it scales with the step's rows (row 16716): a causal
+    attention step's (its forward's, its delta's and its backward's, as its decomposition makes them). None
+    unknown, which a fit search reads as a microbatch's rows scaling it."""
     from dew.nn import attention
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.symmetric import symmetric_gram
 
     spec = jax.ShapeDtypeStruct((2, 256, 4, 128), jnp.bfloat16)
 
@@ -463,22 +459,6 @@ def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed(
 
     rows = frozenset({(0, 0), (1, 0), (2, 0), (3, 0)})
     assert _kernels_unknown(attended, (spec,) * 4, rows) == []
-    # Each launch's result read by a reduction, so its buffer is a temporary of the program's, not its output.
-    def gram(x):
-        return jnp.sum(symmetric_gram(x), axis=-1)
-
-    assert _kernels_unknown(gram, (jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16),), frozenset({(0, 0)}),
-                            syrk="mosaic") == []
-
-    def scattered(tokens, matrices, sizes, table, slots):
-        product = gemm.gemm(tokens, matrices, sizes, gather=table, scatter=slots, out_dtype=tokens.dtype)
-        return jnp.sum(product, axis=-1)
-
-    specs = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16), jax.ShapeDtypeStruct((3, 128, 128), jnp.bfloat16),
-             jax.ShapeDtypeStruct((3,), jnp.int32), jax.ShapeDtypeStruct((96,), jnp.int32),
-             jax.ShapeDtypeStruct((96,), jnp.int32))
-    assert _kernels_unknown(scattered, specs, frozenset({(0, 0), (3, 0), (4, 0)}),
-                            grouped_matmul="mosaic") == []
 
 
 def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_states():

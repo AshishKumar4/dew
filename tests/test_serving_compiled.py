@@ -23,10 +23,8 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
-from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
-from dew.training import MeshSpec
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 
@@ -82,55 +80,6 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
     return compiled
-
-
-def assert_reads_settled_weights(program, arguments) -> None:
-    """`program`, a server's own, at `arguments`: its launches read their matrices ahead of their waits
-    (`compiling.SETTLED`), none of them written by it first, and compiled unstated none does."""
-    from dew.nn.kernels.templates import compiling
-
-    def settled_launches(compiled) -> int:
-        compiling.settled_reads(compiled)
-        return sum(bool(dict(each.proto.frontend_attributes.map).get(compiling.SETTLED))
-                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
-                   if each.opcode == "custom-call")
-
-    compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
-    assert settled and settled_launches(compiled) > 0
-    unstated = (*arguments, False)
-    assert settled_launches(program.executable(*unstated)) == 0
-
-
-def test_a_servers_step_reads_its_weights_ahead_of_its_waits():
-    """A server's decode step through its own compilation (`resident_formats`, then `decode_programs` with the
-    layouts and donation it settles): its projections' launches read their matrices ahead of their waits (row
-    17550)."""
-    server = bf16_server(wide_decoder(), 2, capacity=64)
-    mesh, _, placed = on_gpus("sm90")
-    variables, resident, carried = map(placed, (server.variables, server._resident, server._carried))
-    shapes = serving_kernel.joined(resident, carried)
-    model, rows, rest = server.model, server.rows.placement, step_rest(server)
-    with compiling_for("sm90", mesh):
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, rows, 1, shapes, serving_kernel.state_shardings(mesh, shapes),
-            None, *rest)
-        program, _ = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        assert_reads_settled_weights(
-            program, (model, variables, server.pad_id, rows, 1, resident, carried, None, *rest))
-
-
-def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
-    """The prefill a server runs on a mesh of its own, compiled for an H100 as the server compiles it, at a
-    width of one cluster: its projections' launches read their matrices ahead of their waits (row 17550)."""
-    server = bf16_server(wide_decoder(), 2, capacity=256, prefill_mesh=MeshSpec().build(jax.devices()[:1]))
-    mesh, _, placed = on_gpus("sm90")
-    assert server.programs.apart is not None
-    model, variables, pad_id, placement, slots, admission, progress, _ = server.programs.apart._arguments(
-        server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
-        server.programs.blank(1, 64, ()), server.progress, None, shapes=True)
-    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
-        assert_reads_settled_weights(serving_kernel.apart_program(), (
-            model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
 def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:

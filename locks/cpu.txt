@@ -1606,10 +1606,6 @@ deprecated==1.3.1 \
     # via
     #   daytona
     #   deltalake
-dew-cutlass-cu12==0.2.3 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:65525780cb26b1bc739bd6b041baedca621ce02f52743c7feb79158c82352c13 \
-    --hash=sha256:a990994e008f0b82d8574074e628b917d7ad59aede80efa7623e89ee0504b7b7
-    # via dewml (pyproject.toml)
 dew-flash-attn-cu12==0.3.12 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
     --hash=sha256:6cff3691f7cec36d58215bb2663843d3a1719bc1e3bb963a5979852fed604932 \
     --hash=sha256:e695e6d460f01bc80ee789e5a9d63a20cf68d70b70399bcf0e46f927e10fa8a1
@@ -2629,7 +2625,6 @@ jax==0.12.2.post42 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
-    #   dew-cutlass-cu12
     #   dew-flash-attn-cu12
     #   flax
     #   optax

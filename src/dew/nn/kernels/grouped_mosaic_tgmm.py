@@ -12,7 +12,8 @@ import jax
 import jax.numpy as jnp
 
 from . import generation
-from .grouped_launch import INTERPRETED, _gradient_sides, walked_rows
+from .grouped_launch import INTERPRETED, _gradient_sides
+from .grouped_matmul import walked_rows
 from .grouped_mosaic import (
     Extents,
     SpanWalks,

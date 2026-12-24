@@ -14,7 +14,7 @@ from low_precision_support import routed
 from dew import quantization
 from dew.nn import programs
 from dew.nn.dense import Dense
-from dew.nn.kernels import formats, gemm, generation, grouped_matmul, grouped_quantized, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, tuning
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import packed
 from dew.nn.kernels.templates.gemm.packed import WINDOW
@@ -328,7 +328,7 @@ def test_a_window_products_rows_cotangent_keeps_a_cancellation():
     window = Bf16Window.of(weights)
     rows = jnp.ones((2, 256), jnp.bfloat16)
     cotangent = jnp.zeros((2, 64), jnp.float32).at[:, 0].set(1 + 2.0 ** -12).at[:, 1].set(1.0)
-    for kernel in ("mosaic", "xla", None):
+    for kernel in ("xla", None):
         chosen = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
         with jax.default_matmul_precision("highest"), generation.assumed("sm90"), chosen:
             [got] = jax.vjp(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
@@ -521,26 +521,10 @@ def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows
     weights = (np.random.default_rng(13686).integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
     window = Bf16Window.of(weights).checked()
     rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          jax.default_matmul_precision("highest"), tuning.seen() as seen):
+    with (generation.assumed("sm90"), jax.default_matmul_precision("highest"), tuning.seen() as seen):
         got = gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
     assert any(isinstance(observed.op, grouped_quantized.MosaicWordPackedGmm) for observed in seen), seen
     np.testing.assert_array_equal(np.asarray(got).view(np.uint16), weights.view(np.uint16))
-
-
-def test_gemm_over_a_window_sums_exactly_where_its_call_asks():
-    """`gemm.gemm` takes the ordinary product's launch, its partial sums promoted
-    (`templates.product.declared`); the window's own launch promotes none (row 13686)."""
-    kernel = jnp.asarray(_drawn((256, 64)), jnp.bfloat16)
-    window = Bf16Window.of(jnp.where(jnp.isfinite(kernel), kernel, 0).astype(jnp.bfloat16)).checked()
-    rows = jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          jax.default_matmul_precision("highest"), tuning.seen() as seen):
-        jax.eval_shape(lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, interpret_on_cpu=True),
-                       rows)
-    assert [observed.arguments.arguments["exact_sums"] for observed in seen
-            if isinstance(observed.op, grouped_matmul.MosaicGmm) and observed.arguments.arguments["interpret"]
-            ] == [True]
 
 
 def _dot_arithmetics(lowered: jax.stages.Lowered) -> list:

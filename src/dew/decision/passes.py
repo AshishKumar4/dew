@@ -90,7 +90,7 @@ class PlannedPass[RowT](Sequence[RowT]):
                 yield indices, PlannedPass(tuple(self.rows[i] for i in indices), shape,
                                            self.options, self.questions,
                                            tuple(self.windows[i] % width for i in indices),
-                                           tuple(places[self.leads[i]] for i in indices))
+                                           tuple(places[self.leads[i]] for i in indices), self.padding)
             elif jax.process_count() > 1:
                 yield indices, PlannedPass(self.rows[:1], shape, self.options, self.questions, (0,), (0,),
                                            padding=True)

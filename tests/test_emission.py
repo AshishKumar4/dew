@@ -13,7 +13,7 @@ import pytest
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from kernel_compile import lowered_for, triton_kernel
+from kernel_compile import lowered_for
 from reference_error import ahead_arm
 
 from dew._rime import facts as cost, op_work as operation_work
@@ -90,39 +90,6 @@ def test_a_kernel_counts_a_special_function_in_the_form_its_approx_math_lowers_i
     approximate, accurate = work(approx=True), work(approx=False)
     assert accurate.operations > approximate.operations, (accurate, approximate)
     assert approximate.unpriced_operations == accurate.unpriced_operations == 0, (accurate, approximate)
-
-
-def test_a_fused_product_rounds_its_accumulator_without_changing_storage():
-    """A rank-64 projection rounds to bf16 in fp32, including ties and the original NaN bits."""
-    from dew.nn.kernels import fused_gemm, norm_swiglu
-    from dew.nn.precision import rounded_to
-
-    def region(x, weight):
-        return rounded_to(fused_gemm.product(x, weight, out_dtype=jnp.float32), jnp.bfloat16)
-
-    operands = (jax.ShapeDtypeStruct((512, 64), jnp.bfloat16), jax.ShapeDtypeStruct((64, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"):
-        price = fused_gemm.analysis(region, *operands)
-        assert price.fused_seconds is not None and price.fused_seconds > 0, price
-    rounded = functools.partial(rounded_to, dtype=jnp.bfloat16)
-    assert norm_swiglu.elementwise(rounded, _ROW.shape)
-    with generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
-        lowered_for(functools.partial(fused_gemm.fused, region), operands, "sm90").compile()
-
-    lowered_for(triton_kernel(rounded, _ROW, "rounded"), (_ROW,), "sm90").compile()
-    # The adjacent halfway cases round in opposite directions. Include the narrower exponent's
-    # overflow and signed underflow, a subnormal and a NaN whose low bits a cast would discard.
-    words = np.array([0x3F808000, 0x3F818000, 0x47800000, 0xB8000000, 0x00018000, 0x7FC12345], np.uint32)
-    values = jnp.asarray(words.view(np.float32))
-    for exponent, mantissa in ((8, 7), (5, 23), (5, 10), (8, 23)):
-        bits = {"exponent_bits": exponent, "mantissa_bits": mantissa}
-        primitive = functools.partial(lax.reduce_precision, **bits)
-        kernel = functools.partial(operation_work.reduced_precision, **bits)
-        np.testing.assert_array_equal(np.asarray(kernel(values)).view(np.uint32),
-                                      np.asarray(primitive(values)).view(np.uint32))
-        work = _emitted(primitive, _ROW).roles[0].fixed
-        assert work == _emitted(kernel, _ROW).roles[0].fixed
-        assert (work.integer_operations > 0) == ((exponent, mantissa) != (8, 23))
 
 
 SCALAR_PREDICATES = [

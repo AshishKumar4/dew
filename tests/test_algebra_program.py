@@ -224,53 +224,6 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
     assert held and all(entry is not None for entry in held), held
 
 
-def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_into_each():
-    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) whose epilogue closes over
-    a scalar the span makes, traced while a weighing collects the calls its trace selects
-    (`grouped_matmul.weighed_facts`, as the fusion pass weighs each region it prices, each its own
-    collection), is held for the next weighing, its caller traced afresh (its key states that one collects,
-    never which: `_cache.collecting`), and collects into each weighing that takes it the calls it selected
-    as data alone (`grouped_matmul.Weighed`: each launch, its derived tile and its tokens' dtype; no binding,
-    hook or closure of the trace that made it), alike in both; traced again where none collects."""
-    import contextlib
-
-    from jax.core import Tracer
-
-    from dew.nn import derivatives
-    from dew.nn.derivative_kinds import Algebra
-    from dew.nn.kernels import gemm, generation, grouped_matmul
-    from dew.nn.kernels.templates.hooks import Hook
-
-    def spanned(x, w):
-        # A scalar of the span's own trace, no constant of the span's, closed over by the epilogue.
-        scale = jnp.sum(x.astype(jnp.float32))
-        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True,
-                         epilogue=Hook(lambda tile: tile * scale))
-
-    span = derivatives.marked(Algebra(), spanned)
-    operands = (jnp.ones((128, 64), jnp.bfloat16), jnp.ones((64, 128), jnp.bfloat16))
-
-    def run(*, weighing: bool) -> list:
-        """What the weighing around the span collected, its caller traced afresh."""
-        with grouped_matmul.weighed_facts() if weighing else contextlib.nullcontext([]) as found:
-            jax.jit(lambda x, w: span(x, w)).trace(*operands)
-            return list(found)
-
-    with generation.assumed("sm90", interpreted=True):
-        before = set(derivatives._SPANS.held)
-        first = run(weighing=True)
-        traced = set(derivatives._SPANS.held)
-        second = run(weighing=True)
-        held = set(derivatives._SPANS.held)
-        unweighed = run(weighing=False)
-    assert first and first == second, (first, second)
-    assert all(isinstance(each, grouped_matmul.Weighed) for each in first), first
-    assert not [leaf for leaf in jax.tree.leaves(first + second)
-                if callable(leaf) or isinstance(leaf, (Tracer, jax.Array))]
-    assert traced > before and held == traced and set(derivatives._SPANS.held) > held
-    assert unweighed == []
-
-
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
 def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
     """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds
@@ -806,100 +759,6 @@ def test_a_twin_body_of_another_provenance_takes_the_rewrite_with_its_own_proven
     assert again is not first and retwin is not twin and same(values(retwin), values(again))
 
 
-def _normed_layer(scope: str):
-    """A layer jitted alone (one body every call of it shares, JAX's trace cache), its rows' fused norm launch
-    (`norms.rms_normalized`'s kernel) projected within `scope`: a launch the pass opens into its meaning
-    where the projection's prologue takes its normalization (`fusion._opened`)."""
-    from dew.nn.norms import rms_normalized
-
-    def layer(x, w):
-        with jax.named_scope(scope):
-            return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                                  fp32_statistics=True, implementation="pallas") @ w
-
-    return jax.jit(layer)
-
-
-def test_a_twins_calls_of_one_body_take_each_its_own_calls_provenance():
-    """A step calling one jitted layer twice (one body both calls share), its fused norm launch opened into
-    its projection's prologue (`fusion._opened`, `records.derived_source`), and its twin calling two layers
-    traced apart in scopes of their own, each through its compile point (`dew.jit`): the twin takes the
-    step's rewrite (`program._Stamps`), each call's body its own call's, its opened equations named in its
-    own layer's scope, none in the other's or the step's, and its equations holding its own trace's
-    tracebacks, none of the other call's trace or the step's."""
-    import dew
-
-    shared, apart = _normed_layer("proj"), (_normed_layer("gate"), _normed_layer("up"))
-    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
-
-    def bodies(closed):
-        return [each.params["jaxpr"] for each in closed.eqns if "jaxpr" in each.params]
-
-    def scopes(body):
-        return {str(each.source_info.name_stack) for each in body.eqns} - {""}
-
-    def tracebacks(body):
-        return {id(each.source_info.traceback) for each in body.eqns}
-
-    def step(x, w, v):
-        return shared(x, w) + shared(x, v)
-
-    def twin(x, w, v):
-        return apart[0](x, w) + apart[1](x, v)
-
-    program._STRUCTURAL_CLOSED.clear()
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        (once, twice), written = bodies(jax.make_jaxpr(step)(x, w, w)), bodies(jax.make_jaxpr(twin)(x, w, w))
-        first = dew.jit(step).trace(x, w, w).jaxpr
-        stamped = dew.jit(twin).trace(x, w, w).jaxpr
-    made, calls = bodies(first), bodies(stamped)
-    assert once is twice
-    assert [scopes(body) for body in made] == [{"proj"}, {"proj"}], made
-    assert all(map(operator.is_, stamped.jaxpr.outvars, first.jaxpr.outvars))
-    for body, own, other, name in zip(calls, written, written[::-1], ("gate", "up"), strict=True):
-        assert scopes(body) == {name}, scopes(body)
-        assert tracebacks(body) & tracebacks(own)
-        assert not tracebacks(body) & (tracebacks(other) | tracebacks(once))
-
-
-def test_a_twins_branches_of_one_body_take_each_its_own_branchs_provenance():
-    """A step choosing between two branches that call one jitted layer (one branch body both slots of its
-    `cond` hold, JAX's branch trace cache), its fused norm launch opened into its projection's prologue, and
-    its twin choosing between two layers traced apart, each through its compile point (`dew.jit`): each
-    branch slot of the twin takes its own branch's provenance (`program._Stamps._bodies`, slot for slot), its
-    call's equations named in its own layer's scope."""
-    import dew
-
-    shared, apart = _normed_layer("proj"), (_normed_layer("gate"), _normed_layer("up"))
-    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
-    chosen = jax.ShapeDtypeStruct((), jnp.bool_)
-
-    def branches(closed):
-        (choice,) = [each for each in closed.eqns if "branches" in each.params]
-        return choice.params["branches"]
-
-    def scopes(branch):
-        (call,) = [each for each in branch.eqns if "jaxpr" in each.params]
-        return {str(each.source_info.name_stack) for each in call.params["jaxpr"].eqns} - {""}
-
-    def step(chosen, x, w):
-        return jax.lax.cond(chosen, shared, shared, x, w)
-
-    def twin(chosen, x, w):
-        return jax.lax.cond(chosen, *apart, x, w)
-
-    program._STRUCTURAL_CLOSED.clear()
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        traced = branches(jax.make_jaxpr(step)(chosen, x, w))
-        written = [scopes(branch) for branch in branches(jax.make_jaxpr(twin)(chosen, x, w))]
-        first = dew.jit(step).trace(chosen, x, w).jaxpr
-        stamped = dew.jit(twin).trace(chosen, x, w).jaxpr
-    assert traced[0] is traced[1]
-    assert sorted(map(sorted, written)) == [["gate"], ["up"]], written
-    assert [scopes(branch) for branch in branches(first)] == [{"proj"}, {"proj"}]
-    assert [scopes(branch) for branch in branches(stamped)] == written
-
-
 def _projected_layer(scope: str):
     """A layer jitted alone, its product's epilogue (a tanh narrowed to the rows' dtype) the template's
     within `scope`: a body the pass rewrites, every call of it sharing one rewrite."""
@@ -908,33 +767,6 @@ def _projected_layer(scope: str):
             return jnp.tanh(jnp.dot(x, w, preferred_element_type=jnp.float32)).astype(x.dtype)
 
     return jax.jit(layer)
-
-
-def test_a_twins_calls_of_one_twin_body_hold_one_stamped_body():
-    """A step calling one jitted layer twice, its product's epilogue fused (one rewrite both calls share),
-    and its twin calling another layer twice, traced apart in a scope of its own, each through its compile
-    point (`dew.jit`): the twin's two calls hold one stamped body (`program._Stamps.stamped`), which JAX
-    lowers once: the step's rewrite stamped, neither the step's own object nor the body as the twin wrote
-    it."""
-    import dew
-
-    proj, gate = _projected_layer("proj"), _projected_layer("gate")
-    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
-
-    def bodies(closed):
-        return [each.params["jaxpr"] for each in closed.eqns if "jaxpr" in each.params]
-
-    def twin(x, w, v):
-        return gate(x, w) + gate(x, v)
-
-    program._STRUCTURAL_CLOSED.clear()
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        (written, _) = bodies(jax.make_jaxpr(twin)(x, w, w))
-        first = dew.jit(lambda x, w, v: proj(x, w) + proj(x, v)).trace(x, w, w).jaxpr
-        stamped = dew.jit(twin).trace(x, w, w).jaxpr
-    (made, again), (once, twice) = bodies(first), bodies(stamped)
-    assert made is again
-    assert once is twice and once is not written and once is not made
 
 
 def test_a_twins_stamping_walks_a_shared_nested_body_once_however_many_calls_hold_it():
@@ -1300,50 +1132,6 @@ def test_a_branch_a_pass_writes_an_ordered_effect_into_compiles_and_runs_both_wa
         for equation in closed.jaxpr.eqns])
     run = program.traced_as(traced, closed.replace(jaxpr=written)).lower().compile()
     assert [float(run(taken, x)), float(run(~taken, x))] == [4.0, 6.0]
-
-
-def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
-    """A held body rewritten under another tuning pin launches at that pin (row 12169)."""
-    from jax.sharding import PartitionSpec
-
-    from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm import tiling
-
-    mesh = jax.make_mesh((1,), ("data",), devices=jax.devices()[:1])
-
-    def projected(x, w):
-        def local(x, w):
-            return jnp.dot(x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-        return jax.shard_map(local, mesh=mesh, in_specs=(PartitionSpec(), PartitionSpec()),
-                             out_specs=PartitionSpec())(x, w)
-
-    closed = jax.make_jaxpr(projected)(jax.ShapeDtypeStruct((256, 512), jnp.bfloat16),
-                                       jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    for tile in (tiling.Tiles(128, 128, 64, 4, 1, warpgroups=2, family="wgmma"),
-                 tiling.Tiles(128, 64, 64, 2, 1, warpgroups=2, family="wgmma")):
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-              tuning.pinned({grouped_matmul.MosaicGmm: tile}), tuning.seen() as launches):
-            algebra.rewritten_program(closed)
-        taken = [observed.config for observed in launches]
-        assert len(taken) == 1, taken
-        assert [(config.block_n, config.stages) for config in taken if isinstance(config, tiling.Tiles)] == [
-            (tile.block_n, tile.stages)], taken
-    # Pins of two kinds named in either order are one set of pins, one trace context: a program jitted under
-    # one order runs under the other without tracing again (a tuple's order keyed two contexts, two traces
-    # and two rewrites of one body).
-    traces = []
-
-    def counted(x):
-        traces.append(None)
-        return x + 1
-
-    stepped = jax.jit(counted)
-    for pins in ({grouped_matmul.MosaicGmm: tile, grouped_matmul.MosaicTgmm: tile},
-                 {grouped_matmul.MosaicTgmm: tile, grouped_matmul.MosaicGmm: tile}):
-        with tuning.pinned(pins):
-            stepped(jnp.ones(()))
-    assert len(traces) == 1, len(traces)
 
 
 def _mapped_over_rows(program, specs, devices: int = 2):

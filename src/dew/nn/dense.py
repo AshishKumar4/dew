@@ -336,6 +336,15 @@ def _rounds_once(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array
             and stored.dtype == jnp.float32)
 
 
+def _tied_decoded(matrix, inputs: Array, *dtype) -> jax.Array:
+    """A packed kernel decoded, once its format admits it, for its one product with `inputs`
+    (`launches.tied`), its copy living for that product alone; the launches imported where a packed kernel is
+    read, so a model's import loads none."""
+    from .kernels import launches
+
+    return launches.tied(matrix.admitted(), inputs).decoded(*dtype)
+
+
 def _widened_value(inputs: Array, kernel: Array, dimensions, precision) -> jax.Array:
     """`_widened`'s value: XLA's product summed in fp32 and left unrounded (`_accumulated_dot_general`)."""
     return _accumulated_dot_general(inputs, kernel, dimensions, precision=precision,
@@ -581,10 +590,11 @@ class Dense(_LinearEnvelope, nn.Dense):
             # A window's weights are its kernel's bits again: a layer whose product is not the window's
             # multiplies them as its kernel, promoted as any (its dtype not bfloat16, its own
             # `dot_general`'s: a float32 result, the run's recipe's, its bias stored fp32), once the format
-            # admits its window (`Bf16Window.admitted`, as every reader of it asks).
-            kernel = kernel.admitted().decoded()
+            # admits its window (`Bf16Window.admitted`, as every reader of it asks), decoded for this product
+            # alone (`launches.tied`), as every decoded matrix is (`gemm.decoded_matrix`).
+            kernel = _tied_decoded(kernel, inputs)
         if isinstance(kernel, MxFp8Bank):
-            kernel = kernel.admitted().decoded(self.dtype or jnp.bfloat16)
+            kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
             return self._packed(inputs, kernel, bias)
         stored = bias
@@ -690,14 +700,14 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
             # A window's columns a launch tile takes no whole of run another route than its whole call's.
             return None
         if isinstance(matrix, MxFp8Bank):
-            kernel = matrix.admitted().decoded(layer.dtype or jnp.bfloat16)
+            kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)
         elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):
             # The packed product of the columns' codes and scales (`columns`), each column's its own.
             kept = None if bias is None else columns(bias)
             return layer._packed(inputs, matrix.columns(spans), kept, width)
         else:
             # A window multiplied as its kernel (`_windowed`), decoded, as its whole call decodes it.
-            kernel = matrix.admitted().decoded()
+            kernel = _tied_decoded(matrix, inputs)
     elif INTERCEPTED.value or providing():
         # A training rule's kernel is its parameter, an array; a served one's is stored quantized.
         stored = nn.meta.unbox(layer.get_variable("params", "kernel"))

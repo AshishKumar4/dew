@@ -1195,13 +1195,14 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
 
 
 def steps_per_shard(hooks: recurrence.Hooks, state: jax.Array, given: dict[str, jax.Array],
-                    active: jax.Array | None, *,
-                    last: bool, outputs: bool) -> tuple[jax.Array | None, jax.Array]:
+                    active: jax.Array | None, *, last: bool, outputs: bool,
+                    kernel: str | None = None) -> tuple[jax.Array | None, jax.Array]:
     """`recurrence.steps`' `(output [B, S, Hv, Dv] or None, state)` of a call's decode tokens, `given` the
     step's operands of each `[B, S, ...]` (its queries, keys and values, log decay and write gate) over
     `state` `[B, Hv, Dk, Dv]`, a row's token `active` `[B, S]` marks False idle: in one launch where it takes
     them (Rime's staged step, a verify's and a fold's), run per shard (`manual_map`) as `stepped_per_shard`
-    runs a token; the state after the last token alone (`last`), else after each `[S, B, Hv, Dk, Dv]`."""
+    runs a token; the state after the last token alone (`last`), else after each `[S, B, Hv, Dk, Dv]`; on
+    the `kernel` the call's decode selector admitted (`recurrence.steps`)."""
     rows, heads = grouped_heads((state.shape[0], 1, *given['value'].shape[2:]), given['key'].shape[2])
     memory = P(rows, heads, None, None)
     operands = {**given, **({} if active is None else {'active': active})}
@@ -1209,7 +1210,8 @@ def steps_per_shard(hooks: recurrence.Hooks, state: jax.Array, given: dict[str, 
              for name, operand in operands.items()}
 
     def local(held, operands):
-        out, _, final = recurrence.steps(hooks, recurrence.Step(held, **operands), last=last, outputs=outputs)
+        out, _, final = recurrence.steps(hooks, recurrence.Step(held, **operands), last=last, outputs=outputs,
+                                         kernel=kernel)
         return out, final
 
     return manual_map(local, (memory, specs), (P(rows, None, heads, None),
@@ -1381,7 +1383,8 @@ class SteppedToken:
             'value': value.astype(work), **{name: x.astype(work) for name, x in self.per_row.items()}}
         active = None if valid is None else jnp.asarray(valid, bool)
         if self.several:
-            out, state = steps_per_shard(self.hooks, held, given, active, last=last, outputs=outputs)
+            out, state = steps_per_shard(self.hooks, held, given, active, last=last, outputs=outputs,
+                                         kernel=self.kernel)
         else:
             query, key, value, log_decay, beta = (given[name][:, 0] for name in
                                                   ('query', 'key', 'value', 'log_decay', 'beta'))

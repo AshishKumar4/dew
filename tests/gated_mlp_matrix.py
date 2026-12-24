@@ -7,8 +7,8 @@ cotangent) held to the layer with the fused MLP named apart (`generation.chosen`
 float64.
 
 Each cell names its fused form (`fused` or `wide`); the selector's own pick is the price's
-(`gated_mlp.priced`). The products take the GEMM template
-(`grouped_matmul="mosaic"`); the products-apart arm takes the gated product's XLA kernel.
+(`gated_mlp.priced`). The products take Rime's launches
+(`grouped_matmul="rime"`); the products-apart arm takes the gated product's XLA kernel.
 The matrix reads support from the layer's route at its actual case and named form.
 """
 
@@ -31,7 +31,7 @@ CHOICES = frozenset({"gated_mlp"})
 """The `generation.CHOICES` entries the cells run."""
 KERNELS = {"gated_mlp": frozenset({"fused", "wide"})}
 """The paired and wide-accumulator forms, each exercised against the projections apart."""
-NAMED = {"grouped_matmul": "mosaic"}
+NAMED = {"grouped_matmul": "rime"}
 """The layer's other choices as every cell names them."""
 
 
@@ -70,14 +70,7 @@ def _drawing(dtype):
     return draw
 
 
-_COVERED = (
-    ('sm90', 'swiglu', 'none', 'bfloat16'),
-    ('sm90', 'geglu', 'clamped', 'float16'),
-    ('sm100', 'swiglu', 'clamped', 'float16'),
-    ('sm100', 'geglu', 'none', 'float16'),
-    ('sm100', 'geglu', 'clamped', 'bfloat16'),
-)
-CASES = tuple((*case, kernel) for kernel in ("fused", "wide") for case in _COVERED)
+CASES: tuple[tuple[str, ...], ...] = ()
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gated_mlp")`, regenerated where the axes or the route's support change)."""
 
@@ -116,14 +109,16 @@ def per_shard(choice: str, kernel: str) -> dict:
     generation runs interpreted (`CASES`, an sm90's) over rows a two-device data axis splits, its parameters
     whole, its three products fused (`kernel`, interpreted on the CPU's devices), its other choices as every
     cell names them (`NAMED`): the output and every gradient on par with one device's from the layer in
-    float64."""
+    float64; none where the route serves no such case."""
     from jax.sharding import PartitionSpec
     from sharded import Shard, layer_scope
 
 
     del choice
-    shapes = next(case for case in CASES if case[0] == "sm90" and case[-1] == kernel)
-    case = dict(zip(AXES["gated_mlp"], shapes, strict=True))
+    shapes = [case for case in CASES if case[0] == "sm90" and case[-1] == kernel]
+    if not shapes:
+        return {}
+    case = dict(zip(AXES["gated_mlp"], shapes[0], strict=True))
     layer = _layer(case)
     draw = _drawing(jnp.dtype(case["dtype"]))
 

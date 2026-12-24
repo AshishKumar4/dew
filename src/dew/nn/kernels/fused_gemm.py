@@ -59,36 +59,17 @@ from dew.algebra import bits, cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import (
-    gemm,
-    gemm_route,
-    generation,
-    grouped_matmul,
-    launches,
-    targets,
-    tuning,
-    xla_products,
-)
-from dew.nn.kernels.gemm_xla import as_tuple
+from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates import bodies, emission, swizzling
-from dew.nn.kernels.templates.gemm import (
-    gather_rows,
-    locality,
-    pricing,
-    quantized,
-    rows_permuted,
-    sides as hook_sides,
-)
+from dew.nn.kernels.templates.gemm import gather_rows, locality, quantized, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,
     StatedPrologue,
     consumer_form,
-    hook_forms,
     prologue_form,
-    stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
@@ -210,9 +191,6 @@ class Analysis:
     refused: str | None = None
     """Why a kernel the call names (`generation.chosen`) refuses the region, as `fused` would raise
     (`selection.KernelRefused`); None where nothing named refuses."""
-    resident: bool = True
-    """Whether the region's launch keeps, with its hooks, the residency the product's own launch takes
-    (`Region.resident`): a pass fuses a neighbour only where it does."""
     widened: bool = False
     """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
     read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
@@ -258,7 +236,6 @@ def analysis(region, *inputs) -> Analysis:
     seconds = (priced(priced_calls[-1], generation.gpu_target()) if priced_calls and priced_calls[-1].staged
                else (None, None, False))
     return Analysis(last(EPILOGUE.choice), last(PROLOGUE.choice), last('grouped_matmul'), *seconds,
-                    resident=priced_calls[-1].resident if priced_calls else True,
                     widened=bool(priced_calls) and priced_calls[-1].widened)
 
 
@@ -294,12 +271,6 @@ class Region:
         """Whether it states a stage its launch runs, which `priced` prices (a prologue's, its consumers'):
         none where its rows are only their base widened (`widened`)."""
         return self.formed is not None or self.consumers is not None
-    forms: Mapping | None = None
-    """The special functions' forms its launch compiles its hooks' in (`special_forms`), its
-    consumers' and its prologue's as `priced` counts them fused."""
-    resident: bool = True
-    """Whether its launch with its hooks keeps the residency of the product's launch as its unfused path
-    makes it, no hook and its declared result (`resident`)."""
     permuted_bytes: float = 0.0
     """The device bytes a scattered product's fused arm moves permuting its consumers' row-indexed captured
     arrays to its rows' order before its launch (`_indexed_rows`): an XLA gather reading and writing each
@@ -310,9 +281,6 @@ class Region:
     after_finish: tuple[jax_core.Jaxpr, ...] = ()
     """Kernels consuming a finished statistic, including the application to the original rows."""
 
-    launches: tuple[float | None, float | None] = (None, None)
-    """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
-    launch priced no faster than its walk there; None for an arm whose walk is unpriced."""
     extra_passes: tuple[float, ...] = ()
     """Additional XLA device-memory copy passes (each in bytes) the fused arm runs outside its launch, such
     as alignment pad and slice copies around a padded kernel-gradient walk."""
@@ -353,9 +321,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     """`region`'s seconds on `target`, fused and unfused, from one model (`templates.cost`): the launch's
     seconds as a step's launch is priced (`cost.seconds`: its units overlapped at the whole device's rates,
     its products in their tensor mode, its operands, captured arrays and outputs in device memory, or its
-    in-kernel span where longer, and its fixed launch, `GpuTarget.launch_seconds`; no faster than its walk at
-    the tile it derives where the region states it, `Region.launches`), with its
-    producer's element stage and its consumers' work in it, beside XLA's program of the producer's row or
+    in-kernel span where longer, and its fixed launch, `GpuTarget.launch_seconds`), with its producer's
+    element stage and its consumers' work in it, beside XLA's program of the producer's row or
     depth values where it has a prologue (a norm's statistics); and unfused, XLA's program forming the
     operand whole and writing it, the plain launch writing the product at its result dtype, then XLA's
     fusion of the consumers reading it (`algebra.cost.fused`), each XLA program as the algebra prices it
@@ -379,11 +346,11 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         # where longer, so use the same lower bound for each arm.
         return max(xla(work), 0.0 if target.copy_latency is None else target.copy_latency[0])
 
-    def counted(body: jax_core.Jaxpr | None, forms: Mapping | None = None) -> cost.Work:
+    def counted(body: jax_core.Jaxpr | None) -> cost.Work:
         # A program's work counted as a kernel's body is (`emission.emitted`): each operation of the CUDA
-        # cores, of the special-function units (in `forms` where given, else one MUFU an element) and each
-        # conversion an element of its result, each reduction an element of its input.
-        return cost.Work() if body is None else emission.emitted(body, 1, None, forms=forms).fixed
+        # cores, of the special-function units (one MUFU an element) and each conversion an element of its
+        # result, each reduction an element of its input.
+        return cost.Work() if body is None else emission.emitted(body, 1, None).fixed
 
     # The operand's base, the rows a prologue forms the operand from (its bytes the operand's).
     formed, base = region.formed, region.rows * region.depth * jnp.dtype(region.operands).itemsize
@@ -391,7 +358,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     # Each arm's whole work, XLA's programs' with the launch's, whose amounts at no rate it compares.
     fused_work = unfused_work = cost.Work()
     if formed is not None:
-        prologue = counted(formed.stage, region.forms) + cost.Work(device_bytes=formed.side_bytes)
+        prologue = counted(formed.stage) + cost.Work(device_bytes=formed.side_bytes)
         # XLA's programs as the algebra prices them, beside the arrays they write: the operand formed whole,
         # or its sides alone.
         whole = algebra_program.priced(formed.whole, target)
@@ -399,14 +366,11 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         if formed.sides is not None:
             side = algebra_program.priced(formed.sides, target)
             sides, fused_work = _written(side, formed.side_bytes, xla), side.work
-    # Fused, the consumers' special functions in the forms the launch compiles; in XLA's fusion, one MUFU an
-    # element.
     # Each arm's launch is the product's kernel (`product_work`'s), its epilogue and prologue within it.
-    launch_fused = product + counted(region.consumers, region.forms) + prologue + cost.Work(
+    launch_fused = product + counted(region.consumers) + prologue + cost.Work(
         device_bytes=operands + region.captured_bytes + region.output_bytes)
     launch_unfused = product + cost.Work(device_bytes=operands + written)
-    walked_fused, walked_unfused = region.launches
-    fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
+    fused_seconds = sides + cost.seconds(launch_fused, target)
 
     def pass_work(stage):
         moved = cost.stored(*(v.aval for v in (*stage.invars, *stage.outvars)))
@@ -421,7 +385,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             passed = cost.Work(device_bytes=apart, kernels=1.0)
             fused_seconds += materialized(passed)
             fused_work = fused_work + passed
-    unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
+    unfused_seconds = forming + cost.seconds(launch_unfused, target)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.separate is not None or region.native_rows is not None:
         for stage in filter(None, (region.separate, *region.following)):
@@ -436,7 +400,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             # The first input replaces the other arm's weighted rows. Only the
             # other operands and the work forming them are additional, no store.
             extra = cost.stored(*(v.aval for v in stage.invars[1:]))
-            work = counted(stage, region.forms) + cost.Work(device_bytes=extra)
+            work = counted(stage) + cost.Work(device_bytes=extra)
             unfused_seconds += cost.seconds(work, target)
             unfused_work += work
     elif region.consumers is not None:
@@ -478,125 +442,6 @@ def _rms_passes(source, target, norm):
     total = jax.ShapeDtypeStruct((source.shape[0], 1), jnp.float32)
     return (jax.make_jaxpr(ordinary)(source, scale, *extra).jaxpr,
             jax.make_jaxpr(projected)(source, total, scale).jaxpr)
-
-
-def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.ConsumerPlan) -> Region:
-    """A product with its prior add, row statistic or route pullback, versus a separate
-    wide product materialized before the consumer, at their selected tiles.
-    The slot-weight derivative reduces per-column contributions, stored as block sums on
-    the fused arm. Trace the whole consumer at abstract shapes, including its row mask."""
-    from dew.nn.kernels import combined
-
-    rows, depth, width = hooked.extents
-    target = hooked.call.target
-    launch, bound = hooked.call.bound["mosaic"]
-    p_launch, p_bound = plain.call.bound["mosaic"]
-    bare = p_launch._priced(p_bound, p_tile, target)
-    fused = launch._priced(bound, h_tile, target)
-    args, options = hooked.stated
-    hook = options["hooks"]
-    sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
-    summed = jnp.dtype(p_bound.arguments["out_dtype"])
-    acc = jax.ShapeDtypeStruct((rows, width), at_least_fp32(summed))
-    after = hook.after()
-    dtypes = hook.out_dtypes or (bound.arguments["out_dtype"],)
-
-    def partial(*args):
-        return quantized.stored_all(as_tuple(after(*args)), hook.out_forms, dtypes=dtypes)
-
-    program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
-    # The launch already reads its prologue sides and the original
-    # projection's bias on either arm. Only additional captures belong
-    # to the consumer. Each walk accounts for its own hook arithmetic.
-    shared = cost.stored(*plain.stated[0][4])
-    region = Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
-                    cost.stored(*args[:2], *args[3]) + shared, program, cost.stored(*sides) - shared,
-                    rows * width * quantized.output_bytes(dtypes, hook.out_forms),
-                    forms=hook_forms(launch.launch_family(bound, h_tile, target)),
-                    launches=(None if fused is None else fused.seconds(h_tile.splits),
-                              None if bare is None else bare.seconds(p_tile.splits)))
-    if consumer is gemm_route.Consumer.PRIOR_ADD:
-        return region
-    finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
-    if isinstance(consumer, gemm_route.RmsRead):
-        baseline, apply = _rms_passes(acc.update(dtype=summed), target, consumer)
-        return dataclasses.replace(region, finish=finish, after_finish=(apply,), native_rows=baseline)
-    reverse, generic, weights_dtype, retained, matrix_live, in_kernel = consumer()
-    grouped = not options['dense']
-    *tiles, scales = sides[:-1] if grouped else sides
-    dtype = jnp.dtype(hooked.product.compute)
-    pull = reverse.function
-    inputs = tiles if retained is None else [jax.ShapeDtypeStruct(retained.shape, retained.dtype)]
-
-    def slots(product, scale, *values):
-        operand = pull._formed(*values) if retained is None else values[0]
-        grad, weights = combined.slot_gradients(product, operand, scale, weights_dtype)
-        return grad.astype(dtype), weights
-
-    separate = jax.make_jaxpr(slots)(acc, scales, *inputs).jaxpr
-    row_program = reverse.whole[1]
-    following = [row_program] if generic else []
-    inside = None
-    if matrix_live:
-        weigh = combined.Weighed(pull.meaning if retained is None else None)
-        weighted = jax.make_jaxpr(weigh)(*inputs, scales).jaxpr
-        if in_kernel:
-            inside = weighted
-        else:
-            following.append(weighted)
-    return dataclasses.replace(region, finish=finish, separate=separate, following=tuple(following),
-                               native_rows=None if generic else row_program, in_gradient=inside)
-
-
-@tuning.one_call
-def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.PrecisionLike, *,
-                   paired: bool, epilogue: Hook | Callable | None, out_dtypes: tuple,
-                   target: targets.GpuTarget, groups: int | None = None, gathered: int | None = None,
-                   prologue: Hook | None = None) -> float | None:
-    """The seconds the template's launch of a product takes on `target` at the tile it derives there
-    (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
-    matrix, by a second one beside it where `paired`, through `epilogue` into `out_dtypes`, as `gemm` would
-    call it (a hook whose side operands' shapes and dtypes it reads alone, as a prologue's: a narrowed read's
-    streams, `wide.Narrowed`; a bare function a side-free one's); with `groups`, a grouped call's (one group
-    too: an expert shard's one local expert), its rows those groups', each its own matrix, their sizes known
-    as the call runs (a mixture of experts' routed rows, priced as its walk prices an even routing); with
-    `gathered`, its rows read where
-    they lie among that many tokens (`gemm`'s `gather`); a dense product's where neither; through
-    `prologue` where given (its side operands' shapes and dtypes read alone: a mixture's scaling of the rows
-    it reads, `moe._streamed`'s), its registers and reads the derived tile's as its launch's. None where the
-    template derives no tile of it or `target` states no rate. A region's arm priced at its launch's own
-    tile (`Region.launches`): a fused pair whose epilogue's registers hold narrower columns than the plain
-    pair's walks more column tiles, each reading its rows again. Its hooks' work counted once a call, as a
-    launch's making counts it (`tuning.one_call`), its tiles' prices each reading it."""
-    dense = groups is None and gathered is None
-    lhs = jax.ShapeDtypeStruct((rows if gathered is None else gathered, depth), dtype)
-    matrix = jax.ShapeDtypeStruct((groups or 1, depth, width), dtype)
-    sizes = jax.ShapeDtypeStruct((groups or 1,), jnp.int32)  # abstract, as `gemm_route.DENSE_SIZES`
-    table = None if gathered is None else jax.ShapeDtypeStruct((rows,), jnp.int32)
-    dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
-    # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):
-    # `gemm` stores a formed output as one of several, its stores and staging the form's.
-    after = epilogue if epilogue is None or isinstance(epilogue, Hook) else Hook(epilogue)
-    several = len(dtypes) > 1 or stated_forms(None if after is None else after.fn) is not None
-
-    def sided(hook: Hook | None, site: str) -> tuple:
-        # A hook's function and its sides as the launch takes them, each side read by its type alone.
-        if hook is None:
-            return None, (), ()
-        stood = tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype), side.axes)
-                      for side in hook.sides)
-        return (hook.fn, *hook_sides.split(stood, site, sizes))
-
-    before, before_arrays, before_axes = sided(prologue, 'prologue')
-    hooked, hooked_arrays, hooked_axes = sided(after, 'epilogue')
-    with generation.as_target(target):
-        (launched, arguments, options), _ = gemm._gemm_call(
-            lhs, matrix, sizes, before, before_arrays, before_axes, hooked, hooked_arrays, hooked_axes,
-            dtypes, several=several, transpose_rhs=False,
-            interpret=False, precision=precision, dense=dense, paired=matrix if paired else None, first=None,
-            gather=table, scatter=None, summed_as=())
-        mosaic = next(each for each in launched if isinstance(each, grouped_matmul.MosaicGmm))
-        return mosaic.derived_seconds(mosaic.bind(*arguments, **options), target)
 
 
 def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fused) -> float:
@@ -652,29 +497,16 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             interpret_on_cpu=interpret_on_cpu,
             stages=stages if hooks or compute is not None else (), **hooks)
 
-    def weighed(call):
-        # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
-        # (`hooked_resident`) and the forms it compiles its hooks' special functions in
-        # (`special_forms`), where `analysis` collects the region.
-        with grouped_matmul.weighed_facts() as hooked:
-            value = call()
-        # The binding knows the actual bank, orientation, padding and side copies. Rebuilding a dense
-        # launch from the extents alone loses those, as well as any split and the prologue's repeated work.
-        plain = unhooked_facts(bare) if _mosaic_launch(hooked) is not None else ()
-        walks = (hooked[-1].seconds if hooked else None, plain[-1].seconds if plain else None)
-        return value, hooked_resident(hooked, plain), special_forms(hooked), walks
-
     def plain():
         # The product with no consumer the launch takes: its prologue alone priced; its rows' widened base
-        # recorded, no hook to weigh or stage to price (`Region.staged`), the product traced once.
+        # recorded, no stage to price (`Region.staged`), the product traced once.
         if collected is None or (formed is None and compute is None):
             return bare(**prologue)
-        value, resident, forms, walks = (weighed(functools.partial(bare, **prologue)) if formed is not None
-                                         else (bare(), True, None, (None, None)))
+        value = bare(**prologue) if formed is not None else bare()
         collected.append(Region(rows_count, lhs.shape[-1], width, operands,
                                 jnp.dtype(out_dtype), precision, operand_bytes, None, 0.0,
-                                float(math.prod(acc.shape) * acc.dtype.itemsize), formed, forms=forms,
-                                resident=resident, widened=compute is not None, launches=walks))
+                                float(math.prod(acc.shape) * acc.dtype.itemsize), formed,
+                                widened=compute is not None))
         return value
 
     if out_fusion is None:
@@ -715,17 +547,15 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
             named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
-    if collected is None:
-        consumed = hooked()
-    else:
+    consumed = hooked()
+    if collected is not None:
         # A consumer the launch takes as its epilogue is priced (`priced`), its work counted as the launch's
-        # body counts it, and its launch's residency weighed against the bare product's.
-        consumed, resident, forms, walks = weighed(hooked)
+        # body counts it.
         collected.append(Region(
             rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
-            float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
-            resident=resident, widened=compute is not None, launches=walks, separate=separate,
+            float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed,
+            widened=compute is not None, separate=separate,
             permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes)),
@@ -1126,34 +956,6 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
                   **derivative}, formed, None
 
 
-def stated_epilogue(consumer, values: tuple, acc) -> tuple:
-    """What `consumer(values, acc)` computes as a fused call states its epilogue (`hooks.consumer_form`): its
-    names lifted (`_named`), rewritten and opened (`_rewritten_consumer`), as `_fused` reads a call's, at the
-    shapes and dtypes `values` and `acc` give. The one statement a live call's epilogue and a receipt's
-    declared one (`grouped_cells.Epilogue`) are both keyed by."""
-    named, _ = _named(consumer, values, acc)
-    return consumer_form(_rewritten_consumer(named, values, acc).flat, len(jax.tree.leaves(values)))
-
-
-def stated_prologue(producer, values: tuple) -> tuple:
-    """What `producer(values)` computes as a fused call states the prologue it stages (`hooks.prologue_form`):
-    its stage as `_split` takes it, as `_prologue` reads a call's, at the shapes and dtypes `values` give
-    (traced abstractly, `jax.eval_shape`). The one statement a live call's prologue and a receipt's declared
-    one (`grouped_cells.Prologue`) are both keyed by; a producer the kernels stage none of raises."""
-    leaves, treedef = jax.tree.flatten(values)
-    stated = []
-
-    def staged(*leaves):
-        split = _split(producer, jax.tree.unflatten(treedef, list(leaves)))
-        if isinstance(split, (Refusal, Widened)):
-            raise ValueError(f"{producer} stages no prologue: {split}")
-        _, _, _, axes, _, formed = split
-        stated.append(prologue_form(formed.stage, axes))
-
-    jax.eval_shape(staged, *leaves)
-    return stated[0]
-
-
 def _rewritten_consumer(consumer, values, acc) -> "_Rewritten":
     """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
     the whole product `acc` beside its captured `values`, its calls opened once (`_Rewritten`)."""
@@ -1291,8 +1093,7 @@ def _named(consumer, values, acc, traced: tuple | None = None):
 class Widened(NamedTuple):
     """A producer that only widens its base losslessly (`_cast_from`: a bf16 norm's output read as fp32), no
     stage of its own: the product reads `base` at its own dtype and computes in `dtype` (`gemm`'s
-    `compute`), its rows' bf16 parts its base's (`gemm_route._parts_counted`: one where two all-zero parts
-    were split off and stored)."""
+    `compute`)."""
 
     base: jax.Array
     dtype: jnp.dtype
@@ -1900,57 +1701,3 @@ def _shaped(aval, on_tiles: bool):
 def _unchecked(on_tiles: bool):
     """No check of manual axes on a kernel's tiles (`_on_tiles`); the context's on whole arrays."""
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
-
-
-def unhooked_facts[Value](bare: Callable[[], Value]) -> Sequence[grouped_matmul.Weighed]:
-    """The bare product's call (`bare`, as its unfused path makes it) weighed, its routes no program's: its
-    Mosaic binding's tile whatever launch it selects (`grouped_matmul.bare_facts`), what a hooked launch's
-    residency is judged against (`hooked_resident`); none where the call's named kernel refuses it unhooked,
-    which has no launch to weigh (as `gemm_route._keeps_launch` reads a call a chosen kernel refuses)."""
-    try:
-        with generation.probing(), grouped_matmul.bare_facts() as found:
-            bare()
-    except KernelRefused:
-        return []
-    return found
-
-
-def hooked_resident(hooked: Sequence[grouped_matmul.Weighed], bare: Sequence[grouped_matmul.Weighed]) -> bool:
-    """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `grouped_matmul.weighed_facts` collected, `bare` weighed only where
-    `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
-    it still holds its residency and stays spill-free; row 9032): the programs a
-    multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
-    `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
-    tile it derives for the product unhooked on the same bundle, whatever launch that call selects. A
-    hooked launch that derives no tile holds none; any other launch, no product unhooked, or a bare tile on
-    another bundle (a quantizing epilogue's tcgen05 where the bare product's few rows take mma.sync, each
-    bundle's programs its own) is not judged: the region price decides. On an A100 an epilogue reading
-    four float32 arrays of the product's shape derived 64 x 64 at one program a multiprocessor, where the
-    product alone takes two."""
-    launched = _mosaic_launch(hooked)
-    if launched is None:
-        return True
-    config = launched.mosaic
-    if config is None:
-        return False
-    if not bare:
-        return True
-    plain = bare[-1].mosaic
-    return plain is None or plain.family != config.family or config.programs >= plain.programs
-
-
-def special_forms(hooked: Sequence[grouped_matmul.Weighed]) -> Mapping | None:
-    """The special functions' forms the last launch `grouped_matmul.weighed_facts` collected compiles its
-    hooks' in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for
-    any other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
-    launched = _mosaic_launch(hooked)
-    if launched is None or launched.mosaic is None or launched.tokens is None:
-        return None
-    return hook_forms(pricing.family_of(launched.mosaic, launched.tokens, generation.gpu_target()))
-
-
-def _mosaic_launch(hooked: Sequence[grouped_matmul.Weighed]) -> grouped_matmul.Weighed | None:
-    """The last launch `grouped_matmul.weighed_facts` collected where it is a Mosaic template's; None for any
-    other launch, or none."""
-    return hooked[-1] if hooked and hooked[-1].kernel == 'mosaic' else None

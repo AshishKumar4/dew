@@ -600,12 +600,17 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
 
 
-def _indexer_scores_staged(target: str, queries: int, *, heads: int = 8, width: int = 128,
-                           windows: int = 1024, paged: bool = False) -> int:
-    """The shared bytes the one `indexer_scores` launch of two rows of `queries` queries, `heads` heads of
-    `width` each, over `windows` windows stages, compiled by XLA for the CUDA generation `target`
-    (`kernel_compile.compile_kernels`): the windows whole, or `paged`, a cache's of 16 a page, read through
-    each row's table to its live ones."""
+def _indexer_scores_staged(target: str, queries: int, **shape) -> int:
+    """The shared bytes the one `indexer_scores` launch of `shape` stages (`_indexer_scores_compiled`)."""
+    return _indexer_scores_compiled(target, queries, **shape)["shared"]
+
+
+def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,
+                             windows: int = 1024, paged: bool = False) -> dict:
+    """The one `indexer_scores` launch of two rows of `queries` queries, `heads` heads of `width` each, over
+    `windows` windows, compiled by XLA for the CUDA generation `target` (`kernel_compile.compile_kernels`):
+    the shared bytes it stages and its registers and stack frame a thread (`resources`); the windows whole,
+    or `paged`, a cache's of 16 a page, read through each row's table to its live ones."""
     import types
 
     import kernel_compile
@@ -627,7 +632,7 @@ def _indexer_scores_staged(target: str, queries: int, *, heads: int = 8, width: 
     # A program XLA refused states the resources it asked past a block (`asked`), launching nothing.
     assert "asked" not in record and "error" not in record, record
     assert record["launches"].get("indexer_scores") == 1, record
-    return record["shared"]
+    return record
 
 
 @COMPILES_ON_CPU
@@ -651,13 +656,18 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
     of 16 over 32 windows (which XLA refused a B300, the launch's unrolled heads asking 1024 of its 512 tensor
     memory columns, row 19869), over a paged cache's live windows too, and a long context's 32768 queries
     over 8192 windows at 4 heads of 64 and at 8, 16 and 64 of 128 (a V3.2 indexer's). A launch's program
-    holds its loop over the heads, so it stages as many shared bytes at 64 heads as at 8."""
+    holds its loop over the heads, one head's scores at a time, so at 64 heads it stages as many shared
+    bytes as at 8, and holds no more registers a thread than at 8, spilling none (row 19893)."""
     assert _indexer_scores_staged(target, 64, heads=16, width=16, windows=32)
     assert _indexer_scores_staged(target, 64, heads=16, width=16, paged=True)
     assert _indexer_scores_staged(target, 32768, heads=4, width=64, windows=8192)
-    staged = {heads: _indexer_scores_staged(target, 32768, heads=heads, windows=8192)
-              for heads in (8, 16, 64)}
+    held = {heads: _indexer_scores_compiled(target, 32768, heads=heads, windows=8192)
+            for heads in (8, 16, 64)}
+    staged = {heads: record["shared"] for heads, record in held.items()}
     assert len(set(staged.values())) == 1, staged
+    resources = {heads: record["resources"]["indexer_scores"] for heads, record in held.items()}
+    assert all(registers <= resources[8][0] and frame == 0
+               for registers, frame in resources.values()), resources
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():

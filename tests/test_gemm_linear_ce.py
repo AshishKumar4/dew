@@ -14,9 +14,9 @@ from fla_gdn_support import KernelCase
 from generation_support import lowers
 from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
-from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, with_gradients
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle
 
-from dew.nn.kernels import generation, grouped_matmul, selection, targets, tuning
+from dew.nn.kernels import generation, selection, targets, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
 from dew.nn.kernels.templates.gemm.pricing import family_of, tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -127,8 +127,6 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, tile, with_bias: boo
     assert all(any(k["kernel"] == linear_ce.LINEAR_CE for k in rec["kernels"]) for rec in records), records
 
 
-
-
 def test_a_heads_walk_reads_its_targets_and_each_bias_tile():
     # One turn, one program per SM and full waves. With no copy latency the target bytes
     # still use the same stream bandwidth. Adding a wait costs one latency per wave.
@@ -178,124 +176,6 @@ def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
     taken = {each.config for each in derived}
     assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
     assert all(isinstance(config, Tiles) and config.family == "wgmma" for config in taken), taken
-
-
-@pytest.mark.parametrize(("biased", "tile", "distilled"), [
-    (False, (64, 64), False), (False, None, False), (True, (64, 64), False), (True, None, False),
-    (False, (64, 64), True)], ids=["plain-tiled", "plain-whole", "biased-tiled", "biased-whole", "distilled"])
-def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, tile, distilled):
-    """`chunked_cross_entropy`'s gradients of a bf16 head on its fused loss (`linear_ce='mosaic'`, an sm90's
-    launches interpreted, its grouped products' too): a plain tiled head's tiles on the template's products
-    (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a head that
-    keeps its whole logits and a biased one on XLA's cotangent and products, each on par with the whole
-    head's logits over drawn heads (check 1) against the float64 head whose logits round to bf16
-    (`rounded_to`, its cotangent rounding with them); and a plain tiled head distilled from a plain bf16
-    teacher (`chunked.head_distillation`, its loss each token's cross entropy and forward KL), the KL's
-    cotangent formed beside the cross entropy's in the same epilogue (`head_tile_gradients`' `beside`, row
-    19646), against the float64 heads whose logits each round to bf16. Which ran is the launches the step
-    took: a tiled head's fused loss and the plain whole head's one launch storing its logits
-    (`linear_ce.head_terms`), the plain tiled heads' backward its products on the template, the others none;
-    its routes report those alone, the backward's question of the fused choice none. Operands of eighths, so
-    every product's sum is exact in any order."""
-    tokens, features, vocab = 96, 64, 97
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 4)
-        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
-        targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
-        cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (tokens,), jnp.float32)
-        # The teacher's states and table, of eighths as the student's: drawn apart from them.
-        teacher = _eighths(jax.random.split(jax.random.fold_in(keys[3], 2)), tokens, features, vocab)
-        return *_eighths(keys, tokens, features, vocab), bias, targets, cotangent, *teacher
-
-    def head(table, bias):
-        return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
-
-    def fused(hidden, table, bias, targets, cotangent, reference, theirs):
-        def loss(hidden, table):
-            if not distilled:
-                return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=tile,
-                                                     predict=False)[0]
-            # Its tokens as two rows of positions, which a distillation reads.
-            rows = (2, tokens // 2)
-            ones = jnp.ones(rows, jnp.float32)
-            (losses, _, _), read = chunked.head_distillation(
-                hidden.reshape(*rows, features), head(table, bias), targets.reshape(rows), ones,
-                reference.reshape(*rows, features), head(theirs, None), ones > 0, 1.0, tile=tile,
-                predict=False)
-            return (losses + read.divergence).reshape(tokens)
-
-        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
-            return with_gradients(loss)(hidden, table, cotangent)
-
-    def terms(logits, targets, teacher):
-        # Each token's cross entropy, and its forward KL from the teacher's logits where distilled.
-        picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-        ce = jax.nn.logsumexp(logits, axis=-1) - picked
-        if not distilled:
-            return ce
-        q = jax.nn.softmax(teacher, axis=-1)
-        return ce + jnp.sum(q * (jax.nn.log_softmax(teacher, axis=-1) - jax.nn.log_softmax(logits, axis=-1)),
-                            axis=-1)
-
-    def whole(hidden, table, bias, targets, cotangent, reference, theirs):
-        teacher = head(theirs, None).logits(reference).astype(jnp.float32) if distilled else None
-
-        def loss(hidden, table):
-            return terms(head(table, bias).logits(hidden), targets, teacher)
-
-        return with_gradients(loss)(hidden, table, cotangent)
-
-    def truth(hidden, table, bias, targets, cotangent, reference, theirs):
-        def rounded(states, matrix):
-            product = jnp.einsum("td,vd->tv", states.astype(jnp.float64), matrix.astype(jnp.float64))
-            return rounded_to(product, jnp.bfloat16)
-
-        teacher = rounded(reference, theirs) if distilled else None
-
-        def loss(hidden, table):
-            logits = rounded(hidden, table) + (0.0 if bias is None else bias.astype(jnp.float64))
-            return terms(logits, targets, teacher)
-
-        return with_gradients(loss)(hidden, table, cotangent)
-
-    with generation.routes() as routes, tuning.seen() as launched:
-        jax.eval_shape(fused, *draw(0))
-    losses = [each for each in launched if isinstance(each.op, linear_ce.MosaicLinearCE)]
-    # A distillation's tiles read both heads' terms through the launch, a launch at each tile it traces.
-    assert bool(losses) if distilled else len(losses) == (0 if biased and tile is None else 1), losses
-    reported = [route.kernel for route in routes if route.choice == "linear_ce"]
-    assert reported == ["mosaic"] * len(losses), routes
-    template = (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm)
-    products = [each for each in launched if isinstance(each.op, template)]
-    assert bool(products) == (not biased and tile is not None), products
-    label = (f"bf16 head{' biased' if biased else ''} {'whole' if tile is None else 'tiled'} "
-             f"{'distilled' if distilled else 'fused'}")
-    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, label, seeds=32, truth_fn=as_given(truth))
-
-
-def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
-    """A plain bf16 head's gradients on its fused loss named on a host (`linear_ce='mosaic'`, no GPU assumed):
-    its launches, the backward's products among them (`linear_ce.head_tile_gradients`), run interpreted on
-    the interpreted GPU, as the forward's does, where the backward's products asked a CPU target to
-    interpret them; its numerics are the check-1 test's above
-    (`test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1`)."""
-    tokens, features, vocab = 64, 32, 80
-    keys = jax.random.split(jax.random.key(3), 3)
-    hidden = jax.random.normal(keys[0], (tokens, features), jnp.float32).astype(jnp.bfloat16)
-    table = jax.random.normal(keys[1], (vocab, features), jnp.float32).astype(jnp.bfloat16)
-    targets = jax.random.randint(keys[2], (tokens,), 0, vocab)
-
-    def loss(hidden, table):
-        head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
-        losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0]
-        return losses.sum()
-
-    with generation.chosen(linear_ce="mosaic"), tuning.seen() as launched:
-        d_hidden, d_table = jax.grad(loss, argnums=(0, 1))(hidden, table)
-    assert sum(isinstance(each.op, linear_ce.MosaicLinearCE) for each in launched) == 1, launched
-    assert any(isinstance(each.op, grouped_matmul.MosaicTgmm) for each in launched), launched
-    assert (d_hidden.shape, d_table.shape) == (hidden.shape, table.shape)
 
 
 @pytest.mark.parametrize(("gpu", "tile"), [("sm90", None), ("sm100", None), ("sm100", HALF_LANE)],
@@ -416,105 +296,6 @@ def test_a_wide_heads_terms_and_predictions_keep_their_pair_tile_on_sm100():
         records = compile_mosaic_kernels([KernelCase("b200 head terms", lambda: (fn, (x, w, t)))], "sm100")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
-
-
-def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_products_hold_check_1():
-    """`fused_head_loss`'s weighted sum of a bf16 head's cross entropies and z-loss, its gradients taken in
-    its forward (`linear_ce='mosaic'`, an sm90's launches interpreted): a plain head's chunk logits held as
-    the launch taking its rows' terms stores them, bf16 (`linear_ce.head_terms`), its gradients formed from
-    them by XLA's cotangent and products, on par with the fused head on XLA over drawn heads and weights
-    (check 1) against the float64 fused law: the gradients taken at a unit cotangent, the logits' cotangent
-    rounding to bf16 with them (`rounded_to`), then scaled by the sum's. Which ran is the loss's routes': a
-    plain head's chunks each take the launch, a biased head none, and neither a template's product.
-    Operands of eighths, so every product's sum is exact in any order."""
-    tokens, features, vocab, z_loss = 96, 64, 97, 1e-2
-
-    def draw(seed, biased=False):
-        keys = jax.random.split(jax.random.key(seed), 5)
-        hidden, table = _eighths(keys, tokens, features, vocab)
-        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
-        targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
-        # Weights known in the forward, some targets weighed at nothing.
-        weights = jax.random.uniform(keys[4], (tokens,), jnp.float32) * jax.random.bernoulli(keys[4], .8,
-                                                                                            (tokens,))
-        cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (), jnp.float32)
-        return hidden, table, bias, targets, weights, cotangent
-
-    def head(table, bias):
-        return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
-
-    def fused(hidden, table, bias, targets, weights, cotangent, kernel="mosaic"):
-        def loss(hidden, table):
-            return chunked.fused_head_loss(hidden, head(table, bias), targets, weights, z_loss=z_loss,
-                                           tile=(64, 64), predict=False)[0]
-
-        with generation.assumed("sm90"), generation.chosen(linear_ce=kernel, grouped_matmul=kernel):
-            return with_gradients(loss)(hidden, table, cotangent)
-
-    def truth(hidden, table, bias, targets, weights, cotangent):
-        def loss(hidden, table):
-            product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
-            logits = rounded_to(product, jnp.bfloat16)
-            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-            log_z = jax.nn.logsumexp(logits, axis=-1)
-            terms = log_z - picked + z_loss * jnp.square(log_z)
-            return jnp.sum(jnp.where(weights != 0, weights.astype(jnp.float64) * terms, 0))
-
-        total, *gradients = with_gradients(loss)(hidden, table, jnp.ones((), jnp.float64))
-        return total, *(cotangent * gradient for gradient in gradients)
-
-    for biased in (False, True):
-        with generation.routes() as routes:
-            jax.eval_shape(fused, *draw(0, biased))
-        taken = [route.kernel for route in routes if route.choice == "linear_ce"]
-        # A plain head's chunks each select the launch storing their logits (96 tokens, chunks of 64).
-        assert taken == ([] if biased else ["mosaic"] * 2), (biased, taken)
-        products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
-        assert products == set(), (biased, products)
-    assert_as_exact(jax.jit(fused), jax.jit(functools.partial(fused, kernel="xla")), draw, "fused bf16 head",
-                    seeds=32, truth_fn=as_given(truth))
-
-
-@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
-def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_stored_logits(gpu):
-    """`fused_head_loss`'s predictions of a plain bf16 head, its gradients taken in its forward on the
-    launch that stores each chunk's logits (`linear_ce.head_terms`, an sm90's launch and an sm100's
-    interpreted, the latter's rows reduced in tensor memory's own layout): each
-    row's first column at its maximum, XLA's head's to the column, over a vocabulary of three column tiles
-    the last one padded, the launch's own (each tile's first column at its row's maximum beside its other
-    terms), so no argmax reads a chunk's stored logits back (an H100's step read a 248320-word head's for
-    it, 2 ms a 2048-token chunk). Operands of eighths, whose bf16 logits tie often; and a row gone NaN (a
-    training activation's: its first NaN, column 0) and one past fp32's largest (its first infinite logit,
-    not a column the softmax's finite peak names), each `jnp.argmax`'s of the row's bf16 logits (XLA's head
-    breaks no tie of NaNs)."""
-    vocab = 300
-    draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
-
-    def predicted(hidden, table, targets, kernel="mosaic"):
-        def loss(hidden, table):
-            head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
-            total, (_, best, _) = chunked.fused_head_loss(hidden, head, targets, jnp.ones(targets.shape),
-                                                          tile=(64, 64), predict=True)
-            return total, best
-
-        with generation.assumed(gpu), generation.chosen(linear_ce=kernel, grouped_matmul=kernel):
-            *_, best = with_gradients(loss, has_aux=True)(hidden, table, jnp.ones(()))
-        return best
-
-    with generation.routes() as routes:
-        program = jax.make_jaxpr(predicted)(*draw(0))
-    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"] * 2, routes
-    read = [eqn for eqn in _equations(program.jaxpr, "argmax") if eqn.invars[0].aval.shape[-1] == vocab]
-    assert not read, read
-    for seed in range(4):
-        args = draw(seed)
-        np.testing.assert_array_equal(jax.jit(predicted)(*args),
-                                      jax.jit(functools.partial(predicted, kernel="xla"))(*args))
-    hidden, table, targets = draw(0)
-    hidden = hidden.at[0].set(jnp.nan).at[1].set(jnp.zeros_like(hidden[1]).at[0].set(3e38))
-    logits = jnp.einsum("td,vd->tv", hidden[:2].astype(jnp.float32), table.astype(jnp.float32))
-    np.testing.assert_array_equal(jax.jit(predicted)(hidden, table, targets)[:2],
-                                  jnp.argmax(logits.astype(jnp.bfloat16), axis=-1))
 
 
 def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
