@@ -90,7 +90,7 @@ def joined_on(parts: Mapping[Region, jax.Array | np.ndarray], region: Region, dt
     none holds it: each part's meeting slice moved to `device` and set in place there, none read home
     (`joined`'s host copy, row 19920: a serving shard wider than the training FSDP shards round-tripped the
     weights through host memory)."""
-    made = jax.device_put(jnp.zeros([end - begin for begin, end in region], dtype), device)
+    made = jnp.zeros([end - begin for begin, end in region], dtype, device=device)
     for held, values in parts.items():
         meet = shared(held, region)
         if size(meet):

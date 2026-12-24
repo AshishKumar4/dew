@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19912, 19915, 19926, 19927, 19928]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19786, 19787, 19788, 19790, 19792, 19914]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19786, 19787, 19788, 19790, 19792, 19914, 19956, 19967]
 - P0 findings. [16706]
 - The full November-December audit's findings, each fixed at its cause. [19715, 19716, 19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
 - Cached and block visibility on the template's spans. [245]
@@ -70,8 +70,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
+- Serving and RL measured where users run them. [5315, 5568, 19955]
 - P0 findings. [16709]
-- Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -93,10 +93,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
+- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406, 19381, 19469]
 - P0 findings. [16588]
+- Final post18 native wheels and Python correction. [19945]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]

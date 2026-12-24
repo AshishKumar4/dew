@@ -170,7 +170,7 @@ def _admitted_plan(
     launch = merge_launch_for(query, value, spans, hooks, cfg, slices,
                               staged=run_ba.arguments["query"].dtype, scale=scale, target=target,
                               finished=finished, spec=spec)
-    if launch.native and merged.priced_launch(launch, target, calibrated=False) is None:
+    if launch.native and merged.priced_launch(launch, target) is None:
         return None
     kind: Literal["merged_finished", "merged_state"] = (
         "merged_finished" if finished is not None else "merged_state")
@@ -326,7 +326,6 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
     `alone`. Returns `None` only when walk pricing is unavailable for `target`, and `_EXHAUSTED_MERGE` when
     every candidate walk had its native merge refused (row 19119)."""
     merge_cache: dict[tuple, float | None] = {}
-    merge_calibrated = cost.calibration_active(target, "attention")
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float | None:
         launch = merge_launch_for(query, value, spans, hooks, tile, slices, staged=staged, scale=scale,
@@ -335,7 +334,7 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             return 0.0
         key_m = (launch.padded.shape, launch.stacked.shape)
         if key_m not in merge_cache:
-            merge_cache[key_m] = merged.priced_launch(launch, target, calibrated=merge_calibrated)
+            merge_cache[key_m] = merged.priced_launch(launch, target)
         return merge_cache[key_m]
 
     # The single tile priced, where the plan may take it (`alone`), as its one-slice launch runs
