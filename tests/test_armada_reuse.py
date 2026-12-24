@@ -119,10 +119,14 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     ci.task("3.12", [cpu_file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
     assert same["exitCode"] == 0 and same["cached"] and "arithmetic" not in same
-    # Real ci.py task and ci.py pytest (running.targeted) both load shipped tools/armada/eligibility.py
-    # and emit identical post-deselection cpu_eligible/device_only/skipped evidence (rows 18996, 19034).
+
+
+def test_a_task_its_cached_row_and_a_targeted_run_name_the_same_tests_a_cpu_can_run(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A task's row, the same row reused, and ci.py's targeted run each name the tests a CPU can run, those
+    that need another device and those skipped, alike (tools/armada/eligibility.py)."""
     mix_file = "tests/test_skip_elig.py"
-    written(tmp_path, {
+    out, _ = cached_cgroup_checkout(ci, tmp_path, monkeypatch, cache_worker, {
         "test_skip_elig.py": (
             "import pytest\n"
             "def test_ok(): pass\n"
@@ -164,7 +168,7 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert tpu_elig["cpu_eligible"] == [] and tpu_elig["device_only"] == [f"{mix_file}::test_skip_tpu"]
     assert tpu_elig["skipped_nodes"] == [f"{mix_file}::test_skip_tpu"]
     elig_path.unlink()
-    # A targeted run takes an installed plugin's option too, as a drawn test's replay does (row 19547).
+    # A targeted run takes an installed plugin's option too, as a drawn test's replay does.
     assert ci.running.targeted(
         "3.12", ["--junitprefix=custom", "--hypothesis-seed=0", f"{mix_file}::test_param"],
         tmp_path / "targeted-param.xml",
@@ -173,7 +177,6 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert param_elig["cpu_eligible"] == [f"{mix_file}::test_param[1]", f"{mix_file}::test_param[8]"]
     assert param_elig["device_only"] == []
     assert param_elig["skipped_nodes"] == [f"{mix_file}::test_param[8]"]
-    monkeypatch.delenv("DEW_SKIP_ELIGIBILITY")
 
 
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,
