@@ -40,7 +40,7 @@ from jax.sharding import (
 )
 
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
-from dew._devices import deviceless, run_flag, xla_flag
+from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
@@ -302,6 +302,11 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     ]
     stated_opts = compiling.option_key(lowered, options)
     compiler_opts = [("option_key", stated_opts)] if stated_opts else []
+    # JAX lowers a program for Rime's PJRT plugin as for XLA's CUDA backend, and both number their devices
+    # from 0, so the compiler is the executable's: XLA's, as every fingerprint before Rime's, states none.
+    devices = compiling.devices_of(lowered)
+    if devices is not None and next(iter(devices)).platform in RIME_PLATFORMS:
+        compiler_opts.append(("compiler", "rime"))
     const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
     return _rime.derive_program_binding_key(
         text_digest(lowered),
@@ -1944,10 +1949,11 @@ def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
     """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
     and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import compiling
 
     return (
-        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
+        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, generation.LOWERED_FOR,
         _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
                         lambda raw: None if raw is None else bool(raw)),
         *refusals.price_settings(), *compiling.price_settings(),

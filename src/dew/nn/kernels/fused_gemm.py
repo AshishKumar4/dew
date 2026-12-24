@@ -61,9 +61,10 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
+from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates import bodies, emission, swizzling
-from dew.nn.kernels.templates.gemm import gather_rows, locality, quantized, rows_permuted
+from dew.nn.kernels.templates.gemm import locality, quantized
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,
@@ -904,13 +905,14 @@ def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
 
 
 EPILOGUE: Op[Tiling] = Op(Choice.GEMM_EPILOGUE, (
-    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),)),
+    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),), rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The epilogue's selector: the consumers in the kernel's epilogue where the analysis takes them tile by
-tile (`_axes`), else after the product in XLA."""
+tile (`_axes`), else after the product in XLA. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`),
+the one whose hooks a stage runs in, wherever Rime's plugin or XLA compiles the program."""
 
 PROLOGUE: Op[Tiling] = Op(Choice.GEMM_PROLOGUE, (
-    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),)),
+    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),), rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The prologue's selector: the producer's element stage in the kernel's prologue where the analysis
 takes it tile by tile (`_split`), else before the product in XLA."""

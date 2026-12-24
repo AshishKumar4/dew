@@ -9,7 +9,6 @@ each device's free bytes (`dew.training.memory`), and the search bounds how many
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -42,7 +41,6 @@ from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
-from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping
@@ -50,6 +48,8 @@ from dew.training.ahead import handed, stepping_whole
 from dew.training.candidate import (
     Candidate,
     ExecutableKey,
+    Held,
+    ProbeCosts,
     ProgramRole,
     compiled_key,
     is_simulated_pool,
@@ -244,31 +244,6 @@ def gib(value: int | None) -> str:
     return "unknown" if value is None else f"{value / 2**30:.2f} GiB"
 
 
-class _ProbeCosts(Costs):
-    """A candidate's backend work, including the certifications carried out on compile threads."""
-
-    def __init__(self):
-        super().__init__()
-        self.roles: dict[str, Costs] = collections.defaultdict(Costs)
-
-    @contextlib.contextmanager
-    def measuring(self):
-        with owning() as self.owner, self:
-            yield
-
-    def backend_call(self, seconds: float, metadata: Mapping[str, str | int], cache: str | None) -> None:
-        super().backend_call(seconds, metadata, cache)
-        called = called_name(str(metadata.get("fun_name")))
-        role = ("certification" if refusals.is_certification(called) else
-                {"step": "step", "committing": "commit"}.get(called, "other"))
-        self.roles[role].heard("compiled", seconds, metadata, cache)
-
-    def backend(self) -> dict[str, JSON]:
-        return {name: {"built": row.built, "hits": row.hits, "misses": row.misses,
-                       "seconds": row.elapsed["compiled"], "load_seconds": row.elapsed.get("loaded", 0.)}
-                for name, row in self.roles.items()}
-
-
 @dataclasses.dataclass(frozen=True)
 class Probe:
     """One measured candidate, including allocator headroom, compilation work and the next split forecast."""
@@ -281,6 +256,8 @@ class Probe:
     argument: int | None
     ahead: bool = False
     """Reused from an earlier search or supplied ahead of time."""
+    whole: bool = False
+    """Whether each of its programs was built in this process (`ProbeCosts.whole`), certifications aside."""
     compile_seconds: float = 0.0
     """Time spent compiling or loading this program, apart from its shape trace and lowering."""
     spent: Mapping[str, float] = dataclasses.field(default_factory=dict)
@@ -444,7 +421,8 @@ class Priced(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class Planned:
     """A plan `FitSearch` found: `split`, `candidate`, `executable`, `options`, `rung`, `at`, optional
-    AutoPGLE `profiled`, and companion executables (`sampled`, `commit`, `prepare`)."""
+    AutoPGLE `profiled`, companion executables (`sampled`, `commit`, `prepare`), and whether this process
+    built them all (`Probe.whole`)."""
     split: int
     candidate: Candidate
     executable: jax.stages.Compiled
@@ -455,6 +433,7 @@ class Planned:
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
+    whole: bool = False
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -571,7 +550,7 @@ class Planned:
         return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit, prepare=prepare)
 
 
-HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
+HeldExecutables = CodeBounded[ExecutableKey, Held]
 """Device-code budget shared by a run's searches and refits. Eviction also drops the lowering that
 keeps a compiled executable alive. An admitted plan retains the program it is running."""
 
@@ -870,8 +849,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
-    initial: tuple[_ProbeCosts, Recorded] | None = None
+    initial: tuple[ProbeCosts, Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
+    costs: ProbeCosts = dataclasses.field(default_factory=ProbeCosts)
+    """The backend work of the candidate it measures (`measured`)."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
@@ -1078,9 +1059,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         looked = self.compiled_key(candidate.lowered, options)
         # Taken where every process holds it alone: each holds its own by its own code's bytes, and one
         # compiling while a peer takes its own would wait on XLA's compile as the peer steps on.
-        kept = self.executables.get(looked)
-        kept = kept if all(self.gather(kept is not None)) else None
+        kept = self._taken(looked)
         if ahead is not None:
+            self.costs.whole = False
             executable, self.ahead = admitted_or_missed(lambda: ahead.taken(candidate.lowered, options),
                                                         self.refusals), None
         elif kept is not None:
@@ -1089,8 +1070,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # Start the sampled compile alongside the first step. After a miss, admit the step first.
             missed = any(not probe.fits for probe in self.probes)
             early = None if candidate.sampled is None or missed else candidate.sampled()
-            firsts = compiling.attempts([(candidate.lowered, options)]
-                                     + ([] if early is None else [(early, options)]))
+            programs = [(candidate.lowered, options)] + ([] if early is None else [(early, options)])
+            with self.costs.compiling(len(programs)):
+                firsts = compiling.attempts(programs)
             relower, first = Relowered(lambda: self.relowering(split)), candidate
             # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
             executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
@@ -1164,6 +1146,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                     admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
+    def _taken(self, key: ExecutableKey | None) -> jax.stages.Compiled | None:
+        """The executable the run's searches hold at `key`, where every process holds its own; None where a
+        process asks for none."""
+        held = None if key is None else self.executables.get(key)
+        if not all(self.gather(held is not None)) or held is None:
+            return None
+        self.costs.whole &= held.whole
+        return held.executable
+
     def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled | None, *,
                 fit: bool, cached: bool) -> None:
         """Only a provisional search can reuse a miss when the state is placed."""
@@ -1171,7 +1162,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # A peer's miss can force a fresh compile despite a local entry.
             self.executables.pop(key, None)
         elif not cached and executable is not None and not limit_exited(executable):
-            self.executables.hold(key, executable, code_bytes(executable))
+            self.executables.hold(key, Held(executable, self.costs.whole), code_bytes(executable))
             self.holding.add(key)
 
     def _companion(self, split: int, candidate: Candidate, lowered: jax.stages.Lowered,
@@ -1181,8 +1172,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Load or compile a companion program and admit it under the same policy as the step."""
         role = "sampled" if sampled else (kind or "commit")
         key = self.compiled_key(lowered, options)
-        kept = None if first is not None else self.executables.get(key)
-        kept = kept if all(self.gather(kept is not None)) else None
+        kept = self._taken(key if first is None else None)
 
         def again():
             nonlocal lowered, key
@@ -1195,8 +1185,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             key = self.compiled_key(lowered, options)
             return lowered
 
-        compiled = kept if kept is not None else compiled_if_it_fits(
-            lowered, options, self.refusals, relower=again, first=first)
+        with self.costs.compiling(int(kept is None and first is None)):
+            compiled = kept if kept is not None else compiled_if_it_fits(
+                lowered, options, self.refusals, relower=again, first=first)
         admission = self.fitting(compiled, candidate, options, role=role)
         self._retain(key, compiled, fit=admission[0], cached=kept is not None)
         return (None if compiled is None else Companion(lowered, compiled)), admission
@@ -1222,8 +1213,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if any(self.gather(room is not None and room < 0)):
                     _log.info("split %d cannot hold even the queued inputs", split)
                     return False
-        ledger, recorded = self.initial or (_ProbeCosts(), Recorded())
-        self.initial = None
+        ledger, recorded = self.initial or (ProbeCosts(), Recorded())
+        self.initial, self.costs = None, ledger
         with recording(recorded), ledger.measuring():
             if key not in self.lowered:
                 with handed(self.ahead):
@@ -1238,7 +1229,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
             "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}
-        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed)
+        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed,
+                                    whole=ledger.whole)
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
         self.probes.append(probe)
@@ -1379,7 +1371,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if self.mesh.devices.flat[0].platform != "gpu":
             return None
         split = candidates[0]
-        ledger = _ProbeCosts()
+        ledger = ProbeCosts()
         with recording(Recorded()) as algebra, ledger.measuring():
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
@@ -1602,7 +1594,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if key in self.lowered and self.lowered[key].program is None:
             return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
         if key not in self.lowered:  # Its lowering's work its compile's probe's (`initial`).
-            measured = _ProbeCosts(), Recorded()
+            measured = ProbeCosts(), Recorded()
             with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
                 lowered = self.lowering(split)
                 if lowered.commit is not None:  # Its commit lowered once, priced and compiled alike.
@@ -2476,5 +2468,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         at = self.rung_now()
         fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
+        whole = [probe.whole for probe in self.probes
+                 if probe.fits and probe.split == split and probe.rung_key == self.rung()]
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit, prepare=prepare)
+                       commit=commit, prepare=prepare, whole=bool(whole) and all(whole))

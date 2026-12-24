@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -273,12 +274,28 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
     _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path)
 
 
+def _beside(peer: Callable[[dict], dict]) -> Callable:
+    """`agreed_values`, its round on one step compiled ahead (`StepCompiler._agreed_pretrace_ready`) heard
+    beside a process that votes `peer` of this one's vote."""
+    from dew._coordination import agreed_values
+
+    def heard(phase, operation, said):
+        if phase != "the step compiled ahead":
+            return agreed_values(phase, operation, said)
+        local = operation()
+        vote = said(local)
+        return local, [vote, peer(vote)]
+
+    return heard
+
+
 def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     """Row 18761: verify compile-only `portable=True` to live `StepCompiler._try_pretrace_ahead`
     (`handed(ahead)`, `portable=False`) pre-trace key identity, XLA-flag mismatch refusal, and live
     zero-trace AOT cache hit."""
-    from dew.nn.kernels.generation import assumed, gpu_target
-    from dew.training import compiler as compiler_mod
+    from dew.nn.kernels.generation import assumed, device_target, gpu_target
+    from dew.nn.kernels.templates import compiling
+    from dew.training import compiler as compiler_mod, kept_steps
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import trainer_scope
 
@@ -298,24 +315,43 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     def forbid_gpu_trace(*args, **kwargs):
         raise AssertionError("a step the artifact admits before its trace is traced")
 
-    live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
-    with (trainer_scope(live_trainer.numerics), assumed(ahead.target, portable=False),
-          pytest.MonkeyPatch.context() as mp):
-        mp.setattr(Executable, "loaded", stop_at_load)
-        mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
-        live_start = live_trainer._started()
-        live_batch = step_batch(live_trainer, batch)
-        with pytest.raises(_ReachedLoad):
-            live_trainer._compiled_plan(live_start.abstract, live_batch, None, frontier=False,
-                                        placed=live_start.placed_variables)
+    def planned(trainer):
+        start = trainer._started()
+        return trainer._compiled_plan(start.abstract, step_batch(trainer, batch), None, frontier=False,
+                                      placed=start.placed_variables)
+
+    def reaches_its_load(held) -> None:
+        live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=held)
+        with trainer_scope(live_trainer.numerics), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Executable, "loaded", stop_at_load)
+            mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
+            with pytest.raises(_ReachedLoad):
+                planned(live_trainer)
+
+    with assumed(ahead.target, portable=False):
+        reaches_its_load(ahead)
+    # So does a run started again that finds the step its last process kept (`kept_steps`): a run on its own
+    # GPUs, which assumes none, whose other programs have added XLA's picks to its cache since (row 19952).
+    own, picks = fine_tune(mesh, dtype="bfloat16"), tmp_path / "picks"
+    picks.mkdir()
+    with trainer_scope(own.numerics), own._compiler.recording_pretrace():
+        plan = planned(own)
+    recorded, links = own._compiler._last_pretrace, own._compiler.links(mesh)
+    assert recorded is not None
+    with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} "
+                               f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
+        kept = kept_steps.packaged(
+            plan.executable, {role: program for role, program in plan.inventory() if role != "step"},
+            key=recorded.key(target=device_target(mesh.devices.flat[0]), mesh=mesh, links=links,
+                             split=plan.split, own=True),
+            plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
+        (picks / "validation").write_bytes(b"a later program's pick")
+        reaches_its_load(kept)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
-    plain_fit = fine_tune(cpu_mesh, dtype="float32")
-    plain_fit.fit(batch, steps=1, log_every=1)
-    assert plain_fit._compiler._last_pretrace is None
-
     fit_base = fine_tune(cpu_mesh, dtype="float32")
     with fit_base._compiler.recording_pretrace():
         fit_base.fit(batch, steps=1, log_every=1)
@@ -398,8 +434,8 @@ def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
 def _check_pretrace_fit_and_migration(
     cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path,
 ) -> None:
-    """Rows 18790, 18791, 18795: verify base-produced `AheadOfTime` migration (lacking `pretrace_key`/
-    `copies`), multi-process eligibility agreement before deserialization, and zero loss/candidate traces
+    """Rows 18790, 18791, 18795: verify base-produced `AheadOfTime` migration (lacking every field added
+    since), multi-process eligibility agreement before deserialization, and zero loss/candidate traces
     through public `Trainer.fit`."""
     import copy
     import pickle
@@ -407,14 +443,15 @@ def _check_pretrace_fit_and_migration(
     from dew.training import compiler as compiler_mod
     from dew.training.ahead import AheadOfTime, Executable, step_batch
 
-    # Row 18795: base-produced AheadOfTime file (without `pretrace_key`/`copies`) migrates cleanly.
+    # Row 18795: a file saved before these fields were added migrates cleanly.
     legacy = copy.copy(fit_ahead)
-    object.__delattr__(legacy, "pretrace_key")
-    object.__delattr__(legacy, "copies")
+    for added in ("pretrace_key", "copies", "commit", "own"):
+        object.__delattr__(legacy, added)
     legacy_path = tmp_path / "legacy.dew-aot"
     legacy_path.write_bytes(pickle.dumps(legacy))
     migrated = AheadOfTime.load(legacy_path)
     assert migrated.pretrace_key is None and migrated.copies == ()
+    assert migrated.commit is None and migrated.own is False
     assert migrated.generation == fit_ahead.generation
     broken = copy.copy(fit_ahead)
     object.__delattr__(broken, "plan")
@@ -445,8 +482,11 @@ def _check_pretrace_fit_and_migration(
         load_attempts += 1
         raise AssertionError("Executable.loaded must not run after peer pretrace disagreement")
 
+    real_agreed_values = compiler_mod.agreed_values
+
     def peer_local_miss(phase, operation, said):
-        assert phase == "pre-trace key"
+        if phase != "pre-trace key":  # The round before it agrees on one artifact, which both hold.
+            return real_agreed_values(phase, operation, said)
         local = operation()
         return local, [said(local), None]
 
@@ -467,7 +507,8 @@ def _check_pretrace_fit_and_migration(
     split_diverged = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
 
     def peer_different_split(phase, operation, said):
-        assert phase == "pre-trace key"
+        if phase != "pre-trace key":
+            return real_agreed_values(phase, operation, said)
         local = operation()
         spoken = said(local)
         assert isinstance(spoken, dict) and isinstance(spoken.get("id"), dict)
@@ -485,13 +526,12 @@ def _check_pretrace_fit_and_migration(
     legacy_rank = fine_tune(cpu_mesh, dtype="float32", ahead=migrated)
     legacy_votes: list[object] = []
 
-    def spy_legacy_vote(value):
-        legacy_votes.append(value)
-        peer = {**value, "ready": True} if isinstance(value, dict) else True
-        return [value, peer]
+    def refreshed_peer(vote):
+        legacy_votes.append(vote)
+        return {**vote, "ready": True}
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", spy_legacy_vote)
+        mp.setattr(compiler_mod, "agreed_values", _beside(refreshed_peer))
         mp.setattr(Executable, "loaded", forbid_load)
         assert _fit_pretrace(legacy_rank) is None
     assert len(legacy_votes) == 1 and isinstance(legacy_votes[0], dict)
@@ -740,7 +780,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     def spy_lp(self, *, devices, has_sampled, has_prepare=False, load_exe=None):
         nonlocal load_pretraced_calls
         load_pretraced_calls += 1
-        return planned.executable, None, planned.prepare.executable
+        return {"step": planned.executable, "prepare": planned.prepare.executable}
 
     runner = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
                      advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
@@ -904,8 +944,8 @@ def _check_prepare_code_pretrace_and_streaming(
     adm_tr._handed_ahead()
     assert adm_tr._compiler.ahead is ahead_split
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", lambda vote: [
-            vote, {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}])
+        mp.setattr(compiler_mod, "agreed_values", _beside(
+            lambda vote: {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}))
         assert adm_tr._compiler.pretrace_admit(adm_tr._stepping(), abs_st, toks, st.variables) is None
         assert adm_tr._compiler.ahead is None
 
@@ -980,13 +1020,14 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         events.append(("links", self.ahead is None))
         return real_links(self, mesh_arg)
 
-    def peer_missing_ahead(value):
+    def peer_missing_ahead(vote):
+        del vote
         events.append(("vote", order_trainer._compiler.ahead is None))
-        return [value, {"id": None, "ready": False}]
+        return {"id": None, "ready": False}
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod.StepCompiler, "links", spy_links)
-        mp.setattr(compiler_mod, "from_every_process", peer_missing_ahead)
+        mp.setattr(compiler_mod, "agreed_values", _beside(peer_missing_ahead))
         order_trainer.compile(order_state, batch)
     assert events and events[0][0] == "vote", events
     links_events = [cleared for kind, cleared in events if kind == "links"]
@@ -1002,7 +1043,7 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         agreed_phases.append(phase)
         return real_agreed_values(phase, operation, said)
 
-    def failing_autotune(_devices):
+    def failing_autotune(_devices, *, picks):
         raise FileNotFoundError("transient autotune cache entry vanished")
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1011,7 +1052,7 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         with pytest.raises(FileNotFoundError):
             err_trainer._compiler.pretrace_admit(
                 err_trainer._stepping(), err_state, batch, err_state.variables)
-    assert agreed_phases == ["pre-trace key"], agreed_phases
+    assert agreed_phases[-1] == "pre-trace key", agreed_phases
     _check_pretrace_resource_refusal_and_restore(cpu_mesh, batch, fit_ahead, fit_exe, artifact_link)
 
 
@@ -1446,6 +1487,39 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
         compile_ahead(empty_tr, batch, resume="require")
     ckpt.close()
     empty_ckpt.close()
+
+
+@pytest.mark.parametrize("platform, code, told", [
+    ("tpu", "RESOURCE_EXHAUSTED", True), ("rime_cuda", "RESOURCE_EXHAUSTED", True),
+    ("tpu", "INVALID_ARGUMENT", False), ("gpu", "RESOURCE_EXHAUSTED", False)])
+def test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is(
+        monkeypatch, platform, code, told):
+    """A program an earlier process kept, loaded onto devices whose runtime refuses it, no cause stated: on a
+    TPU, or a GPU Rime's plugin runs, for the device's memory, which a server and a scoring warm-up take as
+    the room it has (`compiling.OutOfDeviceMemory`), as of a program compiled there. Another failure of
+    theirs, or a GPU's of XLA's, which states a refusal for memory as one, is raised as it is."""
+    from types import SimpleNamespace
+
+    from jax.experimental import serialize_executable
+
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.training.ahead import Executable
+
+    kept = Executable.of(jax.jit(jnp.sin).lower(1.0).compile())
+
+    class Refused(jax.errors.JaxRuntimeError):
+        """The runtime's refusal, as it states it."""
+
+        error_code_string = code
+        payloads = property(lambda self: {})
+
+    def refusing(*args, **options):
+        raise Refused("no memory for its workspace")
+
+    monkeypatch.setattr(serialize_executable, "deserialize_and_load", refusing)
+    with pytest.raises(OutOfDeviceMemory if told else Refused) as refused:
+        kept.loaded([SimpleNamespace(platform=platform, client=None)])
+    assert refused.value.error_code_string == code
 
 
 def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(

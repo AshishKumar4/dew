@@ -1465,10 +1465,11 @@ class Server:
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
                                      for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
-                         "refuses": self.programs.refuses(),
+                         # Before what is refused: with none behind, that holds what the last one was.
+                         "calls_behind": self.programs.compiles_behind, "refuses": self.programs.refuses(),
                          "took": 0.0 if (last := self.programs.padding.last) is None else last[1],
-                         "calls_behind": self.programs.compiles_behind, "moves": moves,
-                         "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
+                         "moves": moves, "rows": self._highest(), "packed": self._fullest(),
+                         "reach": max(reach, default=0)}
 
     def _highest(self) -> int:
         """How many slots of its group the highest of this process's rows takes, which a step runs

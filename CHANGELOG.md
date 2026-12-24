@@ -9,6 +9,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - A run or release saved pinning the grouped matmul's `cutlass` kernel, or the retired `syrk` choice, loads
   as unpinned, its products taking Rime's GEMMs. Such records failed to load.
+- Dew's grouped and dense products run on Rime's GEMMs; the Mosaic GPU and routed-vector launches are gone. A
+  saved run or release pinning `Kernels(grouped_matmul="mosaic")` or `"vector"`, or `"mosaic"` for
+  `blockwise_fp8`, `mxfp8` or `nvfp4_block`, loads as no pin, and its calls select as an unpinned run's; a
+  live `Kernels` naming one is refused. The blockwise FP8, MXFP8 and NVFP4 recipes' products run Rime's
+  step-scaled and block-scaled launches (`"rime"`).
+- NVFP4 weights are stored with each word's eight codes in OCP's natural order, as Rime reads them in place.
+  An `NvFp4` bank saved by an earlier Dew holds them in the staged order it decoded and must be packed again
+  from its source weights (`dew.quantization`).
+- An NVFP4 or ternary bank decodes in one pass, its codes made where the depths' order lays them; a ternary
+  bank's codes were turned twice and an E2M1 code's value read from a table, each written whole between
+  launches.
 - Routed experts split over a tensor axis run the grouped matmul kernels on every device, each over its share
   of the hidden features. They fell to XLA's ragged product, which multiplies a layer's experts one at a time.
 - NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128
@@ -21,6 +32,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   cursor and page table. Each layer did, a launch or more apiece.
 - A multimodal model or DiffusionGemma under LoRA adapters that differ from layer to layer generates and serves
   over stacked layers. Its layers were stacked as if one adapter covered them all.
+- A server opened under `dew.kernels.use(layer_scan="scanned")` over a task that loaded or drew without it reads
+  a stacked copy of its weights. Each of its steps stacked them again. A run whose record pins the scan loads
+  stacked, in one copy.
+- Under `dew.kernels.use(layer_scan="scanned")`, a server that drafts through several prediction depths compiles
+  one copy of a depth's block for each loop over them. With four depths and blocks of eight, a step held eleven
+  copies, as it still does by default.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
   place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
   into a cache of 4096 asked for 48 GiB to index the bias.
@@ -45,6 +62,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
 - The `cuda12` and `cuda13` extras no longer install `dew-cutlass`: no kernel of Dew's runs from it.
+- What a server or a training run keeps for its next start is replaced in place, so a full compilation cache or a failed write no
+  longer loses both the old program and the new one. This needs the `replace` of Dew's jax 0.12.2.post41.
+  Machines pinned to an older one (Linux on Arm, a GH200 among them; macOS and Windows) keep nothing for a
+  restart, say so once, and trace a restarted process's programs again.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
@@ -133,6 +154,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
   steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
   three.
+- A training run you resume, or start again in the same checkpoint directory, takes the step its last process
+  compiled, and neither traces nor compiles it: the compilation cache keeps that step for the same run, Dew,
+  packages, devices and settings. A run without checkpoints, a step whose run states no key, and one that runs
+  on the host or under a profile are traced as before.
 - A restarted server, scorer or generation task traces and rewrites no program it ran before, nor the draw a
   checkpoint's load is checked against: the compilation cache keeps each as JAX exports it, beside its
   executable, for the same Dew, packages, device and settings. Programs that hold your own code are traced by

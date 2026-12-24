@@ -1801,17 +1801,33 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
     `dV_new` under the delta rule alone, as Rime's kernel does (their earlier decompositions passed the
     output's cotangent as `dV_new`, left the carry undecayed and `dG` zero)."""
     rng = np.random.default_rng(19610)
-    bh, chunk, nchunks, dk, dv = 2, 4, 3, 5, 6
+    batch, hk, hv, chunk, nchunks, dk, dv = 1, 1, 2, 4, 3, 5, 6
     seq = chunk * nchunks
+    bh = batch * hv
     with jax.enable_x64(new_val=True):
         def normal(*shape):
             return jnp.asarray(rng.standard_normal(shape) / 2, jnp.float64)
 
-        q, k, w, u, dout = (normal(bh, seq, width) for width in (dk, dk, dk, dv, dv))
-        steps = -rng.uniform(0.05, 0.5, (bh, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ())))
-        g = jnp.asarray(np.cumsum(steps, axis=2).reshape(bh, seq, *steps.shape[3:]))
-        forward = functools.partial(_chunked_wy_forward, chunk=chunk, decay=decay, delta_rule=delta_rule)
-        _, v_new, exits = forward(q, k, u, w, g)
+        q, k = (normal(batch, seq, hk, dk) for _ in range(2))
+        w, u, dout = (normal(batch, seq, hv, width) for width in (dk, dv, dv))
+        g_shape = (batch, hv, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ()))
+        steps = -rng.uniform(0.05, 0.5, g_shape)
+        g_bh = jnp.asarray(np.cumsum(steps, axis=3).reshape(bh, seq, *steps.shape[4:]))
+        g = jnp.swapaxes(g_bh.reshape(batch, hv, seq, *steps.shape[4:]), 1, 2)
+
+        def forward(q_in, k_in, u_in, w_in, g_in):
+            q_rep = jnp.repeat(q_in, hv // hk, axis=2)
+            k_rep = jnp.repeat(k_in, hv // hk, axis=2)
+            args = (jnp.swapaxes(x, 1, 2).reshape(bh, seq, *x.shape[3:])
+                    for x in (q_rep, k_rep, u_in, w_in, g_in))
+            out, v_new, exits = _chunked_wy_forward(*args, chunk=chunk, decay=decay, delta_rule=delta_rule)
+            out_bthd = jnp.swapaxes(out.reshape(batch, hv, seq, dv), 1, 2)
+            v_bthd = jnp.swapaxes(v_new.reshape(batch, hv, seq, dv), 1, 2)
+            exits_bh = exits.reshape(batch, hv, nchunks, dk, dv)
+            entries = jnp.concatenate([jnp.zeros_like(exits_bh[:, :, :1]), exits_bh[:, :, :-1]], axis=2)
+            return out_bthd, v_bthd, entries
+
+        _, v_new, entries = forward(q, k, u, w, g)
         wanted = jax.grad(lambda *args: jnp.sum(dout * forward(*args)[0]), argnums=(0, 1, 2, 3, 4))(
             q, k, u, w, g)
         decayed = (g,) if decay != "none" else ()
@@ -1819,9 +1835,11 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, *weighed, *decayed, decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
         found = composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed, decay=decay,
+            q, k, v_new, dout, entries, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed, decay=decay,
             delta_rule=delta_rule, requested_chunk_size=chunk)
-    pairs = [(dv_new, wanted[2], "dV_new"), (found[0], wanted[0], "dQ"), (found[1], wanted[1], "dK"),
+        dq_hk = found[0].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
+        dk_hk = found[1].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
+    pairs = [(dv_new, wanted[2], "dV_new"), (dq_hk, wanted[0], "dQ"), (dk_hk, wanted[1], "dK"),
              *([(found[2], wanted[3], "dW")] if delta_rule else []),
              *([(found[-1], wanted[4], "dG")] if decay != "none" else [])]
     for got, want, label in pairs:
@@ -1865,21 +1883,22 @@ def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay
 
     from dew.nn.kernels.templates import assembled
 
-    bh, seq, chunk, width = 2, 128, 64, 64
-    vectors = [jax.ShapeDtypeStruct((bh, seq, width), jnp.bfloat16) for _ in range(5)]
-    decays = ([] if decay == "none" else
-              [jax.ShapeDtypeStruct((bh, seq, *((width,) if decay == "per_key_dim" else ())), jnp.float32)])
-    exits = jax.ShapeDtypeStruct((bh, seq // chunk, width, width), jnp.float32)
+    batch, hk, hv, seq, chunk, width = 1, 1, 2, 128, 64, 64
+    q_k = [jax.ShapeDtypeStruct((batch, seq, hk, width), jnp.bfloat16) for _ in range(2)]
+    v_vecs = [jax.ShapeDtypeStruct((batch, seq, hv, width), jnp.bfloat16) for _ in range(3)]
+    decay_shape = (batch, seq, hv, *((width,) if decay == "per_key_dim" else ()))
+    decays = [] if decay == "none" else [jax.ShapeDtypeStruct(decay_shape, jnp.float32)]
+    entries = jax.ShapeDtypeStruct((batch, hv, seq // chunk, width, width), jnp.float32)
 
-    def backward(q, k, dout, w, v_new, exits, *decayed):
+    def backward(q, k, dout, w, v_new, entries, *decayed):
         dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, *((w,) if delta_rule else ()), *decayed, decay=decay, delta_rule=delta_rule,
             requested_chunk_size=chunk)
         return composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed,
+            q, k, v_new, dout, entries, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed,
             decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
 
-    lowered = lowered_for(backward, (*vectors, exits, *decays), "sm103")
+    lowered = lowered_for(backward, (*q_k, *v_vecs, entries, *decays), "sm103")
     names = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
     assert sorted(names) == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]

@@ -521,8 +521,8 @@ def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
-    """Row 6719: `projections.dot_general` through the template, each device's rows its own launch,
-    where a launch reading its operands whole refused the unmapped rows."""
+    """Row 6719: `projections.dot_general` through Rime's step-scaled product, each device's rows its own
+    launch, where a launch reading its operands whole refused the unmapped rows."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     numbers = (((2,), (0,)), ((), ()))
@@ -536,7 +536,7 @@ def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
     split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.run_precision(FP8),
-          projection_role("mlp"), generation.chosen(blockwise_fp8="mosaic")):
+          projection_role("mlp"), generation.chosen(blockwise_fp8="rime")):
         jax.jit(stepped).trace(jax.ShapeDtypeStruct((8, 128, 256), jnp.bfloat16, sharding=split),
                                jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
                                ).lower(lowering_platforms=("cuda",))

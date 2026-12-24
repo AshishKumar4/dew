@@ -95,11 +95,10 @@ def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[st
 
 def coverage_items(target: float, timings: dict, scenarios: bool = False) -> list[str]:
     """The coverage pass's armada map items (`coverage_report.items`): the plan's tasks for the oldest Python,
-    but its collections, a check-1 site's judge, which pools its map tasks' draws and has none to pool here,
-    and a dry prepare, which runs no test of its file (`dry_prepared`)."""
+    but its collections and a check-1 site's judge, which pools its map tasks' draws and has none to pool
+    here."""
     entries = [entry for entry in ci.plan(target, timings)
-               if entry["python"] == ci.PYTHONS[0] and entry["split"] != ci.COLLECT and "after" not in entry
-               and not entry["tests"].startswith(ci.prepares.TOKEN)]
+               if entry["python"] == ci.PYTHONS[0] and entry["split"] != ci.COLLECT and "after" not in entry]
     return ci.coverage_report.items(entries, ci.ARTIFACTS, scenarios)
 
 
@@ -150,12 +149,9 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None) -> 
     target is reported). With `base` (main's durations record), only the tests it lacks: a new slow test.
     A check-1 site's map task past the plan's bound on one (`cut_draws`: four
     targets) is reported whatever the record holds (its test is recorded whole): its mark gives a task too
-    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s). A
-    dry prepare's row (`dry_prepared`) times its tests' prepares, not their runs, and reports none."""
+    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s)."""
     found = []
     for row_ in verdict["rows"]:
-        if "name" in row_ and ci.prepared_row(row_["name"]):
-            continue
         drawn = ci.invocation.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
         mapped = drawn is not None and drawn["start"] is not None
         most = target * ci.costs.SITE_TARGETS if mapped else target

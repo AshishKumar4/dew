@@ -80,9 +80,8 @@ recomputes each of its files' keys from the record made on its own class
 and reports the recorded green row
 instead of running a file whose key matches, which ran green on exactly these
 inputs there. A row keeps no key, and is never reused, where its run was red,
-where its task's watch of the files it opened was blind, where it read a file
-its own processes wrote, or where it is a dry prepare's group of a file whose
-collection is not its record's (`record`). The fleet keeps records under `CACHE_PREFIX`
+where its task's watch of the files it opened was blind, or where it read a file
+its own processes wrote (`record`). The fleet keeps records under `CACHE_PREFIX`
 in its shared filesystem. With DEW_TEST_CACHE=off where the plan runs, which its
 entries carry to their tasks (`--cache`), or without a configured result store,
 a task runs every file; with 'cold', it looks rows up as with 'on',
@@ -179,8 +178,6 @@ recycle = _loaded(HERE / "recycle.py")
 natives = _loaded(HERE / "natives.py")
 host, stalls, temp_roots = (_loaded(HERE / f"{name}.py") for name in ("host", "stalls", "temp_roots"))
 partition = _loaded(HERE / "partition.py")
-prepares = _loaded(HERE / "prepares.py")
-VARIANTS = prepares.VARIANTS
 fold = _loaded(HERE / "fold.py")
 narrowing = _loaded(HERE / "narrowing.py")
 command_line = _loaded(HERE / "arguments.py")
@@ -188,10 +185,10 @@ row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_plac
 # How a plan hands a task the rows it kept (run_keys.py's `kept_token`, `kept_tasks`, `kept_of`).
 kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_keys.kept_of
 # The test cache's records (records.py), by the names this file and its tests read them.
-(store, record_key, green_key, main_key, baseline_key, epoch_key, Unread, UNREAD, epoch, begun, standing,
+(store, record_key, green_key, main_key, epoch_key, Unread, UNREAD, epoch, begun, standing,
  recorded, record_of, written, listed, CACHE_PREFIX, RECORD_TRIES, epochs_of, EPOCH_SECONDS, MAINLINE,
  mainline, merge_base, given_mainline, red_key, last_green_key) = (
-    records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
+    records.store, records.record_key, records.green_key, records.main_key,
     records.epoch_key, records.Unread, records.UNREAD, records.epoch, records.begun, records.standing,
     records.recorded, records.record_of, records.written, records.listed, records.CACHE_PREFIX,
     records.RECORD_TRIES, records.epochs_of, records.EPOCH_SECONDS, records.MAINLINE, records.mainline,
@@ -281,13 +278,6 @@ reruns none of them; nor does the durations record (`invocation.DURATIONS`), whi
 groups are cut from, so a group's key covers its own file's entries alone (`cache_key`); nor does a fixture
 or a package's data, which is the input of the files whose runs opened it, however they opened it
 (executed.py's `Opens`)."""
-PREPARE_SIZE = "large"
-"""The container every dry prepare task runs on, a kept one's among them (`prepares.entries`), which
-compiles a kept row its lookup misses (`unrun`): a prepare compiles a GPU group's programs on the CPU,
-which a medium's 10 GiB does not hold (test_gpu_recurrence.py#9/11's peaked at the whole 10 GiB, alone in
-1,431 s, and was killed beside other tasks in train 1269). Its tests' recorded peaks are their CPU runs'
-and size none of it (`session.sized`). Here, in the plan's code, not in the prepare's recipe
-(`prepares.RECIPE`), so placing it keys no prepare's row."""
 WHOLE_GPU = "0.75"
 """The share of a GPU a lane given the whole of it hands its files (`gpu_lane`): what JAX's client
 preallocates where no XLA_PYTHON_CLIENT_MEM_FRACTION is set."""
@@ -372,11 +362,10 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     return parts
 
 
-GPU_LANE = ("tools/armada/ci.py", "tools/armada/prepares.py", "tools/armada/lanes.py",
-            "tools/armada/running.py")
+GPU_LANE = ("tools/armada/ci.py", "tools/armada/lanes.py", "tools/armada/running.py")
 """The modules a GPU lane's file runs under beyond what every file's run shares (`SHARED`), each by its code
 (`code_of`): the environment a file runs in on a GPU (a user's process's, `VARIANTS`; its pool's fraction,
-preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (prepares.py) and the
+preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (`lanes.gpu_prepared`) and the
 process that runs it (`running.tested`), where a CPU task's are the session's (row 15331: the lane's
 environment moved to lanes.py, which its key did not read, and an edit to it reused a green row)."""
 
@@ -446,14 +435,14 @@ packing = _sibling("packing")
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,
  CELL_STOPS, rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries,
- KEPT_UNFOUND, stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
+ KEPT_UNFOUND, stale_row, stale_cost, sited, afforded, collect) = (
     planning.CLASSES, planning.pinned_classes, planning.reusable, planning.stopped_sites,
     planning.green_record, planning.reused_classes, planning.reused, planning.fresh,
     planning.STOPPED, planning.CELL_STOPS, planning.rate, planning.site_rate, planning.site_costs,
     planning.site_classes,
     planning.site_entries, planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND,
     planning.stale_row,
-    planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
+    planning.stale_cost, planning.sited, planning.afforded, planning.collect)
 running = _sibling("running")
 (targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, stopped,
  stages_file, reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
@@ -471,11 +460,10 @@ running = _sibling("running")
     running.untracked, running.restored, running.stopped_at_deadline,
     running.PID_ARTIFACT, running.marked_pid)
 lanes = _sibling("lanes")
-(gpu_tier, marked, test_files, network_files, collected, largest_records, borrowed_records, prepare_shared,
- prepared_row, dry_prepared, lane_units, gpu_prepared, lane_measures, gpu_lane, filed_needs, lane_asked) = (
+(gpu_tier, marked, test_files, network_files, collected, largest_records, borrowed_records, VARIANTS,
+ booked_cpus, lane_units, gpu_prepared, lane_measures, gpu_lane, filed_needs, lane_asked) = (
     lanes.gpu_tier, lanes.marked, lanes.test_files, lanes.network_files, lanes.collected,
-    lanes.largest_records, lanes.borrowed_records, lanes.prepare_shared, lanes.prepared_row,
-    lanes.dry_prepared, lanes.lane_units, lanes.gpu_prepared, lanes.lane_measures, lanes.gpu_lane,
+    lanes.largest_records, lanes.borrowed_records, lanes.VARIANTS, lanes.booked_cpus, lanes.lane_units, lanes.gpu_prepared, lanes.lane_measures, lanes.gpu_lane,
     lanes.filed_needs, lanes.lane_asked)
 verdicts = _sibling("verdicts")
 (verdict_rows, folded_entries, folded, coverage_items, GANG, gangs, pythons, slow, flagged) = (
@@ -492,7 +480,7 @@ def _fixture_infra_verdict(python: str, tests: list[str], split: str, out: Path,
     """Emit typed `fixture_infra` verdict rows for every row of a task whose absent fixture fetch failed
     transiently before pytest started, then exit with the commit's `redExit` via `running.told`."""
     _, group = running.split_site(split)
-    names, kept = run_keys.kept_of([token.removeprefix(prepares.TOKEN) for token in tests])
+    names, kept = run_keys.kept_of(tests)
     targets: list[tuple[str, str]] = list(kept)
     seen = set(targets)
     for name in names:
@@ -545,8 +533,7 @@ def main() -> int:
     if args.operation == "partition":
         nodes = partition.collected(line for listed in args.collected
                                     for line in listed.read_text().splitlines())
-        wrong = partition.compared(nodes, [found for found in json.loads(args.verdict.read_text())["rows"]
-                                           if not prepared_row(found["name"])], PYTHONS[0], SKIPPED)
+        wrong = partition.compared(nodes, json.loads(args.verdict.read_text())["rows"], PYTHONS[0], SKIPPED)
         print(f"{sum(map(len, nodes.values()))} tests of {len(nodes)} files collected: "
               + ("each in one row" if not wrong else f"{len(wrong)} lines of rows that are not their tests"),
               *wrong, sep="\n")
@@ -610,11 +597,7 @@ def main() -> int:
         return 0
     if args.split == COLLECT:
         return collect(args.python, args.tests.split(), args.out, args.deadline)
-    # A dry prepare's task, or its row run again by its file and its group, as the land queue runs one.
     with given_mainline(args.main):
-        if args.tests.startswith(prepares.TOKEN) or prepares.prepared_group(args.split, VARIED):
-            return dry_prepared(args.python, args.tests.split(), args.split, args.out, args.deadline,
-                                args.cache)
         return task(args.python, args.tests.split(), args.split, args.out, args.deadline, args.cache,
                     coverage=args.coverage, census=args.census == "1")
 

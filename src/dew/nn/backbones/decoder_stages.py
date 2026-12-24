@@ -9,13 +9,14 @@ import contextvars
 import dataclasses
 import functools
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 from flax import linen as nn
 
-from dew import _cache
+from dew import _cache, _records
 from dew.mesh import LayoutRefused
+from dew.nn.protocols import StagedStacks
 
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
@@ -36,9 +37,11 @@ from .decoder_stack import (
     stored_by_stage,
     weights_on_host,
 )
-from .layer_names import group_layers, stage_count
+from .layer_names import group_layers, stacks_run, stage_count
 
 if TYPE_CHECKING:
+    from dew.batch import Variables
+
     from .causal_transformer import CausalTransformer
 
 
@@ -52,6 +55,12 @@ TRAINED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("trained", default=False))
 """Whether a trainer traces the program (`trained`): its stacks scan their like layers (`scanned`). The
 outer trace's state, no kernel's price."""
+
+DECODED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("decoded", default=False))
+"""Whether a store is being laid out as a decode reads it (`decoding`), which stacks its like prediction
+depths too (`decoder_predictions.depth_sites`): a training step runs each depth once, over the whole
+sequence."""
 
 
 @contextlib.contextmanager
@@ -102,23 +111,63 @@ def scanned(decoder: CausalTransformer | None = None) -> bool:
     if LOOPED.get() or TRAINED.get():
         return True
     held = {} if decoder is None else decoder.variables.get('params', {})
-    return 'stages' in held and stage_count(held) == 1
+    return stacks_run(held) and stage_count(held) == 1
 
 
-def decoding(model: nn.Module) -> contextlib.AbstractContextManager[None]:
-    """Within the block a store is laid out as a decode of `model` reads it (`layer_names.scanned_store`): a
-    looped decoder's runs of like layers stacked for the scan each pass of its block makes of them
-    (`scanned`), which else stacked them in every step, and any other's layers apart, unless the run names a
-    scan. A scan compiles a run's body once, but XLA hands a loop's slice of a stack where it lies only to a
-    call it has an FFI handler for, and copies it out for a Triton kernel or Rime's: by default a server's
-    step copied every layer's matrices wherever it admitted a prompt or drew more rows than XLA's product
-    takes (`grouped_matmul._decode_dot`, row 19991)."""
+class Stacking(NamedTuple):
+    """The layout a decode's store is laid out in (`decoding`), by which a task holds a copy of its weights
+    (`tasks._Held`): whether its runs of like `layers` lie stacked, and its like prediction `depths`."""
+
+    layers: bool = False
+    depths: bool = False
+
+
+def stacking(model: nn.Module, *, lent: bool = False) -> Stacking:
+    """The layout a decode of `model` reads its store in (`decoding`): a store `lent` on the devices, whose
+    banks lie beside the rows its caller keeps, stacks its layers only where the run names the scan."""
     from dew.nn.kernels import generation
-    from dew.nn.protocols import Looped
+    from dew.nn.protocols import Looped, prediction_depths
 
     named = generation.kernel_named(generation.Choice.LAYER_SCAN)
+    if lent:
+        return Stacking(layers=named == "scanned")
     looped = isinstance(model, Looped) and model.loop is not None
-    return generation.chosen(layer_scan="scanned") if named is None and looped else contextlib.nullcontext()
+    return Stacking(layers=named == "scanned" or (named is None and looped),
+                    depths=named == "scanned" and prediction_depths(model) > 1)
+
+
+type Run = tuple[tuple[str, ...], tuple[str, ...], StackView]
+"""Where a stack of a store lies, its root and namespace in it, and how its layers are cut (`runs`)."""
+
+
+def runs(model: nn.Module, store: Variables) -> tuple[Run, ...]:
+    """The runs a decode of `model` over `store`, held a layer at a time, cuts its layers and depths into
+    where it stacks them: where each stack lies, and its view. Another model reads the same stacked copy of
+    them where its runs are the same (`tasks._Held.over`): its loop's blocks, its layers' kinds and its
+    depths decide them, not how many passes its loop takes."""
+    if not isinstance(model, StagedStacks):
+        return ()
+    with decoding(model, Stacking(layers=True, depths=True)):
+        return tuple((site.root, site.namespace, site.view) for site in model.stage_sites(store, 1))
+
+
+@contextlib.contextmanager
+def decoding(model: nn.Module, layout: Stacking | None = None) -> Iterator[None]:
+    """Within the block a store is laid out as a decode of `model` reads it (`layer_names.scanned_store`): a
+    looped decoder's runs of like layers stacked for the scan each pass of its block makes of them
+    (`scanned`), which else stacked them in every step, and any other's layers apart. Where the run names the
+    scan, any decoder's runs are stacked, and its like prediction depths (`DECODED`), of which a step held a
+    copy for every token drafted. A scan compiles a run's body once, but XLA hands a loop's slice of a stack
+    where it lies only to a call it has an FFI handler for, and copies it out for a Triton kernel or Rime's:
+    by default a server's step copied every layer's matrices wherever it admitted a prompt or drew more rows
+    than XLA's product takes (`grouped_matmul._decode_dot`, row 19991). In `layout`, where its caller settled
+    one (`stacking`)."""
+    from dew.nn.kernels import generation
+
+    layout = stacking(model) if layout is None else layout
+    with (generation.chosen(layer_scan="scanned") if layout.layers else contextlib.nullcontext(),
+          _records.scoped(DECODED, layout.depths)):
+        yield
 
 
 def _explicit_stackable(decoder: CausalTransformer, view: StackView) -> bool:

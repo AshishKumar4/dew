@@ -49,7 +49,7 @@ from typing import Any
 import jax
 import numpy as np
 from store_wire import COMPILED, SITE_IN_PROGRESS
-from tier_wire import UNPREPARED, PastCap
+from tier_wire import UNPREPARED
 from tool_support import load
 
 
@@ -177,10 +177,6 @@ class CompiledTruths:
         self.tried.update(labels)
         try:
             yield
-        except PastCap:
-            # Stopped by its cap between draws (`tier_wire.stop_past_cap`): untried, its run prepares it.
-            self.tried.difference_update(labels)
-            raise
         except BaseException as error:
             # The innermost site an error escapes names it (`stopped_in`), whatever outer site it escapes too:
             # its label kept with the innermost entry of the traceback it escaped with, which stays in its
@@ -699,15 +695,14 @@ def unprepared(directory: Path, test: str, frames: Sequence[tuple[str, int]], wh
     where (`frames`, innermost first, `(file, line)`: the first of the test's own file, else the test's file)
     and why (`reasoned`), and which site it is (`site`: its Check 1 label, an arm's role beside it, with the
     source text of that line beside, else that text alone), which an edit above it does not move as it moves
-    its line, nor share with another site of one opening line (prepares.py's `knowing`). Under
+    its line, nor share with another site of one opening line. Under
     `tier_wire.DEFERRED`, a GPU flow's cell its prepare deferred to its run (`gpu_flow.run_cells`), which its
     run's store still serves, and which the run names unprepared (tests/conftest.py's `compiled_ahead`);
     `cell` its label, so the flow's cells deferred at one line are each their own."""
     # The test's file as CI's grading reads a node id (`tools/armada/grading.py`'s `owning`).
     path = Path(load("grading", "tools/armada").owning(test))
     lines = [(file, line) for file, line in frames if Path(file).name == path.name]
-    # The site's Check 1 label its own field (`check`) beside its line's text, which a record kept before
-    # labels compares by (prepares.py's `knowing`).
+    # The site's Check 1 label its own field (`check`) beside its line's text.
     text = linecache.getline(lines[0][0], lines[0][1]).strip() if lines else ""
     reasoned(directory / record, test, f"{path}:{lines[0][1]}" if lines else str(path), why, cell,
              site=text or None, check=site)

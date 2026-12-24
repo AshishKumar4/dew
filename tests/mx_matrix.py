@@ -1,18 +1,17 @@
 """The block-scaled product's check-1 matrix (tests/kernel_matrix.py): MXFP8 rows times each group's MXFP8
 matrix (`gemm.mxfp8_product`, row 4519), each 32 depths of each scaled by its E8M0 scale, or NVFP4's
-(`gemm.nvfp4_block_product`), each 16 depths by its E4M3 scale under a tensor scale, in Blackwell's
-block-scaled tensor cores (`mosaic_gpu.gmm`'s `mx_scales`), on par with the decoded operands' product in XLA.
+(`gemm.nvfp4_block_product`), each 16 depths by its E4M3 scale under a tensor scale, in Rime's block-scaled
+grouped GEMM on Blackwell's tensor cores, on par with the decoded operands' product in XLA.
 
 Each cell runs the product's forward alone: a recipe's gradients are their own MX products of requantized
 operands (row 2513). It is held to the product with the selector's other kernel named, `xla`
 (`generation.chosen`, check 1), from the decoded operands' product in float64.
 
-The kernel under test is the template, named where the cells run it (no receipt yet qualifies it, so its
-selectors, `gemm.MXFP8` and `product.NVFP4.depth_OP`, take it by name alone): the cells' `CHOICES` are `mxfp8`
-and `nvfp4_block`, a cell's its format's (`FORMATS`).
+The kernel under test is Rime's, named where the cells run it: the cells' `CHOICES` are `mxfp8` and
+`nvfp4_block`, a cell's its format's (`FORMATS`).
 
 What the route serves is read from the product's own selector: the product traced for its shapes as the
-case's generation with the template named, the route its choice reports the template.
+case's generation with Rime named, the route its choice reports Rime.
 """
 
 import itertools
@@ -34,12 +33,12 @@ DEPTH = 256
 SEEDS = 8
 CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run its
-format's choice `mosaic_gpu` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
+format's choice `rime` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
 format's launch where its selector defaults to it (`mx_quantize.takes_launch`)."""
-KERNELS = {"mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
+KERNELS = {"mxfp8": frozenset({"rime"}), "nvfp4_block": frozenset({"rime"}),
            "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
-"""The kernels under test of each choice the cells run: the template's block-scaled products and each
-format's quantization's one launch."""
+"""The kernels under test of each choice the cells run: Rime's block-scaled products and each format's
+quantization's one launch."""
 FORMATS = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product, product.MXFP8.depth),
            "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product, product.NVFP4.depth)}
 """Each format's choice, operand form, product and the depths a scale covers."""
@@ -62,13 +61,13 @@ def _operands(case: dict[str, str], seed: int) -> tuple:
 
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its product traced for its shapes as its
-    generation within an abstract mesh of one of its devices, the template named, reports the template for
-    its format's choice."""
+    generation within an abstract mesh of one of its devices, Rime named, reports Rime for its format's
+    choice."""
     rows, matrices = (jax.ShapeDtypeStruct(array.shape, array.dtype) for array in _operands(case, 0))
     choice = FORMATS[case["format"]][0]
-    product = _product(case["format"], int(case["groups"]), case["out_dtype"], "mosaic")
+    product = _product(case["format"], int(case["groups"]), case["out_dtype"], "rime")
     routes = traced_routes(case["generation"], product, rows, matrices)
-    return [route.kernel for route in routes if route.choice == choice] == ["mosaic"]
+    return [route.kernel for route in routes if route.choice == choice] == ["rime"]
 
 
 CASES = (
@@ -124,16 +123,16 @@ def values_product(values, sizes, wide=jnp.float32):
 
 @matrix_cell("mxfp8", CASES)
 def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
-    """The block-scaled product of `case` on its GPU through the template on par with the decoded operands'
-    product in XLA (check 1), from float64. The routes it records run its format's choice `mosaic_gpu` and
-    every other choice at XLA."""
+    """The block-scaled product of `case` on its GPU through Rime's on par with the decoded operands' product
+    in XLA (check 1), from float64. The routes it records run its format's choice `rime` and every other
+    choice at XLA."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_product(format_, groups, out_dtype, "mosaic")), jax.jit(_reference(case)),
+        assert_as_exact(jax.jit(_product(format_, groups, out_dtype, "rime")), jax.jit(_reference(case)),
                         lambda seed: _operands(combination, seed), "-".join(case), seeds=SEEDS,
                         truth_fn=_truth(format_, groups))
-    ran_alone(routes, (FORMATS[format_][0], "mosaic"), CHOICES)
+    ran_alone(routes, (FORMATS[format_][0], "rime"), CHOICES)
     if mx_quantize.takes_launch(combination["generation"]):
         codec = "mx_quantize" if format_ == "mxfp8" else "nvfp4_quantize"
         assert (codec, "pallas") in {(found.choice, found.kernel) for found in routes}, routes

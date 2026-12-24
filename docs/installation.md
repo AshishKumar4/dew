@@ -107,7 +107,7 @@ On a machine with an NVIDIA GPU, a run stops with `dew.training.CPUOnlyJax` if J
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post42,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
+Dew requires `jax>=0.12.2.post43,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
 <!-- END JAX requirement -->
 
 Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
@@ -210,7 +210,7 @@ On a GPU, `python tools/gpu_profile_check.py --out out/profile-check` takes abou
 
 Training runs and loaded tasks keep JAX's persistent compilation cache on by default, so a restart reads the programs the last run compiled. The cache is in `~/.cache/dew/xla/python3.X`, or `$XDG_CACHE_HOME/dew/xla/python3.X` when `XDG_CACHE_HOME` is set. It also holds the GPU autotuner's picks.
 
-A server, a scorer and a generation task keep their programs as traced too, so a restart traces none of them again. A program that runs code of your own, such as a model class or a sampling function you wrote, is traced by each process, which then reads its executable from the cache.
+A server, a scorer and a generation task keep their programs as traced too, so a restart traces none of them again. A training run with a checkpoint directory keeps the step it compiled, so one you resume or start again there reaches its first step without tracing or compiling it. A program that runs code of your own, such as a model class or a sampling function you wrote, is traced by each process, which then reads its executable from the cache.
 
 | To | Set |
 |---|---|

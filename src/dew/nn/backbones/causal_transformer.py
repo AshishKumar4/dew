@@ -129,7 +129,7 @@ from .decoder_stack import (
     split_stages,
 )
 from .embeddings import prepared_embeddings
-from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
+from .layer_names import Depth, group_layers, layer_index, stacked_by_stage, stacks_run, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
 from .looping import refined, routed_physical, run_loop, walks_fixed
@@ -700,9 +700,9 @@ class CausalTransformer(LinearProducts):
         its runs stacked by stage (a one-stage fit's, `dew.training.stages`), the view its runs were stacked
         under (`stage_sites` at one stage), else as a decoder bound to its shapes plans its runs, a store
         banked by run's among them (`bank_sites`)."""
-        if stage_count(store) == 1 and stacked_by_stage(dict(store).get('params', {})):
-            (site,) = self.stage_sites(store, 1)
-            return site.view
+        if (stage_count(store) == 1 and stacked_by_stage(dict(store).get('params', {}))
+                and (sites := self._layer_sites(store, 1))):
+            return sites[0].view
         return self._planned_view(store)
 
     @nn.nowrap
@@ -1110,6 +1110,13 @@ class CausalTransformer(LinearProducts):
         del index
         return key
 
+    def depth_like(self, index: int) -> Hashable:
+        """What prediction depth `index` runs as beside what a store holds of it: nothing here, and under an
+        adapter's interceptor its factors' targets and scales, which no store holds, as a layer's are
+        (`scanned_like`). A decode's store stacks those that run alike (`decoder_predictions.depth_sites`)."""
+        del index
+        return None
+
     def drawn_like(self, index: int) -> Hashable:
         """What layer `index` draws as: its scan key (`scanned_like`) and what its extension starts from
         (`_dex_start`), so like layers draw under one scan."""
@@ -1309,9 +1316,9 @@ class CausalTransformer(LinearProducts):
             block_groups=block_groups, rotary_positions=rotary_positions, coordinates=coordinates,
             conditioning=conditioning)]
 
-    def mtp_step(self, hidden, tokens, *, depth: int = 0, input_embeddings=None, rotary_positions=None,
-                 decode: bool = False, prediction_phase: PredictionPhase = "ordinary",
-                 coordinates: Coordinates | None = None):
+    def mtp_step(self, hidden, tokens, *, depth: Depth = 0, input_embeddings=None,
+                 rotary_positions=None, decode: bool = False, coordinates: Coordinates | None = None,
+                 prediction_phase: PredictionPhase = "ordinary"):
         """One unshifted prediction step, optionally appending to the depth's own KV cache
         (`decoder_predictions.depth_step`)."""
         return decoder_predictions.depth_step(
@@ -1400,8 +1407,8 @@ class CausalTransformer(LinearProducts):
 
     def init_mtp_cache(self, batch_size: int):
         """Open the prediction depths' caches for `batch_size` rows, apart from the trunk's, as the depths
-        state them (`decoder_cache.named_caches`), tracing no forward."""
-        put_opened(self, named_caches(self.mtp, batch_size))
+        state them (`decoder_predictions.depth_caches`), tracing no forward."""
+        put_opened(self, decoder_predictions.depth_caches(self, batch_size))
 
     def hidden_states(self, tokens, *, loop_passes=None, **kwargs):
         """Return the final normalized states, without the vocabulary projection, its loop at `loop_passes`
@@ -1735,11 +1742,17 @@ class CausalTransformer(LinearProducts):
         return shifted_input(x, departure[:, :, None] if x.ndim == 4 else departure).shifted
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
-        """Locate the stage-local rows. A plain call may open a state written by a scan.
-        Read it using the stored grouping, then put every updated row back where it came from."""
+        """Locate the stage-local rows: the layers', and a decode's stacked prediction depths'
+        (`decoder_predictions.depth_sites`). A plain call may open a state written by a scan. Read it using
+        the stored grouping, then put every updated row back where it came from."""
+        return (*self._layer_sites(store, stages), *decoder_predictions.depth_sites(self, store, stages))
+
+    @nn.nowrap
+    def _layer_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
+        """The one site of the layers' rows (`stage_sites`), none where nothing stacks them."""
         if self.loop is not None and stages > 1:
             return ()
-        held = 'stages' in dict(dict(store).get('params', {}))
+        held = stacks_run(dict(store).get('params', {}))
         scans = decoder_stages.stored_scanned(self) or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
             view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages))
@@ -1818,7 +1831,7 @@ class CausalTransformer(LinearProducts):
         else:
             readers = [None] * len(layers)
         views = () if all(reader is not None for reader in readers) else tuple(
-            site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
+            site.view for site in self._layer_sites(self.variables, stage_count(self.variables)))
         # A pipeline names runs within its stages. A bank instead uses a top-level run name.
         collections = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
 

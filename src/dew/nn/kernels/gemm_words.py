@@ -22,7 +22,7 @@ from dew.nn.kernels.gemm import (
     rime_refusal,
     wide_transpose,
 )
-from dew.nn.kernels.templates.gemm import grouped_spec, product_sizes
+from dew.nn.kernels.grouped_rows import grouped_spec, product_sizes
 
 
 @dataclasses.dataclass(eq=False)

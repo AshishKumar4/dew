@@ -137,16 +137,14 @@ def _publishing():
     """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
     from dew._coordination import agreed_count
     from dew.communicators import CommunicatorRoom
-    from dew.nn.kernels.templates.compiling import out_of_device_memory
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
     error: BaseException | None = None
     capacity = False
     try:
         yield
-    except CommunicatorRoom as room:
+    except (CommunicatorRoom, OutOfDeviceMemory) as room:
         error, capacity = room, True
-    except jax.errors.JaxRuntimeError as rejected:
-        error, capacity = rejected, out_of_device_memory(rejected.error_code_string, rejected.payloads)
     except BaseException as failure:
         error = failure
 
