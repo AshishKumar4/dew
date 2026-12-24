@@ -154,8 +154,8 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     """A server's decoding step that drafts and verifies blocks of four over 16-key pages, compiled for
     `target`: its verify's queries read the pool through their rows' table, and nothing in the step gathers
     the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
-    find which a query sees). It writes the tokens a row keeps into its history once, where no criterion reads
-    one between them."""
+    find which a query sees). Nor does it copy a pool of pages to hold it as it was before the draft wrote
+    them. It writes the tokens a row keeps into its history once, where no criterion reads one between them."""
     decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           initialized(decoder, jnp.ones((1, 4), jnp.int32)))
@@ -172,6 +172,11 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     written = [each.name for each in hlo.instructions(module)
                if each.opcode == "scatter" and tuple(each.proto.shape.dimensions) == (4, 2 * 1024)]
     assert 0 < len(written) <= 2, written
+    pools = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in ("cached_key", "cached_value")}
+    kept = [each.name for each in hlo.instructions(module)
+            if each.opcode == "copy" and tuple(each.proto.shape.dimensions) in pools]
+    assert pools and not kept, (pools, kept)
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():

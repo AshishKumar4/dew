@@ -34,6 +34,7 @@ from dew.layout import prefix_sum
 from dew.nn import categorical
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
+from dew.nn.kv_cache import pooled_as
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
 from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
@@ -1071,9 +1072,11 @@ class _Drafted(NamedTuple):
     (`decoding.Kept`), `likelihoods` the log probability
     it drew each with, and `steps` the `StepState` at each slot. `offered`
     marks the candidates the confidence criterion still let the draft make,
-    and `ending` whether a stopping criterion fired on each of them. The
-    drafter's own writes stay its pass's: the block verifies and reseeds from
-    the state before it (`block_step`).
+    and `ending` whether a stopping criterion fired on each of them. `state`
+    is the one the block verifies and reseeds from (`block_step`): the one
+    before the draft, over the slots the draft wrote (`pooled_as`). Those lie
+    past each row's cursor, where the verify writes its own, and the keys and
+    values of a paged server's every row were copied to keep them as they were.
     """
 
     candidates: list[jax.Array]
@@ -1083,6 +1086,7 @@ class _Drafted(NamedTuple):
     steps: list[StepState]
     offered: list[jax.Array]
     ending: list[jax.Array]
+    state: DecoderState
 
 
 def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepState,
@@ -1148,7 +1152,7 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         pass
     elif plan.draft_passes is not None:
         # The loop's own first passes draft (`Speculative.draft_passes`): each candidate after the one
-        # before, from a state the verify, which runs from the state before the draft, never reads.
+        # before, from a state of which the verify reads the slots past its cursors alone, writing them first.
         assert ops.shallow is not None, "a draft of the loop's first passes runs the model through them"
         for depth in range(1, block_size):
             drafting, logits = ops.shallow(drafting, candidates[depth - 1], reached(depth), plan.draft_passes)
@@ -1176,7 +1180,8 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
     # block accepted whole must not draw its bonus behind a stop.
     ending.append(stopping(states[block_size], candidates[block_size - 1]).done)
     states[block_size] = after(block_size, states[block_size])
-    return _Drafted(candidates, first, drafts, likelihoods, states, offered, ending)
+    return _Drafted(candidates, first, drafts, likelihoods, states, offered, ending,
+                    dataclasses.replace(state, cache=pooled_as(state.cache, drafting.cache)))
 
 
 def _proposed(ops: DecodeOps, drafting: DecoderState, hidden: jax.Array, token: jax.Array, live: jax.Array,
@@ -1515,7 +1520,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
                        "a row drafts deeper than its step is wide")
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending,
                        block_size)
-    states, candidates = drafted.steps, drafted.candidates
+    state, states, candidates = drafted.state, drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
     # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
     # token, which ends the row, is fed by none, and a row writes no slot past its footprint
