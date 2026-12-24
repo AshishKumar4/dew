@@ -1,20 +1,13 @@
 """The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`, its kernel gradient's `mosaic_tgmm`)
 and TPU (`mosaic_tpu`), with the padding they lay their operands out in."""
 
-import dataclasses
-import functools
 import math
 from collections.abc import Sequence
-from typing import overload
 
 import jax
-import numpy as np
-from jax import lax, numpy as jnp
-from jax.core import Tracer
+from jax import numpy as jnp
 
-from dew.nn.kernels.templates import copies
-from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.grouped_rows import (  # noqa: F401  (the template kernels' own reads of them)
+from dew.nn.kernels.grouped_rows import (
     Gather,
     as_given,
     as_groups,
@@ -32,7 +25,17 @@ from dew.nn.kernels.grouped_rows import (  # noqa: F401  (the template kernels' 
     scattered,
     shares_matrix,
 )
-from dew.nn.sharding import launched_whole  # noqa: F401
+from dew.nn.kernels.templates import copies
+from dew.nn.kernels.templates.axes import whole
+from dew.nn.sharding import launched_whole
+
+__all__ = [
+    "Gather", "as_given", "as_groups", "banks_shared", "gather_rows", "gradient_groups", "grouped_shape",
+    "grouped_spec", "layer_matrices", "product_sizes", "routed_group", "routed_rows",
+    "rows_gathered_wide", "rows_permuted", "scattered", "shares_matrix", "launched_whole",
+]
+"""The template kernels' own reads of a grouped call's rows and groups (`grouped_rows`) and of its
+operands' placement (`sharding.launched_whole`), which they import from here."""
 
 
 def rows_extended(array: jax.Array, axis: int, extent: int) -> jax.Array:

@@ -43,7 +43,6 @@ from dew.nn.kernels.gemm import (
     scaled_plan,
 )
 from dew.nn.kernels.grouped_rows import as_given, as_groups
-from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand
@@ -54,6 +53,7 @@ from dew.nn.sharding import (
     constrained,
     explicit_placement,
     explicit_spec,
+    launched_whole,
     on_shards,
     placed_layout,
     placed_like,

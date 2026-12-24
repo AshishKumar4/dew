@@ -32,7 +32,6 @@ from dew.nn.kernels.gemm import (
 )
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.templates.gemm import sides as hook_sides
-from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
@@ -46,6 +45,7 @@ from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
+from dew.nn.sharding import launched_whole
 
 
 class Consumer(enum.Enum):

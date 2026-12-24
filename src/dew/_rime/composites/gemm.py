@@ -431,9 +431,9 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     has_scales = scale_mode != "none"
     (a_scales, b_scales, gather_idx, accum), _ = _take_optional(
         operands, 3, has_scales, has_scales, gather_mode == "gathered_steps", accumulate)
-    if has_scales:
-        a, b = (_kernel_gradient_operand(x, scales, scale_mode)
-                for x, scales in ((a, a_scales), (b, b_scales)))
+    if a_scales is not None and b_scales is not None:
+        a = _kernel_gradient_operand(a, a_scales, scale_mode)
+        b = _kernel_gradient_operand(b, b_scales, scale_mode)
     b_eff = b[gather_idx] if gather_idx is not None else b
     groups = offsets.shape[0] - 1
     group_ids, routed = _row_groups(offsets, a.shape[0])

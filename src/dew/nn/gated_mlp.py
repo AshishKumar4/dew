@@ -39,13 +39,12 @@ from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_targe
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
-from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
-from dew.nn.sharding import on_shards
+from dew.nn.sharding import launched_whole, on_shards
 
 RECIPE_DOWN_ROW = 'ledger 17087'
 """The row tracking a prologue on a recipe-quantized down product (the activation and its block quantize in

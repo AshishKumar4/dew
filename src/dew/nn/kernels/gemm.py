@@ -38,6 +38,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import logging
 import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
@@ -77,8 +78,6 @@ from dew.nn.kernels.gemm_xla import (
     xla_mainloop,
 )
 from dew.nn.kernels.grouped_cells import NVFP4_DECODE_ROWS
-from dew.nn.kernels.routed import tokens_summed
-from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.grouped_rows import (
     Gather,
     as_given,
@@ -86,6 +85,7 @@ from dew.nn.kernels.grouped_rows import (
     banks_shared,
     gather_rows,
     gradient_groups,
+    group_offsets,
     grouped_shape,
     grouped_spec,
     layer_matrices,
@@ -94,11 +94,11 @@ from dew.nn.kernels.grouped_rows import (
     rows_gathered_wide,
     scattered,
 )
+from dew.nn.kernels.routed import tokens_summed
+from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import epilogue_vjp, quantized, sides as hook_sides
-from dew.nn.sharding import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored
 from dew.nn.kernels.templates.gemm.hooks import (
-    NO_HOOKS,
     ColumnLocal,
     Hooks,
     MatrixCotangent,
@@ -125,7 +125,9 @@ from dew.nn.kernels.templates.product import (
 )
 from dew.nn.precision import at_least_fp32, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
-from dew.nn.sharding import varying_like
+from dew.nn.sharding import launched_whole, varying_like
+
+_log = logging.getLogger(__name__)
 
 _UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('gemm_unbuilt', default=False))
@@ -1282,12 +1284,6 @@ wherever their planner takes the launch, else the scaled blocks summed in XLA (`
 product a 128-deep block, each block's partial read and written whole."""
 
 
-def _offsets(sizes) -> jax.Array:
-    """A grouped launch's group bounds, `[groups + 1]` int32: each group's rows from the running sum of
-    `sizes`, as Rime's grouped GEMMs read their groups."""
-    return jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(sizes, jnp.int32))])
-
-
 def _abstract(*arrays) -> tuple:
     """Each of `arrays` (None for none) as its shape and dtype, as a planner traces a launch at them
     (`_rime_declined`)."""
@@ -1317,7 +1313,8 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
                   out_forms=out_forms)
     try:
         return grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
-    except rime_hooks.Untranslatable:
+    except rime_hooks.Untranslatable as untranslatable:
+        _log.info("a scaled product's epilogue runs in XLA on its launch's fp32 sums: %s", untranslatable)
         return None
 
 
@@ -1379,7 +1376,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
 
         # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its columns.
         columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
-        made = rime.grouped_gmm(lhs, kernel, _offsets(sizes), row_scales.astype(jnp.float32),
+        made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
                                 columns.astype(jnp.float32), *(sides if program is not None else ()),
                                 scale_mode='step_scales_1x128', output_dtype=stored, hook=program)
         return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
@@ -1423,7 +1420,7 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
         from dew._rime import composites as rime
 
         # Rime's kernel gradient reads its operands' rows first, the cotangent's then the tokens'.
-        return rime.grouped_tgmm(lhs_t.T, rhs_t.T, _offsets(group_blocks * SCALE_DEPTH),
+        return rime.grouped_tgmm(lhs_t.T, rhs_t.T, group_offsets(group_blocks * SCALE_DEPTH),
                                  row_scales.astype(jnp.float32), column_scales.astype(jnp.float32),
                                  scale_mode='step_scales_1x128', output_dtype=stored)
 
@@ -1531,7 +1528,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
         def launch(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             from dew._rime import composites as rime
 
-            summed = rime.grouped_tgmm(lhs_codes, rhs_codes, _offsets(group_blocks * SCALE_DEPTH),
+            summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
                                        *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), scale_mode=mode,
                                        output_dtype=summed_dtype)
             return finished(summed, values)
@@ -1634,7 +1631,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
             made = rime.grouped_gmm(
-                lhs_codes, mat_codes, _offsets(group_blocks * SCALE_DEPTH),
+                lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
                 *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg,
                 *(side_args if program is not None else ()),
                 scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none', output_dtype=stored,

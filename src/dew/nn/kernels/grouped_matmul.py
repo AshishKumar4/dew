@@ -25,7 +25,7 @@ from dew._rime.op_work import eight
 from . import generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
-from .grouped_rows import gather_rows, scattered
+from .grouped_rows import gather_rows, group_offsets, scattered
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
@@ -219,11 +219,12 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype) -> str | None:
     Rime's programs do not say it (a broadcast or formed output, or an operation they lack)."""
     from dew._rime import hooks as rime_hooks
 
-    if hooks.epilogue is None:
+    epilogue = hooks.after()
+    if epilogue is None:
         return None
     if hooks.out_forms is not None:
         raise rime_hooks.Untranslatable("an epilogue storing formed outputs")
-    return rime_hooks.program(hooks.after(), hooks.accumulators, _side_tiles(hooks, 'epilogue', sides),
+    return rime_hooks.program(epilogue, hooks.accumulators, _side_tiles(hooks, 'epilogue', sides),
                               ('rows', 'columns'), jnp.float32, hooks.out_dtypes or (out_dtype,))
 
 
@@ -338,19 +339,16 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
 
         return dense, (tokens, other, sides)
 
-    def offsets_of(sizes):
-        return jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(sizes, jnp.int32))])
-
     if plan is _rime_composites.grouped_tgmm:
         tables = args[4] if len(args) > 4 else None
         steps = None if tables is None else tables[1]
 
         def gradient(tokens, cotangent, sizes, steps):
             if steps is None:
-                return plan(tokens, cotangent, offsets_of(sizes), output_dtype=out_dtype)
+                return plan(tokens, cotangent, group_offsets(sizes), output_dtype=out_dtype)
             # Each step's row of the cotangent as XLA's gathers read it (`gather_rows`: a slot table's
             # entries are slots, its rows their quotients).
-            return plan(tokens, cotangent, offsets_of(sizes), jnp.asarray(gather_rows(steps), jnp.int32),
+            return plan(tokens, cotangent, group_offsets(sizes), jnp.asarray(gather_rows(steps), jnp.int32),
                         gather_mode='gathered_steps', output_dtype=out_dtype)
 
         return gradient, (tokens, other, args[2], steps)
@@ -361,7 +359,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         from .combined import Combined
 
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
-        offsets = offsets_of(sizes)
+        offsets = group_offsets(sizes)
         # Rows weighed and summed into their tokens (`combined.Combined`) are the launch's rows as the sort
         # left them, summed after it as XLA's program sums them (`grouped_rows.scattered`); a permutation the
         # launch stores each row at.

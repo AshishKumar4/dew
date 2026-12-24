@@ -244,7 +244,13 @@ def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
     return (layers * groups, *rest)
 
 
-def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+def group_offsets(sizes) -> jax.Array:
+    """A grouped launch's group bounds, `[groups + 1]` int32: each group's rows from the running sum of
+    `sizes`, as Rime's grouped GEMMs read their groups."""
+    return jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(sizes, jnp.int32))])
+
+
+def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.ShapeDtypeStruct:
     """`as_groups(array)`'s type, by `grouped_shape`, for a bank's matrices' leaves (two axes or more; a
     leaf of fewer, a scale, as it is): no program traced to read it (`jax.tree.map` of it over a bank)."""
     shape = tuple(int(extent) for extent in array.shape)

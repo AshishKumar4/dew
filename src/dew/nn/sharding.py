@@ -46,7 +46,6 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 
 import jax
-from jax.core import Tracer
 import jax.numpy as jnp
 import optax
 from flax import linen as nn
@@ -55,7 +54,7 @@ from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.lax import lax as lax_internal
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 
 from dew import _cache, _facts
 from dew.batch import FROZEN
