@@ -232,6 +232,14 @@ def router_planned(sm: str, top_k: int) -> bool:
     return accepts(_rime.codegen_emit_router_ptx, sm, top_k=top_k)
 
 
+@functools.lru_cache(maxsize=256)
+def top_k_mask_planned(sm: str, top_k: int) -> bool:
+    """Whether Rime's native `top_k_mask` planner admits `top_k` of float32 scores beside a keep mask, the
+    mask its output, on `sm` (`composites.top_k_mask`, `mask_output`)."""
+    return accepts(_rime.codegen_emit_top_k_mask_ptx, sm, top_k, io_dtype="f32", has_keep=True,
+                   mask_output=True)
+
+
 @functools.lru_cache(maxsize=512)
 def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
                        has_weights: bool, has_initial: bool, out_dtype: str) -> bool:

@@ -232,15 +232,14 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
 
 
 def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *, interpreted: bool) -> None:
-    """`top_k_keys`, its k-th key found with no sort (a warpgroup a row on the Mosaic GPU row template,
-    `mosaic`, `interpreted` off a GPU as an H100's or launched on the GPU it runs on; XLA's top-k of its order
-    keys, `xla`), is `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer
-    entries than k and one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every
-    number, each route alike, and keeps a quota its digit's last key closes from the next digit's keys
-    under it (the radix pick's bin boundary); a row wider than a warpgroup's registers hold walks its tiles
-    (`_top_k_tiled`), its quota past half a tile and its ties across tiles, staged in shared memory or, past
-    it, reread; and a window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs
-    (`selected_runs`) and each query's own run do."""
+    """`top_k_keys`, its k-th key found with no sort (Rime's launch, `rime`, `interpreted` off a GPU as an
+    H100's, its meaning, or launched on the GPU it runs on; XLA's top-k of its order keys, `xla`), is
+    `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer entries than k and one
+    allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every number, each route alike,
+    and keeps a quota its digit's last key closes from the next digit's keys under it (a radix pick's bin
+    boundary); rows of 20000 and 65536 entries keep their quotas and their ties across a block's tiles; and a
+    window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs (`selected_runs`)
+    and each query's own run do."""
     from dew.nn import attention_masks
     from dew.nn.attention_masks import KeyBits
     from dew.nn.kernels import generation
@@ -253,8 +252,7 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     complete[1, 0] = np.arange(windows) % 16 == 0
     complete[1, 1] = False
     signed = np.asarray([[[-0.0, 0.0, 1.0, np.nan, -0.0, 0.0] + [-1.0] * 122]], np.float32)
-    # Rows wider than an H100's threads hold (8192 entries) walked in tiles, their ties across tiles: three
-    # tiles a shared memory stages, keeping a quota past half a tile, and eight it holds none of.
+    # Rows wider than a block's threads hold, their ties across its tiles.
     wide = rng.integers(-40, 41, (1, 2, 20000)).astype(np.float32)
     allowed = rng.random(wide.shape) < 0.7
     widest = rng.integers(-300, 301, (1, 1, 65536)).astype(np.float32)
@@ -295,11 +293,11 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     np.testing.assert_array_equal(kept(bits), kept(runs))
 
 
-@pytest.mark.parametrize("kernel", ["xla", "mosaic"])
+@pytest.mark.parametrize("kernel", ["xla", "rime"])
 def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
-    """Each route off a GPU, the Mosaic GPU one by its interpreted form: JAX's histogram and tie count, not
-    the launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
-    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, interpreted=kernel == "mosaic")
+    """Each route off a GPU, Rime's by its launch's meaning traced for an H100: its decomposition, not the
+    launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
+    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, interpreted=kernel == "rime")
 
 
 def test_a_selection_of_no_keys_packs_one_empty_word():
@@ -374,13 +372,13 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
 
 
 def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:
-    """`fn`'s launches (custom calls of `target`, its program's one kernel) of the arguments `args_of(rows)`
-    builds, lowered for B300s: their count on two devices whose Auto data axis splits the rows (two of
-    them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and on four of
-    Auto data replicas beside an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis
-    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s, then two, which the fsdp axis
-    leaves the data axis none of), each launch's first operand's leading dimension (the rows a device
-    holds) and its map's placement of that operand's batch."""
+    """`fn`'s launches (custom calls of `target`, or Rime's launches of a `rime.*` one, its program's one
+    kernel) of the arguments `args_of(rows)` builds, lowered for B300s: their count on two devices whose Auto
+    data axis splits the rows (two of them, each argument's) and on two whose tensor axis splits a layer's
+    heads (replicated); and on four of Auto data replicas beside an Explicit tensor axis (two rows,
+    replicated) and beside an Explicit fsdp axis splitting the batch (four rows, `MeshSpec(fsdp=2,
+    explicit=("fsdp",))`'s, then two, which the fsdp axis leaves the data axis none of), each launch's first
+    operand's leading dimension (the rows a device holds) and its map's placement of that operand's batch."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
@@ -388,10 +386,14 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
     from dew.mesh import DEFAULT_RULES
     from dew.nn import programs
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.lowered import custom_calls, kernel_calls
 
-    def launches(lowered) -> list:
-        return [call for call in custom_calls(lowered) if call.target == target]
+    def launches(lowered) -> list[tuple[int, ...]]:
+        # Each launch's first operand's shape.
+        if target.startswith("rime."):
+            return [call.signature[0][0][0] for call in kernel_calls(lowered)
+                    if call.kind == "rime" and call.name == target.removeprefix("rime.")]
+        return [call.operands[0] for call in custom_calls(lowered) if call.target == target]
 
     args = args_of(2)
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
@@ -410,7 +412,7 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
                     jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
                     for arg in args_of(batch)))
                 lowered = traced.lower()
-            rows += [call.operands[0][0] for call in launches(lowered)]
+            rows += [shape[0] for shape in launches(lowered)]
             batches += [eq.params["in_specs"][0][0] for eq in programs.equations(traced.jaxpr.jaxpr)
                         if eq.primitive.name == "shard_map"]
     return counts, rows, batches
@@ -814,9 +816,9 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
 @pytest.mark.parametrize("length", [32768, 131072])
 def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrote_it(length):
     """QSA's selection (`qsa_bits`) of bf16 queries over windows of four traced for a B300: both 32768 queries
-    over 8192 windows and 131072 over 32768 stage their order keys in shared memory (`_top_k_tiled`, forming
-    keys on load from `scores` and `keep` with no standalone selection-sized `int32` order-key buffer); its
-    bits packed by their own launch (`packed_bits`): the search's int8 choice `[B, S, G]` read by the packer
+    over 8192 windows and 131072 over 32768 take Rime's top-k launch (`rime.top_k_mask`, forming its order
+    keys from `scores` and `keep` in its walk, no standalone selection-sized `int32` order-key buffer); its
+    bits packed by their own launch (`packed_bits`): the search's uint8 choice `[B, S, G]` read by the packer
     as the search wrote it (`top_k_chosen`), no comparison or conversion of a selection-sized array between
     them, where the mask's `!= 0` and the packer's `astype` each formed one, and its `& keep` another pass
     (20.4 GB a step at 32768 tokens of a 40-layer model on eight B300s)."""
@@ -844,11 +846,12 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
 
     def selection_sized(var) -> bool:
         aval = getattr(var, "aval", None)
-        return getattr(aval, "size", 0) == size and aval.dtype in (jnp.int8, jnp.bool_)
+        return getattr(aval, "size", 0) == size and aval.dtype in (jnp.uint8, jnp.bool_)
 
     by_out = {out: eq for eq in equations for out in eq.outvars}
-    kernels = [str(eq.params.get("name")) for eq in equations if eq.primitive in programs.NATIVE_KERNELS]
-    assert any(name.startswith("top_k_mask") for name in kernels), kernels
+    kernels = [str(eq.params.get("name")) for eq in equations
+               if eq.primitive in programs.NATIVE_KERNELS or programs.is_rime_composite(eq)]
+    assert "rime.top_k_mask" in kernels, kernels
     packers = [eq for eq in equations
                if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("name") == "packed_bits"]
     assert len(packers) == 1, (packers, kernels)
@@ -858,8 +861,8 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
     while cur in by_out and by_out[cur].primitive.name in ("reshape", "squeeze", "stop_gradient", "name"):
         cur = by_out[cur].invars[0]
     handoff = by_out.get(cur)
-    assert (handoff is not None and handoff.primitive in programs.NATIVE_KERNELS
-            and str(handoff.params.get("name")).startswith("top_k_mask")), (handoff, kernels)
+    assert (handoff is not None and programs.is_rime_composite(handoff)
+            and handoff.params["name"] == "rime.top_k_mask"), (handoff, kernels)
     order_keys = [(eq.primitive.name, str(v.aval)) for eq in equations for v in eq.outvars
                   if getattr(getattr(v, "aval", None), "size", 0) == size
                   and getattr(getattr(v, "aval", None), "dtype", None) == jnp.int32]
@@ -874,17 +877,16 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
 def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked, target):
     """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top `picked`; 8192 a
     32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
-    compiled for a compile-only H100, B200 or B300 (`kernel_compile.lowered_for`): its one Mosaic launch
-    (`top_k_mask`, a row its threads' registers hold, or a wider one's tiles walked, whatever it keeps)
-    spilling nothing, and no sort in the program. On B300s whose Auto data axis splits the rows, whose
-    tensor axis splits a layer's heads (which the scores have summed), or of an Explicit tensor axis beside
-    Auto data replicas, the launch on each device's own rows, a row its registers hold (8192) or its tiles
-    walked (32768)."""
+    compiled for a compile-only H100, B200 or B300 (`kernel_compile.lowered_for`): its one Rime launch
+    (`rime.top_k_mask`, whatever it keeps) spilling nothing, and no sort in the program. On B300s whose Auto
+    data axis splits the rows, whose tensor axis splits a layer's heads (which the scores have summed), or of
+    an Explicit tensor axis beside Auto data replicas, the launch on each device's own rows (8192 and 32768
+    entries)."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled, kernel_names
+    from dew.nn.kernels.templates import assembled
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
@@ -894,26 +896,27 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     keep = jax.ShapeDtypeStruct((2, 512, entries), jnp.bool_)
     with generation.assumed(target):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
-    assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
-        "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
+    assert [eq.params["name"] for eq in equations if programs.is_rime_composite(eq)] == [
+        "rime.top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
     compiled = lowered_for(chosen, (scores, keep), target).compile()
-    found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
+    found = [binary for binary in assembled.binaries(compiled)
+             if binary.kind == "rime" and "topk" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
     if (entries, target) in ((8192, "sm90"), (32768, "sm103")):
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
-            kernel_names.MOSAIC_TARGET.decode())
+            "rime.top_k_mask")
         assert launched == ([1, 1], [512, 512, 512], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("split", ["keep", "both"])
 def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_shard(split):
-    """`top_k_keys` on the kernel (interpreted as an H100's) of scores and a `keep` Explicit axes split apart:
-    replicated scores beside a `keep` split by row (`keep`), or scores split by row over one axis beside a
-    `keep` split by query over the other (`both`, a 2 x 2 mesh): the rows the order keys of both would
-    split, each shard's own, the mask the unplaced call's bit for bit, split as those keys would be."""
+    """`top_k_keys` on Rime's launch (its meaning, traced for an H100) of scores and a `keep` Explicit axes
+    split apart: replicated scores beside a `keep` split by row (`keep`), or scores split by row over one axis
+    beside a `keep` split by query over the other (`both`, a 2 x 2 mesh): the rows the order keys of both
+    would split, each shard's own, the mask the unplaced call's bit for bit, split as those keys would be."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.nn.kernels import generation
@@ -928,7 +931,7 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
     else:
         mesh = jax.make_mesh((2, 2), ("data", "seq"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
         placed, held, rows = P("data"), P(None, "seq"), P("data", "seq")
-    with generation.assumed("sm90", interpreted=True), generation.chosen(top_k="mosaic"):
+    with generation.assumed("sm90", interpreted=True), generation.chosen(top_k="rime"):
         alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
         given = (jax.device_put(scores, NamedSharding(mesh, placed)),
                  jax.device_put(keep, NamedSharding(mesh, held)))
