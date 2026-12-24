@@ -572,7 +572,7 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.generation import chosen, compile_only_gpus
     from dew.nn.kernels.templates import assembled, axes as side_axes
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed, boxed_axes, placing
@@ -649,12 +649,16 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
         logits = out[0] if isinstance(out, tuple) else out
         return jnp.mean(jnp.asarray(logits, jnp.float32) ** 2)
 
+    # Its linear layers' gated delta rule on the recurrence template, whose launches its bounds were measured
+    # on: on Rime's chunked launches this looped step's states' walk lowers to its decomposition where Rime's
+    # pass declines it, 46.5 GB of temporaries (the switch's own head bounds Rime's route).
     with (
         compiling_for("sm103", built),
         nn.logical_axis_rules(DEFAULT_RULES),
         boxed(boxed_axes(drawn)),
         placing(Layout(min_shard=1)),
         jax.default_matmul_precision("tensorfloat32"),
+        chosen(gated_delta_rule="mosaic_gpu"),
     ):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids, seg, pos).lower()
         launched_calls = kernel_calls(lowered, unrun=True)
@@ -756,6 +760,7 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
     zero spills, and bounded compiled temporary memory."""
     import math
 
+    from dew.nn.pass_rules import READ_SITES
     from dew.telemetry.instrumentation import hlo_instructions
 
     global_rows = batch * seq_len * 4
@@ -765,16 +770,18 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
         lowered, launched_calls, calls, local_rows=local_rows, global_rows=global_rows,
         knots=knots, rank=rank, width=width)
     insts = list(hlo_instructions(compiled).values())
-    local_adapted = [inst for inst in insts
-                     if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == local_rows
-                         and inst.dims[-2:] == (knots, rank))
-                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == local_rows
-                         and inst.dims[-1] == depth)]
-    replicated_adapted = [inst for inst in insts
-                          if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == global_rows
-                              and inst.dims[-2:] == (knots, rank))
-                          or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == global_rows
-                              and inst.dims[-1] == depth)]
+
+    def adapted(inst, rows: int) -> bool:
+        # The adapted reads' own instructions (traced in a layer's read, `READ_SITES`) over `rows` rows, not a
+        # mixer's of the same shape (a gated delta net's per-shard chunk states on Rime's route).
+        return (any(READ_SITES in traced.op_name for traced in inst.traced)
+                and ((len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == rows
+                      and inst.dims[-2:] == (knots, rank))
+                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == rows
+                         and inst.dims[-1] == depth)))
+
+    local_adapted = [inst for inst in insts if adapted(inst, local_rows)]
+    replicated_adapted = [inst for inst in insts if adapted(inst, global_rows)]
     assert local_adapted and not replicated_adapted, (local_adapted[:4], replicated_adapted[:4])
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)
