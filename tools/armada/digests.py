@@ -186,20 +186,24 @@ def distribution(name: str) -> bytes:
 
 def rime_part(name: str) -> bytes:
     """What a run that took public name `name` of the installed `rime`, or read the library `name` of it,
-    takes of it (followed.py's `RIME`), in every environment here: the one digest where they agree, as those
-    of one lock do, and else each environment's own, since the name does not say whose interpreter ran."""
-    held = {venv.name: _rime_of(venv, name) for venv in sorted(Path(".").glob(".venv-*"))}
+    takes of it (followed.py's `RIME`), in every environment here that holds rime: the one digest where they
+    agree, as those of one lock do, and else each environment's own, since the name does not say whose
+    interpreter ran. The type checkers' (`.venv-tools`) holds none, nor is it on every host."""
+    held = {venv.name: part for venv in sorted(Path(".").glob(".venv-*"))
+            if (part := _rime_of(venv, name)) is not None}
     if len(set(held.values())) > 1:
         return hashlib.sha256(repr(held).encode()).digest()
     return next(iter(held.values()), distribution("rime"))
 
 
-def _rime_of(venv: Path, name: str) -> bytes:
+def _rime_of(venv: Path, name: str) -> bytes | None:
     """`rime_part` of environment `venv`: the digest of the sources `name` rests on, which its wheel carries
     (`rime/parts.json`), or `MISSING` where it has none of that name. All of the package, its pins
-    (`distribution`), for no name and for a wheel that carries no table."""
-    table = next(venv.glob("lib/python3*/site-packages/rime/parts.json"), None)
-    if not name or table is None:
+    (`distribution`), for no name and for a wheel that carries no table. None where it holds no rime."""
+    package = next(venv.glob("lib/python3*/site-packages/rime"), None)
+    if package is None:
+        return None
+    if not name or not (table := package / "parts.json").is_file():
         return distribution("rime")
     held = _parts(str(table), table.stat().st_mtime_ns).get(name)
     return MISSING if held is None else held.encode()
