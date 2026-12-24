@@ -51,6 +51,17 @@ class FirstFit:
             self.held[window] += 1
         return window
 
+    def grow(self, window: int, sizes: Sequence[int]) -> bool:
+        """Whether `window` has room for `sizes` more entries in each field of a document it holds, which it
+        takes: a document grown where it lies, no more of them held."""
+        others = self.others[window]
+        if sizes[0] > self.free[window] or any(
+                more > room for more, room in zip(sizes[1:], others, strict=True)):
+            return False
+        self.free[window] -= sizes[0]
+        self.others[window] = [room - more for more, room in zip(sizes[1:], others, strict=True)]
+        return True
+
     def _chosen(self, sizes: Sequence[int]) -> int | None:
         """The first window with room for every field of the document and fewer than `segments`."""
         size, rest, cap, held = sizes[0], sizes[1:], self.segments, self.held

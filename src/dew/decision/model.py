@@ -14,7 +14,7 @@ from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.inputs.spec import Condition, encode_conditions, token_widths
-from dew.layout import prefix_sum
+from dew.layout import coordinates, prefix_sum
 from dew.nn.backbones.loop_stopping import never_exiting
 from dew.nn.backbones.looping import LoopPiece, PassCarry
 from dew.nn.cross_attention import ContextEncoder, encode_context
@@ -347,6 +347,34 @@ class DecisionModel(HeadedModel):
                                   piece=LoopPiece("closed", held.loop),
                                   conditioned=(held.conditioning, held.spanned), fused=held.fused)
         return self.head_logits(variables, _array(states), inputs, held.spanned)[0]
+
+    def part_cached(self, variables: Variables, tokens: jax.Array, valid: jax.Array,
+                    blocks: jax.Array | None) -> Variables:
+        """The backbone's decode cache after rows' shared parts `tokens` `[B, L]`, `valid` the real ones and
+        `blocks` their blocks (-1 on the padding), None where the rows lie in none
+        (`dew.decision.shared_state.shared_part`): every layer's keys and values, a recurrent layer's state,
+        and each pass of a loop its own, which `continued_logits` reads the questions after."""
+        backbone = thaw(part(variables, "backbone"))
+        with component("backbone"), stored_at("backbone"):
+            _, opened = self.backbone.apply(backbone, tokens.shape[0], method="init_cache", mutable=["cache"])
+            _, held = self.backbone.apply(
+                {**backbone, **opened}, tokens, decode=True, mutable=["cache"], method=self.states_method,
+                coordinates=coordinates(valid=valid, right_padded=True), block_groups=blocks)
+        return held["cache"]
+
+    def continued_logits(self, variables: Variables, cache: Variables, inputs: DecisionInputs) -> jax.Array:
+        """The option logits `[B, Q, K]` of the questions `inputs` hold alone, each a document continuing the
+        shared part whose `cache` its row holds (`part_cached`, `dew.decision.shared_state.continuing`): what
+        `logits` gives of the rows whole. The cache is read, and left as it was."""
+        states_method = self.states_method
+
+        def continued(module, tokens: jax.Array) -> jax.Array:
+            return getattr(module, states_method)(tokens, decode=True, **self._layout(inputs))
+
+        with component("backbone"), stored_at("backbone"):
+            states, _ = self.backbone.apply({**thaw(part(variables, "backbone")), "cache": cache},
+                                            inputs.tokens, mutable=["cache"], method=continued)
+        return self.head_logits(variables, _array(states), inputs)[0]
 
     def _layout(self, inputs: DecisionInputs) -> Mapping[str, object]:
         """The backbone's inputs a window's rows are read by beside their tokens and their context's
