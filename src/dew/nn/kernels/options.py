@@ -1300,6 +1300,15 @@ class OuterProgram:
             else:
                 del self._kept[key]
 
+    def forgotten(self, executable: jax.stages.Compiled) -> None:
+        """Keep `executable` no more, under any key reaching it: a call it ran compiles again. It is how a
+        process gives up what a peer of its pool failed to compile, so both compile it next."""
+        with self._compiling:
+            for reserved in {kept.reserved for held in self._kept.values() for kept in held
+                             if kept.executable is executable}:
+                self._compiles.pop(reserved, None)
+                self._let_go(reserved)
+
     def _kept_under(self, key: Hashable, kept: _Kept) -> None:
         """Keep `kept` under `key` (`_kept`), first, past any it replaces (its executable's or its
         compile's). Called with `_compiling` held."""

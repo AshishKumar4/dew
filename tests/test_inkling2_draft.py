@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import attending, draft_taps
+from model_support import attending, decoder, draft_taps, initialized, moved
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
@@ -62,7 +62,7 @@ def source():
 
 @attending('reference')
 @pytest.mark.parametrize('leaf', ['context', 'logits'])
-@pytest.mark.parametrize(('site', 'dtype'), [('draft', 'float32')])
+@pytest.mark.parametrize(('site', 'dtype'), [('draft', 'float32'), ('draft_bf16', 'bfloat16')])
 def test_its_taps_and_draft_are_on_par_with_the_releases(source, site, dtype, leaf):
     """The release-layout load's taps (each tapped visit's partial block, a looped layer's at its pass,
     and the final states: `context`) and its draft's logits after them, each place fed the drawn token
@@ -117,6 +117,35 @@ def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
     cleared = selection_margins.clearing(drawn, clears)
     assert_replay_drafts_as_a_prefill(source.model, source.variables, cleared,
                                       "Inkling 2's replayed block's draft", seeds=64)
+
+
+def test_a_head_that_rounds_its_input_scores_each_correction_alone():
+    """A packed ternary head rounds each state it reads to 8 bits before its product, so it is not linear in
+    them: the Markov head's corrections are each scored by it, where a head that is its matrix alone scores
+    the rows they are summed from once a block (row 19819)."""
+    from dew.nn.block_draft import MarkovBlockDraft, draft as markov_draft
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import TernaryWeights
+
+    drafter = MarkovBlockDraft(layers=1, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32,
+                               block_size=3, taps=(0, 1), markov_rank=4, rope_theta=1e4, norm_eps=1e-6)
+    model = decoder().clone(emb_features=256, max_seq_len=32, tie_embeddings=False, block_draft=drafter)
+    ids, forced = np.arange(16).reshape(2, 8) % model.vocab_size, jnp.asarray([[3, 5], [7, 2]])
+    drawn = moved(initialized(model, jnp.asarray(ids)), jax.random.key(1), 0.3)
+    head = TernaryWeights.of(drawn['params']['lm_head']['kernel'])
+    variables = {**drawn, QUANTIZATION: {'lm_head': {'kernel': head}}}
+    context, anchor = draft_taps(model, variables, ids), jnp.asarray([1, 4])
+
+    def scored(linear):
+        return np.asarray(model.apply(variables, method=lambda model: markov_draft(
+            model.block_drafter, context, jnp.ones(ids.shape, bool), anchor, model.anchor_embeddings,
+            model.head_scores, model.final_logit_softcap, decode=False, choose=forcing(forced),
+            linear=linear).logits))
+
+    given = np.asarray(model.apply(variables, method=lambda model: model.draft(
+        context, anchor, decode=False, choose=forcing(forced)).logits))
+    np.testing.assert_array_equal(given, scored(linear=False))
+    assert not np.array_equal(given, scored(linear=True))
 
 
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):

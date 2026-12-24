@@ -299,10 +299,10 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
                      out_dtype, precision: PrecisionLike = None, epilogue: Hook | None = None,
                      group_sizes: np.ndarray | None = None, transpose_rhs: bool = False) -> bool:
     """Whether the launch `gemm(rows, matrix, group_sizes)` takes on the call's target accepts `epilogue`
-    (`matrix` one `[depth, width]`, or `[width, depth]` read transposed with `transpose_rhs`, a weight lying
-    depth-contiguous, `projections.presented`; or `[groups, depth, width]` with `group_sizes`, host sizes
-    known as it traces, a grouped call whose groups are whole tiles storing its outputs' forms,
-    `row_tiles.whole_tiles`; by default an epilogue of Dew's own, `_no_change`): False where XLA's program
+    (`matrix` one `[depth, width]`, or `[width, depth]` read transposed with `transpose_rhs`; or `[groups,
+    depth, width]` with `group_sizes`, host sizes known as it traces, a grouped call whose groups are whole
+    tiles storing its outputs' forms, `row_tiles.whole_tiles`; by default an epilogue of Dew's own,
+    `_no_change`): False where XLA's program
     runs it or a kernel the call names (`generation.chosen`) refuses the product or its hooked call
     (`selection.KernelRefused`), where a layer runs its product and its own
     epilogue apart. Read as a probe, reporting, recording and binding nothing (`generation.probing`): the

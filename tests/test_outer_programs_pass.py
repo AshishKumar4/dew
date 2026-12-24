@@ -15,7 +15,7 @@ from model_support import decoder
 from dew import algebra
 from dew.algebra import records
 from dew.inference import TextGeneration
-from dew.nn.kernels import options
+from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import refusals
 from dew.objectives.rl import GRPOObjective, RolloutScheduler
 from dew.sampling.text import Sampling
@@ -25,7 +25,8 @@ from dew.training import Trainer
 def _read_by_pass(run, *args, **kwargs):
     names = []
     before = len(records.passes())
-    with options.keeping(lambda program, *_: names.append(program.called)):
+    # Each traced here (`generation.routes`), whichever an earlier process kept (`dew.nn.kernels.restarts`).
+    with generation.routes(), options.keeping(lambda program, *_: names.append(program.called)):
         run(*args, **kwargs)
     passes = len(records.passes()) - before
     assert names and passes >= len(names), (passes, names)

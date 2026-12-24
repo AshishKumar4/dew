@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19912, 19915, 19926, 19927, 19928]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19786, 19787, 19788, 19790, 19791, 19792, 19914]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19786, 19787, 19788, 19790, 19792, 19914]
 - P0 findings. [16706]
 - The full November-December audit's findings, each fixed at its cause. [19715, 19716, 19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
 - Cached and block visibility on the template's spans. [245]
@@ -51,7 +51,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 19797]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]

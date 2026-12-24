@@ -4,10 +4,13 @@ carry across steps, a step settles its pass or fails it whole, a turn's bound co
 a request's callback may reload from its own step, and a request that waits once closing is seen is
 answered."""
 
+import contextlib
 import dataclasses
 import errno
+import functools
 import json
 import shutil
+import sys
 import sysconfig
 import threading
 from collections.abc import Callable
@@ -28,7 +31,7 @@ from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_sing
 from process_support import REPO_ROOT, fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
-from dew.inference.engine import checked, laid_formats, reloaded, zero_padded
+from dew.inference.engine import checked, reloaded, zero_padded
 
 
 @dataclass(frozen=True)
@@ -663,6 +666,36 @@ def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_
         jax.config.update("jax_raise_persistent_cache_errors", raises)
 
 
+def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_behind_it():
+    """While programs compile behind a server's steps (`compiled_behind`), two at once here, a thread that
+    waits for Python's lock is given it within a tenth of a millisecond, a trace being Python that never
+    waits; once the last ends, failed or not, at the interpreter's own interval again (row 19819)."""
+    from dew.inference.engine import compiled_behind
+
+    own, ends, held = sys.getswitchinterval(), (threading.Event(), threading.Event()), []
+
+    def compiling(end, failure=None):
+        held.append(sys.getswitchinterval())
+        assert end.wait(60)
+        if failure is not None:
+            raise failure
+
+    sys.setswitchinterval(0.003)
+    try:
+        works = [compiled_behind(contextlib.nullcontext, functools.partial(compiling, *asked), name="behind")
+                 for asked in ((ends[0],), (ends[1], ValueError("no such program")))]
+        for end, (thread, outcome) in zip(ends, works, strict=True):
+            assert sys.getswitchinterval() <= 1e-4
+            end.set()
+            thread.join(60)
+            assert outcome.done()
+        assert max(held) <= 1e-4 and sys.getswitchinterval() == 0.003
+        with pytest.raises(ValueError):
+            works[1][1].result()
+    finally:
+        sys.setswitchinterval(own)
+
+
 ENDS = """
 import contextlib, json, time
 from dew.inference.engine import compiled_behind
@@ -724,8 +757,8 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
 def test_a_dropped_server_frees_its_cache_at_once(caplog):
     """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
     collector runs, so one built over the same name, or a trainer's step after it, has the room: a request's
-    tokens callback that held the server and failed left the log its text alone, though a handler keeps each
-    record it is handed (row 19847)."""
+    callbacks, on its tokens and on its end, that held the server and failed left the log their text alone,
+    though a handler keeps each record it is handed (row 19847)."""
     import gc
     import weakref
 
@@ -743,8 +776,9 @@ def test_a_dropped_server_frees_its_cache_at_once(caplog):
         raise ValueError(f"no reader for {held.slots} slots")
 
     ticket.add_tokens_callback(failing)
+    ticket.add_done_callback(failing)
     server.run()
-    assert any("no reader for 2 slots" in record.getMessage() for record in caplog.records)
+    assert sum("no reader for 2 slots" in record.getMessage() for record in caplog.records) > 1
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
     assert held
     gc.collect()
@@ -759,13 +793,11 @@ def test_a_dropped_server_frees_its_cache_at_once(caplog):
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("lies, serves", [((0,), (0,)), ((1,), (0,)), ((1, 0), (0, 1)), ((1, 0), (0,))],
                          ids=["here", "on another device", "in another order", "on fewer devices"])
-def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, serves):
+def test_a_reloaded_leaf_is_cast_once_onto_its_server(lies, serves):
     """A trainer's leaves whole on some devices, reloaded onto the server's: each lands in the served dtype
-    and placement, a kernel in the layout its server reads (`formats`), written once and owned, so the
-    trainer's arrays, one of the served dtype on the same devices among them, may go as soon as `reloaded`
-    returns. Borrowed, a leaf that lies so already stays where it lies, no second copy made."""
-    from jax.experimental.layout import Format, Layout
-
+    and placement, written once and owned, so the trainer's arrays, one of the served dtype on the same
+    devices among them, may go as soon as `reloaded` returns. Borrowed, a leaf that lies so already stays
+    where it lies, no second copy made."""
     source, target = (NamedSharding(Mesh(np.asarray([jax.devices()[at] for at in held]), ("rows",)),
                                     PartitionSpec()) for held in (lies, serves))
     values = {"kernel": np.arange(32, dtype=np.float32).reshape(4, 8) / 3,
@@ -775,15 +807,13 @@ def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, ser
                for name, value in values.items()}
     served = {name: jax.device_put(jnp.zeros(value.shape, kinds.get(name)), target)
               for name, value in values.items()}
-    formats = {"kernel": Format(Layout((0, 1)), target), "same": None, "bias": None}
-    owned = reloaded(checked(trained, served), served, formats=formats)
+    owned = reloaded(checked(trained, served), served)
     for leaf in trained.values():
         leaf.delete()
-    assert owned["kernel"].format.layout.major_to_minor == (0, 1)
     for name, leaf in owned.items():
         assert (leaf.dtype, leaf.sharding) == (served[name].dtype, target), name
         np.testing.assert_array_equal(leaf, jnp.asarray(values[name]).astype(leaf.dtype))
-    again = reloaded(owned, served, borrowed=True, formats=laid_formats(owned, formats))
+    again = reloaded(owned, served, borrowed=True)
     assert again["kernel"] is owned["kernel"]
 
 

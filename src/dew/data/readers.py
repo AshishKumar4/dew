@@ -412,6 +412,8 @@ class _Statistics:
         # What this process's mirrors do from the run's start, its measure's reads among them, not an
         # earlier reader's (`since`, rows 5220, 5221, 5258).
         self._own = since
+        # What the loading workers a reader started to measure its first worker did (`probed`).
+        self._probed: list[Mapping[str, float]] = []
 
     def observe(self, stream: _PerShare) -> None:
         self._published.append(stream._statistics)
@@ -431,11 +433,18 @@ class _Statistics:
         """Each corpus's counts the latest reader published of what it read past that prefix, by name."""
         return {name: counts for published in self._published for name, counts in published.counts.items()}
 
+    def probed(self, mirrored: Mapping[str, float]) -> None:
+        """Count what the mirrors of a loading worker a reader started to measure (`Loading.fitted`) did in
+        its read, as each loading worker's are (`workers_mirrors`)."""
+        self._probed.append(mirrored)
+
     def workers_mirrors(self) -> list[Mapping[str, float]]:
         """Each loading worker's mirror counters, which its readers' positions carried (`WorkerMirrors`,
-        row 4339): another process's, never this one's, which `Mirrored` counts."""
-        return [counts for published in (*self._published, *self._mirrored)
-                for process, counts in published.mirrors.items() if not process.startswith(f"{os.getpid()}:")]
+        row 4339), and those of each worker a reader measured (`probed`): another process's, never this
+        one's, which `Mirrored` counts."""
+        return [*(counts for published in (*self._published, *self._mirrored)
+                  for process, counts in published.mirrors.items()
+                  if not process.startswith(f"{os.getpid()}:")), *self._probed]
 
     def __call__(self) -> Mapping[str, float]:
         return statistics_of((self,))
