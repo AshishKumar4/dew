@@ -559,13 +559,13 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
 
 def test_a_kept_part_continues_sibling_questions_as_each_request_asks_them():
     """Two requests over one kept state, each asking two questions of which the second reads the first
-    (`siblings`), answer in one pass over the part as a server keeping none answers them (row 19902: their
-    questions' own documents, read again for a shared part, joined the second request's to the first's and
-    read its first question off other tokens)."""
+    (`siblings`), their first alike, answer in one pass over the part as a server keeping none answers them
+    (row 19902: their first questions' own documents, read again as a shared part, joined the second
+    request's to the first's and read its question off other tokens)."""
     layout = replace(ASKED, shared_state=4, siblings=True)
     task = replace(_task(seed=0), layout=layout, budget=Budget(options=4, lengths=2, counts=("most",)))
     bodies = [{"state": TICKET, "questions": {name: WIRE[name] for name in names}}
-              for names in (("team", "urgent"), ("severity", "team"))]
+              for names in (("team", "urgent"), ("team", "severity"))]
 
     def answered(server) -> list[dict]:
         futures = [server.submit(body) for body in bodies]
