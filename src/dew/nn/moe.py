@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import ClassVar, Protocol, Self, runtime_checkable
+from typing import ClassVar, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -43,7 +43,7 @@ from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.expert_low_rank import LowRank, LowRankSite
+from dew.nn.expert_low_rank import LowRank
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
@@ -105,7 +105,7 @@ from .expert_routes import (
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
-from .kept_slices import BankReads, Kept, KeptSite, beside_kept, stated_updates
+from .kept_slices import BankProjection, BankReads, Kept, beside_kept
 from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -2036,38 +2036,13 @@ def _exchange_combined[Parameters](
     return combined.reshape(*x.shape[:-1], combined.shape[-1]), observed
 
 
-@dataclasses.dataclass(frozen=True)
-class ExpertProjection:
-    """`ExpertMLP`'s projections of its dispatched rows (`expert_dispatch`'s `project`), a record of what
-    they read: its activation, its grouped products' implementation and precision, its gate's clamp, the
-    compute dtype, and which of its projections hold a delayed-scaling NVFP4 history (`ExpertLinear.history`,
-    row 12721), whose tensor scales the parameters it is handed hold after its kernels. A record is its
-    program's statement, so the dispatch's span (`_stored_primal`) keys every layer's alike; a method of the
-    layer bound to its variables stated none, and each call, derivative, rung and plan traced every expert
-    layer afresh (row 16953)."""
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ExpertProjection(BankProjection):
+    """`ExpertMLP`'s projections of its dispatched rows, by its activation and its gate's clamp beside what
+    every expert layer's read."""
 
     activation: GatedActivation
-    implementation: str
-    precision: PrecisionLike
     swiglu_limit: float | None
-    dtype: Dtype
-    delayed: tuple[bool, ...]
-    updates: tuple[LowRankSite | None, ...] = ()
-    """Each projection's adapter update (`ExpertLinear.low_rank`), its factors past the scales."""
-    kept: KeptSite | None = None
-    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
-    variants: int = 1
-    """The groups an expert its dispatch counts: an adapter set's, one an adapter (`Variants`)."""
-    accepts_mxfp8: ClassVar[bool] = True
-
-    def plain(self) -> Self:
-        """The projection of rows no adapter's own experts take (`kept_slices.beside_kept`)."""
-        return dataclasses.replace(self, kept=None)
-
-    def alone(self, updates: tuple[LowRankSite | None, ...]) -> Self:
-        """The projection of rows an adapter's own experts take, a matrix a group in the layer's own layout,
-        with those groups' `updates`."""
-        return dataclasses.replace(self, kept=None, variants=1, updates=stated_updates(updates))
 
     def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
         """Plan active local routes before forming a sort or any group tables."""
@@ -2269,9 +2244,9 @@ class ExpertMLP(nn.Module):
         # whole that run apart, their matrices last (`BankReads`).
         reads = BankReads.of(self._projections(), kernels, self.num_experts)
         kernels = reads.kernels
-        project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
-                                   compute, tuple(history is not None for history in histories), reads.sites,
-                                   reads.site, reads.each)
+        project = ExpertProjection(
+            self.implementation, self.precision, compute, tuple(history is not None for history in histories),
+            reads.sites, reads.site, reads.each, activation=self.activation, swiglu_limit=self.swiglu_limit)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)
