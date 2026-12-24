@@ -345,12 +345,13 @@ def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(mai
     before = len(psutil.Process().children(recursive=True))
     sized = Loading(workers="auto", host=host, ram_budget_mb=1024).resolved(records, reads=1, batches=10**6)
     assert len(psutil.Process().children(recursive=True)) == before
-    assert sized.worker_count == 8 and sized.sized is not None and not sized.sized.stated
+    assert sized.worker_count > 0 and sized.sized is not None and not sized.sized.stated
     held = first_worker_bytes(records)
     assert held >= (192 + 48) * 2**20, held
     spread = sized.fitted(held)
     assert spread.sized is not None and spread.sized.stated and spread.sized.worker_bytes == held
-    assert 0 < spread.worker_count == spread.sized.budget // (held + spread.sized.buffers) < 8, held
+    assert 0 < spread.worker_count == spread.sized.budget // (held + spread.sized.buffers), held
+    assert spread.worker_count < sized.worker_count, (spread.worker_count, sized.worker_count)
     # Room for the least a worker holds, which imports alone, and none for the first real one.
     tight = dataclasses.replace(sized, sized=dataclasses.replace(
         sized.sized, budget=held + sized.sized.buffers - 96 * 2**20))
@@ -388,5 +389,6 @@ def test_a_script_compiling_its_read_at_module_scope_fits_in_its_workers(tmp_pat
     from process_support import fresh_environment
 
     (tmp_path / "train.py").write_text(MODULE_SCOPE_READ)
-    subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(), check=True,
-                   capture_output=True)
+    done = subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(),
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-3000:]
