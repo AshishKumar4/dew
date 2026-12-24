@@ -91,32 +91,62 @@ def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
     assert all(leaf.unsafe_buffer_pointer() == own.unsafe_buffer_pointer() for leaf, own in read)
 
 
-def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over(monkeypatch):
+def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
     """A store a task owns on the devices (a load's, `projections.staged_owned`) has each run its scan reads
-    stacked by stage through the host, every layer's arrays given up before the first bank is placed, so the
-    devices hold one copy of the weights and no bank waits for a gap between layers; no decode step stacks a
-    run of its weights or states again (row
-    14219, where every step stacked a load's runs into their banks), and it draws what the same weights
-    held on the host draw (`tasks.resident`'s stacking)."""
+    stacked by stage through the host; no decode step stacks a run of its weights or states again (row 14219,
+    where every step stacked a load's runs into their banks), and it draws what the same weights held on the
+    host draw (`tasks.resident`'s stacking)."""
     from dew.nn.projections import packed_owned, staged_owned
 
     bound = hybrid_task(periodic_hybrid_model)
-    given = jax.tree.map(jnp.array, bound.variables)
-    layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(given)
-              if "layers_" in jax.tree_util.keystr(path)]
-    packed, freed, put = packed_owned(bound.model, given), [], jax.device_put
-
-    def recorded(*args, **kwargs):
-        freed.append(all(leaf.is_deleted() for leaf in layers))
-        return put(*args, **kwargs)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(jax, "device_put", recorded)
-        owned = staged_owned(bound.model, packed)
-    assert stacked_by_stage(owned["params"]) and freed and all(freed)
+    owned = staged_owned(bound.model, packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables)))
+    assert stacked_by_stage(owned["params"])
     assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=owned)), stacked
     loaded, host = bound.bind(owned), host_task(periodic_hybrid_model)
     for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
         assert_same_generation(loaded(prompt, budget, key=index), host(prompt, budget, key=index))
+
+
+@pytest.mark.parametrize("room", ["for a stack", "once the layers left", "in no gap"])
+def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them(monkeypatch, room):
+    """A load's layers stacked on a device whose allocator states its largest free block. Where one holds a
+    stack at any time, each stack goes back before the next leaves, so the host holds one, not the model's
+    weights (row 19958). Where none does until every layer has left, as on a device its weights nearly fill,
+    every stack waits. Where the stacks placed first leave none for the rest, they come back and all are
+    placed over a device that holds none. The weights are the same bits each way."""
+    from dew.nn.projections import packed_owned, staged_owned
+
+    bound = hybrid_task(periodic_hybrid_model)
+    packed = packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables))
+    layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(packed)
+              if "layers_" in jax.tree_util.keystr(path)]
+    expected = staged_owned(bound.model, jax.tree.map(jnp.array, packed))
+    banks, left, put = [], [], jax.device_put
+
+    def placed(*args, **kwargs):
+        left.append(sum(leaf.is_deleted() for leaf in layers))
+        banks.append(put(*args, **kwargs))
+        return banks[-1]
+
+    def block() -> int:
+        return {"for a stack": 1 << 30, "once the layers left": (1 << 30) * all(
+            leaf.is_deleted() for leaf in layers), "in no gap": (1 << 30) * (len(banks) < 2)}[room]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax, "device_put", placed)
+        patched.setattr(jax.Device, "memory_stats", lambda _: {
+            "bytes_limit": 1 << 40, "bytes_in_use": 0, "pool_bytes": 1 << 40,
+            "largest_free_block_bytes": block()})
+        owned = staged_owned(bound.model, packed)
+    jax.tree.map(np.testing.assert_array_equal, owned, expected)
+    stacks = len(set(left))
+    if room == "for a stack":
+        # A stack is placed each time another's rows have left.
+        assert left == sorted(left) and stacks == len(left) > 2, left
+    elif room == "once the layers left":
+        assert set(left) == {len(layers)}, left
+    else:
+        # The first two went early; every one, those two again, goes once all have left.
+        assert left[1] < left[2] == left[-1] and all(bank.is_deleted() for bank in banks[:2]), left
 
 

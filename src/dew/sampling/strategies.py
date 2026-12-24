@@ -1208,7 +1208,8 @@ def _chained(plan: Speculative, ops: DecodeOps, chain: _Chain, keys: jax.Array, 
     prediction depths in turn, or its loop's own first passes (`Speculative.draft_passes`), from a state of
     which the verify reads the slots past its cursors alone, writing them first. A turn through the depths is
     one loop body, whatever the block: unrolled, a program held each depth's block, or the loop's passes, once
-    for every token drafted."""
+    for every token drafted. Drafts that share the first turn's choice of keys (`Speculative.share_selection`)
+    unroll: each adds the token it was fed to the keys the next reads, a state no loop carries."""
     period = ops.depths if plan.draft_passes is None else 1
     steps = (jnp.arange(1, block_size), jnp.moveaxis(keys[:, 1:block_size], 1, 0),
              jnp.moveaxis(base[:, :block_size - 1], 1, 0))
@@ -1241,15 +1242,10 @@ def _chained(plan: Speculative, ops: DecodeOps, chain: _Chain, keys: jax.Array, 
         chain, candidate = stepped(chain, jax.tree.map(operator.itemgetter(at), steps), at % period)
         made.append(candidate)
 
-    # The first turn makes the choice of keys the others read (`Speculative.share_selection`).
-    opening = period if plan.share_selection else 0
-    turns = max(0, block_size - 1 - opening) // period
-    looped = turns * period if turns > 1 else 0
-    for at in range(min(opening, block_size - 1)):
-        one(at)
-    if looped:
+    turns = 0 if plan.share_selection else (block_size - 1) // period
+    if turns > 1:
         chain, found = lax.scan(cycle, chain, jax.tree.map(
-            lambda leaf: leaf[opening:opening + looped].reshape(turns, period, *leaf.shape[1:]), steps))
+            lambda leaf: leaf[:turns * period].reshape(turns, period, *leaf.shape[1:]), steps))
         made += [jax.tree.map(operator.itemgetter(turn), each) for turn in range(turns) for each in found]
     for at in range(len(made), block_size - 1):
         one(at)

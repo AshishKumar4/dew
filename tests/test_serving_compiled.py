@@ -21,8 +21,9 @@ from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
-from dew.nn.kv_cache import leaf_name
+from dew.nn.kv_cache import KVCache, leaf_name
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
@@ -37,8 +38,9 @@ def on_gpus(target: str, devices: int = 1):
     sharding = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
-        return jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding), tree)
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=sharding.with_memory_kind("pinned_host") if on_host(leaf)
+            else sharding), tree)
 
     return mesh, sharding, placed
 
@@ -71,7 +73,8 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     with compiling_for(target, mesh):
         formats, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
+            serving_kernel.state_shardings(
+                mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
         programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
         size, held = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)), server.sizes.whole
         (call,) = (server.programs.admitting_calls({size: [held]}) if admitting
@@ -203,6 +206,19 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
+
+
+def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100():
+    """A server over loaded weights whose cache lies in host memory (`KVCache.offloaded`), its step compiled
+    for an H100: each layer's keys and values are brought over by the scan's own index, behind the barrier
+    that keeps them a layer's slice, by the count the loop carries XLA failed to compile it."""
+    decoder = wide_decoder(num_layers=3)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=2, capacity=256,
+                              cache=DenseKV(KVCache(offloaded=True)))
+    assert any(on_host(leaf) for leaf in jax.tree.leaves(server.cache))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm90", admitting=False))
+    assert any(each.opcode == "while" for each in hlo.instructions(module))
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():

@@ -22,6 +22,7 @@ splits back into its members each in the collection it was in.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -259,6 +260,31 @@ def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup],
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
+class _Bank:
+    """A run's `rows`, device arrays placed alike that their caller gives up, which stack into one leaf, their
+    leading `lead` dimensions before each row's own, placed at `sharding` (`_banked`)."""
+
+    rows: tuple[jax.Array, ...]
+    lead: tuple[int, ...]
+    sharding: jax.sharding.Sharding
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (*self.lead, *self.rows[0].shape)
+
+    @property
+    def nbytes(self) -> int:
+        """The bytes its largest shard takes on a device of this process, none where it holds none of them."""
+        shards = self.rows[0].addressable_shards
+        return len(self.rows) * max((shard.data.nbytes for shard in shards), default=0)
+
+    def staged(self) -> _OnHost:
+        """The leaf on the host, its rows freed on the devices."""
+        return _to_host(self.rows, lambda parts: np.stack(parts).reshape((*self.lead, *parts[0].shape)),
+                        self.shape, self.sharding)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
 class _OnHost:
     """A leaf of `shape` this process holds on the host, off the devices it goes back to: each device's shard
     of it (`shards`), placed at `sharding` (`placed`)."""
@@ -268,10 +294,17 @@ class _OnHost:
     sharding: jax.sharding.Sharding
     dtype: np.dtype
 
-    @property
-    def nbytes(self) -> int:
-        """The bytes its largest shard takes on a device."""
-        return max((shard.nbytes for shard in self.shards.values()), default=0)
+    def fits(self) -> bool:
+        """Whether each device it goes to has a free block for its shard now (`dew.telemetry.room.placeable`);
+        True of a device that states no memory, and of one it goes to beside its default memory."""
+        from dew._devices import device_memory
+        from dew.telemetry.room import placeable, unclaimed
+
+        def holds(device: Device, shard: np.ndarray) -> bool:
+            memory = device_memory(device)
+            return (not memory or self.sharding.memory_kind not in (None, device.default_memory().kind)
+                    or shard.nbytes <= placeable(memory, unclaimed(device, memory)))
+        return all(holds(device, shard) for device, shard in self.shards.items())
 
     def placed(self) -> jax.Array:
         """The leaf on its devices, in its sharding's memory space."""
@@ -316,9 +349,9 @@ def _handed_over(leaves: Sequence[_Array]) -> _Array:
 
 def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
     """A run's rows (`StackView.stage_form`'s order) stacked into one leaf whose leading `shape` they fill,
-    each row a device array its caller gives up (an owned load's layer, a quantization's new row): on the
-    host (`_to_host`), each row freed, for its caller to place at the rows' placement past the stack once
-    every run's rows are (`staged_owned`). A bank's rows read as they are read (`StoredRow`), all of them in
+    each row a device array its caller gives up (an owned load's layer, a quantization's new row): the
+    `_Bank` of them, for its caller to stack through the host at the rows' placement past the stack
+    (`_banked`). A bank's rows read as they are read (`StoredRow`), all of them in
     its order, are that bank, which another tree holds; some of them stack on its devices, and host rows on
     the host (`layer_names.stacked_rows`). Rows placed apart are refused, as a trainer refuses them: a scan
     reads a run's layers alike."""
@@ -336,8 +369,37 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
     if apart is not None:
         raise ValueError(f"a run's layers are placed apart ({sharding} and {apart}), and its scan reads them "
                          "stacked as one; place a run's layers alike")
-    return _to_host(list(rows), lambda parts: np.stack(parts).reshape((*shape, *parts[0].shape)),
-                    (*shape, *first.shape), _leading_whole(sharding, len(shape)))
+    return _Bank(tuple(rows), shape, _leading_whole(sharding, len(shape)))
+
+
+def _banked(leaves: list) -> None:
+    """Each `_Bank` among `leaves` stacked in its place through the host, the largest first. One goes to its
+    devices as soon as they have a block for it (`_OnHost.fits`), so the host holds one at a time where they
+    have room, and where the weights nearly fill them those that wait for more rows to leave: a run's rows
+    lie between other layers', and freed they leave gaps a layer wide, which hold no bank until those beside
+    them go too. Where a bank waits still once every row has left, for those placed lie among the gaps, they
+    come back, and all go to devices that hold none of them, the largest first."""
+    waiting: collections.deque[tuple[int, _OnHost]] = collections.deque()
+    settled: list[int] = []
+
+    def place(at: int, held: _OnHost) -> None:
+        leaves[at] = jax.block_until_ready(held.placed())
+
+    for at in sorted((at for at, leaf in enumerate(leaves) if isinstance(leaf, _Bank)),
+                     key=lambda at: leaves[at].nbytes, reverse=True):
+        waiting.append((at, leaves[at].staged()))
+        leaves[at] = None
+        while waiting and waiting[0][1].fits():
+            # Named nowhere once placed, so the host holds no second stack as the next is staged.
+            settled.append(waiting[0][0])
+            place(*waiting.popleft())
+
+    def taken_back(at: int) -> tuple[int, _OnHost]:
+        leaf = leaves[at]
+        return at, _to_host([leaf], lambda parts: parts[0].copy(), leaf.shape, leaf.sharding)
+
+    for at, held in (*map(taken_back, settled if waiting else ()), *waiting):
+        place(at, held)
 
 
 def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.Sharding:
@@ -485,18 +547,15 @@ def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Vari
 def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
     """`variables`, a tree its caller owns and gives up, with each run `model`'s decode scans on one stage
     (`decoder_stages.decoding`: every run of like layers, unless the run names separate calls) stacked by
-    stage as that scan reads it in place (`layer_names.scanned_store`), through the host
-    (`_handed_rows`), so the devices hold one copy of the weights at most and no call stacks a run again
-    (row 14219: a decode over a store held a layer at a time stacked every run into its bank each step).
-    Every run's rows leave the devices before any bank is placed, the largest bank first: a run's rows lie
-    between other layers', so freed a run at a time they left gaps a layer wide, none of which held a bank.
-    The host holds every stacked run meanwhile, nearly all the weights of a deep model. A bank's rows read as
-    they are read (`StoredRow`), which a quantization leaves as stored, are that bank again; one no run stacks
-    is read where its bank lies (`layer_names.materialized`). A leaf of `borrowed` (the tree a quantization
-    reads, which its task keeps) is never given up: a run holding one stacks where it lies
-    (`layer_names.stacked_rows`). A tree split for training (`dew.batch.freeze`) stays on its layers, its
-    frozen members and their flags held by a layer's paths; a task reads its tree whole (`thaw`) and stacks
-    that."""
+    stage as that scan reads it in place (`layer_names.scanned_store`), through the host (`_banked`), so
+    the devices hold one copy of the weights at most, the host what they have no room for yet, and no call
+    stacks a run again (row 14219: a decode over a store held a layer at a time stacked every run into its
+    bank each step). A bank's rows read as they are read (`StoredRow`), which a quantization leaves as stored,
+    are that bank again; one no run stacks is read where its bank lies (`layer_names.materialized`). A leaf of
+    `borrowed` (the tree a quantization reads, which its task keeps) is never given up: a run holding one
+    stacks where it lies (`layer_names.stacked_rows`). A tree split for training (`dew.batch.freeze`) stays on
+    its layers, its frozen members and their flags held by a layer's paths; a task reads its tree whole
+    (`thaw`) and stacks that."""
     from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
 
@@ -512,9 +571,7 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
         stored = scanned_store(model, variables, stack=stack)
     leaves, structure = jax.tree.flatten(stored)
     del stored
-    for at in sorted((at for at, leaf in enumerate(leaves) if isinstance(leaf, _OnHost)),
-                     key=lambda at: leaves[at].nbytes, reverse=True):
-        leaves[at] = jax.block_until_ready(leaves[at].placed())
+    _banked(leaves)
     return materialized(structure.unflatten(leaves))
 
 

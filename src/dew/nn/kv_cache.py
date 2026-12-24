@@ -56,7 +56,7 @@ from dew.nn.derivatives import Realization, Statement, bind, with_gradients_form
 from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
-from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
+from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
 from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.kv_formats import KVDtype, ScalePair, dequantize, format_of, hadamard, quantize, rotated
 from dew.nn.paged_entries import (
@@ -728,13 +728,16 @@ class Banked(struct.PyTreeNode):
         return jax.lax.dynamic_index_in_dim(self.bank, self.layer, 0, keepdims=False)
 
 
-def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None) -> dict:
+def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
+                   hosted: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
     storage leaf (`POOLED`) the run's bank with the layer (`Banked`), which the layer's `KVStore` reads
-    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice. With `rows` (a
-    call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows `rows` names
-    of its own: a bank's layer slice gathered and written back where it lies, a layer's slice gathered, a
-    paged store's leaves as they are (regrouped by their pages before the call, `deferred_runs`)."""
+    and writes in place, one in host memory at the layer as `hosted` counts it where a loop counts its layers
+    twice (`decoder_stack._scanned_run`); every other leaf (a cursor, a recurrent state) the layer's slice.
+    With `rows` (a call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows
+    `rows` names of its own: a bank's layer slice gathered and written back where it lies, a layer's slice
+    gathered, a paged store's leaves as they are (regrouped by their pages before the call,
+    `deferred_runs`)."""
     paged = _paged_stores(cache)
 
     def at(path, leaf):
@@ -745,7 +748,8 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
                 return jnp.take(held, rows, axis=0)
             mine = jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
             leaf = jax.lax.dynamic_update_index_in_dim(leaf, jnp.take(mine, rows, axis=0), layer, 0)
-        return Banked(leaf, layer) if held is None else held
+        return held if held is not None else Banked(leaf, hosted if hosted is not None and on_host(leaf)
+                                                    else layer)
 
     return jax.tree_util.tree_map_with_path(at, cache)
 
@@ -1385,9 +1389,12 @@ class KVStore:
         """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
         them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
         (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on, no mesh axis left to XLA to
-        split them around its one launch (`sharding.per_shard`)."""
+        split them around its one launch (`sharding.per_shard`); and no other kernel is named for the steps
+        that read it (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
         from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
+        if forced(Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'template'):
+            return False
         pool = self._get(self.payloads[0][0])
         if not (template.on_gpu() and decode_attention.fast_form() and not automatic_axes()
                 and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
