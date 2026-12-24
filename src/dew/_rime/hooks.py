@@ -242,6 +242,11 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
         return [_bitcast(builder, args[0], eqn.invars[0].aval.dtype, eqn.params["new_dtype"])]
     if name in _UNARY:
         return [builder.unary(_UNARY[name], args[0])]
+    if name in ("max", "min") and _unsigned(eqn.outvars[0].aval.dtype):
+        # An unsigned word's larger or smaller of two, its comparison's choice: a program's min and max are an
+        # FP32 value's (an E8M0 scale's decode clamps its exponent so, `bits.E8M0_SCALE_FORM`).
+        first = builder.binary("gt" if name == "max" else "lt", args[0], args[1])
+        return [builder.select(first, args[0], args[1])]
     if name in _BINARY:
         return [builder.binary(_BINARY[name], args[0], args[1])]
     if name in _COMPARE:
@@ -250,6 +255,9 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
         return [builder.binary(_LOGIC[name], args[0], args[1])]
     if name == "not" and eqn.outvars[0].aval.dtype == jnp.bool_:
         return [builder.not_(args[0])]
+    if name == "not" and _unsigned(eqn.outvars[0].aval.dtype):
+        # An unsigned word's complement: its bits against all ones (a LOP3 table's minterms).
+        return [builder.binary("bxor", args[0], builder.integer(0xFFFFFFFF))]
     if name == "select_n" and len(args) == 3:
         return [builder.select(args[0], args[2], args[1])]
     if name == "integer_pow":
