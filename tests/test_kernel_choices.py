@@ -157,7 +157,7 @@ def test_only_the_retained_selector_decisions_reach_the_diagnostics(caplog):
 def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages(monkeypatch):
     """Where Rime's PJRT plugin compiles the program, a selector runs Rime's composites or JAX's own
     operations, and a launch in one of XLA's kernel languages is refused before any of its requirements is
-    asked, a generic one too; named, it raises. Within an assumed target XLA compiles for, all run."""
+    asked, a generic one too; named, it raises. Where XLA compiles the program, all run."""
     from dew.nn.kernels import selection
 
     asked: list[str] = []
@@ -189,5 +189,5 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
         assert refused.first.code == "compiler" and asked == []
     else:
         raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the program")
-    with generation.assumed("sm100"):
-        assert selection.decided(selection.Op(choice, (mosaic, rime, xla)), "assumed call").kernel == "mosaic"
+    monkeypatch.undo()
+    assert selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles").kernel == "mosaic"
