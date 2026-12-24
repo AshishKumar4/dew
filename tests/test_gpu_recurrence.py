@@ -555,7 +555,7 @@ FAMILIES = {"two-role walk": walk_cells,
             "port against fla": fla_port_cells, "decode": decode_cells}
 """The recurrence cells by family, each family a test of its own: the planner times and packs each, and one
 family's failure hides no other's (a single flow of every family ran past a GPU job's time limit). The
-template's stability a family a form and product: every form's in one held an sm90 tier's dry prepare past its
+template's stability a family a form and product: every form's in one held an sm90 tier's prepare past its
 container's memory; a form's forward and gradient together the longest, two such past a prepare group's time
 (row 12429). Port training (GDN, KDA, fla-port) and decode run as separate families so `conftest.release()`
 frees compiled executables and device memory between layers (row 14212). The Mosaic mainloop's forward and
@@ -578,7 +578,7 @@ def test_the_recurrences_run_on_this_gpu(family):
     kept for a GPU-only fault by name, the fewest others covering its native axes, every other the CPU's,
     interpreted and through the compile gate), each one's failure kept and all raised together. Every
     compiled program and held trace released after each family (`conftest.release`: JAX's, the float64
-    terms walk's and Dew's own programs'): a dry prepare runs a group's families in one process, which kept
+    terms walk's and Dew's own programs'): a prepare runs a group's families in one process, which kept
     every one's (a process of four template stability families killed for memory in its fifth; clearing
     JAX's caches after each, none; row 12881)."""
     import conftest

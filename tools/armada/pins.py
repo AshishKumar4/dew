@@ -9,21 +9,16 @@ import grading
 
 def pytest_addoption(parser):
     parser.addoption("--selection-out", help="write the selected nodes, GPU generations and file errors here")
-    parser.addoption("--prepare-only", action="store_true",
-                     help="keep only dry-prepare items (`prepares.is_prepare_item`) without passing -m")
 
 
 def pytest_configure(config):
     if path := config.getoption("selection_out"):
-        config.pluginmanager.register(
-            Selected(Path(path), prepare_only=bool(config.getoption("prepare_only")))
-        )
+        config.pluginmanager.register(Selected(Path(path)))
 
 
 class Selected:
-    def __init__(self, path: Path, *, prepare_only: bool = False):
+    def __init__(self, path: Path):
         self.path = path
-        self.prepare_only = prepare_only
         self.errors: set[str] = set()
         self.diagnostics: dict[str, list[str]] = {}
         self.skipped_imports: dict[str, list[str]] = {}
@@ -47,18 +42,11 @@ class Selected:
     def pytest_collection_finish(self, session):
         pinned: dict[str, set[str] | None] = {}
         nodes: dict[str, dict[str, list[str]]] = {}
-        predicate = None
-        if self.prepare_only:
-            import prepares
-            predicate = prepares.is_prepare_item
         for item in session.items:
             name = grading.owning(item.nodeid)
             if name in self.errors:
                 continue
-            users = bool(item.get_closest_marker("users_process"))
-            if predicate is not None and not predicate(item, users=users):
-                continue
-            mode = "users" if users else "lane"
+            mode = "users" if item.get_closest_marker("users_process") else "lane"
             nodes.setdefault(name, {}).setdefault(mode, []).append(item.nodeid)
             own = {str(g) for mark in item.iter_markers("generations") for g in mark.args}
             if not own:
