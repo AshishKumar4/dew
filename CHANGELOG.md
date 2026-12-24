@@ -41,6 +41,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A cold server on a device that states its memory compiles the one step that takes its first prompts, where it
   compiled two smaller ones first to judge its room by. Later, a prompt whose own step is not compiled yet runs
   at once in a compiled one, padded to its width or in pieces of it.
+- A speculative block's program holds each prediction depth, or the loop's passes that draft, once, however
+  many tokens it drafts. It held one for every token drafted, each traced and compiled apart. A block copies no
+  drafted layer's keys and values to keep them as they were before the draft.
 - A served speculative block checks its drafts over the cache where it lies. Each layer copied every row's pages
   first, and sorted their slots to find what each draft reads.
 - A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
