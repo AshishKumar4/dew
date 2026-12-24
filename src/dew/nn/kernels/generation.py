@@ -23,6 +23,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from dew._devices import CUDA_LOWERINGS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -334,7 +335,7 @@ def target_key() -> str:
     process's or an assumed one's, by their digest; any other backend by its name."""
     import jax
 
-    if assumption() is not None or jax.default_backend() == "gpu":
+    if assumption() is not None or is_gpu(jax.default_backend()):
         return gpu_target()._rime_handle.semantic_key()
     return jax.default_backend()
 
@@ -360,7 +361,7 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         # the call is placed on (`placed_device`).
         device = jax.local_devices()[0] if assumption() is not None else placed_device()
         # A device of this process's or a compile-only one; an abstract mesh's states its kind alone.
-        real = isinstance(device, jax.Device) and device.platform == 'gpu' and assumption() is None
+        real = isinstance(device, jax.Device) and is_gpu(device.platform) and assumption() is None
         if real and gpu_placed():
             _one_kind(_run_devices())
         return _resolved(device, device_generation(), real)
@@ -708,7 +709,7 @@ def device_target(device) -> GpuTarget:
     is checked against before it loads (`dew.training.ahead.BuildTarget`)."""
     import jax
 
-    physical = device.platform == 'gpu' and not isinstance(device, jax.sharding.AbstractDevice)
+    physical = is_gpu(device.platform) and not isinstance(device, jax.sharding.AbstractDevice)
     return _resolved(device, _generation(device), physical)
 
 
@@ -747,7 +748,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
     alias ('a100'). Raises `ValueError` for a call placed on no GPU and for a part Dew knows nothing of."""
     from dew.nn.kernels.templates import bundles
 
-    if part is None and assumption() is None and (placed := placed_device()).platform != 'gpu':
+    if part is None and assumption() is None and not is_gpu((placed := placed_device()).platform):
         raise ValueError(f"the device a call is placed on is a {placed.platform}, not a GPU; "
                          f"name a part to read its facts")
     target = gpu_target(part)
@@ -1242,7 +1243,7 @@ def bf16_dot_runs() -> bool:
     return not generation.startswith('sm') or int(generation[2:]) >= BF16_GPU
 
 
-LAUNCHED_TRIPS = ('cuda', 'rocm')
+LAUNCHED_TRIPS = (*CUDA_LOWERINGS, 'rocm')
 """The lowering platforms whose XLA loops run each trip's kernels as launches of their own (a GPU's: a
 binary search's log2(K) trips cost a speculative verify far more than its attention), so a loop unrolled into
 one program saves a launch a trip; a CPU's and a TPU's loop runs within its one program."""
@@ -1447,12 +1448,13 @@ def _run_devices():
 
 
 def backend() -> str:
-    """The platform a call's code is chosen for: `placed_platform()`, or within `assumed` the
-    assumed generation's, 'gpu' for an `smXY` and 'tpu' for a TPU's, so a choice keyed on the
-    platform acts as on that device while a step traces for it on another; an `interpreted` assumption's
-    the placed platform's, where its kernels run."""
+    """The platform a call's code is chosen for: `placed_platform()`, 'gpu' for any GPU's (`is_gpu`), or
+    within `assumed` the assumed generation's, 'gpu' for an `smXY` and 'tpu' for a TPU's, so a choice keyed
+    on the platform acts as on that device while a step traces for it on another; an `interpreted`
+    assumption's the placed platform's, where its kernels run."""
     if (found := assumption()) is None or found.interpreted:
-        return placed_platform()
+        placed = placed_platform()
+        return 'gpu' if is_gpu(placed) else placed
     generation = found.generation
     if generation.startswith('sm'):
         return 'gpu'
