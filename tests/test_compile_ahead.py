@@ -280,7 +280,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     from dew.nn.kernels.generation import assumed, gpu_target
     from dew.training import compiler as compiler_mod
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
-    from dew.training.distributed import under_numerics
+    from dew.training.distributed import trainer_scope
 
     assert ahead.pretrace_loaded(None, devices=list(mesh.devices.flat), has_sampled=False) is None
     mismatched = {**ahead.pretrace_key, "xla_flags": "--xla_gpu_force_compilation_parallelism=99"}
@@ -299,7 +299,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         raise AssertionError("a step the artifact admits before its trace is traced")
 
     live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
-    with (under_numerics(live_trainer.numerics), assumed(ahead.target, portable=False),
+    with (trainer_scope(live_trainer.numerics), assumed(ahead.target, portable=False),
           pytest.MonkeyPatch.context() as mp):
         mp.setattr(Executable, "loaded", stop_at_load)
         mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
@@ -2030,7 +2030,7 @@ def _cpu_fit(path, count, *, build):
 
     from dew.nn.kernels.generation import gpu_target
     from dew.training import Inspection, ahead
-    from dew.training.distributed import under_numerics
+    from dew.training.distributed import trainer_scope
 
     fit = {"steps": 3, "eval_every": 2, "log_every": 1}
 
@@ -2047,7 +2047,7 @@ def _cpu_fit(path, count, *, build):
         trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
                           advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
         if build:
-            with under_numerics(trainer.numerics), ahead.stepping_whole():
+            with trainer_scope(trainer.numerics), ahead.stepping_whole():
                 plan = trainer._fit_plan(data, **fit)
                 trainer._reading(data, steps=3)
                 start = trainer._started()

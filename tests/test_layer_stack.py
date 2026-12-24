@@ -9,6 +9,7 @@ tree, the logits, the decode path, the loss and the gradients to the plain
 loop's, with the largest observed difference written beside each bound.
 """
 
+import contextlib
 import functools
 import json
 from pathlib import Path
@@ -993,3 +994,47 @@ def test_a_scanned_stack_under_a_scoped_capture_of_a_method_keeps_its_non_array_
     assert layers == [f"layers_{index}" for index in range(4)], layers
     for index in range(4):
         assert not isinstance(kept[f"layers_{index}"]["mlp"]["_activation"][0], jax.Array)
+
+
+def test_a_trainers_programs_scan_their_decoders_like_layers():
+    """A trainer's step runs each run of its decoder's like layers as one scanned body where nothing names a
+    layer scan (`decoder_stages.trained`): its compiled step loops as the step a caller naming the scan
+    compiles, where the unrolled reference arm's loops over no layer; outside a trainer's scope a call runs
+    the layers apart; and a run's config naming the unrolled loop is refused (`dew.config.Diagnostics`)."""
+    import optax
+    from model_support import stacked
+
+    from dew.config import Diagnostics
+    from dew.kernels import Kernels
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import Trainer
+    from dew.training.distributed import trainer_scope
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
+    variables = model.init(jax.random.key(0), tokens)
+
+    def scans() -> int:
+        return str(jax.make_jaxpr(lambda held: model.apply(held, tokens))(variables)).count("scan[")
+
+    outside = scans()
+    with trainer_scope(None):
+        inside = scans()
+    assert inside > 0 == outside, (inside, outside)
+
+    batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
+
+    def loops(scope: bool | None = None) -> int:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
+                          mesh=MeshSpec())
+        trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+        with contextlib.nullcontext() if scope is None else stacked(scope):
+            state = trainer.initial_state()
+            trainer.compile(state, batch)
+        return trainer.executable.as_text().count(" while(")
+
+    default, named, reference = loops(), loops(scope=True), loops(scope=False)
+    assert default == named > reference, (default, named, reference)
+    with pytest.raises(ValueError, match="layer_scan='plain'"):
+        Diagnostics(kernels=Kernels(layer_scan="plain"))

@@ -144,28 +144,15 @@ def _teacher_numerics(*, in_recipe: bool) -> Iterator[None]:
     low-precision recipe (`Numerics.low_precision`), the teacher, which trains nothing, computing its targets
     at its own stated precision and the recipe the student's alone (row 17561: a run's FP8 recipe quantized
     the teacher's projections and moved the KL's targets); the run's own where the teacher is `in_recipe`, as
-    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612). Its stacks run as
-    they are stored (`_teacher_scanned`)."""
+    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612). Its stacks scan as
+    every stack a trainer traces does (`decoder_stages.trained`)."""
     from dew.nn.kernels.generation import numerics, run_precision
 
-    with _teacher_scanned():
-        if in_recipe:
-            yield
-            return
-        with run_precision(replace(numerics(), low_precision=None)):
-            yield
-
-
-def _teacher_scanned() -> contextlib.AbstractContextManager:
-    """Within the block, the teacher's stacks scanned where the run names no `layer_scan`: the teacher trains
-    nothing, so the run stores each scanned run of its layers as one bank (`DecoderBank.root`,
-    `dew.training.execution.held_banks`), which its scan reads a layer an iteration, each layer's gather
-    behind the one before (row 19635), and plans its runs as it reads them (`_teacher_sites`). A
-    `layer_scan` the run names is honoured: under 'plain' the teacher's layers stay its own."""
-    from dew.nn.kernels.generation import Choice, chosen, kernel_named
-
-    return (contextlib.nullcontext() if kernel_named(Choice.LAYER_SCAN) is not None
-            else chosen(layer_scan="scanned"))
+    if in_recipe:
+        yield
+        return
+    with run_precision(replace(numerics(), low_precision=None)):
+        yield
 
 
 def _schedule(value: Weight) -> optax.Schedule:
@@ -809,8 +796,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         of its tree and for its step's join of them (`_teacher_variables`)."""
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shared,
                               is_leaf=bank_row)
-        with _teacher_scanned():
-            return self.teacher.bank_sites(_beside(teacher, shapes))
+        return self.teacher.bank_sites(_beside(teacher, shapes))
 
     def _teacher_variables(self, params: Variables) -> Variables:
         """The teacher's variables as its step's model reads them, its `shared_frozen` leaves the student's

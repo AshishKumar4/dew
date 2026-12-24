@@ -175,6 +175,13 @@ class Diagnostics:
     docs/performance.md records what was measured.
     """
 
+    def __post_init__(self):
+        # A run's programs are a trainer's, whose stacks scan (`decoder_stages.trained`): the unrolled loop is
+        # a test's reference arm alone, which no run names.
+        if self.kernels.layer_scan == "plain":
+            raise ValueError("a run scans its decoders' like layers: diagnostics.kernels.layer_scan='plain' "
+                             "unrolls them, which no run trains; name no layer_scan")
+
 
 @dataclasses.dataclass(frozen=True)
 class Located:

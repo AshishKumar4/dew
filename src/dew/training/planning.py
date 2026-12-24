@@ -35,7 +35,6 @@ from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
-from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.protocols import COPIES_SCOPE, Looped
@@ -337,13 +336,6 @@ class Probe:
         return cls(split, rows_of(candidate.micro), rung, fit, headroom,
                    None if stats is None else stats.temp, None if stats is None else stats.argument,
                    beside=beside, weight_gathers=gathers, stopped=stats is not None and stats.stopped)
-
-    def regathered(self) -> float | None:
-        """The bytes its backward gathers of the step's weights (`weight_gathers`), None where none were read
-        or some gather's phase was not (its `unknown` bytes)."""
-        if self.weight_gathers is None or self.weight_gathers.get("unknown", 0) > 0:
-            return None
-        return self.weight_gathers["backward"]
 
     def record(self) -> dict[str, JSON]:
         return {"split": self.split, "rows": self.rows, **self.rung, "fits": self.fits,
@@ -956,9 +948,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         offloading at the last fitting top rung with its exact head settings restored."""
         # A frontier rung that misses is no checkpoint's rung missing (`fits_here`).
         self.resumed = None
-        admitted, plan = self.rung_now(), self.current()
-        regathered = next((probe.regathered() for probe in reversed(self.probes)
-                           if probe.fits and probe.split == split and probe.rung == plan), None)
         fewer, found = list(candidates[:candidates.index(split)]), []
         top = (split, self.rung_now()) if offloads(self.objective) else None
         while fewer and recompute_more(self.objective, self.base) and not self.past_selective():
@@ -973,17 +962,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if top is not None:
             self.at(top[1])
             if remat_offloaded(self.objective) and self.fits_here(top[0]):
-                found.append(self.probes[-1])
-        if regathered and not admitted.gathered and not decoder_stages.scanned():
-            # Where the plan's compile gathers weights again in its backward, the plan keeping each layer's
-            # gathered compute weights for it, at its split and rung: another program, its speed and room its
-            # compile's to tell (row 14441), listed where its backward is read to gather less, else holding
-            # more for no fewer gathers. None where the plan keeps them already, whatever it gathers again (a
-            # split vector, which no product names): that sibling is the plan. An unrolled stack's alone: a
-            # scanned run's products are the partitioner's, which gather through no kept copy.
-            self.at(dataclasses.replace(admitted, gathered=True))
-            kept = self.probes[-1].regathered() if self.fits_here(split) else None
-            if kept is not None and kept < regathered:
                 found.append(self.probes[-1])
         return tuple(found)
 

@@ -8,7 +8,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -45,26 +45,46 @@ if TYPE_CHECKING:
 LOOPED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("looped", default=False))
 """Whether the stack runs a part of a looped decoder's walk (`looping._part`): its prelude, a pass of its
-block or its coda, whose like layers it scans where the run names no layer scan (`scanned`). The outer
-trace's state, no kernel's price."""
+block or its coda, whose like layers it scans where the run names no layer scan (`scanned`), outside a
+trainer's programs too. The outer trace's state, no kernel's price."""
+
+TRAINED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("trained", default=False))
+"""Whether a trainer traces the program (`trained`): its stacks scan their like layers (`scanned`). The
+outer trace's state, no kernel's price."""
+
+
+@contextlib.contextmanager
+def trained() -> Iterator[None]:
+    """Within the block, a trainer's programs (`dew.training.distributed.trainer_scope`): every decoder stack
+    scans its like layers (`scanned`), one body traced, lowered and compiled for each run of them, where an
+    unrolled stack traced, lowered and compiled every layer apart (minutes of a deep model's first step). A
+    run's config names no other form (`dew.config.Diagnostics`); the unrolled loop a caller names
+    (`generation.chosen(layer_scan="plain")`) is a check's reference arm alone."""
+    token = TRAINED.set(True)
+    try:
+        yield
+    finally:
+        TRAINED.reset(token)
 
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
     """Whether a stack scans its like layers, as the run names (`layer_scan`) or, where it names neither form,
-    as follows. Layers a store holds apart, a training step's, run as separate calls: a scan saves compilation
-    work but can copy residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped
-    decoder's parts scan their like layers: each part, and each pass of its block again, would trace, lower
-    and compile every layer (rows 16223, 16551). So does `decoder`, bound to a store that holds its
-    parameters' runs stacked on one stage (a decode's, `decoding`): each layer reads its rows where the run
-    lies, which separate calls would cut out of it again, and the program holds each run's body once whatever
-    its depth. On an Explicit mesh (such as a gathered loop's region, `loop_gathering._placed_passes`),
-    stackability is derived from actual per-layer leaf placements (`_explicit_stackable`, row 17118)."""
+    as follows. A trainer's programs scan them (`trained`): one body traced, lowered and compiled for each
+    run, where an unrolled stack compiled every layer apart. So do a looped decoder's parts: each part, and
+    each pass of its block again, would trace, lower and compile every layer (rows 16223, 16551). So does
+    `decoder`, bound to a store that holds its parameters' runs stacked on one stage (a decode's,
+    `decoding`): each layer reads its rows where the run lies, which separate calls would cut out of it
+    again, and the program holds each run's body once whatever its depth. Elsewhere layers a store holds
+    apart run as separate calls. On an Explicit mesh (such as a gathered loop's region,
+    `loop_gathering._placed_passes`), stackability is derived from actual per-layer leaf placements
+    (`_explicit_stackable`, row 17118)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    if LOOPED.get():
+    if LOOPED.get() or TRAINED.get():
         return True
     held = {} if decoder is None else decoder.variables.get('params', {})
     return 'stages' in held and stage_count(held) == 1

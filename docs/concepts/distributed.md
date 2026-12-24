@@ -233,15 +233,15 @@ Cached autoregressive generation decodes whole sequences: a task's call and a se
 
 ## Layer scan and pipeline
 
-In training, every decoder layer compiles as its own code by default. `dew.kernels.use(layer_scan="scanned")` compiles a repeated group of layers once and loops over it. The group can be one layer or a repeating pattern, such as Qwen3.5's three delta nets and an attention layer. The variables keep one entry per layer either way.
+A trainer compiles each repeated group of decoder layers once and loops over it (`layer_scan="scanned"`). The group can be one layer or a repeating pattern, such as Qwen3.5's three delta nets and an attention layer. The variables keep one entry per layer. A run config refuses `diagnostics.kernels.layer_scan="plain"`.
 
 Generation and serving run layer by layer by default too, except a looped decoder's, whose block scans its like layers on every pass and reads them stacked. `dew.kernels.use(layer_scan="scanned")` scans any decoder's layers. A server then starts sooner, because it compiles a step for every shape it runs. But on a GPU, every step that admits a prompt or runs more than 16 tokens copies each layer's matrices out of their stack first, so it decodes slower. It covers weights that `dew.pipeline` or `from_run` loads, and weights you pass as host arrays. Weights you pass already on a device, such as a training state's, are stacked beside the copy you hold, so the device holds them twice.
 
-In a training step, scanning compiles faster but can run slower and use more memory. On a 4B decision model over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA copies each saved activation into the loop's stack and out again. Measure both on your model and hardware.
+In a training step, scanning compiles faster but can run slower and use more memory. On a 4B decision model over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA copies each saved activation into the loop's stack and out again.
 
 A task that loads its own weights, from `dew.pipeline` or `from_run`, stores scanned layers stacked, under `stages`. `dew.nn.backbones.layer_names.stored_layers` reads either form layer by layer.
 
-A model a run nests that trains nothing, such as a distillation's teacher, is the exception. Where the run names no `layer_scan`, its stack runs scanned and the state stores each of its runs as one bank, stacked on the host a bank at a time as the run starts, so its scan gathers each layer behind the one before and no step stacks it again. `layer_scan="plain"` keeps the teacher's layers its own. A checkpoint that holds such a teacher on its layers restores into its banks.
+A model a run nests that trains nothing, such as a distillation's teacher, scans too, and the state stores each of its runs as one bank, stacked on the host a bank at a time as the run starts, so its scan gathers each layer behind the one before and no step stacks it again. A checkpoint that holds such a teacher on its layers restores into its banks.
 
 Either way, `init` draws each run of two or more like layers under one scan, so its program has one draw per run instead of one per layer. At a given seed those layers get new values from the same distribution, and the draw depends on `bank_layers`, which splits the runs. So a run recorded with a Dew version that initialized layer by layer starts from different weights at the same seed. Init under a stage mesh or with `decode=True` still runs the plain loop.
 

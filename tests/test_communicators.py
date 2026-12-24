@@ -443,7 +443,7 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
     from dew.nn.kernels.templates import refusals
     from dew.objectives.lm import LMObjective, Perplexity
     from dew.training import MeshSpec, Trainer, ahead
-    from dew.training.distributed import under_numerics
+    from dew.training.distributed import trainer_scope
 
     axes = EVALUATED[mesh]
     rows = token_rows(256, 16, 33)
@@ -454,7 +454,7 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
                               mixture=Mixture(experts=4, top_k=2) if "expert" in axes else None)
     devices = generation.compile_only_gpus("sm90", 16, memory_limited_to(2**36), hosts=2)
     trainer = Trainer(LMObjective(model, 32), optax.adamw(1e-3), key=0, mesh=MeshSpec(**axes).build(devices))
-    with (under_numerics(trainer.numerics), ahead.stepping_whole(), generation.assumed("sm90", portable=True),
+    with (trainer_scope(trainer.numerics), ahead.stepping_whole(), generation.assumed("sm90", portable=True),
           refusals.certifying(devices[0])):
         plan = trainer._fit_plan(data, steps=2, eval_every=1, log_every=1, metrics=[Perplexity()])
         trainer._reading(data, steps=2)

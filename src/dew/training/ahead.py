@@ -2094,7 +2094,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # A host step's start runs on its CPU companion (`Trainer._started`), traced as that run traces it.
     # The trainer's numerics hold over all of it, its start's draw among it, as over a run's (`numbered`).
     from dew.training._fit import Resumed
-    from dew.training.distributed import under_numerics
+    from dew.training.distributed import trainer_scope
     from dew.training.restoring import admit_checkpoint, reset_objective, resume_shape
     from dew.training.startup import resumed_step
 
@@ -2104,9 +2104,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         if step is not None and trainer.checkpoints is not None:
             trainer.phase_passes.resumed(admit_checkpoint(trainer, step))
         known = Resumed(step)
-    with under_numerics(trainer.numerics):
+    with trainer_scope(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
+    with trainer_scope(trainer.numerics), assumed(on, portable=portable), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)
