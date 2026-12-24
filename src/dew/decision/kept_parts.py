@@ -73,14 +73,15 @@ class KeptParts:
     reload let go are freed with it, not held until the next pass, and no other weights' arrays are taken
     for theirs. `decide` is the task over a cache as wide as its layout's window, one window a pass.
 
-    Over weights a `pooled` mesh spreads over several processes, each process keeps the parts of its own
-    requests, a cache's rows on its devices its own part's (`rows_placed`, the shared row plan): the
-    processes agree whether a pass continues parts (`continues`) and, where any process's part is not held,
-    fill together, each computing its own in the one call (`read`)."""
+    Over weights a mesh spreads over several processes, each process keeps the parts of its own requests, a
+    cache's rows on its devices its own part's (`rows_placed`, the shared row plan): the processes agree, by
+    their `votes` (`from_every_process`; a server of one process's alone), whether a pass continues parts
+    (`continues`) and, where any process's part is not held, fill together, each computing its own in the one
+    call (`read`)."""
 
     decide: Decide
     most: int
-    pooled: bool = False
+    votes: Callable[[bool], Sequence[bool]] = dataclasses.field(default=lambda own: [own], repr=False)
     caches: collections.OrderedDict[SharedPart, Variables] = dataclasses.field(
         default_factory=collections.OrderedDict)
     weights: _Weights | None = None
@@ -89,8 +90,8 @@ class KeptParts:
 
     @classmethod
     def of(cls, decide: Decide, most: int, mesh: jax.sharding.Mesh | None) -> KeptParts:
-        """The parts a server of `decide` keeps, none yet, its weights on `mesh`, pooled where that spans
-        several processes; refused where it can keep none (`keeping_refusal`)."""
+        """The parts a server of `decide` keeps, none yet, its weights on `mesh`, voting with every process
+        where that spans several (`votes`); refused where it can keep none (`keeping_refusal`)."""
         from dew.inference.tasks import cache_sized
 
         if most < 1:
@@ -102,16 +103,17 @@ class KeptParts:
         backbone = cache_sized(model.backbone, decide.layout.max_len)
         if isinstance(backbone, Layered):
             backbone = backbone.with_kv_cache(unpaged(backbone.kv_cache))
-        pooled = mesh is not None and not jax.sharding.NamedSharding(
-            mesh, jax.sharding.PartitionSpec()).is_fully_addressable
         kept = dataclasses.replace(decide, model=dataclasses.replace(model, backbone=backbone),
                                    budget=dataclasses.replace(decide.budget, rows=1))
-        return cls(kept, most, pooled=pooled)
+        if mesh is not None and not jax.sharding.NamedSharding(
+                mesh, jax.sharding.PartitionSpec()).is_fully_addressable:
+            return cls(kept, most, votes=from_every_process)
+        return cls(kept, most)
 
     def continues(self, shared: SharedPart | None) -> bool:
-        """Whether a pass continues a part, this process's first row's `shared`: where it has one, and in a
-        pool where every process's pass has one, the processes running the one kind of pass together."""
-        return all(from_every_process(shared is not None)) if self.pooled else shared is not None
+        """Whether a pass continues a part, this process's first row's `shared`: where every process's pass
+        has one (`votes`), the processes running the one kind of pass together."""
+        return all(self.votes(shared is not None))
 
     def read(self, variables: Variables, shared: SharedPart, *, counted: PassTokens) -> Variables:
         """The cache after `shared` under `variables`: the one held, or computed now, in a call of the
@@ -123,9 +125,8 @@ class KeptParts:
             self.weights = (structure, tuple(map(_held, leaves)))
         self.reads += 1
         cache = self.caches.pop(shared, None)
-        if self.pooled and any(from_every_process(cache is None)):
-            # A pool fills together: each process computes its own part's rows in the one call, its own held
-            # or not.
+        # A pool fills together: each process computes its own part's rows in the one call, held or not.
+        if any(self.votes(cache is None)):
             cache = None
         if cache is None:
             while len(self.caches) >= self.most:
