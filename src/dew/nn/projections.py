@@ -724,7 +724,7 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     two (each keyed by its place and its packed name); its runs planned from `planned_from`
     where given (`layer_names.stored_layers`). What an adapter's call splits within it
     (`split_held_groups`)."""
-    from dew.nn.backbones.layer_names import group_layers, stored_layers
+    from dew.nn.backbones.layer_names import group_layers, run_members, stacks, stored_layers
 
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), thaw(variables))
     layered = jax.eval_shape(functools.partial(stored_layers, model, planned_from=planned_from), shapes)
@@ -733,14 +733,15 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     for group, _ in _held_sites(model, layered):
         if not any(("params", *group.path, member) in targeted for member in group.members):
             continue
-        at = next((index for index, key in enumerate(group.path) if len(group_layers(key) or ()) == 1), None)
+        at = next((index for index, key in enumerate(group.path)
+                   if run_members(key) is not None and not stacks(key)), None)
         places = [group.path]
-        held_layers = None if at is None else group_layers(group.path[at])
-        if at is not None and held_layers is not None:
-            layer, below = held_layers[0], group.path[at + 1:]
+        member = None if at is None else run_members(group.path[at])
+        if at is not None and member is not None:
+            (prefix, (index, *_)), below = member, group.path[at + 1:]
             staged = _held_node(params, (*group.path[:at], "stages")) or {}
             places += [(*group.path[:at], "stages", name, *below) for name in staged
-                       if layer in (group_layers(name) or ())]
+                       if index in (group_layers(name, prefix) or ())]
         for place in places:
             node = _held_node(params, place)
             if node is not None and isinstance(node.get(group.packed), Mapping):

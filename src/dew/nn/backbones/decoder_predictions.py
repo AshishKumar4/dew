@@ -1,24 +1,33 @@
 """A `CausalTransformer`'s multi-token prediction depths: the depths it builds (`depths`), the
 mixer kind they mirror (`prediction_kind`), their shifted states over a whole sequence, and
-one unshifted step a draft chains. The decoder's methods of these names read them here, within its
-scope."""
+one unshifted step a draft chains; and where a decode's store stacks like depths, each a row of one
+run (`depth_sites`). The decoder's methods of these names read them here, within its scope."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from flax import linen as nn
 
+from dew.batch import Variables, merge
 from dew.layout import Coordinates, coordinates as build_coordinates, shifted_span
 from dew.nn.inspection import current_positions, watched_positions
 
 from ..inputs import AttentionMetadata, PredictionPhase
+from ..kv_cache import CacheSpec, cache_at_layer, cache_from_layer, stacked_spec
 from ..mixers.mlp import MLPMixer
+from ..scoped import read_over
+from . import decoder_stages
 from .decoder_block import BlockWiring, MTPBlock
+from .decoder_cache import named_caches
+from .decoder_stack import DecoderBank, StackView
 from .embeddings import prepared_embeddings
+from .layer_names import DEPTHS, Depth, LoopDepth, group_name
 from .layer_plan import ResolvedKind
 
 if TYPE_CHECKING:
@@ -68,6 +77,101 @@ def depths(decoder: CausalTransformer, types: Sequence[str], kinds: dict[str, Re
         for depth in range(decoder.num_nextn_predict_layers)]
 
 
+def _depth_view(count: int) -> StackView:
+    """How a store stacks `count` like depths: one run of them, `mtp_0_3`."""
+    return StackView(((0, count),), prefixes=(DEPTHS,))
+
+
+def _stacked(variables: Mapping, count: int) -> bool:
+    """Whether a collection of `variables` holds a decoder's `count` depths stacked: its parameters, or a
+    frozen base alone, whose adapter's factors leave the depths be."""
+    return count > 1 and any(group_name(0, count, DEPTHS) in tree.get('stages', {})
+                             for tree in variables.values() if isinstance(tree, Mapping))
+
+
+def depth_sites(decoder: CausalTransformer, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
+    """Where `store` holds the decoder's prediction depths stacked by stage, or is to, being laid out for a
+    decode (`decoder_stages.DECODED`): a block's drafts and a reseed then run one depth's program for them all
+    (`DecodeOps.stacked`). None for a single depth, for depths a collection holds unlike (one of them left
+    unquantized) or not whole, or an adapter scales or targets unlike (`CausalTransformer.depth_like`), and
+    for a store no decode reads, whose depths each run apart."""
+    count = decoder.num_nextn_predict_layers
+    if stages != 1 or count < 2:
+        return ()
+    stacked = (DecoderBank((), _depth_view(count)),)
+    if _stacked(store, count):
+        return stacked
+    if not decoder_stages.DECODED.get() or not _alike(store, count):
+        return ()
+    ways = read_over(decoder, store, lambda bound: tuple(map(bound.depth_like, range(count))))
+    return stacked if len(set(ways)) == 1 else ()
+
+
+def _alike(store: Variables, count: int) -> bool:
+    """Whether `store` holds `count` depths, and each of its collections all of them alike, to a leaf's shape
+    and dtype, or none."""
+    found = False
+    for tree in store.values():
+        held = [jax.tree.map(lambda leaf: (np.shape(leaf), leaf.dtype), tree[name]) for depth in range(count)
+                if isinstance(tree, Mapping) and (name := f'{DEPTHS}{depth}') in tree]
+        if held and (len(held) != count or any(other != held[0] for other in held)):
+            return False
+        found = found or bool(held)
+    return found
+
+
+def _at_depth[Result](decoder: CausalTransformer, depth: Depth,
+                      run: Callable[[MTPBlock], Result]) -> Result:
+    """`run` of the prediction depth `depth`: its own module, or where the store holds the depths stacked
+    (`depth_sites`), a module reading that depth's rows of them, its keys and values read and written where
+    their bank holds them (`kv_cache.cache_at_layer`). An index a loop counts its depths by picks one of
+    depths stacked alone."""
+    count = len(decoder.mtp)
+    if not _stacked(decoder.variables, count):
+        assert isinstance(depth, int), "depths held apart are each named as the program traces"
+        return run(decoder.mtp[depth])
+    name, member = group_name(0, count, DEPTHS), depth if isinstance(depth, int) else 0
+    at, hosted = depth if isinstance(depth, LoopDepth) else (depth, None)
+    own = f'{DEPTHS}{member}'
+    holding = tuple(collection for collection, tree in decoder.variables.items()
+                    if name in tree or name in tree.get('stages', {}))
+
+    def entered(variables):
+        inside = {}
+        for collection, held in variables.items():
+            tree = dict(held)
+            if name in tree:
+                tree[own] = cache_at_layer(tree[name], at, hosted=hosted)
+            else:
+                rows = jax.tree.map(lambda leaf: jax.lax.dynamic_index_in_dim(leaf[0], at, keepdims=False),
+                                    tree['stages'][name])
+                # What the store holds of a depth apart from its row, an adapter's factors, is that depth's.
+                tree[own] = merge(tree[own], rows) if own in tree else rows
+            inside[collection] = tree
+        return inside
+
+    def left(variables):
+        outside = {collection: {key: value for key, value in tree.items() if key != own}
+                   for collection, tree in variables.items()}
+        for collection, tree in variables.items():
+            if name in tree:
+                outside[collection][name] = cache_from_layer(tree[name], tree[own], at)
+        return outside
+
+    return nn.map_variables(lambda module: run(module.mtp[member]), holding, trans_in_fn=entered,
+                            trans_out_fn=left, init=False, mutable=True)(decoder)
+
+
+def depth_caches(decoder: CausalTransformer, rows: int) -> CacheSpec:
+    """The depths' decode caches for `rows` rows, stacked as the store stacks the depths (`depth_sites`)."""
+    count = len(decoder.mtp)
+    if not _stacked(decoder.variables, count):
+        return named_caches(decoder.mtp, rows)
+    held = _at_depth(decoder, 0, lambda block: block.cache_spec(rows))
+    return _depth_view(count).scan_form({f'{DEPTHS}{depth}': held for depth in range(count)},
+                                        stacked_spec) if held else {}
+
+
 def depth_states(decoder: CausalTransformer, hidden, tokens, train: bool = False, input_embeddings=None,
                  image_groups=None, block_groups=None, rotary_positions=None,
                  coordinates: Coordinates | None = None, conditioning: Mapping[str, jax.Array] | None = None):
@@ -95,7 +199,7 @@ def depth_states(decoder: CausalTransformer, hidden, tokens, train: bool = False
         valid = jnp.ones(tokens.shape, bool) if given_valid is None else given_valid
     states = []
     named = held if (held := current_positions()) is not None and held.shape == hidden.shape[:2] else None
-    for depth, block in enumerate(decoder.mtp, start=1):
+    for depth in range(1, len(decoder.mtp) + 1):
         within = None if documents is None else documents[:, depth - 1:]
         if valid is not None:
             valid = shifted_span(valid.shape, 1, valid=valid, segments=within)
@@ -110,14 +214,16 @@ def depth_states(decoder: CausalTransformer, hidden, tokens, train: bool = False
             block_groups=None if block_groups is None else block_groups[:, depth:],
             rotary_positions=None if rotary_positions is None else rotary_positions[:, depth:])
         with watched_positions(named):
-            hidden = block(hidden[:, :-1], embeds[:, depth:], train=train, attention_metadata=metadata)
+            hidden = _at_depth(decoder, depth - 1, functools.partial(
+                MTPBlock.__call__, hidden=hidden[:, :-1], embeds=embeds[:, depth:], train=train,
+                attention_metadata=metadata))
         states.append(hidden)
     return states
 
 
-def depth_step(decoder: CausalTransformer, hidden, tokens, *, depth: int = 0, input_embeddings=None,
-               rotary_positions=None, decode: bool = False, prediction_phase: PredictionPhase = "ordinary",
-               coordinates: Coordinates | None = None):
+def depth_step(decoder: CausalTransformer, hidden, tokens, *, depth: Depth = 0,
+               input_embeddings=None, rotary_positions=None, decode: bool = False,
+               prediction_phase: PredictionPhase = "ordinary", coordinates: Coordinates | None = None):
     """Run one unshifted prediction step, optionally appending to the depth's own KV cache.
 
     Call `init_mtp_cache` before cached steps. `hidden` is the target
@@ -127,17 +233,18 @@ def depth_step(decoder: CausalTransformer, hidden, tokens, *, depth: int = 0, in
     that state in place of the target's. With
     `index_share_for_mtp_iteration`, a cached "extend" step publishes its
     index selections and a "draft" step reuses them, while "ordinary"
-    always recomputes them. Its tokens are laid out by their `coordinates`.
+    always recomputes them. Its tokens are laid out by their `coordinates`. `depth` may be a loop's over
+    depths the store holds stacked (`depth_sites`).
     """
     if prediction_phase not in ("ordinary", "extend", "draft"):
         raise ValueError("prediction_phase must be ordinary, extend or draft")
-    if depth < 0 or depth >= len(decoder.mtp):
+    if isinstance(depth, int) and not 0 <= depth < len(decoder.mtp):
         raise ValueError("prediction depth is outside the model's configured depths")
     embeds = decoder.stream_embeddings(tokens) if input_embeddings is None else input_embeddings
-    state, prediction = decoder.mtp[depth].states(
+    state, prediction = _at_depth(decoder, depth, lambda block: block.states(
         hidden, embeds, decode=decode,
         prediction_phase=prediction_phase if decoder.index_share_for_mtp_iteration else "ordinary",
-        attention_metadata=AttentionMetadata(coordinates=coordinates, rotary_positions=rotary_positions))
+        attention_metadata=AttentionMetadata(coordinates=coordinates, rotary_positions=rotary_positions)))
     return decoder.logits_from_hidden(state), prediction
 
 

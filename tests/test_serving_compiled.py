@@ -21,6 +21,7 @@ from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.layer_names import stacks_depths
 from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
@@ -141,13 +142,15 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
     lies. Its layers scanned by default, every such step, and every one that admits a prompt, copied each of
     them out of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows
     on an H100 still turns two a layer (row 20007). A looped decoder's layers, which each pass of its block
-    scans, are stacked once, as it loads."""
+    scans, are stacked once, as it loads, and its prediction depths, which none does, lie apart."""
     from dew.nn.backbones.decoder_stack import Loop
 
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
-    looped = TextGeneration(decoder.clone(loop=Loop(steps=2)), loaded, sampling=GREEDY)
-    assert "stages" in looped.placed["params"]
+    looped = decoder.clone(loop=Loop(steps=2), num_nextn_predict_layers=2)
+    held = TextGeneration(looped, jax.device_get(initialized(looped, jnp.ones((1, 4), jnp.int32))),
+                          sampling=GREEDY).placed
+    assert "stages" in held["params"] and not stacks_depths(held, 2)
     server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=32, capacity=1024)
     matrices = {leaf.shape[-2:] for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)
                 if leaf_name(path) == "kernel"}
@@ -162,19 +165,45 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
     assert not copied, copied
 
 
+def loaded_server(depths: int, cache: DenseKV | PagedKV | None = None) -> Server:
+    """A server of a three-layer decoder whose weights lie on the host, as a load holds them, drafting blocks
+    of eight where it has prediction `depths`, over `cache`, small pages where None."""
+    from dew.sampling import Speculative
+
+    decoder = wide_decoder(num_layers=3, max_seq_len=1024, num_nextn_predict_layers=depths)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)),
+                          initialized(decoder, jnp.ones((1, depths + 2), jnp.int32)))
+    policy = dataclasses.replace(GREEDY, strategy=Speculative(block=8)) if depths else GREEDY
+    return Server.from_task(TextGeneration(decoder, loaded, sampling=policy), slots=4, capacity=1024,
+                            admission=1, cache=cache or PagedKV(page_size=16, prefix_cache=False))
+
+
 @pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("admitting", [False, True], ids=["decoding", "admitting"])
-def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting):
-    """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
-    H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
-    loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
-    however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
-    page tables, one for them all, which each layer sliced out and wrote back, or what it reads of them: how
-    many slots each row reads, clamped again for each layer in its kernel's call (row 19915)."""
-    decoder = wide_decoder(num_layers=3, max_seq_len=1024)
-    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
-    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
-                              admission=1, cache=PagedKV(page_size=16, prefix_cache=False))
+def test_a_servers_step_holds_a_prediction_depths_program_once_however_many_depths():
+    """A server over loaded weights that drafts blocks of eight: its step holds no more products with four
+    prediction depths than with two. Each of the seven drafts and each depth's reseed was a copy of its own of
+    the depth's block, traced, lowered and compiled apart: of a step at four depths, half (row 19915)."""
+    def products(depths: int) -> int:
+        programs = loaded_server(depths).programs
+        step, _ = serving_kernel.decode_programs(programs.over.formats, None, options.compiler_options())
+        arguments = programs._arguments(programs.over, programs.decoding_call(programs.sizes.whole))
+        return step.lower(*arguments).as_text().count("dot_general")
+
+    assert 0 < products(4) <= products(2)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize(("admitting", "depths"), [(False, 0), (True, 0), (False, 3)],
+                         ids=["decoding", "admitting", "drafting"])
+def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting, depths):
+    """A server over weights loaded on the host, whose runs of like layers its steps scan, and its like
+    prediction depths a block drafts through, compiled for an H100: no launch writes one layer's keys or
+    values whole, which each kernel reads in the run's bank at the loop's own counter. By an index fetched
+    from an array each layer's page pool was copied out every step, however few tokens the step drew (row
+    19928). Nor does the loop over its layers write their cursors or page tables, one for them all, which
+    each layer sliced out and wrote back, or what it reads of them: how many slots each row reads, clamped
+    again for each layer in its kernel's call (row 19915)."""
+    server = loaded_server(depths)
     banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
              if leaf_name(path) in ("cached_key", "cached_value")}
     assert banks and all(shape[0] == 3 for shape in banks), banks
@@ -187,26 +216,28 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
-    alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-             if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
-    bodies = {name for each in every if each.opcode == "while" for name in each.called
-              if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
-    assert bodies and alike
-    written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
-               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-               if tuple(part.dimensions) in alike]
-    assert not written, written
+    if not depths:  # Each depth keeps a cursor and a table of its own.
+        alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+                 if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
+        bodies = {name for each in every if each.opcode == "while" for name in each.called
+                  if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
+        assert bodies and alike
+        written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
+                   for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+                   if tuple(part.dimensions) in alike]
+        assert not written, written
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100():
+@pytest.mark.parametrize(("depths", "cache"), [
+    (0, DenseKV(KVCache(offloaded=True))), (3, PagedKV(layout=KVCache(page_size=16, offloaded=True)))],
+    ids=["decoding", "drafting"])
+def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100(depths, cache):
     """A server over loaded weights whose cache lies in host memory (`KVCache.offloaded`), its step compiled
-    for an H100: each layer's keys and values are brought over by the scan's own index, behind the barrier
-    that keeps them a layer's slice, by the count the loop carries XLA failed to compile it."""
-    decoder = wide_decoder(num_layers=3)
-    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
-    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=2, capacity=256,
-                              cache=DenseKV(KVCache(offloaded=True)))
+    for an H100, a block's drafts through like prediction depths among it: each layer's keys and values are
+    brought over by the scan's own index, behind the barrier that keeps them a layer's slice. By the count a
+    loop carries, by which it reads what lies on the device, XLA fails to compile it."""
+    server = loaded_server(depths, cache)
     assert any(on_host(leaf) for leaf in jax.tree.leaves(server.cache))
     (module,) = hlo.compiled_modules(step_compiled(server, "sm90", admitting=False))
     assert any(each.opcode == "while" for each in hlo.instructions(module))
