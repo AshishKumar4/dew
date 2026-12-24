@@ -107,9 +107,10 @@ def on_own_rows[Result](operation: Callable[..., Result], tokens: jax.sharding.P
     row operation's tokens on (`rows_beside_whole`), each array as its type places it over them, its
     reduction over them kept (a weight typed `reduced`, read whole, its gradient each device's partial, as
     JAX's checked map types it), the rest as given; its results' tokens placed as `tokens`; on the context's
-    mesh, else its rows' (`sharding.typed_mesh`). A weight reduced
-    over some of those axes is reduced over every one first, as JAX's cast to each device's own takes it,
-    its gradient summed over the others at the call."""
+    mesh, else its rows' (`sharding.typed_mesh`). A weight reduced over some of those axes is reduced over
+    every one first, its gradient summed over the others at the call; in the map it is cast to each device's
+    own (`jax.lax.pcast` to varying, whose transpose leaves the gradient unreduced), so every implementation
+    reads it as any value its rows' arithmetic meets (`1 + w`, a kernel's operands made to vary alike)."""
     axes = frozenset(spec_axes(tokens))
     call, arrays = over_arrays(operation, args, kwargs)
 
@@ -130,7 +131,12 @@ def on_own_rows[Result](operation: Callable[..., Result], tokens: jax.sharding.P
                                                                 unreduced=frozenset())
 
     specs = tuple(map(spec, arrays))
+
+    def owned(*held: jax.Array) -> Result:
+        return call(*(jax.lax.pcast(array, tuple(sorted(each.reduced)), to="varying") if each.reduced
+                      else array for array, each in zip(held, specs, strict=True)))
+
     # On the context's mesh, else the one its rows' type places them on, as a kernel's map runs.
     with typed_mesh(arrays[0]):
-        return jax.shard_map(call, in_specs=specs, out_specs=tokens, axis_names=set(axes))(
+        return jax.shard_map(owned, in_specs=specs, out_specs=tokens, axis_names=set(axes))(
             *placed_for_map(specs, tuple(arrays), axes))

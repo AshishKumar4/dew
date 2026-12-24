@@ -1911,14 +1911,9 @@ def varying_like(x: jax.Array, *operands) -> jax.Array:
 
 
 def _varying_over(x: jax.Array, axes: frozenset[str]) -> jax.Array:
-    """`x` varying over `axes` too, cast where it misses one of them alone: over the axes it is typed
-    `reduced` over first (a row operation's weight in its map, `rows_weighed_first`), which JAX's cast takes
-    alone, its cotangent left unreduced there, then over the rest."""
-    typed = jax.typeof(x).mat
-    missing = axes - typed.varying
-    for cast in (missing & typed.reduced, missing - typed.reduced):
-        x = jax.lax.pcast(x, tuple(sorted(cast)), to="varying") if cast else x
-    return x
+    """`x` varying over `axes` too, cast where it misses one of them alone."""
+    missing = tuple(sorted(axes - jax.typeof(x).mat.varying))
+    return jax.lax.pcast(x, missing, to="varying") if missing else x
 
 
 def varied_alike(operands: Sequence) -> list:
@@ -1967,19 +1962,12 @@ def summed_to(cotangent, operand):
     (`dew.nn.kernels.launches._typed`, row 9808), so its gradient of an operand every device holds the same
     of is each device's partial, which sums to the operand's, as JAX's own transposes give a replicated
     operand's (row 10526: a GEMM template's kernel gradient for a replicated matrix reached `ad.ct_check`
-    varying over the map's axis). Over an axis `operand` is typed `reduced` over (a row operation's weight
-    in its map, `rows_weighed_first`), the partial is left unreduced, as JAX types that operand's cotangent:
-    its sum taken once, where the reduction was made (row 19914). `operand` an array or its type
-    (`excess_axes`). `cotangent` as it is (None included) where no axis is in excess, outside a checked map
-    among them."""
+    varying over the map's axis). `operand` an array or its type (`excess_axes`). `cotangent` as it is (None
+    included) where no axis is in excess, outside a checked map among them."""
     if cotangent is None or operand is None:
         return cotangent
     axes = excess_axes(cotangent, operand)
-    held = (operand if isinstance(operand, jax_core.ShapedArray) else jax.typeof(operand)).mat.reduced
-    summed = tuple(axis for axis in axes if axis not in held)
-    pending = tuple(axis for axis in axes if axis in held)
-    cotangent = jax.lax.psum(cotangent, summed) if summed else cotangent
-    return jax.lax.pcast(cotangent, pending, to="unreduced") if pending else cotangent
+    return jax.lax.psum(cotangent, axes) if axes else cotangent
 
 
 def summed_like(cotangent, like):
