@@ -229,7 +229,7 @@ print(json.dumps({"opened": sorted(opened), "listed": sorted(listed), "asked": l
 
 def test_a_digest_reads_its_closures_files_alone(tmp_path):
     """A code digest reads the files of its closure alone, lists no directory of Dew's, and looks for no
-    module beneath one that is no package: a test of a record's code then reads, and so is keyed by, the
+    module beneath one that has no directory: a test of a record's code then reads, and so is keyed by, the
     code its record keys on (2026-11-23: a snapshot reading every file whole made each such test's CI key
     every file, and any edit ran 61% of the suite again)."""
     found = fresh(READ, platforms="cpu", cache_dir=tmp_path / "xla")
@@ -312,7 +312,7 @@ def test_a_kept_closure_is_walked_again_where_a_lookup_it_made_finds_another_fil
     """A kept closure is held to its walk's lookups as well as its modules' contents: a module added that a
     guarded import of the closure would now find (an absent name the walk looked up) walks it again, its
     module in the digest, while an edit beside the closure keeps it. A name it took of that module is looked
-    for as a module of its own once the module is a package."""
+    for as a module of its own once the module has a directory."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
