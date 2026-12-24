@@ -58,6 +58,7 @@ from .rows import (
     swiglu,
     top_k_mask,
 )
+from .walks import diagonal_scan, diagonal_scan_bwd
 
 __all__ = [
     "COMPOSITE_NAMES",
@@ -74,6 +75,8 @@ __all__ = [
     "chunked_prefix_scan",
     "depthwise_conv1d_bwd",
     "depthwise_conv1d_fwd",
+    "diagonal_scan",
+    "diagonal_scan_bwd",
     "gather_row",
     "gemm",
     "grouped_gmm",
