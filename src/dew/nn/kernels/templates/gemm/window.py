@@ -49,7 +49,7 @@ def _decoded_dot(rows: jax.Array, window: Bf16Window, group_sizes: jax.Array | N
     """The window's decoded matrix's XLA dot (`xla_products.decoded_dot`), decoded here and again in its
     derivative (`jax.checkpoint`): what the derivative holds is the window, packed, which a scan over layers
     forwards, where it stacked each step's decoded copy in bfloat16 (row 14220)."""
-    return xla_products.decoded_dot(rows, window.decoded(), group_sizes)
+    return xla_products.decoded_dot(rows, gemm.decoded_matrix(window, rows), group_sizes)
 
 
 def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | None = None, *,

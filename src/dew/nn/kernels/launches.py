@@ -390,22 +390,29 @@ def _held(launch: Callable, name: str) -> Callable:
     return launched
 
 
+def tied[Tree](tree: Tree, anchor: jax.Array, *anchors: jax.Array) -> Tree:
+    """`tree`'s arrays as the one call of `anchor` and `anchors`, its own operands, reads them: passed through
+    an optimization barrier with those, so what the call makes of them is made once they are, and XLA's
+    common-subexpression elimination cannot merge it with another call's. HloCSE merges every equal
+    instruction of equal operands, and the one value it leaves lives from the first of those calls to the
+    last. A barrier after what the call makes forwards its buffer, so the call makes it of these."""
+    held, _ = jax.lax.optimization_barrier((tree, (anchor, *anchors)))
+    return held
+
+
 def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, fill: float = 0.0,
            rows: int | None = None) -> jax.Array:
     """A buffer of `shape` filled with `fill` that one launch alone takes in place (a ref its programs add
-    into atomically: an accumulator's zeros, a state's start), its fill passed through an optimization
-    barrier with that launch's own operands (`anchor` and `anchors`, one at least) and broadcast after it,
-    so XLA's common-subexpression elimination cannot merge one launch's broadcast with another's: HloCSE
-    merges every equal `broadcast(constant)` of one shape, and a barrier after the broadcast forwards its
-    buffer; unbound, one buffer serves every layer's launch and lives from the first backward to the last.
+    into atomically: an accumulator's zeros, a state's start), its fill tied to that launch's own operands
+    (`tied`: `anchor` and `anchors`, one at least) and broadcast after it: unbound, one buffer serves every
+    layer's launch and lives from the first backward to the last.
     The launch cannot zero its own target in its kernel: other programs add into it with no grid-wide
     barrier before their first add, so each launch's fill is made before it, on every family (Mosaic's,
     Pallas-Triton's and the recurrence's alike). With `rows`, the axis of `shape` that is `anchor`'s rows
     (its first axis), the launch taking it declares that axis its anchor's, the others opaque
     (`outputs.fill_stated`): a buffer that scales with a step's rows, which its constant's broadcast states
     none of."""
-    value, _ = jax.lax.optimization_barrier((jnp.asarray(fill, dtype), (anchor, *anchors)))
-    buffer = jnp.broadcast_to(value, tuple(shape))
+    buffer = jnp.broadcast_to(tied(jnp.asarray(fill, dtype), anchor, *anchors), tuple(shape))
     if rows is not None:
         outputs.fill_stated(buffer, _filled_rows(shape, dtype, anchor, rows))
     return buffer

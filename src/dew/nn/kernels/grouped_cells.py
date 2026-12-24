@@ -50,15 +50,15 @@ def adapted_shift_prefers_xla(generation_name: str) -> bool:
 
 class PackedRows(enum.Enum):
     """An NVFP4 call's size as its receipts measure it (`gemm.PackedCase.cell`): decode-sized (at most
-    `NVFP4_DECODE_ROWS` rows, the packed matrix's bytes its time) or a prefill."""
+    `NVFP4_DECODE_ROWS` rows a matrix, the packed matrix's bytes its time) or a prefill."""
 
     DECODE = 'decode'
     PREFILL = 'prefill'
 
 
 NVFP4_DECODE_ROWS = 64
-"""The most rows a decode-sized NVFP4 call has (`gemm.PackedCase.cell`): the receipts' largest decode row
-count."""
+"""The most rows each matrix of a decode-sized NVFP4 call multiplies (`gemm.PackedCase.rows`): the receipts'
+largest decode row count, each timed on one matrix."""
 
 PACKED_FASTER = ("Llama-3-8B's q/o, up and down projections at 1, 16 and 64 rows on an A100-SXM4-40GB, "
                  "CUPTI, arms rotated: the packed kernel faster than the matrix decoded once a call, in a "

@@ -586,7 +586,7 @@ def _window_served(lhs, rhs, compute, precision, outputs: tuple, refused: tuple)
     asked = declared(computed, precision, outputs=outputs)
     kept = (_packed_takes(refused) and computed == jnp.dtype(jnp.bfloat16) and not asked.promoted
             and asked.refusal is None and stated_algorithm(precision) is stated_algorithm(None) is None)
-    return rhs if kept else rhs.admitted().decoded()
+    return rhs if kept else decoded_matrix(rhs.admitted(), lhs)
 
 
 def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tuple) -> tuple:
@@ -720,8 +720,14 @@ def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int]) -> ja
     return jax.lax.dot_general(a, b, (((contract[0],), (contract[1],)), (batch, batch)))
 
 
-def decoded_matrix(matrix) -> jax.Array:
-    """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16."""
+def decoded_matrix(matrix, rows: jax.Array) -> jax.Array:
+    """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16 for its
+    one product with `rows` (a cotangent's, its transpose), once they are made (`launches.tied`): its copy
+    lives for that product alone. Untied, the passes of a looped core and the prefill and the block of one
+    served step read one copy, so every layer's whole bank was live at once."""
+    from dew.nn.kernels import launches
+
+    matrix = launches.tied(matrix, rows)
     return matrix.unscaled(jnp.bfloat16) if isinstance(matrix, TernaryWeights) else matrix.decoded()
 
 
@@ -730,7 +736,7 @@ def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
     """A packed matrix's portable product: bf16 `rows` (`gather`'s where given, read where they lie) times
     the packed `matrix` decoded here, so a derivative holds it packed (row 14220; grouped by `group_sizes`,
     or dense), each product exact and summed in fp32."""
-    summed = gemm(rows, decoded_matrix(matrix), group_sizes, out_dtype=jnp.float32,
+    summed = gemm(rows, decoded_matrix(matrix, rows), group_sizes, out_dtype=jnp.float32,
                   precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret_on_cpu, gather=gather)
     assert isinstance(summed, jax.Array), "an unpaired product has one output"
     return summed
@@ -921,12 +927,13 @@ def _gradients_together(multiplied: tuple, indices: Sequence[int], products: tup
 class PackedCase:
     """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
     it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
-    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows`, and whether
-    its operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the
-    packed launch reads one device's of whole."""
+    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows` and the
+    `matrices` they multiply, a bank's groups; and whether its operands are whole arrays (`whole`: no mesh or
+    placement splits them, `launched_whole`), which the packed launch reads one device's of whole."""
 
     plan: Callable[[], tiling.Tiles | None]
     rows: int
+    matrices: int
     whole: bool = True
 
     @functools.cached_property
@@ -936,9 +943,10 @@ class PackedCase:
     @property
     def cell(self) -> tuple[str, PackedRows]:
         """The cell a receipt measures (`selection.Celled`): the device's generation and the call's size
-        (`PackedRows`)."""
-        return (generation.device_generation(),
-                PackedRows.DECODE if self.rows <= NVFP4_DECODE_ROWS else PackedRows.PREFILL)
+        (`PackedRows`) by the rows each of its matrices multiplies on average, as the receipts timed one: a
+        served step of 4096 routed rows over 128 experts, 32 a matrix, decodes no bank whole."""
+        return (generation.device_generation(), PackedRows.DECODE
+                if self.rows <= NVFP4_DECODE_ROWS * self.matrices else PackedRows.PREFILL)
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (
@@ -1009,7 +1017,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     bound = launch.bind(rows_spec, banked, sizes_spec, (), (), None, first_spec, gather_spec,
                         out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
                         dense=group_sizes is None, exact_sums=True)
-    case = PackedCase(functools.partial(_planned, launch, bound), count,
+    case = PackedCase(functools.partial(_planned, launch, bound), count, sizes.shape[0],
                       whole=launched_whole(lhs, words, scales, sizes, gather, first))
     if selection.select(NVFP4, case).kernel == 'packed':
         assert case.tile is not None, "the selector names the packed kernel where it plans a tile"
@@ -1037,7 +1045,8 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
     the owed 2^8 (`factored.owed_product`), the measured case, whose finish after the launch
     gathers each row's expert's columns slower. None elsewhere: a matrix's scale (XLA's
     output conversion takes it free; the epilogue slowed it), a bank's scalar scales (their
-    gather unmeasured), a decode's rows, interpreted, a TPU's or a placed scale."""
+    gather unmeasured), a call of `NVFP4_DECODE_ROWS` rows or fewer in all, interpreted, a TPU's or a placed
+    scale."""
     if (_UNBUILT.get() or dense or not bank.columned or bank.shape[0] < 2
             or xla_products.interpreted(interpret_on_cpu) or targets.tpu(generation.gpu_target())
             or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
@@ -1099,18 +1108,19 @@ def _packed_launch(launch, rows, words, scales, sizes, gather, first, *sides, in
                   out_dtype='float32', trans_rhs=False, interpret=interpret, dense=dense, exact_sums=True)
 
 
-def _layer_decoded(words, scales, sizes, first) -> jax.Array:
-    """The bank's matrices decoded (grouped, frozen), a stack's layer's alone (from `first`)."""
+def _layer_decoded(words, scales, sizes, first, rows: jax.Array) -> jax.Array:
+    """The bank's matrices decoded (grouped, frozen) for their product with `rows` (`decoded_matrix`), a
+    stack's layer's alone (from `first`)."""
     words, scales = (jax.lax.stop_gradient(as_groups(field)) for field in (words, scales))
     if first is not None:
         words, scales = (jax.lax.dynamic_slice_in_dim(each, first, len(sizes)) for each in (words, scales))
-    return _undeferred(words, scales).decoded()
+    return decoded_matrix(_undeferred(words, scales), rows)
 
 
 def _packed_portable(rows, words, scales, sizes, gather, first) -> jax.Array:
     """The packed product's portable arm: the rows (`gather`'s) times the matrices decoded, each product
     exact (the default precision the exact one's), summed in fp32."""
-    matrices = _layer_decoded(words, scales, sizes, first)
+    matrices = _layer_decoded(words, scales, sizes, first, rows)
     return xla_products.xla_ragged_dot(rows if gather is None else rows[gather], matrices, sizes,
                                        precision=jax.lax.Precision.DEFAULT,
                                        preferred_element_type=jnp.float32)
@@ -1147,7 +1157,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         # fp32, the parts' sums added in fp32 (narrowed to bfloat16 first, 1 - 511/512 summed to 0).
         del saved
         rows, words, scales, sizes, gather, first = operands
-        matrices = _layer_decoded(words, scales, sizes, first)
+        matrices = _layer_decoded(words, scales, sizes, first, cotangent)
         d_rows = wide_transpose(cotangent, matrices[0] if dense else matrices, None if dense else sizes,
                                 interpret_on_cpu=interpret)
         if gather is not None:
@@ -1604,10 +1614,13 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
 
         def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
+            from dew.nn.kernels import launches
+
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
-            mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
+            mat_val = launches.tied(dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales),
+                                    lhs_codes).decoded(decoded)
             values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
             summed = xla_products.xla_ragged_dot(values, mat_val, sizes, precision=jax.lax.Precision.DEFAULT,
                                                  preferred_element_type=jnp.float32, transposed=True)

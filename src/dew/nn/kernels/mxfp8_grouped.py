@@ -200,7 +200,7 @@ def _xla_grouped_gemm(
     and scatter (row 19527)."""
     from dew.nn.kernels import xla_products
 
-    selected = bank.layer(layer) if layer is not None else bank
+    selected = launches.tied(bank.layer(layer) if layer is not None else bank, x)
     rows = x[gather] if gather is not None else x
     live_mask = jnp.arange(total_rows, dtype=jnp.int32) < jnp.sum(sizes_i32)
     summed = xla_products.xla_ragged_dot(
@@ -649,7 +649,8 @@ def project_or_decode(
     """Single format-aware adapter shared by `moe.expert_projection` and `gemm.gemm`: runs
     `mxfp8_grouped_gemm` (normalizing `Gather` tables via `gather_rows`) when grouped and `GROUPED_MATMUL`
     targets `MXFP8_GROUPED` (returning `(out, True)`), else selects the single active layer and decodes into
-    `compute` for handoff to ordinary `gemm` (dense or explicitly named grouped kernels)."""
+    `compute` for these `tokens` alone (`launches.tied`) for handoff to ordinary `gemm` (dense or explicitly
+    named grouped kernels)."""
     if group_sizes is not None and (interpret or admits_named()):
         gather_idx = None if gather is None else gather_rows(gather)
         return mxfp8_grouped_gemm(
@@ -659,4 +660,4 @@ def project_or_decode(
             weight_axes=weight_axes,
         ), True
     selected = bank.layer(layer) if layer is not None else bank
-    return selected.admitted().decoded(compute), False
+    return launches.tied(selected.admitted(), tokens).decoded(compute), False

@@ -846,6 +846,57 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
         _restore(tmp_path / "scale", _template({"w": bad_scale}))
 
 
+def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMesh) -> set[str]:
+    """The kernels `gemm.nvfp4_product` of `rows` rows by `matrix` (its groups' `sizes`, None one matrix)
+    takes on an H100 under `mesh` (`generation.routes`)."""
+    spec = jax.ShapeDtypeStruct((rows, matrix.shape[-2]), jnp.bfloat16)
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as routes):
+        jax.eval_shape(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32), spec)
+    return {route.kernel for route in routes if route.choice == "nvfp4"}
+
+
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "xla")])
+def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
+    """An expert bank's product on an H100 is sized by the rows one of its matrices multiplies
+    (`gemm.PackedCase.cell`), as its receipts timed one matrix: at 64 rows a matrix, their largest decode, it
+    decodes each stage in place, and past them the bank. Sized by the call's rows, a served block of 4096
+    routed rows over 128 experts, 32 a matrix, wrote every layer's bank out in bfloat16 each step."""
+    experts = 4
+    bank, _ = nvfp4_bank(3, experts, 512, 128)
+    whole = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,))
+    assert _routed_on_an_h100(each * experts, bank, jnp.full((experts,), each, jnp.int32), whole) == {kernel}
+
+
+def _looped_temporaries(layers: int) -> int:
+    """The bytes of temporaries three passes over `layers` NVFP4 expert banks take compiled for a compile-only
+    H100, each product's rows the one before's, at 256 rows an expert: past a decode's, each bank decoded."""
+    experts, width = 16, 1024
+    bank = jax.eval_shape(lambda: formats.NvFp4(
+        jnp.zeros((experts, width, width // 8), jnp.uint32),
+        jnp.zeros((experts, width, width // 16), jnp.float8_e4m3fn), jnp.zeros((experts,), jnp.float32)))
+
+    def looped(rows, sizes, banks):
+        for _ in range(3):
+            for each in banks:
+                rows = gemm.nvfp4_product(rows, each, sizes, out_dtype=jnp.bfloat16)
+        return rows
+
+    shapes = (jax.ShapeDtypeStruct((256 * experts, width), jnp.bfloat16),
+              jax.ShapeDtypeStruct((experts,), jnp.int32), (bank,) * layers)
+    return lowered_for(looped, shapes, "sm90").compile().memory_analysis().temp_size_in_bytes
+
+
+@COMPILES_ON_CPU
+def test_a_looped_cores_decoded_banks_live_for_one_product_each():
+    """Three passes over four layers' NVFP4 banks, each decoded whole for its products, hold no more decoded
+    banks at once than over one layer's (`gemm.decoded_matrix`). Decoded of the bank alone, every pass's copy
+    of a layer's bank was one value to XLA's common-subexpression elimination, live from the first pass to the
+    last: a served 12-layer core's 36 matrices, 648 MiB each."""
+    decoded = 16 * 1024 * 1024 * jnp.dtype(jnp.bfloat16).itemsize
+    one, four = _looped_temporaries(1), _looped_temporaries(4)
+    assert four - one < decoded, (one, four, decoded)
+
+
 @pytest.mark.parametrize("group_sizes", [None, (8, 8)], ids=["matrix", "expert bank"])
 def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_sizes):
     """An NVFP4 product at the H100's 16-row decode cell (`grouped_cells.NVFP4_CELLS`), a matrix's or an
@@ -862,18 +913,10 @@ def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_s
         scales = np.exp2(powers).astype(ml_dtypes.float8_e4m3fn)
         matrix = formats.NvFp4.of(codes, scales, np.full(len(group_sizes), 0.25, np.float32))
         sizes = jnp.asarray(group_sizes, jnp.int32)
-    rows = jax.ShapeDtypeStruct((16, 512), jnp.bfloat16)
-
-    def taken(mesh):
-        with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
-              generation.routes() as routes):
-            jax.eval_shape(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32), rows)
-        return {route.kernel for route in routes if route.choice == "nvfp4"}
-
     whole = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,))
     split = AbstractMesh((2,), ("data",), axis_types=(AxisType.Auto,))
-    assert taken(whole) == {"packed"}
-    assert taken(split) == {"xla"}
+    assert _routed_on_an_h100(16, matrix, sizes, whole) == {"packed"}
+    assert _routed_on_an_h100(16, matrix, sizes, split) == {"xla"}
 
 
 def _small_integer_projection(seed: int, depth: int = 512) -> tuple:
