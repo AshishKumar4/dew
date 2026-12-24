@@ -179,7 +179,7 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
         if head and (tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2
                                                        for call in calls)):
             return None
-        for call in calls:
+        for call in calls if tiled is not None and head else ():
             tokens, columns = call.shape
             itemsize = call.bytes // (tokens * columns)
             held = tiled((-(-tokens // ratio), columns), rung.tile, rung.fused, itemsize)
