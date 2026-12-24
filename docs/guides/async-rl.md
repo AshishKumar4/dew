@@ -47,8 +47,8 @@ finally:
 
 A rollout server samples completions of token prompts and tracks which version of the policy it serves. All of them share one interface, `dew.inference.RolloutServer`:
 
-- `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`.
-- `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens.
+- `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`. Cancelling the future stops the draw on Dew's own server, on vLLM's token route and, at its next chunk, on SGLang. On vLLM's completions endpoint a draw already running finishes and is dropped.
+- `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens. A draw that was still queued when the new weights arrived is sampled from them and reports their version.
 
 | Server | Runs on | Sampling it accepts | Raw log-probabilities |
 |---|---|---|---|
