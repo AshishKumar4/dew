@@ -886,7 +886,9 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
     heads = [each for each in hlo_instructions(compiled).values()
              if any("distill_tiled" in traced for traced in each.traced)]
-    kernels = [each for each in heads if each.op == "custom-call" and each.flops]
+    # The fused kernels: Rime's launches (`__rime$kernel`, whose work the count does not size), sized calls.
+    kernels = [each for each in heads
+               if each.op == "custom-call" and (each.flops or each.target == "__rime$kernel")]
     products = kernels + [each for each in heads if each.op == "dot" or "dot" in each.fused]
     assert kernels and not [(each.op, each.dims) for each in products if vocab in each.dims], products
     # A gather bundled with the embedding's, which reads its fp32 table whole, holds that one's array too.
