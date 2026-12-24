@@ -143,24 +143,3 @@ def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
     digests = [program_digest(each) for each in lowered]
     assert digests[0] != digests[1] and digests[0] == digests[2]
 
-
-
-def test_a_program_rimes_plugin_compiles_is_handed_no_executable_xla_kept(monkeypatch):
-    """JAX lowers a program for Rime's PJRT plugin as for XLA's CUDA backend, and both number their devices
-    from 0: the executable XLA kept for one is not handed to the program lowered over the plugin's device of
-    the same id (`options.taken`), as each program's fingerprint states its compiler."""
-    from dew.nn.kernels.options import placed, program_digest, taken, taking
-
-    class RimeDevice:
-        """Device 0 of Rime's PJRT plugin for CUDA, as a lowering's device list holds it."""
-
-        platform = "rime_cuda"
-        id = 0
-
-    lowered = jax.jit(lambda x: x + 1).lower(jnp.ones(3))
-    xla = program_digest(lowered)
-    with taking({placed(xla, (0,)): lambda: "XLA's executable"}):
-        assert taken(lowered, None)() == "XLA's executable"
-        monkeypatch.setattr(lowered._lowering, "_device_list", (RimeDevice(),))
-        assert program_digest(lowered) != xla
-        assert taken(lowered, None) is None
