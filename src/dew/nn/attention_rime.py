@@ -14,6 +14,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import rime as _rime
+from jax.ad_checkpoint import checkpoint_name
 
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
@@ -21,6 +22,7 @@ from dew._rime.composites.attention import LOG2E
 from dew._rime.rows_dispatch import accepts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
+from dew.nn.residuals import Residual
 
 from .attention_masks import KeySpans
 
@@ -59,8 +61,10 @@ class Statics(NamedTuple):
     static mask, natural scale, softcap, a hidden key's fill, its bias's form, the values' width within the
     keys where they are its leading columns, whether a row seeing no key reads zeros (else NaN, as jax.nn's
     softmax over no mass reads), its dropout's rate, its output gate's activation and scale, its queries'
-    prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, and its
-    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`)."""
+    prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, its
+    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`), and whether
+    its launches take their accurate forms (the run's numerics', which Rime's plan admitted them by:
+    `attention_kernels._rime_planned`), forward, delta and backward alike."""
 
     mask: str
     scale: float
@@ -74,6 +78,7 @@ class Statics(NamedTuple):
     prologue: composites.Prologue | None = None
     queries_normed: bool = False
     key_rope: tuple[str, str] | None = None
+    accurate: bool = False
 
 
 class Parts(NamedTuple):
@@ -156,7 +161,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if gate is None else (gate.activation, float(gate.scale)),
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
-                      None if key_angles is None else key_rope)
+                      None if key_angles is None else key_rope, generation.numerics().forms == "accurate")
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -196,7 +201,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
         query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
         spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
         dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
-        gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept)
+        gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
+        accurate=statics.accurate)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -214,6 +220,14 @@ def _route(statics: Statics) -> Callable:
         keys = _rotated_keys(statics, key, parts)
         out, lse, lse2, tail, ungated, prologued = _launch(statics, query, keys, value, gate, terms, sinks,
                                                            norm, parts, kept=True)
+        # What the launch formed that its backward reads, named for a rung to keep beside the context
+        # (`Residual.ATTENTION_KEPT`, `attention._named_context`): kept, the backward replays no launch.
+        formed = [out, lse2, tail, *([ungated] if statics.gate is not None else []),
+                  *([prologued] if statics.prologue is not None else [])]
+        out, lse2, tail, *rest = checkpoint_name(tuple(formed), Residual.ATTENTION_KEPT)
+        ungated = rest.pop(0) if statics.gate is not None else out
+        prologued = rest.pop(0) if statics.prologue is not None else query
+        lse = lse2 / jnp.float32(LOG2E)
         residuals = (query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail)
         return (out, lse), residuals
 
@@ -250,7 +264,8 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     dout, dlse = cotangents
     given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
-             "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested()}
+             "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
+             "accurate": statics.accurate}
     gated = parts.gate(statics, gate)
     # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
     # is its keys' weights' (the products form), as a dropping call's is.

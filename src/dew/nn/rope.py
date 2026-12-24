@@ -18,7 +18,7 @@ transformers' float32 `pow`.
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +30,8 @@ from dew.registry import from_record
 from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
+    from dew._rime import composites
+
     from .kernels.templates.hooks import Hook
     from .norms import RowNorm
 
@@ -504,19 +506,34 @@ def rotary_pullback(hook: "Hook", *, angles_live: bool = False) -> RotaryPullbac
     return RotaryPullback(fn.count, fn.span, scale, cos, sin)
 
 
-def rime_prologues(query_hook: "Hook", key_hook: "Hook", key: jax.Array, width: int) -> tuple:
-    """A call's query and key prologues (`rotation_prologue`'s) as Rime's launch takes them
-    (`attention_rime.attend`): the queries' `composites.Prologue` (their norm's weight, ones `[width]` for a
-    norm of none, Gemma's offset added to it, its epsilon, their angles; None where they have neither), `key`
-    normed as its model norms it, the keys' angles (None without a rotation) and their pairing and span, and
-    the factor the prologues' scales multiply the logits by. A hook of another function raises: Rime's
-    launch takes no other."""
+class RimePrologued(NamedTuple):
+    """A call's operands and prologues as Rime's launch takes them (`rime_prologues`): its queries and keys,
+    each prologue step the launch computes none of applied before it; the queries' `composites.Prologue`
+    (None where the launch computes no step of theirs), the keys' angles and their pairing and span (the
+    launch rotates the keys at them), the factor the prologues' scales multiply the logits by, and whether
+    the keys reach the launch as given, rotated alone (`keys_as_given`)."""
+
+    query: jax.Array
+    key: jax.Array
+    prologue: "composites.Prologue | None"
+    key_angles: tuple[jax.Array, jax.Array] | None
+    key_rope: tuple[str, str]
+    factor: float
+    keys_as_given: bool
+
+
+def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: jax.Array) -> RimePrologued:
+    """A call's query and key prologues as Rime's launch takes them (`attention_rime.attend`). A hook of
+    `rotation_prologue`'s runs in the launch: the queries' norm (its weight, ones for a norm of none, Gemma's
+    offset added to it, its epsilon) and angles as their `composites.Prologue`, the keys normed as their
+    model norms them before it and rotated at their angles as it is launched, the prologues' scales the
+    logits'. A queries' norm the launch's arithmetic does not compute, one weighing rows its cast rounded
+    (`RowNorm.scale_after_cast` in a narrower dtype than fp32), runs before it as the model's eager program
+    runs it (`RowNorm.whole`), its rotation still the launch's; a site of no hook (`NO_HOOK`) is its operand
+    as given, and a hook of another function runs before the launch (`hooks.prologued`)."""
     from dew._rime import composites
 
-    query_fn, key_fn = query_hook.fn, key_hook.fn
-    if not isinstance(query_fn, _RotatedRows) or not isinstance(key_fn, _RotatedRows):
-        raise ValueError(f"Rime's attention takes its prologues as rotation_prologue states them, not "
-                         f"{query_fn!r} and {key_fn!r}")
+    from .kernels.templates.hooks import prologued
 
     def weight(fn: _RotatedRows, hook: "Hook") -> jax.Array | None:
         return hook.sides[0].value[0] if fn.norm is not None and fn.weighted else None
@@ -526,18 +543,41 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", key: jax.Array, width: 
             return None
         return tuple(side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
 
-    prologue = None
-    if query_fn.norm is not None or query_fn.count > 0:
-        stated = weight(query_fn, query_hook)
-        norm = None
-        if query_fn.norm is not None:
-            norm = jnp.ones((width,), jnp.float32) if stated is None else stated.astype(jnp.float32)
+    def fused(hook: "Hook") -> bool:
+        return isinstance(hook.fn, _RotatedRows)
+
+    if not fused(query_hook):
+        query = prologued(query, query_hook.fn, query_hook.sides)
+    if not fused(key_hook):
+        key = prologued(key, key_hook.fn, key_hook.sides)
+    prologue, query_fn, key_fn = None, query_hook.fn, key_hook.fn
+    if fused(query_hook):
+        stated, norm = weight(query_fn, query_hook), None
+        if query_fn.norm is not None and _rounds_before_weight(query_fn, query.dtype):
+            query = query_fn.norm.whole(query, stated)
+        elif query_fn.norm is not None:
+            norm = jnp.ones((query.shape[-1],), jnp.float32) if stated is None else stated.astype(jnp.float32)
             norm = norm + 1.0 if query_fn.norm.scale_offset else norm
-        prologue = composites.Prologue(norm, 1e-6 if query_fn.norm is None else query_fn.norm.epsilon,
-                                       angles(query_fn, query_hook), "half", query_fn.span)
-    normed = key if key_fn.norm is None else key_fn.norm.whole(key, weight(key_fn, key_hook))
-    factor = math.prod(each for fn in (query_fn, key_fn) for each in (fn.scale, fn.after) if each is not None)
-    return prologue, normed, angles(key_fn, key_hook), ("half", key_fn.span), factor
+        if norm is not None or query_fn.count > 0:
+            prologue = composites.Prologue(norm, 1e-6 if norm is None else query_fn.norm.epsilon,
+                                           angles(query_fn, query_hook), "half", query_fn.span)
+    key_angles, key_rope = None, ("half", "leading")
+    if fused(key_hook):
+        if key_fn.norm is not None:
+            key = key_fn.norm.whole(key, weight(key_fn, key_hook))
+        key_angles, key_rope = angles(key_fn, key_hook), ("half", key_fn.span)
+    factor = math.prod(each for hook in (query_hook, key_hook) if fused(hook)
+                       for each in (hook.fn.scale, hook.fn.after) if each is not None)
+    as_given = key_hook.fn is None or (fused(key_hook) and key_fn.norm is None)
+    return RimePrologued(query, key, prologue, key_angles, key_rope, factor, as_given)
+
+
+def _rounds_before_weight(fn: _RotatedRows, dtype) -> bool:
+    """Whether `fn`'s norm rounds its normed rows to a dtype narrower than fp32 before weighing them
+    (`RowNorm.scale_after_cast`), a cast Rime's prologue, which weighs them in fp32 and rounds once after its
+    rotation (`composites.Prologue.applied`), does not take."""
+    narrowed = jnp.dtype(fn.norm.dtype or dtype).itemsize < 4
+    return fn.weighted and fn.norm.scale_after_cast and narrowed
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

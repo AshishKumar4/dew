@@ -230,6 +230,121 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
                     seeds=FEWEST_SEEDS)
 
 
+def _composites(program, prefix: str = "rime.attention") -> list[dict]:
+    """The attributes each composite of `program` whose name starts with `prefix` states, its name among
+    them."""
+    from dew.nn.programs import equations
+
+    return [{"name": each.params["name"], **{key: leaves[0] for key, leaves, _ in each.params["attributes"]}}
+            for each in equations(program.jaxpr) if each.primitive.name == "composite"
+            and each.params["name"].startswith(prefix)]
+
+
+def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_and_back():
+    """A bf16 call on Rime's launch in a run of accurate forms (`Numerics(forms="accurate")`, the forms
+    Rime's plan admitted it in): its forward, its delta and its backward each state the accurate form."""
+    from dew.nn.numerics import Numerics
+
+    def loss(query, key, value):
+        out = attention.scaled_dot_product_attention(query, key, value, implementation="rime", causal=True)
+        return jnp.sum(out.astype(jnp.float32) ** 2)
+
+    draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
+    with generation.run_precision(Numerics(forms="accurate")):
+        stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
+    assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
+    assert all(each["accurate"] for each in stated), stated
+
+
+def _doubled(tile, positions):
+    del positions
+    return tile * 2
+
+
+@pytest.mark.parametrize("sites", ["query", "key", "another"])
+def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
+    """Rime's route of a call whose queries alone, or keys alone, carry a normed rotation
+    (`rotation_prologue`), the other site none (`NO_HOOK`), or whose queries carry a hook of another
+    function, which runs before the launch (`rope.rime_prologues`): its output and gradients on par with
+    XLA's route, which takes every prologue before its call (check 1)."""
+    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    tokens, heads, width = 32, 2, 32
+    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
+
+    def routed(implementation):
+        def call(query, key, value, weight):
+            rotated = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+            hooks = {"query": (rotated, None), "key": (None, rotated),
+                     "another": (Hook(_doubled), None)}[sites]
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True, query_prologue=hooks[0],
+                key_prologue=hooks[1])
+        return with_gradients(call)
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        shape = (1, tokens, heads, width)
+        operands = [jax.random.normal(each, shape).astype(jnp.bfloat16) for each in keys[:3]]
+        cotangent = jax.random.normal(keys[4], shape).astype(jnp.bfloat16)
+        return (*operands, 1.0 + 0.1 * jax.random.normal(keys[3], (width,)), cotangent)
+
+    assert _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
+    assert_as_exact(jax.jit(routed("rime")), jax.jit(routed("xla")), draw,
+                    f"rime's route, prologues: {sites}", seeds=FEWEST_SEEDS)
+
+
+def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them():
+    """Qwen3's query norm in bf16 (`RowNorm.scale_after_cast`), which weighs the rows its cast rounded, a
+    cast Rime's prologue does not take: the queries Rime's launch reads, its prologue applied
+    (`rope.rime_prologues`, `composites.Prologue.applied`), are bitwise the model's own (the norm's module
+    call, `_RotatedRows.whole`), at angles of no turn, which rotate them exactly."""
+    from dew.nn.kernels.templates.hooks import NO_HOOK
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
+
+    tokens, width = 16, 32
+    cos, sin = rotary_freqs(jnp.zeros(tokens), width, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=True)
+    keys = jax.random.split(jax.random.key(0), 3)
+    query, key = (jax.random.normal(each, (2, tokens, 2, width)).astype(jnp.bfloat16) for each in keys[:2])
+    weight = (1.0 + 0.1 * jax.random.normal(keys[2], (width,))).astype(jnp.bfloat16)
+    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+    launched = rime_prologues(hook, NO_HOOK, query, key)
+    taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
+    eager = hook.fn.whole(query, *(side.value for side in hook.sides))
+    assert taken.dtype == eager.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
+
+
+def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys():
+    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`), the decode selector
+    naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a dense cache
+    (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode (check 1)."""
+    with ahead_on_the_host(wherever=True):
+        lengths = jnp.asarray([9, 16], jnp.int32)
+
+    def stepped(implementation):
+        def call(query, key, value):
+            with generation.chosen(decode=implementation):
+                return attention.scaled_dot_product_attention(query, key, value,
+                                                              key_value_seq_lengths=lengths)
+        return call
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 3)
+        return tuple(jax.random.normal(each, (2, tokens, 2, 16)).astype(jnp.bfloat16)
+                     for each, tokens in zip(keys, (1, 16, 16), strict=True))
+
+    names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    assert names and all(name.startswith("rime.attention_decode") for name in names), names
+    assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
+                    seeds=FEWEST_SEEDS)
+
+
 MIXER_TOKENS = 64
 
 

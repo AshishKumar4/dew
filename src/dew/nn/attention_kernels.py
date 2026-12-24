@@ -526,7 +526,7 @@ def _rime_planned(case: AttentionCase) -> bool:
 RIME_DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
 """The dtypes Rime's attention takes its operands in, one a call."""
 
-RIME_SUPPORTS = (
+_RIME_OPERANDS = (
     _Need('quantized', lambda case: case.quantized in (None, 'rime'),
           "a quantized model's rule owns the call's products in a form Rime's quantized attention does not "
           "compute (`AttentionCase.quantized`)", row=INHERENT),
@@ -543,15 +543,49 @@ RIME_SUPPORTS = (
     _Need('shards', lambda case: case.shards == 1,
           "an automatic sequence axis gathers the keys, and a launch would gather the queries back",
           row=INHERENT),
-    _Need('plan', _rime_planned,
-          lambda case: f"Rime's plan admits no attention of {case.heads} heads over {case.kv_heads}, "
-                       f"{case.head_dim} wide"
-                       f"{'' if case.value_dim == case.head_dim else f', its values {case.value_dim}'}, "
-                       f"in {case.dtype} on this GPU", row=INHERENT),
+)
+"""What Rime's launches need of a call's operands: one dtype of them, visibility as spans, a bias in one of
+its forms and an unsplit sequence."""
+
+
+def _unplanned(case: AttentionCase) -> str:
+    return (f"Rime's plan admits no attention of {case.heads} heads over {case.kv_heads}, "
+            f"{case.head_dim} wide"
+            f"{'' if case.value_dim == case.head_dim else f', its values {case.value_dim}'}, in {case.dtype} "
+            "on this GPU")
+
+
+RIME_SUPPORTS = (*_RIME_OPERANDS, _Need('plan', _rime_planned, _unplanned, row=INHERENT), _ARITHMETIC)
+"""What Rime's attention needs of a call (`attention_rime.attend`): its operands' (`_RIME_OPERANDS`) and its
+plan's admission."""
+
+
+def _rime_decode_planned(case: AttentionCase) -> bool:
+    """Whether Rime's plan admits `case`'s step on the GPU it targets: its decode launches'
+    (`attention_rime.decode_planned`, the call's keys a dense cache), a quantized model's its quantized
+    launch's (`_rime_planned`); a host targeting none runs the launches' meaning, which takes any."""
+    if case.quantized is not None:
+        return _rime_planned(case)
+    if (sm := target_sm()) is None:
+        return True
+    from . import attention_rime
+
+    return attention_rime.decode_planned(
+        sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
+        jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks, ids=False,
+        accurate=case.form == "accurate")
+
+
+RIME_DECODE_SUPPORTS = (
+    *_RIME_OPERANDS,
+    _Need('query_sinks', lambda case: not case.query_sinks,
+          "Rime's decode folds a head's sinks, not each query's own",
+          row="roadmap: Rime's decode over a query's own sinks"),
+    _Need('plan', _rime_decode_planned, _unplanned, row=INHERENT),
     _ARITHMETIC,
 )
-"""What Rime's attention needs of a call (`attention_rime.attend`): one dtype of its operands, visibility as
-spans, a bias in one of its forms, an unsplit sequence, and its plan's admission."""
+"""What Rime's decode needs of a decode step (`attention_rime.decode`, `DECODE`): its operands'
+(`_RIME_OPERANDS`), a head's sinks and its plan's admission."""
 
 def _rime_launches() -> bool:
     """Whether Rime's attention launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off
@@ -815,7 +849,7 @@ DECODE_QUERIES = 16
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, RIME_DECODE_PRODUCTS, _RIME_RUNTIME), rime=True),
+    Kernel[AttentionCase]('rime', (*RIME_DECODE_SUPPORTS, RIME_DECODE_PRODUCTS, _RIME_RUNTIME), rime=True),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, PRODUCTS), reverse_only=True),
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),

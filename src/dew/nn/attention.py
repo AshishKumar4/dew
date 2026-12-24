@@ -106,6 +106,8 @@ from .visibility import window_sides
 if TYPE_CHECKING:
     from dew._rime import composites
 
+    from .rope import RimePrologued
+
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
                         "flash_inference", "cudnn_inference"]
 """Names which kernel an attention call runs.
@@ -461,7 +463,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                    lengths, starts, block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                    places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                    dropout_places=None, bias=None, fill: float | None = None, in_key: bool = False,
-                   prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None):
+                   prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
+                   decoding: bool = False):
     """The call on Rime's launch (`attention_rime.attend`) over its visibility as spans (`key_spans`): its
     causality, window, documents (`segment_ids`, or `CrossDocuments` aligned to their last keys), key lengths
     and starts, block and image groups, and key validity and counted places, with probability dropout at
@@ -473,12 +476,16 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     fill's among them, reads a row of no mass NaN, as jax.nn's softmax does (`KeySpans.excluded`). Its
     query prologue (QK-norm, RoPE) and its `output` gate run in the launch, its keys normed before it and
     rotated as it is launched (`rope.rime_prologues`, `_rime_gate`); a quantized model's call takes its
-    prologues and gate in XLA around Rime's quantized launch, whose rule quantizes the prologued operands.
-    On a mesh it runs per shard (`on_attention_shards`): the key heads repeat until the
+    prologues and gate in XLA around Rime's quantized launch, whose rule quantizes the prologued operands. A
+    decode step the decode selector chose (`decoding`, `attention_kernels.DECODE`) runs Rime's decode
+    launches over its keys as a dense cache (`attention_rime.decode`), its prologues and gate in XLA around
+    them. On a mesh it runs per shard (`on_attention_shards`): the key heads repeat until the
     tensor axes split them, the sinks split with their heads, and the ids, lengths, starts, groups,
     validity and places with their rows. Its requirements (`attention_kernels.RIME_SUPPORTS`) keep it off a
     sharded sequence axis.
     """
+    from dew._rime import composites
+
     from . import attention_rime
     from .kernels.templates.hooks import output_hooked_rows, prologued
     from .rope import rime_prologues
@@ -517,15 +524,25 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                 key = prologued(key, hooks[1].fn, hooks[1].sides)
             out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
-        fused = {}
+        if decoding:
+            if hooks is not None:
+                query = prologued(query, hooks[0].fn, hooks[0].sides)
+                key = prologued(key, hooks[1].fn, hooks[1].sides)
+            keyed = in_key and (hooks is None or hooks[1].fn is None)
+            cache = composites.DecodeCache(key, None if keyed else value,
+                                           value_dim=value.shape[-1] if keyed else None)
+            out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap)
+            return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
+        fused, keyed = {}, in_key
         if hooks is not None:
-            prologue, key, key_angles, key_rope, factor = rime_prologues(hooks[0], hooks[1], key,
-                                                                         query.shape[-1])
-            fused = {"prologue": prologue, "key_angles": key_angles, "key_rope": key_rope,
-                     "scale": query.shape[-1] ** -0.5 * factor}
-        out, _ = attention_rime.attend(query, key, None if in_key else value, spans, bias=form, fill=fill,
+            launched = rime_prologues(hooks[0], hooks[1], query, key)
+            query, key = launched.query, launched.key
+            keyed = in_key and _values_kept(launched, value.shape[-1])
+            fused = {"prologue": launched.prologue, "key_angles": launched.key_angles,
+                     "key_rope": launched.key_rope, "scale": query.shape[-1] ** -0.5 * launched.factor}
+        out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                        dropout=dropping, sinks=sinks, softcap=softcap,
-                                       value_dim=value.shape[-1] if in_key else None,
+                                       value_dim=value.shape[-1] if keyed else None,
                                        gate=None if gate is None else _rime_gate(gate), **fused)
         return out.astype(value.dtype)
     # Rime's launches have no partitioning rule, so each shard runs them on its own rows and heads. A
@@ -596,6 +613,15 @@ def _bias_sides(bias, queries: int, keys: int) -> dict:
                             _bias_axes(None if banded is None else banded.values)),
             "band_origins": (origins, ("activation_batch" if origins is not None and origins.shape[0] > 1
                                        else None, None))}
+
+
+def _values_kept(launched: "RimePrologued", width: int) -> bool:
+    """Whether the keys `launched` gives Rime's launch hold the call's values as their leading `width`
+    columns still: keys as given (`RimePrologued.keys_as_given`), rotated in no column of those."""
+    if not launched.keys_as_given or launched.key_angles is None:
+        return launched.keys_as_given
+    spared = launched.key.shape[-1] - 2 * launched.key_angles[0].shape[-1]
+    return launched.key_rope[1] == "trailing" and spared >= width
 
 
 def _rime_gate(hook: Hook) -> "composites.Gate":
@@ -1391,7 +1417,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                      key_value_seq_starts=None, block_groups=None, image_groups=None, key_valid=None,
                      key_runs=None, places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                      dropout_places=None, mask_fill=None, in_key: bool = False, tpu_descriptor=None,
-                     prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None):
+                     prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
+                     decoding: bool = False):
     """Run the kernel `implementation` names, at the query's head width: the executor of what the
     attention selector chose (`resolve_implementation`, `_attention_kernel`), which held the call to
     the kernel's requirements (`attention_kernels.ATTENTION`) before it reaches here.
@@ -1447,7 +1474,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
                                  places=places, query_slots=query_slots, dropout_rate=dropout_rate,
                                  dropout_seed=dropout_seed, dropout_places=dropout_places, bias=bias,
-                                 fill=mask_fill, in_key=in_key, prologues=prologues, output=output)
+                                 fill=mask_fill, in_key=in_key, prologues=prologues, output=output,
+                                 decoding=decoding and mask_fill is None)
     else:  # 'tpu'
         if key_value_seq_lengths is not None:
             mask = with_key_lengths(mask, key_value_seq_lengths, key.shape[-3])
@@ -1471,13 +1499,14 @@ def forward_mode_attention():
         yield
 
 
-def _named_context(out, resolved: str, output_hook, dropout_seed, mask_fill, quantized: str | None):
+def _named_context(out, attended: bool, output_hook, dropout_seed, mask_fill, quantized: str | None):
     """Tag attention `out` with `Residual.CONTEXT` unless Rime's differentiated forward
-    (`attention_rime.attend`) already tagged it `ATTENTION_KEPT` in the active rung's matching
-    save/offload tier: an ungated call Rime's attention runs as its own attention, not a quantized model's
-    (`quantized`, `quantized_rule`: `attention_quantized.attend`, whose forward keeps no `ATTENTION_KEPT`,
-    its context the rung's to save or offload as named, row 19290)."""
-    coalesced = (resolved == 'rime' and not quantized and output_hook is None and dropout_seed is None
+    (`attention_rime.attend`, which ran where `attended`: Rime's attention, no decode step's launches) already
+    tagged it `ATTENTION_KEPT` in the active rung's matching save/offload tier: an ungated call Rime's
+    attention runs as its own attention, not a quantized model's (`quantized`, `quantized_rule`:
+    `attention_quantized.attend`, whose forward keeps no `ATTENTION_KEPT`, its context the rung's to save or
+    offload as named, row 19290)."""
+    coalesced = (attended and not quantized and output_hook is None and dropout_seed is None
                  and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
                  and coalesced_context())
     return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
@@ -1556,7 +1585,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
-        dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key)
+        dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
+        decoding=route.choice is generation.Choice.DECODE)
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
@@ -1600,7 +1630,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
-    return _named_context(out, resolved, output_hook, dropout_seed, mask_fill,
+    attended = resolved == 'rime' and route.choice is not generation.Choice.DECODE
+    return _named_context(out, attended, output_hook, dropout_seed, mask_fill,
                           quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
 
 
@@ -1806,8 +1837,10 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                       key_valid=None, key_runs=None, places=None, query_slots=None, dropout_rate=0.0,
                       dropout_seed=None, dropout_places=None, wide_logits: bool = False,
                       scale_logits: bool = False, mask_fill: float | None = None, in_key: bool = False,
-                      prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None):
-    """Run one whole-sequence attention call on the kernel `attention_kernel` resolved.
+                      prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
+                      decoding: bool = False):
+    """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's
+    where the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
 
     `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a
     softcap and packed segment ids itself, flash and cudnn take a call's own ids as their packed sequences
@@ -1909,7 +1942,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 key_runs=key_runs, places=places, query_slots=query_slots,
                                 dropout_rate=dropout_rate, dropout_seed=dropout_seed,
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
-                                tpu_descriptor=tpu_descriptor, prologues=prologues, output=output)
+                                tpu_descriptor=tpu_descriptor, prologues=prologues, output=output,
+                                decoding=decoding)
     # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: splash
     # and its flash fallback) multiplies at the call's stated
     # precision: a reverse-only kernel's backward, traced after the call, held at it too (`at_precision`),
