@@ -131,6 +131,9 @@ FLOWS_FILE = (
 
 def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
         ci, tmp_path, monkeypatch, cache_worker):
+    """A commit's dry prepare runs, though its inputs are main's, and is reused once the commit has a baseline
+    of its own; or, where the controller publishes that from main's, its plan keeps it while main's holds the
+    same cells, and its row names the epoch it read its green in."""
     from armada_support import commit
 
     url, objects, _ = cache_worker
@@ -168,6 +171,17 @@ def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
     new = commit(tmp_path, "changed checkout")
     ci.run_keys.head_commit.cache_clear()
     assert not plan()
+    monkeypatch.setenv(ci.run_keys.HELD_TO_MAIN, "1")
+    mains = "/" + ci.baseline_key(old, "3.12", name, cpu)
+    objects[mains] = json.dumps({**baseline, "unprepared": ["another cell"]}).encode()
+    assert not plan()
+    objects[mains] = json.dumps(baseline).encode()
+    kept = "prepare:" + ci.kept_token(file, group, plan()[file, group])
+    assert ci.dry_prepared("3.12", [kept], "", out, 600, "on") == 0
+    [taken] = json.loads(out.read_bytes())["rows"]
+    assert taken["cached"] and "prepare_publication" not in taken and not log.exists()
+    assert [taken["prepare_epoch"]] == [json.loads(body)["epoch"] for key, body in objects.items()
+                                        if "-epochs/" in key and "prepare-sm90" in key]
     second = run()
     assert log.exists() and "cached" not in second
     assert second["prepare_publication"]["key"] == ci.baseline_key(new, "3.12", name, cpu)
@@ -192,9 +206,9 @@ def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
     # The real kept token loses its commit baseline after planning. It cannot execute cold inside this
     # packed task. Its cold replay requests this commit's baseline with ordinary records off.
     key = "/" + second["prepare_publication"]["key"]
-    objects[key] = b"malformed baseline"
+    objects[key] = b"malformed baseline"  # The commit's own, which main's never stands in for.
     assert not plan() and "cached" not in run() and log.exists()
-    del objects[key]
+    del objects[key], objects[mains]
     log.unlink(missing_ok=True)
     assert ci.dry_prepared("3.12", [token], "", out, 600, "on") != 0
     [stale] = json.loads(out.read_bytes())["rows"]

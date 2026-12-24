@@ -22,9 +22,10 @@ import logging
 import os
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
+import filelock
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -36,6 +37,7 @@ from jax.sharding import Mesh
 
 from dew import _builds, _cache, _code, _facts, _records, _stated
 from dew._facts import Facts
+from dew._files import is_uri
 from dew._stated import HeldTraceback, Unestablished
 
 from . import generation, tuning
@@ -91,19 +93,30 @@ def _asks(name: str, question: _records.JSON) -> Callable[[], Hashable]:
 class _Kept(Protocol):
     """Where JAX keeps its executables (its `CacheInterface`), as it is read and written here."""
 
+    @property
+    def path(self) -> os.PathLike[str]: ...
+
     def get(self, key: str) -> bytes | None: ...
 
-    def put(self, key: str, value: bytes) -> None: ...
-
-    def delete(self, key: str) -> None: ...
+    def replace(self, key: str, value: bytes) -> None: ...
 
 
 def kept_here() -> _Kept | None:
     """Where JAX keeps its executables, None where it keeps none here, or lets none of them be replaced (its
-    check of their contents, `jax_compilation_cache_check_contents`)."""
+    check of their contents, `jax_compilation_cache_check_contents`; a jax before Dew's 0.12.2.post41, which
+    the machines whose pin is older run), as a process says once: its restarts trace again."""
     backend = get_backend()
     held = compilation_cache._get_cache(backend) if compilation_cache.is_cache_used(backend) else None
-    return held if isinstance(held, _Kept) else None
+    if held is None or isinstance(held, _Kept):
+        return held
+    _told_unkept(type(held).__name__)
+    return None
+
+
+@functools.cache
+def _told_unkept(cache: str) -> None:
+    _log.warning("nothing is kept for a restart: JAX's compilation cache here (%s) replaces no entry in "
+                 "place, which Dew's jax does from 0.12.2.post41", cache)
 
 
 _UNRAISED: dict[tuple[int, ...], Exception] = {}
@@ -154,61 +167,62 @@ def _failed(called: str, doing: str, failure: Exception, processes: tuple[int, .
         _UNRAISED[processes] = failure.with_traceback(None)
 
 
-def _got(kept: _Kept, place: str) -> bytes | None:
-    """What is kept in `place`, None where another process takes it away as it is read (`put_entry`)."""
-    try:
-        return kept.get(place)
-    except FileNotFoundError:
-        _log.debug("what is kept in %s was taken away as it was read", place)
-        return None
-
-
-def _whole(held: bytes | None) -> bytes:
-    """What `put_entry` framed as `held`; empty where it is none, or a part of one, which a process ended as
-    it wrote leaves where JAX's cache writes in place."""
+def _whole(held: bytes | None) -> bytes | None:
+    """What `put_entry` framed as `held`; None where it is none, or a part of one, which a machine that
+    stopped as it was written leaves."""
     digest, _, whole = (held or b"").partition(b"\n")
-    return whole if hashlib.sha256(whole).hexdigest().encode() == digest else b""
+    return whole if hashlib.sha256(whole).hexdigest().encode() == digest else None
 
 
-def _places(name: str) -> tuple[str, str]:
-    """The two entries of JAX's cache an entry by `name` is kept in, one as the other is replaced."""
-    return name, f"{name}-beside"
-
-
-def entries(kept: _Kept | None, name: str, *, called: str, processes: tuple[int, ...] = ()
-            ) -> Iterator[bytes]:
+def entry(kept: _Kept | None, name: str, *, called: str, processes: tuple[int, ...] = ()) -> bytes | None:
     """What `put_entry` kept of `called`, the work of `processes` (this one's alone where it names none), by
-    `name`: one entry, or a second where its writer ended before it took the first away, or two wrote at
-    once."""
+    `name`; None for nothing."""
     if kept is None:
-        return
-    for place in _places(name):
-        try:
-            whole = _whole(_got(kept, place))
-        except Exception as failure:
-            _failed(called, "read for", failure, processes)
-            return
-        if whole:
-            yield whole
+        return None
+    try:
+        return _whole(kept.get(name))
+    except Exception as failure:
+        _failed(called, "read for", failure, processes)
+        return None
 
 
 def put_entry(kept: _Kept | None, name: str, whole: bytes, *, called: str, processes: tuple[int, ...] = ()
               ) -> None:
-    """Keep `whole`, what a restart reads of `called` (`entries`), in place of what is kept by it. JAX's cache
-    writes over no entry, and may refuse one (larger than the cache itself) or fail as it writes it: `whole`
-    goes beside the one there, which is taken away once `whole` is there to read, and only where no other
-    writer has replaced it since."""
+    """Keep `whole`, what a restart reads of `called` (`entry`), in place of what is kept by it, which stays
+    until `whole` is there: where the cache refuses it, as larger than itself, and where its write fails."""
     if kept is None:
         return
-    first, second = _places(name)
     try:
-        held = {place: _got(kept, place) for place in (first, second)}
-        old, new = (first, second) if _whole(held[first]) else (second, first)
-        if held[new] is not None:
-            kept.delete(new)
-        kept.put(new, hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
-        if held[old] is not None and _whole(_got(kept, new)) and _got(kept, old) == held[old]:
-            kept.delete(old)
+        _replace(kept, name, whole)
+    except Exception as failure:
+        _failed(called, "kept for", failure, processes)
+
+
+def _replace(kept: _Kept, name: str, whole: bytes) -> None:
+    kept.replace(name, hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
+
+
+def _alone(kept: _Kept) -> contextlib.AbstractContextManager:
+    """A block that one process or thread is in at a time, of all that merge an entry of `kept`'s: under a
+    lock file of its directory, which each user it is shared with may take. JAX locks a cache it bounds, each
+    read and each write by itself, and no other. A bucket holds no lock file: of two that merge there at once,
+    the last one's entry stands, and what it holds none of is traced and kept again."""
+    where = os.fspath(kept.path)
+    return contextlib.nullcontext() if is_uri(where) else filelock.FileLock(
+        os.path.join(where, ".dew-restarts.lock"), mode=0o666)
+
+
+def merge_entry(kept: _Kept | None, name: str, merged: Callable[[bytes | None], bytes | None], *, called: str,
+                processes: tuple[int, ...] = ()) -> None:
+    """Keep what `merged` makes of what is kept by `name` (`entry`, None for nothing) in its place, as
+    `put_entry` does, or leave that where it makes None: no other merges between the read and the write
+    (`_alone`), so none loses what another kept."""
+    if kept is None:
+        return
+    try:
+        with _alone(kept):
+            if (whole := merged(_whole(kept.get(name)))) is not None:
+                _replace(kept, name, whole)
     except Exception as failure:
         _failed(called, "kept for", failure, processes)
 
@@ -230,6 +244,35 @@ def _asked(reads: Facts) -> Iterator[tuple[str, Hashable, Hashable]]:
     for key, (_, answer) in reads.items():
         name, question = _parts(key)
         yield name, question, answer
+
+
+def _answered(name: str, answer: Hashable, processes: tuple[int, ...]) -> _records.JSON:
+    """What the fact `name` answers, as each of the `processes` a program runs over states it, or one alone
+    of itself."""
+    return _stated.stated(answer, f"what {name} answers", installed=True, here=len(processes) == 1)
+
+
+def facts_told(reads: Facts, processes: tuple[int, ...]) -> list[_records.JSON]:
+    """The facts a trace of a program over `processes` `reads`, as a record holds them for another process to
+    ask again (`moved_fact`), but the configs its launches were refused. TypeError or `Unestablished` where
+    no record holds one."""
+    return sorted(([name, tuning.encoded(question), _answered(name, answer, processes)]
+                   for name, question, answer in _asked(reads) if name != _REFUSALS), key=json.dumps)
+
+
+def moved_fact(processes: tuple[int, ...]
+               ) -> Callable[[Iterable[tuple[str, _records.JSON, _records.JSON]]], str | None]:
+    """The first fact a record of a program over `processes` holds (`facts_told`) that answers another way
+    here than it did there, by its name, None where each holds; one asked by several records is asked once.
+    `Unestablished` where one answers what no process states."""
+    @functools.cache
+    def answer(name: str, question: str) -> _records.JSON:
+        return _answered(name, _asks(name, json.loads(question))(), processes)
+
+    def moved(facts: Iterable[tuple[str, _records.JSON, _records.JSON]]) -> str | None:
+        return next((name for name, question, answered in facts
+                     if answer(name, json.dumps(question)) != answered), None)
+    return moved
 
 
 def _written(tree) -> _records.JSON:
@@ -341,6 +384,21 @@ def _context() -> list:
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 
+def surroundings() -> str | None:
+    """What a trace here reads past what its caller states, as every process states it: its thread's
+    (`_context`), Dew's whole package, the releases it runs on, the target and XLA's flags; None where no
+    statement names some of it."""
+    if (releases := _releases()) is None:
+        return None
+    try:
+        held = _stated.stated(_context(), "what a trace reads of its process", installed=True, own=False)
+    except Unestablished as unstated:
+        _log.info("what is traced here is traced again by each process: %s", str(unstated))
+        return None
+    return _digest(held, _code.whole_digest(), releases, generation.target_key(),
+                   os.environ.get("XLA_FLAGS", ""))
+
+
 _ARGUMENTS: dict[tuple[int, bool], tuple[weakref.ref, _records.JSON]] = {}
 """Each static argument's statement (`_argument`) by its object's id, while the object lives."""
 
@@ -418,7 +476,9 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
 
 
 class _Held(NamedTuple):
-    """A program JAX exported, `written`, and what its record says of it (`Restart._keep`)."""
+    """A program JAX exported, `written`, and what its record says of it (`Restart._keep`). One entry of the
+    cache holds every one of a call (`within`, `beside`), which it evicts whole: no record outlives what
+    finds it."""
 
     record: dict[str, Any]
     written: bytes
@@ -426,6 +486,27 @@ class _Held(NamedTuple):
     @property
     def digest(self) -> str:
         return hashlib.sha256(json.dumps(self.record, sort_keys=True).encode() + self.written).hexdigest()
+
+    @classmethod
+    def within(cls, whole: bytes | None) -> list["_Held"]:
+        """Those an entry holds, `whole`, in their order; none where nothing is kept."""
+        if whole is None:
+            return []
+        head, _, programs = whole.partition(b"\n")
+        written = io.BytesIO(programs)
+        return [cls(record, written.read(size)) for record, size in json.loads(head)]
+
+    def beside(self, whole: bytes | None) -> bytes | None:
+        """The entry `whole` with this one first, and without those it stands for; None where one there stands
+        for it."""
+        held: list[_Held] = [self]
+        for each in self.within(whole):
+            if each.stands_for(self):
+                return None
+            if not any(kept.stands_for(each) for kept in held):
+                held.append(each)
+        head = json.dumps([[each.record, len(each.written)] for each in held]).encode()
+        return b"\n".join([head, b"".join(each.written for each in held)])
 
     def stands_for(self, other: "_Held") -> bool:
         """Whether it holds wherever `other` does (`Restart._held`): its facts the same, and each of its
@@ -479,30 +560,6 @@ class Restart:
         return _WITHIN.get() or (
             tuple(range(jax.process_count())) if self.kind == "shapes" else self.processes)
 
-    def _programs(self) -> Iterator[_Held]:
-        """What is kept of the call, the latest first: each program traced of it, by the facts its trace read.
-        One entry of the cache holds them all, which it evicts whole: no record outlives what finds it."""
-        for whole in entries(self.kept, self.name, called=self.program.called, processes=self.together):
-            head, _, programs = whole.partition(b"\n")
-            written = io.BytesIO(programs)
-            yield from [_Held(record, written.read(size)) for record, size in json.loads(head)]
-
-    def _write(self, made: _Held) -> None:
-        """Keep `made` beside the programs kept of the call, but any it stands for."""
-        held = [made]
-        for each in self._programs():
-            if each.stands_for(made):
-                return
-            if not any(kept.stands_for(each) for kept in held):
-                held.append(each)
-        head = json.dumps([[each.record, len(each.written)] for each in held]).encode()
-        put_entry(self.kept, self.name, b"\n".join([head, b"".join(each.written for each in held)]),
-                  called=self.program.called, processes=self.together)
-
-    def _answered(self, name: str, answer: Hashable) -> _records.JSON:
-        """What the fact `name` answers, stated as the call is (`place`)."""
-        return _stated.stated(answer, f"what {name} answers", installed=True, here=len(self.processes) == 1)
-
     def _held(self) -> _Held | None:
         """What is kept of the call where each fact its trace read answers here as it did there, and no
         launch of it is refused here a config it was not there; nothing in a block that collects what traces
@@ -510,14 +567,12 @@ class Restart:
         if _cache.KERNEL_ROUTES.value:
             return None
 
-        @functools.cache
-        def answer(name: str, question: str) -> _records.JSON:
-            return self._answered(name, _asks(name, json.loads(question))())
-
-        for held in self._programs():
+        moved = moved_fact(self.processes)
+        # Each program traced of the call, by the facts its trace read, the latest first.
+        for held in _Held.within(entry(self.kept, self.name, called=self.program.called,
+                                       processes=self.together)):
             try:
-                if (all(answer(name, json.dumps(question)) == answered
-                        for name, question, answered in held.record["facts"])
+                if (moved(held.record["facts"]) is None
                         and all(_refused(launch) <= _configs(refused)
                                 for launch, refused in held.record["refused"])):
                     return held
@@ -635,9 +690,7 @@ class Restart:
             return
         launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
         try:
-            facts = [[name, tuning.encoded(question), self._answered(name, answer)]
-                     for name, question, answer in _asked(reads) if name != _REFUSALS]
-            record = {"facts": sorted(facts, key=json.dumps), "refused": [
+            record = {"facts": facts_told(reads, self.processes), "refused": [
                 [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
                                                   if of == launch))] for launch in launches],
                       "tree": tree(), "types": [*types]}
@@ -645,7 +698,8 @@ class Restart:
             _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
             return
         # As the next process reads it: a tuple a list.
-        self._write(_Held(json.loads(json.dumps(record)), written))
+        made = _Held(json.loads(json.dumps(record)), written)
+        merge_entry(self.kept, self.name, made.beside, called=self.program.called, processes=self.together)
 
     def _called(self, exported: jax.export.Exported, tree) -> jax.stages.Lowered:
         """The call lowered through `exported`, whose results are `tree`'s leaves, under the program's own

@@ -23,7 +23,7 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import followed
-from followed import ARENA, CLOSED, EVIDENCE, PEAK, READ, SHARED, STARTED, UNOPENED, VISIT, WHY
+from followed import ARENA, CLOSED, EVIDENCE, PEAK, READ, ROOT, SHARED, STARTED, UNOPENED, VISIT, WHY
 from invocation import DURATIONS
 
 LOG = "DEW_EXECUTED_LOG"
@@ -220,6 +220,7 @@ def boot() -> None:
     path = Path(os.environ[LOG])
     log = path.open("a", buffering=1)
     atexit.register(closing)
+    write(SHARED, f"{ROOT}{os.getpid()}")
     directory = path.with_name(f"{path.name}.children")
     directory.mkdir(exist_ok=True)
     children = str(directory)

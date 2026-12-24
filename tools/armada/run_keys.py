@@ -413,20 +413,32 @@ def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
     return baseline_key(commit, python, place, held)
 
 
+HELD_TO_MAIN = "DEW_OUTBOX_PREPARES"
+"""Set where the controller that plans publishes a kept prepare's baseline from main's: a plan then keeps a
+prepare unchanged since main (`has_prepare_baseline`), as one that publishes none never may."""
+
+
 def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str, *,
-                         until: float | None = None) -> bool:
-    """A reused prepare can consume this commit's own baseline; it cannot establish one."""
+                         until: float | None = None, mains: bool = False) -> bool:
+    """Whether the cells a reused prepare's `row` left unprepared are this commit's baseline, or with `mains`,
+    where it has none, main's (`mainline`), which the controller then publishes for this commit from main's
+    own, checked again (`HELD_TO_MAIN`): a reused prepare establishes none itself."""
     commit = head_commit()
     if commit is None:  # no commit baseline is required outside a checkout
         return True
     if not isinstance(row.get("unprepared"), list):
         return False
-    try:
-        baseline = recorded(baseline_key(commit, python, place, held), token, until=until)
-    except ValueError:  # a malformed baseline establishes no cells
-        return False
-    return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
-            and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
+    for each in (commit, records.mainline() if mains else None):
+        if each is None:
+            continue
+        try:
+            baseline = recorded(baseline_key(each, python, place, held), token, until=until)
+        except ValueError:  # a malformed baseline establishes no cells
+            return False
+        if baseline is not None:
+            return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
+                    and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
+    return False
 
 
 def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
