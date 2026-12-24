@@ -31,7 +31,7 @@ def test_a_16bit_delta_rule_whose_form_proves_no_range_solves_at_fp32s_range():
     proves no bound on its chunk's inverse (unnormalized keys, no declared write gate): the template's solve,
     whose fp16 merges gave NaN there where the portable math gave 5.7e29 (row 2381), merges at fp32's range
     in bf16 parts (`mainloop._merged`): its output on par from float64 with the portable math's, the token
-    recurrence the truth (check 1); and the delta rule's selector on an H100 gives the call the template."""
+    recurrence the truth (check 1); and the delta rule's selector on an H100 gives the call Rime's launches."""
     from dew.nn.kernels.recurrence_chunk import port_kernel
 
     hooks = recurrence.Hooks(decay='scalar', scale=diverging().key.shape[-1] ** -0.5)
@@ -57,4 +57,4 @@ def test_a_16bit_delta_rule_whose_form_proves_no_range_solves_at_fp32s_range():
     drawn = diverging()
     operands = (drawn.query, drawn.key, drawn.value, drawn.log_decay, drawn.beta, drawn.state)
     with generation.assumed('sm90'):
-        assert port_kernel(*operands, report=False) == 'mosaic_gpu'
+        assert port_kernel(*operands, report=False) == 'rime'
