@@ -8,7 +8,7 @@ import functools
 import json
 import math
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -158,7 +158,9 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
         made = composite(*operands, **clean)
-        return made if dims is None else cast('T', set_xla_metadata(made, **{OUTPUT_DIMS: dims}))
+        if dims is None:
+            return made
+        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **{OUTPUT_DIMS: dims}), made)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.
