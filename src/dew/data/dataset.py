@@ -51,7 +51,7 @@ from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws,
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
 from dew.data.tokens import column_dtype, concatenate_columns
-from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
+from dew.data.workers import WORKER_PROCESS_BYTES, measured, worker_reports, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
 
@@ -604,7 +604,8 @@ class Loading:
         _log.info("automatic loading reads in %d workers holding %d reads and %d batches ahead, sized for %d "
                   "CPUs and %.2f GiB", workers, read_buffer, ahead, host.cpus, budget / 2**30)
         sized = Sized(sampled=len(sampled), python=python, slowest=slowest, batch_bytes=batch, cpus=host.cpus,
-                      budget=budget, batches=batches)
+                      budget=budget, batches=batches, buffers=ahead * batch + read_buffer * read,
+                      reports=worker_reports())
         return dataclasses.replace(self, workers=workers, read_buffer=read_buffer, worker_buffer=ahead,
                                    sized=sized)
 
@@ -613,11 +614,15 @@ class Loading:
         seconds: P seconds of Python a batch over W workers hand the step a batch every P / W seconds, so
         `ceil(P / step)` keep up with it and one more holds a slow batch's turn (Grain's workers hand on in
         turn), the rest only starts; at most as many as `resolved` sized, which counts no step and so reads
-        a slow step in many more workers than keep up with it. As they are where no step reads them (None) or
-        nothing sized them (workers a chain or its loading states)."""
+        a slow step in many more workers than keep up with it, and, past the first, as many as the memory
+        holds of the bytes the read's first worker measured as it started (`dew.data.workers.measured`: its
+        main module run as Grain runs it, which no measure before a worker starts runs). As they are where no
+        step reads them (None) or nothing sized them (workers a chain or its loading states)."""
         if step is None or self.sized is None or not self.worker_count:
             return self
         kept = min(self.worker_count, math.ceil(self.sized.python / step) + 1)
+        if (held := measured(self.sized.reports)) is not None:
+            kept = min(kept, max(1, self.sized.budget // (held + self.sized.buffers)))
         return self if kept == self.worker_count else dataclasses.replace(self, workers=kept)
 
     def unsized(self) -> Loading:
