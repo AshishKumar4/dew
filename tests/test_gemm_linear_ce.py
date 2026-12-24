@@ -140,11 +140,11 @@ def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
 
 
 @pytest.mark.parametrize("split", ["rows", "vocabulary"])
-def test_an_explicit_meshs_loss_runs_rimes_launches_on_each_devices_rows_beside_the_whole_head(split):
+def test_an_explicit_meshs_loss_runs_rimes_launches_beside_the_whole_head(split):
     """The public chunked loss of a bf16 head over an Explicit mesh, its vocabulary one tile (row 20076): the
-    plan the selector admits is the one its launches run (`linear_ce._head_plan`), each device's 128 rows
-    where the mesh splits the rows, every row where it splits the vocabulary, whose table the loss reads
-    whole, and the head whole on each device either way."""
+    plan the selector admits is the one its launches run (`linear_ce._head_plan`), 128 rows a launch (each
+    device's where the mesh splits the rows, a chunk's of every row where it splits the vocabulary, whose
+    table the loss reads whole) beside the whole head on each device either way."""
     from jax.sharding import AxisType, NamedSharding
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
@@ -157,8 +157,7 @@ def test_an_explicit_meshs_loss_runs_rimes_launches_on_each_devices_rows_beside_
     with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
         lowered = jax.jit(functools.partial(_bf16_loss, tile=(256, 512))).trace(*given).lower(
             lowering_platforms=("cuda",))
-    _assert_each_devices_rows_or_refused(routes, lowered, rows=128 if split == "rows" else 256,
-                                         head=(512, 256))
+    _assert_each_devices_rows_or_refused(routes, lowered, rows=128, head=(512, 256))
 
 def _bf16_loss(a, weight, targets, *, tile=(256, 256)):
     """The public chunked loss of a bf16 head of `weight` `[vocab, features]` over `a`'s rows in two chunks of
