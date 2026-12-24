@@ -18,6 +18,7 @@ import atexit
 import contextlib
 import os
 import runpy
+import subprocess
 import sys
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -110,10 +111,12 @@ def kept(read: str | None) -> None:
 
 def started(code, offset):
     """sys.monitoring's PY_START: the checkout's code a run executes, once an owner, and where it reads the
-    backend; a multiprocessing child's start, whose child no event follows."""
+    backend; a multiprocessing child's start, which one it spawns follows (`followed.child_kind`)."""
     if code is CHILD_START:
-        write(owner(), f"{STARTED}unfollowed")
-        noted(starting=True)
+        kind = followed.child_kind(sys._getframe(1)) or "unfollowed"
+        write(owner(), f"{STARTED}{kind}")
+        if kind == "unfollowed":
+            noted(starting=True)
         return None
     if (given := followed.gpu(code, sys._getframe(1).f_locals.get("platform"))) is not None:
         if given:
@@ -254,9 +257,12 @@ def followed_children() -> None:
 
 def run(installed=lambda: None) -> None:
     """The interpreter's site made, as `python` without -S makes it, `installed` called, and the module
-    sys.argv names first run as `python -m` would, with the rest as its arguments."""
+    sys.argv names first run as `python -m` would, with the rest as its arguments. What multiprocessing
+    spawns is started without -S too, which it passes on: its site was not made, nor its child recorded."""
     import site
 
+    passed = subprocess._args_from_interpreter_flags
+    subprocess._args_from_interpreter_flags = lambda: [flag for flag in passed() if flag != "-S"]
     site.main()
     installed()
     module, *arguments = sys.argv[1:]

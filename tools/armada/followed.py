@@ -571,16 +571,18 @@ def child_start(code: types.CodeType) -> bool:
 
 
 def child_kind(starting: types.FrameType) -> str | None:
-    """How the multiprocessing start in a followed child's frame `starting` counts (`start`): "followed" for a
-    child it spawns, a fresh interpreter in this process's environment that records itself; None for one it
-    forks, which `FORK` counts; else "unfollowed", a spawned one whose interpreter runs no `.pth` (-S, which
-    a start passes on) among them."""
+    """How the multiprocessing start in the frame `starting` counts (`start`): "followed" for a child it
+    spawns, a fresh interpreter in this process's environment that records itself; None for one it forks,
+    which `FORK` counts in a followed child; else "unfollowed", a spawned one whose interpreter runs no
+    `.pth` (-S, where a start passes it on) among them."""
     process = starting.f_locals.get("self")
     method = getattr(type(process), "_start_method", None)
     if method is None and (multiprocessing := sys.modules.get("multiprocessing")) is not None:
         method = multiprocessing.get_start_method(allow_none=True)
-    return None if method == "fork" else "followed" if method == "spawn" and not sys.flags.no_site \
-        else "unfollowed"
+    if method == "fork":
+        return None
+    sited = "-S" not in subprocess._args_from_interpreter_flags()
+    return "followed" if method == "spawn" and sited else "unfollowed"
 
 
 def described(root: str, event: str | None = None, args: tuple = (), starting=None) -> str:
