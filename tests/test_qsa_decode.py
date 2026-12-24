@@ -979,8 +979,8 @@ def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close()
 def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(target):
     """A bf16 QSA decoder's cached step over 4096 slots, heads 128 wide, its query keeping 64 of 1024 windows
     of four and its prefix (259 keys), lowered for an H100 and a B200: its indexer scores the cache's 1024
-    windows, its top-k mask chooses among them, and its attention is the template's split decode
-    (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
+    windows, its top-k mask chooses among them, and its attention is Rime's split decode
+    (`attention_decode_split_kv`, then its merge) over the keys it gathered, so no launch reads the cache's
     4096 slots (row 17287: its selection scored every slot and its attention read them all). Its indexer
     reads the windows where the cache keeps them: a dense cache's rows of them, or a paged one's pool through
     its rows' tables, none gathered (row 19335). Over pages its attention reads its kept keys from the pool
@@ -1004,15 +1004,16 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
 
         calls = kernel_calls(lowered_for(jax.jit(step), (params, cache, ids), target))
         names = [call.name for call in calls]
-        split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
+        split = [call.signature[0][1][0] for call in calls if call.name == "attention_decode_split_kv"]
         read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
         assert "top_k_mask" in names and not read, (names, read)
         if layout.page_size is None:
             assert split and all(259 <= keys[1] < capacity for keys in split), (names, split)
         else:
             operands = [[shape for shape, _ in call.signature[0]] for call in calls
-                        if call.name.startswith("attention_forward")]
-            assert operands and all(shapes.count((4, 8192, 128)) == 2 for shapes in operands), operands
+                        if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
+            pools = [[shape for shape in shapes if 8192 in shape and shape[-1] == 128] for shapes in operands]
+            assert operands and all(len(pool) == 2 for pool in pools), operands
             tables = [[shape for shape in shapes if len(shape) == 2] for shapes in operands]
             assert all(any(rows == 2 and 259 <= keys < capacity for rows, keys in held)
                        for held in tables), tables
