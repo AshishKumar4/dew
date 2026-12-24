@@ -204,7 +204,7 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
             lambda v, q, s: (composites.mixed_sources(v, q, s, sources=2),),
             jnp.asarray([[1.0, 3.0]], jnp.float32), jnp.zeros((1, 1), jnp.float32),
             jnp.asarray([1.0, 0.0], jnp.float32), expected_names={"mixed_sources"})
-        np.testing.assert_allclose(np.asarray(two), [[1.0]], rtol=1e-6)
+        assert_rows_near(np.asarray(two), np.ones((1, 1)), "mixed_sources_two", scaled=1e-6)
 
 
 def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
@@ -587,11 +587,13 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             })
         assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
 
-    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
-    # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
+    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime); a CrossPassMemory's fp32 `total`
+    # beside bf16 `lanes` takes Rime's launch, whose planner admits a total of its own dtype, and a routed
+    # sum from a wider `initial` into its rows' dtype stays on Pallas.
     with generation.assumed("sm100"):
         assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
-        assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
+        mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
+        assert mixed == ("rime" if composites.rime_composites_supported() else "pallas"), mixed
         with generation.chosen(routed_sum="pallas"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
         if composites.rime_composites_supported():

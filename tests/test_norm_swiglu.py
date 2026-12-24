@@ -2115,11 +2115,13 @@ def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(si
 
 
 @pytest.mark.parametrize("iters", [1, 20])
-@pytest.mark.parametrize(("size", "kernel"), [(1, "rime"), (6, "rime"), (8, "rime"), (9, "xla")])
+@pytest.mark.parametrize(("size", "kernel"),
+                         [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])
 def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size, kernel, iters):
-    """A hyper-connection's `[H, H]` mixing of one to eight streams at one alternation or twenty takes Rime's
-    SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix past its
-    planner's (nine streams) XLA's loop."""
+    """A hyper-connection's `[H, H]` mixing of one to sixteen streams at one alternation or twenty takes
+    Rime's SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix whose
+    backward's five working matrices one warp cannot hold in an H100's shared memory (thirty-two streams:
+    5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
     logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
     with generation.assumed("sm90"):
         chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters)
