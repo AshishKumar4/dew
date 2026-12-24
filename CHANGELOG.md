@@ -21,6 +21,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   cursor and page table. Each layer did, a launch or more apiece.
 - A multimodal model or DiffusionGemma under LoRA adapters that differ from layer to layer generates and serves
   over stacked layers. Its layers were stacked as if one adapter covered them all.
+- A server opened under `dew.kernels.use(layer_scan="scanned")` over a task that loaded or drew without it reads
+  a stacked copy of its weights. Each of its steps stacked them again. A run whose record pins the scan loads
+  stacked, in one copy.
 - Under `dew.kernels.use(layer_scan="scanned")`, a server that drafts through several prediction depths compiles
   one copy of a depth's block for each loop over them. With four depths and blocks of eight, a step held eleven
   copies, as it still does by default.
