@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 type _Leaf = jax.Array | np.ndarray | bool | int | float | None
 """A weights leaf as `KeptParts` reads it back: an array, a scalar, or None for an array gone."""
 
+_Weights = tuple[jax.tree_util.PyTreeDef, tuple[Callable[[], _Leaf], ...]]
+"""The weights `KeptParts`' caches were computed under: their structure and each leaf held (`_held`)."""
+
 
 def keeping_refusal(decide: Decide) -> str | None:
     """Why a server of `decide` keeps no shared part, or None: rows that share none, a backbone whose cached
@@ -73,8 +76,7 @@ class KeptParts:
     most: int
     caches: collections.OrderedDict[SharedPart, Variables] = dataclasses.field(
         default_factory=collections.OrderedDict)
-    weights: tuple[Callable[[], _Leaf], ...] = ()
-    structure: jax.tree_util.PyTreeDef | None = None
+    weights: _Weights | None = None
     reads: int = 0
     computed: int = 0
 
@@ -104,10 +106,10 @@ class KeptParts:
         """The cache after `shared` under `variables`: the one held, or computed now, in a call of the
         shortest pass length that holds it, `counted` as a pass."""
         leaves, structure = jax.tree.flatten(variables)
-        if structure != self.structure or len(leaves) != len(self.weights) or any(
-                held() is not leaf for held, leaf in zip(self.weights, leaves, strict=False)):
+        if self.weights is None or self.weights[0] != structure or len(self.weights[1]) != len(leaves) or any(
+                held() is not leaf for held, leaf in zip(self.weights[1], leaves, strict=True)):
             self.caches.clear()
-            self.weights, self.structure = tuple(map(_held, leaves)), structure
+            self.weights = (structure, tuple(map(_held, leaves)))
         self.reads += 1
         cache = self.caches.pop(shared, None)
         if cache is None:
