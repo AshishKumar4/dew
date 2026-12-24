@@ -10,6 +10,7 @@ import math
 import pickle
 import subprocess
 import time
+from collections.abc import Mapping
 
 import grain.python as pygrain
 import numpy as np
@@ -119,8 +120,8 @@ class _FirstHeldIterator(pygrain.DatasetIterator):
         next(self._read)
         return np.asarray(psutil.Process().memory_full_info().uss, np.int64)
 
-    def get_state(self) -> dict:
+    def get_state(self) -> Mapping[str, object]:
         return self._read.get_state()
 
-    def set_state(self, state: dict) -> None:
+    def set_state(self, state: Mapping[str, object]) -> None:
         self._read.set_state(state)
