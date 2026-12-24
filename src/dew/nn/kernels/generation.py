@@ -1434,9 +1434,10 @@ def backend() -> str:
     return generation
 
 
-_LOWERED_FOR: contextvars.ContextVar[str | None] = contextvars.ContextVar('_LOWERED_FOR', default=None)
+LOWERED_FOR: contextvars.ContextVar[str | None] = contextvars.ContextVar('LOWERED_FOR', default=None)
 """The platform a branch traces for (`lowered_by_each`), whose compiler its kernels' choices are for in place
-of the placed platform's; None outside every such branch."""
+of the placed platform's; None outside every such branch. A kernel's price states it
+(`options.price_context`), as the two compilers' kernels differ."""
 
 
 def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]:
@@ -1453,11 +1454,11 @@ def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]
     def lowered_by(platform: str) -> Callable[P, R]:
         @functools.wraps(branch)
         def traced(*args: P.args, **kwargs: P.kwargs) -> R:
-            token = _LOWERED_FOR.set(platform)
+            token = LOWERED_FOR.set(platform)
             try:
                 return branch(*args, **kwargs)
             finally:
-                _LOWERED_FOR.reset(token)
+                LOWERED_FOR.reset(token)
 
         return traced
 
@@ -1467,7 +1468,7 @@ def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]
 def _rime_lowers(platform: str | None) -> bool:
     """Whether Rime's plugin compiles what a call traces where it is placed on `platform`: the platform its
     branch traces for (`lowered_by_each`), else `platform`'s."""
-    return (_LOWERED_FOR.get() or platform) in RIME_PLATFORMS
+    return (LOWERED_FOR.get() or platform) in RIME_PLATFORMS
 
 
 def xla_lowers() -> bool:
@@ -1517,7 +1518,7 @@ def _lowering_generation() -> str | None:
         return None if found.interpreted else found.generation
     device = placed_device()
     # Within a platform's branch (`lowered_by_each`), the GPU's own where XLA's CUDA backend lowers it.
-    if (lowered := _LOWERED_FOR.get()) is not None:
+    if (lowered := LOWERED_FOR.get()) is not None:
         return None if lowered in RIME_PLATFORMS else _generation(device)
     return _generation(device) if device.platform in ('gpu', 'cuda', 'rocm') else None
 
@@ -1534,7 +1535,7 @@ def lowering_platform() -> str | None:
         return platform
     if (found := assumption()) is not None and not found.interpreted:
         return 'cuda'
-    return _LOWERED_FOR.get() or programs.lowering_platform(placed_device())
+    return LOWERED_FOR.get() or programs.lowering_platform(placed_device())
 
 
 def cuda_at_least(major: int, minor: int) -> bool:

@@ -231,3 +231,17 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
     assert {platform: branch() for platform, branch in branches.items()} == {"cuda": True, "rime_cuda": False}
     with jax.default_device(RimeDevice()):
         assert branches["cuda"]() and not generation.xla_lowers()
+
+
+def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
+    """Each CUDA lowering's branch (`generation.lowered_by_each`) prices its kernels for its own compiler: a
+    price states which, so neither branch's kernels are priced and lowered afresh, and one's kept kernels are
+    not the other's."""
+    from jax._src import xla_bridge
+
+    from dew.nn.kernels import options
+
+    monkeypatch.setattr(xla_bridge, "backends", lambda: dict.fromkeys(("cpu", "cuda", "rime_cuda")))
+    branches = generation.lowered_by_each(options.price_context)
+    prices = {platform: branch() for platform, branch in branches.items()}
+    assert None not in prices.values() and prices["cuda"] != prices["rime_cuda"], prices
