@@ -396,12 +396,18 @@ def reapplied(name: str) -> bool:
     """Whether a forked worker's environment may hold variable `name` apart from its server's (`REAPPLIED`):
     one of those, or one of Dew's own, which Dew reads where it uses it (`dew._environment.read`: a test's own
     rung records, data cache and Hub answers, `lane_environment.per_test_settings`; a pool's place), but the
-    policy flags `import dew` marks as its own as it imports (`dew._devices.APPLIED`)."""
-    return name in REAPPLIED or (name.startswith("DEW_") and name != "DEW_XLA_POLICY_APPLIED")
+    policy flags `import dew` marks as its own as it imports (`dew._devices.APPLIED`) and what a server CI's
+    test cache follows reads as it starts (tools/armada/followed.py's `DEW_EXECUTED_CHILDREN`): unfollowed, it
+    leaves the file whose workers it forks no key, and the file runs in every train."""
+    return name in REAPPLIED or (name.startswith("DEW_") and name != "DEW_XLA_POLICY_APPLIED"
+                                 and not name.startswith("DEW_EXECUTED_"))
 SERVERS = 6
 """The fork servers kept at most: each holds what it imported, which every worker it forks shares."""
 READY_SECONDS = 300.0
 """How long a fork server may take to import `PRELOADED`."""
+LEAVES_SECONDS = 20.0
+"""How long a fork server whose channel closed may take to end, what it was importing imported, before it is
+killed."""
 
 
 class ForkRefused(UserWarning):
@@ -574,11 +580,18 @@ class ForkServer:
             self.used = time.monotonic()
 
     def close(self) -> None:
-        """End the server: its channel shut, which it ends at, then its group stopped."""
-        with contextlib.suppress(OSError):  # a channel the server already closed
-            self._channel.shutdown(socket.SHUT_RDWR)
+        """End the server: its channel shut, which it ends at, within `LEAVES_SECONDS`, closing the record
+        CI's test cache keeps of it (tools/armada/followed.py), then its group stopped."""
+        self.leave()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.wait(LEAVES_SECONDS)
         groups.stop([self.process])
         self._channel.close()
+
+    def leave(self) -> None:
+        """Have the server end: its channel shut."""
+        with contextlib.suppress(OSError):  # a channel the server already closed
+            self._channel.shutdown(socket.SHUT_RDWR)
 
 
 _SERVERS: list[ForkServer] = []
@@ -671,7 +684,9 @@ def forked(command: Sequence[str], environment: Mapping[str, str]) -> Forked | N
 
 @atexit.register
 def _ended() -> None:
-    """Every fork server ended with this process."""
+    """Every fork server ended with this process, together."""
+    for server in _SERVERS:
+        server.leave()
     for server in _SERVERS:
         server.close()
 
