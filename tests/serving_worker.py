@@ -232,8 +232,9 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
 
     rank, last = jax.process_index(), jax.process_count() - 1
     server.reload(variables)  # Its pages forgotten, and in the store still.
-    sync_global_devices("the pages forgotten")
+    # Named on every process before the last replaces any: a listing beside it misses the one it is replacing.
     pages = sorted(prefixes.glob("*/page-*"))
+    sync_global_devices("the pages forgotten")
     if rank == last:
         for page in pages:
             page.unlink()
