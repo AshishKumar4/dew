@@ -1734,7 +1734,7 @@ model = models.build(
 mesh = MeshSpec(fsdp=2).build(compile_only_gpus(sys.argv[1], 2, 2**36))
 trainer = Trainer(LMObjective(model, 512), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
                   advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
-with routes() as taken, chosen(attention="template"):
+with routes() as taken, chosen(attention="rime"):
     ahead = compile_ahead(trainer, token_rows(1024, 8, 513))
 print(json.dumps({"kernels": sorted({(route.choice, route.kernel) for route in taken})}))
 """
@@ -1757,31 +1757,31 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     6be12fce5b1; the algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
-    assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu")} <= kernels, kernels
+    assert {("attention", "rime"), ("gated_delta_rule", "mosaic_gpu")} <= kernels, kernels
 
 
 @pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation):
-    """A training step compiled ahead for a compile-only GPU of `generation` on this host, which has no GPU
-    attached: its attention the route the GPU takes (FlashAttention where the cell declares it, its FFI
-    targets lowered for the target the wheel is told, `attention_kernels.flash_target`), and the template's
-    where it is named, lowered here, where a kernel this host could not lower would refuse the step
+    """A bf16 training step, its heads 64 wide, compiled ahead for a compile-only GPU of `generation` on this
+    host, which has no GPU attached: its attention the route the GPU takes (FlashAttention where the cell
+    declares it, its FFI targets lowered for the target the wheel is told, `attention_kernels.flash_target`),
+    and Rime's where it is named, lowered here, where a kernel this host could not lower would refuse the step
     (`selection.Unlowerable`; row 4616: every compile ahead's attention once ran as XLA's, and each GPU job
-    compiled its own step at run time). A generation whose own route is the template's compiles that step
-    once: named, it is the same program."""
+    compiled its own step at run time). A generation whose own route is Rime's compiles that step once:
+    named, it is the same program."""
     from dew.nn.kernels.generation import routes
     from dew.training.ahead import compile_ahead
 
     def attention(*named: str) -> set[str]:
-        trainer = fine_tune(MeshSpec().build(gpus(generation)))
+        trainer = fine_tune(MeshSpec().build(gpus(generation)), width=256, dtype="bfloat16")
         with routes() as taken, attended(attention=named[0]) if named else contextlib.nullcontext():
             compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
         return {route.kernel for route in taken if route.choice == "attention"}
 
-    if attention() != {"template"}:
-        assert attention("template") == {"template"}
+    if attention() != {"rime"}:
+        assert attention("rime") == {"rime"}
 
 
 @pytest.mark.usefixtures("libtpu_shared")

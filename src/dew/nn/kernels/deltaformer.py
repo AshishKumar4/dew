@@ -14,10 +14,11 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
+from dew.nn import attention_rime
+from dew.nn.attention_masks import KeySpans, dense, spans
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import with_documents
-from dew.nn.kernels.templates import attention as template, attention_route
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum
 
 CHUNK = 64
 """The tokens `deltaformer` corrects a step: each step's earlier tokens one attention call, its own a
@@ -49,7 +50,7 @@ def causal_masks(length: int, starts):
 
 
 def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK):
-    """DeltaFormer's attention on the attention template (`attention_route.attend`), `query`, `key` and
+    """DeltaFormer's attention on Rime's launch (`attention_rime.attend`), `query`, `key` and
     `value` `[B, T, H, D]`, `beta` `[B, T, H]` (ones where None), `starts` `[B, T]` each packed document's
     first token: its corrected values a `chunk` of tokens a step (`_corrected`), then the causal attention
     over them, every operand of both in at least fp32 (a corrected value rounded to a 16-bit operand's dtype
@@ -73,9 +74,9 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
     q, k, v = (laid(jnp.asarray(t, work)) for t in (query, key, value))
     corrected = _corrected(q, k, v, laid(beta), laid(first, padded), chunk=chunk, scale=scale)[:, :length]
     # Each token's document's tokens to its own: a plain causal call's, else from its document's first.
-    causal = (template.spans(length, length, batch, causal=True) if starts is None else
-              template.KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length))
-    out = attention_route.attend(q[:, :length], k[:, :length], corrected, causal, scale=scale)
+    causal = (spans(length, length, batch, causal=True) if starts is None else
+              KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length))
+    out, _ = attention_rime.attend(q[:, :length], k[:, :length], corrected, causal, scale=scale)
     return out.astype(dtype)
 
 
@@ -149,12 +150,12 @@ def _strict_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float
     its diagonal block gives the strictly lower part of the system."""
     chunk = q_c.shape[1]
     stops = jnp.broadcast_to(place + jnp.arange(chunk), first_c.shape)
-    spans = template.KeySpans(first_c, stops, None, None, keys=k.shape[1])
-    q_c, scale, _ = template.prescaled(q_c, scale)
-    scores = template.scores(q_c, k, spans, scale=scale)
-    weights = masked_softmax(scores, template.dense(spans)[:, None])
+    reached = KeySpans(first_c, stops, None, None, keys=k.shape[1])
+    scores = float32_einsum('bqhd,bkhd->bhqk', q_c, k, precision=EXACT_FLOAT32,
+                            preferred_element_type=jnp.promote_types(q_c.dtype, jnp.float32)) * scale
+    weights = masked_softmax(scores, dense(reached)[:, None])
     history = jnp.where(jnp.arange(k.shape[1]) < place, weights, 0.0)
-    read = jnp.einsum('bhqk,bkhd->bhqd', history, corrected, precision=template.REFERENCE_PRECISION)
+    read = jnp.einsum('bhqk,bkhd->bhqd', history, corrected, precision=EXACT_FLOAT32)
     own = jax.lax.dynamic_slice_in_dim(weights, place, chunk, axis=-1)
     gates = jnp.moveaxis(beta_c, 1, 2)[..., None]
     return _solve(gates * own, jnp.moveaxis(v_c, 1, 2) - gates * read)
@@ -163,26 +164,26 @@ def _strict_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float
 def _rows_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
     """The corrected values `[B, C, H, D]` of a step's rows from `place` (their queries, values, gates and
     documents' first tokens `q_c`, `v_c`, `beta_c`, `first_c`): their earlier tokens' one attention call over
-    the values corrected before them (`corrected`, read only before `place`; its rows' maximum and
-    denominator beside its output, `stats`) joined with the step's own strictly causal scores into one
-    softmax by their maxima, and the step's unit lower-triangular system solved."""
+    the values corrected before them (`corrected`, read only before `place`; its rows' log-sum-exp beside its
+    output) joined with the step's own strictly causal scores into one softmax by their maxima, and the
+    step's unit lower-triangular system solved."""
     chunk = q_c.shape[1]
     k_c = jax.lax.dynamic_slice_in_dim(k, place, chunk, axis=1)
     # The earlier tokens of each row's document: its first token's to the step's first.
-    earlier = template.KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=k.shape[1])
-    read, peak, total = attention_route.attend(q_c, k, corrected, earlier, scale=scale, stats=True)
+    earlier = KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=k.shape[1])
+    read, lse = attention_rime.attend(q_c, k, corrected, earlier, scale=scale)
     own = jnp.einsum('bqhd,bkhd->bhqk', q_c, k_c) * scale
     places = place + jnp.arange(chunk)
     # A step's own pairs: each token's earlier ones of its document.
     allowed = ((places[None, :] < places[:, None])[None, None]
                & (places[None, None, None, :] >= first_c[:, None, :, None]))
-    # One softmax over the earlier tokens and the step's own: each part's weights at their joint maximum,
-    # held (the softmax's own is invariant to it), a pair not allowed exponentiated at -inf (zero, its slope
-    # zero, whatever its score); a row of neither none.
+    # One softmax over the earlier tokens and the step's own: each part's mass at their joint anchor, held
+    # (the softmax's own is invariant to it): the earlier tokens' their log-sum-exp's (none where it is minus
+    # infinity), a pair not allowed exponentiated at -inf (zero, its slope zero, whatever its score).
     mine = jnp.max(jnp.where(allowed, own, -jnp.inf), axis=-1)
-    joint = jax.lax.stop_gradient(jnp.maximum(peak, mine))
+    joint = jax.lax.stop_gradient(jnp.maximum(lse, mine))
     joint = jnp.where(jnp.isneginf(joint), 0.0, joint)
-    before = jnp.where(total > 0, total * jnp.exp(peak - joint), 0.0)
+    before = jnp.exp(lse - joint)
     weights = jnp.exp(jnp.where(allowed, own - joint[..., None], -jnp.inf))
     normal = before + jnp.sum(weights, axis=-1)
     # Each row's weights over its denominator, the gate folded in; a row of no earlier token takes none.

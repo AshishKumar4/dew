@@ -70,7 +70,7 @@ def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causa
     all-to-all's time for causal GQA at 4k to 64k tokens on two RTX 3090s,
     docs/guides/multi-node.md), and it never sends more bytes. A call with no
     mask takes the exchange that sends fewer (`all_to_all_moves_less`).
-    A dropping call drops what one device would in either (`template.DropPlaces`).
+    A dropping call drops what one device would in either (`attention_rime.DropPlaces`).
     `visibility`, the per-token ids a single device's kernel reads (documents, block and image groups, key
     validity, runs, places, slots, key starts), either exchange takes where `visibility_refused` names no
     reason: the all-to-all whole beside whole sequences, the gather its key-side ids whole beside the
@@ -155,7 +155,7 @@ def _striped_visibility(visibility: dict, shards: int, length: int, queries, row
     side striped (`stripe`) and split as the queries' sequence (`queries`' spec), a key side whole, a row's
     split as the queries' rows (`_row_leading`); documents and places their query's and key's apart
     (`CrossDocuments`, a pair); and each query's slot, its global place, `query_slots` (a cached call's own
-    slots striped, else the striped indices), so the template reads the key-side ids at it and ends
+    slots striped, else the striped indices), so Rime's walk reads the key-side ids at it and ends
     causality there; packed keys' bits (`KeyBits`) striped by their queries, which their words lay last."""
     from dew.nn.documents import CrossDocuments
 
@@ -389,9 +389,9 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
     split over every batch axis that still divides them, in mesh order, and are
     attended alike where it does not. A dropping call draws each shard's
     weights at their global rows and heads, its sequences whole
-    (`template.DropPlaces`), so it drops what one device would.
+    (`attention_rime.DropPlaces`), so it drops what one device would.
     """
-    from .kernels.templates import attention as template
+    from .attention_rime import DropPlaces
 
     mesh = jax.sharding.get_abstract_mesh()
     heads = query.shape[2]
@@ -448,7 +448,7 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
         if dropout_seed is not None:
             rows, heads = arguments.pop('dropout_rows'), arguments.pop('dropout_heads')
             # Every device holds every query and key: their places are global.
-            arguments.update(dropout_rate=dropout_rate, dropout_places=template.DropPlaces(rows, heads))
+            arguments.update(dropout_rate=dropout_rate, dropout_places=DropPlaces(rows, heads))
         out = kernel(query, key, value, causal=causal, sliding_window=sliding_window, **arguments)
         return jax.lax.all_to_all(out, SEQUENCE_AXIS, 1, 2, tiled=True)
 
@@ -472,12 +472,12 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     in the mask, which the kernel reads in place of its causal flag, so the mask
     and the caller's rotary angles stay exact. A dropping call draws each
     shard's weights at their global rows, heads and queries, its keys whole
-    (`template.DropPlaces`), so it drops what one device would. A call of
+    (`attention_rime.DropPlaces`), so it drops what one device would. A call of
     per-token `visibility` ids (`_striped_visibility`) keeps its causality and
     window: each striped query reads them and ends its keys at its slot, its
     global place, so no structural mask is built either.
     """
-    from .kernels.templates import attention as template
+    from .attention_rime import DropPlaces
 
     q_len, kv_len = query.shape[1], key.shape[1]
     positions = jnp.arange(q_len)
@@ -546,7 +546,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
             rows, heads, queries = (arguments.pop(name) for name in
                                     ('dropout_rows', 'dropout_heads', 'dropout_queries'))
             # Every device holds every key: their places are global.
-            arguments.update(dropout_rate=dropout_rate, dropout_places=template.DropPlaces(
+            arguments.update(dropout_rate=dropout_rate, dropout_places=DropPlaces(
                 rows, heads, queries))
         if visibility:
             return kernel(query, key, value, causal=causal, sliding_window=sliding_window, **arguments)

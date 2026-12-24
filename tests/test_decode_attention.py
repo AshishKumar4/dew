@@ -1,5 +1,5 @@
-"""Decode step attention: grouped-query template routing, reference arithmetic fallbacks, tensor-axis
-sharding, Triton paged-decode compilation, and GPU-tier decode/flash/cuDNN parity cells."""
+"""Decode step attention: grouped-query routing onto Rime's attention, reference arithmetic fallbacks,
+tensor-axis sharding, and GPU-tier decode/flash/cuDNN parity cells."""
 
 import jax
 import jax.numpy as jnp
@@ -9,16 +9,16 @@ from arm_arithmetic import ahead_on_the_host
 from arm_store import ShapedAlike
 from attention_oracle import attention_on_par
 from contract_support import normal_drawn
-from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from sharded import assert_runs_per_shard
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
-from dew.nn.kernels import decode_attention, decode_launch, tuning
 from dew.nn.kernels.generation import chosen
-from dew.nn.kernels.templates import refusals
+
+BLOCK = 32
+"""The keys a dense cache's lengths are drawn about: one, a block, a block and one, past it."""
 
 pytestmark = pytest.mark.kernel
 
@@ -29,8 +29,8 @@ CUDNN_DECODE_SEEDS = 8
 
 def dense_operands(dtype, windowed=False, seed: int = 0) -> tuple:
     rng = np.random.default_rng(seed)
-    capacity = 32 * decode_attention.BLOCK
-    lengths = jnp.asarray([1, decode_attention.BLOCK, decode_attention.BLOCK + 1, 77, capacity], jnp.int32)
+    capacity = 32 * BLOCK
+    lengths = jnp.asarray([1, BLOCK, BLOCK + 1, 77, capacity], jnp.int32)
     rows = lengths.shape[0]
     query = jnp.asarray(rng.normal(size=(rows, 4, 2, 256)), dtype)
     key = jnp.asarray(rng.normal(size=(rows, capacity, 2, 256)) * 0.3, dtype)
@@ -143,8 +143,8 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
     attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}", keep=keep)
 
 
-def test_a_grouped_query_in_its_own_layout_reaches_the_template():
-    """Grouped decode query lowers for CUDA and routes to `template` on Ampere and Hopper."""
+def test_a_grouped_query_in_its_own_layout_reaches_rime():
+    """Grouped decode query lowers for CUDA and routes to Rime's attention on Ampere and Hopper."""
     from dew.nn.attention import resolve_implementation
     from dew.nn.kernels.generation import assumed, gpu_mesh
 
@@ -158,28 +158,7 @@ def test_a_grouped_query_in_its_own_layout_reaches_the_template():
             grouped = jnp.zeros((2, 2, 2, 64), jnp.bfloat16)
             route = resolve_implementation("auto", grouped, jnp.zeros(key.shape, key.dtype),
                                            key_value_seq_lengths=jnp.asarray([1, 20]))
-            assert route.kernel == "template", (gen, route)
-
-
-def test_a_decode_step_its_packed_walk_refuses_takes_the_regular_forwards_admission():
-    """A decode step whose packed walk's launch refuses its operands (keys and values of two dtypes, or fp32
-    parts an A100's copies load whole) plans no packed walk and lowers through the regular forward's
-    admission: no Mosaic launch, its output the query's rows and dtype."""
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-    from dew.nn.kernels.lowered import custom_calls
-    from dew.nn.kernels.templates import attention as template, attention_route
-
-    spans = template.spans(1, 4096, 2)
-    mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    for dtypes in ((jnp.bfloat16, jnp.bfloat16, jnp.float32), (jnp.float32,) * 3):
-        shapes = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in
-                  zip(((2, 1, 32, 64), (2, 4096, 8, 64), (2, 4096, 8, 64)), dtypes, strict=True)]
-        with assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-            traced = jax.jit(lambda q, k, v: attention_route.attend(q, k, v, spans, natural=False)).trace(
-                *shapes)
-            launches = {call.target for call in custom_calls(traced.lower(lowering_platforms=("cuda",)))}
-        assert traced.out_info.shape == shapes[0].shape and traced.out_info.dtype == shapes[0].dtype
-        assert not any(target.startswith("mosaic_gpu") for target in launches), (dtypes, launches)
+            assert route.kernel == "rime", (gen, route)
 
 
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
@@ -248,125 +227,3 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
                 lowering_platforms=("cuda",))
 
 
-@pytest.mark.parametrize(("heads", "kv_heads", "page", "splits"), [(32, 1, 64, 1), (4, 2, 64, 2)],
-                         ids=["wide-group", "split"])
-def test_a_paged_decode_over_pages_past_a_step_is_on_par_interpreted(heads, kv_heads, page, splits):
-    """Paged decode over pages of 64 keys at width 128, two of `step_keys`' 32-key steps each (`page_steps`,
-    read a slice of a page a step), on par with the gathered reference interpreted: a key head's 32 query
-    heads held as 32 rows (`query_rows`) on one slice, and two query heads a key head over two slices."""
-    width, per_row, rows = 128, 5, 2
-    lengths = np.asarray([per_row * page, 2 * page + 7], np.int32)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        pool = (kv_heads, rows * per_row, page, width)
-        return (rng.standard_normal((rows, heads, width)).astype(jnp.bfloat16),
-                *(rng.standard_normal(pool).astype(jnp.bfloat16) for _ in range(2)))
-
-    table = np.arange(rows * per_row, dtype=np.int32)[::-1].reshape(rows, per_row)
-
-    def ours(query, key_pages, value_pages):
-        with tuning.pinned({decode_launch.PagedDecodeAttention: decode_attention.Split(splits)}):
-            return decode_attention.attend_paged(query, key_pages, value_pages, jnp.asarray(table),
-                                                 jnp.asarray(lengths), interpret=True)
-
-    def reference(query, key_pages, value_pages):
-        def gathered(pages):
-            return jnp.moveaxis(pages[:, table].reshape(kv_heads, rows, per_row * page, width), 0, 2)
-
-        return scaled_dot_product_attention(query[:, None], gathered(key_pages), gathered(value_pages),
-                                            key_value_seq_lengths=jnp.asarray(lengths),
-                                            implementation="reference")[:, 0]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"paged decode over sliced pages ({heads} heads)", seeds=8)
-
-
-_PAGED_COMPILED = {
-    "sm80": ((16, 32, 128), (32, 1, 128), (64, 1, 64)),
-    "sm90": ((16, 1, 128), (16, 32, 128), (32, 1, 128), (32, 32, 128), (64, 2, 128)),
-    "sm120": ((16, 1, 128), (32, 32, 128)),
-}
-
-
-def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
-    """A paged decode launch whose split a compile refused (`refusals.refuse_launch`: a kernel of it spilling)
-    offers that split again, kept (`tuning.Relieved.keeps`): a split sets the grid alone, so no other relieves
-    the kernel, and no program is relowered to launch the refused one again (row 16594's sibling)."""
-    from dew.nn.kernels import generation, tuning
-
-    pages = jax.ShapeDtypeStruct((8, 67, 16, 64), jnp.bfloat16)
-    operands = (jax.ShapeDtypeStruct((8, 16, 64), jnp.bfloat16), pages, pages,
-                jax.ShapeDtypeStruct((8, 64), jnp.int32), jax.ShapeDtypeStruct((8,), jnp.int32))
-    with generation.assumed("sm90"), tuning.seen() as found:
-        jax.make_jaxpr(decode_attention.attend_paged)(*operands)
-    (ba,), op = [observed.keyed for observed in found], decode_launch.PAGED_DECODE
-    with generation.assumed("sm90"), refusals.scope():
-        config = op.remaining(ba)
-        refusals.refuse_launch(op, ba, config, {"paged_decode_attention"})
-        assert op.remaining(ba) == config and op.keeps(ba, config), config
-
-
-def test_a_paged_decode_over_fp32_pages_compensates_its_exponentials_only_in_an_accurate_call():
-    """Row 17649: a paged decode over fp32 pages (its walk's natural form, `decode_launch._spec`) traced for
-    an H100's Triton kernel: under the run's fast forms its weights and rescales are the native exponential
-    of their scaled difference, so its kernel reduces no exponent (`natural_exp`'s floor), where they took
-    the compensated conversion; under the accurate forms they keep it."""
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import Numerics
-
-    pages = jax.ShapeDtypeStruct((2, 8, 16, 64), jnp.float32)
-    operands = (jax.ShapeDtypeStruct((2, 4, 64), jnp.float32), pages, pages,
-                jax.ShapeDtypeStruct((2, 8), jnp.int32), jax.ShapeDtypeStruct((2,), jnp.int32))
-
-    def floors(forms: str) -> int:
-        with generation.assumed("sm90"), generation.run_precision(Numerics(forms=forms)):
-            traced = jax.make_jaxpr(decode_attention.attend_paged)(*operands)
-        bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
-                  if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("jaxpr") is not None]
-        assert bodies, "the decode launches a kernel"
-        return sum(inner.primitive.name == "floor" for body in bodies
-                   for inner in programs.equations(getattr(body, "jaxpr", body)))
-
-    assert floors("fast") == 0 < floors("accurate"), (floors("fast"), floors("accurate"))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
-def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_block(target):
-    """Triton paged decode compiles within SMEM for pages 16/32 unsplit and at 32 splits across generations,
-    for a page of a whole step's keys (64 at width 64, `step_keys`) and for a page of two steps' (64 at width
-    128, read a slice a step, `page_steps`), each of which the paged selector gives it."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_kernels, failures
-
-    from dew.nn.kernels import generation, selection, tuning
-    from dew.nn.kv_cache import PAGED, PagedCase
-
-    def paged(page_size, splits, width):
-        per_row = 1024 // page_size
-        pages = jax.ShapeDtypeStruct((8, 8 * per_row + 3, page_size, width), jnp.bfloat16)
-
-        def run(*args):
-            with tuning.pinned({decode_launch.PagedDecodeAttention: decode_attention.Split(splits)}):
-                return decode_attention.attend_paged(*args)
-
-        return run, (jax.ShapeDtypeStruct((8, 16, width), jnp.bfloat16), pages, pages,
-                     jax.ShapeDtypeStruct((8, per_row), jnp.int32), jax.ShapeDtypeStruct((8,), jnp.int32))
-
-    cases = [KernelCase(f"paged/{page_size}/{splits}/{width}",
-                        lambda ps=page_size, sp=splits, w=width: paged(ps, sp, w))
-             for page_size, splits, width in _PAGED_COMPILED[target]]
-    found = compile_kernels(cases, target)
-    assert len(found) == len(cases) and not failures(found), "\n".join(failures(found))
-    assert all(record["shared"] > 0 for record in found), found
-
-    def stepped(page_size, width):
-        return PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.bfloat16,
-                         pool=jnp.bfloat16, page_size=page_size, quantized=None, groups=1, head_shards=1,
-                         softcap=None, arithmetic=False, named="triton", rows=8, queries=1, keys=1024)
-
-    with generation.assumed(target):
-        assert all(selection.select(PAGED, stepped(page, width), "triton").kernel == "triton"
-                   for page, width in ((64, 64), (64, 128)))

@@ -37,11 +37,10 @@ class Kernels:
     checked (api03)."""
 
     # The kernel choices, written by tools/kernel_choices.py from the selectors: edit none by hand.
-    attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'inference', 'reference',
-                       'template', 'tpu', 'triton', 'xla'] | None = None
-    attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
+    attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'reference', 'rime', 'tpu',
+                       'triton', 'xla'] | None = None
     blockwise_fp8: Literal['rime', 'xla'] | None = None
-    decode: Literal['cudnn', 'reference', 'template', 'xla'] | None = None
+    decode: Literal['cudnn', 'reference', 'rime', 'xla'] | None = None
     delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['rime', 'xla'] | None = None
@@ -59,14 +58,13 @@ class Kernels:
     low_rank: Literal['fused', 'xla'] | None = None
     memory_blend: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
-    merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
     mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     mxfp8: Literal['rime', 'xla'] | None = None
     narrow_copies: Literal['off', 'on'] | None = None
     nvfp4: Literal['packed', 'xla'] | None = None
     nvfp4_block: Literal['rime', 'xla'] | None = None
     nvfp4_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
+    paged_decode: Literal['gathered', 'rime', 'tpu'] | None = None
     prologue_pullback: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'rime', 'xla'] | None = None
@@ -76,10 +74,10 @@ class Kernels:
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['rime', 'xla'] | None = None
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    sparse_attention: Literal['template', 'xla'] | None = None
+    sparse_attention: Literal['rime', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
     swiglu: Literal['rime', 'xla'] | None = None
-    top_k: Literal['mosaic', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
     # End of the kernel choices.
 

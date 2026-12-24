@@ -48,7 +48,7 @@ def reference(query, key, value, **kwargs):
 
 
 def kept(q_len, k_len, *, causal=False, sliding_window=None, window=None, mask=None, segment_ids=None,
-         key_segment_ids=None):
+         key_segment_ids=None, key_valid=None):
     rows, cols = np.arange(q_len)[:, None], np.arange(k_len)[None, :]
     keep = np.ones((1, 1, q_len, k_len), bool)
     if causal:
@@ -67,6 +67,8 @@ def kept(q_len, k_len, *, causal=False, sliding_window=None, window=None, mask=N
         ids = np.asarray(segment_ids)
         keys = ids if key_segment_ids is None else np.asarray(key_segment_ids)
         keep = keep & (ids[:, None, :, None] == keys[:, None, None, :]) & (ids[:, None, :, None] != 0)
+    if key_valid is not None:
+        keep = keep & np.asarray(key_valid, bool)[:, None, None, :]
     return keep
 
 
@@ -106,7 +108,9 @@ def float64_weights(q, k, keep, sinks, softcap, *, anchored: bool = False, bias=
     sees = keep.any(-1, keepdims=True)
     logits = jnp.where(keep, logits, jnp.where(sees, -jnp.inf, 0.0))
     if sinks is not None:
-        sink = jnp.broadcast_to(sinks[None, :, None, None], (*logits.shape[:3], 1))
+        # A head's sink `[H]`, or a query's own `[B, Q, H]`.
+        laid = sinks[None, :, None, None] if sinks.ndim == 1 else jnp.moveaxis(sinks, 2, 1)[..., None]
+        sink = jnp.broadcast_to(laid, (*logits.shape[:3], 1))
         logits = jnp.concatenate([logits, sink], -1)
     softmax = anchored_softmax if anchored else functools.partial(jax.nn.softmax, axis=-1)
     return jnp.where(keep & sees, softmax(logits)[..., :keep.shape[-1]], 0.0), raw

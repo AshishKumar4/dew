@@ -1,52 +1,33 @@
-"""Attention prefill, FlashDecoding, and QSA `rime.*` composites."""
+"""Attention prefill and FlashDecoding `rime.*` composites."""
 
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-from .common import _emit, _take_optional
+from dew._hashing import fmix32
+
+from .common import AttrInput, _emit, _logistic_f32, _silu_f32, _take_optional
 
 
-def _apply_attention_mask(scores: jax.Array, mask: str, window_size: int,
-                          q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
+def _visible(mask: str, window_size: int, q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
+    """Which keys the static `mask` lets each query see, broadcast over the positions."""
     if mask == "full":
-        return scores
+        return jnp.ones(jnp.broadcast_shapes(q_pos.shape, k_pos.shape), bool)
     if mask == "causal":
-        allowed = k_pos <= q_pos
-    elif mask == "sliding_window":
-        allowed = (k_pos <= q_pos) & (k_pos > q_pos - window_size)
-    else:
-        raise ValueError(f"Unsupported attention mask: {mask!r}")
-    return jnp.where(allowed, scores, jnp.float32(-jnp.inf))
+        return k_pos <= q_pos
+    if mask == "sliding_window":
+        return (k_pos <= q_pos) & (k_pos > q_pos - window_size)
+    raise ValueError(f"Unsupported attention mask: {mask!r}")
 
 
-# 4. Attention Prefill, QSA & FlashDecoding (6 composites)
+# 4. Attention prefill and FlashDecoding (4 composites)
 # ---------------------------------------------------------------------------
-
-def _attention_prefill_fwd_f32(q: jax.Array, k: jax.Array, v: jax.Array, *, scale: float,
-                               mask: str, window_size: int,
-                               softcap: float | None) -> tuple[jax.Array, jax.Array]:
-    bh_q, sq, _ = q.shape
-    bh_kv, skv, _ = k.shape
-    gqa = bh_q // bh_kv
-    k_rep = jnp.repeat(k, gqa, axis=0).astype(jnp.float32)
-    v_rep = jnp.repeat(v, gqa, axis=0).astype(jnp.float32)
-    scores = jnp.einsum("bqd,bkd->bqk", q.astype(jnp.float32), k_rep) * jnp.float32(scale)
-    if softcap is not None and softcap > 0.0:
-        cap = jnp.float32(softcap)
-        scores = cap * jnp.tanh(scores / cap)
-    q_pos = jnp.arange(sq, dtype=jnp.int32)[None, :, None]
-    k_pos = jnp.arange(skv, dtype=jnp.int32)[None, None, :]
-    scores = _apply_attention_mask(scores, mask, window_size, q_pos, k_pos)
-    lse = jax.nn.logsumexp(scores, axis=-1)
-    probs = jnp.exp(scores - lse[:, :, None])
-    out = jnp.einsum("bqk,bkd->bqd", probs, v_rep)
-    return out, lse
-
 
 def _softcap_pair(softcap: float | None) -> tuple[bool, float | None]:
     if softcap is not None and softcap > 0.0:
@@ -54,298 +35,1285 @@ def _softcap_pair(softcap: float | None) -> tuple[bool, float | None]:
     return False, None
 
 
-def _attention_decomp(*operands: jax.Array, direction: str, mask: str, scale: float,
-                      window_size: int = 0, softcap: bool = False,
-                      softcap_val: float | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    del uses_pdl
-    cap = softcap_val if softcap else None
-    q, k, v = operands[0], operands[1], operands[2]
-    if direction in ("forward", "fwd"):
-        out, lse = _attention_prefill_fwd_f32(
-            q, k, v, scale=scale, mask=mask, window_size=window_size, softcap=cap,
-        )
-        return out, lse, jnp.zeros_like(lse)
-    # Backward operands: (Q, K, V, dO, LSE, LSE_tail, D, dQ_init) -> (dQ, dK, dV) in f32.
-    dout = operands[3].astype(jnp.float32)
-    dq_init = operands[7].astype(jnp.float32)
-
-    def fwd_o(qi: jax.Array, ki: jax.Array, vi: jax.Array) -> jax.Array:
-        return _attention_prefill_fwd_f32(
-            qi, ki, vi, scale=scale, mask=mask, window_size=window_size, softcap=cap,
-        )[0]
-    _, vjp_fn = jax.vjp(fwd_o, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32))
-    dq, dk, dv = vjp_fn(dout)
-    return dq + dq_init, dk, dv
+LOG2E = 1.4426950408889634
+"""log2(e): a natural logit's base-2 scale, Rime's softmax statistics' unit."""
 
 
-def attention(*operands: jax.Array, direction: str = "forward", mask: str = "causal",
-              scale: float, window_size: int = 0, softcap: float | None = None,
-              uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.attention` over rank-3 `[BH, S, D]` Q, K, V."""
-    sc_on, sc_val = _softcap_pair(softcap)
-    return _emit(
-        "rime.attention", _attention_decomp, *operands,
-        direction=direction, mask=mask, scale=float(scale),
-        window_size=window_size if mask == "sliding_window" else None,
-        softcap=sc_on, softcap_val=sc_val, uses_pdl=uses_pdl)
+def _present(fields: tuple) -> tuple[jax.Array, ...]:
+    """A part's arrays in its fields' order, each given (`rime.attention`'s optional operands)."""
+    return tuple(each for each in fields if each is not None)
 
 
-def _gather_paged_kv(k_pool: jax.Array, v_pool: jax.Array, page_table: jax.Array,
-                     kv_head_major_pages: bool = False) -> tuple[jax.Array, jax.Array]:
-    bsz, max_pages = page_table.shape
-    if kv_head_major_pages:
-        h_kv, num_pages, page_size, dk = k_pool.shape
-        dv = v_pool.shape[3]
-        safe = jnp.clip(page_table, 0, num_pages - 1)
-        k = jnp.moveaxis(k_pool[:, safe].reshape(h_kv, bsz, max_pages * page_size, dk), 0, 2)
-        v = jnp.moveaxis(v_pool[:, safe].reshape(h_kv, bsz, max_pages * page_size, dv), 0, 2)
-        return k, v
-    page_size, h_kv, dk = k_pool.shape[1], k_pool.shape[2], k_pool.shape[3]
-    dv = v_pool.shape[3]
-    safe = jnp.clip(page_table, 0, k_pool.shape[0] - 1)
-    k = k_pool[safe].reshape(bsz, max_pages * page_size, h_kv, dk)
-    v = v_pool[safe].reshape(bsz, max_pages * page_size, h_kv, dv)
-    return k, v
+class Spans(NamedTuple):
+    """Which keys each query sees beside the static mask (`rime.attention`'s `spans`): per batch row and
+    query, the `runs` intervals `[start, end)` (int32 `[B, Sq]`, or `[B, Sq, runs]`), a key seen in any of
+    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]`), the document id a key has to share;
+    with `bits` (int32 `[B, ceil(Skv / 32), Sq]`), the packed words whose bit `k % 32` of word `k // 32` a
+    key has to have set."""
+
+    start: jax.Array
+    end: jax.Array
+    query_ids: jax.Array | None = None
+    key_ids: jax.Array | None = None
+    bits: jax.Array | None = None
+
+    @property
+    def runs(self) -> int:
+        return 1 if self.start.ndim == 2 else self.start.shape[-1]
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        """Its operands in `rime.attention`'s order: the bounds, the ids where given, the bits where given."""
+        return _present(self)
+
+    def seen(self, key: jax.Array) -> jax.Array:
+        """Whether each query sees each of the keys at positions `key` (int32 `[K]`, each within the call's),
+        `[B, Sq, K]`."""
+        start, end = (bound if bound.ndim == 3 else bound[..., None] for bound in (self.start, self.end))
+        seen = jnp.any((key >= start[..., None]) & (key < end[..., None]), axis=-2)
+        if self.query_ids is not None and self.key_ids is not None:
+            seen = seen & (self.query_ids[:, :, None] == jnp.take(self.key_ids, key, axis=1)[:, None, :])
+        if self.bits is not None:
+            words = jnp.moveaxis(jnp.take(self.bits, key // 32, axis=1), 1, 2)  # [B, Sq, K]
+            seen = seen & (((words >> (key % 32)) & 1) != 0)
+        return seen
 
 
-def _attention_4d_f32(q: jax.Array, k: jax.Array, v: jax.Array, *, scale: float,
-                      softcap: float | None, sinks: jax.Array | None,
-                      mask_scores: Callable[[jax.Array], jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """Shared 4D `[B, S, H, D]` GQA attention core for decode and QSA."""
-    bsz, sq, hq, _ = q.shape
-    gqa = hq // k.shape[2]
-    k_rep = jnp.repeat(k, gqa, axis=2).astype(jnp.float32)
-    v_rep = jnp.repeat(v, gqa, axis=2).astype(jnp.float32)
-    scores = jnp.einsum("bqhd,bkhd->bhqk", q.astype(jnp.float32), k_rep) * jnp.float32(scale)
-    if softcap is not None and softcap > 0.0:
-        cap = jnp.float32(softcap)
-        scores = cap * jnp.tanh(scores / cap)
-    scores = mask_scores(scores)
-    if sinks is not None:
-        sink_col = jnp.broadcast_to(sinks.astype(jnp.float32)[None, :, None, None], (bsz, hq, sq, 1))
-        lse = jax.nn.logsumexp(jnp.concatenate([scores, sink_col], axis=-1), axis=-1)
+class Carried(NamedTuple):
+    """The online softmax's state before the first key (`rime.attention`'s `initial`): its running maximum
+    `m` of natural logits (after the scale and the cap) and its `total` (sum of exp(s - m)), each in the
+    statistics' layout, and with `acc` (the output's layout) its unnormalized sum of weighted values at that
+    maximum."""
+
+    m: jax.Array
+    total: jax.Array
+    acc: jax.Array | None = None
+
+
+class Bias(NamedTuple):
+    """A logit bias added after the cap (`rime.attention`'s `bias`), in one of its forms, each term f32 and
+    an extent of one shared: 'key' `[B, H, Skv]`; 'dense' `[B, H, Sq, Skv]`; 'separable' `[B, H, Sq]` and
+    `[B, H, Skv]`, their sum; 'band' `[B, H, Sq, width]` beside its `origins` (int32 `[B, Sq]`), a key k
+    reading column `k - origin`, a key outside the band none."""
+
+    form: str
+    terms: tuple[jax.Array, ...]
+    origins: jax.Array | None = None
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        """Its operands in `rime.attention`'s order: its terms, then a band's origins."""
+        return (*self.terms, *(() if self.origins is None else (self.origins,)))
+
+    @property
+    def keyed(self) -> tuple[bool, ...]:
+        """Whether each term runs along the keys (its last axis theirs), a block of keys reading its own."""
+        return {"key": (True,), "dense": (True,), "separable": (False, True), "band": (False,)}[self.form]
+
+    def logits(self, terms: tuple[jax.Array, ...], key: jax.Array) -> jax.Array:
+        """`terms` (its own, or their stand-ins a gradient is taken of), each running along the keys the
+        block's of keys at positions `key` (int32 `[K]`), as the logits they add to them, `[B, H, Sq, K]` with
+        an extent of one shared."""
+        if self.form == "key":
+            return terms[0][:, :, None, :]
+        if self.form == "dense":
+            return terms[0]
+        if self.form == "separable":
+            return terms[0][..., :, None] + terms[1][..., None, :]
+        (band,), origins = terms, self.origins
+        assert origins is not None
+        column = key[None, None, :] - origins[:, :, None]  # [B, Sq, K]
+        inside = (column >= 0) & (column < band.shape[-1])
+        rows = max(band.shape[0], origins.shape[0])
+        laid = jnp.broadcast_to(band, (rows, band.shape[1], origins.shape[1], band.shape[-1]))
+        taken = jnp.broadcast_to(jnp.clip(column, 0, band.shape[-1] - 1)[:, None],
+                                 (rows, band.shape[1], origins.shape[1], key.shape[0]))
+        return jnp.where(inside[:, None], jnp.take_along_axis(laid, taken, axis=-1), jnp.float32(0.0))
+
+
+DROP_DOMAIN = 0x6A09E667
+"""The domain a dropout mask's hash starts from (Dew's `Draw`, Rime's launch alike)."""
+
+
+class Dropping(NamedTuple):
+    """Dropout of the softmax's probabilities within its product with the values (`rime.attention`'s
+    `dropout`): a key kept where its hash of `seed`, its batch row's, query head's, query's and key's global
+    places (`rows` `[B]`, `heads` `[Hq]`, `queries` `[Sq]` and `keys` `[Skv]`, each local position where
+    None) passes `rate`, weighed `1 / (1 - rate)`."""
+
+    rate: float
+    seed: jax.Array
+    rows: jax.Array
+    heads: jax.Array
+    queries: jax.Array | None = None
+    keys: jax.Array | None = None
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        """Its operands in `rime.attention`'s order, each given: its seed, rows, heads, queries and keys."""
+        return _present(self[1:])
+
+    def weights(self, queries: int, key: jax.Array) -> jax.Array:
+        """Each kept probability's weight of the keys at positions `key` (int32 `[K]`), a dropped one's zero,
+        `[B, Hq, Sq, K]` f32."""
+        def word(part) -> jax.Array:
+            return jnp.asarray(part).astype(jnp.uint32)
+
+        at_query = jnp.arange(queries) if self.queries is None else self.queries
+        at_key = key if self.keys is None else jnp.take(self.keys, key)
+        hashed = fmix32(word(self.seed[0]) ^ jnp.uint32(DROP_DOMAIN))
+        for part in (self.seed[1], word(self.rows)[:, None, None], word(self.heads)[None, :, None],
+                     word(at_query)[None, None, :]):
+            hashed = fmix32(hashed ^ word(part))
+        bits = fmix32(hashed[..., None] ^ word(at_key)[None, None, None, :])
+        kept = bits >= jnp.uint32(int(self.rate * 2 ** 32))
+        return jnp.where(kept, jnp.float32(1.0 / (1.0 - self.rate)), jnp.float32(0.0))
+
+
+def _bshd(value: jax.Array, layout: str, heads: int) -> jax.Array:
+    """`value` `[B, S, H, D]` from its `layout`, a bhsd `[B * H, S, D]`'s `heads` a batch row."""
+    if layout == "bshd":
+        return value
+    rows, length, width = value.shape
+    return jnp.moveaxis(value.reshape(rows // heads, heads, length, width), 1, 2)
+
+
+def _laid(value: jax.Array, layout: str) -> jax.Array:
+    """A bshd `[B, S, H, D]` value back in `layout`."""
+    if layout == "bshd":
+        return value
+    batch, length, heads, width = value.shape
+    return jnp.moveaxis(value, 2, 1).reshape(batch * heads, length, width)
+
+
+def _stats_shape(q: jax.Array, layout: str, heads: int) -> tuple[int, int, int]:
+    """A call's statistics' `(B, Hq, Sq)` from its queries `q` laid as `layout` (`heads` a bhsd call's)."""
+    return ((q.shape[0], q.shape[2], q.shape[1]) if layout == "bshd"
+            else (q.shape[0] // heads, heads, q.shape[1]))
+
+
+def _stats(value: jax.Array, layout: str) -> jax.Array:
+    """Statistics `[B, Hq, Sq]` in `layout`'s statistics layout (bhsd's `[B * Hq, Sq]`)."""
+    return value if layout == "bshd" else value.reshape(-1, value.shape[-1])
+
+
+def _stats_bhs(value: jax.Array, layout: str, heads: int) -> jax.Array:
+    """Statistics in `layout`'s layout as `[B, Hq, Sq]`."""
+    return value if layout == "bshd" else value.reshape(-1, heads, value.shape[-1])
+
+
+class _Walk(NamedTuple):
+    """A `rime.attention` call's keys as its decomposition walks them, a block at a time (`_key_block`): the
+    queries fp32 `[B, Sq, Hq, D]`, the keys and values fp32 each query head's, padded to whole blocks and
+    the blocks leading (`[N, B, K, Hq, D]`), each term of the bias running along the keys its blocks alike
+    (`[N, ..., K]`), and what each logit takes beside them; a quantized call's (`rime.attention`'s A3) codes'
+    products scaled by each query's `query_scales` `[B, Hq, Sq]` and each key's `key_scales` (blocked
+    `[N, B, Hq, K]`) before the cap, its weights coded at `rounds` from each row's exact maximum."""
+
+    queries: jax.Array
+    keys: jax.Array
+    values: jax.Array
+    keyed: tuple[jax.Array, ...]
+    others: tuple[jax.Array, ...]
+    length: int
+    scale: float
+    mask: str
+    window_size: int
+    softcap: float | None
+    spans: Spans | None
+    bias: Bias | None
+    fill: float | None
+    dropout: Dropping | None
+    query_scales: jax.Array | None = None
+    key_scales: tuple[jax.Array, ...] = ()
+    rounds: float | None = None
+
+    def blocks(self) -> tuple:
+        """The walk's inputs a block at a time: its index, keys, values, keyed bias terms and key scales."""
+        return (jnp.arange(self.keys.shape[0], dtype=jnp.int32), self.keys, self.values, self.keyed,
+                self.key_scales)
+
+    @property
+    def block(self) -> int:
+        return self.keys.shape[2]
+
+    def terms(self, keyed: tuple[jax.Array, ...], others: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        """The bias's terms in its order from a block's keyed terms and the others."""
+        assert self.bias is not None
+        pending = iter(keyed), iter(others)
+        return tuple(next(pending[0] if each else pending[1]) for each in self.bias.keyed)
+
+    def scored(self, at: jax.Array, keys: jax.Array, keyed: tuple[jax.Array, ...],
+               others: tuple[jax.Array, ...], scales: tuple[jax.Array, ...] = ()
+               ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+        """Block `at`'s logits `[B, Hq, Sq, K]`, each capped, then biased, a key the mask or the spans hide
+        taking the fill (else none) and a padded key none; beside them, whether each is seen and the capped
+        logits."""
+        key = at * self.block + jnp.arange(self.block, dtype=jnp.int32)
+        held = jnp.minimum(key, self.length - 1)  # a padded key's position stands in for a real one's
+        capped = _product("bqhd,bkhd->bhqk", self.queries, keys) * jnp.float32(self.scale)
+        if self.query_scales is not None:
+            capped = capped * self.query_scales[..., None]
+        for each in scales:
+            capped = capped * each[:, :, None, :]
+        if self.softcap is not None:
+            capped = jnp.float32(self.softcap) * jnp.tanh(capped / jnp.float32(self.softcap))
+        logits = capped if self.bias is None else capped + self.bias.logits(self.terms(keyed, others), held)
+        q_pos = jnp.arange(self.queries.shape[1], dtype=jnp.int32)[None, None, :, None]
+        seen = _visible(self.mask, self.window_size, q_pos, key[None, None, None, :])
+        if self.spans is not None:
+            seen = seen & self.spans.seen(held)[:, None]
+        real = (key < self.length)[None, None, None, :]
+        hidden = jnp.float32(-jnp.inf if self.fill is None else self.fill)
+        logits = jnp.where(real, jnp.where(seen, logits, hidden), jnp.float32(-jnp.inf))
+        return logits, (seen & real, capped)
+
+    def kept(self, at: jax.Array) -> jax.Array | float:
+        """Block `at`'s dropout weights (`Dropping.weights`), else one."""
+        if self.dropout is None:
+            return 1.0
+        key = jnp.minimum(at * self.block + jnp.arange(self.block, dtype=jnp.int32), self.length - 1)
+        return self.dropout.weights(self.queries.shape[1], key)
+
+
+def _walk(q: jax.Array, k: jax.Array, v: jax.Array, terms: tuple[jax.Array, ...], *,
+          key_scales: jax.Array | None = None, **given) -> _Walk:
+    """The walk over bshd `q`, `k` and `v` (`_Walk`), the bias's `terms` and `key_scales` as its own."""
+    group = q.shape[2] // k.shape[2]
+    length = k.shape[1]
+    block = _key_block(v.shape[-1], length)
+    blocks = -(-length // block)
+
+    def blocked(each: jax.Array, axis: int) -> jax.Array:
+        padded = jnp.pad(each, [(0, blocks * block - length if at == axis else 0) for at in range(each.ndim)])
+        laid = padded.reshape(*each.shape[:axis], blocks, block, *each.shape[axis + 1:])
+        return jnp.moveaxis(laid, axis, 0)
+
+    k, v = (blocked(jnp.repeat(each.astype(jnp.float32), group, axis=2), 1) for each in (k, v))
+    bias = given["bias"]
+    keyed = () if bias is None else bias.keyed
+    terms = tuple(term.astype(jnp.float32) for term in terms)
+    return _Walk(q.astype(jnp.float32), k, v,
+                 tuple(blocked(term, term.ndim - 1) for term, each in zip(terms, keyed, strict=True) if each),
+                 tuple(term for term, each in zip(terms, keyed, strict=True) if not each), length,
+                 key_scales=() if key_scales is None else (blocked(key_scales.astype(jnp.float32), 2),),
+                 **given)
+
+
+def _weighed(logits: jax.Array, lse: jax.Array, tail: jax.Array) -> jax.Array:
+    """A block's probabilities from its logits and its forward's base-2 log-sum-exp `lse` and `tail`
+    (`[B, Hq, Sq, 1]`): the logits taken to base 2 as the forward took its maximum (`_base2`), so a row one
+    key holds weighs it exactly one."""
+    return jnp.exp2((_base2(logits) - lse) - tail)
+
+
+def _product(subscripts: str, left: jax.Array, right: jax.Array) -> jax.Array:
+    """A block's products, one dot whatever the program around it fuses (an optimization barrier): each walk
+    over the keys reads them bitwise alike, so the backward's `D`, formed from its first walk's weights, is a
+    one-hot row's own `dP` in its second, and its `dP - D` exactly zero."""
+    return jax.lax.optimization_barrier(jnp.einsum(subscripts, left, right))
+
+
+def _unblocked(each: jax.Array, axis: int, length: int) -> jax.Array:
+    """A walk's per-block outputs `[N, ...]`, a block's keys at `axis + 1`, as one array of the keys at
+    `axis`, its padding cut."""
+    laid = jnp.moveaxis(each, 0, axis)
+    whole = laid.reshape(*laid.shape[:axis], -1, *laid.shape[axis + 2:])
+    return jax.lax.slice_in_dim(whole, 0, length, axis=axis)
+
+
+def _surface_forward_f32(walk: _Walk, *, sinks: jax.Array | None,
+                         carried: Carried | None) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`rime.attention`'s forward in fp32 (`_Walk`): the normalized output `[B, Sq, Hq, Dv]`, the softmax's
+    log-sum-exp in base 2 `[B, Hq, Sq]`, its maximum taken over the keys a query sees, its sink (a logit of no
+    value, taken as given) and its carried state, and its tail (`[B, Hq, Sq]`): the part of log2 of the total
+    its rounding to f32 dropped, the whole of it where a row's every logit is a fill far below one (every
+    call's `lse_tail`, its backward's probabilities' exact exponent at a peaked row's large maximum too); the
+    probabilities the dropout drops weighed within their product with the values
+    alone, the log-sum-exp undropped. Its walk carries the online softmax's maximum,
+    total and weighted values from block to block, as the launch does, so no more of the scores is held at
+    once than a block's."""
+    batch, queries, heads, _ = walk.queries.shape
+    width = walk.values.shape[-1]
+    if carried is not None:
+        m, total = carried.m.astype(jnp.float32), carried.total.astype(jnp.float32)
+        acc = (jnp.zeros((batch, heads, queries, width), jnp.float32) if carried.acc is None
+               else jnp.moveaxis(carried.acc.astype(jnp.float32), 1, 2))
     else:
-        lse = jax.nn.logsumexp(scores, axis=-1)
-    safe_lse = jnp.where(jnp.isfinite(lse), lse, jnp.float32(0.0))
-    probs = jnp.where(jnp.isfinite(scores), jnp.exp(scores - safe_lse[:, :, :, None]), jnp.float32(0.0))
-    out = jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep)
-    return out, lse
+        m = jnp.full((batch, heads, queries), -jnp.inf, jnp.float32)
+        total, acc = jnp.zeros_like(m), jnp.zeros((batch, heads, queries, width), jnp.float32)
+    if sinks is not None:
+        # The sink one more key of no value, joined to the state before the first (a decode's carried one).
+        sink = (jnp.broadcast_to(sinks.astype(jnp.float32)[None, :, None], (batch, heads, queries))
+                if sinks.ndim == 1 else jnp.moveaxis(sinks.astype(jnp.float32), 2, 1))
+        joined = jnp.maximum(m, sink)
+        before = jnp.where(jnp.isneginf(m), 0.0, jnp.exp(m - joined))
+        m, total, acc = joined, total * before + jnp.exp(sink - joined), acc * before[..., None]
+
+    if walk.rounds is not None:
+        return _rounded_forward_f32(walk, m)
+
+    def walked(state, block):
+        m, total, acc = state
+        at, keys, values, keyed, scales = block
+        logits, _ = walk.scored(at, keys, keyed, walk.others, scales)
+        peak = jax.lax.stop_gradient(jnp.maximum(m, jnp.max(logits, axis=-1)))
+        # A row of no mass yet keeps its maximum at minus infinity and exponentiates at a finite shift, its
+        # exponentials all zero, so a row's maximum is its first seen logit's whatever blocks came before;
+        # the output and the log-sum-exp are the shift's alike, so no gradient flows through it.
+        shift = jnp.where(jnp.isfinite(peak), peak, jnp.float32(0.0))
+        before = jnp.exp(m - shift)
+        weights = jnp.exp(logits - shift[..., None])
+        acc = acc * before[..., None] + jnp.einsum("bhqk,bkhd->bhqd", weights * walk.kept(at), values)
+        return (peak, total * before + jnp.sum(weights, axis=-1), acc), None
+
+    (m, total, acc), _ = jax.lax.scan(walked, (m, total, acc), walk.blocks())
+    return _finished(m, total, acc)
 
 
-def _decode_attention_from_operands(operands: tuple[jax.Array, ...], *, scale: float, mask: str,
-                                    page_size: int, has_sinks: bool, window_size: int,
-                                    softcap: bool, softcap_val: float | None,
-                                    kv_head_major_pages: bool) -> tuple[jax.Array, jax.Array]:
-    q, k, v, kv_lens = operands[:4]
-    (pt, sinks), _ = _take_optional(operands, 4, page_size > 0, has_sinks)
-    if pt is not None:
-        k, v = _gather_paged_kv(k, v, pt, kv_head_major_pages)
-    sq, skv = q.shape[1], k.shape[1]
-
-    def mask_decode(scores: jax.Array) -> jax.Array:
-        k_pos = jnp.arange(skv, dtype=jnp.int32)[None, None, None, :]
-        valid_k = k_pos < kv_lens[:, None, None, None]
-        if mask == "causal" and sq > 1:
-            q_pos = (kv_lens[:, None] - sq + jnp.arange(sq, dtype=jnp.int32)[None, :])[:, None, :, None]
-            valid_k = valid_k & (k_pos <= q_pos)
-        elif mask == "sliding_window":
-            q_pos = (kv_lens[:, None] - sq + jnp.arange(sq, dtype=jnp.int32)[None, :])[:, None, :, None]
-            valid_k = valid_k & (k_pos <= q_pos) & (k_pos > q_pos - window_size)
-        return jnp.where(valid_k, scores, jnp.float32(-jnp.inf))
-
-    return _attention_4d_f32(q, k, v, scale=scale, softcap=softcap_val if softcap else None,
-                             sinks=sinks, mask_scores=mask_decode)
+def _finished(m: jax.Array, total: jax.Array, acc: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """A walk's state finished: the normalized output `[B, Sq, Hq, Dv]`, the base-2 log-sum-exp and its
+    tail (`_surface_forward_f32`), as the launch forms them in base 2: the maximum taken to base 2 and
+    saturated at f32's largest (`_base2`, a fill far below every logit, JAX's -0.7 of it, keeping its
+    mass), the log-sum-exp that plus log2 of the total, saturated, and the tail what the saturation and
+    the rounding left of log2 of the total."""
+    some = total > 0
+    out = jnp.where(some[..., None], acc / jnp.where(some, total, 1.0)[..., None], 0.0)
+    held = jnp.log2(jnp.where(some, total, 1.0))
+    peak = _base2(m)
+    lse = jnp.where(some, _saturated(peak + held), -jnp.inf)
+    tail = jnp.where(some, held - (lse - peak), 0.0)
+    return jnp.moveaxis(out, 1, 2), lse, tail
 
 
-def _attention_decode_direct_decomp(
-    *operands: jax.Array, scale: float, mask: str, page_size: int, has_sinks: bool,
-    window_size: int = 0, softcap: bool = False, softcap_val: float | None = None,
-    kv_head_major_pages: bool = False, accurate: bool = False, uses_pdl: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    del accurate, uses_pdl
-    out_f, lse = _decode_attention_from_operands(
-        operands, scale=scale, mask=mask, page_size=page_size, has_sinks=has_sinks,
-        window_size=window_size, softcap=softcap, softcap_val=softcap_val,
-        kv_head_major_pages=kv_head_major_pages)
-    return out_f.astype(operands[0].dtype), lse
+def _saturated(x: jax.Array) -> jax.Array:
+    """`x`'s finite values within f32's range, its infinities as they are."""
+    largest = jnp.finfo(jnp.float32).max
+    return jnp.where(jnp.isfinite(x), jnp.clip(x, -largest, largest), x)
 
 
-def attention_decode_direct(q: jax.Array, k: jax.Array, v: jax.Array, kv_lens: jax.Array,
-                            *, page_table: jax.Array | None = None, sinks: jax.Array | None = None,
-                            scale: float, mask: str = "full", page_size: int = 0,
-                            kv_head_major_pages: bool = False, window_size: int = 0,
-                            softcap: float | None = None, accurate: bool = False,
-                            uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Emit `rime.attention_decode_direct` single-launch FlashDecode."""
-    ops = [a for a in (q, k, v, kv_lens, page_table, sinks) if a is not None]
+def _base2(logits: jax.Array) -> jax.Array:
+    """Natural logits taken to base 2 as the launch takes them, saturated (`_saturated`), rounded on their own
+    (an optimization barrier, which no fused multiply-add contracts into what reads them)."""
+    return jax.lax.optimization_barrier(_saturated(logits * jnp.float32(LOG2E)))
+
+
+def _rounded_forward_f32(walk: _Walk, start: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """A quantized call's forward (`_Walk.rounds`): a first walk for each row's exact maximum over its keys,
+    then each weight `p = e^(s - m)` coded at it, `min(round(rounds p), floor(rounds))`, into its product with
+    the values, the total the weights' own; it starts from no sink or carried state (`start`, no mass)."""
+    def peaked(m, block):
+        at, keys, _, keyed, scales = block
+        return jnp.maximum(m, jnp.max(walk.scored(at, keys, keyed, walk.others, scales)[0], axis=-1)), None
+
+    m, _ = jax.lax.scan(peaked, start, walk.blocks())
+    shift = jnp.where(jnp.isfinite(m), m, jnp.float32(0.0))
+    rounds = jnp.float32(walk.rounds)
+
+    def walked(state, block):
+        total, acc = state
+        at, keys, values, keyed, scales = block
+        weights = jnp.exp(walk.scored(at, keys, keyed, walk.others, scales)[0] - shift[..., None])
+        coded = jnp.minimum(jnp.round(rounds * weights), jnp.floor(rounds))
+        return (total + jnp.sum(weights, axis=-1),
+                acc + jnp.einsum("bhqk,bkhd->bhqd", coded * walk.kept(at), values)), None
+
+    zero = jnp.zeros((*m.shape, walk.values.shape[-1]), jnp.float32)
+    (total, acc), _ = jax.lax.scan(walked, (jnp.zeros_like(m), zero), walk.blocks())
+    return _finished(shift, total, acc)
+
+
+class _Reverse(NamedTuple):
+    """A reverse walk's rows (`_reverse`): the forward's base-2 log-sum-exp where finite and its tail,
+    each `[B, Hq, Sq, 1]`, and the output's cotangent `[B, Hq, Sq, Dv]`, all fp32."""
+
+    held: jax.Array
+    tail: jax.Array
+    cotangent: jax.Array
+
+    def weights(self, walk: _Walk, block) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """A block's probabilities `P = 2^((s log2(e) - lse) - tail)` (`_weighed`), which keys its queries
+        see, and its capped logits."""
+        at, keys, _, keyed, scales = block
+        logits, (seen, capped) = walk.scored(at, keys, keyed, walk.others, scales)
+        return _weighed(logits, self.held, self.tail), seen, capped
+
+    def drawn(self, values: jax.Array, kept: jax.Array | float) -> jax.Array:
+        """A block's `dP`, the cotangent's products with its values weighed by the dropout's, rounded on its
+        own (an optimization barrier): no fused multiply-add contracts its weighing into `dP - D` past the
+        rounding `D` took of it, so a one-hot row's is exactly zero, its key kept or dropped."""
+        return jax.lax.optimization_barrier(_product("bhqd,bkhd->bhqk", self.cotangent, values) * kept)
+
+
+def _reverse(dout: jax.Array, lse: jax.Array, tail: jax.Array) -> _Reverse:
+    """`_Reverse` of the cotangent `dout` (`[B, Sq, Hq, Dv]`), the base-2 `lse` and its `tail`
+    (`[B, Hq, Sq]`)."""
+    return _Reverse(jnp.where(jnp.isfinite(lse), lse.astype(jnp.float32), 0.0)[..., None],
+                    tail.astype(jnp.float32)[..., None], jnp.moveaxis(dout.astype(jnp.float32), 1, 2))
+
+
+def _surface_delta_f32(walk: _Walk, dout: jax.Array, out: jax.Array | None, lse: jax.Array,
+                       tail: jax.Array, terms: jax.Array) -> jax.Array:
+    """`rime.attention`'s delta in fp32 (`_Walk`): the backward's `D` (`[B, Hq, Sq]`), its form plus `terms`.
+    The form is `rowsum(dO o O)` of the output `out` (`[B, Sq, Hq, Dv]`), or with dropout (`out` None) the
+    keys' `sum P z dP`, which holds no carried state's share (the caller's `terms` then do). Formed here from
+    the weights, `sum P z dP` walked as the backward walks it, plus without dropout the share of the output
+    its keys' `O_keys = sum P V` leaves (a carried state's values'): a row one key holds weighs that key
+    exactly one, its `O` and `O_keys` that key's values alike, so its `D` is its own `dP`, bitwise."""
+    reverse = _reverse(dout, lse, tail)
+
+    def weighed(state, block):
+        rows, keyed = state
+        at, _, values, _, _ = block
+        probabilities, _, _ = reverse.weights(walk, block)
+        rows = rows + jnp.sum(probabilities * reverse.drawn(values, walk.kept(at)), axis=-1)
+        if out is None:
+            return (rows, keyed), None
+        return (rows, keyed + jnp.einsum("bhqk,bkhd->bhqd", probabilities, values)), None
+
+    # Without an output (a dropping call's) no keyed share is summed: its carry one zero.
+    start = (jnp.zeros(reverse.held.shape[:-1], jnp.float32),
+             jnp.zeros(reverse.cotangent.shape if out is not None else (), jnp.float32))
+    (rows, keyed), _ = jax.lax.scan(weighed, start, walk.blocks())
+    if out is not None:
+        rows = rows + jnp.sum(reverse.cotangent * (jnp.moveaxis(out.astype(jnp.float32), 1, 2) - keyed),
+                              axis=-1)
+    return rows + terms.astype(jnp.float32)
+
+
+def _surface_backward_f32(walk: _Walk, dout: jax.Array, lse: jax.Array, tail: jax.Array,
+                          delta: jax.Array, *, keys_too: bool
+                          ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, tuple[jax.Array, ...]]:
+    """`rime.attention`'s backward in fp32 (`_Walk`) from the forward's base-2 log-sum-exp `lse` and its tail
+    (`_surface_forward_f32`'s) and its `D` (`delta`, `[B, Hq, Sq]`, `_surface_delta_f32`'s), as
+    the launch forms it: each block's probabilities `P = 2^((s log2(e) - lse) - tail)`, kept ones weighed
+    into the values' gradient, `dS = P (dP - D)` of the keys a query sees (a hidden key's logit a constant),
+    through the cap. `(dq, dk, dv, dterms)`, each query head's keys and values (`[B, Skv, Hq, D]`, none
+    without `keys_too`) and each bias term's in its order."""
+    reverse = _reverse(dout, lse, tail)
+    rows = delta.astype(jnp.float32)[..., None]
+
+    def walked(state, block):
+        dq, dothers = state
+        at, keys, values, keyed, _ = block
+        # The bias terms' gradients are the logits' pulled back through its terms, as a block reads them.
+        logits, pull, (seen, capped) = jax.vjp(
+            lambda keyed, others: walk.scored(at, keys, keyed, others), keyed, walk.others, has_aux=True)
+        probabilities = _weighed(logits, reverse.held, reverse.tail)
+        kept = walk.kept(at)
+        ds = jnp.where(seen, probabilities * (reverse.drawn(values, kept) - rows), 0.0)
+        draw = ds if walk.softcap is None else ds * (1.0 - jnp.square(capped / jnp.float32(walk.softcap)))
+        dq = dq + jnp.einsum("bhqk,bkhd->bqhd", draw, keys) * jnp.float32(walk.scale)
+        found = () if not keys_too else (
+            jnp.einsum("bhqk,bqhd->bkhd", draw, walk.queries) * jnp.float32(walk.scale),
+            jnp.einsum("bhqk,bhqd->bkhd", probabilities * kept, reverse.cotangent))
+        if walk.bias is None:
+            return (dq, dothers), (found, ())
+        dkeyed, dblock = pull(ds)
+        return (dq, tuple(each + more for each, more in zip(dothers, dblock, strict=True))), (found, dkeyed)
+
+    start = (jnp.zeros_like(walk.queries), tuple(jnp.zeros_like(each) for each in walk.others))
+    (dq, dothers), (found, dkeyed) = jax.lax.scan(walked, start, walk.blocks())
+    dk, dv = (None, None) if not keys_too else (_unblocked(each, 1, walk.length) for each in found)
+    dkeyed = tuple(_unblocked(each, each.ndim - 2, walk.length) for each in dkeyed)
+    return dq, dk, dv, (walk.terms(dkeyed, dothers) if walk.bias is not None else ())
+
+
+def _softplus2(gate: jax.Array) -> jax.Array:
+    """log2(1 + 2^x) as Rime's launch forms it: its larger part plus the base-2 log of one and the
+    smaller's."""
+    return jnp.maximum(gate, 0.0) + jnp.log2(1.0 + jnp.exp2(-jnp.abs(gate)))
+
+
+GATES = {
+    "sigmoid": _logistic_f32,
+    "silu": _silu_f32,
+    "softplus": lambda gate: jnp.float32(math.log(2)) * _softplus2(gate * jnp.float32(LOG2E)),
+    "softplus2": _softplus2,
+}
+"""An output gate's activations by `rime.attention`'s `gate` name, each in f32 as Rime's launch forms it:
+softplus `ln(1 + e^x)` and softplus2 `log2(1 + 2^x)` each by its larger part and the base-2 log of one and
+the smaller's."""
+
+
+class Gate(NamedTuple):
+    """An output gate in the launch's epilogue (`rime.attention`'s `gate`): the softmax's output `O_u` times
+    `scale * act(values)` in f32, `values` `[B, Sq, Hq, Dv]` or one a head (`[B, Sq, Hq, 1]`), `act` its
+    `activation`'s (`GATES`)."""
+
+    values: jax.Array
+    activation: str
+    scale: float = 1.0
+
+
+def _rotated(y: jax.Array, angles: tuple[jax.Array, jax.Array], rope: str, span: str, *,
+             back: bool = False) -> jax.Array:
+    """`y` (bshd `[B, S, H, D]`, f32) rotated at its rows' angles (cos and sin `[B or 1, S, rotary / 2]`) as
+    `dew.nn.rope.rotate` rotates a head: Rime's `rope` "half" its halves, "interleaved" its adjacent pairs,
+    its rotary channels leading or trailing the head (`span`); rotated back (by `-sin`, the transpose) with
+    `back`."""
+    from dew.nn.rope import rotate
+
+    cos, sin = (each.astype(jnp.float32) for each in angles)
+    return rotate(y, cos, -sin if back else sin, pairs="half" if rope == "half" else "adjacent",
+                  span="leading" if span == "leading" else "trailing")
+
+
+class Prologue(NamedTuple):
+    """The queries' prologue before their scores (`rime.attention`'s): each head's RMS norm over its width
+    (weight `norm` `[D]` at `eps`) and its rotation at its own position's angles (`angles`, f32 cos and sin
+    `[B or 1, Sq, rotary / 2]`, `_rotated`'s `rope` and `span`), normed then rotated (`order` "norm_rope") or
+    rotated then normed ("rope_norm"). The keys arrive prologued."""
+
+    norm: jax.Array | None = None
+    eps: float = 1e-6
+    angles: tuple[jax.Array, jax.Array] | None = None
+    rope: str = "half"
+    span: str = "leading"
+    order: str = "norm_rope"
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        return (*_present((self.norm,)), *(self.angles or ()))
+
+    def attributes(self) -> dict:
+        """Its `rime.attention` attributes, none where unset."""
+        angles = self.angles
+        rotated = angles is not None
+        return {"query_norm": self.norm is not None or None,
+                "query_norm_eps": None if self.norm is None else float(self.eps),
+                "query_rope": rotated or None, "rope": self.rope if rotated else None,
+                "rotary_dim": None if angles is None else 2 * angles[0].shape[-1],
+                "rope_span": self.span if rotated else None,
+                "prologue_order": self.order if rotated and self.norm is not None else None}
+
+    def applied(self, x: jax.Array, norm: jax.Array | None = None, *, rounded: bool = True) -> jax.Array:
+        """The queries `x` (bshd) normed (by `norm`, its own where None) and rotated in f32 as the launch
+        takes them, rounded to their dtype (in f32 where not `rounded`, a pullback's form)."""
+        from dew.nn.precision import rms_statistics, rms_weighted
+
+        weight = self.norm if norm is None else norm
+
+        def normed(y):
+            return y if weight is None else rms_weighted(y, rms_statistics(y, self.eps)[1], weight=weight)
+
+        def rotated(y):
+            return y if self.angles is None else _rotated(y, self.angles, self.rope, self.span)
+
+        y = x.astype(jnp.float32)
+        for step in (normed, rotated) if self.order == "norm_rope" else (rotated, normed):
+            y = step(y)
+        return y.astype(x.dtype) if rounded else y
+
+
+class Rotary(NamedTuple):
+    """The rotations a backward takes its queries' and keys' gradients back through (`rime.attention`'s
+    `query_rope` and `key_rope`): their angles (`_rotated`'s, the queries' `[B or 1, Sq, rotary / 2]`, the
+    keys' `[B or 1, Skv, rotary / 2]`), each its prologue's last step."""
+
+    query_angles: tuple[jax.Array, jax.Array] | None = None
+    key_angles: tuple[jax.Array, jax.Array] | None = None
+    rope: str = "half"
+    span: str = "leading"
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        return (*(self.query_angles or ()), *(self.key_angles or ()))
+
+    def attributes(self) -> dict:
+        angles = self.query_angles or self.key_angles
+        if angles is None:
+            return {}
+        return {"query_rope": self.query_angles is not None, "key_rope": self.key_angles is not None,
+                "rope": self.rope, "rotary_dim": 2 * angles[0].shape[-1], "rope_span": self.span}
+
+
+def _prologue_taken(operands: tuple[jax.Array, ...], at: int,
+                    attributes: dict) -> tuple[Prologue | None, int]:
+    """The queries' `Prologue` a forward's attributes state from `operands` at `at`, and the place past it."""
+    normed, rotated = bool(attributes.get("query_norm")), bool(attributes.get("query_rope"))
+    if not (normed or rotated):
+        return None, at
+    (norm,), at = _take_optional(operands, at, normed)
+    angles = (operands[at], operands[at + 1]) if rotated else None
+    at += 2 if rotated else 0
+    return Prologue(norm, attributes.get("query_norm_eps") or 1e-6, angles,
+                    attributes.get("rope") or "half", attributes.get("rope_span") or "leading",
+                    attributes.get("prologue_order") or "norm_rope"), at
+
+
+def _rotary_taken(operands: tuple[jax.Array, ...], at: int, attributes: dict) -> tuple[Rotary | None, int]:
+    """The `Rotary` a backward's attributes state from `operands` at `at`, and the place past it."""
+    queries, keys = bool(attributes.get("query_rope")), bool(attributes.get("key_rope"))
+    if not (queries or keys):
+        return None, at
+    query_angles = (operands[at], operands[at + 1]) if queries else None
+    at += 2 if queries else 0
+    key_angles = (operands[at], operands[at + 1]) if keys else None
+    at += 2 if keys else 0
+    return Rotary(query_angles, key_angles, attributes.get("rope") or "half",
+                  attributes.get("rope_span") or "leading"), at
+
+
+def _gated(out: jax.Array, gate: Gate) -> jax.Array:
+    """The gated output `scale * act(gate) * out` in f32 (bshd)."""
+    return jnp.float32(gate.scale) * GATES[gate.activation](gate.values.astype(jnp.float32)) * out
+
+
+def _gate_pulled(dout: jax.Array, out_u: jax.Array, gate: Gate) -> tuple[jax.Array, jax.Array]:
+    """A gated output's cotangent `dout` (bshd) back through the gate: the softmax output's `dO_eff` in f32
+    and the gate's gradient in its own dtype and shape (summed over the values' width for one a head)."""
+    values = gate.values.astype(jnp.float32)
+    act, slope = jax.jvp(GATES[gate.activation], (values,), (jnp.ones_like(values),))
+    scaled = dout.astype(jnp.float32) * jnp.float32(gate.scale)
+    dgate = scaled * out_u * slope
+    if gate.values.shape[-1] == 1:
+        dgate = jnp.sum(dgate, axis=-1, keepdims=True)
+    return scaled * act, dgate.astype(gate.values.dtype)
+
+
+def _key_block(width: int, keys: int) -> int:
+    """The keys the decomposition's walk takes a block (`_Walk`): as many as a row's values are wide, a
+    block's scores then no larger than the output they weigh, all of them where fewer."""
+    return min(keys, max(width, 1))
+
+
+_BIAS_TERMS = {"key": 1, "dense": 1, "separable": 2, "band": 1}
+"""Each bias form's terms (`Bias.terms`), a band's origins beside its one."""
+
+
+def _counted(deterministic: bool, *, turned: bool) -> int:
+    """The counters a reverse call of `rime.attention` takes, each a zero operand after its first gradient's
+    (a backward's `dq`, a delta's `D` terms) that its launch returns aliased after its gradients and before a
+    bias's: the turns, where it is `deterministic` or pulls its queries' rotations back (`turned`), then the
+    ticket, where `deterministic`."""
+    return int(deterministic or turned) + int(deterministic)
+
+
+def _counters(stats: tuple[int, int, int], layout: str, *, deterministic: bool,
+              turned: bool) -> tuple[jax.Array, ...]:
+    """`_counted`'s zeros for a call of `stats` `(B, Hq, Sq)`: the turns int32 laid as its statistics, the
+    ticket int32 `[1]`."""
+    turns = (_stats(jnp.zeros(stats, jnp.int32), layout),) if deterministic or turned else ()
+    return (*turns, *((jnp.zeros((1,), jnp.int32),) if deterministic else ()))
+
+
+def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.Array, ...]:
+    """A reverse call's results without its `taken` counters, which follow its `lead` gradients."""
+    return (*found[:lead], *found[lead + taken:])
+
+
+def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: float, layout: str = "bhsd",
+                    heads: int = 1, spans: bool = False, runs: int = 1, ids: bool = False, bits: bool = False,
+                    sinks: str | None = None, initial: str | None = None, values: str = "value",
+                    value_dim: int | None = None, accurate: bool = False, grads: str = "all",
+                    window_size: int = 0, softcap: bool = False, softcap_val: float | None = None,
+                    bias: str | None = None, bias_grads: bool = False, fill: float | None = None,
+                    dropout: float | None = None, drop_queries: bool = False, drop_keys: bool = False,
+                    query_scales: bool = False, key_scales: bool = False, rounds: float | None = None,
+                    gate: str | None = None, output_scale: float | None = None, keeps_ungated: bool = False,
+                    keeps_prologued: bool = False, deterministic: bool = False, uses_pdl: bool = False,
+                    delta_form: str | None = None, **prologue: AttrInput) -> tuple[jax.Array, ...]:
+    """`rime.attention`'s own arithmetic over its operands as its attributes order them, in XLA: what a host
+    lowering no Rime composite runs, and the meaning a Rime launch holds to. A forward returns its output, its
+    base-2 log-sum-exp and that's tail; a delta and a backward take the tail after the log-sum-exp. A
+    backward's `delta` operand is its whole `D`, the delta direction's (`_surface_delta_f32`), which takes
+    the ungated output in `D`'s place (its `delta_form` "output"'s; the "products" form, a dropping call's,
+    `D` from its keys' weights, takes neither it nor a gate), then `D`'s terms in the queries' gradient's,
+    and the gate after V; a deterministic backward's two counters follow the queries' gradient. A forward's
+    query prologue's operands follow every other input, as a backward's rotary angles do (the bias
+    gradients' storage after them); a backward and a delta take the prologued queries and keys in their
+    places."""
+    del accurate, uses_pdl, runs
+    forward = direction in ("forward", "fwd")
+    in_key = values == "key"
+    q, k = operands[0], operands[1]
+    at = 2 if in_key else 3
+    v = None if in_key else operands[2]
+    gated = None
+    if gate is not None and direction != "backward":
+        gated, at = Gate(operands[at], gate, 1.0 if output_scale is None else float(output_scale)), at + 1
+    reverse, counters = None, ()
+    products = (delta_form or ("products" if dropout is not None else "output")) == "products"
+    if not forward:
+        dout, lse, tail = operands[at:at + 3]
+        at += 3
+        if direction == "delta":
+            # The output form reads the ungated output; the products form neither it nor a gate.
+            (out,), at = _take_optional(operands, at, not products)
+            reverse, at = (dout, lse, tail, out, operands[at]), at + 1
+        else:
+            reverse, at = (dout, lse, tail, *operands[at:at + 2]), at + 2
+        taken = _counted(deterministic, turned=direction == "backward" and bool(prologue.get("query_rope")))
+        counters, at = tuple(operands[at:at + taken]), at + taken
+    walked, at = _walked_parts(operands, at, layout, heads, spans=spans, ids=ids, bits=bits, bias=bias,
+                               dropout=dropout, drop_queries=drop_queries, drop_keys=drop_keys,
+                               query_scales=query_scales, key_scales=key_scales)
+    sink, carried = None, None
+    if forward:
+        (sink,), at = _take_optional(operands, at, sinks is not None)
+        if initial is not None:
+            acc = operands[at + 2] if initial == "carried_values" else None
+            carried = Carried(_stats_bhs(operands[at], layout, heads),
+                              _stats_bhs(operands[at + 1], layout, heads),
+                              None if acc is None else _bshd(acc, layout, heads))
+            at += 3 if acc is not None else 2
+    prologued, rotary = None, None
+    if forward:
+        prologued, at = _prologue_taken(operands, at, prologue)
+    elif direction == "backward":
+        rotary, at = _rotary_taken(operands, at, prologue)
+    hkv = k.shape[0] // (q.shape[0] // heads) if layout == "bhsd" else k.shape[2]
+    qs, ks = _bshd(q, layout, heads), _bshd(k, layout, hkv)
+    if prologued is not None:
+        qs = prologued.applied(qs)
+    vs = ks[..., :value_dim] if v is None else _bshd(v, layout, hkv)
+    biased = walked["bias"]
+    walk = _walk(qs, ks, vs, () if biased is None else biased.terms, scale=scale, mask=mask,
+                 window_size=window_size, softcap=softcap_val if softcap else None, spans=walked["spans"],
+                 bias=biased, fill=fill, dropout=walked["dropout"], query_scales=walked["query_scales"],
+                 key_scales=walked["key_scales"], rounds=rounds)
+    if reverse is None:
+        out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
+        found = _gated(out, gated) if gated is not None else out
+        return (_laid(found, layout), _stats(lse, layout), _stats(tail, layout),
+                *((_laid(out, layout),) if gated is not None and keeps_ungated else ()),
+                *((_laid(qs, layout),) if prologued is not None and keeps_prologued else ()))
+    if direction == "delta":
+        dout, lse, tail, out, terms = reverse
+        cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
+        out_u = None if out is None else _bshd(out, layout, heads).astype(jnp.float32)
+        if gated is not None and out_u is None:
+            raise ValueError("a gated delta reads its ungated output: the products form takes no gate")
+        pulled = () if gated is None or out_u is None else _gate_pulled(cotangent, out_u, gated)
+        delta = _surface_delta_f32(
+            walk, pulled[0] if pulled else cotangent, None if products else out_u,
+            _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads), _stats_bhs(terms, layout, heads))
+        return (_stats(delta, layout),
+                *(() if not pulled else (_laid(pulled[0].astype(dout.dtype), layout), pulled[1])), *counters)
+    return _surface_backward_decomp(operands, reverse, walk, rotary, layout, heads, hkv, counters,
+                                    in_key=in_key, keys_too=grads != "dq", bias_grads=bias_grads)
+
+
+def _walked_parts(operands: tuple[jax.Array, ...], at: int, layout: str, heads: int, *, spans: bool,
+                  ids: bool, bits: bool, bias: str | None, dropout: float | None, drop_queries: bool,
+                  drop_keys: bool, query_scales: bool, key_scales: bool) -> tuple[dict, int]:
+    """A call's spans, bias, dropout and quantized scales from `operands` at `at`, as its walk takes them, and
+    the place past them."""
+    taken = None
+    if spans:
+        (start, end), at = operands[at:at + 2], at + 2
+        (query_ids, key_ids, words), at = _take_optional(operands, at, ids, ids, bits)
+        taken = Spans(start, end, query_ids, key_ids, words)
+    biased = None
+    if bias is not None:
+        count = _BIAS_TERMS[bias]
+        terms, at = tuple(operands[at:at + count]), at + count
+        origins = None
+        if bias == "band":
+            origins, at = operands[at], at + 1
+        biased = Bias(bias, terms, origins)
+    dropping = None
+    if dropout is not None:
+        (seed, rows, heads_at), at = operands[at:at + 3], at + 3
+        (queries, keys), at = _take_optional(operands, at, drop_queries, drop_keys)
+        dropping = Dropping(dropout, seed, rows, heads_at, queries, keys)
+    (query_scaled, key_scaled), at = _take_optional(operands, at, query_scales, key_scales)
+    return {"spans": taken, "bias": biased, "dropout": dropping,
+            "query_scales": None if query_scaled is None else _stats_bhs(query_scaled, layout, heads),
+            "key_scales": None if key_scaled is None else _stats_bhs(key_scaled, layout, heads)}, at
+
+
+def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, walk: _Walk,
+                             rotary: Rotary | None, layout: str, heads: int, hkv: int,
+                             counters: tuple[jax.Array, ...], *, in_key: bool, keys_too: bool,
+                             bias_grads: bool) -> tuple[jax.Array, ...]:
+    """The backward direction's results (`_surface_decomp`): `dq`, then `dk` and `dv` (each query head's
+    summed over its key head's group, the values' within the keys' where they are its columns), then its
+    `counters` as given (`_counted`'s), then each bias term's; the queries' and keys' rotated back where
+    `rotary` names theirs."""
+    dout, lse, tail, delta, dq_init = reverse
+    dq, dk, dv, dterms = _surface_backward_f32(
+        walk, _bshd(dout, layout, heads), _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads),
+        _stats_bhs(delta, layout, heads), keys_too=keys_too)
+    if dk is not None and dv is not None:
+        dk, dv = (each.reshape(*each.shape[:2], hkv, -1, each.shape[-1]).sum(axis=3) for each in (dk, dv))
+        if in_key:
+            dk = dk + jnp.pad(dv, [(0, 0)] * 3 + [(0, dk.shape[-1] - dv.shape[-1])])
+        if rotary is not None and rotary.key_angles is not None:
+            dk = _rotated(dk, rotary.key_angles, rotary.rope, rotary.span, back=True)
+    if rotary is not None and rotary.query_angles is not None:
+        dq = _rotated(dq, rotary.query_angles, rotary.rope, rotary.span, back=True)
+    found = (_laid(dq, layout) + dq_init.astype(jnp.float32),)
+    if dk is not None and dv is not None:
+        found += (_laid(dk, layout),) + (() if in_key else (_laid(dv, layout),))
+    found += counters
+    if bias_grads:
+        found += tuple(each + zero.astype(jnp.float32)
+                       for each, zero in zip(dterms, operands[len(operands) - len(dterms):], strict=True))
+    return found
+
+
+def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
+                        softcap: float | None, spans: Spans | None, bias: Bias | None, fill: float | None,
+                        dropout: Dropping | None, value_dim: int | None, accurate: bool,
+                        uses_pdl: bool) -> dict:
+    """The attributes a forward and its backward state alike (`rime.attention`'s, none where unset)."""
     sc_on, sc_val = _softcap_pair(softcap)
-    return _emit(
-        "rime.attention_decode_direct", _attention_decode_direct_decomp, *ops,
-        scale=float(scale), mask=mask, page_size=page_size, has_sinks=sinks is not None,
-        kv_head_major_pages=True if kv_head_major_pages else None,
-        window_size=window_size if mask == "sliding_window" else None,
-        softcap=sc_on, softcap_val=sc_val, accurate=accurate, uses_pdl=uses_pdl)
+    return {
+        "mask": mask, "scale": float(scale),
+        "window_size": window_size if mask == "sliding_window" else None,
+        "softcap": sc_on, "softcap_val": sc_val, "uses_pdl": uses_pdl, "layout": layout,
+        "heads": q.shape[2] if layout == "bshd" else heads, "spans": True if spans is not None else None,
+        "runs": None if spans is None or spans.runs == 1 else spans.runs,
+        "ids": True if spans is not None and spans.query_ids is not None else None,
+        "bits": True if spans is not None and spans.bits is not None else None,
+        "bias": None if bias is None else bias.form, "fill": None if fill is None else float(fill),
+        "dropout": None if dropout is None else float(dropout.rate),
+        "drop_queries": True if dropout is not None and dropout.queries is not None else None,
+        "drop_keys": True if dropout is not None and dropout.keys is not None else None,
+        "values": "key" if value_dim is not None else None, "value_dim": value_dim, "accurate": accurate}
 
 
-def _attention_decode_split_kv_decomp(*operands: jax.Array, scale: float, mask: str,
-                                      page_size: int, has_sinks: bool, requested_splits: int,
-                                      window_size: int = 0, softcap: bool = False,
-                                      softcap_val: float | None = None,
-                                      kv_head_major_pages: bool = False, accurate: bool = False,
-                                      uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    del accurate, uses_pdl
-    out_f, lse = _decode_attention_from_operands(
-        operands, scale=scale, mask=mask, page_size=page_size, has_sinks=has_sinks,
-        window_size=window_size, softcap=softcap, softcap_val=softcap_val,
-        kv_head_major_pages=kv_head_major_pages)
-    bsz, sq, hq, dv = out_f.shape
-    splits = max(1, requested_splits)
-    po = jnp.zeros((bsz * hq, sq, splits, dv), dtype=jnp.float32)
-    plse = jnp.full((bsz * hq, sq, splits), jnp.float32(-jnp.inf), dtype=jnp.float32)
-    po = po.at[:, :, 0, :].set(out_f.transpose(0, 2, 1, 3).reshape(bsz * hq, sq, dv))
-    plse = plse.at[:, :, 0].set(lse.reshape(bsz * hq, sq))
-    return po, plse
+def _taken(*parts: Spans | Bias | Dropping | None) -> tuple[jax.Array, ...]:
+    """The operands of each part given, in order."""
+    return tuple(each for part in parts if part is not None for each in part.operands())
 
 
-def attention_decode_split_kv(q: jax.Array, k: jax.Array, v: jax.Array, kv_lens: jax.Array,
-                              *, page_table: jax.Array | None = None, sinks: jax.Array | None = None,
-                              scale: float, requested_splits: int = 1, mask: str = "full",
-                              page_size: int = 0, kv_head_major_pages: bool = False,
-                              window_size: int = 0, softcap: float | None = None,
-                              accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Emit `rime.attention_decode_split_kv` returning `(partial_o, partial_lse)`."""
-    ops = [a for a in (q, k, v, kv_lens, page_table, sinks) if a is not None]
-    sc_on, sc_val = _softcap_pair(softcap)
-    return _emit(
-        "rime.attention_decode_split_kv", _attention_decode_split_kv_decomp, *ops,
-        scale=float(scale), mask=mask, page_size=page_size, has_sinks=sinks is not None,
-        kv_head_major_pages=True if kv_head_major_pages else None,
-        requested_splits=requested_splits, window_size=window_size if mask == "sliding_window" else None,
-        softcap=sc_on, softcap_val=sc_val, accurate=accurate, uses_pdl=uses_pdl)
-
-
-def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *,
-                                   accurate: bool, uses_pdl: bool,
-                                   _out_dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
-    del accurate, uses_pdl
-    lse = jax.nn.logsumexp(partial_lse, axis=-1)
-    safe = jnp.where(jnp.isfinite(lse), lse, jnp.float32(0.0))
-    w = jnp.where(jnp.isfinite(partial_lse), jnp.exp(partial_lse - safe[:, :, None]), jnp.float32(0.0))
-    out = jnp.sum(partial_o * w[:, :, :, None], axis=2)
-    return out.astype(_out_dtype), lse
-
-
-def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *,
-                           out_dtype: jnp.dtype, accurate: bool = False,
-                           uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Emit `rime.attention_decode_merge` combining split-KV partials."""
-    # `out_dtype` is inferred by `stage4_attention.rs` from `results[0].dtype` (not an attr).
-    decomp = functools.partial(_attention_decode_merge_decomp, _out_dtype=jnp.dtype(out_dtype))
-    return _emit("rime.attention_decode_merge", decomp, partial_o, partial_lse,
-                 accurate=accurate, uses_pdl=uses_pdl)
-
-
-def _qsa_fwd_f32(q: jax.Array, k: jax.Array, v: jax.Array, sinks: jax.Array | None,
-                 q_doc_ids: jax.Array | None, k_doc_ids: jax.Array | None, *,
-                 scale: float, mask: str, window_size: int,
-                 softcap: float | None) -> tuple[jax.Array, jax.Array]:
-    sq, skv = q.shape[1], k.shape[1]
-
-    def mask_qsa(scores: jax.Array) -> jax.Array:
-        q_pos = jnp.arange(sq, dtype=jnp.int32)[None, None, :, None]
-        k_pos = jnp.arange(skv, dtype=jnp.int32)[None, None, None, :]
-        scores = _apply_attention_mask(scores, mask, window_size, q_pos, k_pos)
-        if q_doc_ids is not None and k_doc_ids is not None:
-            same_doc = ((q_doc_ids[:, None, :, None] == k_doc_ids[:, None, None, :])
-                        & (q_doc_ids[:, None, :, None] > 0))
-            scores = jnp.where(same_doc, scores, jnp.float32(-jnp.inf))
-        return scores
-
-    return _attention_4d_f32(q, k, v, scale=scale, softcap=softcap, sinks=sinks, mask_scores=mask_qsa)
-
-
-def _qsa_attention_fwd_decomp(*operands: jax.Array, scale: float, mask: str, has_sinks: bool,
-                              has_doc_ids: bool, window_size: int = 0, softcap: bool = False,
-                              softcap_val: float | None = None, accurate: bool = False,
-                              uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    del accurate, uses_pdl
-    q, k, v = operands[:3]
-    (sinks, q_doc, k_doc), _ = _take_optional(operands, 3, has_sinks, has_doc_ids, has_doc_ids)
-    out, lse = _qsa_fwd_f32(q, k, v, sinks, q_doc, k_doc, scale=scale, mask=mask,
-                            window_size=window_size, softcap=softcap_val if softcap else None)
-    return out.astype(q.dtype), lse
-
-
-def qsa_attention_fwd(q: jax.Array, k: jax.Array, v: jax.Array, *, sinks: jax.Array | None = None,
-                      q_doc_ids: jax.Array | None = None, k_doc_ids: jax.Array | None = None,
-                      scale: float, mask: str = "causal", window_size: int = 0,
-                      softcap: float | None = None, accurate: bool = False,
-                      uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Emit `rime.qsa_attention_fwd` over `[B, S, H, D]` Q/K/V."""
-    has_doc = q_doc_ids is not None
-    if has_doc and k_doc_ids is None:
-        k_doc_ids = q_doc_ids
-    ops = [a for a in (q, k, v, sinks, q_doc_ids, k_doc_ids) if a is not None]
-    sc_on, sc_val = _softcap_pair(softcap)
-    return _emit(
-        "rime.qsa_attention_fwd", _qsa_attention_fwd_decomp, *ops,
-        scale=float(scale), mask=mask, has_sinks=sinks is not None, has_doc_ids=has_doc,
-        window_size=window_size if mask == "sliding_window" else None,
-        softcap=sc_on, softcap_val=sc_val, accurate=accurate, uses_pdl=uses_pdl)
-
-
-def _qsa_attention_bwd_decomp(*operands: jax.Array, scale: float, mask: str, has_sinks: bool,
-                              has_doc_ids: bool, window_size: int = 0, softcap: bool = False,
-                              softcap_val: float | None = None, accurate: bool = False,
-                              uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    del accurate, uses_pdl
-    q, k, v, _o, dout, _lse = operands[:6]
-    (sinks, q_doc, k_doc), tail = _take_optional(operands, 6, has_sinks, has_doc_ids, has_doc_ids)
-    dk_init = operands[tail].astype(jnp.float32)
-    dv_init = operands[tail + 1].astype(jnp.float32)
-    ds_init = operands[tail + 2].astype(jnp.float32) if has_sinks else None
-    cap = softcap_val if softcap else None
-
-    if sinks is not None and ds_init is not None:
-        def fwd_with_sinks(qi: jax.Array, ki: jax.Array, vi: jax.Array, si: jax.Array) -> jax.Array:
-            return _qsa_fwd_f32(
-                qi, ki, vi, si, q_doc, k_doc, scale=scale, mask=mask,
-                window_size=window_size, softcap=cap,
-            )[0]
-        _, vjp_fn = jax.vjp(fwd_with_sinks, q.astype(jnp.float32), k.astype(jnp.float32),
-                            v.astype(jnp.float32), sinks.astype(jnp.float32))
-        dq, dk, dv, ds = vjp_fn(dout.astype(jnp.float32))
-        return dq.astype(q.dtype), dk + dk_init, dv + dv_init, ds + ds_init
-
-    def fwd_plain(qi: jax.Array, ki: jax.Array, vi: jax.Array) -> jax.Array:
-        return _qsa_fwd_f32(
-            qi, ki, vi, None, q_doc, k_doc, scale=scale, mask=mask,
-            window_size=window_size, softcap=cap,
-        )[0]
-    _, vjp_fn = jax.vjp(fwd_plain, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32))
-    dq, dk, dv = vjp_fn(dout.astype(jnp.float32))
-    return dq.astype(q.dtype), dk + dk_init, dv + dv_init
-
-
-def qsa_attention_bwd(q: jax.Array, k: jax.Array, v: jax.Array, out: jax.Array,
-                      dout: jax.Array, lse: jax.Array, *, sinks: jax.Array | None = None,
-                      q_doc_ids: jax.Array | None = None, k_doc_ids: jax.Array | None = None,
-                      dk_init: jax.Array | None = None, dv_init: jax.Array | None = None,
-                      dsinks_init: jax.Array | None = None, scale: float, mask: str = "causal",
-                      window_size: int = 0, softcap: float | None = None, accurate: bool = False,
+def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *, scale: float,
+                      layout: str = "bshd", mask: str = "full", window_size: int = 0,
+                      softcap: float | None = None, spans: Spans | None = None, bias: Bias | None = None,
+                      fill: float | None = None, dropout: Dropping | None = None,
+                      sinks: jax.Array | None = None, carried: Carried | None = None,
+                      value_dim: int | None = None, heads: int = 1, accurate: bool = False,
+                      query_scales: jax.Array | None = None, key_scales: jax.Array | None = None,
+                      rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
+                      prologue: Prologue | None = None, keeps_prologued: bool = False,
                       uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.qsa_attention_bwd` (aliased `dk`/`dv`/`dsinks` FP32 accumulators)."""
-    has_doc = q_doc_ids is not None
-    if has_doc and k_doc_ids is None:
-        k_doc_ids = q_doc_ids
-    dk0 = dk_init if dk_init is not None else jnp.zeros(k.shape, dtype=jnp.float32)
-    dv0 = dv_init if dv_init is not None else jnp.zeros(v.shape, dtype=jnp.float32)
-    ds0 = ((dsinks_init if dsinks_init is not None else jnp.zeros(sinks.shape, dtype=jnp.float32))
-           if sinks is not None else None)
-    ops = [a for a in (q, k, v, out, dout, lse, sinks, q_doc_ids, k_doc_ids, dk0, dv0, ds0) if a is not None]
-    sc_on, sc_val = _softcap_pair(softcap)
+    """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
+    `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
+    None: the f32 output in V's width and the softmax's base-2 log-sum-exp in the statistics' layout
+    (`[B, Hq, Sq]`, bhsd's `[B * Hq, Sq]`). `spans` the keys each query sees beside `mask`; `bias` added to
+    each capped logit, a hidden key's `fill` where given; `dropout` within the probabilities' product with
+    the values; `sinks` a logit a query head (`[Hq]`) or a query and head (`[B, Sq, Hq]`) of no value,
+    `carried` the softmax's state before its first key. It returns the log-sum-exp's tail third (`lse_tail`,
+    in its layout): the part of log2 of a row's total its f32 log-sum-exp dropped, which a row of fills alone
+    holds whole, and which its delta and backward take. A quantized call (A3) multiplies each
+    logit before the cap by its query's `query_scales` and its key's `key_scales` (f32, the statistics'
+    layout over its queries and its keys), and with `rounds` codes each weight at its row's exact maximum
+    (`min(round(rounds p), floor(rounds))`) into the values' product, its total the weights' own; it starts
+    from no sinks or carried state. Its `prologue` norms and rotates the queries before their scores (bshd;
+    its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
+    returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
+    (`keeps_prologued`) after the rest."""
+    if (v is None) != (value_dim is not None):
+        raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
+    if sinks is not None and carried is not None:
+        raise ValueError("a call starts from its sinks or from a carried state, never both")
+    if rounds is not None and (sinks is not None or carried is not None):
+        raise ValueError("a quantized call's coded weights start from no sinks or carried state")
+    initial = _initial(carried)
+    ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)),
+           *_taken(spans, bias, dropout), *_present((query_scales, key_scales)),
+           *(() if sinks is None else (sinks,)),
+           *(() if carried is None else (each for each in carried if each is not None)),
+           *(() if prologue is None else prologue.operands())]
     return _emit(
-        "rime.qsa_attention_bwd", _qsa_attention_bwd_decomp, *ops,
-        scale=float(scale), mask=mask, has_sinks=sinks is not None, has_doc_ids=has_doc,
-        window_size=window_size if mask == "sliding_window" else None,
-        softcap=sc_on, softcap_val=sc_val, accurate=accurate, uses_pdl=uses_pdl)
+        "rime.attention", _surface_decomp, *ops, direction="forward", **_gate_attributes(gate),
+        keeps_ungated=True if gate is not None and keeps_ungated else None,
+        keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
+        **({} if prologue is None else prologue.attributes()),
+        sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"), initial=initial,
+        query_scales=True if query_scales is not None else None,
+        key_scales=True if key_scales is not None else None, rounds=None if rounds is None else float(rounds),
+        **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
+                              softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
+                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl))
+
+
+def _gate_attributes(gate: Gate | None) -> dict:
+    """A gate's `rime.attention` attributes (its activation's name and its scale), none without one."""
+    if gate is None:
+        return {}
+    return {"gate": gate.activation, "output_scale": None if gate.scale == 1.0 else float(gate.scale)}
+
+
+def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dout: jax.Array,
+                            out: jax.Array, lse: jax.Array, lse_tail: jax.Array, *, scale: float,
+                            layout: str = "bshd", mask: str = "full", window_size: int = 0,
+                            softcap: float | None = None, spans: Spans | None = None,
+                            bias: Bias | None = None, fill: float | None = None,
+                            dropout: Dropping | None = None, products: bool = False,
+                            dlse: jax.Array | None = None, carried: Carried | None = None,
+                            value_dim: int | None = None, heads: int = 1, accurate: bool = False,
+                            gate: Gate | None = None, deterministic: bool = False,
+                            uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.attention`'s delta of `attention_surface`'s call: its backward's `D` (f32, the statistics'
+    layout) from its output's cotangent `dout`, its base-2 `lse` and that's `lse_tail`, plus its terms: the
+    base-2 log-sum-exp's cotangent `dlse` times -log2(e). Its output form `rowsum(dO o O)` reads the output
+    `out`; its `products` form (a dropping call's always) `sum P z dP` from its keys' weights, which no
+    rounding of the output enters (a row a sink dominates, whose `dP - D` is all but zero), a `carried`
+    state's values' share of the output among its terms, its weight `2^((m0 log2(e) - lse) - tail)` times
+    `dO . acc0`. A gated call's `out` is its ungated output and `dout` the gated output's cotangent: then
+    `(D, dO_eff, dgate)`, the cotangent through the gate (in `dout`'s dtype, which the backward takes) and
+    the gate's gradient (`_gate_pulled`); else `(D,)`. A gated products call takes two: its gate's pullback
+    (the output form's), then its products `D` from the cotangent through the gate (the products form takes
+    no gate, a pullback per row no key tile walks). A prologued call's `q` and `k` are its prologued queries
+    and keys. A `deterministic` call sums a products `D`'s partials in a fixed order over two counters of
+    zeros (`_counters`)."""
+    products = products or dropout is not None
+    given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
+             "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
+             "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
+             "uses_pdl": uses_pdl}
+    if gate is not None and products:
+        _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
+        (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
+                                           products=True, **given)
+        return delta, effective, dgate
+    terms = (jnp.zeros(lse.shape, jnp.float32) if dlse is None
+             else -dlse.astype(jnp.float32) * jnp.float32(LOG2E))
+    if products and carried is not None and carried.acc is not None:
+        weight = jnp.exp2((_stats_bhs(carried.m, layout, heads).astype(jnp.float32) * jnp.float32(LOG2E)
+                           - _stats_bhs(lse, layout, heads).astype(jnp.float32))
+                          - _stats_bhs(lse_tail, layout, heads).astype(jnp.float32))
+        cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
+        rowed = jnp.sum(cotangent * _bshd(carried.acc, layout, heads).astype(jnp.float32), axis=-1)
+        terms = terms + _stats(weight * jnp.moveaxis(rowed, 1, 2), layout)
+    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=False)
+    ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
+           *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
+    return _stripped(tuple(_emit(
+        "rime.attention", _surface_decomp, *ops, direction="delta", **_gate_attributes(gate),
+        deterministic=True if deterministic else None, delta_form="products" if products else None,
+        **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
+                              softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
+                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl))),
+        1 if gate is None else 3, len(counters))
+
+
+def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, dout: jax.Array,
+                               lse: jax.Array, lse_tail: jax.Array, delta: jax.Array, *, scale: float,
+                               layout: str = "bshd", mask: str = "full", window_size: int = 0,
+                               softcap: float | None = None, spans: Spans | None = None,
+                               bias: Bias | None = None, fill: float | None = None,
+                               dropout: Dropping | None = None, value_dim: int | None = None,
+                               heads: int = 1, dq_only: bool = False, accurate: bool = False,
+                               rotary: Rotary | None = None, deterministic: bool = False,
+                               uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.attention`'s backward of `attention_surface`'s call (without sinks or a carried state, whose
+    gradients `initial_gradients` states) from its base-2 `lse` and that's `lse_tail`, its output's
+    cotangent `dout` and its `D` (`delta`, `attention_surface_delta`'s): `(dq, dk, dv, *dbias)`, each fp32,
+    `dk` holding the values' gradient where V is K's leading columns (no `dv`), `dq` alone with `dq_only`, a
+    gradient of each of `bias`'s terms after them, laid out as its term; a prologued call's `q` and `k` its
+    prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
+    call's `dout` the delta's `dO_eff`. A `deterministic` call sums the queries' gradient in a fixed order
+    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32)."""
+    terms = () if bias is None else bias.terms
+    turned = rotary is not None and rotary.query_angles is not None
+    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=turned)
+    ops = [q, k, *(() if v is None else (v,)), dout, lse, lse_tail, delta,
+           jnp.zeros(q.shape, jnp.float32), *counters, *_taken(spans, bias, dropout),
+           *(() if rotary is None else rotary.operands()),
+           *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
+    lead = 1 if dq_only else 2 if v is None else 3
+    return _stripped(_emit(
+        "rime.attention", _surface_decomp, *ops, direction="backward", grads="dq" if dq_only else None,
+        bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
+        **({} if rotary is None else rotary.attributes()),
+        **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
+                              softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
+                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl)),
+        lead, len(counters))
+
+
+def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tail: jax.Array, *,
+                      sinks: jax.Array | None = None,
+                      carried: Carried | None = None) -> tuple[jax.Array, ...]:
+    """The gradients of a forward's sinks or carried state, which its backward leaves out, from its output's
+    cotangent `dout` (bshd `[B, Sq, Hq, Dv]`), `delta` (the backward's `D`, `[B, Hq, Sq]`) and its base-2
+    `lse` and that's `lse_tail` (`[B, Hq, Sq]`), per row: a sink's `-D 2^((sink log2(e) - lse) - tail)`
+    (summed over batch rows and queries for a head's sink); a carried state's, its weight `w0 = 2^((m0
+    log2(e) - lse) - tail)`, `dacc0 = dO w0`, `dl0 = -D w0` and `dm0 = w0 (dO . acc0 - D l0)`."""
+    delta, lse, tail = delta.astype(jnp.float32), lse.astype(jnp.float32), lse_tail.astype(jnp.float32)
+    if sinks is not None:
+        sink = (sinks.astype(jnp.float32)[None, :, None] if sinks.ndim == 1
+                else jnp.moveaxis(sinks.astype(jnp.float32), 2, 1))
+        dsink = -delta * jnp.exp2((sink * jnp.float32(LOG2E) - lse) - tail)
+        return (jnp.sum(dsink, axis=(0, 2)),) if sinks.ndim == 1 else (jnp.moveaxis(dsink, 1, 2),)
+    assert carried is not None
+    weight = jnp.exp2((carried.m.astype(jnp.float32) * jnp.float32(LOG2E) - lse) - tail)  # [B, Hq, Sq]
+    cotangent = jnp.moveaxis(dout.astype(jnp.float32), 1, 2)  # [B, Hq, Sq, Dv]
+    dl0 = -delta * weight
+    if carried.acc is None:
+        return weight * (-delta * carried.total.astype(jnp.float32)), dl0
+    acc0 = jnp.moveaxis(carried.acc.astype(jnp.float32), 1, 2)
+    dm0 = weight * (jnp.sum(cotangent * acc0, axis=-1) - delta * carried.total.astype(jnp.float32))
+    return dm0, dl0, jnp.moveaxis(cotangent * weight[..., None], 1, 2)
+
+
+_CODES = {jnp.dtype(jnp.int8): "s8", jnp.dtype(jnp.float8_e4m3fn): "e4m3"}
+"""A quantized cache's codes' `codes` attribute, by their dtype."""
+
+_BYTES = (jnp.dtype(jnp.int8), jnp.dtype(jnp.float8_e8m0fnu))
+"""The element types the XLA wire of the fork's Rime calls carries as their bytes, uint8 (its types stop at u8
+until the fork's next post): an int8 code's and an E8M0 scale's, their `codes` and `kv_scales` attributes
+stating them."""
+
+
+def _wired(value: jax.Array) -> jax.Array:
+    """`value` as the wire carries it: its bytes where its element type is one the wire lacks (`_BYTES`)."""
+    return jax.lax.bitcast_convert_type(value, jnp.uint8) if value.dtype in _BYTES else value
+
+
+class DecodeCache(NamedTuple):
+    """A decode call's cache as `rime.attention_decode_*` reads it, where it lies: the keys `[B, S, KV, D]`,
+    a cache's rows `[R, S, KV, D]` each batch row reads by `sources` (int32 `[B]`), or a pool's pages,
+    head-major `[KV, P, page, D]` (else `[P, page, KV, D]`), each batch row's by `table` (int32
+    `[B, pages]`); the values likewise, or none where they are the keys' leading `value_dim` columns; codes
+    (s8, f8e4m3fn, or MXFP8's e4m3 under block-32 E8M0 scales) dequantized in the walk by `scales`, the
+    keys' and the values' (the keys' alone where the values are theirs): a key's `[R or B, KV, S]` (a
+    pool's `[KV, P, page]`), or a pool's block-32 `[KV, P, page, D / 32]`."""
+
+    keys: jax.Array
+    values: jax.Array | None = None
+    sources: jax.Array | None = None
+    table: jax.Array | None = None
+    head_major: bool = True
+    scales: tuple[jax.Array, ...] | None = None
+    value_dim: int | None = None
+
+    @property
+    def page_size(self) -> int:
+        return 0 if self.table is None else self.keys.shape[2 if self.head_major else 1]
+
+    @property
+    def length(self) -> int:
+        """The keys a batch row's walk can reach: its cache's, its pages' whole."""
+        return self.keys.shape[1] if self.table is None else self.table.shape[1] * self.page_size
+
+    @property
+    def kv_heads(self) -> int:
+        return self.keys.shape[0] if self.table is not None and self.head_major else self.keys.shape[-2]
+
+    @property
+    def width(self) -> int:
+        """The values' width: `value_dim` where they are the keys' columns (all of them where it states
+        none)."""
+        if self.values is not None:
+            return self.values.shape[-1]
+        return self.keys.shape[-1] if self.value_dim is None else self.value_dim
+
+    @property
+    def codes(self) -> str | None:
+        """`codes`: a quantized cache's codes, int8 ('s8') or e4m3 ('e4m3'), None where it holds values."""
+        return _CODES.get(jnp.dtype(self.keys.dtype))
+
+    @property
+    def scale_form(self) -> str | None:
+        """`kv_scales`: a key's scale ('token') or a block of 32 columns' ('block32')."""
+        return None if self.scales is None else ("block32" if self.scales[0].ndim == 4 else "token")
+
+    def operands(self) -> tuple[jax.Array, ...]:
+        """Its keys and values, which `rime.attention_decode_*` takes after the query (`reads` after the
+        spans and lengths)."""
+        return (self.keys, *(() if self.values is None else (self.values,)))
+
+    def reads(self) -> tuple[jax.Array, ...]:
+        """The table or the sources where given."""
+        return _present((self.table, self.sources))
+
+    def rows(self, pool: jax.Array, scale: jax.Array | None) -> jax.Array:
+        """`pool`'s keys each batch row reads, `[B, S, KV, D]` fp32, dequantized by `scale` where given as
+        their format decodes them (`kv_formats.dequantize`: a token's scale, or MXFP8's block of 32)."""
+        from dew.nn.kv_formats import dequantize
+
+        if self.table is not None:
+            held = (jnp.moveaxis(pool[:, self.table], 0, 3) if self.head_major else pool[self.table])
+            laid = held.reshape(self.table.shape[0], -1, *held.shape[3:])
+        else:
+            laid = pool if self.sources is None else pool[self.sources]
+        if scale is None:
+            return laid.astype(jnp.float32)
+        if self.table is not None:
+            per = jnp.moveaxis(scale[:, self.table], 0, 3)  # [B, pages, page, KV(, D / 32)]
+            per = per.reshape(self.table.shape[0], -1, *per.shape[3:])
+        else:
+            per = jnp.swapaxes(scale if self.sources is None else scale[self.sources], 1, 2)  # [B, S, KV]
+        return dequantize(laid, per, jnp.dtype(jnp.float32))
+
+
+def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None, sinks: jax.Array | None,
+                       carried: Carried | None, softcap: float | None, accurate: bool,
+                       uses_pdl: bool) -> dict:
+    """The attributes `rime.attention_decode_direct` and `_split_kv` state alike (none where unset)."""
+    sc_on, sc_val = _softcap_pair(softcap)
+    return {
+        "scale": float(scale), "mask": "full", "page_size": cache.page_size,
+        "kv_head_major_pages": True if cache.table is not None and cache.head_major else None,
+        "sources": True if cache.sources is not None else None,
+        "spans": True if spans is not None else None,
+        "runs": None if spans is None or spans.runs == 1 else spans.runs,
+        "ids": True if spans is not None and spans.query_ids is not None else None,
+        "bits": True if spans is not None and spans.bits is not None else None,
+        "sinks": None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
+        "initial": _initial(carried), "kv_scales": cache.scale_form, "codes": cache.codes,
+        "values": "key" if cache.value_dim is not None else None, "value_dim": cache.value_dim,
+        "softcap": sc_on, "softcap_val": sc_val, "accurate": accurate, "uses_pdl": uses_pdl}
+
+
+def _initial(carried: Carried | None) -> str | None:
+    """`initial`: a carried state's form, its values with it ('carried_values') or not."""
+    return None if carried is None else ("carried" if carried.acc is None else "carried_values")
+
+
+def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_head_major_pages: bool = False,
+                   sources: bool = False, spans: bool = False, ids: bool = False, bits: bool = False,
+                   sinks: str | None = None, initial: str | None = None, kv_scales: str | None = None,
+                   codes: str | None = None, values: str | None = None, value_dim: int | None = None,
+                   softcap: bool = False, softcap_val: float | None = None,
+                   requested_splits: int | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
+    """`rime.attention_decode_direct`'s and `_split_kv`'s arithmetic in XLA (`DecodeCache`): each query of
+    each batch row over its row's first `kv_lens` keys, within its `spans` where given, as
+    `rime.attention`'s walk takes them (`_surface_forward_f32`). Direct (`requested_splits` None) its output
+    in the query's dtype `[B, T, H, Dv]` and base-2 log-sum-exp `[B, H, T]` from its sinks and carried
+    state; split, its partials `[B * H, T, splits, Dv]` and their base-2 log-sum-exps (the walk's whole the
+    first split's), the sinks and carried state the merge's."""
+    del unread
+    q, k = operands[:2]
+    in_key = values == "key"
+    v = None if in_key else operands[2]
+    at = 2 if in_key else 3
+    taken = None
+    if spans:
+        (start, end), at = operands[at:at + 2], at + 2
+        (query_ids, key_ids, words), at = _take_optional(operands, at, ids, ids, bits)
+        taken = Spans(start, end, query_ids, key_ids, words)
+    kv_lens, at = operands[at], at + 1
+    (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
+    (sink,), at = _take_optional(operands, at, sinks is not None)
+    carried = None
+    if initial is not None:
+        acc = operands[at + 2] if initial == "carried_values" else None
+        carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
+    (k_scale, v_scale), at = _take_optional(operands, at, kv_scales is not None,
+                                            kv_scales is not None and not in_key)
+    # The wire's bytes read as the codes and scales they are (`_wired`).
+    if codes == "s8":
+        k = jax.lax.bitcast_convert_type(k, jnp.int8)
+        v = None if v is None else jax.lax.bitcast_convert_type(v, jnp.int8)
+    if kv_scales == "block32":
+        k_scale, v_scale = (None if each is None else jax.lax.bitcast_convert_type(each, jnp.float8_e8m0fnu)
+                            for each in (k_scale, v_scale))
+    cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
+    keys = cache.rows(k, k_scale)
+    vals = keys[..., :value_dim] if v is None else cache.rows(v, v_scale)
+    # The keys past a row's length are no key of it: every query's span ends there.
+    bound = kv_lens.astype(jnp.int32)[:, None]
+    if taken is None:
+        taken = Spans(jnp.zeros(q.shape[:2], jnp.int32), jnp.broadcast_to(bound, q.shape[:2]))
+    else:
+        taken = taken._replace(end=jnp.minimum(taken.end, bound if taken.end.ndim == 2 else bound[..., None]))
+    walk = _walk(q, keys, vals, (), scale=scale, mask="full", window_size=0,
+                 softcap=softcap_val if softcap else None, spans=taken, bias=None, fill=None, dropout=None)
+    split = requested_splits is not None
+    out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
+                                       carried=None if split else carried)
+    if not split:
+        return out.astype(q.dtype), lse
+    batch, queries, heads, width = out.shape
+    splits = max(1, requested_splits)
+    partials = jnp.zeros((batch * heads, queries, splits, width), jnp.float32)
+    partials = partials.at[:, :, 0].set(jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width))
+    sums = jnp.full((batch * heads, queries, splits), -jnp.inf, jnp.float32)
+    return partials, sums.at[:, :, 0].set(lse.reshape(batch * heads, queries))
+
+
+def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
+                     sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
+    """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
+    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales; each
+    as the wire carries it (`_wired`)."""
+    return [q, *map(_wired, cache.operands()), *_taken(spans), kv_lens, *cache.reads(),
+            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
+            *map(_wired, cache.scales or ())]
+
+
+def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
+                            spans: Spans | None = None, sinks: jax.Array | None = None,
+                            carried: Carried | None = None, softcap: float | None = None,
+                            accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+    """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
+    `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
+    (`[H]` or `[B, T, H]`, each one more key) and a `carried` state (`[B, H, T]` natural statistics,
+    `[B, T, H, Dv]` values): its output in `q`'s dtype and its base-2 log-sum-exp `[B, H, T]`."""
+    return _emit("rime.attention_decode_direct", _decode_decomp,
+                 *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
+                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
+                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+
+
+def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
+                              splits: int, spans: Spans | None = None, softcap: float | None = None,
+                              accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+    """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
+    sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
+    their base-2 log-sum-exps `[B * H, T, splits]`."""
+    return _emit("rime.attention_decode_split_kv", _decode_decomp,
+                 *_decode_operands(q, kv_lens, cache, spans, None, None), requested_splits=splits,
+                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
+                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+
+
+def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,
+                                   sinks: str | None = None, initial: str | None = None,
+                                   accurate: bool = False, uses_pdl: bool = False,
+                                   _out_dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
+    """The partials `[B * H, T, splits, Dv]` merged as finished states (`means.merged_state`, the convex
+    mean), each anchored at its base-2 log-sum-exp at a total of one, beside the sinks (a natural logit of no
+    value) and a carried state (its natural maximum, its total and its values' over it) as more, their
+    anchors taken to base 2: `[B * H, T, Dv]` in `_out_dtype` and the merged base-2 log-sum-exp `[B * H,
+    T]`. Base-2 anchors are a fold's (`windows.Units`), each weighed by `exp2` of its gap, `ln 2 log2(e)`
+    one in f32."""
+    from dew.algebra import means, windows
+
+    del accurate, uses_pdl
+    rows, queries, _, width = partial_o.shape
+    anchors = [partial_lse.astype(jnp.float32)]
+    outs, totals = [partial_o.astype(jnp.float32)], [jnp.ones_like(anchors[0])]
+    (sink,), at = _take_optional(rest, 0, sinks is not None)
+    if sink is not None:
+        laid = (jnp.broadcast_to(sink[None, :, None], (rows // sink.shape[0], sink.shape[0], queries))
+                if sink.ndim == 1 else jnp.moveaxis(sink, 2, 1))
+        anchors.append(laid.reshape(rows, queries, 1).astype(jnp.float32) * jnp.float32(LOG2E))
+        outs.append(jnp.zeros((rows, queries, 1, width), jnp.float32))
+        totals.append(jnp.ones((rows, queries, 1), jnp.float32))
+    if initial is not None:
+        m, total = (each.reshape(rows, queries, 1).astype(jnp.float32) for each in rest[at:at + 2])
+        acc = (jnp.zeros((rows, queries, 1, width), jnp.float32) if initial == "carried"
+               else jnp.swapaxes(rest[at + 2], 1, 2).reshape(rows, queries, 1, width).astype(jnp.float32))
+        anchors.append(m * jnp.float32(LOG2E))
+        outs.append(means.finished(acc, total))
+        totals.append(total)
+    merged, total, anchor = means.merged_state(
+        jnp.concatenate(outs, axis=2), jnp.concatenate(totals, axis=-1), jnp.concatenate(anchors, axis=-1),
+        windows.Units(math.log(2.0), compensated=False), axis=2)
+    some = means.holding(total)
+    lse = jnp.where(some, anchor + jnp.log2(jnp.where(some, total, 1.0)), -jnp.inf)
+    return merged.astype(_out_dtype), lse
+
+
+@functools.cache
+def _merge_of(out_dtype: jnp.dtype) -> Callable[..., tuple[jax.Array, jax.Array]]:
+    """`_attention_decode_merge_decomp` of one output dtype: one function a dtype, so a plan
+    (`common._plan_of`) and a trace each key it once."""
+    return functools.partial(_attention_decode_merge_decomp, _out_dtype=out_dtype)
+
+
+def attention_decode_merge(partial_o: jax.Array, partial_lse: jax.Array, *, out_dtype: jnp.dtype,
+                           sinks: jax.Array | None = None, carried: Carried | None = None,
+                           accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+    """Emit `rime.attention_decode_merge` of `attention_decode_split_kv`'s partials, folding the call's
+    `sinks` (`[H]` or `[B, T, H]`) and `carried` state (`[B, H, T]` natural statistics, `[B, T, H, Dv]`
+    values) after them: `[B * H, T, Dv]` in `out_dtype` and the base-2 log-sum-exp `[B * H, T]`."""
+    # `out_dtype` is the bridge's from `results[0].dtype` (no attribute).
+    decomp = _merge_of(jnp.dtype(out_dtype))
+    return _emit("rime.attention_decode_merge", decomp, partial_o, partial_lse,
+                 *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
+                 sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
+                 initial=_initial(carried), accurate=accurate, uses_pdl=uses_pdl)

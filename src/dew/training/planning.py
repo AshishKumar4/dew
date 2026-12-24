@@ -2317,9 +2317,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # place its fit. A walk keeps what a measured miss of the same place reads room for (`kept_walk`).
         # With the copy its block's gathered read is priced at (None where the place may not read it so),
         # which the quote held or not.
+        # The splits below its own this process priced it short at (`below`), which its walk asks none of.
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
                      "priced_at": priced_at, "short": short, "freed": frees, "copy": copy, "closest": closest,
-                     **missed}
+                     "short_at": [candidates[at_split] for at_split in below], **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"

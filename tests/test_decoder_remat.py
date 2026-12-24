@@ -375,7 +375,7 @@ def test_a_rung_keeping_its_attentions_context_replays_none_of_its_attention(run
     )
     ids = batch()["text"]
 
-    @attending("template")
+    @attending("rime")
     def products(remat) -> int:
         model = model_for("dense", remat=remat, dropout_rate=0.0)
         variables = nn.unbox(model.init(jax.random.key(0), ids))
@@ -467,81 +467,6 @@ def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
                         truth_fn=placed(wide_step(plain)))
 
 
-def test_ungated_template_attention_coalesces_context_and_attention_kept():
-    """Ungated template attention under `minimal_with_context` saves its output once (`ATTENTION_KEPT`)
-    while preserving exact nonzero outputs and gradients; gated attention preserves its distinct post-gate
-    `CONTEXT` save."""
-    from jax.extend.core import jaxpr_as_fun
-    from model_support import attending
-
-    from dew.nn.programs import equations
-
-    ids = batch()["text"]
-
-    def _mean_sq(model, v_in, x, params):
-        y = model.apply({**v_in, "params": params}, x, train=True)
-        return jnp.mean(y ** 2), y
-
-    @attending("template")
-    def run(remat, *, output_gate: bool):
-        model = model_for("dense", remat=remat, dropout_rate=0.0, output_gate=output_gate)
-        variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
-        loss = functools.partial(_mean_sq, model, variables, ids)
-        traced, made = jax.make_jaxpr(jax.grad(loss, has_aux=True), return_shape=True)(variables["params"])
-        ctx_count = sum(
-            eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
-            for eqn in equations(traced.jaxpr)
-        )
-        grads, _ = jax.tree.unflatten(jax.tree.structure(made), jax.jit(jaxpr_as_fun(traced))(
-            *jax.tree.leaves(variables["params"])))
-        return ctx_count, grads
-
-    from dew.nn.backbones.decoder_block import RematPolicy
-
-    ctx_ungated, g_remat = run("minimal_with_context", output_gate=False)
-    ctx_gated, _ = run("minimal_with_context", output_gate=True)
-    ctx_mismatched, _ = run(
-        RematPolicy(save=(Residual.ATTENTION_KEPT,), offload=(Residual.CONTEXT,)), output_gate=False)
-    assert ctx_ungated == 0 and ctx_gated > 0 and ctx_mismatched > 0
-    _check_grouped_query_context_tag()
-    v_leaves = [v for p, v in jax.tree_util.tree_leaves_with_path(g_remat)
-                if "layers_" in "/".join(str(k) for k in p) and "v_proj" in "/".join(str(k) for k in p)]
-    assert len(v_leaves) == 4 and all(bool(jnp.any(v != 0)) for v in v_leaves)
-
-    for output_gate in (False, True):
-        wide_kw = {"emb_features": 32, "num_heads": 4, "num_kv_heads": 2, "mlp_features": 64}
-        m_remat = model_for("dense", remat="minimal_with_context", dropout_rate=0.0,
-                            output_gate=output_gate).clone(**wide_kw)
-        m_ref = model_for("dense", remat=None, dropout_rate=0.0,
-                          output_gate=output_gate).clone(**wide_kw)
-        m_f64 = m_ref.clone(dtype=jnp.float64)
-
-        initialized = jax.jit(m_remat.init)
-
-        def _draw(seed, _initialized=initialized):
-            x = jnp.asarray(np.random.default_rng(seed + 100).integers(1, 32, (8, 16)), jnp.int32)
-            return nn.unbox(_initialized(jax.random.key(seed + 100), x)), x
-
-        def _eval(model, route_name: str, wide: bool = False):
-            @attending(route_name)
-            def _fn(v, x):
-                v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
-                (val, out), grads = jax.value_and_grad(
-                    functools.partial(_mean_sq, model, v_in, x), has_aux=True)(v_in["params"])
-                return (val, out, *jax.tree.leaves(grads))
-
-            return jax.jit(_fn)
-
-        assert_as_exact(
-            _eval(m_remat, "template"),
-            dew_path(_eval(m_ref, "reference")),
-            _draw,
-            f"coalesced attention context gate={output_gate}",
-            seeds=16,
-            truth_fn=_eval(m_f64, "reference", wide=True),
-        )
-
-
 def test_a_quantized_models_template_attention_names_its_context_which_its_forward_keeps_none_of():
     """An int8 Qwix model's ungated template attention (`attention_quantized.attend`, under its rule's dynamic
     absmax activations), whose forward names no `ATTENTION_KEPT`, names its output `CONTEXT` under a rung
@@ -558,7 +483,7 @@ def test_a_quantized_models_template_attention_names_its_context_which_its_forwa
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     model = quantize_with(base, qwix.QtProvider([rule]), methods=entry_methods(base))
 
-    @attending("template")
+    @attending("rime")
     def named() -> int:
         variables = nn.unbox(model.init(jax.random.key(0), ids))
 
@@ -572,68 +497,3 @@ def test_a_quantized_models_template_attention_names_its_context_which_its_forwa
     assert named() > 0
 
 
-def _check_grouped_query_context_tag() -> None:
-    """Row 19268: single-query noncausal grouped-query `attention_kernel(..., context_named=True)` preserves
-    the `Residual.CONTEXT` checkpoint tag on the final regrouped output (with and without an `output_hook`)
-    so a `CONTEXT`-only `RematPolicy` saves or offloads it."""
-    from jax.core import ShapedArray
-
-    from dew.nn.attention import attention_kernel
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.kernels.templates import attention as attn_template
-    from dew.nn.kernels.templates.hooks import Hook, Side
-    from dew.nn.programs import equations
-
-    key = jax.random.key(19268)
-    k1, k2, k3 = jax.random.split(key, 3)
-    q = jax.random.normal(k1, (2, 1, 4, 16), jnp.float32) * 0.2
-    k = jax.random.normal(k2, (2, 8, 2, 16), jnp.float32) * 0.2
-    v = jax.random.normal(k3, (2, 8, 2, 16), jnp.float32) * 0.2
-    kv_lens = jnp.asarray([5, 7], jnp.int32)
-    gate_val = jnp.full((2, 1, 4, 16), 0.75, jnp.float32)
-    hook = Hook(lambda y, g: y * g, (Side(gate_val, attn_template.Kind.OUTPUT),))
-    save_policy = RematPolicy(save=(Residual.CONTEXT,)).checkpoint_policy()
-    offload_policy = RematPolicy(offload=(Residual.CONTEXT,)).checkpoint_policy()
-
-    for out_hook in (None, hook):
-        def body(qi, ki, vi, h=out_hook):
-            return attention_kernel(
-                qi, ki, vi, causal=False, key_value_seq_lengths=kv_lens,
-                output_hook=h, context_named=True,
-            )
-
-        def block(qi, ki, vi, fn=body):
-            return jnp.tanh(fn(qi, ki, vi))
-
-        traced = jax.make_jaxpr(body)(q, k, v)
-        ctx_eqns = [
-            eqn for eqn in equations(traced.jaxpr)
-            if eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
-        ]
-        assert len(ctx_eqns) == 1, (out_hook, ctx_eqns)
-        aval = ctx_eqns[0].outvars[0].aval
-        assert isinstance(aval, ShapedArray) and tuple(aval.shape) == (2, 1, 4, 16), ctx_eqns[0]
-        # Verify the tagged regrouped context is actually saved/offloaded by CONTEXT-only policies.
-        for label, pol in (("save", save_policy), ("offload", offload_policy)):
-            rematted = jax.checkpoint(block, policy=pol)
-            vjp_jaxpr = jax.make_jaxpr(lambda qi, ki, vi, fn=rematted: jax.vjp(fn, qi, ki, vi)[1](
-                jnp.ones((2, 1, 4, 16), jnp.float32)))(q, k, v)
-            remat_eqns = [e for e in equations(vjp_jaxpr.jaxpr) if e.primitive.name == "remat2"]
-            assert remat_eqns, (label, out_hook)
-            g_remat = jax.grad(lambda qi, ki, vi, fn=rematted: jnp.sum(fn(qi, ki, vi) ** 2))(q, k, v)
-            g_plain = jax.grad(lambda qi, ki, vi, fn=block: jnp.sum(fn(qi, ki, vi) ** 2))(q, k, v)
-            np.testing.assert_array_equal(np.asarray(g_remat), np.asarray(g_plain))
-        # Confirm offload policy emits a host-space `device_put` for the tagged context residual.
-        off_fn = jax.checkpoint(block, policy=offload_policy)
-        off_jaxpr = jax.make_jaxpr(
-            jax.grad(lambda qi, ki, vi, fn=off_fn: jnp.sum(fn(qi, ki, vi) ** 2)))(q, k, v)
-        assert any(
-            e.primitive.name == "device_put"
-            and any(
-                (isinstance(d, jax.sharding.Sharding) and d.memory_kind == "pinned_host")
-                or d == jax.memory.Space.Host
-                or "pinned_host" in str(d)
-                for d in e.params.get("devices", ())
-            )
-            for e in equations(off_jaxpr.jaxpr)
-        ), (out_hook, list(equations(off_jaxpr.jaxpr)))

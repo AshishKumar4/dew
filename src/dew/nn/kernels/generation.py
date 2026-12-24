@@ -140,7 +140,6 @@ class Choice(enum.StrEnum):
     object, never by its name."""
 
     ATTENTION = 'attention'
-    ATTENTION_MAINLOOP = 'attention_mainloop'
     BLOCKWISE_FP8 = 'blockwise_fp8'
     DECODE = 'decode'
     DELTA_DECODE = 'delta_decode'
@@ -171,9 +170,6 @@ class Choice(enum.StrEnum):
     (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
     one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
     call the form cannot take; "general" on its general path."""
-    MERGE = 'merge'
-    """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
-    "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
     MX_QUANTIZE = 'mx_quantize'
     MXFP8 = 'mxfp8'
     NARROW_COPIES = 'narrow_copies'
@@ -215,7 +211,6 @@ off (`routed`'s scheduled sums)."""
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
-                                               Choice.MERGE: frozenset({'mosaic', 'triton'}),
                                                Choice.MEMORY_FORM: frozenset({'derived', 'form', 'general'})}
 """The kernels of each choice a site decides without a selector (`chosen_kernel`), which `chosen` names
 among: a selector's are its op's own, which its selection refuses a name outside of (`selection.select`);
@@ -295,7 +290,7 @@ def run_precision(policy: Numerics) -> Iterator[None]:
     """Within the block, programs trace under a run's numerics' products and forms
     (`dew.nn.numerics.Numerics`): every product that states no precision at `policy.matmul`
     (`jax.default_matmul_precision` through `configured_precision`; "default" leaves JAX's configuration
-    as it stands), and each op's accurate form where its forms are "accurate", the attention template's
+    as it stands), and each op's accurate form where its forms are "accurate", Rime's attention
     among them, which reads them here (`numerics`, the one seam of a run's forms). The dtypes are the
     model's and the optimizer's own fields, which the run sets from the numerics: a bf16 operand has
     lost its bits before any product reads it, whatever its precision. A low-precision recipe the projections
@@ -1496,7 +1491,7 @@ def lowering_capability() -> tuple[int, int] | None:
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
     GPU, or interpreted, and on Rime's PJRT plugin (`RIME_PLATFORMS`), which runs none of XLA's kernel
     languages (Triton, Mosaic GPU, cuDNN): Rime's kernels' is `rime_capability`."""
-    found = _lowering_generation()
+    found = lowering_generation()
     return None if found is None else capability(found)
 
 
@@ -1517,13 +1512,14 @@ def rime_capability() -> tuple[int, int] | None:
 def lowering_architecture() -> Architecture | None:
     """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
     lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
-    found = _lowering_generation()
+    found = lowering_generation()
     return None if found is None else architecture(found)
 
 
-def _lowering_generation() -> str | None:
-    """The assumed or placed GPU target, before any conversion to a CUDA capability.
-    A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
+def lowering_generation() -> str | None:
+    """The generation of the GPU a call's kernels lower for: the assumed one's, or the placed device's
+    (`placed_device`, concrete or a compile-only mesh's), before any conversion to a CUDA capability
+    (`lowering_capability`). A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
     if (found := assumption()) is not None:
         return None if found.interpreted or found.rime else found.generation
     device = placed_device()
@@ -1561,7 +1557,7 @@ def triton_runs() -> bool:
     Its CUDA compiler requires sm80. A schedule using CUDA instructions or CUDA resource
     assumptions checks `cuda_at_least` instead; a ROCm lowering needs its own PJRT to execute.
     """
-    name = _lowering_generation()
+    name = lowering_generation()
     if name == 'rocm':
         from jax.experimental.pallas import triton
 

@@ -1274,13 +1274,13 @@ def test_a_launchs_body_runs_its_program_in_the_order_holding_the_fewest_values_
     open in the order holding the fewest bytes live (`programs.least_held`), its values its own: the
     sigmoid's `s (1 - s)` its linearization's span made beside the sigmoid in the forward is made where the
     up's cotangent reads it, fewer fp32 tiles of a tcgen05 chunk live at once
-    (`attention_mosaic_registers.peak_hook_tiles`, the census a launch's register model reads), five where
+    (`gemm.hooks.peak_hook_tiles`, the census a launch's register model reads), five where
     seven were."""
     from algebra_support import swiglu_pulled
     from jax.core import eval_jaxpr
 
     from dew.nn.kernels import launches
-    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
+    from dew.nn.kernels.templates.gemm.hooks import peak_hook_tiles
 
     rows, columns, bf16 = 128, 64, jnp.dtype(jnp.bfloat16)
     pulled = swiglu_pulled(bf16)

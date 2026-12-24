@@ -475,10 +475,8 @@ import json
 import jax
 import optax
 
-from dew._code import op_provenance, provenance, provenance_code, whole_digest
+from dew._code import whole_digest
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels.templates.attention import Capped
-from dew.nn.kernels.templates.attention_triton import TritonForward
 from dew.objectives.lm import LMObjective
 from dew.objectives.residuals import Residuals
 from dew.objectives.supervised import Supervised
@@ -518,7 +516,6 @@ def factory(learning_rate) -> optax.GradientTransformation:
 elsewhere = OptimConfig(optimizer=Optax(path="__main__:factory"), lr=1e-3)
 pathed = dataclasses.replace(configured, optimizer_source=elsewhere)
 whole = [whole_digest()]
-launch = op_provenance(TritonForward(score_mod=Capped(30.0)), {})
 
 
 def keyed(settings, modules, step=None):
@@ -537,9 +534,7 @@ print(json.dumps({"lm": _code(configured, lm.program_key(), None),
                                          through_module_by_default)],
                   "opaque": [keyed(handed, lm.program_key()), keyed(pathed, lm.program_key()),
                              keyed(dataclasses.replace(configured, objective=Fitted()), ()),
-                             keyed(dataclasses.replace(configured, objective=criterion), ())],
-                  "launch": provenance_code("dew.nn.kernels.templates.report", launch) == whole,
-                  "capped": provenance_code("dew.nn.kernels.templates.report", provenance([Capped(30.0)]))}))
+                             keyed(dataclasses.replace(configured, objective=criterion), ())]}))
 """
 
 
@@ -591,10 +586,7 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
     Optax's and the user's own, their release and their identity's); a factory an import path names outside
     Optax that is the user's, and a user's objective class with no source to state, keep no record
     (Unestablished), never keyed on every file (train 1598: 1,823 rows ran again for one kernel's edit;
-    at 794 files, 22% of the suite's rows). A hook
-    of a class of Dew's (`Capped`), keyed by every file before, keys on its class's module: an edit there
-    moves its code, an unrelated file's leaves it; a launch holding it (a Triton forward's score hook,
-    `op_provenance`) holds it prepared, its runner a function, and keys on all of Dew's as before. A user's
+    at 794 files, 22% of the suite's rows). A user's
     step keys on what the modules it reads run, a global's or one its closure's cell or a default holds (rows
     15198, 15210): a helper of Dew's it calls through a module's alias, whose edit moves it; and it keeps no
     record where one calls a module of the user's, whose calls nothing ties, or a module of Dew's importing
@@ -615,16 +607,14 @@ def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_e
 
     (package / "_spare_rung.py").write_text("")
     before = codes()
-    assert before["opaque"] == ["scoped", "unestablished", "unestablished", "scoped"] and before["launch"]
+    assert before["opaque"] == ["scoped", "unestablished", "unestablished", "scoped"]
     assert before["steps"] == ["unestablished"] * 4
     # A file no step imports and a helper only the user's steps call: the helped steps' codes move alone.
     helped = codes(package / "_spare_rung.py", package / "_rung_helper.py")
     assert {name for name in before if helped[name] != before[name]} == {"helped", "held"}, helped
     assert all(after != earlier for after, earlier in zip(helped["held"], before["held"], strict=True))
-    hooked = codes(package / "nn" / "kernels" / "templates" / "attention.py")
-    assert hooked["capped"] != before["capped"]
     model = codes(package / "nn" / "backbones" / "causal_transformer.py")
-    assert model["lm"] != hooked["lm"]
+    assert model["lm"] != before["lm"]
 
 
 def test_a_quantized_models_code_is_the_class_it_wraps_and_its_spec():

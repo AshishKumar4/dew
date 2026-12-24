@@ -26,49 +26,6 @@ DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
 DEFAULT_NORM_BWD_GROUPS: int = 128
 
-COMPOSITE_NAMES: frozenset[str] = frozenset({
-    "rime.row_norm_fwd",
-    "rime.row_norm_bwd",
-    "rime.swiglu",
-    "rime.mhc_collapsed_norm",
-    "rime.mhc_stream_mix",
-    "rime.sinkhorn",
-    "rime.mixed_sources",
-    "rime.block_quantize",
-    "rime.router",
-    "rime.gather_row",
-    "rime.top_k_mask",
-    "rime.chunked_prefix_scan",
-    "rime.row_chain",
-    "rime.reduction",
-    "rime.gemm",
-    "rime.grouped_gmm",
-    "rime.grouped_tgmm",
-    "rime.splitk_gemv",
-    "rime.syrk",
-    "rime.linear_ce",
-    "rime.linear_ce_merge",
-    "rime.attention",
-    "rime.attention_decode_direct",
-    "rime.attention_decode_split_kv",
-    "rime.attention_decode_merge",
-    "rime.qsa_attention_fwd",
-    "rime.qsa_attention_bwd",
-    "rime.recurrence",
-    "rime.recurrence_step",
-    "rime.recurrence_step_pool",
-    "rime.recurrence_step_staged",
-    "rime.recurrence_bwd",
-    "rime.recurrence_chunk_bwd_dq_dh",
-    "rime.recurrence_chunk_bwd_wy_key",
-    "rime.depthwise_conv1d_fwd",
-    "rime.depthwise_conv1d_bwd",
-    "rime.diagonal_scan",
-    "rime.diagonal_scan_bwd",
-})
-"""The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
-
-
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
 

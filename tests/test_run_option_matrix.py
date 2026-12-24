@@ -242,7 +242,7 @@ def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
                    "XLA_FLAGS": measuring}
     record, settings = train_record("lm", tmp_path, "tuned", **{
         "trainer.steps": 1, "diagnostics.tune_kernels": "True", "trainer.mesh": {},
-        "trainer.compilation_cache_dir": str(compiled), "diagnostics.kernels": {"attention": "template"},
+        "trainer.compilation_cache_dir": str(compiled), "diagnostics.kernels": {"attention": "rime"},
         "model.head_dim": 16})
     dew_train(tmp_path, environment, str(set_record(record, settings) / "run.json"))
     assert json.loads(picks.read_text())["data"]

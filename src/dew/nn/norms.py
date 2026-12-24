@@ -597,7 +597,7 @@ class RMSNorm(nn.Module):
         """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its `weight` (`weight`'s) given apart,
         where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
         output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's, and a weight a
-        kernel holds as stored (no wider than the fp32 it keeps a side at, `templates.attention.kept_dtype`:
+        kernel holds as stored (no wider than the fp32 it keeps a side at:
         a loaded float64 scale of 2^130 narrowed there is inf, row 15217), at the rows' logical `axes` its
         call places them by (`RowNorm.whole`); None elsewhere, where only its call computes it."""
         retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)

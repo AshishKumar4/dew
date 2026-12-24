@@ -49,8 +49,8 @@ WHOLE = np.asarray([[0, 0, 0, 1, 1, 1, 1, -1], [2, 2, 2, 2, 3, 3, 3, 3]], np.int
 def test_whole_blocks_route_as_the_non_causal_call_by_documents():
     """A block layer reading whole blocks (`AttentionMetadata.whole_blocks`) computes bitwise what a
     non-causal decoder computes over the documents, and its fp32 call routes as that decoder's does on an
-    H100 (its fp32 cell's kernel, `attention_kernels.DECLARED`, which takes a non-causal call by documents
-    and refuses block groups' spans; its bf16 cell holds no call of documents)."""
+    H100 (its fp32 cell's kernel, `attention_kernels.DECLARED`, which takes a non-causal call by
+    documents)."""
     kinds = {"full_attention": {"mixer": AttentionMixer(bidirectional_blocks=True)}}
     decoder = model(**kinds)
     ids = jax.random.randint(jax.random.key(0), (2, LENGTH), 0, VOCAB)
@@ -75,4 +75,3 @@ def test_whole_blocks_route_as_the_non_causal_call_by_documents():
         return [(route.choice, route.kernel) for route in found]
 
     assert routes(decoder, block_groups=blocks, whole_blocks=True) == routes(decoder.clone(causal=False))
-    assert routes(decoder, block_groups=blocks) != routes(decoder.clone(causal=False))

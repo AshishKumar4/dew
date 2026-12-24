@@ -26,20 +26,9 @@ from jax.sharding import Mesh
 from dew.nn.kernels import generation
 
 AXES: dict[str, dict[str, tuple[str, ...]]] = {
-    "attention": {
-        "generation": ("sm90", "sm80"),
-        "width": ("64", "128", "256"),
-        "heads": ("mha", "gqa-8-2", "gqa-8-4"),
-        "mask": ("causal", "full", "documents"),
-        "hook": ("plain", "key-bias", "tile-bias", "softcap"),
-        "launch": ("one", "two", "shared-keys"),
-        "dtype": ("bfloat16", "float16", "float32"),
-        "form": ("fast", "accurate"),
-    },
     "attention_kernels": {
         "generation": ("sm90", "sm80", "v5e"),
-        "kernel": ("flash", "triton", "cudnn", "template", "inference", "flash_inference", "cudnn_inference",
-                   "tpu"),
+        "kernel": ("flash", "triton", "cudnn", "rime", "flash_inference", "cudnn_inference", "tpu"),
         "width": ("64", "128", "256"),
         "heads": ("mha", "gqa-8-2"),
         "mask": ("causal", "full", "documents"),
@@ -56,7 +45,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "hook": ("plain", "sinks", "softcap"),
         "dtype": ("bfloat16", "float16", "float32"),
         "width": ("64", "128"),
-        "kernel": ("cudnn", "triton", "template", "tpu"),
+        "kernel": ("cudnn", "rime", "tpu"),
     },
     "gemm": {
         "generation": ("sm90", "sm80"),
@@ -198,14 +187,10 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "rows": ("whole", "padded"),
     },
 }
-"""Each family's axes and their values. Attention's: the GPU; the head width; 8 query heads over 8 key heads,
-2, or 4; a causal, a full or a causal call over three documents and padding; no hook, two key or two tile
-parameters of one shape added to the logits (two in-place gradients of one shape, row 3180's), or a softcap;
-the backward in one launch, two, or one whose consumers share a key block; the operands' dtype; the fast or
-the accurate form. Decode's (the choices `decode` and `paged_decode`): the GPU; a dense cache's step or a
-paged pool's; 16 query heads over 8 key heads, or 8 over 8; no hook, attention sinks, or a softcap; the
-operands' dtype; the head width. GEMM's: the GPU or TPU; the grouped matmul's kernel; a dense product or one
-over three groups (one of them empty); the matrix stored N-major (`[depth, width]`) or K-major
+"""Each family's axes and their values. Decode's (the choices `decode` and `paged_decode`): the GPU; a dense
+cache's step or a paged pool's; 16 query heads over 8 key heads, or 8 over 8; no hook, attention sinks, or a
+softcap; the operands' dtype; the head width. GEMM's: the GPU or TPU; the grouped matmul's kernel; a dense
+product or one over three groups (one of them empty); the matrix stored N-major (`[depth, width]`) or K-major
 (`transpose_rhs`, `[width, depth]`); no hook, a bias (a group's under a grouped call), a scale a row, or a
 paired gate and up product under SwiGLU; the operands' dtype. The fused GEMM's (the choices `gemm_epilogue`
 and `gemm_prologue`): the GPU; the stage a region fuses, its consumers into the epilogue, its producer (an RMS
@@ -250,12 +235,9 @@ The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' lin
 document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
 SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
-    "attention": (
-        (3522, ("sm90", "256", "gqa-8-4", "causal", "plain", "two", "float32", "fast")),
-    ),
     "decode": (
-        (5268, ("sm90", "dense", "mha-8", "plain", "float32", "64", "template")),
-        (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "template")),
+        (5268, ("sm90", "dense", "mha-8", "plain", "float32", "64", "rime")),
+        (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "rime")),
     ),
     "fused_gemm": (
         (5416, ("sm90", "both", "silu-residual", "bfloat16")),
@@ -290,7 +272,6 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
 whatever the covering takes besides (`covering`), so the row's own case proves it closed."""
 
 CELLS: dict[str, tuple[str, str]] = {
-    "attention": ("attention_matrix", "a_routes_training_step_is_on_par"),
     "attention_kernels": ("attention_kernels_matrix", "a_kernels_training_step_is_on_par"),
     "sparse_attention": ("sparse_attention_matrix", "a_sparse_attention_step_is_on_par"),
     "decode": ("decode_matrix", "a_decode_step_is_on_par"),
@@ -331,7 +312,6 @@ def seeded_cells(family: str) -> list:
 
 
 FLOWS: tuple[str, ...] = (
-    "tests/test_gpu_attention.py::test_the_attention_matrix_holds_on_this_gpu",
     "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
@@ -392,7 +372,7 @@ def supported(family: str, combination: tuple[tuple[str, str], ...]) -> bool:
 
 def served(family: str, combination: tuple[tuple[str, str], ...]) -> bool:
     """Whether `family`'s route serves `combination` as a run takes it (a declared cell's check): its cell
-    module's `served` where its launches' forms are certification's (`attention_matrix.served`), else the
+    module's `served` where its launches' forms are certification's, else the
     route's own analyses (`supported`)."""
     module = importlib.import_module(CELLS[family][0])
     return module.served(dict(combination)) if hasattr(module, "served") else supported(family, combination)

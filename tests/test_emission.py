@@ -844,36 +844,6 @@ def _read_twice(product, z):
     return (product + z) * product
 
 
-def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
-    """The attention forward's walk, for an H100 at 64 x 128 with two consumers and an A100 at 64 x 64,
-    issues 12 shuffles a thread a step as their SASS does: three row reductions, two rows a thread, two rounds
-    each, the scaled kernel's repeated max and sum merged as the lowering's CSE does (the rescue of a call
-    stating the accurate form in the folded one, `attention_mosaic.rescues`)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route
-
-    spans = template.spans(2048, 2048, 1)
-    for gen, tiles in (("sm90", attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")),
-                       ("sm80", attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync"))):
-        operand = jax.ShapeDtypeStruct((1, 2048, 8, 64), jnp.bfloat16)
-
-        def forward(q, k, v, tiles=tiles):
-            with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-                return attention_route.attend(q, k, v, spans, natural=False, accurate=True)
-
-        with generation.assumed(gen):
-            traced = jax.make_jaxpr(forward)(operand, operand, operand)
-            (scaled,) = [equation for equation in programs.equations(traced.jaxpr)
-                         if equation.primitive in programs.NATIVE_KERNELS
-                         and str(equation.params.get("name", "")).startswith("attention_forward_scaled")]
-            mesh = scaled.params.get("mesh")
-            forms = emission.forms_of(scaled.params["compiler_params"])
-            counted = (emission.emitted(emission._body(scaled), mesh.num_threads or 1, mesh.thread_name,
-                                        forms=forms) if mesh is not None
-                       else emission.emitted(emission._body(scaled), 1, None, forms=forms))
-        assert counted.roles[0].step(lambda work: work.shuffles) == 12 * 128, gen
-
-
 @pytest.mark.parametrize(("platform", "operations"), [("sm90", 0), ("cpu", 128), ("v5e", 256)])
 def test_a_platform_choice_counts_the_branch_its_target_runs(platform, operations):
     """`lax.platform_dependent` counts the branch the priced platform takes."""
@@ -1166,75 +1136,6 @@ def test_a_correctly_rounded_divisions_stated_price_is_its_software_forms_count(
         price(gpu, (row, row), {lax.exp_p: Work(exponentials=1)})
     with pytest.raises(ValueError):
         price(gpu, (spec((8,), np.int32), row), None)
-
-
-KEPT_COUNTS = """
-import json, sys
-import jax, jax.numpy as jnp
-from dew.nn import programs
-from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, tuning, verdict_store
-from dew.nn.kernels.templates import attention_mosaic, emission
-from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.numerics import Numerics
-
-counting, counted = emission._launched, []
-def launched(*arguments):
-    counted.append(arguments[0].params.get("name"))
-    return counting(*arguments)
-emission._launched = launched
-
-def forward(q, k, v, hook=None):
-    tiles = attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")
-    with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-        return scaled_dot_product_attention(q, k, v, implementation="template", output_hook=hook)
-
-operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
-with (verdict_store.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
-      generation.run_precision(Numerics(forms="accurate"))):
-    def variants(q, k, v):
-        return forward(q, k, v), forward(q, k, v, Hook(lambda tile: tile * 0.25))
-    traced = jax.make_jaxpr(variants)(operand, operand, operand)
-estimates = sorted((equation.params["name"], str(equation.params.get("cost_estimate")))
-                   for equation in programs.equations(traced.jaxpr)
-                   if equation.primitive in programs.NATIVE_KERNELS)
-kept = {"counted": list(counted), "estimates": estimates}
-
-import tempfile
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import triton as plgpu_triton
-from dew._rime.facts import Stated
-
-row = jax.ShapeDtypeStruct((128,), jnp.float32)
-def doubled(x_ref, o_ref):
-    o_ref[...] = x_ref[...] * 2.0
-def only(launch):
-    (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
-                if equation.primitive in programs.NATIVE_KERNELS]
-    return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
-with (tempfile.TemporaryDirectory() as apart, verdict_store.verdicts_kept_in(apart),
-      generation.assumed("sm90")):
-    warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
-                                 compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
-             for warps in (1, 8)]
-print(json.dumps({**kept, "warps": warps}))
-"""
-"""Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
-traced in the accurate forms (its walk and the scaled op rescuing it, `attention_mosaic.rescues`), the kernels
-it counted (`emission._launched`, by name) and the estimates its kernels carry; then one
-Pallas Triton body of one name at one warp and at eight, the warps each count issues over (`warps`)."""
-
-
-def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_path):
-    """An H100 attention forward's counts are kept in the tuning store by each kernel's identity
-    (`launch_names.kernel_identity`), so a next start reads them, counting none (row 15557); a Triton launch's
-    warps keep two counts of one name and body apart."""
-    from process_support import fresh
-
-    first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
-    assert len(set(first["counted"])) >= 2 and len(first["estimates"]) >= 2, first
-    assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
-    assert first["warps"] == second["warps"] == [1, 8], (first, second)
 
 
 def test_a_launch_stating_its_producers_streamed_steps_reads_and_issues_its_stream_that_often():

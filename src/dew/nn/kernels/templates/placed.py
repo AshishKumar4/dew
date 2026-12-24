@@ -569,8 +569,8 @@ warpgroup reads and the next, which the issuer issues a step ahead."""
 
 SCORES, COTANGENTS, DK, DV, DQ = "logits", "cotangents", "dk", "dv", "dq"
 PART = 16
-"""The columns of its turn a placed walk's consumer reads at once (`attention_mosaic_dq._placed_dq_step`'s
-keys, `Tcgen05Walked.step_part`'s queries)."""
+"""The columns of its turn a placed walk's consumer reads at once (`Tcgen05Walked.step_part`'s
+queries)."""
 """The scratch of tcgen05's walked placements (`Tcgen05Walked.product_scratch`): the scores' and their
 cotangents' two accumulators each (keys first `Sᵀ` and `dPᵀ`, queries first `S` and `dP`), a turn a step's
 parity, the lefts their kept products read written narrowed over each turn's first half, a fused walk's
@@ -652,16 +652,6 @@ def walked_swizzles(products: Sequence[mosaic.Product], dtype, walked: int, bloc
             for product in products if product.accumulate}
 
 
-def ahead_alone(products: Sequence[mosaic.Product]) -> tuple[str, ...]:
-    """The streams of a walk tcgen05 places (`walked_products`) that its products issued ahead alone read:
-    each step's slot given back by their commit, a step before the next step's are issued (`issued`), so one
-    slot holds the stream (keys first the logits' queries, queries first the values; at width 256 a second
-    slot of the keys-first walk's logits passes a B200's block)."""
-    read = {product.right for product in products if not product.ahead}
-    return tuple(dict.fromkeys(product.right for product in products
-                               if product.ahead and product.right not in read))
-
-
 class Tcgen05Walked(Tcgen05Placed):
     """tcgen05's walked placements: an attention backward launch's walk on tcgen05's 128-row products, its
     resident side a row each, issued by their own warp (`issuing`). Each step the issuer issues the next
@@ -686,8 +676,8 @@ class Tcgen05Walked(Tcgen05Placed):
         return TMEM
 
     def step_part(self, block_q: int) -> int:
-        """The queries a keys-first consumer reads of its turns at once (`attention_mosaic_dkv._placed_step`,
-        its tile gradient's stage, its register model): a pass of dK alone half a `PART` (at `PART` a
+        """The queries a keys-first consumer reads of its turns at once (its tile gradient's
+        stage, its register model): a pass of dK alone half a `PART` (at `PART` a
         width-256 pair's, 16 query heads over 4, 12288 tokens in two documents, held 8 to 60 bytes past its
         consumers' 168 registers, which its walk of both at the same tiles fits), a walk staging its lefts
         its turn whole, in its collective layout (`Tcgen05PairedKeys64`), else `PART`."""
@@ -975,12 +965,6 @@ class Tcgen05Walked(Tcgen05Placed):
         finished.committed(finished.turn(0), self.topology)
 
 
-def walked_launch(family: mosaic.Family) -> str:
-    """The backward launch a walked placement is written for: keys first the dK/dV launch's (`"dkv"`),
-    queries first the dQ launch's (`"dq"`); raises for any other family."""
-    return "dkv" if walked(family).holds_keys else "dq"
-
-
 def walked(family: mosaic.Family) -> "Tcgen05Walked":
     """`family` as a walk tcgen05 places (`Tcgen05Walked`), which a launch that places its products on a
     role is; raises for any other."""
@@ -998,7 +982,6 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     consumers = COMPUTE
     holds_keys = True
     kept_sums = (DK, DV)
-
 
 
 class Tcgen05PairedKeys(Tcgen05KeysFirst):
@@ -1281,11 +1264,6 @@ def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
     return turned
 
 
-def launch_walks(family: mosaic.Family, *, apart: bool) -> tuple[mosaic.Family, ...]:
-    """The walks a dK/dV launch of `family` runs: its passes by output, dK's then dV's (`by_output`), where
-    `apart` (`BackwardTiles.outputs`), else the one walk."""
-    return (by_output(family, keys=True), by_output(family, keys=False)) if apart else (family,)
-
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA
 M=128, each CTA's half 64, the least 2-CTA product (Mosaic GPU's `tcgen05.mma` takes M 64 or 128 a CTA)."""
@@ -1294,9 +1272,6 @@ PAIR_KEYS = "pair_keys"
 """A fused pair's dQᵀ left (`Tcgen05PairedKeys.dq_issued`): each CTA's half of the head's columns of both
 key blocks of the pair, resident across the walk."""
 
-EXCHANGED = "exchanged"
-"""A fused pair's dQᵀ right (`Tcgen05PairedKeys.dq_issued`): the step's score cotangents of both key blocks,
-each CTA's half of the step's queries, exchanged between the pair (`handoffs.PeerBuffers`)."""
 
 QUERIES = Tcgen05QueriesFirst()
 """tcgen05's queries first: the attention backward's dQ walk on 128-row products a warp issues (row 4839)."""
