@@ -113,6 +113,7 @@ class AttentionCase:
     heads: int
     kv_heads: int
     head_dim: int
+    value_dim: int
     dtype: np.dtype
     key_dtype: np.dtype
     causal: bool
@@ -508,13 +509,14 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
 
 def _rime_planned(case: AttentionCase) -> bool:
     """Whether Rime's plan admits `case`'s forward and backward on the GPU it targets
-    (`codegen_plan_attention_launch`'s `prefill_fwd` and `prefill_bwd`): its heads, width, dtype and
-    hooks; a host targeting none runs the launch's meaning (`composites.attention_surface`'s
-    decomposition), which takes any."""
+    (`codegen_plan_attention_launch`'s `prefill_fwd` and `prefill_bwd`): its heads, its keys' width and its
+    values' (a latent call's narrower values), dtype and hooks; a host targeting none runs the launch's
+    meaning (`composites.attention_surface`'s decomposition), which takes any."""
     if (sm := target_sm()) is None:
         return True
     return all(accepts(_rime.codegen_plan_attention_launch, sm, case.rows, case.queries, case.keys,
-                       case.heads, case.kv_heads, case.head_dim, kind=kind, dtype=jnp.dtype(case.dtype).name,
+                       case.heads, case.kv_heads, case.head_dim, value_dim=case.value_dim, kind=kind,
+                       dtype=jnp.dtype(case.dtype).name,
                        mask="causal" if case.causal else "full", softcap=case.softcap is not None,
                        has_sinks=case.sinks, has_doc_ids=case.documents is not None,
                        accurate=case.form == "accurate")

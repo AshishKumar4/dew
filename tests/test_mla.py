@@ -464,3 +464,28 @@ def test_the_mla_kind_rotates_by_the_models_rope_scaling(scaling):
     inside = model.apply(variables, hidden, method=lambda m, x: m.layers[0].self_attn(x))
     standalone = mla_module(settings).clone(rope_scaling=scaling).apply(block_variables(tensors), hidden)
     np.testing.assert_array_equal(inside, standalone)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_latent_calls_narrower_values_take_rimes_launches_at_their_own_width(target):
+    """A latent attention's call (DeepSeek's heads: queries and keys 192 wide, values 128) with its gradients,
+    lowered for `target`'s GPU with Rime's attention named: Rime's plan takes it at its values' width
+    (`AttentionCase.value_dim`), its launches writing the output and the values' gradient 128 wide beside the
+    queries' and keys' 192, none of them padded to the keys' width."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    query, key, value = (jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                         for shape in ((1, 256, 4, 192), (1, 256, 2, 192), (1, 256, 2, 128)))
+
+    def step(query, key, value):
+        out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
+            q, k, v, implementation="rime", causal=True), query, key, value)
+        return out, pull(out)
+
+    with generation.assumed(target):
+        lowered = jax.jit(step).trace(query, key, value).lower(lowering_platforms=("cuda",))
+    launches = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    written = {shape[-1] for call in launches for shape, _ in call.signature[1] if len(shape) == 4}
+    assert written == {128, 192}, [call.signature for call in launches]

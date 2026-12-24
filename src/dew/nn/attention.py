@@ -1540,7 +1540,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
              "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
-             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits}
+             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
+             "value": value}
     if route is None:
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:
@@ -1962,14 +1963,16 @@ def quantized_rule(sinks: bool, dropout: bool = False) -> str | None:
         return None
     return 'rime' if attention_quantized.takes(rule) and not (sinks or dropout) else 'reference'
 
-def attention_case(query, key, *, dtype=None, precision=None, force_fp32_for_softmax=True, softcap=None,
+def attention_case(query, key, *, value=None, dtype=None, precision=None, force_fp32_for_softmax=True,
+                   softcap=None,
                    sinks=None, causal=False, sliding_window=None, mask=None, bias=None, segment_ids=None,
                    max_segments=None, key_value_seq_lengths=None, key_value_seq_starts=None,
                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
                    query_slots=None, dropout: bool = False, wide_logits: bool = False,
                    named: str = 'auto') -> AttentionCase:
     """The `AttentionCase` of a call `scaled_dot_product_attention` takes under the `named`
-    `AttentionImpl`, which decides whether splash might run it."""
+    `AttentionImpl`, which decides whether splash might run it; its values `value`'s width, a key's where
+    the call names none (values as wide as keys)."""
     cross = isinstance(segment_ids, CrossDocuments)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     laid = (None if bias is None else bias.shape if isinstance(bias, SeparableBias | RouteBias)
@@ -1980,7 +1983,8 @@ def attention_case(query, key, *, dtype=None, precision=None, force_fp32_for_sof
     case = AttentionCase(
         queries=q_len, keys=kv_len, rows=math.prod(query.shape[:-3]), heads=query.shape[-2],
         kv_heads=key.shape[-2],
-        head_dim=query.shape[-1], dtype=jnp.dtype(query.dtype), key_dtype=jnp.dtype(key.dtype),
+        head_dim=query.shape[-1], value_dim=(key if value is None else value).shape[-1],
+        dtype=jnp.dtype(query.dtype), key_dtype=jnp.dtype(key.dtype),
         causal=bool(causal), window=sliding_window,
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
@@ -2017,9 +2021,10 @@ def attention_case(query, key, *, dtype=None, precision=None, force_fp32_for_sof
     return case
 
 
-def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=None, precision=None,
-                           force_fp32_for_softmax=True, softcap=None, sinks=None, causal=False,
-                           sliding_window=None, mask=None, bias=None, segment_ids=None, max_segments=None,
+def resolve_implementation(implementation: AttentionImpl, query, key, *, value=None, dtype=None,
+                           precision=None, force_fp32_for_softmax=True, softcap=None, sinks=None,
+                           causal=False, sliding_window=None, mask=None, bias=None, segment_ids=None,
+                           max_segments=None,
                            key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
                            image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None,
                            dropout: bool = False, wide_logits: bool = False, published: bool = True) -> Route:
@@ -2034,7 +2039,7 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=N
     Unless `published`, the route is reported nowhere (`selection.decided`): a call's decision read ahead
     of its dispatch (`dispatched_route`), which its dispatch then runs and reports."""
     attention_implementation(implementation)
-    case = attention_case(query, key, dtype=dtype, precision=precision,
+    case = attention_case(query, key, value=value, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
                           causal=causal, sliding_window=sliding_window, mask=mask, bias=bias,
                           segment_ids=segment_ids, max_segments=max_segments,
