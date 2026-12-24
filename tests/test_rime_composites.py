@@ -542,7 +542,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
