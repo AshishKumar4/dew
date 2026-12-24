@@ -195,14 +195,21 @@ def natural_words(words: jax.Array | np.ndarray) -> jax.Array:
     order (`FORM`): each code decoded where its staged order put it (`bits.nvfp4_codes`, its depth's by
     `_unstaged`) and packed at its own depth (`_staged_words`), every code the same; its block scales lie in
     the depths' own order under either form."""
-    staged = jnp.swapaxes(jnp.asarray(words, jnp.uint32), -1, -2)
-    decode = functools.partial(_unstaged, codes_of=functools.partial(bits.nvfp4_codes, dtype=jnp.float32),
-                               group=STAGED_GROUP, code_width=bits.E2M1.width, depth_fn=staged_depth,
-                               label="NVFP4")
+    decode = functools.partial(_unstaged, codes_of=_staged_codes, group=STAGED_GROUP,
+                               code_width=bits.E2M1.width, depth_fn=staged_depth, label="NVFP4")
     # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
-    for _ in range(staged.ndim - 2):
+    for _ in range(jnp.ndim(words) - 2):
         decode = jax.vmap(decode)
-    return jnp.swapaxes(_staged_words(decode(staged)), -1, -2)
+    return jnp.swapaxes(_staged_words(jnp.swapaxes(decode(jnp.asarray(words, jnp.uint32)), -1, -2)), -1, -2)
+
+
+def _staged_codes(words: jax.Array, *, axis: int) -> jax.Array:
+    """Each of an earlier Dew's staged words' eight E2M1 codes (`STAGED_FORM`'s, `bits.nvfp4_codes`: its
+    form's decode, a word's codes its consecutive places) along a new axis of the result at `axis`, as
+    `_unstaged` lays them, in fp32."""
+    flat = words.reshape(-1, words.shape[-1])
+    codes = bits.nvfp4_codes(flat.T, jnp.float32).T.reshape(*words.shape, 8)
+    return jnp.moveaxis(codes, -1, axis)
 
 
 def _checked_form(found: set[bytes], expected: bytes, label: str, factory: str) -> None:
