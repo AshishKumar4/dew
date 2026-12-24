@@ -2,7 +2,6 @@
 weights, and which stored picks and refusals they take."""
 
 import contextlib
-import functools
 import itertools
 
 import jax
