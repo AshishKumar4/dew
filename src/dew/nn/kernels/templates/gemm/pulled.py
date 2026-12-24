@@ -13,11 +13,11 @@ from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.generation import INHERENT
+from dew.nn.kernels.grouped_rows import routed_rows
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kernels.templates.gemm import launched_whole, routed_rows
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.sharding import explicit_spec, manual_map, rows_on_mesh, spec_partitions
+from dew.nn.sharding import explicit_spec, launched_whole, manual_map, rows_on_mesh, spec_partitions
 
 
 @dataclasses.dataclass(frozen=True)

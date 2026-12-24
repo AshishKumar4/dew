@@ -459,8 +459,8 @@ class Form(NamedTuple):
         return self.divisor * self.narrowed if self.narrowed else self.divisor
 
     def __repr__(self) -> str:
-        # A launch's pick key reads its forms' repr (`grouped_launch._GroupedLaunch.traced`): a form at a
-        # later field's default (`narrowed`, `summed`) keys as it did before that field was one.
+        # A held decision's key reads its forms' repr: a form at a later field's default (`narrowed`,
+        # `summed`) keys as it did before that field was one.
         later = "".join(f", {name}={getattr(self, name)!r}" for name in ("narrowed", "summed")
                         if getattr(self, name))
         first = f"divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}"

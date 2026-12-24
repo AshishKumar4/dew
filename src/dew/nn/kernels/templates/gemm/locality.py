@@ -434,10 +434,6 @@ def _program(hook):
 
     if isinstance(hook, tuning.Prepared):
         hook = hook.source
-    if isinstance(hook, functools.partial):
-        from .mosaic_gpu import depth_masked
-        if hook.func is depth_masked:
-            return _program(hook.args[0])
     if isinstance(hook, ColumnLocal):
         hook = hook.hook
     if isinstance(hook, QuantizedRows):

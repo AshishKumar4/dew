@@ -375,7 +375,7 @@ class NvFp4(_Packed):
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
         their group axis (a scanned load's stacked banks, row 4861), each field's slice at it; its first
         `groups` matrices where given (a layer holding more than its call's groups reads its first,
-        `templates.gemm.layer_matrices`, row 17892)."""
+        `grouped_rows.layer_matrices`, row 17892)."""
         return NvFp4(*(jax.lax.dynamic_index_in_dim(jnp.asarray(field), index, keepdims=False)[:groups]
                        for field in (self.words, self.scales, self.scale)), form=self.form, depth=self.depth)
 

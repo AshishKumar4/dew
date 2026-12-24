@@ -5,7 +5,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Callable, Mapping
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import jax
 import jax.extend.core as jax_core
@@ -35,9 +35,8 @@ class Hooks:
     each side operand's dimensions of one the launch squeezed out (the hook gets them back), the dtypes of
     the epilogue's outputs where it returns several, and the dtypes a kernel traces each hook at (its tile's
     then each side tile's: `prologue_dtypes`, `epilogue_dtypes`). The side operands themselves are the
-    launch's `prologue_operands` and `epilogue_operands`. A launch's picks key each hook by what it
-    computes (`_GroupedLaunch.traced`), never by the function object. A `paired` product's epilogue takes its
-    two accumulators before its side tiles (`gemm.gemm`'s `paired`)."""
+    launch's `prologue_operands` and `epilogue_operands`. A `paired` product's epilogue takes its two
+    accumulators before its side tiles (`gemm.gemm`'s `paired`)."""
     prologue: Callable | None = None
     prologue_axes: tuple = ()
     epilogue: Callable | None = None
@@ -48,9 +47,8 @@ class Hooks:
     prologue_dtypes: tuple = ()
     epilogue_dtypes: tuple = ()
     accumulators: int = 1
-    """The accumulator tiles the epilogue takes before its side tiles: a launch's binding states them from
-    its bound operands (two where a second matrix is bound, `gmm_call`'s `paired`; `_GroupedLaunch.bind`),
-    never a caller."""
+    """The accumulator tiles the epilogue takes before its side tiles: two where a second matrix is bound
+    (`gmm_call`'s `paired`), never a caller's."""
     out_forms: tuple | None = None
     """How each output stores, where the epilogue returns several (`out_dtypes`): None for a tile of its own,
     else `(divisor, transposed)`: one value a row each `divisor` columns, stored `[columns // divisor, rows]`
@@ -58,18 +56,15 @@ class Hooks:
     blockwise FP8 product reads them; row 8547). Its epilogue returns such an output broadcast across each
     of its blocks' columns, so a block's row maximum is its value (`quantized.BlockRows`); a summed form's
     (`quantized.Form.summed`) its own values, each block's row sum stored (`quantized.BlockRows`)."""
-    depth_masked: bool = False
-    """Whether the prologue's result is zeroed past the call's depth by its last side vector
-    (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
     ranges: int = 1
     """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
     depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
-    `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
+    `('rows', 'depth')`, read at that range's columns)."""
     group_tiles: bool = False
     """Whether each tile of the launch is one group's (a kernel gradient's `[depth, width]` matrix): a side
     by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
-    `selected`, row 17738). A launch's binding states it of an epilogue (`_GroupedLaunch.GROUP_TILES`), never
-    a caller, so a call of no hooks keeps `NO_HOOKS`."""
+    `selected`, row 17738), a kernel gradient's binding's, never a caller's, so a call of no hooks keeps
+    `NO_HOOKS`."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -378,13 +373,12 @@ NO_HOOKS = Hooks()
 
 def hook_forms(family) -> Mapping | None:
     """The special functions' forms a GEMM launch on `family` compiles its hooks in: those of the compiler
-    parameters it compiles with (`mosaic.Transport.compiled_with` at `mosaic_gpu.APPROX_MATH`), read as a
-    kernel equation's are (`emission.forms_of`): its count's and its admission's (`_lowers`,
-    `grouped_matmul.special_forms`)."""
+    parameters it compiles with (`mosaic.Transport.compiled_with`, its special functions in their accurate
+    forms, `operation_work.ACCURATE_FORMS`), read as a kernel equation's are (`emission.forms_of`): its
+    count's and its admission's (`_lowers`, `grouped_matmul.special_forms`)."""
     from dew.nn.kernels.templates import emission
-    from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH
 
-    return emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
+    return emission.forms_of(family.compiled_with(approx_math=False))
 
 
 def _hook_bundle(dtype, target):
@@ -597,128 +591,6 @@ def column_local(hook) -> bool:
     """Whether `hook` computes any slice of its tile's columns on its own (`local_unit` of one: declared, or
     proven at one column), as every site but a launch's read-out reads its locality."""
     return local_unit(hook) == 1
-
-
-class ReadOut(NamedTuple):
-    """How a launch's epilogue reads its tile out (`read_out`): each output's divisor where its form narrows
-    it, 1 elsewhere (`narrowed`; a tile's own columns by `mosaic_gpu._gmm_finished`), and the columns its
-    hook takes at a time (`columns`, `pricing.hook_chunk`), None for its issuer's own read-out."""
-
-    narrowed: tuple = ()
-    columns: int | None = None
-
-
-NO_READ_OUT = ReadOut()
-"""A launch's read-out where its caller states none: no output narrowed, its issuer's own chunks."""
-
-
-def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging, epilogue) -> ReadOut:
-    """A launch's `ReadOut` on `family` at a consumer's `part` of its tile (rows, columns), its outputs'
-    `dtypes` and `forms` (none where empty), its `staging`, and its `epilogue` (a `ColumnLocal` one read out
-    a chunk at a time): the one decision its kernel (`mosaic_gpu._finished`) and its register model
-    (`grouped_matmul._epilogue_registers`) both read."""
-    from dew.nn.kernels.templates.gemm import pricing
-
-    forms = tuple(forms) or (None,) * len(dtypes)
-    narrowed = tuple(1 if form is None or not form.narrowed else form.divisor for form in forms)
-    if epilogue is None:
-        return ReadOut(narrowed)
-    return ReadOut(narrowed, pricing.hook_chunk(family, part[0], part[1], dtypes, forms, staging,
-                                                local=local_unit(epilogue)))
-
-
-class TracedEpilogue(NamedTuple):
-    """An epilogue as its consumer's finish traces it (`traced_epilogue`)."""
-
-    jaxpr: jax_core.Jaxpr
-    arguments: tuple
-    """Its accumulators' fp32 chunks and its side tiles of the chunk's shape, as `ShapeDtypeStruct`s."""
-
-
-def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> TracedEpilogue:
-    """`hooks`' epilogue traced at the chunk its consumer's finish reads out at `tile` (`read_out`: a share's
-    rows by the chunk's columns), its accumulators in fp32 and its side tiles of that chunk's shape, in its
-    family's layout, once a kernel call (`tuning.once_a_call`): what its shared scratch (`epilogue_scratch`)
-    and its live registers (`epilogue_live_registers`) read, never the square tile its admission checks."""
-    from dew.nn.kernels import launches, tuning
-    from dew.nn.kernels.templates.gemm import pricing, quantized
-
-    rows, width = tile.share, pricing.tile_columns(tile, family)
-    forms = quantized.forms_of(hooks.out_forms, dtypes)
-    epilogue = hooks.after()
-    if not callable(epilogue):
-        raise TypeError("pricing a GEMM epilogue requires its live callable")
-    columns = read_out(family, (rows, width), dtypes, forms, tile.staging, epilogue).columns
-    shape = (rows, columns or family.chunk_columns(width))
-    extents = {"rows": rows, "groups": rows, "columns": shape[1]}
-    acc = jax.ShapeDtypeStruct(shape, jnp.float32)
-    sides = hooks.side_tiles('epilogue', extents, hooks.epilogue_dtypes[1:])
-    arguments = (acc,) * hooks.accumulators + sides
-    layout = family.layout
-
-    def traced() -> TracedEpilogue:
-        with (launches.tracing_body(interpret=False), quantized.epilogue_layout(layout)):
-            return TracedEpilogue(jax.make_jaxpr(epilogue)(*arguments).jaxpr, arguments)
-
-    with generation.assumed(target):
-        return tuning.once_a_call(hooks.epilogue, ("traced_epilogue", arguments, hooks.epilogue_broadcast,
-                                                   layout), traced)
-
-
-def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
-    """Mosaic's shared scratch for the epilogue in this consumer's finish, of its traced chunk
-    (`traced_epilogue`). The fork's estimator handles nested programs and takes the peak of sequential
-    operations, not one allocation per reduction or per consumer."""
-    if hooks.epilogue is None or not family.reduction_scratch:
-        return 0
-    from jax._src.pallas.mosaic_gpu import lowering
-
-    from dew.nn.kernels import tuning
-
-    traced = traced_epilogue(hooks, family, tile, dtypes, target)
-    params = family.compiled_with(approx_math=False)
-
-    def scratch() -> int:
-        ctx = lowering.ResourceEstimatorContext(reduction_scratch_bytes=family.reduction_scratch,
-                                               lowering_semantics=params.lowering_semantics,
-                                               axis_names=lowering._AxisNames(("programs",), wg="wg"))
-        return lowering._estimate_resources(ctx, traced.jaxpr).smem_scratch_bytes
-
-    with generation.assumed(target):
-        key = ("epilogue_scratch", traced.arguments, hooks.epilogue_broadcast, family.layout,
-               params.lowering_semantics, family.reduction_scratch)
-        return tuning.once_a_call(hooks.epilogue, key, scratch)
-
-
-def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
-    """The registers a consumer thread's epilogue program holds at once in fp32 (or wider floats) past its
-    accumulators, as Mosaic emits it (each operation over the whole chunk in turn): its traced chunk's
-    (`traced_epilogue`) live tiles at their widest point (`attention_mosaic_registers.peak_hook_tiles`), its
-    accumulators' fp32 chunks taken off (the mainloop's model holds them). Its narrower and integer tiles are
-    not counted: a quantizer's bit chains (seven int32 tiles live in an NVFP4 epilogue's trace, which ptxas
-    held in 186 registers) live an element at a time, where a pullback's fp32 values (a gate's sigmoid, read
-    by both its cotangents) live across the program. What `pricing.epilogue_registers` reads of a hook's own
-    work beside the tiles it states, on a family reading its accumulators out of tensor memory a chunk at a
-    time (tcgen05's), whose compiles measure the share ptxas holds (`pricing.TRACED_HELD`); none elsewhere,
-    its stated tiles' model alone."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import resources
-    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
-    from dew.nn.kernels.templates.gemm import pricing
-
-    if not family.tensor_columns(pricing.tile_columns(tile, family), 1):
-        return 0
-    traced = traced_epilogue(hooks, family, tile, dtypes, target)
-    rows, columns = traced.arguments[0].shape
-
-    def live() -> int:
-        wide = _wide_bits(peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
-        held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
-        return max(0, -(-held // (32 * resources.THREADS)))
-
-    with generation.assumed(target):
-        key = ("epilogue_live", traced.arguments, hooks.epilogue_broadcast, family.layout)
-        return tuning.once_a_call(hooks.epilogue, key, live)
 
 
 def held_entries(hooks: Hooks, family, tile, dtypes: tuple, target, registers: Callable) -> int:

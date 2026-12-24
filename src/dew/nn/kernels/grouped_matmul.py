@@ -589,9 +589,9 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
 
 
 def _summed(promoted: bool, tokens, out_dtype) -> bool | None:
-    """A call's `exact_sums`: True where its product is promoted; None, the launch's own choice
-    (`grouped_launch._GroupedLaunch.sums_exactly`), where it is not and its 16-bit products' sums are an fp32
-    output's, which no 16-bit output's one rounding hides (row 15359); else False."""
+    """A call's `exact_sums`: True where its product is promoted; None, the launch's own choice, where it is
+    not and its 16-bit products' sums are an fp32 output's, which no 16-bit output's one rounding hides (row
+    15359); else False."""
     if promoted:
         return True
     if jnp.dtype(tokens.dtype).itemsize == 2 and jnp.dtype(out_dtype) == jnp.float32:

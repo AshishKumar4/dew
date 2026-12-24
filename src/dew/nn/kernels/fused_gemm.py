@@ -99,7 +99,7 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
     Its products sum in fp32 at least and round once to `out_dtype`, the dot's own rounding, so its
     consumers, fused into the template's epilogue under `fuser.fuse`, read the product exactly as the
     program they came from does: the accumulator tile rounded to `out_dtype`, their first operation.
-    Grouped calls may also pass `gather` (a table or a `templates.gemm.Gather`) and `scatter` index tables
+    Grouped calls may also pass `gather` (a table or a `grouped_rows.Gather`) and `scatter` index tables
     (`gemm.gemm`'s, rows 1376, 5391)."""
     if (gather is not None or scatter is not None) and group_sizes is None:
         raise ValueError("gathered or scattered rows are a grouped call's")
@@ -453,7 +453,7 @@ def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fu
 
 def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]:
     """Each side operand's rows along its `'rows'` axis at `table`'s order (`scatter`), placed as it was
-    (`templates.gemm.rows_permuted`)."""
+    (`grouped_rows.rows_permuted`)."""
     return tuple(Side(rows_permuted(side.value, table, side.axes.index('rows')), side.axes)
                  if 'rows' in side.axes else side for side in sides)
 
