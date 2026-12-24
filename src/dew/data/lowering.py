@@ -2220,8 +2220,10 @@ class _Build:
             return first_worker_bytes(rows)
 
     def _serial(self) -> _Build:
+        """This read in the process, no worker, pooled (`pool`) or after its batch, nor thread reading it: a
+        read a loading worker runs starts none of its own (Python's daemonic workers start no children)."""
         return dataclasses.replace(self, loading=dataclasses.replace(self.loading, workers=0, threads=0,
-                                                                     read_buffer=0))
+                                                                     read_buffer=0), pool=None)
 
     def pass_batches(self, pipeline: Pipeline) -> int | None:
         """The batches one pass over `pipeline` reads, where it ends (a pass that is no endless training

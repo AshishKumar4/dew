@@ -11,9 +11,13 @@ import pickle
 import subprocess
 import time
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import grain.python as pygrain
 import numpy as np
+
+if TYPE_CHECKING:
+    from dew.data.storage import Mirrored
 
 _log = logging.getLogger(__name__)
 
@@ -119,21 +123,29 @@ class _FirstHeld(pygrain.IterDataset):
         self._records = records
 
     def __iter__(self) -> pygrain.DatasetIterator:
-        return _FirstHeldIterator(iter(self._records))
+        from dew.data.storage import Mirrored
+
+        # From before its read opens: whatever opening it reads counts with its first record.
+        since = Mirrored.now()
+        return _FirstHeldIterator(iter(self._records), since)
 
 
 class _FirstHeldIterator(pygrain.DatasetIterator):
-    def __init__(self, parent: pygrain.DatasetIterator):
-        from dew.data.storage import Mirrored
-
+    def __init__(self, parent: pygrain.DatasetIterator, since: "Mirrored"):
         super().__init__(parent)
         self._read = parent
-        self._mirrored = Mirrored.now()
+        self._mirrored = since
+        self._held = False
 
     def __next__(self) -> dict:
         import psutil
 
+        # One record and its measure, then none: a worker reading on to fill its buffer would read past what
+        # it handed on.
+        if self._held:
+            raise StopIteration
         next(self._read)
+        self._held = True
         return {"bytes": np.asarray(psutil.Process().memory_full_info().uss, np.int64),
                 "mirrors": {name: np.asarray(count, np.float64)
                             for name, count in self._mirrored.metrics().items()}}
