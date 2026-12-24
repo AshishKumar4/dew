@@ -82,6 +82,7 @@ from ..pass_rules import (
     initial_bank,
     later_times,
     loop_keys,
+    one_row,
     over_streams,
     plan_steps,
     refuse_refined,
@@ -614,7 +615,7 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     whoever evaluates it: a pass, a refined query. Outside training a pass's tables, its reads', its
     controls' and its routers', are cut to the rows its weights reach (`pass_rules.active_rows`)."""
     if not stack.keywords["train"]:
-        weights = active_rows(weights, reads.read_at.active_rows)
+        weights = active_rows(weights, reads.read_at.active_rows, reads.read_at.knot_rows)
     with passed_with(weights if module.loop.router_deltas else None):
         return _evaluation(module, reads, a, incoming, weights, span, stack, span_exchange=span_exchange)
 
@@ -2050,7 +2051,9 @@ class _Passes:
         block_rng = self.pass_rng(step, 1)
         extra_block = {} if span_exchange is None else {"span_exchange": span_exchange}
         routing = self.loop.router_weights(step)
-        with passed_with(routing if self.train else active_rows(routing, 1)), clocked(clock):
+        if routing is not None and not self.train:
+            routing = one_row(routing, self.loop.router_row(step))
+        with passed_with(routing), clocked(clock):
             out, bank, left = (
                 run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,

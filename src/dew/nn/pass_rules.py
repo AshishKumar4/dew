@@ -200,6 +200,11 @@ class PassReads:
         """How many rows of `at` can be nonzero for a single token (one-hot pass index)."""
         return 1
 
+    @property
+    def knot_rows(self) -> int:
+        """No knots: a pass's one-hot weights carry no derivative (`active_rows`'s run their row alone)."""
+        return 0
+
 
 @dataclasses.dataclass(frozen=True)
 class TimeReads:
@@ -228,6 +233,12 @@ class TimeReads:
     def active_rows(self) -> int:
         """How many rows of `at` can be nonzero for a single token (2 linear knots, or 4 with shortcut)."""
         return min(self.rows, 4 if self.shortcut else 2)
+
+    @property
+    def knot_rows(self) -> int:
+        """The rows a knot holds: one, a shortcut's pair (`pass_rules.active_rows` runs a knot past the
+        weighted ones, where a time's derivative reaches)."""
+        return 2 if self.shortcut else 1
 
 
 class AnchorShift(nn.Module):
@@ -395,21 +406,32 @@ type RowWeights = jax.Array | ActiveRows
 
 
 @overload
-def active_rows(weights: RowWeights, count: int) -> RowWeights: ...
+def active_rows(weights: RowWeights, count: int, knot_rows: int = 0) -> RowWeights: ...
 @overload
-def active_rows(weights: None, count: int) -> None: ...
-def active_rows(weights: RowWeights | None, count: int) -> RowWeights | None:
-    """`weights` over the reads' rows with the run of `count` adjacent rows a pass or a scalar time weighs
-    (`PassReads.active_rows`), for an evaluation nothing differentiates: its tables then hold those rows
-    alone, exactly the contraction of them all. The run starts at the first row of any weight, found by a
-    select over the few rows, which fuses into the cuts reading it. Weights a token's or a batch row's own,
-    whose runs differ, and weights of no more rows than `count` stay as they are."""
-    if weights is None or isinstance(weights, ActiveRows) or weights.ndim != 1 or weights.shape[0] <= count:
+def active_rows(weights: None, count: int, knot_rows: int = 0) -> None: ...
+def active_rows(weights: RowWeights | None, count: int, knot_rows: int = 0) -> RowWeights | None:
+    """`weights` over the reads' rows with the run of adjacent rows a pass or a scalar time weighs: its tables
+    then hold those rows alone, exactly the contraction of them all and its derivative. A pass's one-hot
+    (`PassReads.active_rows`, no `knot_rows`) runs its `count` rows from the first of any weight; a time's
+    linear weights over knots of `knot_rows` rows each run a knot further, from the knot before the first
+    weighted one's, so the run covers both knots beside a weighted knot, which the time's derivative reaches
+    there (JAX's hat derivative at a knot weighs both neighbours). The first weighted row is found by a select
+    over the few rows, which fuses into the cuts reading it. Weights a token's or a batch row's own, whose
+    runs differ, and weights of no more rows than the run stay as they are."""
+    run = count + knot_rows
+    if weights is None or isinstance(weights, ActiveRows) or weights.ndim != 1 or weights.shape[0] <= run:
         return weights
-    start = jnp.zeros((), jnp.int32)
+    first = jnp.zeros((), jnp.int32)
     for row in reversed(range(weights.shape[0])):
-        start = jnp.where(weights[row] > 0, jnp.int32(row), start)
-    return ActiveRows(weights, jax.lax.dynamic_slice_in_dim(weights, start, count), start)
+        first = jnp.where(weights[row] > 0, jnp.int32(row), first)
+    start = jnp.maximum(first // knot_rows - 1, 0) * knot_rows if knot_rows else first
+    return ActiveRows(weights, jax.lax.dynamic_slice_in_dim(weights, start, run), start)
+
+
+def one_row(weights: jax.Array, row) -> ActiveRows:
+    """`weights`, the one-hot of `row` (static or traced) over a pass's rows, as the run of that row alone."""
+    start = jnp.asarray(row, jnp.int32)
+    return ActiveRows(weights, jax.lax.dynamic_slice_in_dim(weights, start, 1), start)
 
 
 def weighed_rows[Tables](weights: RowWeights, tables: Tables) -> tuple[jax.Array, Tables]:
