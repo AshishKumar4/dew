@@ -490,16 +490,17 @@ def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
                              norm_eps=norm_eps)
 
     # The gradients as the kernel writes them: each summed in float32 at the conv's own arithmetic, which
-    # reads every input at least in float32, and rounded once to its operand's dtype.
+    # reads every input at least in float32; the input's and the state's rounded once to the input's dtype,
+    # the taps' and the bias's written in float32.
     wide = (x.astype(jnp.float32), w.astype(jnp.float32), None if bias is None else bias.astype(jnp.float32),
             None if state_in is None else state_in.astype(jnp.float32))
     (outputs, state_out), pulled = jax.vjp(conv, *wide)
     state_cotangent = jnp.zeros_like(state_out) if dstate_out is None else dstate_out.astype(state_out.dtype)
     dx, dw, db, dsin = pulled(([dy.astype(out.dtype) for dy, out in zip(dys, outputs, strict=True)],
                                state_cotangent))
-    db = None if bias is None else db.astype(bias.dtype)
-    dsin = None if state_in is None else dsin.astype(state_in.dtype)
-    return tuple(grad for grad in (dx.astype(x.dtype), dw.astype(w.dtype), db, dsin) if grad is not None)
+    dsin = None if state_in is None else dsin.astype(x.dtype)
+    grads = (dx.astype(x.dtype), dw, None if bias is None else db, dsin)
+    return tuple(grad for grad in grads if grad is not None)
 
 
 def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequence[jax.Array], *,
@@ -508,9 +509,9 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequen
                          documents: jax.Array | None = None, pieces: ConvPieces | None = None,
                          has_silu: bool = False, norm_eps: float = 1e-6, accurate: bool = False,
                          uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`, each gradient in its
-    operand's dtype, from each piece's output gradient `dy` (one, or a sequence a piece) in its output's dtype
-    (`depthwise_conv1d_fwd`'s)."""
+    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`, `dx` and `dstate_in` in
+    `x`'s dtype and `dw` and `db` in float32, from each piece's output gradient `dy` (one, or a sequence a
+    piece) in its output's dtype (`depthwise_conv1d_fwd`'s)."""
     pieces = whole_conv(x) if pieces is None else pieces
     dys = [dy] if isinstance(dy, jax.Array) else list(dy)
     ops = [a for a in (x, weight, *dys, bias, state_in, d_state_out, valid, documents) if a is not None]
