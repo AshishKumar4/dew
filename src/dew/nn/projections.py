@@ -25,7 +25,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, TypeGuard
 
 import jax
@@ -294,23 +294,32 @@ class _OnHost:
     sharding: jax.sharding.Sharding
     dtype: np.dtype
 
-    def fits(self) -> bool:
-        """Whether each device it goes to has a free block for its shard now (`dew.telemetry.room.placeable`);
-        True of a device that states no memory, and of one it goes to beside its default memory."""
-        from dew._devices import device_memory
-        from dew.telemetry.room import placeable, unclaimed
-
-        def holds(device: Device, shard: np.ndarray) -> bool:
-            memory = device_memory(device)
-            return (not memory or self.sharding.memory_kind not in (None, device.default_memory().kind)
-                    or shard.nbytes <= placeable(memory, unclaimed(device, memory)))
-        return all(holds(device, shard) for device, shard in self.shards.items())
+    @property
+    def nbytes(self) -> int:
+        """The bytes its largest shard takes on a device of this process, none where it holds none of them."""
+        return max((shard.nbytes for shard in self.shards.values()), default=0)
 
     def placed(self) -> jax.Array:
         """The leaf on its devices, in its sharding's memory space."""
         return jax.make_array_from_single_device_arrays(self.shape, self.sharding, [
             jax.device_put(part, make_single_device_sharding(device, memory_kind=self.sharding.memory_kind))
             for device, part in self.shards.items()], dtype=self.dtype)
+
+
+def _in_one_block(leaves: Iterable[_OnHost]) -> bool:
+    """Whether each device `leaves` go to has one free block for its shards of them all now
+    (`dew.telemetry.room.placeable`); True of a device that states no memory, and of one they go to beside its
+    default memory."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import placeable, unclaimed
+
+    needs: collections.Counter[Device] = collections.Counter()
+    for leaf in leaves:
+        for device, shard in leaf.shards.items():
+            if leaf.sharding.memory_kind in (None, device.default_memory().kind):
+                needs[device] += shard.nbytes
+    return all(not (memory := device_memory(device)) or need <= placeable(memory, unclaimed(device, memory))
+               for device, need in needs.items())
 
 
 def _to_host(leaves: Sequence[jax.Array], joined: Callable[[list[np.ndarray]], np.ndarray],
@@ -374,11 +383,11 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
 
 def _banked(leaves: list) -> None:
     """Each `_Bank` among `leaves` stacked in its place through the host, the largest first. One goes to its
-    devices as soon as they have a block for it (`_OnHost.fits`), so the host holds one at a time where they
+    devices as soon as they have a block for it (`_in_one_block`), so the host holds one at a time where they
     have room, and where the weights nearly fill them those that wait for more rows to leave: a run's rows
     lie between other layers', and freed they leave gaps a layer wide, which hold no bank until those beside
-    them go too. Where a bank waits still once every row has left, for those placed lie among the gaps, they
-    come back, and all go to devices that hold none of them, the largest first."""
+    them go too. Where a bank waits still once every row has left, for those placed lie among the gaps, the
+    latest of them come back, no more than it takes to leave one block for all the host then holds."""
     waiting: collections.deque[tuple[int, _OnHost]] = collections.deque()
     settled: list[int] = []
 
@@ -389,7 +398,7 @@ def _banked(leaves: list) -> None:
                      key=lambda at: leaves[at].nbytes, reverse=True):
         waiting.append((at, leaves[at].staged()))
         leaves[at] = None
-        while waiting and waiting[0][1].fits():
+        while waiting and _in_one_block([waiting[0][1]]):
             # Named nowhere once placed, so the host holds no second stack as the next is staged.
             settled.append(waiting[0][0])
             place(*waiting.popleft())
@@ -398,8 +407,12 @@ def _banked(leaves: list) -> None:
         leaf = leaves[at]
         return at, _to_host([leaf], lambda parts: parts[0].copy(), leaf.shape, leaf.sharding)
 
-    for at, held in (*map(taken_back, settled if waiting else ()), *waiting):
-        place(at, held)
+    while settled and not _in_one_block(held for _, held in waiting):
+        waiting.append(taken_back(settled.pop()))
+    last = collections.deque(sorted(waiting, key=lambda each: each[1].nbytes, reverse=True))
+    waiting.clear()
+    while last:
+        place(*last.popleft())
 
 
 def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.Sharding:

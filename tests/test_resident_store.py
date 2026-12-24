@@ -112,8 +112,8 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
     """A load's layers stacked on a device whose allocator states its largest free block. Where one holds a
     stack at any time, each stack goes back before the next leaves, so the host holds one, not the model's
     weights (row 19958). Where none does until every layer has left, as on a device its weights nearly fill,
-    every stack waits. Where the stacks placed first leave none for the rest, they come back and all are
-    placed over a device that holds none. The weights are the same bits each way."""
+    every stack waits. Where the stacks placed first leave none for the rest, the latest of them comes back,
+    and as that leaves one, no other does. The weights are the same bits each way."""
     from dew.nn.projections import packed_owned, staged_owned
 
     bound = hybrid_task(periodic_hybrid_model)
@@ -130,7 +130,8 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
 
     def block() -> int:
         return {"for a stack": 1 << 30, "once the layers left": (1 << 30) * all(
-            leaf.is_deleted() for leaf in layers), "in no gap": (1 << 30) * (len(banks) < 2)}[room]
+            leaf.is_deleted() for leaf in layers), "in no gap": (1 << 30) * (
+                len(banks) < 2 or banks[1].is_deleted())}[room]
 
     with monkeypatch.context() as patched:
         patched.setattr(jax, "device_put", placed)
@@ -146,7 +147,8 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
     elif room == "once the layers left":
         assert set(left) == {len(layers)}, left
     else:
-        # The first two went early; every one, those two again, goes once all have left.
-        assert left[1] < left[2] == left[-1] and all(bank.is_deleted() for bank in banks[:2]), left
+        # The first two went early, and the second again, once all have left, with the rest.
+        assert left[1] < left[2] == left[-1], left
+        assert [bank.is_deleted() for bank in banks[:3]] == [False, True, False]
 
 

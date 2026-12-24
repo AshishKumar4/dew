@@ -16,7 +16,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   finish. The compile failed with `cannot schedule new futures`, which the exit logged.
 - A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers, where each
   run's left gaps no stack fitted: a stack goes back to the device once its largest free block holds it. The
-  host holds one stack at a time where the device has room, and at most the stacks it has none for.
+  host holds one stack at a time where the device has room, and otherwise those that wait for a block, with as
+  many of the ones already placed as it takes to free one.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
   It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
   weight.
