@@ -670,7 +670,9 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
         case = PackedCase(abstract, dense, count, sizes.shape[0], whole=launched_whole(*operands),
                           launch=_rime_mxfp8)
         if selection.select(MXFP8_BANK, case).kernel == 'rime':
-            out = _interpreted(functools.partial(_rime_mxfp8, dense=dense), interpret_on_cpu, *operands)
+            # Its rows' gradient the packed products' (`_packed`): through the decoded values in fp32, each
+            # gathered row's summed back before its one rounding.
+            out = _packed(*operands, interpret_on_cpu, dense=dense, launch=_rime_mxfp8, bank=MxFp8Bank)
             return rhs, layer, scattered(out, scatter).astype(out_dt)
     selected = rhs.layer(layer) if layer is not None else rhs
     return launches.tied(selected.admitted(), lhs).decoded(compute_dt), None, None
@@ -1188,45 +1190,50 @@ def _undeferred(words, scales) -> NvFp4:
     return NvFp4(words, scales, jnp.ones((words.shape[0],), jnp.float32))
 
 
-def _layer_decoded(words, scales, sizes, first, rows: jax.Array) -> jax.Array:
+def _layer_decoded(words, scales, sizes, first, rows: jax.Array, *,
+                   bank: Callable = _undeferred) -> jax.Array:
     """The bank's matrices decoded (grouped, frozen) for their product with `rows` (`decoded_matrix`), a
-    stack's layer's alone (from `first`)."""
+    stack's layer's alone (from `first`), its words and scales the packed matrix `bank` makes of them."""
     words, scales = (jax.lax.stop_gradient(as_groups(field)) for field in (words, scales))
     if first is not None:
         words, scales = (jax.lax.dynamic_slice_in_dim(each, first, len(sizes)) for each in (words, scales))
-    return decoded_matrix(_undeferred(words, scales), rows)
+    return decoded_matrix(bank(words, scales), rows)
 
 
-def _packed_portable(rows, words, scales, sizes, gather, first) -> jax.Array:
+def _packed_portable(rows, words, scales, sizes, gather, first, *, bank: Callable = _undeferred) -> jax.Array:
     """The packed product's portable arm: the rows (`gather`'s) times the matrices decoded, each product
     exact (the default precision the exact one's), summed in fp32."""
-    matrices = _layer_decoded(words, scales, sizes, first, rows)
+    matrices = _layer_decoded(words, scales, sizes, first, rows, bank=bank)
     return xla_products.xla_ragged_dot(rows if gather is None else rows[gather], matrices, sizes,
                                        precision=jax.lax.Precision.DEFAULT,
                                        preferred_element_type=jnp.float32)
 
 
 def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first,
-            interpret: bool, *, dense: bool) -> jax.Array:
-    """The packed matrices' product in fp32 (`nvfp4_product`'s packed kernel, `words` and `scales` led by
-    their group axis, `sizes` each group's rows, `gather` the rows of `rows` they are where given, `first`
-    the matrix of a stack the first group reads where given): Rime's GEMM reading the words where they lie
-    (`_rime_packed`), differentiable at every order as `gemm` is (bound by its meaning, `derivatives.bind`):
-    its tangent the decoded product's in XLA, its reverse mode the rows' gradient through the decoded values,
-    summed back into the rows a gather read (the frozen words, scales, sizes and table taking none)."""
+            interpret: bool, *, dense: bool, launch: Callable = _rime_packed,
+            bank: Callable = _undeferred) -> jax.Array:
+    """The packed matrices' product in fp32 (`nvfp4_product`'s packed kernel, an `MxFp8Bank`'s
+    (`_mxfp8_served`); `words` and `scales` led by their group axis, `sizes` each group's rows, `gather` the
+    rows of `rows` they are where given, `first` the matrix of a stack the first group reads where given):
+    Rime's GEMM reading the words where they lie (`launch`: `_rime_packed`, `_rime_mxfp8`), differentiable at
+    every order as `gemm` is (bound by its meaning, `derivatives.bind`): its tangent the decoded product's in
+    XLA (the packed matrix `bank` makes of the words and scales, decoded), its reverse mode the rows' gradient
+    through the decoded values in fp32, summed back into the rows a gather read before its one rounding (the
+    frozen words, scales, sizes and table taking none)."""
+    portable_product = functools.partial(_packed_portable, bank=bank)
     if _UNBUILT.get():
-        return _packed_portable(rows, words, scales, sizes, gather, first)
+        return portable_product(rows, words, scales, sizes, gather, first)
 
     def kernel(*operands, interpret: bool):
         del interpret  # Rime's composite lowers its decomposition where no GPU takes it
-        return _rime_packed(*operands, dense=dense)
+        return launch(*operands, dense=dense)
 
     def value(rows, words, scales, sizes, gather, first):
         # The launch where the call lowers for CUDA, interpreted on a CPU where asked, the decoded values'
         # product elsewhere (`_packed_portable`, the tangent's too), as every launch of gemm's: a CPU
         # process's call lowered the launch for its CPU uninterpreted (row 8492: "Only interpret mode is
         # supported on CPU backend").
-        return xla_products.dispatched(kernel, _packed_portable, interpret, rows, words, scales, sizes,
+        return xla_products.dispatched(kernel, portable_product, interpret, rows, words, scales, sizes,
                                        gather, first)
 
     def backward(saved, operands, cotangent, live):
@@ -1237,7 +1244,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         # fp32, the parts' sums added in fp32 (narrowed to bfloat16 first, 1 - 511/512 summed to 0).
         del saved
         rows, words, scales, sizes, gather, first = operands
-        matrices = _layer_decoded(words, scales, sizes, first, cotangent)
+        matrices = _layer_decoded(words, scales, sizes, first, cotangent, bank=bank)
         d_rows = wide_transpose(cotangent, matrices[0] if dense else matrices, None if dense else sizes,
                                 interpret_on_cpu=interpret)
         if gather is not None:
@@ -1248,7 +1255,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         return tuple(leaves[index] for index in live)
 
     differentiable = bind(Statement("test_an_nvfp4_products_kernels_hold_every_order",
-                                    meaning=_packed_portable),
+                                    meaning=portable_product),
                           Realization(value, launch=True, pulled=backward))
     return differentiable(rows, words, scales, sizes, gather, first)
 
@@ -1737,6 +1744,7 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     return plan()
 
 
+@combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,

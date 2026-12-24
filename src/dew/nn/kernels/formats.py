@@ -1544,6 +1544,12 @@ class MxFp8Bank(_Packed):
         """Decode K-major codes and scales back to `[..., depth, width]` in `dtype`."""
         return MxFp8(jnp.asarray(self.codes), jnp.asarray(self.scales)).decoded(dtype).swapaxes(-1, -2)
 
+    def stage_values(self) -> jax.Array:
+        """Its values in bfloat16 as its codes lie (`[..., width, depth]`, K-major): each E4M3 code times its
+        block's E8M0 scale, exact, as Rime's read forms it, which a product reads transposed
+        (`gemm.decoded_matrix`)."""
+        return MxFp8(jnp.asarray(self.codes), jnp.asarray(self.scales)).decoded(jnp.bfloat16)
+
     def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         *leading, depth, width = axes
         return {"codes": (*leading, width, depth), "scales": (*leading, width, depth)}

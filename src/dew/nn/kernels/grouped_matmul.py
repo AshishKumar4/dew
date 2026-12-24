@@ -25,7 +25,7 @@ from dew._rime.op_work import eight
 from . import generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
-from .grouped_rows import gather_rows, group_offsets, scattered
+from .grouped_rows import gather_rows, group_offsets
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
@@ -384,18 +384,13 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
-        from .combined import Combined
-
+        # A permutation the launch stores each row at; rows summed into their tokens (`combined.Combined`) are
+        # summed after `gemm`'s value (`combined.through`), its launch given none.
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
-        offsets = group_offsets(sizes)
-        # Rows weighed and summed into their tokens (`combined.Combined`) are the launch's rows as the sort
-        # left them, summed after it as XLA's program sums them (`grouped_rows.scattered`); a permutation the
-        # launch stores each row at.
-        summed = isinstance(scatter, Combined)
-        made = plan(tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype,
+        made = plan(tokens, other, group_offsets(sizes), *gathered, *sides, output_dtype=out_dtype,
                     b_layout=b_layout, gather_mode='gathered_rows' if gathered else 'none', first=first,
-                    scatter=None if summed else scatter, hook=hook, prologue_a=prologue_a)
-        return as_stated(scattered(made, scatter) if summed else made)
+                    scatter=scatter, hook=hook, prologue_a=prologue_a)
+        return as_stated(made)
 
     return grouped, (tokens, other, args[2], gather, sides, first, scatter)
 

@@ -139,8 +139,9 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
         DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe, roles=("mixer", "mlp"))))
     with numerics, generation.routes() as routes:
         lowered = lowered_step(model, "sm103", math.prod(axes.values()), MeshSpec(**axes), SEQ)
-        products = [route for route in routes
-                    if route.choice == generation.Choice.GROUPED_MATMUL and route.target == "sm103"]
+        # A recipe's products are its own choice's (`gemm.MXFP8`).
+        choice = generation.Choice.GROUPED_MATMUL if recipe is None else generation.Choice.MXFP8
+        products = [route for route in routes if route.choice == choice and route.target == "sm103"]
         stranded = [(route.choice, route.site) for route in routes if route.target == "sm103"
                     and route.refusal is not None and route.refusal.code == "placement"]
     assert products and not stranded, stranded
