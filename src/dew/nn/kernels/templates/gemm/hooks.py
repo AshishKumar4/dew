@@ -41,9 +41,9 @@ class Hooks:
     launch's `prologue_operands` and `epilogue_operands`. A launch's picks key each hook by what it
     computes (`_GroupedLaunch.traced`), never by the function object. A `paired` product's epilogue takes its
     two accumulators before its side tiles (`gemm.gemm`'s `paired`)."""
-    prologue: object = None
+    prologue: Callable | None = None
     prologue_axes: tuple = ()
-    epilogue: object = None
+    epilogue: Callable | None = None
     epilogue_axes: tuple = ()
     out_dtypes: tuple | None = None
     prologue_broadcast: tuple = ()
@@ -342,7 +342,7 @@ def held_outputs(out, named: tuple, several: bool, residuals: int = 0) -> tuple:
     return (tuple(outs[residuals:]) if several else outs[0]), saved
 
 
-def _unsqueezing(hook, positions: tuple, tiles: int = 1):
+def _unsqueezing(hook: Callable | None, positions: tuple, tiles: int = 1) -> Callable | None:
     """`hook` given its side tiles' dimensions of one back at `positions` (one tuple per side operand), its
     first `tiles` arguments the launch's tiles."""
     if hook is None or not any(positions):

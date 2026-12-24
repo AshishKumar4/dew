@@ -48,15 +48,16 @@ _log = logging.getLogger(__name__)
 @dataclasses.dataclass(frozen=True)
 class Assumption:
     """The device `assumed` stands in for the default device's: its generation, its facts (`target`)
-    where it was given them, whether its kernels are `interpreted` on this process's platform, and whether
-    the program is compiled for any GPU of its generation (`portable`). Equal wherever the generation,
-    every fact and the modes are (`stated`), as JAX's trace key reads it, not by a target's identity or
-    its partial hash."""
+    where it was given them, whether its kernels are `interpreted` on this process's platform, whether
+    the program is compiled for any GPU of its generation (`portable`), and whether Rime's PJRT plugin
+    compiles it (`rime`), not XLA (`xla_lowers`). Equal wherever the generation, every fact and the modes
+    are (`stated`), as JAX's trace key reads it, not by a target's identity or its partial hash."""
     generation: str
     target: GpuTarget | None = dataclasses.field(default=None, compare=False, hash=False)
     facts: Hashable = None
     interpreted: bool = False
     portable: bool = False
+    rime: bool = False
 
 
 def assumption() -> Assumption | None:
@@ -69,7 +70,7 @@ def assumption() -> Assumption | None:
 
 @contextlib.contextmanager
 def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
-            portable: bool = False) -> Iterator[None]:
+            portable: bool = False, rime: bool = False) -> Iterator[None]:
     """Within the block, choose kernels as on a device of `generation` ('sm80'), whatever device this
     process has: `device_generation`, `bf16_dot_runs` and `triton_runs` answer for it, so every
     kernel choice and refusal acts as on that GPU while a step traces and lowers for one on
@@ -80,17 +81,18 @@ def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
     (`interpreted_target`): an interpreted check of that device's route on a CPU. `portable`, the program
     is compiled for any GPU of the generation (a canonical target's compile-only devices,
     `compile_only_gpus`), not one host's own: a kernel whose compiled plan holds to its
-    GPU's model alone (cuDNN's) does not lower in it. None assumes nothing. JAX keys its trace and compile
+    GPU's model alone (cuDNN's) does not lower in it. `rime`, Rime's PJRT plugin compiles the program for
+    that generation (`xla_lowers` false), not XLA. None assumes nothing. JAX keys its trace and compile
     caches on the device assumed (`dew._cache.KERNEL_ASSUMED`), so a function jitted for one traces again
     for another."""
     from dew import _facts
 
     if isinstance(generation, GpuTarget):
         value = Assumption(generation.generation, generation, _facts.stated(generation), interpreted,
-                           portable)
+                           portable, rime)
     else:
         value = None if generation is None else Assumption(generation, interpreted=interpreted,
-                                                           portable=portable)
+                                                           portable=portable, rime=rime)
     with reassumed(value):
         yield
 
@@ -672,16 +674,18 @@ def device_generation() -> str:
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
     names. A call placed off the process's default backend (`placed_platform`),
     as a host-layout run's on a GPU host's CPU, takes its platform's name, so
-    every choice keyed on the target follows it there; one placed on Rime's
-    plugin (`RIME_PLATFORMS`), its GPU's own whichever backend is the default, so
-    a CUDA process's arrays on Rime's plugin read their GPU's.
+    every choice keyed on the target follows it there; one placed on a GPU its
+    GPU's own, where the default backend is a GPU's too (XLA's CUDA backend or
+    Rime's plugin, which one process may hold both of), the GPU is Rime's
+    plugin's, or an abstract mesh states it.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    platform = placed_platform()
-    if platform != jax.default_backend() and platform not in RIME_PLATFORMS and (
-            platform != 'gpu' or jax.sharding.get_abstract_mesh().abstract_device is None):
+    platform, default = placed_platform(), jax.default_backend()
+    on_its_gpu = is_gpu(platform) and (is_gpu(default) or platform in RIME_PLATFORMS
+                                       or jax.sharding.get_abstract_mesh().abstract_device is not None)
+    if platform != default and not on_its_gpu:
         return platform
     return _generation(placed_device())
 
@@ -1471,10 +1475,11 @@ def xla_lowers() -> bool:
     """Whether XLA compiles the programs a call traces into, and so lowers its kernel languages (Pallas's
     Mosaic GPU, Triton and TPU, cuDNN, CUTLASS): every backend's but Rime's PJRT plugin's (`RIME_PLATFORMS`),
     which compiles StableHLO itself and runs Rime's composites, within a non-interpreted `assumed` the
-    assumed target's, which XLA compiles for, and within a platform's branch (`lowered_by_each`) that
-    platform's. A selector refuses a kernel of those languages where it does not (`selection.Kernel`)."""
+    assumed target's, which XLA compiles for unless Rime's plugin is assumed to (`assumed`'s `rime`), and
+    within a platform's branch (`lowered_by_each`) that platform's. A selector refuses a kernel of those
+    languages where it does not (`selection.Kernel`)."""
     if (found := assumption()) is not None and not found.interpreted:
-        return True
+        return not found.rime
     return not _rime_lowers(placed_platform())
 
 
