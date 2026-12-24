@@ -79,72 +79,83 @@ def _by_key_heads(x, key_heads: int):
     return jnp.sum(x.reshape(batch, length, key_heads, heads // key_heads, width), axis=3)
 
 
-def _walk(k, v, beta, exps, h0, chunks, decay: str):
+def _walk(k, v, beta, exps, h0, reads, chunks, decay: str):
     """The WY form and the state walk: `(W, inverse, H_c, V_new, final)`."""
-    w, u, inverse = _rime_composites.recurrence_chunk_wu(k, v, beta, exps, chunks, decay=decay)
-    states, corrected, final = _rime_composites.recurrence_chunk_h(k, w, u, exps, h0, chunks, decay=decay,
-                                                               has_state_out=True)
+    w, u, inverse = _rime_composites.recurrence_chunk_wu(k, v, beta, exps, reads=reads, chunks=chunks,
+                                                         decay=decay)
+    states, corrected, final = _rime_composites.recurrence_chunk_h(k, w, u, exps, h0, chunks=chunks,
+                                                               decay=decay, has_state_out=True)
     return w, inverse, states, corrected, final
 
 
-def _forward(query, key, value, g, beta, state, chunks, scale: float, decay: str, keep: bool):
+def _forward(query, key, value, g, beta, state, reads, chunks, scale: float, decay: str, keep: bool):
     begins = _segment_begins(chunked.dense_table(*value.shape[:2]) if chunks is None else chunks,
                              value.shape[1])
     exps = None if g is None else _cumulated(g, begins)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
-    w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, chunks, decay)
-    out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks, decay=decay)
+    w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, reads, chunks, decay)
+    out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks=chunks,
+                                              decay=decay)
     memory = checkpoint_name((w, inverse, states, corrected), Residual.DELTA_MEMORY) if keep else None
-    return (out, final), (scaled, key, value, beta, exps, begins, state, chunks, memory)
+    return (out, final), (scaled, key, value, beta, exps, begins, state, reads, chunks, memory)
 
 
 def _backward(scale: float, decay: str, keep: bool, residual, cotangent):
-    scaled, key, value, gates, exps, begins, state, chunks, memory = residual
+    scaled, key, value, gates, exps, begins, state, reads, chunks, memory = residual
     dout, dfinal = cotangent
     if memory is None:
         # Rebuilt once the cotangents arrive, so no layer's memory waits at the forward's peak (row 15043).
-        (key, value, gates, exps, state), dout = jax.lax.optimization_barrier(
-            ((key, value, gates, exps, state), dout))
-        memory = _walk(key, value, gates, exps, state, chunks, decay)[:4]
+        (key, value, gates, exps, state, reads), dout = jax.lax.optimization_barrier(
+            ((key, value, gates, exps, state, reads), dout))
+        memory = _walk(key, value, gates, exps, state, reads, chunks, decay)[:4]
     w, inverse, states, corrected = memory
     dout = dout.astype(value.dtype)
     exits, dh0, dcorrected = _rime_composites.recurrence_chunk_bwd_dq_dh(
-        scaled, key, dout, w, exps, dfinal.astype(jnp.float32), chunks, decay=decay)
+        scaled, key, dout, w, exps, dfinal.astype(jnp.float32), chunks=chunks, decay=decay)
     dq, dk, dw, *dg_scores = _rime_composites.recurrence_chunk_bwd_wy_key(
-        scaled, key, corrected, dout, states, exits, dcorrected, exps, chunks, decay=decay)
-    dk_wy, dv, dbeta, *dg_weights = _rime_composites.recurrence_chunk_wu_bwd(
-        key, value, gates, inverse, dw, dcorrected, exps, chunks, decay=decay)
+        scaled, key, corrected, dout, states, exits, dcorrected, exps, chunks=chunks, decay=decay)
+    # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and the
+    # reads' through `W` and its rows (`recurrence_chunk_wu_bwd`).
+    dk_wy, dv, dbeta, *rest = _rime_composites.recurrence_chunk_wu_bwd(
+        key, value, gates, inverse, dw, dcorrected, exps, reads=reads, chunks=chunks, decay=decay)
+    dg_weights, dreads = (rest[0] if exps is not None else None), (rest[-1] if reads is not None else None)
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk.astype(jnp.float32) + dk_wy.astype(jnp.float32), key_heads).astype(key.dtype)
-    dg = None if exps is None else _uncumulated(dg_scores[0] + dg_weights[0], begins)
-    return dq, dk, dv, dg, dbeta, None if state is None else dh0, None
+    dg = None if exps is None else _uncumulated(dg_scores[0] + dg_weights, begins)
+    if dreads is not None:
+        dreads = _by_key_heads(dreads.astype(jnp.float32), reads.shape[2]).astype(reads.dtype)
+    return dq, dk, dv, dg, dbeta, None if state is None else dh0, dreads, None
 
 
-def _primal(query, key, value, g, beta, state, chunks, scale: float, decay: str, keep: bool):
-    return _forward(query, key, value, g, beta, state, chunks, scale, decay, keep)[0]
+def _primal(query, key, value, g, beta, state, reads, chunks, scale: float, decay: str, keep: bool):
+    return _forward(query, key, value, g, beta, state, reads, chunks, scale, decay, keep)[0]
 
 
 rule = derivatives.bind(
     derivatives.Statement("test_the_rime_delta_rule_holds_its_orders",
-                          law=derivatives.Reverse(_forward, _backward), nondiff_argnums=(7, 8, 9)),
+                          law=derivatives.Reverse(_forward, _backward), nondiff_argnums=(8, 9, 10)),
     derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 """The chunked delta rule on Rime's launches, `(out, final)`: queries and keys `[B, T, Hk, Dk]` (normalized as
 the layer wants them), values `[B, T, Hv, Dv]` (value head `i` reading key head `i // (Hv / Hk)`), the natural
 log decay a token `g` (`[B, T, Hv]` a head's, `[B, T, Hv, Dk]` a key dimension's, None without one), the write
-gates `[B, T, Hv]` fp32, each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, and a packed row's chunk
-table (`chunk_table`) or None; `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether
-the backward reads the forward's memory or rebuilds it (`recomputed_memory`). The output in the values' dtype,
-the final state fp32."""
+gates `[B, T, Hv]` fp32, each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, the correction's reads of
+its own `[B, T, Hk, Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + beta k v^T`)
+or None (the keys'), and a packed row's chunk table (`chunk_table`) or None; `scale` the queries', `decay`
+Rime's name of the decay's kind, `keep` whether the backward reads the forward's memory or rebuilds it
+(`recomputed_memory`). The output in the values' dtype, the final state fp32."""
 
 
-def local_rule(query, key, value, g, beta, state, starts=None, *, segments: int | None, scale: float):
+def local_rule(query, key, value, g, beta, state, starts=None, reads=None, *, segments: int | None,
+               scale: float):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]` at most `segments` a row, each a sequence of its own, the row's first
-    taking `state` unless it begins a document of its own."""
+    taking `state` unless it begins a document of its own, and the correction's reads of its own where it
+    erases along them, read in the keys' dtype as the WY launch reads its keys."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     chunks = None if starts is None else chunk_table(starts, segments)
     wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
-    return rule(query, key, value, *wide, chunks, scale, decay, not recomputed_memory())
+    reads = None if reads is None else reads.astype(key.dtype)
+    return rule(query, key, value, *wide, reads, chunks, scale, decay, not recomputed_memory())
