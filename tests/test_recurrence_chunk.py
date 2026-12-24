@@ -951,8 +951,8 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
-    each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
-    `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
+    each document entering its slot of the table of memories (`Chunk.loads`; the chunk and forks tables its
+    walks read, laid from the documents' firsts, `rime_delta.document_tables`) and a storing one leaving its final in a held slot, its output, the row's last
     memory and every operand's gradient, the given memories' included, a 16-bit call's (`narrowed_draw`), on
     par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
     the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
@@ -961,11 +961,10 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     from dew.nn.kernels import rime_delta
 
     def ours(operands):
-        forked = entering_documents(operands)
+        forked = entering_documents(operands, by_firsts=True)
         out, final = rime_delta.local_rule(
-            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state,
-            forked.starts,
-            None, forked.loads, forked.stores, segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
+            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state, None, None,
+            forked.firsts, forked.loads, forked.stores, segments=None, scale=hooks.scale, held=HELD)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
     def alone(hooks, piece):
@@ -991,7 +990,8 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     whose documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the
     row's last memory and every gradient on par from float64 with each document alone on Rime's route
     (`assert_forked_on_par`, check 1); its documents given by their starts or by their first slots alone
-    (`by_firsts`: no `Chunk.starts`, its rows packed by the documents' firsts, `Forked.starts`)."""
+    (`by_firsts`: no `Chunk.starts`), its chunks laid from the documents' firsts either way
+    (`rime_delta.document_tables`)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,

@@ -1104,10 +1104,10 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 """The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
+    TRANSITION,
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
-    Requirement('form', lambda case: ((case.erase in ('tied', 'read', 'untied') if case.delta
-                                       else not case.transition)
+    Requirement('form', lambda case: ((not case.delta or case.erase in ('tied', 'read', 'untied'))
                                       and (not case.forked or case.slots is not None)),
                 "a form other than the delta rule's erase along its keys or along reads of its own (a read "
                 "erase's, an untied one's laid tokens), or the linear rule's write at its gate, beside a "
@@ -1157,11 +1157,11 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     starts = None if segments is None else jax.ShapeDtypeStruct((batch, length), jnp.bool_)
     forks = None if slots is None else jax.ShapeDtypeStruct((batch, documents), jnp.int32)
 
-    def launches(query, key, value, g, beta, state, starts, reads, loads, stores):
+    def launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores):
         def ruled(query, key, value, g, beta, state, reads):
-            return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, loads, stores,
-                                         segments=segments, scale=key_width ** -0.5, held=held, delta=delta,
-                                         readout=state_read)
+            return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads,
+                                         stores, segments=segments, scale=key_width ** -0.5, held=held,
+                                         delta=delta, readout=state_read)
         operands = (query, key, value, g, beta, state, reads)
         if not training:
             return ruled(*operands)
@@ -1169,7 +1169,7 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
 
     with _rime_composites.planned(sm) as verdicts:
         jax.eval_shape(launches, keys, keys, values, g, scalars, state, starts, keys if reads else None,
-                       forks, forks)
+                       forks, forks, forks)
     return bool(verdicts) and all(reason is None for _, reason in verdicts)
 
 
@@ -1660,9 +1660,7 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
     varying = bool(jax.typeof(value).mat.varying) if varying is None else varying
-    # A forked call packs its rows by its documents' firsts where it gives no starts (`rime_rule`).
-    packed = starts is not None or forked is not None
-    segments = (value.shape[1] if max_segments is None else max_segments) if packed else None
+    segments = _documents_bound(starts, forked, max_segments, value.shape[1])
     return PortCase(bound=bound, varying=varying, dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     call=call, family=family, device=device, product=product, delta=delta,
@@ -1671,6 +1669,15 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size,
                     tokens=tuple(shard_value.shape[:2]), segments=segments, wide=wide, erase=erase,
                     slots=_slots_entered(forked, state), state_read=state_read)
+
+
+def _documents_bound(starts, forked: Forked | None, max_segments: int | None, length: int) -> int | None:
+    """A packed call's documents' bound, its chunk table's (`rime_delta.chunk_table`, `PortCase.segments`):
+    `max_segments`, or its `length` tokens; None unpacked, and for a forked call, whose chunks are laid from
+    its documents' firsts (`rime_delta.document_tables`)."""
+    if starts is None or forked is not None:
+        return None
+    return length if max_segments is None else max_segments
 
 
 def _slots_entered(forked: Forked | None, state) -> tuple[int, int, int] | None:
@@ -1987,22 +1994,21 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
     row's first taking `state` unless its first token begins a document of its own; a forked call's
     (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave, its rows packed by its documents' firsts where it gives no starts
-    (`Forked.starts`, as `port_case` plans it); the linear rule's where not `delta`; each query reading the
-    state `state_read` names (`_read_state`)."""
+    Dv]` or of those its documents leave, its chunks laid from its documents' firsts whether it gives starts
+    or its firsts alone (`rime_delta.document_tables`); the linear rule's where not `delta`; each query
+    reading the state `state_read` names (`_read_state`)."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
-    if forked is not None and starts is None:
-        starts = forked.starts(value.shape[1])
     scale = key.shape[-1] ** -0.5 if scale is None else scale
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
-    loads, stores = (None, None) if forked is None else (forked.loads, forked.stores)
-    operands = (query, key, value, g, beta, state, None if starts is None else jnp.asarray(starts, bool),
-                None if reads is None else reads.astype(dtype), loads, stores)
+    firsts, loads, stores = (None,) * 3 if forked is None else (forked.firsts, forked.loads, forked.stores)
+    starts = None if starts is None or forked is not None else jnp.asarray(starts, bool)
+    operands = (query, key, value, g, beta, state, starts, None if reads is None else reads.astype(dtype),
+                firsts, loads, stores)
     # A forked call's table of memories has its slots beside its rows; its documents' slots are a row's.
     table = memory if forked is None else jax.sharding.PartitionSpec(memory[0], None, *memory[1:])
     documents = jax.sharding.PartitionSpec(memory[0], None)
-    specs = (four, four, four, decays, three, table, resets, four, documents, documents)
+    specs = (four, four, four, decays, three, table, resets, four, documents, documents, documents)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
         rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held,
@@ -2505,9 +2511,7 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
               else forked_tables(state.shape[1], forked.held, forked.entry, product))
     _, shard_key, shard_value, *_ = shards
     shard = (*shard_value.shape[:2], key.shape[-1], (shard_key.shape[-2], *shard_value.shape[-2:]))
-    # A forked call packs its rows by its documents' firsts where it gives no starts (`rime_rule`).
-    packed = starts is not None or forked is not None
-    segments = (value.shape[1] if max_segments is None else max_segments) if packed else None
+    segments = _documents_bound(starts, forked, max_segments, value.shape[1])
     case = scan_case(value, key, chunk_size, shard, padded=True, call=call, product=product,
                      forked=forked is not None, dtype=dtype, tables=tables, segments=segments,
                      slots=_slots_entered(forked, state), wide=wide)

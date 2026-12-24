@@ -85,7 +85,7 @@ def test_a_forked_calls_entry_writes_are_as_exact_as_each_document_alone():
     assert_forked_on_par('xla', OJA, forked_draw, 'forked gated oja', seeds=16)
 
 
-@pytest.mark.parametrize('named', ('fla', 'mosaic_gpu'))
+@pytest.mark.parametrize('named', ('fla', 'mosaic_gpu', 'rime'))
 def test_a_kernel_named_for_the_delta_rule_refuses_no_oja_call(named):
     """A forked call of Oja's rule, and one inside a shard_map that checks varying axes, under a native kernel
     named for the delta rule (`generation.chosen`): each handed to the portable math by its erase along the
