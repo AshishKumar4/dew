@@ -267,7 +267,7 @@ class HarnessSource:
                         worker.start()
                     atexit.register(self._exit_hook)
                     self._started = True
-                self._records[future] = _Running()
+                self._records[future] = _Running(version)
                 self._queue.put(functools.partial(self._trial, future, task, group, sample, version))
             future.add_done_callback(self._forget_record)
             futures.append(future)
@@ -293,6 +293,13 @@ class HarnessSource:
                     continue
                 record.cancelled = True
                 self._interrupt(record)
+
+    def oldest_version(self, future: Future[Session]) -> int | None:
+        """The version a running trial was submitted under, None for one still queued: its agent's calls reach
+        the engine through the gateway, which tells their versions once the trial ends."""
+        with self._lock:
+            record = self._records.get(future)
+            return None if record is None or record.process is None else record.version
 
     def _interrupt(self, record: _Running) -> None:
         """Send a trial's process group SIGINT, once, and arm its escalation. The caller holds the lock."""
@@ -493,6 +500,8 @@ class _Running:
     past `trial_timeout`, its running command, the timer of its next escalation, and whether its
     output has closed."""
 
+    version: int
+    """The version it was submitted under."""
     cancelled: bool = False
     expired: bool = False
     process: subprocess.Popen[bytes] | None = None

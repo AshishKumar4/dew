@@ -19,7 +19,7 @@ from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Placement
 from dew.optim_schedules import held_rates, scaled_rates
 from dew.state import TrainState, apart, together
-from dew.training._fit import FitPlan, FitRun, counted_step, read_batch
+from dew.training._fit import FitPlan, FitRun, counted_step, read_batch, stream_reopened
 from dew.training.cooldown import Pending, decay, resolved, schedule_ended
 from dew.training.diloco import rated, rates_set
 from dew.training.interval import Interval, TokenClock
@@ -78,7 +78,8 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
     cooled, done, cut = state, 0, False
     # A rollout run's branch draws from its own states named by its step (`rollout._branched`).
     with _branched(trainer.rollout, f"cooldown-{run.current}"):
-        branched.train = trainer._prefetched(plan, branched, plan.dataset.train(run.partition), position)
+        opened = stream_reopened(run, plan.dataset, run.partition)
+        branched.train = trainer._prefetched(plan, branched, opened, position)
         try:
             ends = plan.dataset.token_ends
             while done < steps:
@@ -129,6 +130,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
     released(apart(cooled)[0])
     restored = together(restore(), frozen)
     if reading:
-        run.train = trainer._prefetched(plan, run, plan.dataset.train(run.partition), position)
+        opened = stream_reopened(run, plan.dataset, run.partition)
+        run.train = trainer._prefetched(plan, run, opened, position)
     run.other += time.perf_counter() - began
     return restored, cut

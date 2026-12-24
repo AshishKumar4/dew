@@ -12,7 +12,7 @@ experts one stacked kernel run as grouped matmuls (`expert_dispatch`), as a rout
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -25,10 +25,9 @@ from dew.nn.activations import silu
 from dew.nn.residuals import Residual
 
 from .dense import noted_amax
-from .expert_low_rank import LowRankSite
 from .expert_parameters import VALUE_EXPERT_AXES
 from .expert_routes import Gathered, expert_sizes
-from .kept_slices import BankReads, KeptSite, beside_kept, stated_updates
+from .kept_slices import BankProjection, BankReads, beside_kept
 from .moe import (
     ExpertLinear,
     Layered,
@@ -68,34 +67,8 @@ class ValueExperts:
 
 
 @dataclasses.dataclass(frozen=True)
-class ValueProjection:
-    """`RoutedValues`' projection of its dispatched rows (`moe.expert_dispatch`'s `project`), a record of
-    what it reads, so the dispatch's span keys every layer's alike (`moe.ExpertProjection`, row 16953): its
-    grouped product's implementation and precision, the compute dtype, and whether its one kernel holds a
-    delayed-scaling NVFP4 history (`delayed`, row 12721), whose tensor scale the parameters it is handed
-    hold after it."""
-
-    implementation: str
-    precision: PrecisionLike
-    dtype: Dtype
-    delayed: tuple[bool, ...]
-    updates: tuple[LowRankSite | None, ...] = ()
-    """An adapter's update of its bank (`ExpertLinear.low_rank`), its factors past the scale; () for none
-    (`kept_slices.stated_updates`)."""
-    kept: KeptSite | None = None
-    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
-    variants: int = 1
-    """The groups an expert its dispatch counts, an adapter set's one an adapter (`moe.ExpertProjection`)."""
-    accepts_mxfp8: ClassVar[bool] = True
-
-    def plain(self) -> Self:
-        """The projection of rows no adapter's own experts take (`kept_slices.beside_kept`)."""
-        return dataclasses.replace(self, kept=None)
-
-    def alone(self, updates: tuple[LowRankSite | None, ...]) -> Self:
-        """The projection of rows an adapter's own experts take, a matrix a group, with those groups'
-        `updates`."""
-        return dataclasses.replace(self, kept=None, variants=1, updates=stated_updates(updates))
+class ValueProjection(BankProjection):
+    """`RoutedValues`' projection of its dispatched rows, by its one bank."""
 
     def __call__(self, tokens, sizes, expert_ids, parameters) -> Projected:
         if self.kept is not None:

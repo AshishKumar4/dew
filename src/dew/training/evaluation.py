@@ -406,9 +406,10 @@ class _LossSums:
     def reduced(self, objective: Objective[Loss, Effects], mesh: Mesh
                 ) -> tuple[np.ndarray, np.ndarray] | None:
         """The sums' loss and whether it has support, unchecked, reduced where the sums are (`reduction`)
-        and read home on every rank; None where nothing was summed."""
-        reduction = self.reduction(objective, mesh)
-        return None if reduction is None else collective_host(reduction, phase="validation loss")
+        and read home on every rank; None where nothing was summed, the rank taking part in the read home
+        all the same, as its peers that summed some do (row 19918: a rank that summed none of a depth one
+        peer reported alone skipped the round that peer entered)."""
+        return collective_host(self.reduction(objective, mesh), phase="validation loss")
 
     def reduction(self, objective: Objective[Loss, Effects], mesh: Mesh):
         """The sums reduced on the devices of `mesh` that hold them (`Objective.reduce_loss`), traced under
@@ -449,6 +450,14 @@ class _Accumulators:
 
 type _PassTotals = dict[int, tuple[_Accumulators, _LossSums]]
 """A split's metrics and loss sums of each pass by its depth (`PassReports.by_depth`)."""
+
+
+def _agreed_depths(passes: _PassTotals) -> list[int]:
+    """The depths every process finalizes, in order: each process's own (`from_every_process`), so a depth
+    one process's reports alone named (a host `evaluate`'s diagnostic of its own rows) meets its peers at the
+    same agreements, finalized of nothing where a process scored none of it (row 19827: each process walked
+    its own depths into the finalizing agreements)."""
+    return sorted({depth for depths in from_every_process(sorted(passes)) for depth in depths})
 
 
 def _agree_configuration(
@@ -647,8 +656,9 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             loss_value = loss_sums.value(objective, mesh)
             if loss_value is not None and f'{split}/loss' not in scores:
                 scores[f'{split}/loss'] = loss_value
-            for depth in sorted(passes):
-                (held, sums), named = passes[depth], f"{split}/pass_{depth}"
+            for depth in _agreed_depths(passes):
+                held, sums = passes.get(depth, (_Accumulators(), _LossSums()))
+                named = f"{split}/pass_{depth}"
                 scores.update(_finalized(metrics, held, split=named, root=root))
                 pass_loss = sums.value(objective, mesh)
                 if pass_loss is not None:

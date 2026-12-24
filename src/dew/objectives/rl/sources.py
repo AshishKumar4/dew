@@ -12,7 +12,7 @@ record of each call with the observation that followed it, and its finite
 verifier reward. Each turn submits the observation's context and steps the
 environment with the drawn action; the episode becomes a `Session` through
 `session_of`, as `EpisodeCollector`'s do, so both feed one packer. Each
-call keeps the version its request was submitted under, so a session that
+call keeps the version its draw reports (`Draw.version`), so a session that
 spans a weight push carries both versions.
 
 The statuses follow the scheduler's failure policy. An infrastructure
@@ -47,7 +47,7 @@ from uuid import uuid4
 import jax
 
 from dew.inference.engine import settled
-from dew.inference.rollouts import INFRASTRUCTURE, Draw, RolloutServer, counted
+from dew.inference.rollouts import INFRASTRUCTURE, DatedDraws, Draw, RolloutServer, counted
 
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
@@ -74,10 +74,22 @@ def _draw_failure(drawn: Future[Draw]) -> str | None:
     raise failure
 
 
+def _drawn_by(server: RolloutServer, draw: Future[Draw], submitted: int) -> int | None:
+    """The version `draw`, of a session submitted under `submitted`, is being drawn by or was: as `server`
+    says where it can (`DatedDraws`), else `submitted`. None for one its engine gave nothing of."""
+    if not draw.done():
+        return server.drawing_version(draw) if isinstance(server, DatedDraws) else submitted
+    return None if draw.cancelled() or draw.exception() is not None else draw.result().version
+
+
 @dataclass
 class _Handle:
+    version: int
+    """The version the session was submitted under."""
     wake: threading.Event = field(default_factory=threading.Event)
     cancelled: bool = False
+    first: Future[Draw] | None = None
+    """The session's first call, None before it."""
 
 
 class EnvironmentSource:
@@ -129,7 +141,7 @@ class EnvironmentSource:
             self._serial += 1
         futures = []
         for sample in range(samples):
-            handle = _Handle()
+            handle = _Handle(version)
             drawn = jax.random.fold_in(key, sample)
             identity = EpisodeId(serial, 0, sample, tuple(int(word) for word in jax.random.key_data(drawn)))
             future = self._pool.submit(self._run, task, identity, version, drawn, handle, counted_by)
@@ -150,6 +162,13 @@ class EnvironmentSource:
                 handle.cancelled = True
                 handle.wake.set()
 
+    def oldest_version(self, future: Future[Session]) -> int | None:
+        """The version an unfinished session's first call is or was drawn by: the server's only rises."""
+        with self._lock:
+            handle = self._handles.get(future)
+        return None if handle is None or handle.first is None else _drawn_by(
+            self.server, handle.first, handle.version)
+
     def close(self) -> None:
         """Cancel every session and wait for the running ones to release their environments."""
         with self._lock:
@@ -169,6 +188,7 @@ class EnvironmentSource:
         if handle.cancelled:
             return None
         pending = self.server.submit(context, self.max_new_tokens, key=key, **counted_by)
+        handle.first = handle.first or pending
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
@@ -262,6 +282,8 @@ class PromptSource:
             raise ValueError("a rollout generates at least one token")
         self.server, self.reward, self.decode, self.max_new_tokens = server, reward, decode, max_new_tokens
         self._scorers = ThreadPoolExecutor(max_workers=scorers, thread_name_prefix="dew-reward")
+        self._draws: dict[Future[Session], tuple[Future[Draw], int]] = {}
+        """Each unfinished rollout's draw, and the version it was submitted under."""
 
     def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
                loop_passes: int | None = None) -> list[Future[Session]]:
@@ -281,6 +303,11 @@ class PromptSource:
         for future in futures:
             future.cancel()
 
+    def oldest_version(self, future: Future[Session]) -> int | None:
+        """The version an unfinished rollout is or was drawn by."""
+        held = self._draws.get(future)
+        return None if held is None else _drawn_by(self.server, *held)
+
     def close(self) -> None:
         """Stop the reward threads: a reward running finishes, and a rollout whose reward has not
         started is cancelled. The caller closes the server; this method does not."""
@@ -292,7 +319,7 @@ class PromptSource:
         if failed is not None:
             return Session(task.id, "", 0, 0, (), Status.INFRA_ERROR, None, {}, failed, source)
         draw = drawn.result().checked(self.server.sampling)
-        if draw.version != version:
+        if draw.version < version:
             return Session(task.id, "", 0, 0, (), Status.INFRA_ERROR, None, {},
                            f"draw: served by version {draw.version}, submitted under {version}", source)
         return scored_draw(task.id, 0, Call.of(draw), self.decode(draw.response(self.server.sampling)),
@@ -325,9 +352,11 @@ class PromptSource:
 
         def withdrawn(done: Future[Session]) -> None:
             # A rollout cancelled (`cancel`) withdraws its draw.
+            del self._draws[done]
             if done.cancelled():
                 drawn.cancel()
 
+        self._draws[scored] = drawn, version
         drawn.add_done_callback(chained)
         scored.add_done_callback(withdrawn)
         return scored

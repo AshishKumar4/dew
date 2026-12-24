@@ -47,8 +47,8 @@ finally:
 
 A rollout server samples completions of token prompts and tracks which version of the policy it serves. All of them share one interface, `dew.inference.RolloutServer`:
 
-- `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`.
-- `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens.
+- `submit(prompt_ids, max_new_tokens, key=...)` returns a future `Draw`: the sampled IDs, their log-probabilities under the sampling policy, the raw model's log-probabilities where the server has them, a `finish_reason` (`stop` or `length`) and the policy `version`. Cancelling the future stops the draw on Dew's own server, on vLLM's token route and, at its next chunk, on SGLang. On vLLM's completions endpoint a draw already running finishes and is dropped.
+- `load(variables, version)` sends new weights. Sampling continues meanwhile, so a draw's version is that of the oldest weights that may have produced one of its tokens. A draw that had not begun when the new weights arrived is sampled from them and reports their version. vLLM finishes the draws it is running before it takes new weights, so `load` waits for them. If a push fails, no draw is sent until one succeeds: each fails with `InfrastructureError`, which a scheduler retries.
 
 | Server | Runs on | Sampling it accepts | Raw log-probabilities |
 |---|---|---|---|
@@ -142,6 +142,8 @@ Train on `scheduler.tasks(dataset)`, which lets the scheduler see each batch bef
 | `max_attempts` | `3` | Failed attempts before a sample's group is given up. |
 
 A first submission can be `ahead + sync_every - 1` updates old, so `max_lag` must be at least that.
+
+Long rows can need more memory than one forward over the whole batch leaves. `Trainer(split=S)` trains the `N` packed rows in `S` microbatches with the same update, and `RolloutScheduler(..., rescore_chunk=C)` scores them `C` rows at a time wherever a call scores its rows: the proximal rescoring and the reward's reference penalty. `C` counts one process's rows. One compiled program scores every chunk, the last filled to `C` rows with copies of a row that trains no token.
 
 ### Which rollouts train
 

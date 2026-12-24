@@ -117,8 +117,6 @@ class _RimeBlendCase(Protocol):
     def dtypes(self) -> Sequence[DTypeLike]: ...
     @property
     def size(self) -> int: ...
-    @property
-    def matching_lanes_total(self) -> bool: ...
 
 
 class _NormSpec(Protocol):
@@ -208,9 +206,10 @@ def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
 
 
 @functools.lru_cache(maxsize=256)
-def swiglu_planned(sm: str, io_dtype: str, packed: bool) -> bool:
-    """Whether Rime's native `swiglu` planner admits forward and backward for `(io_dtype, packed)`."""
-    return _accepts_dir(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, packed=packed)
+def swiglu_planned(sm: str, io_dtype: str, up_dtype: str, packed: bool) -> bool:
+    """Whether Rime's native `swiglu` planner admits forward and backward for a gate of `io_dtype` and an up
+    of `up_dtype` (the gate's where packed), apart or `packed`."""
+    return _accepts_dir(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, up_dtype=up_dtype, packed=packed)
 
 
 @functools.lru_cache(maxsize=512)
@@ -220,10 +219,11 @@ def sinkhorn_planned(sm: str, io_dtype: str, dim: int, iters: int) -> bool:
 
 
 @functools.lru_cache(maxsize=512)
-def memory_blend_planned(sm: str, io_dtype: str, streams: int) -> bool:
-    """Whether Rime's native `mhc_stream_mix` planner admits `memory_blend` forward and backward."""
-    return _accepts_dir(
-        _rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend", streams=streams)
+def memory_blend_planned(sm: str, io_dtype: str, streams: int, branch_dtype: str) -> bool:
+    """Whether Rime's native `mhc_stream_mix` planner admits `memory_blend` forward and backward over lanes
+    of `io_dtype` beside a total of `branch_dtype`."""
+    return _accepts_dir(_rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend",
+                        streams=streams, branch_dtype=branch_dtype)
 
 
 @functools.lru_cache(maxsize=256)
@@ -234,11 +234,12 @@ def router_planned(sm: str, top_k: int) -> bool:
 
 @functools.lru_cache(maxsize=512)
 def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
-                       has_weights: bool, has_initial: bool) -> bool:
-    """Whether Rime's native `gather_row` planner admits `(kind, routes, has_weights, has_initial)`."""
+                       has_weights: bool, has_initial: bool, out_dtype: str) -> bool:
+    """Whether Rime's native `gather_row` planner admits `(kind, routes, has_weights, has_initial)` over
+    rows of `io_dtype` into `out_dtype`."""
     return _accepts(
         _rime.codegen_emit_gather_row_ptx, sm, io_dtype=io_dtype, kind=kind,
-        routes=routes, has_weights=has_weights, has_initial=has_initial)
+        routes=routes, has_weights=has_weights, has_initial=has_initial, out_dtype=out_dtype)
 
 
 @functools.lru_cache(maxsize=512)
@@ -394,16 +395,14 @@ def plan_norm_case(case: _RimeNormCase, sm: str) -> bool:
 
 
 def plan_swiglu_case(case: _RimeSwigluCase, sm: str) -> bool:
-    """Query Rime's native planner for a `SwigluCase`."""
-    if len(set(case.dtypes)) != 1:
-        return False
-    tag = io_dtype_tag(case.dtypes[0])
-    return tag is not None and swiglu_planned(sm, tag, case.packed)
+    """Query Rime's native planner for a `SwigluCase`: its gate's dtype and its up's (a packed case's one)."""
+    gate, up = io_dtype_tag(case.dtypes[0]), io_dtype_tag(case.dtypes[-1])
+    return gate is not None and up is not None and swiglu_planned(sm, gate, up, case.packed)
 
 
 def plan_sinkhorn_case(case: _RimeSinkhornCase, sm: str) -> bool:
     """Query Rime's native planner for a `SinkhornCase`."""
-    if not case.square or case.size < 2 or case.iters < 1:
+    if not case.square or case.iters < 1:
         return False
     tag = io_dtype_tag(case.dtypes[0])
     return tag is not None and sinkhorn_planned(sm, tag, case.size, case.iters)
@@ -411,10 +410,10 @@ def plan_sinkhorn_case(case: _RimeSinkhornCase, sm: str) -> bool:
 
 def plan_blend_case(case: _RimeBlendCase, sm: str) -> bool:
     """Query Rime's native planner for a `BlendCase`."""
-    if not case.matching_lanes_total or case.size < 1:
+    if case.size < 1:
         return False
-    tag = io_dtype_tag(case.dtypes[0])
-    return tag is not None and memory_blend_planned(sm, tag, case.size)
+    lanes, total = io_dtype_tag(case.dtypes[0]), io_dtype_tag(case.dtypes[3])
+    return lanes is not None and total is not None and memory_blend_planned(sm, lanes, case.size, total)
 
 
 def rime_planned[C](case: C, plan: Callable[[C, str], bool]) -> bool:
@@ -613,7 +612,8 @@ def rime_sinkhorn_bwd(logits: jax.Array, cotangent: jax.Array, size: int, iters:
 
 def rime_memory_blend_fwd(lanes: jax.Array, mixing: jax.Array, rate: jax.Array,
                           total: jax.Array) -> jax.Array:
-    """Run same-dtype cross-pass memory blend forward via `rime.mhc_stream_mix`."""
+    """Run cross-pass memory blend forward via `rime.mhc_stream_mix`, its lanes' dtype and its total's
+    each their own."""
     size, width = lanes.shape[0], total.shape[-1]
     rows_n = math.prod(total.shape[:-1])
     row_lanes = lanes.reshape(size, rows_n, width).transpose(1, 0, 2).reshape(rows_n, size * width)
@@ -626,12 +626,13 @@ def rime_memory_blend_fwd(lanes: jax.Array, mixing: jax.Array, rate: jax.Array,
 
 
 def rime_memory_blend_bwd(flat_mixing: jax.Array, flat_rate: jax.Array, flat_cot: jax.Array,
-                          size: int, dtype) -> tuple[jax.Array, jax.Array]:
-    """Run same-dtype cross-pass memory blend backward `(dlanes, dtotal)` via `rime.mhc_stream_mix`."""
+                          size: int, dtype, total_dtype) -> tuple[jax.Array, jax.Array]:
+    """Run cross-pass memory blend backward `(dlanes, dtotal)` via `rime.mhc_stream_mix`: the lanes'
+    cotangent in their `dtype`, the total's in its own (`total_dtype`)."""
     rows_n, width = flat_cot.shape[1], flat_cot.shape[2]
     row_cot = flat_cot.transpose(1, 0, 2).reshape(rows_n, size * width).astype(dtype)
     dlanes_row, dtotal_row = composites.mhc_stream_mix(
         row_cot, flat_mixing.astype(jnp.float32), flat_rate.astype(jnp.float32),
-        kind="memory_blend", streams=size, backward=True)
+        kind="memory_blend", streams=size, backward=True, branch_dtype=total_dtype)
     dlanes = dlanes_row.reshape(rows_n, size, width).transpose(1, 0, 2)
     return dlanes, dtotal_row.reshape(rows_n, width)

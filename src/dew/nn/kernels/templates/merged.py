@@ -288,7 +288,9 @@ def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: 
 
 def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarget,
                        family: str | None, epilogue: str | None) -> tuple[emitted.Role, ...]:
-    """Reuse emission across split counts when the program's chunk geometry is unchanged."""
+    """Reuse emission across split counts when the program's chunk geometry is unchanged. A decode step's plan
+    asks this before the step's map, so the launch is traced at one device's operands with no mesh in context
+    (`launches.priced_trace`)."""
     from dew.algebra import fusion
 
     call, padded, stacked, initial, sides = launch
@@ -308,7 +310,7 @@ def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarge
         kernel_fn = _launch if family is None else functools.partial(merged_mosaic.launch, family=family)
         lowered = functools.partial(kernel_fn, **call._asdict(), block=block)
         with generation.as_target(target):
-            traced = jax.make_jaxpr(lowered)(padded, stacked, *initial, *sides)
+            traced = launches.priced_trace(lowered, padded, stacked, *initial, *sides)
             (kernel,) = (eq for eq in programs.equations(traced.jaxpr) if programs.opaque(eq))
             body = kernel.params["jaxprs"][0] if "jaxprs" in kernel.params else kernel.params["jaxpr"]
             return emission.emitted(body, 1 if same else 2, "block" if family is not None else None,

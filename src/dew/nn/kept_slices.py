@@ -17,11 +17,12 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Sequence
-from typing import NamedTuple, Protocol, Self, runtime_checkable
+from typing import ClassVar, NamedTuple, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.typing import Dtype, PrecisionLike
 
 from dew import _cache
 from dew.mesh import LogicalAxes
@@ -184,29 +185,43 @@ class KeptSite:
         return (jnp.where(own < len(self.experts), self.count, ids) // self.variants), own
 
 
-class KeepsExperts(Protocol):
-    """An expert layer's projection (`moe.ExpertProjection`, `value_experts.ValueProjection`) as the runs of
-    its rows read it: which of its banks hold a delayed-scaling history, each bank's update, and the
-    projection of a dispatch of some groups alone (`alone`), its updates `updates`."""
+@dataclasses.dataclass(frozen=True)
+class BankProjection:
+    """An expert layer's projection of its dispatched rows (`moe.expert_dispatch`'s `project`), as a record of
+    what it reads: its grouped products' implementation and precision, the compute dtype, and which of its
+    banks hold a delayed-scaling NVFP4 history (`ExpertLinear.history`, row 12721), whose tensor scales the
+    parameters it is handed hold after its banks. A record is its program's statement, so the dispatch's span
+    (`_stored_primal`) keys every layer's alike; a method of the layer bound to its variables stated none, and
+    each call, derivative, rung and plan traced every expert layer afresh (row 16953)."""
 
-    @property
-    def delayed(self) -> tuple[bool, ...]: ...
-
-    @property
-    def updates(self) -> tuple[LowRankSite | None, ...]: ...
-
-    @property
-    def kept(self) -> KeptSite | None: ...
+    implementation: str
+    precision: PrecisionLike
+    dtype: Dtype
+    delayed: tuple[bool, ...]
+    updates: tuple[LowRankSite | None, ...] = ()
+    """Each bank's adapter update (`ExpertLinear.low_rank`), its factors past the scales; () for none
+    (`stated_updates`)."""
+    kept: KeptSite | None = None
+    """The experts an adapter trains whole (`ExpertLinear.kept`), their matrices last."""
+    variants: int = 1
+    """The groups an expert its dispatch counts: an adapter set's, one an adapter (`Variants`)."""
+    accepts_mxfp8: ClassVar[bool] = True
 
     def __call__(self, tokens, sizes: jax.Array, expert_ids: jax.Array, parameters: tuple
-                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]: ...
+                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        raise NotImplementedError
 
-    def plain(self) -> Self: ...
+    def plain(self) -> Self:
+        """The projection of rows no adapter's own experts take (`beside_kept`)."""
+        return dataclasses.replace(self, kept=None)
 
-    def alone(self, updates: tuple[LowRankSite | None, ...]) -> Self: ...
+    def alone(self, updates: tuple[LowRankSite | None, ...]) -> Self:
+        """The projection of rows an adapter's own experts take, a matrix a group in the layer's own layout,
+        with those groups' `updates`."""
+        return dataclasses.replace(self, kept=None, variants=1, updates=stated_updates(updates))
 
 
-def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathered | formats.MxFp8,
+def beside_kept(project: BankProjection, kept: KeptSite, tokens: jax.Array | Gathered | formats.MxFp8,
                 sizes: jax.Array, ids: jax.Array, parameters: tuple
                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """`project`'s projection of dispatched rows (`moe.Projected`) in a draw or over an adapter set: those
@@ -223,7 +238,7 @@ def beside_kept(project: KeepsExperts, kept: KeptSite, tokens: jax.Array | Gathe
     slots = tokens.slots if isinstance(tokens, Gathered) else None
     landed = None if isinstance(slots, Combined) else slots
 
-    def projected(run: RowRun, through: KeepsExperts, held: tuple) -> tuple:
+    def projected(run: RowRun, through: BankProjection, held: tuple) -> tuple:
         at = run.order if landed is None else landed[run.order]
         out, observed = through(_rows_at(tokens, run.order, at), run.sizes, ids[run.order], held)
         return _scattered(out, at) if isinstance(tokens, formats.MxFp8) else out, observed
@@ -361,5 +376,5 @@ class BankReads:
                   if own is not None))
 
 
-__all__ = ["BankReads", "ExpertBank", "KeepsExperts", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
+__all__ = ["BankProjection", "BankReads", "ExpertBank", "Kept", "KeptSite", "StackedLeaf", "beside_kept",
            "stated_updates", "with_slices"]

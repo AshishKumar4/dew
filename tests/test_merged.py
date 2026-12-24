@@ -771,6 +771,25 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             assert quotes[128] > quotes[64], (target_name, quotes)
 
 
+@pytest.mark.parametrize("axis", ["fsdp", "tensor"])
+@pytest.mark.parametrize("name", ["sm90", "sm100"])
+def test_a_merge_is_priced_on_a_mesh_as_off_it(name, axis):
+    """A decode step's plan prices its split walks' merges before the step's map, under the caller's mesh,
+    whose axis is automatic: a finished merge on Pallas Triton (sm90) and on Mosaic GPU (sm100) costs there
+    what it costs with no mesh. Its launch, traced under that mesh, was refused (`sharding.per_shard`), so a
+    server over two GPUs raised as it started."""
+    target = generation.gpu_target(name)
+    padded = jax.ShapeDtypeStruct((1, 16, 16, 2, 128), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((1, 2, 2, 16, 16), jnp.float32)
+    launch = merged.merge_launch(SPECS["fold"], padded, stacked, queries=4, width=128,
+                                 out_dtype=jnp.bfloat16, out_heads=8)
+    mesh = jax.sharding.AbstractMesh((2,), (axis,), axis_types=(jax.sharding.AxisType.Auto,))
+    with generation.assumed(target):
+        with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+            split = merged.priced_launch(launch, target)
+        assert split is not None and split == merged.priced_launch(launch, target)
+
+
 def _check_exhausted_decode_merges(mosaic: targets.GpuTarget) -> None:
     """Verify `_priced_slices` and `plan` exclude exhausted merges in both priced and unpriced selection,
     falling back to single-slice non-merging or `None` when even deferred one-slice output is refused."""

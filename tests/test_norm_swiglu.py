@@ -13,12 +13,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
+from generation_support import RIME_LAUNCHES
 from jax.sharding import Mesh
 from memory_blend_matrix import portable as blend_portable
 from reference_error import assert_as_exact, assert_fp32_reduction_bound, equations, with_gradients
 from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
+from dew._rime import composites
 from dew.mesh import mesh_axes
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
@@ -165,6 +167,13 @@ def fused_unweighted(epsilon: float, *, axes=None):
 
     return lambda x: norm_swiglu.rms_norm(x, None, epsilon, x.dtype, offset=False, after_cast=False,
                                           portable=portable, inverse_rounded=True, axes=axes)
+
+
+def rime_rows(program, name: str) -> set[tuple[int, ...]]:
+    """The first operand's shape of each of Rime's `name` launches a traced program states (`rime.<name>`
+    composites, `dew._rime.composites`): a launch's rows and their width."""
+    return {each.invars[0].aval.shape for each in equations(program)
+            if each.primitive.name == "composite" and each.params["name"] == f"rime.{name}"}
 
 
 def fused_swiglu(*, axes=None):
@@ -373,14 +382,6 @@ def every_config_of_the_norm_kernels_holds_the_float64_gate(kernel, dtype, opera
                       ("y", "x", "scale"), SEEDS[shape])
 
 
-def every_config_of_the_swiglu_kernels_holds_the_float64_gate(kernel, dtype):
-    """Each block and warp count, over a ragged tail of elements."""
-    xla = gated_product("swiglu", implementation="xla")
-    each_config_holds(kernel, (xla, fused_swiglu(), xla),
-                      functools.partial(swiglu_operands, (3, 257, 17), dtype), ("y", "gate", "up"),
-                      SEEDS[(3, 257, 17)])
-
-
 def assert_gated_norm_holds(draw, activation, output, name, seeds, form: str = "gate after"):
     """The fused gated norm of `form` keeps XLA's output and gradient dtypes on `draw(0)`, and holds check 1
     for its output and its input, gate and weight gradients, in `output`, over `seeds` draws."""
@@ -456,20 +457,6 @@ def test_the_accurate_swiglu_gate_gradient_holds_where_the_cotangent_times_up_ov
             _, pull = jax.vjp(fused_swiglu(), gate, up)
             dg, _ = pull(dy)
     np.testing.assert_array_equal(dg, jnp.full_like(gate, 2.0 ** 127))
-
-
-@pytest.mark.parametrize("gpu", ["sm90", "sm75"])
-@pytest.mark.parametrize("up", [jnp.float32, jnp.float16])
-def test_a_promoted_swiglus_up_gradient_is_the_forwards_coefficient(up, gpu):
-    """A bf16 gate times an fp32 or fp16 up, the product fp32: the forward multiplies by SiLU rounded to
-    bf16, so the up's gradient at gate = dy = 1 is that coefficient, 0.73046875, not fp32 SiLU's
-    0.7310586 (fp16's 0.73095703125). Interpreted for a GPU whose whole tiles take Mosaic warpgroups and for
-    one with no Mosaic family (an sm75's), whose take Triton's masked launch."""
-    gate = jnp.ones((1, 2048), jnp.bfloat16)
-    with generation.assumed(gpu, interpreted=True):
-        _, pull = jax.vjp(fused_swiglu(), gate, gate.astype(up))
-        d_up = pull(jnp.ones_like(gate, jnp.float32))[1]
-    np.testing.assert_array_equal(d_up, np.full(gate.shape, 0.73046875))
 
 
 def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_ops, implementation):
@@ -683,11 +670,12 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
     assert_fp32_reduction_bound(dpost, exact, magnitudes, terms=branch.shape[-1])
 
 
+@RIME_LAUNCHES
 @pytest.mark.mesh(devices=4)
 def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_kernel_by_its_placement():
     """A bf16 SwiGLU's operands split by an Explicit data axis of two beside an Auto tensor axis of two, no
-    logical axes named, on an H100: the fused kernel takes them, placed as their type places them, the Auto
-    axis whole in its map (`norm_swiglu.shard_spec`), where its admission refused them before any shard was
+    logical axes named, on an H100: Rime's launch takes them, placed as their type places them, the Auto
+    axis whole in its map (`row_maps.shard_spec`), where its admission refused them before any shard was
     mapped (row 17873)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -696,9 +684,10 @@ def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_k
     gate, up = (jax.device_put(jnp.ones((32, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec("data")))
                 for _ in range(2))
     with jax.set_mesh(mesh), generation.assumed("sm90"):
-        assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
+        assert norm_swiglu.swiglu_kernel("rime", gate, up) == "rime"
 
 
+@RIME_LAUNCHES
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
 def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_rows(packed):
@@ -713,18 +702,17 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
     gate, up = (jnp.ones((2, 16, 256), jnp.bfloat16) for _ in range(2))
     split = NamedSharding(mesh, PartitionSpec(None, "data", None))
-    with generation.assumed("sm90"), tuning.seen() as seen:
+    with generation.assumed("sm90"):
         if packed:
             pair = jax.device_put(jnp.stack([gate, up], axis=-2), NamedSharding(
                 mesh, PartitionSpec(None, "data", None, None)))
-            assert norm_swiglu.packed_swiglu_kernel("pallas", pair) == "pallas"
-            jax.make_jaxpr(packed_gated_product("swiglu", implementation="pallas"))(pair)
+            assert norm_swiglu.packed_swiglu_kernel("rime", pair) == "rime"
+            program = jax.make_jaxpr(packed_gated_product("swiglu", implementation="rime"))(pair)
         else:
             gate, up = (jax.device_put(each, split) for each in (gate, up))
-            assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
-            jax.make_jaxpr(gated_product("swiglu", implementation="pallas"))(gate, up)
-    rows = {each.arguments.args[0].shape[0] for each in seen
-            if isinstance(each.op, norm_swiglu.SwigluForward)}
+            assert norm_swiglu.swiglu_kernel("rime", gate, up) == "rime"
+            program = jax.make_jaxpr(gated_product("swiglu", implementation="rime"))(gate, up)
+    rows = {shape[0] for shape in rime_rows(program, "swiglu")}
     assert rows == {16}, rows
 
 
@@ -790,6 +778,7 @@ def test_a_swiglu_of_partial_sums_runs_on_their_sums_through_its_public_product(
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@RIME_LAUNCHES
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("form", ["unreduced", "reduced"])
 def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(form):
@@ -802,20 +791,20 @@ def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(fo
 
     def pulled(x, w):
         pair, gate, up = _gated_operands(x, w, form)
-        chosen["packed"] = norm_swiglu.packed_swiglu_kernel("pallas", pair)
-        chosen["pair"] = norm_swiglu.swiglu_kernel("pallas", gate, up)
+        chosen["packed"] = norm_swiglu.packed_swiglu_kernel("rime", pair)
+        chosen["pair"] = norm_swiglu.swiglu_kernel("rime", gate, up)
 
         def loss(pair, gate, up):
-            packed = packed_gated_product("swiglu", implementation="pallas")(pair)
-            plain = gated_product("swiglu", implementation="pallas")(gate, up)
+            packed = packed_gated_product("swiglu", implementation="rime")(pair)
+            plain = gated_product("swiglu", implementation="rime")(gate, up)
             return jnp.sum(packed.astype(jnp.float32) + plain.astype(jnp.float32))
 
         return jax.grad(loss, argnums=(0, 1, 2))(pair, gate, up)
 
-    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
-        jax.make_jaxpr(pulled)(*factors)
-    assert chosen == {"packed": "pallas", "pair": "pallas"}, chosen
-    assert any(isinstance(each.op, norm_swiglu.SwigluForward) for each in seen), seen
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        program = jax.make_jaxpr(pulled)(*factors)
+    assert chosen == {"packed": "rime", "pair": "rime"}, chosen
+    assert rime_rows(program, "swiglu"), program
 
 
 @pytest.mark.mesh(devices=4)
@@ -829,7 +818,7 @@ def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_x
     its operands' cotangents as XLA's program does, the output `reduced` over the axis, the map's specs
     carrying its operands' reduction (`sharding.reduced_by`), where their dimensions alone placed its output
     plainly (row 17929's review), and a batch split's rows read off a spec JAX refuses to unpack while it
-    holds a reduction (`norm_swiglu.whole_rows`, row 17979)."""
+    holds a reduction (`row_maps.whole_rows`, row 17979)."""
     mesh, factors = _split_products(jnp.bfloat16, values=False, batch=batch)
 
     def placed(implementation: str):
@@ -846,7 +835,7 @@ def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_x
         with jax.set_mesh(mesh), generation.assumed("sm90"):
             return [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(run, *factors))]
 
-    kernel, portable = placed("pallas"), placed("xla")
+    kernel, portable = placed("rime"), placed("xla")
     assert kernel == portable and kernel[0].reduced == {"data"}, (kernel, portable)
     assert mesh_axes((*kernel[0].partitions, None)[0]) == (("batch",) if batch else ()), kernel
 
@@ -1019,17 +1008,16 @@ def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_ro
                 axis_types=(AxisType.Explicit, AxisType.Auto))
     gate, up = (jnp.ones((32, 256), jnp.bfloat16) for _ in range(2))
     axes = (None, "activation_mlp")
-    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
         if packed:
             pair = jax.device_put(jnp.stack([gate, up], axis=-2),
                                   NamedSharding(mesh, PartitionSpec("data", None, None)))
-            jax.make_jaxpr(fused_packed(axes=axes))(pair)
+            program = jax.make_jaxpr(fused_packed(axes=axes))(pair)
         else:
             split = NamedSharding(mesh, PartitionSpec("data"))
             gate, up = (jax.device_put(each, split) for each in (gate, up))
-            jax.make_jaxpr(fused_swiglu(axes=axes))(gate, up)
-    launched = {each.arguments.args[0].shape for each in seen
-                if isinstance(each.op, norm_swiglu.SwigluForward)}
+            program = jax.make_jaxpr(fused_swiglu(axes=axes))(gate, up)
+    launched = rime_rows(program, "swiglu")
     assert launched == ({(16, 256)} if packed else {(16, 128)}), launched
 
 
@@ -1052,14 +1040,14 @@ def test_a_norm_moves_the_feature_split_without_losing_the_sequence_shards():
         (3, 4096)}
 
 
+@RIME_LAUNCHES
 @pytest.mark.mesh(devices=8)
 def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("data", "fsdp", "tensor"),
                 axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Explicit))
-    with (jax.set_mesh(mesh), generation.assumed("sm90"),
-          generation.chosen(swiglu="pallas"), tuning.seen() as seen):
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(swiglu="rime"):
         placement = NamedSharding(mesh, PartitionSpec("tensor", None, None))
         pair = jax.ShapeDtypeStruct((4, 2, 256), jnp.bfloat16, sharding=placement)
         product = packed_gated_product("swiglu", axes=("activation_batch", "activation_mlp"))
@@ -1067,8 +1055,7 @@ def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     rows = [e.params["in_specs"][0].partitions[0] for e in equations(program)
             if e.primitive.name == "shard_map"]
     assert rows and all(set(mesh_axes(entry)) == {"tensor", "data"} for entry in rows)
-    assert {c.arguments.args[0].shape for c in seen if isinstance(c.op, norm_swiglu.SwigluForward)} == {
-        (1, 512)}
+    assert rime_rows(program, "swiglu") == {(1, 512)}, program
 
 
 @pytest.mark.mesh(devices=4)
@@ -1463,14 +1450,18 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
 class _RowCase(typing.NamedTuple):
     """A row kernel split across two devices (`_row_kernels`): its function, its operands, the dimension of
     each the mesh splits (None: whole on every device), the "auto" selector's verdict on them as placed (None
-    where a case asks none), and whether its mesh holds an Auto axis beside the Explicit one it splits
+    where a case asks none), whether its mesh holds an Auto axis beside the Explicit one it splits
     (`data`, which the read's logical axes name, `RESIDUAL`); both axes active are a 2 x 2 mesh's
-    (`test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard`)."""
+    (`test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard`), and the
+    Rime launches a call naming Rime's launch on an H100 states (`native`, none where the case names none),
+    each its name and the direction its `backward` attribute states (None where its name states it), which it
+    is held to XLA's arithmetic for (check 1)."""
     fn: typing.Callable
     operands: tuple
     splits: tuple
     select: typing.Callable | None = None
     mixed: bool = False
+    native: tuple[tuple[str, bool | None], ...] = ()
 
 
 def _row_kernels() -> dict:
@@ -1503,7 +1494,24 @@ def _row_kernels() -> dict:
         return norm_swiglu.rms_kernel("auto", x, scale, bf16, fp32_statistics=True, branch=branch,
                                       inject=inject)
 
+    def on_h100(entry):
+        # The entry as an H100 lowers it: Rime's launch takes it there.
+        def named(*operands):
+            with generation.assumed("sm90"):
+                return entry(*operands)
+        return named
+
+    def gated_named(chosen: str):
+        return on_h100(lambda x, gate, scale: gated_rms_normalized(x, gate, scale, 1e-6, bf16, "silu",
+                                                                   implementation=chosen))
+
+    def collapsed_named(chosen: str):
+        return on_h100(joined(lambda streams, pre, scale: norms.collapsed_rms_normalized(
+            streams, pre, scale, 1e-6, bf16, scale_offset=True, scale_after_cast=False, fp32_statistics=True,
+            implementation=chosen)))
+
     rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
+    gated = (rows, normal((2, 4, 256)), weight(256))
     injected = (joined(fused_injected(1e-6, bf16)),
                 (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)))
     collapsed = (streams, jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), weight(256))
@@ -1515,13 +1523,21 @@ def _row_kernels() -> dict:
                          (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
         "injected": _RowCase(*injected, (3, 2, None, None), injected_select),
         "injected-streams": _RowCase(*injected, (2, None, None, None), injected_select),
-        "gated": _RowCase(fused_gated(1e-6, bf16, "silu"), (rows, normal((2, 4, 256)), weight(256)),
-                          (2, 2, None)),
+        "gated": _RowCase(fused_gated(1e-6, bf16, "silu"), gated, (2, 2, None)),
         "collapsed": _RowCase(read, collapsed, (3, None, None), collapsed_select),
         "collapsed-streams": _RowCase(read, collapsed, (2, None, None), collapsed_select),
         "collapsed-tokens": _RowCase(read, collapsed, (1, None, None), collapsed_select),
         "collapsed-mixed": _RowCase(joined(fused_collapsed(1e-6, bf16, axes=RESIDUAL)), collapsed,
                                     (3, None, None), collapsed_select, mixed=True),
+        # The public gated norm and collapsed read with Rime's launch named, on operands its planner admits
+        # (rows and a weight of one dtype), beside the same entries with XLA's arithmetic named.
+        **{f"gated-{named}": _RowCase(gated_named(named), (*gated[:2], gated[2].astype(bf16)), (2, 2, None),
+                                      native=(("row_norm_fwd", None), ("row_norm_bwd", None)))
+           for named in ("rime", "xla")},
+        **{f"collapsed-{named}": _RowCase(collapsed_named(named),
+                                          (*collapsed[:2], collapsed[2].astype(bf16)), (2, None, None),
+                                          native=tuple(("mhc_collapsed_norm", way) for way in (False, True)))
+           for named in ("rime", "xla")},
         "sinkhorn": _RowCase(fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,),
                              lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10)),
         "blend": _RowCase(fused_blend(), (normal((4, 2, 4, 256)),
@@ -1540,8 +1556,10 @@ def plain_portable(x, scale):
                           fp32_statistics=True, implementation="xla")
 
 
-ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated", "collapsed", "collapsed-streams",
-             "collapsed-tokens", "collapsed-mixed", "sinkhorn", "blend")
+ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated",
+             pytest.param("gated-rime", marks=RIME_LAUNCHES), "collapsed", "collapsed-streams",
+             "collapsed-tokens", "collapsed-mixed", pytest.param("collapsed-rime", marks=RIME_LAUNCHES),
+             "sinkhorn", "blend")
 
 
 @pytest.mark.mesh(devices=2)
@@ -1553,13 +1571,17 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
     rows, the split moved onto the tokens, and every output placed back as given; bitwise what one device
     computes, but a weight's gradient, whose rows' terms the two devices sum in another order (within the
     fp32 reduction bound). The "auto" selector takes the kernel on those operands as placed, where the case
-    asks it (`_RowCase.select`, a GPU's: an H100's), each had left them to XLA."""
+    asks it (`_RowCase.select`, a GPU's: an H100's), each had left them to XLA. Every output's cotangent is
+    drawn. A public norm naming Rime's launch lowers its sharded step to its composites (`_RowCase.native`,
+    each Rime's native kernel on a GPU) and holds its value and every gradient to the same entry naming
+    XLA's arithmetic, which a backward pulling back zeros fails."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    fn, operands, splits, select, mixed = _row_kernels()[case]
+    fn, operands, splits, select, mixed, native = _row_kernels()[case]
     kernel = case.partition("-")[0]
     out = jax.eval_shape(fn, *operands)
-    seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
+    drawn = iter(jax.random.split(jax.random.key(17026), len(jax.tree.leaves(out))))
+    seed = jax.tree.map(lambda leaf: jax.random.normal(next(drawn), leaf.shape).astype(leaf.dtype), out)
 
     def step(*operands):
         value, pull = jax.vjp(fn, *operands)
@@ -1587,17 +1609,48 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
 
             with generation.assumed("sm90"):
                 jax.eval_shape(selecting, *placed)
-            assert chosen[0] in ("rime", "pallas"), (case, chosen)
+            # Rime's alone where its launch is the family's, a jaxlib lowering none of it XLA's.
+            unlowered = kernel == "sinkhorn" and not composites.rime_composites_supported()
+            assert chosen[0] in (("xla",) if unlowered else ("rime", "pallas")), (case, chosen)
         together = jax.jit(step)(*placed)
     (value, gradients), (value_alone, gradients_alone) = together, alone
     for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     for at, (got, want) in enumerate(zip(gradients, gradients_alone, strict=True)):
-        summed = _summed_across(kernel, at, operands)
+        summed = _summed_across(kernel, at, operands, seed)
         if summed is None:
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        else:
-            assert_fp32_reduction_bound(got, want, *summed)
+            continue
+        assert_fp32_reduction_bound(got, want, *summed)
+        if kernel == "sinkhorn":
+            # Its bound tells a gradient from none: a backward pulling back zeros fails it.
+            with pytest.raises(AssertionError):
+                assert_fp32_reduction_bound(np.zeros_like(want), want, *summed)
+    if native:
+        from reference_error import assert_rows_near
+
+        from dew.nn.kernels.lowered import kernel_calls
+
+        with jax.set_mesh(mesh):
+            lowered, program = jax.jit(step).lower(*placed), jax.make_jaxpr(step)(*placed)
+        launched = {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+        # Each launch's direction, its `backward` attribute's (a forward's alone cannot stand for both).
+        stated = {(each.params["name"], {key: leaves for key, leaves, _ in each.params["attributes"]}.get(
+            "backward", (None,))[0]) for each in equations(program) if each.primitive.name == "composite"}
+        for name, backward in native:
+            assert name in launched and (f"rime.{name}", backward) in stated, (case, name, backward, stated)
+        portable = _row_kernels()[case.replace("rime", "xla")].fn
+
+        def pulled(*operands):
+            value, pull = jax.vjp(portable, *operands)
+            return value, pull(seed)
+
+        truth = jax.jit(pulled)(*operands)
+        for got, want in zip(jax.tree.leaves(alone), jax.tree.leaves(truth), strict=True):
+            got, want = (np.asarray(each, np.float64).reshape(-1, np.shape(each)[-1]) for each in (got, want))
+            assert_rows_near(got, want, case, scaled=3e-2)
+            with pytest.raises(AssertionError):
+                assert_rows_near(np.zeros_like(want), want, case, scaled=3e-2)
 
 
 def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_per_shard():
@@ -1636,26 +1689,35 @@ def test_a_collapsed_read_on_auto_and_explicit_axes_both_active_runs_its_kernel_
     assert not boundary_copies(compiled), boundary_copies(compiled)
 
 
-def _summed_across(kernel: str, at: int, operands) -> tuple | None:
+def _summed_across(kernel: str, at: int, operands, cotangent) -> tuple | None:
     """`(magnitudes, terms)` of a row kernel's gradient of its operand `at` whose sums the two devices of
     `test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device` reassociate (None for one
     each device computes as one does, its rows' own): a norm's weight's, each of its 8 rows' terms the
-    normalized row (each value at most the root of its width) times the cotangent of ones and a gate's
-    activation, summed on each device then across the two; a memory blend's matrix's and rates', XLA's sums
-    over the features of the lanes (and the total less the mixed lanes), its products' magnitudes bounded in
-    float64."""
+    normalized row (each value at most the root of its width) times a cotangent entry (at most its largest)
+    and a gate's activation, summed on each device then across the two; a memory blend's matrix's and
+    rates', XLA's sums over the features of the lanes (and the total less the mixed lanes) times a cotangent
+    entry, its products' magnitudes bounded in float64; a Sinkhorn's logits', its launch's composite's own
+    arithmetic on a CPU (XLA's), whose reverse sums each matrix's rows or columns once a normalization (its
+    columns', then ten alternations' rows' and columns') and once its softmax's, each sum's `size` terms a
+    cotangent entry times a normalized entry at most one, reassociated by each device's shape: its terms at
+    most the matrix's cotangent's absolute sum."""
+    if kernel == "sinkhorn":
+        size = operands[0].shape[-1]
+        drawn = np.abs(np.asarray(cotangent, np.float64)).sum(axis=(-2, -1), keepdims=True)
+        return np.broadcast_to(drawn, operands[0].shape), (2 * 10 + 1) * size
+    peak = max(float(np.abs(np.asarray(leaf, np.float64)).max()) for leaf in jax.tree.leaves(cotangent))
     if kernel in ("norm", "seam", "injected", "gated", "collapsed") and at == len(operands) - 1:
         gate = np.abs(np.asarray(jax.nn.silu(operands[1].astype(jnp.float32)), np.float64))
         factor = gate.max() if kernel == "gated" else 1.0
-        return np.full(operands[at].shape, 8 * np.sqrt(operands[0].shape[-1]) * factor), 8
+        return np.full(operands[at].shape, 8 * np.sqrt(operands[0].shape[-1]) * factor * peak), 8
     if kernel != "blend" or at not in (1, 2):
         return None
     lanes, mixing, _, total = (np.abs(np.asarray(each, np.float64)) for each in operands)
     lane_sums = np.moveaxis(lanes.sum(-1), 0, -1)  # each lane's features summed, `[..., lanes]`
     if at == 1:
-        return np.abs(1 - np.asarray(operands[2], np.float64))[..., None] * lane_sums[..., None, :], \
+        return peak * np.abs(1 - np.asarray(operands[2], np.float64))[..., None] * lane_sums[..., None, :], \
             total.shape[-1]
-    return total.sum(-1)[..., None] + np.einsum('...ij,...j->...i', mixing, lane_sums), \
+    return peak * (total.sum(-1)[..., None] + np.einsum('...ij,...j->...i', mixing, lane_sums)), \
         total.shape[-1] + lanes.shape[0]
 
 
@@ -2041,10 +2103,9 @@ def fused_sinkhorn(*, axes=None):
 
 @pytest.mark.parametrize("size", [4, 5])
 def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(size):
-    """Each `[H, H]` matrix's softmax normalized by Sinkhorn's alternating sums, every step in registers
-    (`norm_swiglu.softmax_sinkhorn`): the matrices and the logits' gradient, its reverse recomputing each
-    round from the states it keeps (every third round's at [4, 4], its first alone at [5, 5]:
-    `sinkhorn_checkpoints`), on par with XLA's loop (check 1), over a ragged count of matrices."""
+    """Each `[H, H]` matrix's softmax normalized by Sinkhorn's alternating sums in Rime's launch
+    (`norm_swiglu.softmax_sinkhorn`): the matrices and the logits' gradient on par with XLA's loop (check 1),
+    over a ragged count of matrices."""
     def draw(index):
         logits = 2.0 * jax.random.normal(drawn_key(29, index), (3, 37, size, size))
         return (logits,), jax.random.normal(drawn_key(30, index), logits.shape)
@@ -2053,17 +2114,27 @@ def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(si
             SEEDS[f"sinkhorn {size}"])
 
 
-@pytest.mark.parametrize(("iters", "kernel"), [(1, "pallas"), (2, "xla")])
-def test_a_six_by_six_sinkhorn_takes_its_launch_where_its_reverse_replays_no_round(iters, kernel):
-    """`sinkhorn_checkpoints`: Pallas's register-only reverse holds `[6, 6]` at `iters=1` alone while Rime's
-    SMEM-checkpointed kernel takes both `iters=1` and `iters=2` when supported."""
-    from dew._rime import composites
+def test_a_gated_product_named_a_kernel_its_swiglu_lacks_is_refused_where_it_is_named():
+    """A SiLU product named `pallas` (`gated_product`, `packed_gated_product`), a norm's kernel and none of a
+    SwiGLU's since its launch is Rime's, is refused as it is named, the SwiGLU's own kernels listed
+    (`norm_swiglu.named`): checked against the norms' names, it passed and raised only at its launch."""
+    for made in (gated_product, packed_gated_product):
+        with pytest.raises(ValueError):
+            made("swiglu", implementation="pallas")
 
-    logits = jax.ShapeDtypeStruct((4096, 6, 6), jnp.float32)
+
+@pytest.mark.parametrize("iters", [1, 20])
+@pytest.mark.parametrize(("size", "kernel"),
+                         [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])
+def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size, kernel, iters):
+    """A hyper-connection's `[H, H]` mixing of one to sixteen streams at one alternation or twenty takes
+    Rime's SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix whose
+    backward's five working matrices one warp cannot hold in an H100's shared memory (thirty-two streams:
+    5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
+    logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
     with generation.assumed("sm90"):
-        assert norm_swiglu.sinkhorn_kernel("pallas", logits, iters) == kernel
-        auto = norm_swiglu.sinkhorn_kernel("auto", logits, iters)
-    assert auto == ("rime" if composites.rime_composites_supported() else kernel)
+        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters)
+    assert chosen == (kernel if composites.rime_composites_supported() else "xla"), chosen
 
 
 def fused_blend(*, axes=None):

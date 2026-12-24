@@ -13,8 +13,8 @@ it, a local layer its last `window` places alone. Each mask place's final states
 head beside a correction the Markov head adds: a gated cell over `markov_rank` features, stepped from zero
 along the block, fed the token drafted before (the anchor first) and the place's states beside the mix of
 the last context token's taps, its latent read out through a projection to the stream (`hidden_out`) and
-the target's head. vLLM folds that projection into the head's rows once (`Inkling2MarkovHead.fold`); Dew
-scores the corrected states, the head being linear in them.
+the target's head: folded into the head's rows once a block where the head is linear in the states it reads,
+as vLLM folds it (`Inkling2MarkovHead.fold`), else by scoring each correction.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import Products, reference_attention
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kv_cache import (
     CURSOR,
     CacheSpec,
@@ -433,7 +433,8 @@ class MarkovHead(nn.Module):
 
     def step(self, state, previous, context):
         """One step of the cell from `state` `[B, r]` after the token `previous` `[B]` under its place's
-        `context` `[B, 3r]`: the next state and its correction to the place's states `[B, D]`."""
+        `context` `[B, 3r]`: the next state and the latent `[B, r]` its correction to the place's states is
+        read out of (`readout`)."""
         narrow, wide = state.dtype, at_least_fp32(state.dtype)
 
         def rounded(x):
@@ -445,7 +446,20 @@ class MarkovHead(nn.Module):
         gate, candidate = rounded(logistic(gate)), rounded(jnp.tanh(candidate))
         kept_state = rounded(gate * state.astype(wide))
         update = rounded(rounded(1.0 - gate) * candidate)
-        return (kept_state + update).astype(narrow), self.hidden_out(jnp.tanh(out).astype(narrow))
+        return (kept_state + update).astype(narrow), jnp.tanh(out).astype(narrow)
+
+    def readout(self, latent):
+        """The correction to a place's states `[B, D]` of a step's `latent` `[B, r]`."""
+        return self.hidden_out(latent)
+
+    def matrix(self) -> tuple[jax.Array, jax.Array] | None:
+        """`readout`'s kernel `[r, D]` and bias where they are all of it: not at init, which makes them, nor
+        where its layer holds more (an adapter's factors, a packed kernel) or its calls are watched."""
+        held = self.hidden_out.variables
+        if self.is_initializing() or watched_or_owned(self.hidden_out) or {
+                name: set(leaves) for name, leaves in held.items()} != {'params': {'kernel', 'bias'}}:
+            return None
+        return held['params']['kernel'], held['params']['bias']
 
 
 class BlockDrafter(nn.Module):
@@ -543,9 +557,18 @@ class BlockDrafter(nn.Module):
         """One step of the Markov head (`MarkovHead.step`)."""
         return self.markov_head.step(state, previous, context)
 
+    def markov_readout(self, latent):
+        """The Markov head's correction to a place's states (`MarkovHead.readout`)."""
+        return self.markov_head.readout(latent)
+
+    def markov_matrix(self) -> tuple[jax.Array, jax.Array] | None:
+        """`markov_readout` as a matrix and its bias (`MarkovHead.matrix`)."""
+        return self.markov_head.matrix()
+
 
 def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of: Callable,
-          softcap: float | None, *, decode: bool, choose: Callable | None = None) -> Draft | None:
+          softcap: float | None, *, decode: bool, choose: Callable | None = None, linear: bool = False
+          ) -> Draft | None:
     """One drafting pass of `drafter` (vLLM's `Inkling2DSparkSpeculator`): its context from `taps` `[B, M,
     T * D]`, the real tokens `valid` marks (every one where None), written to its cache where `decode` (None
     drafts after what the cache holds), and with `tokens` `[B]` drawn after it a block drafted, each token
@@ -553,7 +576,11 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     returns None. `embed` embeds the anchor as the target's first layer reads it. A place's logits are the
     target head's scores (`scores_of`, before its cap) of its states and of its correction, each rounded to
     the states' dtype, summed and rounded again, then capped at `softcap` (vLLM's `markov_logits`,
-    `add_softcap`)."""
+    `add_softcap`). Where the scores are `linear` in their states and the Markov head reads its correction
+    out by a matrix, the target's head scores that matrix's rows once a block, and each place's correction is
+    its latent's product with those scores, `[r, vocab]`: the head's own matrix, many times as large, was read
+    again for each token drafted. The rows are scored apart from the places, which lie split over the devices
+    where a server's rows do, and which no device then needs whole."""
     rows = (tokens if tokens is not None else taps).shape[0]
     contexts, carried = drafter.contexts(taps, valid, rows, decode)
     if tokens is None:
@@ -564,13 +591,25 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     def rounded(x):
         return x.astype(narrow).astype(wide)
 
-    base = rounded(scores_of(hidden))
+    base, folded = scores_of(hidden), None
+    if linear and (out := drafter.markov_matrix()) is not None:
+        kernel, bias = out
+        folded = jnp.split(scores_of(jnp.concatenate([kernel, bias[None]]).astype(narrow)), [kernel.shape[0]])
+
+    def correction(latent):
+        if folded is None:
+            return scores_of(drafter.markov_readout(latent))
+        spread, offset = folded
+        return float32_dot_general(latent, spread.astype(narrow), (((1,), (0,)), ((), ())),
+                                   precision=drafter.precision) + offset
+
+    base = rounded(base)
     context = drafter.markov_context(hidden, carried)
     state = jnp.zeros((rows, drafter.spec.markov_rank), narrow)
     drafted, scored = [tokens.astype(jnp.int32)], []
     for index in range(drafter.spec.block_size - 1):
-        state, correction = drafter.markov_step(state, drafted[-1], context[:, index])
-        logits = rounded(capped_logits(rounded(base[:, index] + rounded(scores_of(correction))), softcap))
+        state, latent = drafter.markov_step(state, drafted[-1], context[:, index])
+        logits = rounded(capped_logits(rounded(base[:, index] + rounded(correction(latent))), softcap))
         chosen = jnp.argmax(logits, axis=-1) if choose is None else choose(index, logits)
         drafted.append(chosen.astype(jnp.int32))
         scored.append(logits)

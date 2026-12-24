@@ -137,6 +137,34 @@ def mode_served_refusals(args) -> dict:
     return {"scoring": scoring, "compiled": compiled.count, "refused": refused}
 
 
+def mode_served_kept_parts(args) -> dict:
+    """A server keeping one part over weights both processes hold (`KeptParts.pooled`), each process asking
+    over its states in its own order, so a pass finds one process's part held and the other's not: they fill
+    and continue together, each process's answers beside a server keeping none's (row 19871)."""
+    from dataclasses import replace
+
+    import jax
+    from test_decision_serving import ANOTHER, TICKET, _numbers, _task, asked_one
+
+    from dew.batch import unboxed
+    from dew.decision.task import Budget
+    from dew.inference.scoring import ScoringServer
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=jax.device_count()).build()
+    pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    task = replace(_task(seed=0), budget=Budget(options=4, lengths=1, counts=("most",)))
+    task = replace(task, variables=jax.tree.map(lambda leaf: jax.make_array_from_callback(
+        np.shape(leaf), pooled, lambda index: np.asarray(leaf)[index]), unboxed(task.variables)))
+    asks = [(TICKET, "team"), (TICKET, "urgent"), (ANOTHER, "team")]
+    order = asks if jax.process_index() == 0 else asks[::-1]
+    kept, plain = ScoringServer(*task.scoring(kept_parts=1)), ScoringServer(*task.scoring())
+    answers = [asked_one(kept, state, name) for state, name in order]
+    return {"computed": [computed for _, computed in answers],
+            "numbers": [_numbers([answer]) for answer, _ in answers],
+            "alone": [_numbers([asked_one(plain, state, name)[0]]) for state, name in order]}
+
+
 def served_run(records: list) -> tuple:
     import jax
     import optax
@@ -217,7 +245,8 @@ def mode_served_step_failure(args) -> dict:
 
 MODES: dict[str, Callable[..., dict]] = {"served_refusals": mode_served_refusals,
                                          "served_rollout": mode_served_rollout,
-                                         "served_step_failure": mode_served_step_failure}
+                                         "served_step_failure": mode_served_step_failure,
+                                         "served_kept_parts": mode_served_kept_parts}
 
 
 if __name__ == "__main__":

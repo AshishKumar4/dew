@@ -1141,3 +1141,45 @@ def test_a_tied_heads_token_table_held_as_its_rows_codes_scores_as_its_decoded_r
                         dew_path(lambda *drawn: run(decoded, *drawn)), draw,
                         f"a tied head's table in {where} memory", seeds=CODED_HEAD_SEEDS, truth_fn=truth,
                         held=None if dtype is None else on_grid)
+
+
+def test_a_part_moved_onto_another_platforms_devices_is_sent_by_a_device_of_theirs_in_its_holders_process():
+    """The parts of an array a CPU-owned run's devices hold over two processes, moved onto a GPU mesh whose
+    devices of each process take the other's rows (`regions.moved`'s exchange, a server's reload): each part
+    sent by a GPU of its holder's process, copied there first, so every send and take of the exchange's one
+    collective is a GPU's (row 19828: its mesh held both platforms' devices, which two clients hold)."""
+    from dew.distributed.regions import _moves
+
+    @dataclasses.dataclass(frozen=True)
+    class Device:
+        id: int
+        platform: str
+        process_index: int
+
+    cpus, gpus = ([Device(first + index, platform, index // 2) for index in range(4)]
+                  for first, platform in ((0, "cpu"), (8, "gpu")))
+    rows = [((2 * index, 2 * index + 2), (0, 4)) for index in range(4)]
+    moves = _moves(dict(zip(cpus, rows, strict=True)), dict(zip(gpus[::-1], rows, strict=True)))
+    assert sorted(meet for *_, meet, _ in moves) == rows
+    for sender, taker, part, meet, holder in moves:
+        assert (sender.platform, taker.platform, holder.platform) == ("gpu", "gpu", "cpu")
+        assert sender.process_index == holder.process_index != taker.process_index and part == meet
+
+
+def test_a_shard_joined_of_parts_it_lands_beside_is_made_on_its_device():
+    """A shard made of parts that two devices hold, and of rows none holds (a padded table's), is made on the
+    device it lands on (`regions.joined_on`), as the host's join makes it (`regions.joined`), none of it
+    read home (row 19920: a serving shard wider than the training FSDP shards round-tripped through host
+    memory)."""
+    import numpy as np
+
+    from dew.distributed.regions import joined, joined_on
+
+    first, second, target = jax.devices()[:3]
+    values = np.arange(24, dtype=np.float32).reshape(6, 4)
+    parts = {((0, 2), (0, 4)): jax.device_put(values[:2], first),
+             ((2, 4), (0, 4)): jax.device_put(values[2:4], second)}
+    region = ((1, 5), (0, 4))
+    made = joined_on(parts, region, np.float32, target)
+    assert made.devices() == {target}
+    np.testing.assert_array_equal(np.asarray(made), joined(parts, region, np.float32))

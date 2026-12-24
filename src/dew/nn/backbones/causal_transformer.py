@@ -131,7 +131,7 @@ from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
-from .looping import refined, run_loop, walks_fixed
+from .looping import refined, routed_physical, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -1374,6 +1374,13 @@ class CausalTransformer(LinearProducts):
         put_opened(self, named_caches(self.dspark_stages, batch_size))
 
     @property
+    def prediction_selects(self) -> bool:
+        """Whether its prediction depths' mixer chooses the keys each query reads (`PredictsSparsely`)."""
+        types = self.per_layer_types
+        kind = self.layer_kinds(types)[decoder_predictions.prediction_kind(self, types)]
+        return (kind.mixer or self.layer_mixer).shares_pass_selection
+
+    @property
     def drafts_blocks(self) -> bool:
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None
@@ -1497,7 +1504,10 @@ class CausalTransformer(LinearProducts):
           it, `LayerInputs.experts`, where a layer routes at several) replays a rollout engine's
           routing (vLLM's `routed_experts`, SGLang's
           `meta_info.routed_experts`), and `routed` `[B, S]` marks the tokens
-          it covers (`dew.nn.protocols.Routes`).
+          it covers (`dew.nn.protocols.Routes`). A looped stack's `layers`
+          count each time a layer runs (`looping.routed_layers`): the stack's
+          own for its first pass, then each later pass's block; a record of
+          one entry a stack layer replays each layer's choice on every pass.
         - `media_mask` [B, S] marks the positions a media encoder fills.
           Engram keeps them out of its n-grams, and a media-biased router
           selects for them.
@@ -1894,11 +1904,18 @@ class CausalTransformer(LinearProducts):
         keyed = isinstance(routed_experts, Mapping)
         records = {name: jnp.asarray(record) for name, record in
                    (routed_experts.items() if keyed else (('routed_experts', routed_experts),))}
+        # One entry each time a layer runs: a looped stack's later passes' blocks after its own layers. A
+        # record of one entry a stack layer replays each layer's choice on every pass: each entry its layer's.
+        physical = routed_physical(self.loop, self.num_layers)
+        entries = len(physical)
         for name, record in records.items():
-            if record.ndim != 4 or record.shape[:3] != (*tokens.shape, self.num_layers):
+            if record.ndim == 4 and record.shape[:3] == (*tokens.shape, self.num_layers) != entries:
+                records[name] = record = jnp.take(record, np.asarray(physical), axis=2)
+            if record.ndim != 4 or record.shape[:3] != (*tokens.shape, entries):
                 raise ValueError(
                     f"{f'routed_experts[{name!r}]' if keyed else name} is [batch, tokens, layers, top_k], "
-                    f"{(*tokens.shape, self.num_layers)} leading for this model; got {record.shape}")
+                    f"{(*tokens.shape, entries)} leading for this model, an entry each time a layer runs "
+                    f"(`looping.routed_layers`), or one a stack layer; got {record.shape}")
         coverage = None if routed is None else jnp.broadcast_to(
             jnp.asarray(routed, bool)[:, :, None], (*tokens.shape, self.num_layers))
         return LayerInputs(embeddings=embeddings, experts=records if keyed else records['routed_experts'],

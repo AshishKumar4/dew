@@ -425,21 +425,21 @@ rest; with experts, the decoder's feed-forward a mixture."""
 @pytest.mark.parametrize("mesh", list(EVALUATED))
 def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh):
     """A run's evaluation, its scoring and loss programs and the gather of what they return to the host
-    (`dew.collective.collective_host`), as XLA's GPU compiler compiles them for two nodes of
-    eight GPUs, makes no communicator its training step does not (`communicators.collectives_of`): its first
-    collective, hours into a run, brings up no NCCL connection across the nodes for XLA's first-run
-    rendezvous to wait out (row 16109)."""
+    (`dew.collective.collective_host`'s planned groups and their replicating programs), as XLA's GPU compiler
+    compiles them for two nodes of eight GPUs, each a host of its own, makes no communicator its training
+    step does not (`communicators.collectives_of`): its first collective, hours into a run, brings up no NCCL
+    connection across the nodes for XLA's first-run rendezvous to wait out (rows 16109, 19832)."""
     import optax
     from jax.sharding import NamedSharding, PartitionSpec
     from model_support import memory_limited_to
     from token_support import token_rows
 
-    from dew.collective import _identity
+    from dew.collective import gather_groups, replicated_whole
     from dew.data.dataset import Loader, replayed
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.kernels import generation
-    from dew.nn.kernels.options import collecting, program
+    from dew.nn.kernels.options import collecting
     from dew.nn.kernels.templates import refusals
     from dew.objectives.lm import LMObjective, Perplexity
     from dew.training import MeshSpec, Trainer, ahead
@@ -452,7 +452,7 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
     model = CausalTransformer(vocab_size=256, num_layers=2, emb_features=64, num_heads=2, head_dim=32,
                               mlp_features=128, max_seq_len=32,
                               mixture=Mixture(experts=4, top_k=2) if "expert" in axes else None)
-    devices = generation.compile_only_gpus("sm90", 16, memory_limited_to(2**36))
+    devices = generation.compile_only_gpus("sm90", 16, memory_limited_to(2**36), hosts=2)
     trainer = Trainer(LMObjective(model, 32), optax.adamw(1e-3), key=0, mesh=MeshSpec(**axes).build(devices))
     with (under_numerics(trainer.numerics), ahead.stepping_whole(), generation.assumed("sm90", portable=True),
           refusals.certifying(devices[0])):
@@ -465,16 +465,15 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
         scoring = ahead.started(trainer, start, planned, plan)
         evaluated = [compiled for digest, (compiled, _) in scoring.items() if digest not in trained]
         # What each scoring program returns sharded over the mesh, its scores laid out as its batch rows
-        # are: gathered whole to every host by one replicating program each (`dew.collective._gathered`).
+        # are: gathered whole to every host in the groups `collective_host` plans, each by its one
+        # replicating program (`dew.collective.replicated_whole`).
         for compiled in list(evaluated):
-            sharded = [leaf for leaf in jax.tree.leaves(compiled.out_info)
+            sharded = [jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
+                       for leaf in jax.tree.leaves(compiled.out_info)
                        if isinstance(leaf.sharding, NamedSharding) and leaf.sharding.spec != PartitionSpec()]
-            if sharded:
-                whole = NamedSharding(sharded[0].sharding.mesh, PartitionSpec())
+            for group in gather_groups(sharded):
                 with collecting() as collected:
-                    program(_identity, out_shardings=(whole,) * len(sharded))(*(
-                        jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
-                        for leaf in sharded))
+                    replicated_whole([sharded[position] for position in group])
                 evaluated += collected.values()
 
     def made(compiled) -> Collectives:

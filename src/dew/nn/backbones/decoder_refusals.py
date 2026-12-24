@@ -96,7 +96,8 @@ def forked(decoder: CausalTransformer, train: bool = False, *, joint: bool = Fal
     own row does, or None (`dew.nn.protocols.ForkedCalls`): a bidirectional decoder, whose shared prefix
     reads each branch's tokens; in training, dropout, which draws each row's masks apart where a shared
     prefix draws them once; its mixture's block routing or capacity (`Mixture.fork_refusal`), or a layer
-    whose mixer reads no forks (`MixerBase.fork_refusal`). Attention, the recurrent mixers, the in-context
+    whose mixer reads no forks (`MixerBase.fork_refusal`); or a loop whose exit gate pools a row's tokens
+    (`Loop.exit_by`), which would leave a shared prefix's out. Attention, the recurrent mixers, the in-context
     memories, engram's n-gram hashes (over each chain, `dew.nn.engram._forked_lookback`) and tokenwise
     layers read each document from its ancestors alone; a learned position embedding reads the places forks
     give each token; cross-attention reads each tree's own context (`Forks.trees`), a context a tree."""
@@ -106,6 +107,9 @@ def forked(decoder: CausalTransformer, train: bool = False, *, joint: bool = Fal
     if train and not joint and (decoder.dropout_rate or decoder.embedding_dropout_rate
                                 or decoder.attention_dropout_rate):
         return "dropout draws each row's masks apart, which a shared prefix draws once"
+    if decoder.loop is not None and decoder.loop.exit_gate and decoder.loop.exit_by == "row":
+        return ("its loop's exit gate pools each row's tokens (Loop.exit_by='row'), of which a document that "
+                "continues another holds its own alone: exit by token there (Loop.exit_by='token')")
     if decoder.mixture is not None and (refusal := decoder.mixture.fork_refusal()) is not None:
         return refusal
     return _convolved(decoder, "a short convolution reads each document's own inputs, none of a fork's "

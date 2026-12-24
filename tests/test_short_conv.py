@@ -9,6 +9,7 @@ tests/reference_error.py's rule.
 """
 
 
+import contextlib
 import functools
 
 import jax
@@ -17,6 +18,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
+from generation_support import RIME_LAUNCHES, interprets
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 
 from dew.nn.kernels import generation, short_conv
@@ -162,6 +164,43 @@ def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias,
     pieces, and the taps' and bias's gradients, fp32 sums over every token whatever the pieces' dtype) on par
     with XLA's from float64 over seeded draws (check 1)."""
     computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation=activation)
+
+
+NARROW = ((24, None),)
+"""A plain conv's one piece of 24 channels, no head normalised and no documents: Rime's depthwise conv's whole
+case, a width no template's warpgroup tile divides."""
+
+
+@RIME_LAUNCHES
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d(dtype):
+    """The public conv (`linear.causal_conv1d`) of `NARROW`'s 24 channels with Rime's launch named, on an
+    H100 off a GPU: its trace takes Rime's route, its step lowers to Rime's forward and backward launches
+    (`rime.depthwise_conv1d_fwd`, `_bwd`), and its pieces and the gradients of the projection, the taps and
+    the bias are `test_the_kernels_compute_causal_conv1d`'s on par with XLA's conv (check 1, the float64 conv
+    the truth, under drawn cotangents) and rounded where XLA rounds them (row 19671)."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.linear import causal_conv1d
+
+    def public(x, weights, activation, shift, *, valid, segments, parts, dtype):
+        assumed = generation.assumed("sm90") if interprets() else contextlib.nullcontext()
+        with assumed, generation.chosen(short_conv="rime"):
+            return causal_conv1d(x, weights, activation, shift, valid=valid, segments=segments, parts=parts,
+                                 dtype=dtype)
+
+    x, weights, shift, _ = operands(2, 16, NARROW, dtype=dtype, bias=True)
+    grads = cotangents(x, NARROW, dtype)
+
+    def step(x, weights, shift, grads):
+        return run(public, x, weights, shift, None, NARROW, dtype, grads)
+
+    with generation.routes() as found:
+        jax.eval_shape(step, x, weights, shift, grads)
+    assert {route.kernel for route in found if route.choice == short_conv.CONV.choice} == {"rime"}, found
+    launched = {call.name for call in kernel_calls(jax.jit(step).lower(x, weights, shift, grads))
+                if call.kind == "rime"}
+    assert {"depthwise_conv1d_fwd", "depthwise_conv1d_bwd"} <= launched, launched
+    computes_causal_conv1d(dtype, dtype, (2, 16), NARROW, 4, bias=True, valid=False, packed=False)
 
 
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,

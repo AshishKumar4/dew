@@ -9,6 +9,7 @@ which programs are kept is said where each is made (`options.program`'s `restart
 fast a call of it is traced: a call that took one form here and the other there would miss its executable."""
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -22,7 +23,7 @@ import os
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -31,6 +32,7 @@ from flax import linen as nn
 from jax._src import checkify, compilation_cache, compiler, distributed, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_backend, get_default_device
+from jax.sharding import Mesh
 
 from dew import _builds, _cache, _code, _facts, _records, _stated
 from dew._facts import Facts
@@ -85,6 +87,7 @@ def _asks(name: str, question: _records.JSON) -> Callable[[], Hashable]:
     return lambda: _facts.stated(asked(*given, **dict(named)))
 
 
+@runtime_checkable
 class _Kept(Protocol):
     """Where JAX keeps its executables (its `CacheInterface`), as it is read and written here."""
 
@@ -93,6 +96,121 @@ class _Kept(Protocol):
     def put(self, key: str, value: bytes) -> None: ...
 
     def delete(self, key: str) -> None: ...
+
+
+def kept_here() -> _Kept | None:
+    """Where JAX keeps its executables, None where it keeps none here, or lets none of them be replaced (its
+    check of their contents, `jax_compilation_cache_check_contents`)."""
+    backend = get_backend()
+    held = compilation_cache._get_cache(backend) if compilation_cache.is_cache_used(backend) else None
+    return held if isinstance(held, _Kept) else None
+
+
+_UNRAISED: dict[tuple[int, ...], Exception] = {}
+"""By the processes of a pool, the last failure of this one's cache in work they do together, which they are
+still to raise together (`_failed`)."""
+
+_WITHIN: contextvars.ContextVar[tuple[int, ...]] = _cache.untraced(
+    contextvars.ContextVar("restarts_within", default=()))
+"""The processes whose work a block is (`within`), none where no block says."""
+
+
+def spanned(mesh: Mesh | None) -> tuple[int, ...]:
+    """The processes whose devices `mesh` holds, or this one alone where there is no mesh."""
+    return (jax.process_index(),) if mesh is None else tuple(sorted(
+        {device.process_index for device in mesh.devices.flat}))
+
+
+@contextlib.contextmanager
+def within(processes: tuple[int, ...]) -> Iterator[None]:
+    """A block that is the work of `processes` (`spanned`), as a server's over its mesh: they do together what
+    it runs on one process's devices too, and a server on this process's own devices is this one's alone
+    (`Restart.together`)."""
+    token = _WITHIN.set(processes)
+    try:
+        yield
+    finally:
+        _WITHIN.reset(token)
+
+
+def _agreeing(processes: tuple[int, ...]) -> bool:
+    """Whether `processes`, those a call runs over, agree their cache reads, as they do JAX's own
+    (`jax_agree_cache_reads_between_hosts`): those of a call over several."""
+    return (len(processes) > 1 and generation.assumption() is None
+            and jax.config.jax_agree_cache_reads_between_hosts
+            and distributed.global_state.client is not None)
+
+
+def _failed(called: str, doing: str, failure: Exception, processes: tuple[int, ...]) -> None:
+    """A cache that fails is JAX's to raise or warn of. Where the `processes` whose work it failed in agree
+    their reads, one that raised alone would leave the rest waiting for its next vote: the next they cast
+    raises it on every one (`Restart._agreed`)."""
+    raises = compiler._should_raise_persistent_cache_error(failure)
+    if raises and not _agreeing(processes):
+        raise failure
+    _log.warning("%s cannot be %s a restart: %s", called, doing, str(failure))
+    if raises:
+        # Without its frames, which hold the call's arguments, a server's weights among them.
+        _UNRAISED[processes] = failure.with_traceback(None)
+
+
+def _got(kept: _Kept, place: str) -> bytes | None:
+    """What is kept in `place`, None where another process takes it away as it is read (`put_entry`)."""
+    try:
+        return kept.get(place)
+    except FileNotFoundError:
+        _log.debug("what is kept in %s was taken away as it was read", place)
+        return None
+
+
+def _whole(held: bytes | None) -> bytes:
+    """What `put_entry` framed as `held`; empty where it is none, or a part of one, which a process ended as
+    it wrote leaves where JAX's cache writes in place."""
+    digest, _, whole = (held or b"").partition(b"\n")
+    return whole if hashlib.sha256(whole).hexdigest().encode() == digest else b""
+
+
+def _places(name: str) -> tuple[str, str]:
+    """The two entries of JAX's cache an entry by `name` is kept in, one as the other is replaced."""
+    return name, f"{name}-beside"
+
+
+def entries(kept: _Kept | None, name: str, *, called: str, processes: tuple[int, ...] = ()
+            ) -> Iterator[bytes]:
+    """What `put_entry` kept of `called`, the work of `processes` (this one's alone where it names none), by
+    `name`: one entry, or a second where its writer ended before it took the first away, or two wrote at
+    once."""
+    if kept is None:
+        return
+    for place in _places(name):
+        try:
+            whole = _whole(_got(kept, place))
+        except Exception as failure:
+            _failed(called, "read for", failure, processes)
+            return
+        if whole:
+            yield whole
+
+
+def put_entry(kept: _Kept | None, name: str, whole: bytes, *, called: str, processes: tuple[int, ...] = ()
+              ) -> None:
+    """Keep `whole`, what a restart reads of `called` (`entries`), in place of what is kept by it. JAX's cache
+    writes over no entry, and may refuse one (larger than the cache itself) or fail as it writes it: `whole`
+    goes beside the one there, which is taken away once `whole` is there to read, and only where no other
+    writer has replaced it since."""
+    if kept is None:
+        return
+    first, second = _places(name)
+    try:
+        held = {place: _got(kept, place) for place in (first, second)}
+        old, new = (first, second) if _whole(held[first]) else (second, first)
+        if held[new] is not None:
+            kept.delete(new)
+        kept.put(new, hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
+        if held[old] is not None and _whole(_got(kept, new)) and _got(kept, old) == held[old]:
+            kept.delete(old)
+    except Exception as failure:
+        _failed(called, "kept for", failure, processes)
 
 
 def _refused(launch: str) -> frozenset:
@@ -280,7 +398,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     restart = Restart(
         program, args, kwargs, processes, jax.export.default_export_platform()
         if first.platform == jax.default_backend() else first.platform, _digest(alike))
-    if (unplaced or generation.assumption() is not None or not (alone or restart.agreeing)
+    if (unplaced or generation.assumption() is not None or not (alone or _agreeing(processes))
             or (releases := _releases()) is None):
         return restart
     try:
@@ -293,10 +411,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         # Its text alone: a log that keeps its records would keep the failure's frames, and the call's arrays.
         _log.info("%s is traced again by each process: %s", program.called, str(unstated))
         return restart
-    backend = get_backend()
-    keeps = not measured and compilation_cache.is_cache_used(backend)
     return dataclasses.replace(
-        restart, kept=compilation_cache._get_cache(backend) if keeps else None,
+        restart, kept=None if measured else kept_here(),
         key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
                     os.environ.get("XLA_FLAGS", "")))
 
@@ -353,52 +469,35 @@ class Restart:
         return f"dew-{self.kind}-{self.key}"
 
     @property
-    def agreeing(self) -> bool:
-        """Whether the processes of a program over several agree their cache reads, as JAX's do
-        (`jax_agree_cache_reads_between_hosts`)."""
-        return (len(self.processes) > 1 and generation.assumption() is None
-                and jax.config.jax_agree_cache_reads_between_hosts
-                and distributed.global_state.client is not None)
+    def together(self) -> tuple[int, ...]:
+        """The processes whose work the call is, which raise a failure of its cache together (`_failed`):
+        those it runs over, or whose work the block it is in is (`within`). Outside one, a call on this
+        process's own devices is its own, but shapes, which name no device, are the work of every process of
+        the run, as a model loaded over its mesh reads them."""
+        if len(self.processes) > 1:
+            return self.processes
+        return _WITHIN.get() or (
+            tuple(range(jax.process_count())) if self.kind == "shapes" else self.processes)
 
-    def _failed(self, doing: str, failure: Exception) -> None:
-        """A cache that fails is JAX's to raise or warn of."""
-        if compiler._should_raise_persistent_cache_error(failure):
-            raise failure
-        _log.warning("%s cannot be %s a restart: %s", self.program.called, doing, str(failure))
-
-    def _programs(self) -> list[_Held]:
+    def _programs(self) -> Iterator[_Held]:
         """What is kept of the call, the latest first: each program traced of it, by the facts its trace read.
-        One entry of the cache holds them all, which it evicts whole: no record outlives what finds it. None
-        in a part of one, which a process ended as it wrote leaves where JAX's cache writes in place."""
-        try:
-            entry = None if self.kept is None else self.kept.get(self.name)
-        except FileNotFoundError:
-            # Another process is replacing it (`_write`).
-            return []
-        except Exception as failure:
-            self._failed("read for", failure)
-            return []
-        digest, _, whole = (entry or b"").partition(b"\n")
-        if hashlib.sha256(whole).hexdigest().encode() != digest:
-            return []
-        head, _, programs = whole.partition(b"\n")
-        written = io.BytesIO(programs)
-        return [_Held(record, written.read(size)) for record, size in json.loads(head)]
+        One entry of the cache holds them all, which it evicts whole: no record outlives what finds it."""
+        for whole in entries(self.kept, self.name, called=self.program.called, processes=self.together):
+            head, _, programs = whole.partition(b"\n")
+            written = io.BytesIO(programs)
+            yield from [_Held(record, written.read(size)) for record, size in json.loads(head)]
 
     def _write(self, made: _Held) -> None:
         """Keep `made` beside the programs kept of the call, but any it stands for."""
-        held = self._programs()
-        if self.kept is None or any(each.stands_for(made) for each in held):
-            return
-        held = [made, *(each for each in held if not made.stands_for(each))]
+        held = [made]
+        for each in self._programs():
+            if each.stands_for(made):
+                return
+            if not any(kept.stands_for(each) for kept in held):
+                held.append(each)
         head = json.dumps([[each.record, len(each.written)] for each in held]).encode()
-        whole = b"\n".join([head, b"".join(each.written for each in held)])
-        try:
-            # JAX's cache never writes over an entry.
-            self.kept.delete(self.name)
-            self.kept.put(self.name, hashlib.sha256(whole).hexdigest().encode() + b"\n" + whole)
-        except Exception as failure:
-            self._failed("kept for", failure)
+        put_entry(self.kept, self.name, b"\n".join([head, b"".join(each.written for each in held)]),
+                  called=self.program.called, processes=self.together)
 
     def _answered(self, name: str, answer: Hashable) -> _records.JSON:
         """What the fact `name` answers, stated as the call is (`place`)."""
@@ -432,13 +531,21 @@ class Restart:
         """Whether each process of a program over several holds the one record this one does: JAX's own vote
         on such a program's cache read (`jax._src.compiler._Agreement`), each stating what it holds, or that
         it holds none (it measures, or its cache fails). Where one of them has no name for the call, none
-        does: each lowers the program as it traced it, so all compile one module."""
+        does: each lowers the program as it traced it, so all compile one module. Where the cache of one
+        failed since their last vote in a way JAX raises (`_failed`), all of them raise: they vote again on
+        that alone, once they are not all named, so no process waits for one that raised."""
+        failure = _UNRAISED.pop(self.processes, None)
         state = distributed.global_state
         agreement = compiler._Agreement(
             state.client, state.process_id, self.processes, self.alike, compiler._occurrences)
         vote = agreement.holding(self.program.called, "trace", None if held is None else held.digest,
-                                 "named" if self.key else None, held is not None)
+                                 "named" if self.key and failure is None else None, held is not None)
         if not vote.shared:
+            if not agreement.holding(self.program.called, "trace-read", "read", None, failure is None).read:
+                raise failure or RuntimeError(
+                    f"another of processes {list(self.processes)} could not read what is kept of "
+                    f"{self.program.called} for a restart, and raises it as JAX is asked to "
+                    "(jax_raise_persistent_cache_errors)")
             self.kept, self.key = None, ""
         return vote.read
 
@@ -447,7 +554,7 @@ class Restart:
         own were refused as it was traced among them, and the facts it read; None where none is kept, or
         where one of its processes holds another or none."""
         held = self._held()
-        if self.agreeing and not self._agreed(held):
+        if _agreeing(self.processes) and not self._agreed(held):
             return None
         if held is None:
             return None

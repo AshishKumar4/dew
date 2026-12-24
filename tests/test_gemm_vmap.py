@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from jax.experimental.pallas import fuser
+from test_gemm_public import shaped_bias
 
 from dew.nn.kernels import fused_gemm, gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -20,11 +21,6 @@ def _bias_hooked(w, epilogue, x, bias):
                      interpret_on_cpu=True)
 
 
-def _shaped_bias(acc, b):
-    """A bias epilogue branching on its side's shape: `acc + b` for a `[1, width]` side, `acc + 2 b` else."""
-    return acc + b.astype(acc.dtype) if b.shape[0] == 1 else acc + 2 * b.astype(acc.dtype)
-
-
 def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
     """A Dense layer's bias riding the epilogue as a mapped `[1, width]` side (axes `(None, 'columns')`),
     its hook branching on its side's shape (row 15221: folded to a groups' side it read another shape)."""
@@ -34,7 +30,7 @@ def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
     bias = jnp.asarray(draw.integers(-3, 4, (3, 1, 64)), jnp.float32)
     dy = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
 
-    hooked = functools.partial(_bias_hooked, w, _shaped_bias)
+    hooked = functools.partial(_bias_hooked, w, shaped_bias)
 
     def plain(x, bias):
         return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias

@@ -25,6 +25,7 @@ from model_support import (
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew._records import JSON
+from dew._rime import composites
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -296,9 +297,13 @@ def _streamed_memory_loop() -> CausalTransformer:
     return decoder(Loop(3, step_norm=False, rule=rule)).clone(hyper_connections=HyperConnections(hc_mult=4))
 
 
-FUSED_MIXES = {"sinkhorn": "pallas", "memory_blend": "pallas"}
+RIME = composites.rime_composites_supported()
+"""Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (an aarch64 host's lowers none)."""
+
+FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "pallas"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-`norm_swiglu.memory_blend`), named so a test's route is theirs whatever its selectors would take."""
+Rime's where this jaxlib lowers it, and `norm_swiglu.memory_blend`), named so a test's route is theirs
+whatever its selectors would take."""
 
 
 def _stepped(model):
@@ -333,13 +338,16 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
                                                                  PartitionSpec("data")), frozenset())
     with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="pallas"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
-        names = [call.name for call in kernel_calls(lowered, unrun=True)]
-    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward",
-                "rms_norm_forward")
+        calls = kernel_calls(lowered, unrun=True)
+    names = [call.name for call in calls]
+    launches = ("memory_blend_forward", "memory_blend_backward", "rms_norm_forward")
     assert all(any(launch in name for name in names) for launch in launches), names
+    # Rime's Sinkhorn launches, forward and reverse alike (`rime.sinkhorn`, its direction an attribute).
+    sinkhorns = [call for call in calls if call.kind == "rime" and call.name == "sinkhorn"]
+    assert len(sinkhorns) >= 2 if RIME else not sinkhorns, names
 
 
-@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Pallas Triton kernels, on a GPU")
+@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's and Pallas Triton's, on a GPU")
 def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
     """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
     (`FUSED_MIXES`): its logits and every parameter's gradient are as exact as XLA's arithmetic gives them
@@ -1283,11 +1291,17 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
     """An adapted read of one token on an H100, a decode step's, launches no template product: its departure
     is XLA's, formed in its adapters' reduction (`attention_residuals._under_a_tile`: the shift's launch
     padded every source and side to its tile's rows, three launches a read of a looped decode's step). A
-    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named."""
+    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named. Its
+    tokens are those each shard of its map holds (`mixed_sources.shard_rows`): two rows of 8 over an Auto
+    data axis of two are 8 a shard, no launch, where the whole 16 launched one (row 19845)."""
+    from jax.sharding import AxisType, Mesh
+
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
     width, knots, rank = 128, 2, 8
@@ -1296,8 +1310,8 @@ def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
                         jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
                         jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
 
-    def launches(tokens, **named):
-        values = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(3))
+    def launches(tokens, rows=1, **named):
+        values = tuple(jax.ShapeDtypeStruct((rows, tokens, width), jnp.bfloat16) for _ in range(3))
         with generation.assumed("sm90"), generation.chosen(**named), tuning.seen() as launched:
             jax.eval_shape(lambda values, at, tables: anchored_departure(
                 values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=values[0]),
@@ -1306,6 +1320,9 @@ def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
 
     assert not launches(1)
     assert launches(16) and launches(1, grouped_matmul="mosaic")
+    mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        assert not launches(8, rows=2) and launches(16, rows=2)
 
 
 def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():

@@ -734,8 +734,12 @@ def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
     """`x` placed as `spec` places it over the mesh's Explicit axes (`resharded_as`, its part off the Auto
     axes, as `placed_for_map` splits it), then over its Auto ones (`constrained`, its Auto part), a mixed
     mesh's both, the Auto constraint last so the reshard's own placement of them does not undo it: a map's
-    output returned as its caller lies."""
-    auto = frozenset(jax.sharding.get_abstract_mesh().auto_axes)
+    output returned as its caller lies. With no mesh in context, no spec names its axes: `x` lies as its type
+    places it (a scan's carry on an Explicit mesh its arrays alone state)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not mesh.axis_names:
+        return x
+    auto = frozenset(mesh.auto_axes)
     return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
 
 
@@ -1302,7 +1306,7 @@ def auto_part(spec: jax.sharding.PartitionSpec,
 
 
 def typed_mesh(value) -> contextlib.AbstractContextManager:
-    """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): delegates to the
+    """The mesh a kernel's map over `value`'s rows runs on (`row_maps.whole_rows`): delegates to the
     shared single-anchor scope resolver `dew.mesh.anchor_mesh_scope` (rows 17873, 17931, 18822)."""
     from dew.mesh import anchor_mesh_scope
 
@@ -1829,7 +1833,7 @@ def ordered_axes(explicit: tuple[str, ...], logical: tuple[str, ...], fits: tupl
     """A dimension's mesh axes from the Explicit ones its type places it on and the Auto ones its logical
     layout names that fit beside them (`fits`): in the layout's order where it names the Explicit ones in
     theirs, so a placement the layout made keeps its order, else the Explicit ones first. The one order a
-    row map's placement (`placed_on_mesh`, `norm_swiglu.whole_rows`) takes (row 17940: a batch rule's
+    row map's placement (`placed_on_mesh`, `row_maps.whole_rows`) takes (row 17940: a batch rule's
     `('data', 'fsdp')` reversed exchanged every shard of rows already placed so)."""
     if [axis for axis in logical if axis in explicit] == list(explicit):
         return tuple(axis for axis in logical if axis in explicit or axis in fits)
@@ -2289,29 +2293,20 @@ def stored_path(path) -> tuple:
     missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
     another's declaration. Read at the module's own scope, the map asked for each weight on its widest
     dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
-    return stored_repeats(path)[0]
-
-
-def stored_repeats(path) -> tuple[tuple, ...]:
-    """`stored_path`'s of the parameter a module reads by its own scope's `path`, and inside a decoder's
-    scanned run whose layers the store holds apart, of the same one in each later repeat of the run, which its
-    one trace reads for (the layers the run's name states, `group_layers`)."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
     names = parameter_path(path)
-    tails = [(*_STORED_AT.get(), *names[1:])]
+    tail = (*_STORED_AT.get(), *names[1:])
     for run, first, period in _SCANNED_RUNS.get():
-        tail, = tails
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
         rest = tail[len(run):]
-        repeat, layers = group_layers(rest[0]) if period > 1 else None, group_layers(run[-1])
+        repeat = group_layers(rest[0]) if period > 1 else None
         position = 0 if repeat is None else repeat.start
-        tails = [(*run[:-1], f"{LAYERS}{layer}", *(rest if period == 1 else rest[1:])) for layer in range(
-            first + position, first + max(period, 0 if layers is None else len(layers)), period)]
+        tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
-    return tuple(tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail)) for tail in tails)
+    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
 
 
 def with_stacked_axes(tree, count: int):

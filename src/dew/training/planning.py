@@ -26,14 +26,14 @@ import jax
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew import communicators
+from dew import communicators, newton_schulz
 from dew._coordination import from_every_process
 from dew._devices import device_memory
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
+from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
@@ -92,6 +92,7 @@ from dew.training.memory import (
 )
 from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
+from dew.training.rollout import rows_split
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
@@ -101,19 +102,17 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout, rollout: Rollout | None,
-               mesh: MeshSpec | Mesh) -> str | None:
+def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
+               rollout: Rollout | None) -> str | None:
     """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`): a
     custom `step`, a layout that keeps the variables on the host where the run states no split (no plan splits
-    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` or an
-    Explicit mesh axis that splits the devices (`typed_axes`; a singleton types no row). Refuses the arguments
-    no Trainer takes together."""
-    # Split under an Explicit axis, a step met a cotangent the split typed float32[16@data,16,16] against its
-    # forward's float32[16,16,16].
+    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), or a `rollout`
+    that does not state its batches split by row (`dew.training.rollout.RowSplit`). Refuses the arguments no
+    Trainer takes together."""
     whole = ("a custom step owns its execution" if step is not None else
              "the layout keeps the variables on the host" if "variables" in layout.host and split is None else
-             "a rollout writes a batch of its own" if rollout is not None else
-             "an Explicit mesh axis types the step's rows" if typed_axes(mesh) else None)
+             "the rollout states no batch a step may split by row (RowSplit)"
+             if rollout is not None and not rows_split(rollout) else None)
     if split is not None and whole is not None and split > 1:
         raise ValueError(f"split reads each step's batch in that many microbatches, only 1 where {whole}; "
                          f"got {split}")
@@ -124,15 +123,6 @@ def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: La
         )
     return whole
 
-
-def typed_axes(mesh: MeshSpec | Mesh) -> tuple[str, ...]:
-    """`mesh`'s Explicit axes (`explicit_axes`) that split its devices, those an array's type splits: a built
-    mesh's of more than one device; a spec's that state more, or its data axis, whose devices its build
-    counts (`MeshSpec.build`), which a trainer's construction reads no backend for. One of one device
-    splits nothing."""
-    if isinstance(mesh, MeshSpec):
-        return tuple(axis for axis in explicit_axes(mesh) if getattr(mesh, axis, 2) > 1)
-    return tuple(axis for axis in explicit_axes(mesh) if mesh.shape[axis] > 1)
 
 
 def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, microbatches: int,
@@ -643,15 +633,40 @@ class Parting:
     gather: Callable[[object], list]
     deferred: list[Rung] = dataclasses.field(default_factory=list)
     futile: bool = False
+    sets: tuple[newton_schulz.JoinedSet, ...] = ()
+    """The stacks the step joins (`FitSearch.stacks_agreed`), which say what joining fewer at a time frees."""
+
+    def frees(self, group: int) -> int:
+        """What joining `group` stacks at a time frees of what the joined stacks hold (`estimate`, a count or
+        a parted rung's measure): the share of the joins' copies a join of `group` holds no more
+        (`JoinedSet.held`), all of them one at a time."""
+        whole = sum(joined.held(None) for joined in self.sets)
+        if group == 1 or not whole:
+            return self.estimate
+        return self.estimate - self.estimate * sum(joined.held(group) for joined in self.sets) // whole
+
+    def group(self, shortfall: int | None) -> int:
+        """The most stacks joined at a time whose release covers `shortfall`, the most any process fell short
+        by (`gather`), so every process parts alike: the fewest, longest batched products that fit (row
+        19914: a step parted one stack at a time ran each of its thousands of small products apart); one
+        where none covers it or a process measured no shortfall."""
+        shortfalls = self.gather(shortfall)
+        if any(short is None for short in shortfalls):
+            return 1
+        short = max(shortfalls)
+        most = max((len(joined.counts) for joined in self.sets), default=1)
+        return next((group for group in range(most - 1, 1, -1) if self.frees(group) >= short), 1)
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
-        """Only the update's buffers at the peak can shrink when the optimizer parts its stacks."""
+        """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
+        them joined as many at a time as cover `shortfall` (`group`), deferred where none covers it."""
         if not self.estimate or rung.ns_group is not None:
             return None
-        parted = dataclasses.replace(rung, ns_group=1)
-        frees = self.estimate if updating is None else min(self.estimate, updating)
+        group = self.group(shortfall)
+        parted = dataclasses.replace(rung, ns_group=group)
+        frees = self.frees(group) if updating is None else min(self.frees(group), updating)
         if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
-            self.deferred.append(parted)
+            self.deferred.append(dataclasses.replace(rung, ns_group=1))
             return None
         return parted
 
@@ -1478,27 +1493,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                     first if once else coarsest)
 
         narrow, group = self.narrow, self.ns_group
-        parting = self.parting = Parting(self.stacks_count() if group is None else 0, self.gather)
+        parting = self.parting = Parting(self.stacks_count() if group is None else 0, self.gather,
+                                         sets=self.stacks_agreed() if group is None else ())
 
         def parted(rung: Rung, first: int = 0, *, once: bool = False) -> int | None:
-            # `rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it
-            # so, from `candidates[first]` (there alone, `once`); a miss of it measures what parting freed
-            # against the joined rung's at the same split (`Parting.measured`), none where either measured
-            # nothing there.
-            at = named[self.asked.index(rung)]
-            short, updating = self.missed_with_update(at)
-            variant = parting.after(rung, short, updating)
-            if variant is None or variant in self.asked:
-                return None
-            # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
-            # measured it) and what the miss's peak held of the update's own values.
-            split = ask(variant, f"the step does not fit the devices with its Newton-Schulz stacks joined, "
-                        f"short by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
-                        f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
-                        "one at a time (%s)", first, first if once else 0, once=once)
-            if split is None and (last := self.last_probe(named[-1])) is not None:
-                parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
-            return split
+            return self.parted(rung, parting, named, ask, first, once=once)
 
         # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
@@ -2130,16 +2129,56 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 return True
         return False
 
+    def parted(self, rung: Rung, parting: Parting, named: list[str], ask: Callable[..., int | None],
+               first: int = 0, *, once: bool = False) -> int | None:
+        """`rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it so
+        (`Parting.after`), from `candidates[first]` (there alone, `once`): joining as many stacks at a time as
+        the count says cover the miss, then, where those miss too, each alone. A miss of it measures what
+        parting freed against the joined rung's at the same split (`Parting.measured`), none where either
+        measured nothing there."""
+        at = named[self.asked.index(rung)]
+        short, updating = self.missed_with_update(at)
+        variant = parting.after(rung, short, updating)
+        if variant is None or variant in self.asked:
+            return None
+        asking = [variant, *([dataclasses.replace(rung, ns_group=1)] if variant.ns_group != 1 else [])]
+        for each in (each for each in asking if each not in self.asked):
+            # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
+            # measured it) and what the miss's peak held of the update's own values.
+            split = ask(each, "the step does not fit the devices with its Newton-Schulz stacks joined, short "
+                        f"by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
+                        f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
+                        f"{each.ns_group} at a time (%s)", first, first if once else 0, once=once)
+            if split is not None:
+                return split
+        if (last := self.last_probe(named[-1])) is not None:
+            parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
+        return None
+
+    def stacks_joined(self) -> tuple[newton_schulz.JoinedSet, ...]:
+        """The Newton-Schulz stacks the step's updates join (`Candidate.joined`), those of the step this
+        search lowered that hold the most; none where they join none."""
+        return max((candidate.joined for candidate in self.lowered.values()), default=(),
+                   key=lambda sets: sum(joined.held(None) for joined in sets))
+
     def stacks_held(self) -> int:
-        """What the Newton-Schulz stacks the step's updates join hold by count (`Candidate.joined`), the most
-        of any step this search lowered; 0 where they join none."""
-        return max((candidate.joined for candidate in self.lowered.values()), default=0)
+        """What the Newton-Schulz stacks the step's updates join hold by count (`stacks_joined`); 0 where they
+        join none."""
+        return sum(joined.held(None) for joined in self.stacks_joined())
 
     def stacks_count(self) -> int:
         """`stacks_held` as every process reads it, the largest any holds (`gather`): a trace JAX's cache
         answered notes none on its process, so a process's own count is no verdict every process shares, and
         whether a rung's parted step is asked is one (`Parting`, `below`)."""
         return max(self.gather(self.stacks_held()))
+
+    def stacks_agreed(self) -> tuple[newton_schulz.JoinedSet, ...]:
+        """`stacks_joined` as every process reads it: those of the process whose hold the most (`gather`), so
+        every process parts them alike (`Parting.group`)."""
+        joined = newton_schulz.JoinedSet
+        every = [tuple(joined(size, devices, tuple(counts)) for size, devices, counts in held)
+                 for held in self.gather([list(sets) for sets in self.stacks_joined()])]
+        return max(every, key=lambda sets: sum(stack.held(None) for stack in sets))
 
     def last_probe(self, rung: str, split: int | None = None) -> Probe | None:
         return next((probe for probe in reversed(self.probes)

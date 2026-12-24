@@ -152,31 +152,34 @@ class Placement:
 
 @dataclasses.dataclass(frozen=True)
 class _Array:
-    """An array operand of a launch as its recipe carries it, by its shape, its dtype's name and its manual
-    axis type in its call's map (the axes it varies over, reduced or unreduced along): a lowering reads no
-    traced operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
-    (`report.lowered_launch`)."""
+    """An array operand of a launch as its recipe carries it, by its shape, its dtype's name, its manual
+    axis type in its call's map (the axes it varies over, reduced or unreduced along), whether its type is
+    `weak` and whether an engine states it `settled` (`bodies.settled`): a lowering reads no traced operand's
+    values (`tuning.KernelOp.lowering`), but a kernel's name reads each of these (`tuning.lowered_once`)."""
 
     shape: tuple[int, ...]
     dtype: str
     manual: ManualAxisType
+    weak: bool = False
+    settled: bool = False
 
     @classmethod
-    def of(cls, leaf) -> "_Array":
-        return cls(tuple(leaf.shape), str(leaf.dtype), jax.typeof(leaf).mat)
+    def of(cls, leaf, *, settled: bool) -> "_Array":
+        typed = jax.typeof(leaf)
+        return cls(tuple(leaf.shape), str(leaf.dtype), typed.mat, typed.weak_type, settled)
 
     def spec(self, held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
         """Its type as the worker's launch takes it, typed as its parent's was on its call's map's mesh
         `held` (`programs.manual_spec`)."""
         from dew.nn.programs import manual_spec
 
-        return manual_spec(self.shape, jax.numpy.dtype(self.dtype), self.manual, held)
+        return manual_spec(self.shape, jax.numpy.dtype(self.dtype), self.manual, held, weak_type=self.weak)
 
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
-    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each traced array its
-    shape and dtype, a host constant itself), its config and mode, the GPU it is certified for and where
+    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each traced array as
+    `_Array` states it, a host constant itself), its config and mode, the GPU it is certified for and where
     (`Placement`), the states its trace reads (`_cache.trace_states`, each JAX setting by name and each of
     Dew's contexts by its place, Flax's logical axis rules, and each context variable of `_PACKAGES` by its
     module and name, each value pickled apart, so one no pickle carries is left out alone), what its lowering
@@ -199,7 +202,9 @@ class Recipe:
 @dataclasses.dataclass(frozen=True)
 class _Taken:
     """A launch as it is shipped, read on the thread that certifies it: its states as they stand there, which
-    a worker's thread names and pickles (`_recipe`), so the trace shipping it spends neither."""
+    a worker's thread names and pickles (`_recipe`), so the trace shipping it spends neither, and which of
+    its arguments' leaves an engine states settled there (`settled`, their places), which no other thread
+    reads."""
 
     op: "tokamax.Op"
     arguments: "tokamax.BoundArguments"
@@ -211,6 +216,7 @@ class _Taken:
     context: contextvars.Context
     axes: Sequence
     inputs: "LoweringInputs | None"
+    settled: tuple[int, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -260,19 +266,23 @@ def tally() -> dict[str, int]:
 
 def shipped(op, arguments, config: Hashable, reverse: bool, target,
             placement: Certifying, asked: int) -> Future | None:
-    """Send the launch certification asks for (`report.certified`) to this process's lowering workers, the
-    `asked`th of its block, started here at a block's `STARTING`th: the future of what a worker made of it
-    (`Lowered`), which its certification waits on as it lowers it (`awaited`); None where it is lowered here
-    alone (a block's first launches, before any worker started; a process whose every worker ended)."""
+    """Send the launch certification asks for (`report.certified`), of the `arguments` this process lowers it
+    of, to this process's lowering workers, the `asked`th of its block, started here at a block's
+    `STARTING`th: the future of what a worker made of it (`Lowered`), which its certification waits on as it
+    lowers it (`awaited`); None where it is lowered here alone (a block's first launches, before any worker
+    started; a process whose every worker ended)."""
     from flax import linen as nn
     from jax._src.pallas.mosaic_gpu import lowering
+
+    from dew.nn import derivatives
 
     workers = _workers(asked)
     if workers is None:
         return None
     taken = _Taken(op, arguments, config, reverse, target, placement, _cache.trace_states(),
                    contextvars.copy_context(), nn.get_logical_axis_rules(),
-                   lowering.lowering_inputs(placement[0]))
+                   lowering.lowering_inputs(placement[0]),
+                   derivatives.settled_places(jax.tree.leaves(dict(arguments.arguments))))
     future: Future = Future()
     future.set_running_or_notify_cancel()
     workers.offer(taken, future)
@@ -552,8 +562,10 @@ def _recipe(taken: _Taken) -> Recipe:
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
     # A host constant (a call's stated group sizes) ships as itself, which no array's type states.
-    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if tuning.traced_operand(leaf) else leaf,
-                             dict(taken.arguments.arguments))
+    leaves, structure = jax.tree.flatten(dict(taken.arguments.arguments))
+    arguments = jax.tree.unflatten(structure, [
+        _Array.of(leaf, settled=place in taken.settled) if tuning.traced_operand(leaf) else leaf
+        for place, leaf in enumerate(leaves)])
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
@@ -638,14 +650,23 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     import tokamax
     from flax import linen as nn
 
-    from dew.nn.kernels.templates import launch_names, report
+    from dew.nn.kernels.templates import bodies, launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
     held = mesh.abstract_mesh.update_axis_types(dict.fromkeys(recipe.placement.manual,
                                                               jax.sharding.AxisType.Manual))
-    arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
-        lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
+    settled: list[jax.ShapeDtypeStruct] = []
+
+    def operand(leaf):
+        if not isinstance(leaf, _Array):
+            return leaf
+        spec = leaf.spec(held)
+        if leaf.settled:
+            settled.append(spec)
+        return spec
+
+    arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(operand, recipe.arguments))
     provider = _Making(recipe.directory, launch_names.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
@@ -664,6 +685,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             restored = generation.assumption()
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
+            stack.enter_context(bodies.settled(*settled))
             report.lowered_launch(recipe.op, arguments, recipe.config, placed, recipe.reverse,
                                   _facts(recipe.inputs, mesh))
 

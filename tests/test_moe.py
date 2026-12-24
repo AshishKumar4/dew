@@ -242,6 +242,42 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
         np.testing.assert_array_equal(parted, routed(*given))
 
 
+
+@pytest.mark.mesh(devices=2)
+def test_a_decode_steps_router_reads_each_devices_tokens():
+    """A router's logits over a decode step's 16 tokens that an Explicit data axis splits into two devices'
+    8, fewer than a warp's product's rows each (`targets.WARP_PRODUCT_ROWS`), stay their reduction, a plain
+    pass's change of the kernel too (`moe.pass_kernel`), where the step's 16 made them a padded product (row
+    19845), and so do two rows of 8 an Auto data axis splits by their logical axes (row 19859)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.moe import Router, passed_with
+
+    router = Router(num_experts=4, in_features=8, top_k=2, pass_rows=2)
+    x = jnp.ones((16, 8), jnp.float32)
+    params = nn.unbox(router.init(jax.random.key(0), x))["params"]
+
+    def products(x, weights=None) -> int:
+        """The dots its logits take, a plain pass's `weights` (`[rows]`) changing its kernel where given."""
+        with passed_with(weights):
+            traced = jax.make_jaxpr(lambda x: router.apply({"params": params}, x, method=Router.logits))(x)
+        return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm80"):
+        placed = jax.device_put(x, NamedSharding(mesh, PartitionSpec("data")))
+        assert not products(placed) and not products(placed, jnp.asarray([0.25, 0.75]))
+        assert products(x)
+    # An Auto data axis splits a batch's tokens by their logical axes, typed by none (row 19859).
+    automatic = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(automatic), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm80"):
+        assert not products(x.reshape(2, 8, 8)) and products(jnp.ones((2, 16, 8), jnp.float32))
+
+
 def _expert_layer(kind: str):
     """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so
     no span another test traced holds its program), and the inputs a call takes."""
@@ -297,14 +333,13 @@ def test_an_expert_layers_dispatch_traced_again_is_the_program_its_first_trace_m
     assert first and len(calls) == first, (first, len(calls))
 
 
-@pytest.mark.parametrize(("activation", "width", "hidden", "contiguous"), [
-    ("swiglu", 95, 73, False), ("geglu", 95, 73, False), ("relu2", 95, 73, False),
-    ("swiglu", 31, 59, True), ("geglu", 31, 59, True), ("swiglu", 129, 131, True)])
+@pytest.mark.parametrize(("activation", "width", "hidden"), [
+    ("swiglu", 95, 73), ("geglu", 95, 73), ("relu2", 95, 73), ("swiglu", 129, 131),
+    ("swiglu", 31, 59), ("geglu", 31, 59)])
 def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_combine(
-        activation, width, hidden, contiguous):
+        activation, width, hidden):
     from reference_error import FEWEST_SEEDS, assert_as_exact
 
-    from dew import _cache
     from dew.nn import activations, moe
     from dew.nn.expert_parameters import BANKED_EXPERTS, at_iteration
     from dew.nn.kernels import combined, generation
@@ -331,9 +366,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
         params = {name: {'kernel': bank}
                   for name, bank in zip(names, banks, strict=True)}
         variables = at_iteration({BANKED_EXPERTS: params}, jnp.int32(1))
-        # A server's banks laid with each expert's depth contiguous, read where they lie.
-        laid = frozenset(('params', name, 'kernel') for name in names) if contiguous else frozenset()
-        with moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=laid):
+        with moe.inference_exchanges():
             return layer.apply(variables, x, weights, ids, initial=prior)
 
     def reference(x, banks, weights, prior):
@@ -435,31 +468,29 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
     """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
-    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) is read where it
-    lies: a decode row reduced along that depth (XLA), or by Rime's GEMV where a call names Rime and the
-    runtime lowers its composites, and a prompt's rows on the template's tile; another matrix of the same
-    program keeps its vector, and a named vector reads a laid matrix where it lies."""
-    from dew import _cache
+    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`) is read where it lies: a decode row
+    reduced along that depth (XLA), or by Rime's GEMV where a call names Rime and the runtime lowers its
+    composites, and a prompt's rows on the template's tile; and a named vector reads such a matrix where it
+    lies."""
     from dew._rime import composites
     from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
     from dew.nn.kernels.templates.product import declared
     from dew.nn.moe import inference_exchanges
 
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
-    cases = ((1, False, (), 'vector'), (16, False, (), 'vector'), (64, False, (), 'mosaic'),
-             (1, True, (), 'xla'), (64, True, (), 'mosaic'), (1, False, (('params', 'kernel'),), 'vector'))
-    for rows, transposed, laid, route in cases:
-        held = _cache.DEPTH_CONTIGUOUS(new_value=frozenset(laid))
-        with generation.assumed('sm103'), inference_exchanges(), held:
+    cases = ((1, False, 'vector'), (16, False, 'vector'), (64, False, 'mosaic'), (1, True, 'xla'),
+             (64, True, 'mosaic'))
+    for rows, transposed, route in cases:
+        with generation.assumed('sm103'), inference_exchanges():
             weight = shape((1, 256, 2048) if transposed else (1, 2048, 256), dtype)
             binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
                                                out_dtype=dtype, trans_rhs=transposed, interpret=False,
                                                dense=True)
             case = grouped_matmul.grouped_case(*binding, product=declared(dtype, None), whole=True)
             assert selection.decided(grouped_matmul.GROUPED, case).kernel == route, (rows, transposed)
-            if rows == 1 and transposed and composites.rime_composites_supported():
+            if composites.rime_composites_supported():
                 with generation.chosen(grouped_matmul="rime"):
-                    assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'rime'
+                    assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'rime', rows
             op, ba = case.call.bound[grouped_matmul.MosaicGmm.name]
             pin = op.derived(ba, case.call.target)
             assert pin is not None

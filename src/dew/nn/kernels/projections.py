@@ -26,7 +26,7 @@ from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
-from dew.nn.kernels import generation, readers, selection
+from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, scales_in_tiles
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
@@ -1846,12 +1846,11 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
-        laid = plain and readers.laid(path, lhs, rhs, out_dtype, precision)
         # The bias's epilogue, decided once on the whole product as given, before a recipe, a map or a
         # slice of columns (`_biased_whole`); a bias the caller rounds once with the product, where no
         # epilogue takes it, the caller's fp32 sums', a recipe's and kept columns' among them.
         if plain and columns is None and (out := _biased_whole(lhs, rhs, bias, out_dtype, precision, path,
-                                                               widened, laid)) is not None:
+                                                               widened)) is not None:
             return out
         if widened is not None:
             if bias is None:
@@ -1865,10 +1864,9 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             def local(lhs, rhs, tensor_scale, side):
                 if side is not None:
                     hook = _column_hook(side, out_dtype, rounded_once=False)
-                    hook = _supported_bias(lhs, rhs, hook, out_dtype, precision, laid=laid)
+                    hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
                     if hook is not None:
-                        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype,
-                                         precision=precision)
+                        return _launched(lhs, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
                               tensor_scale=tensor_scale)
                 return out if side is None else biased(out, side)
@@ -1893,8 +1891,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         if plain and rhs.size != 0:  # no launch takes no columns
             rows_shape = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
             if launches(rows_shape, jax.ShapeDtypeStruct(rhs.shape, rhs.dtype), out_dtype, precision,
-                        whole=launched_whole(lhs, rhs), laid=laid):
-                return added(_launched(lhs, rhs, path, out_dtype=out_dtype, precision=precision))
+                        whole=launched_whole(lhs, rhs)):
+                return added(_launched(lhs, rhs, out_dtype=out_dtype, precision=precision))
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
             return added(out)
@@ -1908,33 +1906,33 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
         # placement would force a sum before the gather's transpose.
         placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
-        return _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed, laid=laid,
+        return _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed,
                                  **kwargs)(lhs, (rhs,) if bias is None else (rhs, bias))
 
     return product
 
 
-def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened, laid: bool) -> jax.Array | None:
+def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Array | None:
     """`lhs @ rhs` and `bias` as one template launch where the launch takes the bias in its epilogue
     (`bias_hook`): its kernel placed as its layout holds it (`held_whole` at `path`), the recipe it is not
     reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
     after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
     product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
-    (`_fused_bias`). None where no launch takes it. `laid`, whether its matrix lies depth-contiguous."""
-    hook = bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None, laid=laid)
+    (`_fused_bias`). None where no launch takes it."""
+    hook = bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None)
     if hook is None:
         return None
     declined_recipe(*rhs.shape)
     if path is not None:
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype, precision=precision)
+        return _launched(lhs, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
     def launched(lhs, rhs, bias):
         hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
         if hook is None:
             raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
-        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype, precision=precision)
+        return _launched(lhs, rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
@@ -1995,11 +1993,10 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
 
 
-def _launched(lhs, rhs, path, **options) -> jax.Array:
+def _launched(lhs, rhs, **options) -> jax.Array:
     """`lhs @ rhs` through the template's dense product (`gemm`'s `options`: an accepted bias epilogue), its
-    rows `lhs`'s leading axes, the matrix read where the weight at `path` lies (`presented`)."""
-    matrix, transposed = presented(rhs, path)
-    out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed, **options)
+    rows `lhs`'s leading axes."""
+    out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, **options)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
 
@@ -2040,8 +2037,7 @@ def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.A
 
 
 def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
-                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), *, laid: bool = False,
-                      **kwargs):
+                      placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), **kwargs):
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
     V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
     (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule
@@ -2049,18 +2045,11 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
     `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
     barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
     places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
-    transpose does (`on_shards`), never summing it whole on every device first (row 15877). A matrix that
-    lies with its depth contiguous (`laid`, `presented`) is multiplied as its transposed view, so the
-    program names the order it lies in to any pass that replays the product (`fusion.product_form`'s
-    `transpose_rhs`)."""
+    transpose does (`on_shards`), never summing it whole on every device first (row 15877)."""
     def portable(lhs, parameters):
         rhs, *bias = parameters
-        numbers = dimension_numbers
-        if laid:
-            (contracted, _), batch = dimension_numbers
-            rhs, numbers = jnp.swapaxes(rhs, 0, 1), ((contracted, (1,)), batch)
-        out = xla(lhs, rhs, numbers, precision=precision, preferred_element_type=preferred_element_type,
-                  **kwargs)
+        out = xla(lhs, rhs, dimension_numbers, precision=precision,
+                  preferred_element_type=preferred_element_type, **kwargs)
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
@@ -2116,7 +2105,7 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
         return None
     split, gathered, rows = placement
     mesh = jax.sharding.get_abstract_mesh()
-    decision = _gathered_projection(rows, matrices, paths, out_dtype, precision)
+    decision = _gathered_projection(rows, matrices, out_dtype, precision)
     # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
     # replicated one has none to defer and stays the partitioner's (row 15908).
     apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
@@ -2124,17 +2113,16 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     return (split, gathered) if decision is not _Placement.PARTITIONED or apart else None
 
 
-def _gathered_projection(rows, matrices, paths, out_dtype, precision):
-    """Price forward, dX and dW inside the map that gathers the weights, read as the weights at `paths` lie.
-    The decision key includes this same manual mesh when the layer runs there."""
+def _gathered_projection(rows, matrices, out_dtype, precision):
+    """Price forward, dX and dW inside the map that gathers the weights. The decision key includes this same
+    manual mesh when the layer runs there."""
     from dew.nn.programs import on_each_device
 
     with on_each_device():
         width = sum(each.shape[1] for each in matrices)
         matrix = jax.ShapeDtypeStruct((rows.shape[-1], width), matrices[0].dtype)
         product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True,
-                               laid=all(map(depth_contiguous, paths)))
+        decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
         return decision
 
 
@@ -2188,15 +2176,6 @@ def device_rows(lhs: jax.Array, split: jax.sharding.PartitionSpec) -> jax.ShapeD
     return jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
 
 
-def device_groups(path: tuple, bank: jax.Array | jax.ShapeDtypeStruct) -> int:
-    """How many of the groups of the bank at `path`, `[groups, depth, width]`, one device holds where the
-    traced layout places it: every one outside a layout."""
-    if (layout := placed_layout()) is None:
-        return bank.shape[0]
-    spec = layout.leaf_spec(jax.sharding.get_abstract_mesh(), stored_path(path), bank)
-    return shard_shapes((bank,), (spec,))[0].shape[0]
-
-
 def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
                    ndim: int) -> jax.sharding.PartitionSpec:
     """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
@@ -2208,23 +2187,6 @@ def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.Partitio
         return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
 
     return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
-
-
-def depth_contiguous(path) -> bool:
-    """Whether the weight at `path` (`kernel_path`'s, a module's own) lies with its depth contiguous in the
-    program traced (`dew._cache.DEPTH_CONTIGUOUS`, a server's `readers_layout`), read at its stored path
-    (`stored_path`: a scanned run's layer at its bank)."""
-    held = _cache.DEPTH_CONTIGUOUS.value
-    return bool(held) and path is not None and tuple(entry.key for entry in stored_path(path)) in held
-
-
-def presented(matrix, path) -> tuple[jax.Array, bool]:
-    """`matrix` as a launch reads it where it lies, and whether that view is its transpose (`gemm`'s
-    `transpose_rhs`): `[..., width, depth]` where the weight at `path` lies depth-contiguous
-    (`depth_contiguous`), so a launch's copy reads its bytes in place, as XLA's own product does."""
-    if depth_contiguous(path):
-        return jnp.swapaxes(matrix, -1, -2), True
-    return matrix, False
 
 
 def kernel_path(layer) -> tuple:
@@ -2297,7 +2259,7 @@ def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool 
 
 
 def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike, *,
-              rounded_once: bool = False, laid: bool = False) -> Hook | None:
+              rounded_once: bool = False) -> Hook | None:
     """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
     dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
     where the product's launch takes it (`gemm.epilogue_capable` of the hook itself: not a named CUTLASS, nor
@@ -2306,7 +2268,7 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     a once-rounded one in the caller's fp32 sums that quantize), a mesh splits the bias or the operands (a
     launch refuses a split side, `launched_whole`), or the bias is of another dtype than the output but the
     caller rounds it once with the product (`rounded_once`, `dew.nn.dense._rounds_once`), as flax's
-    addition would promote it; a matrix lying depth-contiguous (`laid`) asked as its launch reads it."""
+    addition would promote it."""
     if bias is None or lhs.size == 0 or rhs.size == 0 or jnp.ndim(rhs) != 2 or lhs.dtype != rhs.dtype:
         return None
     if not rounded_once and jnp.dtype(bias.dtype) != jnp.dtype(out_dtype):
@@ -2314,22 +2276,21 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
         return None
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
-    return _supported_bias(lhs, rhs, hook, out_dtype, precision, laid=laid)
+    return _supported_bias(lhs, rhs, hook, out_dtype, precision)
 
 
-def _supported_bias(lhs, rhs, hook: Hook | None, out_dtype, precision, *, laid: bool = False) -> Hook | None:
-    """The bias epilogue a device's product accepts, its side as held there, its matrix as read (`laid`)."""
+def _supported_bias(lhs, rhs, hook: Hook | None, out_dtype, precision) -> Hook | None:
+    """The bias epilogue a device's product accepts, its side as held there."""
     if hook is None:
         return None
     # The rows, kernel and side as the launch reads them: whole (`launched_whole`), so placed nowhere; a
     # mesh's placement of the whole operands is no launch's.
     rows, kernel = (jax.ShapeDtypeStruct(shape, each.dtype)
                     for shape, each in (((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs),
-                                        (rhs.shape[::-1] if laid else rhs.shape, rhs)))
+                                        (rhs.shape, rhs)))
     probe = Hook(hook.fn, tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype), side.axes)
                                 for side in hook.sides))
-    if not epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision, epilogue=probe,
-                            transpose_rhs=laid):
+    if not epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision, epilogue=probe):
         return None
     return hook
 
@@ -2436,12 +2397,12 @@ def launched(rows: jax.Array, matrix: jax.Array | jax.ShapeDtypeStruct, out_dtyp
 
 
 def launches(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, precision: PrecisionLike, *,
-             whole: bool, laid: bool = False) -> bool:
+             whole: bool) -> bool:
     """`launched` of a product's operands by their shapes and dtypes, where a launch sees them `whole` (no
     automatic mesh axis splits them): a product formed later in the call (a fused MLP's down product,
-    `dew.nn.gated_mlp`), a matrix lying depth-contiguous (`laid`) decided as its launches read it."""
+    `dew.nn.gated_mlp`)."""
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    placement, found = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole, laid)
+    placement, found = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole)
     generation.reported(found)
     return placement is _Placement.LAUNCH
 
@@ -2457,7 +2418,7 @@ _DECISIONS: collections.OrderedDict[Hashable, Held[_Decision]] = collections.Ord
 
 
 def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype: jnp.dtype, product,
-             whole: bool, laid: bool) -> _Decision:
+             whole: bool) -> _Decision:
     """`launched`'s decision and the routes it found, held as every held kernel decision is
     (`_cache.holding`, `fusion.DECISIONS_HELD` of them, as the algebra's): by the operands' shapes
     and dtypes, the product and whether each is seen whole, in the context a kernel is chosen in
@@ -2469,20 +2430,19 @@ def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
 
     def made() -> _Decision:
         with generation.probing() as found:
-            placement = _launched_once(rows, matrix, out_dtype, product, whole, laid)
+            placement = _launched_once(rows, matrix, out_dtype, product, whole)
         return placement, tuple(found)
 
-    key = (rows, matrix, out_dtype, product, whole, laid, choice_context())
+    key = (rows, matrix, out_dtype, product, whole, choice_context())
     return _cache.holding(_DECISIONS, key, made, DECISIONS_HELD)
 
 
 def _launched_once(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, product,
-                   whole: bool, laid: bool) -> _Placement:
-    """`launched`'s decision, its routes reported: each product of the matrix as its launches read it,
-    transposed where it lies depth-contiguous (`laid`, `presented`), the input gradient's the opposite."""
+                   whole: bool) -> _Placement:
+    """`launched`'s decision, its routes reported."""
     from dew.nn.kernels import grouped_matmul
 
-    cases = grouped_matmul.product_cases(rows, matrix, out_dtype, product, whole, laid)
+    cases = grouped_matmul.product_cases(rows, matrix, out_dtype, product, whole)
     forward = selection.decided(grouped_matmul.GROUPED, cases[0])
     if forward.kernel != grouped_matmul.XLA.name or any(
             selection.selected(grouped_matmul.GROUPED, case) is not grouped_matmul.XLA for case in cases[1:]):
