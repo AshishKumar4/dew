@@ -677,15 +677,16 @@ def device_generation() -> str:
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
     names. A call placed off the process's default backend (`placed_platform`),
     as a host-layout run's on a GPU host's CPU, takes its platform's name, so
-    every choice keyed on the target follows it there; one placed on a GPU, XLA's
-    or Rime's plugin's (`is_gpu`), its device's own whichever backend is the
-    default, so a CUDA process's arrays on Rime's plugin read their GPU's.
+    every choice keyed on the target follows it there; one placed on Rime's
+    plugin (`RIME_PLATFORMS`), its GPU's own whichever backend is the default, so
+    a CUDA process's arrays on Rime's plugin read their GPU's.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
     platform = placed_platform()
-    if platform != jax.default_backend() and not is_gpu(platform):
+    if platform != jax.default_backend() and platform not in RIME_PLATFORMS and (
+            platform != 'gpu' or jax.sharding.get_abstract_mesh().abstract_device is None):
         return platform
     return _generation(placed_device())
 
