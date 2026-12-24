@@ -107,9 +107,9 @@ def recurrent_ahead(kind: str) -> dict:
     devices = compile_only_gpus(kind, 1, 80 * 2**30)
     trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
                       mesh=MeshSpec().build(devices))
-    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's, on the
-    # recurrence template (Mosaic GPU's kernels, which it lowers and certifies; Rime's launches take the rule
-    # where no call names a kernel).
+    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's, on
+    # the recurrence template (Mosaic GPU's kernels, which it lowers and certifies; Rime's launches take the
+    # rule where no call names a kernel).
     with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla",
                  gated_delta_rule="mosaic_gpu"),
           lowering_events() as (events, reused, _)):
