@@ -1499,7 +1499,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         parting = self.parting = Parting(self.stacks_count(), self.gather, sets=self.stacks_agreed())
 
         def parted(rung: Rung, first: int = 0, *, once: bool = False) -> int | None:
-            return self.parted(rung, parting, named, ask, first, once=once)
+            return self.parted(rung, parting, named, ask, candidates[first], first, once=once)
 
         # A start whose miss peaks in its update (`peaks_in_update`) moves with the update alone: XLA's effort
         # and recomputation schedule the forward and the backward, and a jump's dropped copies are the step's
@@ -2142,10 +2142,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return False
 
     def parted(self, rung: Rung, parting: Parting, named: list[str], ask: Callable[..., int | None],
-               first: int = 0, *, once: bool = False) -> int | None:
+               split: int, first: int = 0, *, once: bool = False) -> int | None:
         """`rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it so
         (`Parting.after`), from `candidates[first]` (there alone, `once`): joining as many stacks at a time as
-        the count says cover the miss, at that split alone, then each alone as before. A miss of each alone
+        the count says cover its miss at that `split` (`candidates[first]`), there alone, then each alone as
+        before, straight away where it measured no miss at that split. A miss of each alone
         measures what parting freed against the joined rung's at the same split (`Parting.measured`), none
         where either measured nothing there; a rung parted one at a time already parts no further."""
         alone = dataclasses.replace(rung, ns_group=1)
@@ -2156,6 +2157,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         variant = parting.after(rung, short, updating)
         if variant is None or variant in self.asked:
             return None
+        if variant.ns_group != 1:
+            # Joined as many as cover the miss at the split it is asked at, which may not be the last it
+            # missed at; each alone where that split measured none.
+            here = self.shortfall_at(at, split)
+            variant = dataclasses.replace(rung, ns_group=parting.group(here, rung.ns_group))
 
         def said(group: int) -> str:
             # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
