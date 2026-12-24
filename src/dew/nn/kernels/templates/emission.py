@@ -2142,7 +2142,7 @@ def _kept_key(kernel, key: tuple) -> str | None:
                   generation.interpreted_target()._rime_handle.semantic_key(), interpreting,
                   tuning.encoded(stated), body)
     except TypeError as unencoded:
-        _log.debug("%s's count is kept by no start: %s", name, unencoded)
+        _log.debug("%s's count is kept by no start: %s", name, str(unencoded))
         return None
     return verdict_store.stored_key(frozenset({__name__}), *fields)
 

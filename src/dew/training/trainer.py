@@ -663,7 +663,7 @@ class Trainer(Generic[Loss, Effects]):
         except TypeError as unhashable:
             # A module the objective states by itself whose field holds an open value (a mapping a layer
             # kind names) hashes by none of it: the step states no value it is kept by, and traces again.
-            _log.debug("a step keyed by no value is traced at each compile: %s", unhashable)
+            _log.debug("a step keyed by no value is traced at each compile: %s", str(unhashable))
             return None
         return key
 
@@ -2408,7 +2408,7 @@ class Trainer(Generic[Loss, Effects]):
                 return prepare_counts(objective, batch, count_model=True, counts=self.phase_passes.counted())
             except MissingFlopsCount as missing:
                 self._refusal = str(missing)
-                _log.debug("train/mfu is not reported for %s: %s", type(self.objective).__name__, missing)
+                _log.debug("no train/mfu for %s: %s", type(self.objective).__name__, str(missing))
         counted = prepare_counts(self.objective, batch, count_model=False)
         return counted if self._refusal is None else uncounted(counted, self.phase_passes.drawn_cap())
 

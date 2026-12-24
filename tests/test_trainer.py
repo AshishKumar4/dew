@@ -10,9 +10,11 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from threading import Barrier, current_thread
+from types import MappingProxyType
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +25,7 @@ from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_ba
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
 from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
+from room_support import Landing, Quoted, nospace, scheduled
 from token_support import write_token_corpus
 
 from dew.data import presets
@@ -32,7 +35,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Best, Checkpoints, Cooldowns, Layout, MeshSpec, Plateau, Trainer, TrainerAdvanced
 
 
 def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, advanced=None, **kwargs):
@@ -97,26 +100,6 @@ class Warming(Features):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
-@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
-def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation(tmp_path,
-                                                                                                    saved):
-    """A run whose validation programs cannot compile beside its training (its kernels tuned, as a GPU's
-    autotuned launches are; several processes or a profiler alike) holds no step for them, whether or not it
-    saves a checkpoint before its first evaluation: its first result is followed by no validation compile in
-    the step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does
-    (`Trainer._warmed`). An 8 x B300 run's step 1 waited on a live validation pass right after its first,
-    which ran out of the memory NCCL's and the collectives' buffers had left outside XLA's pool; one that
-    saved first waited a warm out once that checkpoint was persisted (row 17286)."""
-    tracker = RecordingTracker()
-    trainer = make_trainer(tmp_path if saved else None, tracker=tracker,
-                           advanced=dataclasses.replace(LOOSE, tune_kernels=True))
-    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3,
-                checkpoint_every=1 if saved else None)
-    names = {name for _, scalars in tracker.scalars for name in scalars}
-    assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
-    assert any(name.startswith("val/") for name in names), sorted(names)
-
-
 def test_a_preview_reading_its_batch_on_the_host_is_handed_each_evaluations_live_batch_alone():
     """An objective whose `preview` reads its batch's values on the host is called on each evaluation's live
     first batch alone: the evaluation's warm-up, which compiles its programs beside training over the
@@ -154,8 +137,6 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     landing as a later evaluation scores, would read as that evaluation's compile (row 17751). What each
     evaluation traces and compiles of them is heard while it scores its batches (`Compiles`): the first
     one's where no warm compiled them, a later one's nothing, a program's trace held or not (row 17777)."""
-    from room_support import Landing
-
     from dew.telemetry.compiles import Compiles
 
     checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
@@ -240,6 +221,9 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time():
                                 terms=60 * 2)
 
 
+REFUSED = "CUDA_ERROR_INVALID_VALUE at a validation graph's build"
+
+
 class FailingOnce(Regression):
     """A regression whose first live validation batch fails as a device refusing a program would."""
 
@@ -251,7 +235,7 @@ class FailingOnce(Regression):
                                        for leaf in jax.tree.leaves(variables)):
             type(self).failed = True
             time.sleep(self.seconds)
-            raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
+            raise RuntimeError(REFUSED)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
@@ -266,8 +250,7 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), its failure and
     traceback handed to the tracker and to the run's end (`EvaluationFailed`, `FitEnded`: a preview's failure
     left a run with no preview saying nothing of why), a later one scored, and its seconds counted outside
-    the run's steps (`goodput/step_fraction`, row 17013); with `evaluation_faults="raise"` the failure ends
-    the run."""
+    the run's steps (`goodput/step_fraction`, row 17013)."""
     from dew.telemetry.records import FitEnded
 
     tracker = RecordingTracker()
@@ -283,18 +266,13 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
     (failed,) = tracker.failed()
     (ended,) = [value for _, value in tracker.artifacts if isinstance(value, FitEnded)]
-    assert failed.startswith("midway at 2: Traceback") and "CUDA_ERROR_INVALID_VALUE" in failed, failed
+    assert failed.startswith("midway at 2: Traceback") and REFUSED in failed, failed
     assert [(each.phase, each.step, each.error) for each in ended.evaluations_failed] == [
-        ("midway", 2, "RuntimeError: CUDA_ERROR_INVALID_VALUE at a validation graph's build")], ended
+        ("midway", 2, f"RuntimeError: {REFUSED}")], ended
     # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
     fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
                     if "goodput/step_fraction" in scalars)
     assert fraction * wall < SlowlyFailing.seconds, (fraction, wall)
-    FailingOnce.failed = False
-    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
-    strict = make_trainer(objective=FailingOnce(), advanced=raising)
-    with pytest.raises(RuntimeError):
-        strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
 
 
 class Halted(BaseException):
@@ -341,222 +319,173 @@ class FailingWarm(Regression):
 
     def _validation_report(self, variables, batch, step, *, loss, evaluate):
         if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
-            raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
+            raise RuntimeError(REFUSED)
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
-def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations():
-    """A run whose validation warm beside training fails (`Evaluator.warmed`) ends no run: the failure is
-    said where the run next waits for its evaluations, counted once to the tracker (`evaluation/failures`),
-    and every evaluation then compiles its programs itself and scores."""
-    tracker = RecordingTracker()
-    state = make_trainer(objective=FailingWarm(), tracker=tracker).fit(
-        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
-    assert int(state.step) == 6
-    failures = [scalars["evaluation/failures"] for _, scalars in tracker.scalars
-                if "evaluation/failures" in scalars]
-    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
-    assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
+class Copying(Landing):
+    """`Landing`, which keeps the steps its local tier copied, in order."""
+
+    def __init__(self, *given, **options):
+        super().__init__(*given, **options)
+        self.copied: list[int] = []
+
+    def save_local(self, step, *args, **kwargs):
+        self.copied.append(step)
+        return super().save_local(step, *args, **kwargs)
 
 
-@pytest.mark.parametrize("cadence", [
-    "persistent",
-    "local",
-    "local, at the run's last step",
-    "local, before cooldown",
-    "persistent, before cooldown",
-])
-def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_first(tmp_path, cadence):
-    """A run whose validation warm beside training fails, the failure ending it (`evaluation_faults="raise"`)
-    where it next waits for its evaluations, at a step whose checkpoint falls due there, on its persistent
-    cadence or its local one alone, midway, before a cooldown branch, or at its last step, its final save not
-    asked for: the step's checkpoint lands before the failure ends the run, which loses none of its training,
-    a local cadence's copy kept local (rows 17617, 17773, 17837)."""
-    from dew.training import Cooldowns
-
-    is_local = cadence.startswith("local")
-    cooldown = cadence.endswith("cooldown")
-    tiers = {"local_directory": str(tmp_path / "local"), "local_every": 2} if is_local else {}
-    checkpoints = Checkpoints(str(tmp_path / "run"), **tiers)
-    optimizer = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1) if cooldown else optax.sgd(0.1)
-    trainer = Trainer(FailingWarm(), optimizer, key=jax.random.key(0), checkpoints=checkpoints,
-                      advanced=dataclasses.replace(LOOSE, evaluation_faults="raise"))
-    persistent = {} if is_local else {"checkpoint_every": 2}
-    # The last step a stream of two batches ends on, its evaluation then the final one.
-    last = cadence.endswith("step")
-    train, ending = (val_batches(2), {"checkpoint_final": False}) if last else (Counting, {})
-    extra = {"cooldowns": Cooldowns(at=(2,), length=2)} if cooldown else {}
-    with pytest.raises(RuntimeError):
-        trainer.fit(dataset(train=train, val=val_batches(3)), steps=6, log_every=1,
-                    eval_every=4 if cooldown else 2, **ending, **persistent, **extra)
-    local = [] if not tiers else sorted(int(held.name) for held in Path(checkpoints.local_path).iterdir()
-                                        if held.name.isdigit())
-    landed = (list(Checkpoints(str(tmp_path / "run")).committed()), local)
-    assert landed == (([], [2]) if is_local else ([2], [])), landed
-    if cooldown:
-        # Resuming from the landed step-2 checkpoint must run the pending step-2 cooldown branch first and
-        # only clear (never rewrite) its persisted marker on completion (rows 17837, 18747).
-        tracker = RecordingTracker()
-        writes: list[object] = []
-
-        class RecordingCheckpoints(Checkpoints):
-            def cooling(self, pending):
-                writes.append(pending)
-                return super().cooling(pending)
-
-        resumed = Trainer(Regression(), optimizer, key=jax.random.key(0),
-                          checkpoints=RecordingCheckpoints(str(tmp_path / "run"), **tiers), tracker=tracker,
-                          advanced=LOOSE).fit(
-            dataset(train=Counting, val=val_batches(3)), steps=6, log_every=1, eval_every=4,
-            **persistent, **extra)
-        assert int(resumed.step) == 6
-        cooled = [step for step, scalars in tracker.scalars
-                  if any(name.startswith("cooldown/") for name in scalars)]
-        assert cooled == [2], tracker.scalars
-        assert writes == [None], writes
-        assert Checkpoints(str(tmp_path / "run")).cooldown(2) is None
+def saves(root: Path, kind=Checkpoints, *given, local=False, **options):
+    """`kind` of checkpoints under `root`, with a local tier that copies every second step where `local`."""
+    tier = {"local_directory": str(root / "local"), "local_every": 2} if local else {}
+    return kind(str(root / "run"), *given, **options, **tier)
 
 
-def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persistent_one(tmp_path):
-    """A run whose validation compiles on the live path (its kernels tuned) at a step its local cadence
-    copies: the step's local copy lands first, then its persistent save whole before the evaluation, the two
-    one save, so the late scores and the stopping state published for the persistent save are what a resume
-    from the local copy reads (row 17772: the local copy was a save of its own, which read none of them)."""
-    from dew.training import Plateau
-
-    local = str(tmp_path / "local")
-    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0),
-                      checkpoints=Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=2),
-                      advanced=dataclasses.replace(LOOSE, tune_kernels=True))
-    trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2,
-                stop=Plateau("loss", evals=10, split="val"))
-    with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(
-            str(tmp_path / "run"), local_directory=local, local_every=2) as both:
-        published, copied = persistent.control(2), both.control(2)
-    assert "plateau:val/loss" in published and copied == published, (copied, published)
+def copied(root: Path):
+    return saves(root, local=True)
 
 
-def test_a_best_step_its_local_cadence_copied_first_is_kept_as_its_policy_says_with_its_copy(tmp_path):
-    """A run whose warm compiled its validation, its local cadence copying a step its evaluation then ranks
-    best (`Best`, whose winners are kept as weights alone): the step's persistent save keeps its weights
-    alone, as its policy says, one save with the local copy, under that copy's id, so a resume from the copy
-    reads the late scores published for it (row 17772's review: a save of weights alone replaced the step's
-    only resumable local copy, and then it was written whole against its policy)."""
-    from dew.training import Best, Plateau
+class Ending(NamedTuple):
+    """A run `fit` as given over three validation batches, and what it leaves."""
 
-    local = str(tmp_path / "local")
-    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0),
-                      checkpoints=Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=2),
-                      advanced=LOOSE)
-    trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2, checkpoint_final=False,
-                best=Best("val/loss", mode="min", weights_only=True),
-                stop=Plateau("loss", evals=10, split="val"))
-    with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(
-            str(tmp_path / "run"), local_directory=local, local_every=2) as both:
-        kept = {record.step: record.kind for record in persistent.kept()}
-        published, copied = persistent.control(2), both.control(2)
-    assert (kept.get(2), "plateau:val/loss" in published, copied) == ("weights", True, published), (
-        kept, copied, published)
+    fit: dict
+    left: dict
+    objective: type[Regression] = Regression
+    advanced: Mapping = MappingProxyType({})
+    saves: Callable[[Path], Checkpoints] | None = None
+    train: Callable = Counting
 
 
-def test_a_local_copy_before_a_live_compile_whose_persistent_save_lands_short_stands(tmp_path):
-    """A run whose validation compiles on the live path (its kernels tuned) at a step its local cadence
-    copies, whose persistent save for the evaluation lands short of room: the step's local copy, landed
-    first, is not written again as that save's partner, a known-good copy replaced by one of a save that
-    never landed (row 17772's review), and the evaluation is not run there."""
-    from room_support import Landing
+TUNED, RAISES = {"tune_kernels": True}, {"evaluation_faults": "raise"}
+"""Kernels tuned, as a GPU's autotuned launches are, no warm compiles the validation programs beside training:
+the first evaluation compiles them on the live path. And a run that ends on an evaluation's failure."""
+MIDWAY = {"steps": 6, "log_every": 1, "eval_every": 2}
+FINAL = {"steps": 4, "log_every": 1, "eval_every": 100}
+LOCAL = {"steps": 3, "eval_every": 2, "stop": Plateau("loss", evals=10, split="val")}
+WARM_FIRST = {"steps": 4, "log_every": 1, "eval_every": 3}
 
-    copied: list[int] = []
-
-    class Copying(Landing):
-        def save_local(self, step, *args, **kwargs):
-            copied.append(step)
-            return super().save_local(step, *args, **kwargs)
-
-    checkpoints = Copying(str(tmp_path / "run"), {2}, keep=10, local_directory=str(tmp_path / "local"),
-                          local_every=2)
-    tracker = RecordingTracker()
-    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints, tracker=tracker,
-            advanced=dataclasses.replace(LOOSE, tune_kernels=True)).fit(
-        dataset(val=val_batches(3)), steps=3, eval_every=2, checkpoint_final=False)
-    scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
-    assert (copied, 2 in scored, checkpoints.committed()) == ([2], False, []), (copied, scored,
-                                                                               checkpoints.committed())
-
-
-@pytest.mark.parametrize("short", ["as it is written", "as it lands"])
-def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path, short):
-    """A run whose stream runs out at a step whose due checkpoint a full disk skipped while the stream read,
-    as it was written or as it landed in flight, its final validation then failing (`evaluation_faults=
-    "raise"`): the run's last save, its stream closed, waits for room and lands the step before that
-    validation runs, which loses none of its training (row 17774's reviews: the save a step mid-run skipped
-    was written again only after its final validation, and one landing short, submitted, never before it)."""
-    from room_support import Landing, Quoted, nospace, scheduled
-
-    class Failing(FailingOnce):
-        failed = False
-
-    directory = str(tmp_path / "run")
-    checkpoints = (Quoted(directory, scheduled({2: 1}), nospace, keep=10) if short == "as it is written"
-                   else Landing(directory, {2}, keep=10))
-    with pytest.raises(RuntimeError):
-        Trainer(Failing(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
-                advanced=dataclasses.replace(LOOSE, evaluation_faults="raise")).fit(
-            dataset(train=val_batches(2), val=val_batches(3)), steps=6, checkpoint_every=2, eval_every=4)
-    assert checkpoints.committed() == [2], checkpoints.committed()
-
-
-def test_a_due_save_skipped_for_room_before_a_live_compile_is_not_written_again(tmp_path):
-    """A run whose validation compiles on the live path (its kernels tuned) at a step whose due checkpoint a
-    full disk skips (`faults="continue"`): the skipped save is not written again for the evaluation, which is
-    not run there, the next one landing its own save first and scoring (row 17774: the live path wrote the
-    skipped save at once again)."""
-    from room_support import Quoted, nospace, scheduled
-
-    checkpoints = Quoted(str(tmp_path / "run"), scheduled({2: 1}), nospace, keep=10)
-    tracker = RecordingTracker()
-    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints, tracker=tracker,
-            advanced=dataclasses.replace(LOOSE, tune_kernels=True)).fit(
-        dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=2)
-    scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
-    assert (checkpoints.refused, checkpoints.committed(), scored & {2, 4}) == ([2], [4, 5], {4}), (
-        checkpoints.refused, checkpoints.committed(), scored)
+ENDINGS = {
+    # No step is held for programs no warm compiles, saved before the first evaluation or not (row 17286: a
+    # run's step 1 waited on a live validation pass, out of the memory its collectives' buffers had left).
+    "tuned": Ending(WARM_FIRST, {"warmed": [], "scored": [3, 4]}, advanced=TUNED),
+    "tuned, saved first": Ending({**WARM_FIRST, "checkpoint_every": 1}, {"warmed": [], "scored": [3, 4]},
+                                 advanced=TUNED, saves=saves),
+    "midway fails, raised": Ending(MIDWAY, {"at": REFUSED}, FailingOnce, RAISES),
+    "cooldown fails": Ending({**FINAL, "cooldowns": Cooldowns(at=(2,), length=2)}, {
+        "at": 4, "failed": [2], "failures": [1.0], "cooled": [], "scored": [4]}, FailingOnce, saves=saves),
+    "final fails": Ending(FINAL, {"at": 4, "failed": [4], "failures": [1.0], "scored": []}, FailingOnce),
+    "final fails, raised": Ending(FINAL, {"at": REFUSED}, FailingOnce, RAISES),
+    # Said where the run next waits for its evaluations, each of which then compiles its programs itself.
+    "warm fails": Ending(MIDWAY, {"at": 6, "failures": [1.0], "scored": [2, 4, 6]}, FailingWarm),
+    # On its persistent cadence or its local one alone, at a last step with no final save (rows 17617, 17773).
+    "warm fails, raised": Ending({**MIDWAY, "checkpoint_every": 2}, {"at": REFUSED, "committed": [2]},
+                                 FailingWarm, RAISES, saves),
+    "warm fails, raised, local": Ending(MIDWAY, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
+                                        RAISES, copied),
+    "warm fails, raised, local, last step": Ending(
+        {**MIDWAY, "checkpoint_final": False}, {"at": REFUSED, "committed": [], "local": [2]}, FailingWarm,
+        RAISES, copied, val_batches(2)),
+    # The step's local copy and its persistent save are one, so the late scores and stopping state published
+    # for the one are what a resume from the other reads, a best step's weights kept alone too (row 17772).
+    "tuned, local": Ending(LOCAL, {"published": (True, True)}, advanced=TUNED, saves=copied),
+    "best weights, local": Ending(
+        {**LOCAL, "checkpoint_final": False, "best": Best("val/loss", mode="min", weights_only=True)},
+        {"published": (True, True), "kept": "weights"}, saves=copied),
+    # A landed local copy is not written over by a save that then lands short, nor its step evaluated.
+    "tuned, local, save short": Ending(
+        {"steps": 3, "eval_every": 2, "checkpoint_final": False},
+        {"copied": [2], "scored": [3], "committed": []}, advanced=TUNED,
+        saves=lambda root: saves(root, Copying, {2}, local=True, keep=10)),
+    # A due save refused for room is not tried again for the evaluation, which waits for the next (row 17774);
+    # a stream that ends on it lands it before a final validation that then fails.
+    "tuned, save refused": Ending(
+        {"steps": 5, "eval_every": 2, "checkpoint_every": 2},
+        {"refused": [2], "committed": [4, 5], "scored": [4, 5]}, advanced=TUNED,
+        saves=lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10)),
+    "final fails, raised, last save refused": Ending(
+        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": REFUSED, "committed": [2]}, FailingOnce,
+        RAISES, lambda root: saves(root, Quoted, scheduled({2: 1}), nospace, keep=10), val_batches(2)),
+    "final fails, raised, last save short": Ending(
+        {"steps": 6, "checkpoint_every": 2, "eval_every": 4}, {"at": REFUSED, "committed": [2]}, FailingOnce,
+        RAISES, lambda root: saves(root, Landing, {2}, keep=10), val_batches(2)),
+}
 
 
-def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
-    """A cooldown branch's evaluation or a run's final one that fails ends no run, as a midway one's does not
-    (`Evaluator.survived`): past a failed cooldown evaluation the run trains on to its last step and scores
-    it there; past a failed final one it ends at its last step unscored; each failure counted to the tracker
-    (`evaluation/failures`) at its step. With `evaluation_faults="raise"` the final one's failure ends the
-    run."""
-    from dew.training import Cooldowns
+def rated() -> optax.GradientTransformation:
+    """SGD whose rate its state holds, which a cooldown scales."""
+    return optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
 
-    def outcome(tracker: RecordingTracker) -> tuple[list, list, list]:
-        failures = [(step, scalars["evaluation/failures"]) for step, scalars in tracker.scalars
-                    if "evaluation/failures" in scalars]
-        cooled = [step for step, scalars in tracker.scalars
-                  if any(name.startswith("cooldown/") for name in scalars)]
-        scored = sorted({step for step, scalars in tracker.scalars if "val/loss" in scalars})
-        return failures, cooled, scored
 
-    tracker = RecordingTracker()
+def logged(tracker: RecordingTracker, name: str) -> list[int]:
+    """The steps that logged a scalar whose name begins with `name`."""
+    return sorted({at for at, scalars in tracker.scalars if any(key.startswith(name) for key in scalars)})
+
+
+def local_steps(root: Path) -> list[int]:
+    return sorted(int(held.name) for held in Path(copied(root).local_path).iterdir() if held.name.isdigit())
+
+
+@pytest.mark.parametrize("case", ENDINGS)
+def test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says(tmp_path, case):
+    """A run trains past an evaluation that fails, or a warm of its programs beside training, counted to its
+    tracker (`Evaluator.survived`), or ends on it under `evaluation_faults="raise"`; either way it loses no
+    training: a checkpoint due there lands before the failure ends the run and before a live compile that
+    could, and a step whose save a full disk refused goes unscored."""
+    fit, left, objective, advanced, saved, train = ENDINGS[case]
     FailingOnce.failed = False
-    # A cooldown scales the rate its optimizer's state holds.
-    rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
-    state = make_trainer(tmp_path, objective=FailingOnce(), optimizer=rated, tracker=tracker).fit(
-        dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=100,
-        cooldowns=Cooldowns(at=(2,), length=2))
-    assert int(state.step) == 4 and outcome(tracker) == ([(2, 1.0)], [], [4]), outcome(tracker)
-    tracker = RecordingTracker()
-    FailingOnce.failed = False
-    state = make_trainer(objective=FailingOnce(), tracker=tracker).fit(dataset(val=val_batches(3)), steps=4,
-                                                                       log_every=1, eval_every=100)
-    assert int(state.step) == 4 and outcome(tracker) == ([(4, 1.0)], [], []), outcome(tracker)
-    FailingOnce.failed = False
-    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    tracker, held = RecordingTracker(), saved and saved(tmp_path)
+    trainer = Trainer(objective(), rated(), key=jax.random.key(0), checkpoints=held, tracker=tracker,
+                      advanced=dataclasses.replace(LOOSE, **advanced))
+    try:
+        at = int(trainer.fit(dataset(train=train, val=val_batches(3)), **fit).step)
+    except RuntimeError as failure:
+        at = str(failure)
+
+    def published():
+        with saves(tmp_path) as persistent, copied(tmp_path) as both:
+            told = persistent.control(2)
+            return "plateau:val/loss" in told, both.control(2) == told
+
+    found = {
+        "at": lambda: at, "published": published, "local": lambda: local_steps(tmp_path),
+        "warmed": lambda: logged(tracker, "warm/") + logged(tracker, "startup/warm_seconds"),
+        "scored": lambda: logged(tracker, "val/loss"), "cooled": lambda: logged(tracker, "cooldown/"),
+        "failed": lambda: logged(tracker, "evaluation/failures"),
+        "failures": lambda: [scalars["evaluation/failures"] for _, scalars in tracker.scalars
+                             if "evaluation/failures" in scalars],
+        "committed": lambda: list(saves(tmp_path).committed()),
+        "kept": lambda: {record.step: record.kind for record in saves(tmp_path).kept()}.get(2),
+        "refused": lambda: vars(held)["refused"], "copied": lambda: vars(held)["copied"]}
+    assert {name: found[name]() for name in left} == left, tracker.scalars
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["persistent", "local"])
+def test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_resume(tmp_path, local):
+    """A run a failed warm ends (`evaluation_faults="raise"`) at a step whose checkpoint and cooldown branch
+    fall due: the checkpoint lands before the branch and the failure (row 17837), and a resume from it runs
+    the pending branch first, only clearing its persisted marker on completion (row 18747)."""
+    writes: list[object] = []
+
+    class RecordingCheckpoints(Checkpoints):
+        def cooling(self, pending):
+            writes.append(pending)
+            return super().cooling(pending)
+
+    def fitted(objective, kind=Checkpoints, tracker=None, **advanced):
+        return Trainer(objective, rated(), key=jax.random.key(0), tracker=tracker,
+                       checkpoints=saves(tmp_path, kind, local=local),
+                       advanced=dataclasses.replace(LOOSE, **advanced)).fit(
+            dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=4,
+            cooldowns=Cooldowns(at=(2,), length=2), checkpoint_every=None if local else 2)
+
     with pytest.raises(RuntimeError):
-        make_trainer(objective=FailingOnce(), advanced=raising).fit(dataset(val=val_batches(3)), steps=4,
-                                                                    log_every=1, eval_every=100)
+        fitted(FailingWarm(), **RAISES)
+    landed = list(saves(tmp_path).committed()), local_steps(tmp_path) if local else []
+    assert landed == (([], [2]) if local else ([2], [])), landed
+    tracker = RecordingTracker()
+    assert int(fitted(Regression(), RecordingCheckpoints, tracker).step) == 6
+    assert logged(tracker, "cooldown/") == [2], tracker.scalars
+    assert writes == [None] and saves(tmp_path).cooldown(2) is None, writes
 
 
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):

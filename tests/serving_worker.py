@@ -289,6 +289,10 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
                 end()
 
     submitting, failed = threading.Thread(target=beside, daemon=True), None
+    # A pool that neither refuses nor hears waits for the held read, which ends then too.
+    late = threading.Timer(180, end)
+    late.daemon = True
+    late.start()
     state.client = service
     submitting.start()
     try:
@@ -298,6 +302,7 @@ def drawn_beside_a_held_read(server, variables, prefixes: Path) -> dict:
     finally:
         state.client = service.client
     submitting.join()
+    late.cancel()
     end()
     return {**found, "refused": failed is not None and [each.exception() for each in tickets] == [failed]}
 
@@ -460,7 +465,35 @@ def mode_measured_server(args) -> dict:
         return mode_pooled_server(args)
 
 
+def mode_unread_server(args) -> dict:
+    """`pooled_server`, its last process's cache one of its own, in which the shapes kept for a restart are
+    directories, and once more where the programs are: a read of one fails there alone, which JAX is asked to
+    raise. What each process raises, each time."""
+    import shutil
+
+    import jax
+    from jax._src import compilation_cache
+
+    raised, whole = [], jax.config.jax_compilation_cache_dir
+    for kind in ("shapes", "program"):
+        if jax.process_index() == jax.process_count() - 1:
+            own = args.out.parent / f"no-{kind}"
+            shutil.copytree(whole, own)
+            for kept in own.glob(f"dew-{kind}-*"):
+                kept.unlink()
+                kept.mkdir()
+            jax.config.update("jax_compilation_cache_dir", str(own))
+            compilation_cache.reset_cache()
+        try:
+            mode_pooled_server(args)
+            raised.append(None)
+        except Exception as error:
+            raised.append(type(error).__name__)
+    return {"raised": raised}
+
+
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
+         "unread_server": mode_unread_server,
          "lone_store": mode_lone_store, "moved": mode_moved}
 
 

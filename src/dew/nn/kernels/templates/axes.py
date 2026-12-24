@@ -48,11 +48,16 @@ def whole_axis(extent: int) -> str:
     return f'{WHOLE_AXIS} {extent}'
 
 
+def _counted(axis, prefix: str) -> int | None:
+    """The count an axis named `prefix` then a number states, None for any other axis."""
+    if not isinstance(axis, str) or not axis.startswith(prefix):
+        return None
+    return int(axis[len(prefix):])
+
+
 def whole_of(axis) -> int | None:
     """The extent of a launch's `whole_axis`, None for any other axis (a call's own `WHOLE_AXIS` too)."""
-    if not isinstance(axis, str) or not axis.startswith(f'{WHOLE_AXIS} '):
-        return None
-    return int(axis[len(WHOLE_AXIS) + 1:])
+    return _counted(axis, f'{WHOLE_AXIS} ')
 
 
 def whole_extents(axes: Sequence[str]) -> dict:
@@ -106,6 +111,27 @@ def run_of(axis) -> tuple[int, int] | None:
         return None
     run, runs = axis[len(RUNS) + 1:].split('/')
     return int(run), int(runs)
+
+
+DEPTH_BLOCKS = 'depth'
+"""The prefix of a prologue side operand's axis along the depth in blocks of `span` depths, one value a
+block (`depth_blocks`): a hyper-connection seam's inverse RMS of each stream, `[rows, depth / span]`,
+read by the projection after it (row 19640). Its value is the plain `'depth'` launch axis's, so
+`blocks_of` is the one test of a block axis. Rime reads each element's own block (`Axis::Block`, its
+depth over `span`), the hook traced on the `[rows, 1]` value; XLA's program hands it the side repeated
+`span` times along the depth (`sides.rows`), so the hook broadcasting it along the depth means the same
+on both and under its derivative; `span` divides the depth."""
+
+
+def depth_blocks(span: int) -> str:
+    """The `DEPTH_BLOCKS` axis of blocks of `span` depths as a side names it, which every reader parses by
+    `blocks_of`."""
+    return f'{DEPTH_BLOCKS}/{span}'
+
+
+def blocks_of(axis) -> int | None:
+    """The span of a `depth_blocks` axis, None for any other axis."""
+    return _counted(axis, f'{DEPTH_BLOCKS}/')
 
 
 def runs_in(axes: Sequence[str]) -> int:

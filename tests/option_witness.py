@@ -2,8 +2,10 @@
 (`alternatives`, `options_of`), passed through `dew train` to the task the run saves and witnessed there
 (`witnessed_on`): held by the loaded task, or read by its answers to one request (`requested`)."""
 
+import contextlib
 import dataclasses
 import inspect
+import itertools
 import types
 import typing
 from collections.abc import Mapping
@@ -18,7 +20,6 @@ from run_kinds import (
     blocked,
     blockwise,
     decision,
-    diffusion,
     dreamed,
     jepa,
     lettered,
@@ -26,7 +27,6 @@ from run_kinds import (
     masked,
     merged,
     prefixed,
-    published,
     requested,
     shared,
     trained_by_cli,
@@ -363,28 +363,34 @@ def flag(value, annotation) -> object:
     return registry.to_record(value, bare(annotation))
 
 
-"""What an option's reader takes it only beside, by the run's path, set with it: a framing frames a row of
-its own segments (`_budgeted`), here the question layout's own row as segments (`built_in`), in a row long
-enough for its conversation's turns; a unit encodes a row of segments, the built-in row piece by piece,
-here one whose state's text abuts its question's (`state_then_question`), where a tokenizer that merges
-"n" and "c" (`merged`'s) reads a row encoded whole as other tokens;
-a context's encoder encodes it for context layers, which read a row's context."""
+class TaskRun(typing.NamedTuple):
+    """A run whose saved task witnesses options (`TASK_RUNS`): its builder, its objective's name, and the
+    options it witnesses, all it holds where None."""
+
+    builder: typing.Callable
+    objective: str
+    options: tuple[str, ...] | None = None
 
 
-TASK_RUNS = {"TextSettings": ((prefixed, "lm"),),
-             "MaskedSettings": ((masked, "masked_diffusion"), (dreamed, "masked_diffusion")),
-             "ImageSettings": ((diffusion, "diffusion"), (published, "diffusion")),
-             "BlockSettings": ((blockwise, "block_diffusion"),),
-             "DecideSettings": ((decision, "decision"), (blocked, "decision"), (lettered, "decision"),
-                                (merged, "decision"), (shared, "decision")),
-             "ModelSettings": ((jepa, "jepa"),)}
-"""The runs here of an objective that records each saved task's settings, and the objective's name: a
-decision release's, which exports, a fresh head's over a backbone that reads blocks, a fresh letter
-readout's, whose labels its layout takes, a fresh head's over a tokenizer that merges, whose unit a row
-shows, and a letter readout's whose rows ask a request's questions over one state, each continuing it;
-a masked run over a release, whose walk it takes; a run over a published pipeline naming no preset, which
-trains the pipeline's own process over its grid; a JEPA encoder's, whose native release records no settings
-of its own (`dew.inference.models.ModelSettings`)."""
+TASK_RUNS = {"TextSettings": (TaskRun(prefixed, "lm"),),
+             "MaskedSettings": (TaskRun(masked, "masked_diffusion"), TaskRun(dreamed, "masked_diffusion")),
+             "BlockSettings": (TaskRun(blockwise, "block_diffusion"),),
+             "DecideSettings": (
+                 TaskRun(decision, "decision", ("context_encoder", "layout", "layout.framing",
+                                                "layout.head_max_len", "layout.option_text",
+                                                "layout.option_tokens", "layout.order", "layout.parallel",
+                                                "layout.reads", "options")),
+                 TaskRun(blocked, "decision", ("layout.blocks", "layout.segments", "layout.split",
+                                               "specials")),
+                 TaskRun(lettered, "decision", ("layout.form", "layout.labels")),
+                 TaskRun(merged, "decision", ("layout.unit",)),
+                 TaskRun(shared, "decision", ("layout.shared_state", "layout.siblings"))),
+             "ModelSettings": (TaskRun(jepa, "jepa"),)}
+"""The runs here of an objective that records each saved task's settings: a decision release's, which exports,
+a fresh head's over a backbone that reads blocks, a fresh letter readout's, whose labels its layout takes, a
+fresh head's over a tokenizer that merges, whose unit a row shows, and a letter readout's whose rows ask a
+request's questions over one state, each continuing it; a masked run over a release, whose walk it takes; a
+JEPA encoder's, whose native release records no settings of its own (`dew.inference.models.ModelSettings`)."""
 
 
 def witnessed(settings: type, base=None) -> dict[str, list[object]]:
@@ -502,37 +508,9 @@ def accepted(saved, name: str, value) -> bool:
     return True
 
 
-EVERY = slice(None)
-"""Every alternative of an option (`witnessed_by`'s `part`)."""
-
-
-def witnessed_by(run: RunConfig, root: Path, settings: type, flags, queued: dict[str, list[object]],
-                 consumed, part: slice = EVERY) -> dict[str, list[str]]:
-    """Each option of `queued` set alone in its run's record through `dew train` (`flags` writes its
-    settings), so what its task holds differs from the run that sets none by it alone, at each alternative
-    in turn until one is consumed (`consumed`: why the saved settings and the loaded task do not witness it,
-    or None); of its alternatives `part` alone, each named by its place among them all. Why each alternative
-    failed, for each option none witnesses."""
-    failed: dict[str, list[str]] = {}
-    for name, values in queued.items():
-        for index, value in [*enumerate(values)][part]:
-            try:
-                saved, task = saved_with(run, root, f"{name}{index}", settings, flags({name: value}))
-            except ValueError as error:  # A reader refused it, which names what refused it: the next.
-                failed.setdefault(name, []).append(f"{value!r}: {error}")
-                continue
-            if (why := consumed(saved, name, value, task, index)) is None:
-                failed.pop(name, None)
-                break
-            failed.setdefault(name, []).append(f"{value!r}: {why}")
-        else:
-            failed.setdefault(name, ["no alternative to set"])
-    return failed
-
-
 class Witnessed(typing.NamedTuple):
-    """What a run witnessed (`witnessed_on`): the options it set (`chosen`'s, or all it holds), why each it
-    did not witness was not, whether it exported, and every option it holds."""
+    """What a run witnessed (`witnessed_on`): the options it set, why each it did not witness was not, whether
+    it exported, and every option it holds."""
 
     options: dict[str, Option]
     failures: dict[str, str]
@@ -540,62 +518,33 @@ class Witnessed(typing.NamedTuple):
     held: frozenset[str]
 
 
-class Unset(typing.NamedTuple):
-    """A run's save with no option set (`unset`): where it trains, the run, its saved settings, its loaded
-    task and what that holds, and whether its run exports."""
+def witnessed_on(ran: TaskRun, settings: type, root: Path,
+                 elsewhere: frozenset[str] = frozenset()) -> Witnessed:
+    """The options of `settings` that `ran` witnesses (`options_of`, `TaskRun.options`), and why each it
+    does not is not: one with no path its settings do not declare derived, or derived from data the run leaves
+    unfilled; one no value of which trains, saves and is consumed by the loaded task: held where the run that
+    sets none held another (`held`), and answered apart from the same task holding that again in its place,
+    the consumer's work, not its record (`unread`); by a released task's export (`dew export`) reloaded as its
+    users load one too. An option another run witnessed already (`elsewhere`) is not set again.
 
-    root: Path
-    run: RunConfig
-    base: object
-    task: object
-    before: dict[str, object]
-    exports: bool
-
-
-UNSET: dict[tuple, Unset] = {}
-"""Each run's unset save this process made (`unset`), by its builder, objective and settings."""
-
-
-def unset(builder, objective: str, settings: type, root: Path) -> Unset:
-    """The run `builder` makes trained, saved and loaded with no option set, at `root`, once a process: every
-    option a map task witnesses on the run is set beside this one save (each option's own runs named apart,
-    `witnessed_by`), where a save of its own for each tripled its units' cost on one run's options."""
-    key = (builder, objective, settings)
-    if key not in UNSET:
-        from dew.objectives.base import ReleasedTask
-
-        root.mkdir(parents=True)
-        run = builder(root, drawn=False)
-        saved_task = objectives[objective].saved_task
-        released = saved_task is not None and issubclass(saved_task, ReleasedTask)
-        base, task = saved_with(run, root, "unset", settings, {})
-        # A released task's run exports where its model's format holds it (a model with cross-attention
-        # layers its checkpoint keeps alone): its witnesses' exports then hold them too.
-        exports = released and exported(root / "runs" / "unset", root / "exported" / "unset")
-        UNSET[key] = Unset(root, run, base, task, held(task), exports)
-    return UNSET[key]
-
-
-def witnessed_on(builder, objective: str, settings: type, root: Path, elsewhere: frozenset[str] = frozenset(),
-                 chosen: frozenset[str] | None = None, part: slice = EVERY) -> Witnessed:
-    """The options of `settings` the run `builder` makes saves (`options_of`), and why each the run does not
-    witness is not: one with no path its settings do not declare derived, or derived from data the run
-    leaves unfilled; one set alone to each alternative in turn (`witnessed_by`) none of which trains, saves
-    it and has its loaded task consume it: hold it where it held another before (`held`) and answer apart
-    from the same task with what it held before in its place, the consumer's work, not its record
-    (`unread`), a released task's export too (`dew export`), where the run exports, which it says. An
-    option another run witnessed already (`elsewhere`) is not set again here. Where `chosen` names some, it
-    witnesses those of its options alone, so its options' witnesses can run apart (each beside the run's
-    own unset save); it holds the rest as ever. Of each option's alternatives it sets `part` alone, so an
-    option of several can run its alternatives apart too (`witnessed_by`). The run's unset save is made
-    once a process (`unset`), at the `root` of its first witness there, where every witness of the run
-    trains."""
+    One run of `dew train` sets as many options as it takes, since the loaded task is asked with each alone
+    put back. An option its reader takes only beside others (`BESIDE`) has a run of its own, as has one whose
+    value another there holds, which the task's fields would not tell apart. A run its reader refuses is
+    halved, and an option not witnessed beside the others is set alone before it fails, each of its values in
+    turn."""
     import dew
+    from dew.objectives.base import ReleasedTask
 
-    root, run, base, _, before, exports = unset(builder, objective, settings, root)
-    options = {option.name: option for option in options_of(run, objective, settings, base)}
-    holding = frozenset(options)
-    options = {name: option for name, option in options.items() if chosen is None or name in chosen}
+    root.mkdir(parents=True)
+    run = ran.builder(root, drawn=False)
+    saved_task = objectives[ran.objective].saved_task
+    base, task = saved_with(run, root, "unset", settings, {})
+    before = held(task)
+    exports = (saved_task is not None and issubclass(saved_task, ReleasedTask)
+               and exported(root, "unset"))
+    every = {option.name: option for option in options_of(run, ran.objective, settings, base)}
+    options = {name: option for name, option in every.items()
+               if name not in elsewhere and (ran.options is None or name in ran.options)}
     failures = {}
     for name, option in options.items():
         if option.found is None and "derived" not in option.field.metadata:
@@ -605,88 +554,121 @@ def witnessed_on(builder, objective: str, settings: type, root: Path, elsewhere:
         elif (option.found is None and option.field.default is not dataclasses.MISSING
               and same(held_at(base, name), option.field.default)):
             failures[name] = "the run fills none"
+    reaches = {name: option.found for name, option in options.items() if option.found is not None}
     # A builder's path is witnessed by its own alternatives, each the option its call makes; an option
     # set beside what its reader takes it with (`BESIDE`) is judged by the run alone.
-    queued = {name: [value for value in (alternatives(found.annotation) if found.builds else option.values)
-                     if found.makes(value) and not same(found.made(value), held_at(base, name))
-                     and (name in BESIDE or accepted(base, name, found.made(value)))]
-              for name, option in options.items()
-              if (found := option.found) is not None and name not in elsewhere}
-    reachable = {name: option.found for name, option in options.items() if option.found is not None}
+    left = {name: [value for value in (alternatives(found.annotation) if found.builds
+                                       else options[name].values)
+                   if found.makes(value) and not same(found.made(value), held_at(base, name))
+                   and (name in BESIDE or accepted(base, name, found.made(value)))]
+            for name, found in reaches.items()}
+    refused: dict[str, list[str]] = {name: [] for name in left}
     hints = annotations_of(type(run), include_extras=True)
+    ran_as = itertools.count()
 
-    def flags(assigned: dict[str, object]) -> dict[str, object]:
-        """The settings of each option `assigned`, and of what its reader takes it only beside (`BESIDE`)."""
-        beside = {path: flag(value, hints[path])
-                  for name in assigned for path, value in BESIDE.get(name, {}).items()}
-        return {**beside, **{reachable[name].path: flag(value, reachable[name].annotation)
-                             for name, value in assigned.items()}}
-    def consumed(saved, name: str, value, task, index: int) -> str | None:
-        """Why the task a run saved with `name` set to `value` does not witness it, None where it does: it
-        saved another (`held_at`), or its loaded task, or a released task's export (`dew export`) reloaded
-        as its users load one, does not consume it (`unread`). A format that holds no such option refuses
-        it by name (a release's holds its budgets alone), never drops it."""
-        option = reachable[name].made(value)
-        if not same(held_at(saved, name), option):
-            return f"saved {held_at(saved, name)!r}"
-        missed = unread(task, before, option)
-        destination = root / "exported" / f"{name}{index}"
-        if missed is None and exports and exported(root / "runs" / f"{name}{index}", destination):
-            missed = unread(dew.pipeline(str(destination)), before, option)
-            return None if missed is None else f"its export: {missed}"
-        return missed
-    witnessing = witnessed_by(run, root, settings, flags, queued, consumed, part)
-    failures.update({name: f"no alternative witnesses it: {why}" for name, why in witnessing.items()})
-    return Witnessed(options, failures, exports, holding)
+    def attempt(names: list[str]) -> None:
+        """Set each of `names` to its next value in one run, and drop those it witnesses from `left`."""
+        values = {name: left[name][0] for name in names}
+        label = f"{names[0]}-{next(ran_as)}"
+        flags = {path: flag(value, hints[path]) for name in names
+                 for path, value in BESIDE.get(name, {}).items()}
+        flags |= {reaches[name].path: flag(value, reaches[name].annotation) for name, value in values.items()}
+        why = {}
+        try:
+            saved, task = saved_with(run, root, label, settings, flags)
+        except ValueError as error:  # A reader refused it, which names what refused it.
+            why = dict.fromkeys(names, str(error))
+        else:
+            asked = {"": Asked.of(task)}
+            if exports and exported(root, label):
+                asked["its export: "] = Asked.of(dew.pipeline(str(root / "exported" / label)))
+            for name, value in values.items():
+                option = reaches[name].made(value)
+                if not same(held_at(saved, name), option):
+                    why[name] = f"saved {held_at(saved, name)!r}"
+                    continue
+                for said, each in asked.items():
+                    if (missed := unread(each, before, name, option)) is not None:
+                        why[name] = said + missed
+                        break
+        for name in names:
+            if name not in why:
+                del left[name], refused[name]
+        if len(names) == 1 and why:
+            refused[names[0]].append(f"{left[names[0]].pop(0)!r}: {why[names[0]]}")
+        elif len(why) == len(names):
+            attempt(names[:len(names) // 2])
+            attempt(names[len(names) // 2:])
+        else:
+            for name in why:
+                attempt([name])
+
+    while waiting := [name for name, values in left.items() if values]:
+        together = waiting[:1]
+        if waiting[0] not in BESIDE:
+            for name in waiting[1:]:
+                if name not in BESIDE and not any(same(left[name][0], left[other][0]) for other in together):
+                    together.append(name)
+        attempt(together)
+    failures |= {name: f"no alternative witnesses it: {why or 'none to set'}"
+                 for name, why in refused.items()}
+    return Witnessed(options, failures, exports, frozenset(every))
 
 
-UNHELD = ("states a layout's window, budgets and option layout alone",
-          "Laya's layout holds a ModernBERT encoder", "the source's format holds no cross-attention layers",
-          "Laya's layout is a marker row over a Hugging Face tokenizer")
-"""What `dew export` says refusing a run whose format holds not all it saved, rather than dropping it: a
-release's config (Laya's) its layout's window, budgets and option layout alone, its weights a ModernBERT
-encoder's, and its source's format no cross-attention layer a context reads through."""
+def exported(root: Path, name: str) -> bool:
+    """Whether `dew export` writes the run `name` under `root`, False where it refuses a model whose format
+    holds no cross-attention layer its context reads through; any other failure is the export's own."""
+    from dew.interop.layouts import CROSSING_UNWRITTEN
 
-
-def exported(run: Path, destination: Path) -> bool:
-    """Whether `dew export` writes the saved `run` to `destination`, False where it refuses the run as a
-    format that holds not all it saved (`UNHELD`); any other failure is the export's own, raised."""
     try:
-        return main(["export", str(run), str(destination)]) == 0
+        return main(["export", str(root / "runs" / name), str(root / "exported" / name)]) == 0
     except ValueError as error:
-        if not any(said in str(error) for said in UNHELD):
+        if CROSSING_UNWRITTEN not in str(error):
             raise
         return False
 
 
-def unread(task, before: dict[str, object], option) -> str | None:
-    """Why the loaded `task` does not consume `option`, None where it does: it holds it nowhere it held
-    another before (`held`), or a request of it answers as the same task does holding there what it held
-    before (`answers`): the same weights, drawn afresh so every part of the model answers its input
-    (`model_support.moved`), the option alone apart, so what differs is the consumer's work with it, not its
-    record. A request of one task answers alike twice, so an answer apart is the option's alone."""
-    places = [path for path, inner in held(task).items()
+class Asked(typing.NamedTuple):
+    """A loaded task with every weight drawn afresh (`model_support.moved`), so no part of the model answers
+    every input alike as an untrained one may (a zero-initialized output layer, a run whose first step its
+    warmup leaves unstepped); what it holds (`held`), and what one request of it answers (`answers`)."""
+
+    task: object
+    holds: dict[str, object]
+    answered: list[object]
+
+    @classmethod
+    def of(cls, task) -> "Asked":
+        drawn = dataclasses.replace(task, variables=moved(task.variables, jax.random.key(2639), 0.1))
+        answered = answers(drawn)
+        assert answered_alike(answered, answers(drawn)), "a request of one task answers apart twice"
+        return cls(drawn, held(task), answered)
+
+
+def unread(asked: Asked, before: dict[str, object], name: str, option) -> str | None:
+    """Why the loaded task `asked` does not consume `option`, the option `name` it was set to, None where it
+    does: it holds it nowhere it held another `before`, under the option's own name where any place has it, or
+    a request of it answers as the same task does holding there what it held before: the same weights, the
+    option alone apart, so what differs is the consumer's work with it, not its record."""
+    places = [path for path, inner in asked.holds.items()
               if same(inner, option) and path in before and not same(before[path], inner)]
+    own = name.rpartition(".")[2]
+    places = [path for path in places if path.rpartition(".")[2] == own] or places
     if not places:
         return "the task loaded holds none set"
-    # Every weight moved, so no part of the model answers every input alike as an untrained one may (a
-    # zero-initialized output layer, a run whose first step its warmup leaves unstepped).
-    drawn = dataclasses.replace(task, variables=moved(task.variables, jax.random.key(2639), 0.1))
     # Swapped wherever a dataclass holds it, which rebuilds what the task derives from it; a copy an
     # object of another kind holds goes with the dataclass that made it.
-    swapped = drawn
-    for path in places:
-        try:
-            swapped = replaced(swapped, path, before[path])
-        except TypeError:
-            continue
-    if swapped is drawn:
-        return "the task loaded holds it nowhere a swap reaches"
-    answered = answers(drawn)
-    assert answered_alike(answered, answers(drawn)), "a request of one task answers apart twice"
-    if answered_alike(answered, answers(swapped)):
-        return f"a request of it answers as with {[before[path] for path in places]} in its place"
-    return None
+    swapped = asked.task
+    try:
+        for path in places:
+            with contextlib.suppress(TypeError):
+                swapped = replaced(swapped, path, before[path])
+        if swapped is asked.task:
+            return "the task loaded holds it nowhere a swap reaches"
+        alike = answered_alike(asked.answered, answers(swapped))
+    except ValueError as error:  # What the task held before, beside the run's other options, refused.
+        return f"the task refuses {[before[path] for path in places]} in its place: {error}"
+    return None if not alike else f"a request of it answers as with {[before[path] for path in places]}"
 
 
 def the_attention_forms_a_run_names_reach_its_step(tmp_path):

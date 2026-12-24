@@ -37,7 +37,7 @@ def _read(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
     except OSError as error:
-        _log.debug("cgroup file %s unreadable: %s", path, error)
+        _log.debug("cgroup file %s unreadable: %s", path, str(error))
         return None
 
 

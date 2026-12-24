@@ -659,7 +659,7 @@ def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
         try:
             return Collectives.of(found, gpus)
         except (IndexError, KeyError, TypeError, ValueError) as unread:
-            _log.info("a program's kept communicators are read again from its text: %s", unread)
+            _log.info("a program's kept communicators are read again from its text: %s", str(unread))
     positions = collectives_of(program(), tuple(range(len(gpus)))).to_json()
     if path is not None:
         keep(path, positions, "a program's communicators")

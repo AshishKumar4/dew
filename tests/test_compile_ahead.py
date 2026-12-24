@@ -1639,10 +1639,11 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     `generation` over an FSDP mesh: every template it runs (the attention template's mainloop, the gated
     delta rule's Mosaic GPU recurrence, the grouped matmul's Mosaic GPU mainloop) derives, lowers and
     compiles there, one generation of those whose launches take the same bundles at the same shared memory
-    (`gate_generations`' `by_facts`), whose templates compile alike. A derivation, a selector or a rewrite
-    that computes a constant eagerly under the step's mesh places it on devices that run nothing here and
-    fails the compile ("'Executable' has no 'local_devices'": the balanced tail's walk, 6be12fce5b1; the
-    algebra's masks, b520fda9c59)."""
+    (`gate_generations`' `by_facts`), whose templates compile alike: no kernel's own gate composes them under
+    an FSDP mesh in the memory each leaves the others. A derivation, a selector or a rewrite that computes a
+    constant eagerly under the step's mesh places it on devices that run nothing here and fails the compile
+    ("'Executable' has no 'local_devices'": the balanced tail's walk, 6be12fce5b1; the algebra's masks,
+    b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
     assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu"),

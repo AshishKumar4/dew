@@ -323,7 +323,7 @@ def _loaded_tpu_elf_build_id() -> str | None:
             try:
                 c_api = getter("tpu")
             except RuntimeError as exc:
-                _log.debug("cannot fetch loaded TPU PJRT capsule: %s", exc)
+                _log.debug("cannot fetch loaded TPU PJRT capsule: %s", str(exc))
     if c_api is None and importlib.util.find_spec("jax._src.xla_bridge") is not None:
         xla_bridge = importlib.import_module("jax._src.xla_bridge")
         factories = vars(xla_bridge).get("_backend_factories")
@@ -338,7 +338,7 @@ def _loaded_tpu_elf_build_id() -> str | None:
     try:
         ptr = get_ptr(c_api, b"pjrt_c_api")
     except (ValueError, TypeError) as exc:
-        _log.debug("cannot unwrap TPU PJRT capsule: %s", exc)
+        _log.debug("cannot unwrap TPU PJRT capsule: %s", str(exc))
         return None
     return _elf_build_id_for_address(int(ptr)) if ptr else None
 
@@ -376,7 +376,7 @@ def tpu_compiler_identity() -> str | None:
     try:
         return f"libtpu:{file_digest(lib_path)}"
     except OSError as exc:
-        _log.debug("cannot seal configured TPU plugin %s: %s", lib_path, exc)
+        _log.debug("cannot seal configured TPU plugin %s: %s", lib_path, str(exc))
         return None
 
 

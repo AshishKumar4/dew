@@ -1,20 +1,34 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
+import functools
+import importlib.util
 import json
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from decision_support import decision_rows
 from model_support import attending
+from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
+from test_decision_packing import LABELS, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
 from dew.checkpoints import Checkpoints
-from dew.decision import Choice, Decide, Example
+from dew.decision import Choice, ConfidenceExit, Decide, Example
+from dew.decision.head import LabelReadout
+from dew.decision.layout import AnswerCue, Instructions, OptionLines, SegmentLayout, State, Text, Values
 from dew.decision.objective import DecisionObjective
-from dew.decision.task import PassShape
+from dew.decision.task import Budget, PassShape
 from dew.inference import ScoringServer
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_block import Mixture
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.pass_rules import ResidualReads, TimeReads
+from dew.telemetry.compiles import Compiles
 from dew.training import Trainer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,8 +82,6 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
     a bfloat16 load's, its floating weights fewer resident bytes than a float32 load's of the same values,
     which holds each exactly widened; and a run from that float32 load steps float32 masters: one Adam step
     at a rate below the weights' bfloat16 resolution moves weights a bfloat16 weight's rounding keeps."""
-    import jax.numpy as jnp
-
     Decide.from_pretrained(FIXTURES / "tiny", param_dtype="bfloat16").save_pretrained(tmp_path / "release")
     release = tmp_path / "release"
     served = Decide.from_pretrained(release, dtype="bfloat16")
@@ -184,11 +196,8 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     behind its steps though built as that server is (`from_task`); it answers each body as that server does
     (row 15396). The task's pass of those rows alone (`Decide.compile_passes`, before a plan placed it) is
     the program the pass its plan places runs, which then compiles nothing (row 15905)."""
-    from dataclasses import replace
-
     from dew.decision import Question
     from dew.nn.kernels.options import release
-    from dew.telemetry.compiles import Compiles
     from dew.training.ahead import stand_in_gpus
 
     bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
@@ -229,10 +238,7 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     give the same answers in the same order without a compile on the first live pass. A device with room
     between one window's pass and all of them holds the windows its whole pass's compile reads room for,
     past the declared counts: fewer passes than one window each."""
-    from dataclasses import replace
-
     from dew.nn.kernels.options import keeping, release
-    from dew.telemetry.compiles import Compiles
     from dew.telemetry.instrumentation import compiled_memory
     from dew.telemetry.room import admission
     from dew.training.ahead import stand_in_gpus
@@ -304,10 +310,7 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
     program of four unbounded, a pass each of its own width bounded to one request, each warmed by its
     own width. Every executable an earlier test compiled is released first, so none of them serves a pass
     the warm-up left out."""
-    from dataclasses import replace
-
     from dew.nn.kernels.options import release
-    from dew.telemetry.compiles import Compiles
 
     billing = {"type": "choice", "instructions": "Is this about billing?",
                "criteria": {"yes": "a charge or a refund", "no": "anything else"}}
@@ -329,10 +332,7 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
 @attending("xla")
 def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide):
     """Warm-up and live admission retain the same prefix when a window fills or the ladder cuts a pass."""
-    from dataclasses import replace
-
     from dew.decision.task import PassPlan
-    from dew.telemetry.compiles import Compiles
 
     requests = ["Is the site down?", "We were billed twice.", "Cancel my plan."]
     for counts, n in (((1, 2, 8), 3), ((1,), 2)):
@@ -359,3 +359,288 @@ def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide)
             answered.append([future.result() for future in futures])
         expected = served_alone(task, bodies)
         assert all(result == expected for result in answered)
+
+
+# ------------------------------------------------- questions over one state, whoever asks them and when
+
+ASKED = SegmentLayout.state_first_row(
+    max_len=512, labels=LABELS, unit="whole", blocks=True, segments=(
+        Text("Ticket:\n"), State(render="question"), Text("\n\n"),
+        Instructions(dict.fromkeys(("choice", "noul", "score"), "Question: {}"), render="question"),
+        Text("\nOptions:"),
+        OptionLines(line="\n({label}) {name}: {text}", bare="\n({label}) {name}", join="", render="question",
+                    level="{}", noul=("yes", "no"), noul_first="false", values=Values(empty="")),
+        AnswerCue(template="\nAnswer: (")))
+"""A row a question in two blocks, the ticket and the question from its header on, read at its answer cue."""
+TICKET, ANOTHER = "the site is down and every page answers error 500 since noon", "charged twice"
+WIRE = {
+    "team": {"type": "choice", "instructions": "Which team?",
+             "criteria": {"billing": "payments", "technical": "outages", "sales": "pricing"}},
+    "urgent": {"type": "noul", "instructions": "Is it urgent?"},
+    "severity": {"type": "score", "instructions": "How severe?", "criteria": ["none", "minor", "major"]}}
+"""`TEAM`, `URGENT` and `SEVERITY` as a request's body asks them."""
+
+
+def _hybrid(dtype, **fields) -> CausalTransformer:
+    """A gated delta net beside attention that reads each block whole, every layer run three times over,
+    each later pass reading the earlier ones' residuals."""
+    return CausalTransformer(**{
+        "vocab_size": 256, "emb_features": 32, "num_layers": 2, "num_heads": 2, "head_dim": 16,
+        "mlp_features": 64, "max_seq_len": ASKED.max_len, "dtype": dtype,
+        "layer_types": ("linear_attention", "full_attention"),
+        "kinds": {"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {
+                      "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 8,
+                      "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}}},
+                  "full_attention": {"mixer": {"class": "attention", "fields": {
+                      "bidirectional_blocks": True}}}},
+        "loop": Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(knots=2, anchor_shift=True))),
+        **fields})
+
+
+def _asking(dtype="float32", **fields) -> DecisionObjective:
+    return DecisionObjective(_hybrid(dtype, **fields), tokenizer=TOKENIZER, specials=SPECIALS, layout=ASKED,
+                             head=LabelReadout(32, LABELS.ids(TOKENIZER, 3)).clone(dtype=dtype))
+
+
+@functools.cache
+def _drawn(seed: int, **fields):
+    """`_hybrid`'s weights moved off their initialization, where its reads of earlier passes add nothing."""
+    @jax.jit
+    def moved(key):
+        variables = _asking(**fields).init(key)
+        leaves, tree = jax.tree.flatten(variables)
+        keys = jax.random.split(jax.random.fold_in(key, 1), len(leaves))
+        return jax.tree.unflatten(tree, [
+            leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+            if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
+            for leaf, key in zip(leaves, keys, strict=True)])
+    return moved(jax.random.key(seed))
+
+
+def _numbers(responses) -> list[list[float]]:
+    """Every answer's own numbers, a noul's one probability or its options', of response bodies."""
+    return [[answer["noul"]] if answer["type"] == "noul" else list(answer["probabilities"].values())
+            for response in responses for answer in response["answers"].values()]
+
+
+def _cast(variables, dtype):
+    return jax.tree.map(lambda leaf: np.asarray(leaf, dtype)
+                        if jnp.issubdtype(leaf.dtype, jnp.floating) else np.asarray(leaf), variables)
+
+
+def _task(dtype="float32", seed: int = 0, *, shared: bool = True, **fields) -> Decide:
+    """The task of `_hybrid` in `dtype`: a request's questions over one state, or a row a question."""
+    return Decide(_asking(dtype, **fields).model, _cast(_drawn(seed, **fields), dtype),
+                  ASKED if shared else replace(ASKED, shared_state=1), TOKENIZER, SPECIALS)
+
+
+@attending("xla")
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_questions_over_one_state_decide_as_each_ones_own_row(dtype):
+    """Rows in blocks over a looped hybrid whose later passes read the earlier ones: a request's questions
+    over one copy of its state, a later request's over the same copy in the same pass, and requests asked
+    one after another over the cache a server kept of it (`kept_parts`), computed for the first and read by
+    the others, each decide as their own rows do (check 1, against those rows in float64)."""
+    bodies = [{"state": state, "questions": {name: WIRE[name] for name in names}} for state, names in (
+        (TICKET, ("team", "urgent")), (TICKET, ("severity",)), (ANOTHER, ("team",)))]
+    shared, own = (_task(dtype, shared=over).scoring()[0] for over in (True, False))
+    kept = _task(dtype).scoring(kept_parts=2)[0]
+    wide = _task(jnp.float64, shared=False).scoring()[0]
+
+    def admitted(scoring):
+        return [scoring.admit(body).rows for body in bodies]
+
+    assert [[len(row.encoded.questions) for row in rows] for rows in admitted(shared)] == [[2], [1], [1]]
+    assert [len(rows) for rows in admitted(own)] == [2, 1, 1]
+
+    def logits(rows, scores):
+        return np.concatenate([score.logits[slot, :len(asked.options)]
+                               for row, score in zip(rows, scores, strict=True)
+                               for slot, asked in enumerate(row.encoded.questions)])
+
+    def together(scoring):
+        rows = [row for own in admitted(scoring) for row in own]
+        return as_given(lambda variables: logits(rows, scoring.forward(variables, rows)))
+
+    @as_given
+    def one_by_one(variables):
+        return np.concatenate([logits(rows, kept.forward(variables, rows)) for rows in admitted(kept)])
+
+    @as_given
+    def truth(variables):
+        with jax.enable_x64(new_val=True):
+            return together(wide)(_cast(variables, np.float64))
+
+    for label, arm in (("beside one another", together(shared)), ("over a kept part", one_by_one)):
+        assert_as_exact(arm, dew_path(together(own)), lambda seed: (_cast(_drawn(seed), dtype),),
+                        f"questions over one state, {label}, {dtype}", seeds=16, truth_fn=truth)
+    parts = kept.metrics()
+    assert parts["served/kept_parts/computed"] < parts["served/kept_parts/reads"]
+
+
+@attending("xla")
+def test_requests_over_one_state_run_in_one_window_unless_each_row_stops_alone():
+    """Three requests over a state longer than half the window, one window a pass: they take one pass over
+    one copy of the state, each answered as alone; a pass that stops each row on its own answers
+    (`ConfidenceExit`) keeps them apart, a pass each."""
+    task = replace(_task(), budget=Budget(ASKED.max_len, 1, 4, lengths=1, counts=("most",)))
+    bodies = [{"state": TICKET * 4, "questions": {name: WIRE[name]}}
+              for name in ("urgent", "severity", "urgent")]
+
+    def served(scoring):
+        server = ScoringServer(*scoring)
+        futures = [server.submit(body) for body in bodies]
+        server.run()
+        passes = sum(value for name, value in server.metrics().items() if name.endswith("/passes"))
+        return passes, [future.result() for future in futures]
+
+    alone = [task.systemone(body) for body in bodies]
+    passes, answers = served(task.scoring())
+    assert passes == 1
+    for got, want in zip(_numbers(answers), _numbers(alone), strict=True):
+        assert_rows_near([got], [want], "requests over one state", scaled=2e-4)
+    assert served(task.scoring(confidence_exit=ConfidenceExit(1.0)))[0] == len(bodies)
+
+
+@attending("xla")
+def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_weights():
+    """A server keeping one state's cache computes it for the first request over it alone, again once another
+    state took its place, and again under reloaded weights, whose answers a fresh server of those weights
+    gives; compiled ahead, it compiles nothing as it serves. A task whose loop stops rows apart, and one
+    whose rows share no state, are refused."""
+    stated = Budget(options=4, lengths=2, counts=("most",))
+    first, second = (replace(_task(seed=seed), budget=stated) for seed in (0, 1))
+    server = ScoringServer.from_task(*first.scoring(kept_parts=1), ahead=True)
+
+    def asked(server, state, name):
+        future = server.submit({"state": state, "questions": {name: WIRE[name]}})
+        server.run()
+        return future.result(), server.metrics().get("served/kept_parts/computed")
+
+    with Compiles(None) as compiles:
+        answers = [asked(server, state, name) for state, name in (
+            (TICKET, "team"), (TICKET, "urgent"), (TICKET, "team"), (ANOTHER, "team"), (TICKET, "team"))]
+    assert compiles.count == 0, compiles.programs
+    assert [computed for _, computed in answers] == [1, 1, 1, 2, 3]
+    assert answers[0][0] == answers[2][0] == answers[4][0]
+    scoring, variables = second.scoring(kept_parts=1)
+    server.reload(server.task, variables)
+    assert asked(server, TICKET, "team") == (
+        asked(ScoringServer(scoring, variables), TICKET, "team")[0], 4)
+    with pytest.raises(ValueError):
+        first.scoring(kept_parts=1, confidence_exit=ConfidenceExit())
+    with pytest.raises(ValueError):
+        _task(shared=False).scoring(kept_parts=1)
+
+
+def test_kept_parts_hold_no_weights_a_reload_let_go():
+    """The parts a server keeps (`KeptParts`) hold the weights that computed them weakly: weights let go, as
+    a reload lets the served ones go, are freed before the next pass, which computes the part again under the
+    weights it reads."""
+    import gc
+    import weakref
+
+    from dew.decision.passes import PassTokens
+    from dew.decision.shared_state import shared_part
+
+    task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
+    scoring, variables = task.scoring(kept_parts=1)
+    [rows] = task.rows([(TICKET, {"team": TEAM, "urgent": URGENT})])
+    shared = shared_part(rows[0])
+    assert scoring.kept is not None and shared is not None
+    fresh = jax.tree.map(jnp.copy, variables)
+    held = weakref.ref(jax.tree.leaves(fresh)[0])
+    scoring.kept.read(fresh, shared, counted=PassTokens())
+    del fresh
+    gc.collect()
+    assert held() is None
+    scoring.kept.read(variables, shared, counted=PassTokens())
+    assert scoring.kept.computed == 2
+
+
+@attending("xla")
+def test_a_loop_whose_exit_gate_pools_a_row_is_asked_a_question_a_row():
+    """An exit gate that pools each row's tokens would read a question's own part without its state, so a
+    request's questions lie a row each and the task answers them."""
+    task = _task(loop=Loop(3, step_norm=False, exit_gate=True, exit_by="row"))
+    questions = {"team": TEAM, "urgent": URGENT, "severity": SEVERITY}
+    [rows] = task.rows([(TICKET, questions)])
+    assert [len(row.questions) for row in rows] == [1, 1, 1]
+    assert set(task(TICKET, questions)) == set(questions)
+
+
+# ------------------------------------------------- the served endpoint
+
+
+@pytest.fixture(scope="module")
+def example():
+    spec = importlib.util.spec_from_file_location("serve_decisions", ROOT / "examples" / "serve_decisions.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    del sys.modules[spec.name]
+
+
+@attending("xla")
+def test_the_endpoint_answers_its_first_request_with_every_pass_compiled(example):
+    """The server a low-latency deployment asks for (one window a pass, its options stated, every pass
+    compiled ahead, a request's questions over one state whatever its run laid, its loop at two passes)
+    compiles nothing for its first requests, stepped here where the test's settings hold, and answers what
+    the task at two passes answers; over HTTP it answers alike, and refuses a request without its key and
+    one it would have to cut."""
+    from starlette.testclient import TestClient
+
+    task = _task(shared=False)
+    options = example.Options(batch_rows=1, batch_options=4, batch_lengths=2, batch_counts=("most",),
+                              ahead=True, shared_state=True, passes=2, whole=True)
+    configured = example.configured(task, options)
+    [[row]] = configured.rows([(TICKET, {"team": TEAM, "urgent": URGENT, "severity": SEVERITY})])
+    assert len(row.questions) == 3
+    body = {"state": TICKET, "questions": WIRE}
+    server = example.served(task, options)
+    with Compiles(None) as compiles:
+        futures = [server.submit(sent) for sent in (
+            body, {"state": ANOTHER, "questions": {"team": WIRE["team"]}})]
+        server.run()
+    assert compiles.count == 0, compiles.programs
+    looped = replace(task, model=replace(task.model, backbone=task.model.backbone.with_passes(2)))
+    first = futures[0].result()
+    with TestClient(example.app(server, api_key="key"), headers={"Authorization": "Bearer key"}) as client:
+        response = client.post("/v1/systemone", json=body)
+        assert response.status_code == 200
+        assert client.post("/v1/systemone", json={**body, "state": TICKET * 9}).status_code == 422
+        assert client.post("/v1/systemone", json=body, headers={"Authorization": ""}).status_code == 401
+        assert client.get("/health").json() == {"model": task.name}
+    for answered in (first, response.json()):
+        for got, want in zip(_numbers([answered]), _numbers([looped.systemone(body)]), strict=True):
+            assert_rows_near([got], [want], "a served request", scaled=2e-4)
+
+
+@attending("xla")
+def test_the_endpoints_options_reach_the_task_or_are_refused(example, decide):
+    """A confidence exit stops the loop, kept states are read, and a routed model's experts serve packed as
+    MXFP8 in fewer bytes; an option the task cannot honour refuses to start."""
+    task = _task()
+    body = {"state": TICKET, "questions": {"team": WIRE["team"]}}
+
+    def answered(task, **options):
+        server = example.served(task, example.Options(**options))
+        futures = [server.submit(body) for _ in range(2)]
+        server.run()
+        assert futures[0].result() == futures[1].result()
+        return server.metrics()
+
+    assert answered(task, confidence_exit=0.01, exit_after=1)
+    assert answered(task, kept_parts=1)["served/kept_parts/computed"] == 1
+    routed = _task(mixture=Mixture(experts=4, top_k=2, expert_features=32))
+    packed = example.configured(routed, example.Options(quantization="mxfp8"))
+    assert (sum(leaf.nbytes for leaf in jax.tree.leaves(packed.variables))
+            < sum(leaf.nbytes for leaf in jax.tree.leaves(routed.variables)))
+    answered(routed, quantization="mxfp8")
+    for refused, options in (
+            (decide, {"shared_state": True}), (decide, {"passes": 2}), (decide, {"kept_parts": 1}),
+            (decide, {"ahead": True}), (task, {"passes": 0}), (task, {"exit_after": 1}),
+            (task, {"quantization": "mxfp8"})):
+        with pytest.raises(ValueError):
+            example.served(refused, example.Options(**options))

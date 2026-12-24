@@ -301,7 +301,7 @@ def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
     try:
         return take()
     except communicators.CommunicatorRoom as room:
-        _log.info("the step's communicators and load have no room outside XLA's pool: %s", room)
+        _log.info("the step's communicators and load have no room outside XLA's pool: %s", str(room))
         refusals.append(room)
         return None
 
@@ -331,7 +331,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     except jax.errors.JaxRuntimeError as error:
         if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
             raise
-        _log.info("XLA refused the step for memory: %s", error)
+        _log.info("XLA refused the step for memory: %s", str(error))
         refusals.append(error)
         return None
 

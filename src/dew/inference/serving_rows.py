@@ -27,6 +27,7 @@ from dew.inference.serving_keys import KeyData
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
 from dew.nn.kv_cache import POOLED, is_paged, leaf_name, row_axis
 from dew.sampling.strategies import written_slots
+from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     from dew.sampling.strategies import DecoderState, Speculative
@@ -95,7 +96,9 @@ class Ticket(Timed):
     def add_tokens_callback(self, callback: Callable[[Ticket], None]) -> None:
         """Call `callback(ticket)` on the serving thread after each read that
         adds to `tokens`. As with `add_done_callback`, an exception it raises
-        is logged and the server goes on."""
+        is logged and the server goes on; the record holds its text and the
+        ticket's name, never the ticket, whose callbacks hold what their
+        caller gave them."""
         self._token_callbacks.append(callback)
 
     def _drew(self, tokens: Sequence[int]) -> None:
@@ -104,7 +107,7 @@ class Ticket(Timed):
             try:
                 callback(self)
             except Exception as error:
-                _log.error("exception calling a tokens callback for %r", self, exc_info=error)
+                _log.error("a tokens callback of %s raised\n%s", repr(self), traceback_text(error))
 
 
 class RowField(NamedTuple):

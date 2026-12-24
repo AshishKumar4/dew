@@ -98,13 +98,9 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     gradients = sum(math.prod(sharding.shard_shape(leaf.shape))
                     * jnp.dtype(paths.get(tuple(key.key for key in path), leaf.dtype)).itemsize
                     for (path, leaf), sharding in zip(leaves, jax.tree.leaves(placement), strict=True))
-    # A decoder layer's weight gradients whole, before their reduce-scatter, in the widest dtype the step
-    # forms them in (its own, float32 masters' where a layer reads a narrow copy of them).
-    layer = variables["params"].get("layers_0", {})
-    unreduced = sum(leaf.size * jnp.dtype(leaf.dtype).itemsize for leaf in jax.tree.leaves(layer))
     return {"live": ahead.live_bytes - ahead.argument_bytes, "temp": ahead.temp_bytes,
             "argument": ahead.argument_bytes, "output": ahead.output_bytes, "alias": ahead.alias_bytes,
-            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced, "widened": widened}
+            "saved": saved // devices, "gradients": gradients, "widened": widened}
 
 
 def widened_alone(executable) -> list[str]:
@@ -148,12 +144,14 @@ def cases() -> list[tuple[str, str]]:
             + [("attention", feature) for feature in FEATURES])
 
 
-def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
-    """The extra blocks may retain their inputs and parameter gradients. A pipelined backward
-    can hold one further layer's unreduced gradients at four layers, but no more at six."""
+def holds(kind: str, feature: str, copies: bool, *, start: int = 1) -> None:
+    """Two more blocks add what their forward saves and their parameters' gradients, and nothing else. One
+    layer's unreduced gradients allowed beside them (row 15471's pipelined backward), the bound was as wide as
+    both added layers' unreduced gradients held whole, so a kernel's reverse without its tie
+    (`derivatives.with_gradients_formed`) passed it at every mixer; without the allowance DeepSeek V4's and
+    Mamba's fail."""
     shallow, deep = (step_bytes(kind, layers, feature, copies) for layers in (start, start + 2))
     # The update reads each copied matrix's gradient as its read formed it, widening it as it reads it.
     assert not shallow.pop("widened") and not deep.pop("widened"), (shallow, deep)
     grown = {key: deep[key] - shallow[key] for key in shallow}
-    allowance = deep["unreduced"] if start == 2 else 0
-    assert grown["live"] <= grown["saved"] + grown["gradients"] + allowance, grown
+    assert grown["live"] <= grown["saved"] + grown["gradients"], grown

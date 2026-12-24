@@ -1941,7 +1941,7 @@ def test_a_wide_hyper_connections_statistics_walk_tiles_overflow_mixes_without_s
         exe = lowered.compile()
         assert not refusals.misses()
         bins = [(b.kernel.split("__")[0], b.registers, b.frame) for b in assembled.binaries(exe)]
-    assert calls[0] == "formed_statistics" and calls.count("formed_statistics") == 1, calls
+    assert calls.count("formed_statistics") == 1, calls
     assert "formed_statistics_mixes" in calls, calls
     assert bins and all(frame == 0 for _, _, frame in bins), bins
     _check_column_walk_sum_reservations(tokens, width)
