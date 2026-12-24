@@ -1403,7 +1403,7 @@ class KVStore:
         return PAGED.kernel('template').refused(case) is None
 
     def attend_rows(self, query: jax.Array, spans, sources: jax.Array | None, softcap: float | None,
-                    sinks: jax.Array | None = None, bias: "RelativeTerms | None" = None) -> jax.Array:
+                    sinks: jax.Array | None = None, bias: RelativeTerms | None = None) -> jax.Array:
         """`query` `[B, T, H, D]` through the attention template's decode over this cache's rows
         (`attends_rows`): batch row `b` over row `sources[b]`'s keys, its own where None, under `spans`
         (`attention.KeySpans`), read where they lie: a dense cache's rows by `sources`, a paged pool's by
