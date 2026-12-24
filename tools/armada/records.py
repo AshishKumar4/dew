@@ -158,7 +158,8 @@ def epoch_key(python: str, row_name: str, held: str, common: str) -> str:
 
 
 class Unread(Exception):
-    """The Worker gave no answer for a row's epoch: no green run of it stands, none is recorded as one."""
+    """The Worker gave no answer for a row's record or epoch: no green run of it stands, none is recorded as
+    one."""
 
 
 UNREAD = "unread"
@@ -332,6 +333,15 @@ def missed(found: dict | None, key: str | None, current: str | None) -> str:
 def standing(found: dict, current: str | None) -> bool:
     """Whether green record `found` was recorded in `current`, its row's epoch (`epoch`), which exists."""
     return current is not None and found.get("epoch") == current
+
+
+def read(key: str, token: str, *, until: float | None = None) -> dict | None:
+    """The record at `key`, None where there is none; `Unread` where the Worker did not give it."""
+    try:
+        found = store(token).get(key, until=until)
+    except (r2.R2Error, ValueError) as error:
+        raise Unread(f"{key} was not read: {error}") from error
+    return None if found is None else json.loads(found)
 
 
 def recorded(key: str, token: str, *, until: float | None = None) -> dict | None:
