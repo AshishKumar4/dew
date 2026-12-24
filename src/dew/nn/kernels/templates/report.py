@@ -163,8 +163,9 @@ class _AsideLaunch:
     """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
     settles (`_offered_again`), whatever GPU is in effect as the block drains."""
     placement: lowering_workers.Certifying
-    """Where its call was taken (`_certifying_placement`'s, as queued), which a certification of it alone
-    lowers it on (`_alone`)."""
+    """Where its call was taken (`_certifying_placement`'s): as queued, then as its call took it once a trace
+    called it (`_shipped`), which its worker, a certification of it alone (`_alone`) and its replay
+    (`capture`) each lower it on."""
     kernels: Future | None = None
     owned: bool = False
     shipped: Future | None = None
@@ -234,7 +235,27 @@ def _unreached(aside: Aside) -> None:
         # A later trace's call of one is no capture: its verdict is under way.
         aside.awaiting.clear()
     for key, each in unreached:
-        _submitted(aside, key, functools.partial(_alone, each))
+        sent = _shipped(aside, key, each.arguments, each.placement)
+        _submitted(aside, key, functools.partial(_alone, sent))
+
+
+def _shipped(aside: Aside, key: tuple, arguments: "tokamax.BoundArguments",
+             placement: lowering_workers.Certifying) -> _AsideLaunch:
+    """The launch `aside` holds under `key`, sent to a lowering worker (`lowering_workers.shipped`) as this
+    process comes to lower it: of the `arguments` and on the `placement` it is lowered of here, both kept as
+    its own, so its worker and this process lower one launch on one placement. One its block's trace calls is
+    sent as its call (`awaiting`) and not as a derivation certified it, which may weigh stand-ins of its
+    operands outside its call's map (`gemm._abstract`): they state no operand weakly typed or settled by an
+    engine (`bodies.settled`), nor the map's manual axes and check of variance, and its kernels' names read
+    each (`tuning.lowered_once`)."""
+    with _GUARD:
+        each, asked = aside.pending[key], len(aside.pending)
+    sent = lowering_workers.shipped(each.op, arguments, each.config, each.reverse, each.target, placement,
+                                    asked)
+    each = dataclasses.replace(each, arguments=arguments, placement=placement, shipped=sent)
+    with _GUARD:
+        aside.pending[key] = each
+    return each
 
 
 def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
@@ -380,15 +401,13 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
     # dumps until it has read them. Other launches can compile independently beside the trace.
     if aside is not None and _cache.KERNEL_JUDGED.value is None and not refusals_of(key[0]):
-        target, placement = generation.gpu_target(), _certifying_placement(device)
-        asked = len(aside.pending) + 1
-        shipped = lowering_workers.shipped(op, arguments, config, reverse, target, placement, asked)
-        each = aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
-                                                 target, placement, shipped=shipped)
+        placement = _certifying_placement(device)
+        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
+                                          generation.gpu_target(), placement)
         if _traced_for(device):
             aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         else:
-            _submitted(aside, key, functools.partial(_alone, each))
+            _submitted(aside, key, functools.partial(_alone, _shipped(aside, key, arguments, placement)))
         return ()
 
     def lowered_here() -> tuple[dict, str | None, bool]:
@@ -674,7 +693,8 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         whole = NamedSharding(held, PartitionSpec())
         mapped = typed_map(run, list(map(jax.typeof, shapes)), mesh, manual, checked) if manual else None
         program, specs = (mapped.program, mapped.arguments) if mapped else (run, [
-            jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=whole) for shape in shapes])
+            jax.ShapeDtypeStruct(shape.shape, shape.dtype, weak_type=shape.weak_type, sharding=whole)
+            for shape in shapes])
 
         def certified(*operands):
             return program(*operands)
@@ -756,15 +776,19 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     return dict(kernels), key, False
 
 
-def awaiting() -> tuple | None:
-    """The `pending` key of the launch tracing here (`launching`) where the block it traces in certifies it
-    aside and no trace has called it yet (`certified`), taken: its call is captured
-    (`tuning.KernelOp.__call__`, `capture`). None for every other call, which runs as it is."""
+def awaiting(arguments: "tokamax.BoundArguments") -> tuple | None:
+    """The `pending` key of the launch tracing here (`launching`), called of `arguments`, where the block it
+    traces in certifies it aside and no trace has called it yet (`certified`), taken: it is sent to a lowering
+    worker as this call (`_shipped`), which is captured (`tuning.KernelOp.__call__`, `capture`). None for
+    every other call, which runs as it is."""
     aside, pending, digest = _ASIDE.get(), _TRACING.get(), launch_digest()
     if aside is None or pending is None or digest is None:
         return None
     with _GUARD:
-        return aside.awaiting.pop((digest, pending.reverse), None)
+        key = aside.awaiting.pop((digest, pending.reverse), None)
+    if key is not None:
+        _shipped(aside, key, arguments, _certifying_placement(aside.pending[key].device))
+    return key
 
 
 def capture(key: tuple, closed) -> None:

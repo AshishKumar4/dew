@@ -5,12 +5,19 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import json
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from jax import lax
+from jax.experimental.xla_metadata import set_xla_metadata
+
+if TYPE_CHECKING:
+    from rime._rime import XlaCompositePlanDict
 
 type CompositeOut = jax.Array | tuple[jax.Array, ...]
 
@@ -100,14 +107,8 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
         _PLANNING.reset(token)
 
 
-def _verdict(target_sm: str, name: str, args: tuple, made, attrs: dict) -> str | None:
-    """The planner's reason for refusing composite `name` at `args`, making `made`; None where it takes it."""
-    from rime import _rime
-
-    def described(values):
-        return [(jnp.dtype(value.dtype).name, tuple(value.shape)) for value in jax.tree.leaves(values)]
-
-    plan = _rime.codegen_plan_xla_composite(target_sm, name, described(args), described(made), attrs)
+def _verdict(plan: XlaCompositePlanDict) -> str | None:
+    """The planner's reason for refusing a composite's `plan` (`composite_plan`); None where it takes it."""
     return None if plan["admitted"] else (plan["reason"] or "declined")
 
 
@@ -117,24 +118,32 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
     remat's), and reverse mode transposes that tangent. Within `planned`, its decomposition and the planner's
     verdict on it instead."""
+    from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
+    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
     if planning is not None:
-        out = decomposition(*args, **clean)
-        target_sm, verdicts = planning
-        verdicts.append((name, _verdict(target_sm, name, args, out, clean)))
-        return out
+        planned_sm, verdicts = planning
+        verdicts.append((name, _verdict(composite_plan(planned_sm, name, decomposition, clean, args))))
+        return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
     def meaning(*operands: jax.Array) -> T:
         return decomposition(*operands, **clean)
 
+    # A program traced for a CUDA target, where Rime's lowering takes the composite as its launch, states
+    # the launch's dimensions as its kernel's contract does (`_launch_dims`); any other's walk reads the
+    # decomposition XLA inlines.
+    sm = target_sm()
+    dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
+
     def launched(*operands: jax.Array) -> T:
-        return composite(*operands, **clean)
+        with contextlib.nullcontext() if dims is None else set_xla_metadata(**{OUTPUT_DIMS: dims}):
+            return composite(*operands, **clean)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.
@@ -143,6 +152,32 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     declared = contracted("test_silu_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
     return declared(*args)
+
+
+def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
+    """The dimensions a launch states its outputs by (`OUTPUT_DIMS`, which a step's walk reads a launch's
+    buffers by, `live_buffers._custom`, and a fit search scales them with its rows by), as its kernel's
+    contract states them (`plan`'s, `composite_plan`); None where Rime declines it."""
+    dims = plan["output_dims"] if plan["admitted"] else None
+    return None if dims is None else json.dumps(dims, separators=(",", ":"))
+
+
+def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[str, AttrInput],
+                   operands: tuple[jax.Array, ...]) -> XlaCompositePlanDict:
+    """Rime's plan of `name`'s launch on `sm` over `operands` (`rime.codegen_plan_xla_composite`), its
+    results typed as `decomposition`'s, planned and not emitted: whether its lowering admits it (and why
+    not), its layouts and aliases, and its outputs' dimensions as its kernel's contract states them. The one
+    statement a launch's admission and its dimensions are read from, once for each composite, attributes and
+    operand types."""
+    return _plan_of(sm, name, decomposition, tuple(sorted(attrs.items())),
+                    tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+
+
+@functools.lru_cache(maxsize=1024)
+def _plan_of(sm: str, name: str, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
+    result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
+    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs))
 
 
 def _take_optional(

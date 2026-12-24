@@ -1788,14 +1788,15 @@ def _extended(value) -> bool:
 
 
 def manual_spec(shape: Sequence[int], dtype, manual: jax_core.ManualAxisType,
-                held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
-    """An operand's spec of `shape` and `dtype` as a map's body types it: of the manual axis type `manual`
+                held: jax.sharding.AbstractMesh, *, weak_type: bool) -> jax.ShapeDtypeStruct:
+    """An operand's spec of `shape`, `dtype` and `weak_type`, which a kernel's name reads
+    (`tuning.lowered_once`), as a map's body types it: of the manual axis type `manual`
     (the manual axes of the map's mesh `held` it varies over, is reduced or unreduced along, which its type
     names); the plain spec where it is of none. The one construction of an operand a certification types as
     its call's map did (`report.lowered_launch`; `tuning.KernelOp.lowering`, `lowering_workers._Array`)."""
     if manual.empty:
-        return jax.ShapeDtypeStruct(shape, dtype)
-    return jax.ShapeDtypeStruct(shape, dtype, sharding=jax.sharding.NamedSharding(
+        return jax.ShapeDtypeStruct(shape, dtype, weak_type=weak_type)
+    return jax.ShapeDtypeStruct(shape, dtype, weak_type=weak_type, sharding=jax.sharding.NamedSharding(
         held, jax.sharding.PartitionSpec()), manual_axis_type=manual)
 
 

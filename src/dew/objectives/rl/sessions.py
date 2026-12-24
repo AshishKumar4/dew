@@ -41,7 +41,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, SupportsFloat
+from typing import TYPE_CHECKING, Any, Protocol, SupportsFloat, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -89,7 +89,7 @@ FORK_PARENTS_KEY = "fork_parents"
 not its rows share one, so every share of a rollout packs one schema, its documents the pool's agreed most
 (`agreed_records`)."""
 VERSIONS_KEY = "versions"
-"""On a sampled id, the policy version its call was submitted under; -1 elsewhere."""
+"""On a sampled id, the policy version its call reports (`Draw.version`); -1 elsewhere."""
 SESSION_INDEX_KEY = "session_index"
 """Which of `pack`'s sessions each chain token comes from; -1 on padding."""
 CALL_INDEX_KEY = "call_index"
@@ -371,6 +371,15 @@ class Collector(Protocol):
                 samples: int) -> Sequence[Sequence[Session]]: ...
 
 
+@runtime_checkable
+class DatedSessions(Protocol):
+    """What a session source that can say how old an unfinished session is has beside `SessionSource`'s
+    methods: `oldest_version`, the version of the oldest policy the session has drawn by, None while its
+    first call waits for the engine, which draws it by the version served then."""
+
+    def oldest_version(self, future: Future[Session]) -> int | None: ...
+
+
 class SessionSource(Protocol):
     """Anything that turns tasks into sessions.
 
@@ -382,7 +391,10 @@ class SessionSource(Protocol):
     source given `loop_passes` draws every call of its sessions at that count
     of a looped model's passes (`RolloutServer.submit`'s), which a run that
     samples its count hands it (`RolloutScheduler.draws_passes`).
-    `cancel` stops the sessions whose results are no longer wanted.
+    `cancel` stops the sessions whose results are no longer wanted. A source
+    may also say which policy an unfinished session draws by
+    (`DatedSessions`); a session of one that does not counts from the version
+    it was submitted under.
     """
 
     def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,

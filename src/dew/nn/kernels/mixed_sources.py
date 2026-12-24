@@ -16,13 +16,14 @@ read does not read (`valid` zero) is no term of it, its score minus infinity. Ev
 sources' cotangents in their dtype. A read's last source may be a `Partial` (a stream less the one its
 sub-block opened at), formed a tile at a time where its walks read it, and the read may hand on that stream
 shifted by the departure (`shifted`), rounded once to its dtype. On a mesh, each shard reads its own whole
-rows (`norm_swiglu.whole_rows`), the tables whole on each and their gradients summed over the shards. A walk
+rows (`row_maps.whole_rows`), the tables whole on each and their gradients summed over the shards. A walk
 whose tiles (its sources', its tables' and its gradients') a thread's registers do not hold at once takes its
 sources and its table rows a share at a time (`_tiles`). Wherever its walks do not run (`walks`: a CPU's, a
 TPU's, a float64 read's) the read is XLA's arithmetic of it, its meaning (`_reference`)."""
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -31,7 +32,8 @@ import jax.numpy as jnp
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
-from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
+from dew.nn.kernels.norm_swiglu import DTYPES
+from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import rms_statistics
 from dew.nn.sharding import (
@@ -124,6 +126,9 @@ class _Read:
     dtype: jnp.dtype = _FLOAT32
     """Its outputs' dtype: the partial source's state's where it hands on the shifted stream (the stream's
     own, rounded once), else float32 (a departure and the adapters' stream, as every read's)."""
+    device_rows: int = dataclasses.field(kw_only=True)
+    """The rows a device holds of its sources, as they are placed (`_source_rows`): what its XLA mixes of
+    knots are sized by, its sources flattened past their layout."""
 
     @property
     def factor(self) -> float:
@@ -156,7 +161,7 @@ def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, kn
     `bias` `[r, n, D]` (`anchored`); `known` `[r, n]`, each row's identity query against each source's key,
     weighed by `at` into the scores; `valid` `[n]`, one where the read reads a source, none of whose terms it
     takes where zero. `axes`: the sources' logical axes, which place their rows on a mesh where an automatic
-    axis splits them (`norm_swiglu.whole_rows`). The last of `values` may be a `Partial`, formed where the
+    axis splits them (`row_maps.whole_rows`). The last of `values` may be a `Partial`, formed where the
     walks read it; with it, `shifted` hands on its state plus the departure (in place of the departure), and
     its shifted stream in its state's dtype, rounded once; its departure and stream in float32, as any
     read's. Its operands whole, no partial sums nor reductions (`sharding.whole_first`), as `mixed_sources`,
@@ -238,75 +243,81 @@ def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, 
     sources, weights, queries, starts, _bias, known, valid, fixed_scores = operands
     shares, normed, dots, rms_inv, stream_rms_inv = _factored_read(
         sources, weights, read.per, queries, starts=starts[0], known=known, valid=valid, norm_eps=read.eps,
-        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores)
+        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores,
+        device_rows=read.device_rows)
     assert normed is not None and stream_rms_inv is not None
     return (shares, normed), (operands, shares, dots, rms_inv, stream_rms_inv)
 
 
-def _row_bytes(source) -> int:
-    """Native per-row byte footprint of one source (both leaves for a `Partial`)."""
+def row_tile(rows: int) -> int:
+    """The rows a trip of a loop over a read's rows spans (`over_row_tiles`): one wave of the GPU's
+    multiprocessors, a row a lane of one warp on each (`multiprocessors * warp_threads`, at a power of two:
+    4,096 on an H100, a B200 and a B300), so a trip's column sums reduce down every lane of every
+    multiprocessor and its working set is the GPU's, not the tokens' (row 18794); every row where the target
+    states no multiprocessors (a host's). A tile sized to half an L2 partition, 64 to 128 rows of an adapted
+    read's reverse on an H100, ran an 8,192-token read as 64 trips of twenty-odd kernels, each behind a
+    host gap (row 19914): this one runs it in two."""
+    from .templates import rows as row_templates
+
+    multiprocessors = generation.gpu_target().multiprocessors
+    if not multiprocessors:
+        return rows
+    wave = multiprocessors * row_templates.warp_threads()
+    return min(rows, 1 << (wave.bit_length() - 1))
+
+
+def over_row_tiles(pull: Callable, rowed, tile: int):
+    """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a leading axis of rows,
+    `tile` rows a trip: one call where the tile holds every row, else a scan over the whole tiles and one
+    call over the rows left. `summed` added over the trips and `per_row` (each leaf's leading axis the
+    trip's rows) rejoined over every row: no operand padded, no row held past its trip's."""
+    rows = jax.tree.leaves(rowed)[0].shape[0]
+    if tile >= rows:
+        return pull(rowed)
+    blocks, rem = divmod(rows, tile)
+    full = blocks * tile
+    head = jax.tree.map(lambda leaf: leaf[:full].reshape(blocks, tile, *leaf.shape[1:]), rowed)
+    zero = jax.tree.map(lambda part: jnp.zeros(part.shape, part.dtype),
+                        jax.eval_shape(pull, jax.tree.map(lambda leaf: leaf[0], head))[0])
+
+    def trip(total, piece):
+        summed, per_row = pull(piece)
+        return jax.tree.map(jnp.add, total, summed), per_row
+
+    total, joined = jax.lax.scan(trip, zero, head)
+    joined = jax.tree.map(lambda leaf: leaf.reshape(full, *leaf.shape[2:]), joined)
+    if not rem:
+        return total, joined
+    summed, per_row = pull(jax.tree.map(lambda leaf: leaf[full:], rowed))
+    return (jax.tree.map(jnp.add, total, summed),
+            jax.tree.map(lambda head_rows, tail_rows: jnp.concatenate([head_rows, tail_rows], axis=0),
+                         joined, per_row))
+
+
+def wide_source(source, wide) -> jax.Array:
+    """A source whole in `wide`: a `Partial`'s offset formed in its stream's dtype (`partial_offset`), as its
+    walks form it."""
     if isinstance(source, Partial):
-        return source.state.shape[-1] * (source.state.dtype.itemsize + source.anchor.dtype.itemsize)
-    return source.shape[-1] * source.dtype.itemsize
+        return partial_offset(source.state, source.anchor, source.state.dtype, wide)
+    return jnp.asarray(source, wide)
 
 
-def _tile_rows(tokens: int, row_bytes: int) -> int:
-    """Derive a scan row tile so one tile's live working set (`tile * row_bytes`) fits within half an L2
-    partition on the active target (or its aggregate shared memory when no L2 size is stated, keeping all
-    rows in one tile on host targets without cache facts; row 18794)."""
-    if tokens <= 1 or row_bytes <= 0:
-        return tokens
-    target = generation.gpu_target()
-    if target.l2_bytes:
-        partitions = max(target.l2_partitions or 1, 1)
-        budget = max(target.l2_bytes // (partitions * 2), 1)
-    elif target.shared_limit and target.multiprocessors:
-        budget = target.shared_limit * target.multiprocessors
-    else:
-        return tokens
-    fit = budget // row_bytes
-    if fit >= tokens:
-        return tokens
-    if fit >= 64:
-        return 1 << (fit.bit_length() - 1)
-    return max(fit, 1)
-
-
-def _piece_whole(source, piece, wide) -> jax.Array:
+def cast_source_bar(source, dv: jax.Array):
+    """A source's cotangent `dv` in its dtype: a `Partial`'s, its state's and its anchor's (`-dv`)."""
     if isinstance(source, Partial):
-        return partial_offset(piece[0], piece[1], source.state.dtype, wide)
-    return jnp.asarray(piece, wide)
-
-
-def _cast_source_bar(source, dv: jax.Array):
-    if isinstance(source, Partial):
-        return dv.astype(source.state.dtype), (-dv).astype(source.anchor.dtype)
+        return Partial(dv.astype(source.state.dtype), (-dv).astype(source.anchor.dtype))
     return dv.astype(source.dtype)
 
 
-def _source_slice(source, start: int | None, stop: int | None):
-    if isinstance(source, Partial):
-        return source.state[start:stop], source.anchor[start:stop]
-    return source[start:stop]
-
-
-def _source_blocks(source, blocks: int, tile: int):
-    full = blocks * tile
-    if isinstance(source, Partial):
-        return (source.state[:full].reshape(blocks, tile, source.state.shape[-1]),
-                source.anchor[:full].reshape(blocks, tile, source.anchor.shape[-1]))
-    return source[:full].reshape(blocks, tile, source.shape[-1])
-
-
 def _adapted_tile_pullback(
-    sources: Sequence, src_pieces: Sequence, w_c: jax.Array, queries: jax.Array, starts: jax.Array,
+    sources: Sequence, w_c: jax.Array, queries: jax.Array, starts: jax.Array,
     cd_c: jax.Array, cr_c: jax.Array, dn_c: jax.Array, sri_c: jax.Array, *,
     per: int, width: int, factored_q: bool, weighed: bool, wide, pre: int = 0,
 ) -> tuple[tuple, jax.Array, jax.Array | None, jax.Array]:
-    """Single shared RMSNorm + factored-query pullback body used across whole-batch, scanned-tile, and
-    remainder-tail invocations of `_adapted_pulled` (rows 18759, 18794, 18901)."""
+    """The RMSNorm and factored-query pullback of `_adapted_pulled` over `sources`' rows, every row at once
+    or a trip's (`over_row_tiles`) (rows 18759, 18794, 18901)."""
     dn_w = jnp.asarray(dn_c, wide)
-    vals = [_piece_whole(src, piece, wide) for src, piece in zip(sources, src_pieces, strict=True)]
+    vals = [wide_source(src, wide) for src in sources]
     stream_c = _weighed([starts[0, pos] for pos in range(len(sources))], vals)
     d_stream = _stream_pullback(dn_w, stream_c, sri_c)
     out_sources = []
@@ -325,7 +336,7 @@ def _adapted_tile_pullback(
                     "bpd,bp->bd", v_c.reshape(w_c.shape[0], per, width),
                     c_dot.reshape(w_c.shape[0], per), preferred_element_type=wide)
                 dv = dv + c_dot[:, None] * q_rows + cr_c[:, t_idx:t_idx + 1] * v_c
-            out_sources.append(_cast_source_bar(src, dv))
+            out_sources.append(cast_source_bar(src, dv))
         q_bar = w_c.T @ d_q_mix
         w_bar = d_q_mix @ queries.T if weighed else None
     else:
@@ -342,14 +353,14 @@ def _adapted_tile_pullback(
                 if w_bar is not None:
                     w_bar = w_bar + c_dot * jnp.einsum("td,rd->tr", v_c, queries, preferred_element_type=wide)
                 dv = dv + c_dot * q_c + cr_c[:, t_idx:t_idx + 1] * v_c
-            out_sources.append(_cast_source_bar(src, dv))
+            out_sources.append(cast_source_bar(src, dv))
     return tuple(out_sources), q_bar, w_bar, jnp.stack(st_parts)
 
 
 def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
-    """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): shares one
-    pullback body across single-tile and target-derived multi-tile scans, processing any non-aligned tail
-    directly without padding full operands."""
+    """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): one pullback
+    body over the tokens a wave's tile at a time (`over_row_tiles`, `row_tile`), its tail directly, no
+    operand padded."""
     operands, shares, dots, rms_inv, stream_rms_inv = saved
     sources, weights, queries, starts, bias, known, valid, fixed_scores = operands
     d_shares, d_normed = cotangent
@@ -370,62 +381,22 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
     else:
         coeff_dot = coeff_rms = jnp.zeros((rows_a * read.per, 0), wide)
     weighed = any(index in live for index in _leaf_places(operands)[1])
-    factored_q = read.per > 1 or rows_a <= knots
-    pull_row_bytes = (5 * width + 2 * knots) * wide.itemsize + 2 * sum(_row_bytes(s) for s in sources)
-    tile = rows_a if factored_q else _tile_rows(rows_a, pull_row_bytes)
-    if tile >= rows_a:
-        raw_bars, queries_bar, w_bar_core, starts_bar = _adapted_tile_pullback(
-            sources, tuple(_source_slice(s, None, None) for s in sources), weights, queries, starts,
-            coeff_dot, coeff_rms, d_normed, stream_rms_inv, per=read.per, width=width,
-            factored_q=factored_q, weighed=weighed, wide=wide, pre=pre)
-        source_bars = [
-            Partial(out[0], out[1]) if isinstance(src, Partial) else out
-            for src, out in zip(sources, raw_bars, strict=True)
-        ]
+    pulled = functools.partial(_adapted_tile_pullback, queries=queries, starts=starts, width=width,
+                               weighed=weighed, wide=wide, pre=pre)
+    if read.per > 1 or rows_a <= knots:
+        # Each weight row a group's (or no more tokens than knots): the queries mixed once a group.
+        source_bars, queries_bar, w_bar_core, starts_bar = pulled(
+            sources, weights, cd_c=coeff_dot, cr_c=coeff_rms, dn_c=d_normed, sri_c=stream_rms_inv,
+            per=read.per, factored_q=True)
     else:
-        blocks, rem = divmod(rows_a, tile)
-        full = blocks * tile
+        def pull(rowed):
+            tile_sources, w_c, cd_c, cr_c, dn_c, sri_c = rowed
+            out_s, q_part, w_part, st_part = pulled(tile_sources, w_c, cd_c=cd_c, cr_c=cr_c, dn_c=dn_c,
+                                                    sri_c=sri_c, per=1, factored_q=False)
+            return (q_part, st_part), (out_s, w_part)
 
-        def scan_body(carry, slice_row):
-            q_acc, st_acc = carry
-            src_pieces, w_c, cd_c, cr_c, dn_c, sri_c = slice_row
-            out_s, q_part, w_part, st_part = _adapted_tile_pullback(
-                sources, src_pieces, w_c, queries, starts, cd_c, cr_c, dn_c, sri_c,
-                per=1, width=width, factored_q=False, weighed=weighed, wide=wide, pre=pre)
-            return (q_acc + q_part, st_acc + st_part), (out_s, w_part)
-
-        slices = (
-            tuple(_source_blocks(s, blocks, tile) for s in sources),
-            weights[:full].reshape(blocks, tile, knots),
-            coeff_dot[:full].reshape(blocks, tile, tail_n),
-            coeff_rms[:full].reshape(blocks, tile, tail_n),
-            d_normed[:full].reshape(blocks, tile, width),
-            stream_rms_inv[:full].reshape(blocks, tile),
-        )
-        (queries_bar, starts_bar), (src_outs, w_outs) = jax.lax.scan(
-            scan_body, (jnp.zeros_like(queries), jnp.zeros((read.n,), wide)), slices)
-        if rem:
-            tail_bars, tail_q, tail_w, tail_st = _adapted_tile_pullback(
-                sources, tuple(_source_slice(s, full, None) for s in sources), weights[full:], queries,
-                starts, coeff_dot[full:], coeff_rms[full:], d_normed[full:], stream_rms_inv[full:],
-                per=1, width=width, factored_q=False, weighed=weighed, wide=wide, pre=pre)
-            queries_bar = queries_bar + tail_q
-            starts_bar = starts_bar + tail_st
-            source_bars = [
-                Partial(jnp.concatenate([out[0].reshape(full, width), tail[0]], axis=0),
-                        jnp.concatenate([out[1].reshape(full, width), tail[1]], axis=0))
-                if isinstance(src, Partial) else jnp.concatenate([out.reshape(full, width), tail], axis=0)
-                for src, out, tail in zip(sources, src_outs, tail_bars, strict=True)
-            ]
-            w_bar_core = (None if w_outs is None or tail_w is None else
-                          jnp.concatenate([w_outs.reshape(full, knots), tail_w], axis=0))
-        else:
-            source_bars = [
-                Partial(out[0].reshape(full, width), out[1].reshape(full, width))
-                if isinstance(src, Partial) else out.reshape(full, width)
-                for src, out in zip(sources, src_outs, strict=True)
-            ]
-            w_bar_core = None if w_outs is None else w_outs.reshape(full, knots)
+        (queries_bar, starts_bar), (source_bars, w_bar_core) = over_row_tiles(
+            pull, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv), row_tile(rows_a))
     weights_bar = (w_bar_core + (0 if known is None else d_scores_grouped @ known.T)
                    if w_bar_core is not None else jnp.zeros_like(weights))
     starts_out = starts_bar.reshape(1, read.n)
@@ -472,7 +443,8 @@ def _adapted_reference(read: "_Read", dtype, sources, weights, queries, starts, 
     del bias
     shares, normed, *_ = _factored_read(
         sources, weights, read.per, queries, starts=starts[0], known=known, valid=valid, norm_eps=read.eps,
-        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores)
+        scaled=read.scaled, anchored=read.anchored, dtype=dtype, fixed_scores=fixed_scores,
+        device_rows=read.device_rows)
     assert normed is not None
     return shares, normed
 
@@ -594,11 +566,29 @@ def walks(values, interpret=None) -> bool:
     return placed and all(jnp.dtype(leaf.dtype) in DTYPES for leaf in _rowed(values))
 
 
+def shard_rows(sources, axes) -> int:
+    """The rows each shard of a read's map holds of its sources' (`rows_per_shard`), read from their types
+    alone, no source moved: on a mesh whose automatic axes split them, its first source's rows as the map
+    would place them (`row_maps.whole_rows_plan` over `axes`); else as many as a device holds
+    (`xla_products.token_rows`). What a launch over them would pad."""
+    from dew.mesh import mesh_axes
+    from dew.nn.kernels.xla_products import token_rows
+
+    leaf = _leaves(sources[0])[0]
+    with typed_mesh(leaf):
+        if not automatic_axes():
+            return token_rows(leaf, 1)
+        _, lead, _ = whole_rows_plan(leaf, axes, 1)
+        mesh = jax.sharding.get_abstract_mesh()
+        return math.prod(extent // math.prod(mesh.shape[name] for name in mesh_axes(entry))
+                         for extent, entry in zip(leaf.shape[:-1], lead, strict=True))
+
+
 def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int = 0) -> tuple:
     """`read(*operands)` on each shard's whole rows where an automatic mesh axis splits them (`manual_map`):
     `operands` the sources, their row weights, then `rowed` operands of the sources' rows (a stream a read
     shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and the rowed operands
-    placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or
+    placed as the first's rows (`row_maps.whole_rows`: a split of its features moved onto them, or
     gathered), the row weights as those rows where they hold a row's own and whole along a unit axis, each
     table whole on every shard (its gradient summed over the shards, the map's transpose), a table held as one
     copy a device (`sharding.Replicas`, a loop's read's) each device's own, its gradient left in that copy
@@ -670,7 +660,8 @@ def _prepared(values, at, queries, starts, bias, known, valid, *, kind: str, eps
     weights, per = row_weights(at.astype(wide), lead, queries.shape[0])
     partial = values[-1] if isinstance(values[-1], Partial) else None
     dtype = jnp.dtype(partial.state.dtype if partial is not None and shifted else wide)
-    read = _Read(kind, n, queries.shape[0], width, per, eps, scaled, stream, interpret, shifted, dtype)
+    read = _Read(kind, n, queries.shape[0], width, per, eps, scaled, stream, interpret, shifted, dtype,
+                 device_rows=_source_rows(values))
     # Every table in the sources' float32 or wider dtype (a float64 truth's own).
     operands = _Operands(sources, weights, queries.astype(wide), starts.astype(wide).reshape(1, n),
                          None if bias is None else bias.astype(wide),
@@ -741,72 +732,65 @@ def _shares_from_scores(scores: jax.Array, *, anchored: bool, valid: jax.Array |
     return shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
 
 
-def _flat_mixer(weights: jax.Array, per: int, wide) -> Callable[[jax.Array], jax.Array]:
-    """Mix a compact `[r, k]` table by flat `[R_a, r]` weights and expand to `[R, k]` via `jnp.repeat`."""
-    return lambda table: _expanded_rows(per, _knots_mixed(weights.astype(wide), table.astype(wide), per))
+def _flat_mixer(weights: jax.Array, per: int, wide, device_rows: int) -> Callable[[jax.Array], jax.Array]:
+    """Mix a compact `[r, k]` table by flat `[R_a, r]` weights and expand to `[R, k]` via `jnp.repeat`, its
+    mixes sized by the rows a device holds of the read's sources (`_source_rows`)."""
+    return lambda table: _expanded_rows(
+        per, _knots_mixed(weights.astype(wide), table.astype(wide), device_rows))
 
 
-def _knots_mixed(weights: jax.Array, table: jax.Array, per: int) -> jax.Array:
-    """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, each for `per` of the read's rows: a
-    product, or a decode step's few rows' own arithmetic (`xla_products.small_product`)."""
-    from dew.nn.kernels.xla_products import small_product, under_a_tile
+def _knots_mixed(weights: jax.Array, table: jax.Array, device_rows: int) -> jax.Array:
+    """`[R_a, r]` weights' mixes `[R_a, k]` of a `[r, k]` table's rows, for a read of `device_rows` rows a
+    device (`_source_rows`): its product, or a decode step's few rows' own arithmetic, as
+    `xla_products.small_product` decides."""
+    from dew.nn.kernels.xla_products import small_product
 
-    tokens = weights.shape[0] * per
-    if not under_a_tile(tokens):
-        return weights @ table
-    return small_product("...r,rk->...k", weights, table, tokens=tokens)
+    return small_product("...r,rk->...k", weights, table, tokens=device_rows)
 
 
-def _ranked_mixer(at_w: jax.Array, wide) -> Callable[[jax.Array], jax.Array]:
-    """Rank-preserving mix of a compact `[r, k]` table by `[..., r]` weights (Explicit-sharding safe)."""
-    return lambda table: jnp.einsum("...r,rk->...k", at_w, table.astype(wide))
+def _source_rows(sources) -> int:
+    """The rows each device holds of a read's sources `[*lead, width]` as they are placed
+    (`xla_products.token_rows` of its first, its leading axes a batch's and a sequence's): what its knots'
+    mixes are sized by, read before they are flattened, whose one axis of rows reads as a batch's alone, and
+    never its compact row weights', which a scalar time packs to one row of every token's."""
+    from dew.nn.kernels.xla_products import token_rows
+
+    return token_rows(_leaves(sources[0])[0], 1)
+
+
+def _ranked_mixer(at_w: jax.Array, wide, device_rows: int) -> Callable[[jax.Array], jax.Array]:
+    """Rank-preserving mix of a compact `[r, k]` table by `[..., r]` weights (Explicit-sharding safe), sized
+    by the rows a device holds of the read's sources (`_source_rows`) as the flat mixer's are
+    (`_knots_mixed`)."""
+    return lambda table: _knots_mixed(at_w, table.astype(wide), device_rows)
 
 
 def _chunked_source_dot(source, q_wide: jax.Array, w_wide: jax.Array, wide) -> jax.Array:
-    """Compute `sum_r (v @ q_wide.T)[t, r] * w_wide[t, r]` in `wide` precision, tiling along `t` by the
-    target's derived L2 working-set budget (`_tile_rows`) with direct tail handling and zero full-array
-    padding (row 18794)."""
-    raw_dtype = source.state.dtype if isinstance(source, Partial) else source.dtype
-    tokens = source.state.shape[0] if isinstance(source, Partial) else source.shape[0]
-    width = q_wide.shape[-1]
-    knots = q_wide.shape[0]
+    """Compute `sum_r (v @ q_wide.T)[t, r] * w_wide[t, r]` in `wide` precision over the tokens a wave's tile
+    at a time (`over_row_tiles`, `row_tile`), its tail directly, no operand padded (row 18794): a narrow
+    source is widened a trip at a time, never whole."""
+    def dot_rows(rowed):
+        piece, w_c = rowed
+        v_c = wide_source(piece, wide)
+        return (), jnp.sum(jnp.einsum("td,rd->tr", v_c, q_wide, preferred_element_type=wide) * w_c, axis=-1)
 
-    def dot_slice(piece, w_c: jax.Array) -> jax.Array:
-        v_c = _piece_whole(source, piece, wide)
-        return jnp.sum(jnp.einsum("td,rd->tr", v_c, q_wide, preferred_element_type=wide) * w_c, axis=-1)
-
-    if raw_dtype == wide and not isinstance(source, Partial):
-        return dot_slice(source, w_wide)
-    row_bytes = width * wide.itemsize + _row_bytes(source) + 2 * knots * wide.itemsize
-    tile = _tile_rows(tokens, row_bytes)
-    if tile >= tokens:
-        return dot_slice(_source_slice(source, None, None), w_wide)
-    blocks, rem = divmod(tokens, tile)
-    full = blocks * tile
-
-    def step(_carry, slice_row):
-        piece, w_c = slice_row
-        return None, dot_slice(piece, w_c)
-
-    _, head = jax.lax.scan(
-        step, None, (_source_blocks(source, blocks, tile), w_wide[:full].reshape(blocks, tile, knots)))
-    flat = head.reshape(full)
-    if not rem:
-        return flat
-    return jnp.concatenate([flat, dot_slice(_source_slice(source, full, None), w_wide[full:])], axis=0)
+    if not isinstance(source, Partial) and source.dtype == wide:
+        return dot_rows((source, w_wide))[1]
+    return over_row_tiles(dot_rows, (source, w_wide), row_tile(w_wide.shape[0]))[1]
 
 
 def _factored_read(
     sources: Sequence, weights: jax.Array, per: int, queries: jax.Array, *,
     starts=None, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
-    scaled: bool, anchored: bool, dtype=None, fixed_scores: jax.Array | None = None,
+    scaled: bool, anchored: bool, dtype=None, fixed_scores: jax.Array | None = None, device_rows: int,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array | None]:
     """Single factored scoring and stream-normalization computation shared by `_adapted_forward`,
     `_adapted_reference`, and `_factored_shares` (rows 18759, 18792, 18794): mixes `[R_a, r] @ [r, D]` once
     whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r` (emitting zero token-rowed
-    products), and chunks `[R, D] @ [D, r]` for per-token weights (`per == 1`, `R_a > r`) so narrow sources
-    never materialize full `[R, D]` FP32 conversions. Distributes `stream_rms_inv` into `starts` for `normed`
-    so XLA never materializes a wide `[R, D]` `weighed` temporary across the RMS reduction and cast."""
+    products), and chunks `[R, D] @ [D, r]` (`_chunked_source_dot`) for per-token weights (`per == 1`,
+    `R_a > r`) so narrow sources never materialize full `[R, D]` FP32 conversions. Distributes
+    `stream_rms_inv` into `starts` for `normed` so XLA never materializes a wide `[R, D]` `weighed` temporary
+    across the RMS reduction and cast."""
     first_dtype = sources[0].state.dtype if isinstance(sources[0], Partial) else sources[0].dtype
     wide = jnp.result_type(first_dtype, queries.dtype, jnp.float32)
     rows_a, knots = weights.shape
@@ -817,7 +801,7 @@ def _factored_read(
     rest = sources[pre:]
     if rest:
         if per > 1 or rows_a <= knots:
-            q_mix = _knots_mixed(w_wide, q_wide, per)
+            q_mix = _knots_mixed(w_wide, q_wide, device_rows)
             dots_list = [
                 jnp.sum(_whole(s).reshape(rows_a, per, width) * q_mix[:, None, :], axis=-1).reshape(-1)
                 for s in rest
@@ -835,7 +819,7 @@ def _factored_read(
         dots = jnp.zeros((scores.shape[0], 0), wide)
         rms_inv = jnp.zeros((scores.shape[0], 0), wide)
     if known is not None:
-        scores = scores + _expanded_rows(per, _knots_mixed(w_wide, known.astype(wide), per))
+        scores = scores + _expanded_rows(per, _knots_mixed(w_wide, known.astype(wide), device_rows))
     if valid is not None:
         scores = jnp.where(valid > 0, scores, -jnp.inf)
     shares = _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)
@@ -850,10 +834,11 @@ def _factored_read(
 
 def _factored_shares(values: list[jax.Array], weights: jax.Array, per: int, queries: jax.Array, *,
                      anchored: bool, known: jax.Array | None, valid: jax.Array | None, norm_eps: float,
-                     scaled: bool, fixed_scores: jax.Array | None = None) -> jax.Array:
+                     scaled: bool, fixed_scores: jax.Array | None = None, device_rows: int) -> jax.Array:
     """Each source's share `[R, n]` via `_factored_read` (rows 18759, 18792)."""
     return _factored_read(values, weights, per, queries, known=known, valid=valid, norm_eps=norm_eps,
-                          scaled=scaled, anchored=anchored, fixed_scores=fixed_scores)[0]
+                          scaled=scaled, anchored=anchored, fixed_scores=fixed_scores,
+                          device_rows=device_rows)[0]
 
 
 def _portable_scores(values: list[jax.Array], queries: jax.Array, mix: Callable[[jax.Array], jax.Array], *,
@@ -920,18 +905,20 @@ def portable_departure(values, starts, at: jax.Array, queries: jax.Array, *, bia
     at_w = jnp.asarray(at, wide)
     preserve = any(explicit_spec(operand) is not None for operand in (*values, at_w))
     lead, width = values[0].shape[:-1], values[0].shape[-1]
+    device_rows = _source_rows(values)
     if preserve:
         held = [v.astype(wide) for v in values]
-        mix = _ranked_mixer(at_w, wide)
+        mix = _ranked_mixer(at_w, wide, device_rows)
         shares = _portable_shares(held, queries, mix, anchored=bias is not None, known=known, valid=valid,
                                   norm_eps=norm_eps, scaled=scaled, fixed_scores=fixed_scores)
     else:
         held = [v.reshape(-1, width).astype(wide) for v in values]
         weights, per = row_weights(at_w, lead, queries.shape[0])
-        mix = _flat_mixer(weights, per, wide)
+        mix = _flat_mixer(weights, per, wide, device_rows)
         pre_scores = None if fixed_scores is None else fixed_scores.reshape(-1, fixed_scores.shape[-1])
         shares = _factored_shares(held, weights, per, queries, anchored=bias is not None, known=known,
-                                  valid=valid, norm_eps=norm_eps, scaled=scaled, fixed_scores=pre_scores)
+                                  valid=valid, norm_eps=norm_eps, scaled=scaled, fixed_scores=pre_scores,
+                                  device_rows=device_rows)
     departed = _portable_departure_from_shares(held, starts, shares, mix, bias=bias)
     if not preserve:
         departed = departed.reshape(*lead, width)
@@ -1023,7 +1010,7 @@ def _reference(read: _Read, sources, weights, queries, starts, bias, known, vali
     statement of the read, rows 17746 and 17781): a CPU's or a TPU's, a float64 read's, and every test's
     measure."""
     values = [_whole(source) for source in sources]
-    mix = _flat_mixer(weights, read.per, values[0].dtype)
+    mix = _flat_mixer(weights, read.per, values[0].dtype, read.device_rows)
     shares = _portable_shares(values, queries, mix, anchored=read.anchored, known=known, valid=valid,
                               norm_eps=read.eps, scaled=read.scaled)
     out = _portable_departure_from_shares(values, starts[0], shares, mix, bias=bias)

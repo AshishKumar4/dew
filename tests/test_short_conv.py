@@ -9,6 +9,7 @@ tests/reference_error.py's rule.
 """
 
 
+import contextlib
 import functools
 
 import jax
@@ -17,6 +18,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
+from generation_support import RIME_LAUNCHES, interprets
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 
 from dew.nn.kernels import generation, short_conv
@@ -164,10 +166,49 @@ def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias,
     computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation=activation)
 
 
+NARROW = ((24, None),)
+"""A plain conv's one piece of 24 channels, no head normalised and no documents: Rime's depthwise conv's whole
+case, a width no template's warpgroup tile divides."""
+
+
+@RIME_LAUNCHES
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d(dtype):
+    """The public conv (`linear.causal_conv1d`) of `NARROW`'s 24 channels with Rime's launch named, on an
+    H100 off a GPU: its trace takes Rime's route, its step lowers to Rime's forward and backward launches
+    (`rime.depthwise_conv1d_fwd`, `_bwd`), and its pieces and the gradients of the projection, the taps and
+    the bias are `test_the_kernels_compute_causal_conv1d`'s on par with XLA's conv (check 1, the float64 conv
+    the truth, under drawn cotangents) and rounded where XLA rounds them (row 19671)."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.linear import causal_conv1d
+
+    def public(x, weights, activation, shift, *, valid, segments, parts, dtype):
+        assumed = generation.assumed("sm90") if interprets() else contextlib.nullcontext()
+        with assumed, generation.chosen(short_conv="rime"):
+            return causal_conv1d(x, weights, activation, shift, valid=valid, segments=segments, parts=parts,
+                                 dtype=dtype)
+
+    x, weights, shift, _ = operands(2, 16, NARROW, dtype=dtype, bias=True)
+    grads = cotangents(x, NARROW, dtype)
+
+    def step(x, weights, shift, grads):
+        return run(public, x, weights, shift, None, NARROW, dtype, grads)
+
+    with generation.routes() as found:
+        jax.eval_shape(step, x, weights, shift, grads)
+    assert {route.kernel for route in found if route.choice == short_conv.CONV.choice} == {"rime"}, found
+    launched = {call.name for call in kernel_calls(jax.jit(step).lower(x, weights, shift, grads))
+                if call.kind == "rime"}
+    assert {"depthwise_conv1d_fwd", "depthwise_conv1d_bwd"} <= launched, launched
+    computes_causal_conv1d(dtype, dtype, (2, 16), NARROW, 4, bias=True, valid=False, packed=False,
+                           kernel=public)
+
+
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
-                           segments=None):
+                           segments=None, kernel=kernel_conv):
     """`test_the_kernels_compute_causal_conv1d`'s checks, under `activation`, a packed call's documents
-    `segments` (`documents`' where None)."""
+    `segments` (`documents`' where None), of the conv `kernel` (the kernels' own call where not given)
+    against XLA's."""
     segments = (documents(*shape) if segments is None else segments) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
@@ -190,7 +231,7 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     def exact(x, weights, shift, grads):
         return held(truth(x, weights, shift, kept, parts, grads, activation, segments))
 
-    assert_as_exact(jax.jit(conv(kernel_conv)), jax.jit(conv(xla_conv1d)), drawn,
+    assert_as_exact(jax.jit(conv(kernel)), jax.jit(conv(xla_conv1d)), drawn,
                     f"the conv to {jnp.dtype(out).name} {jnp.dtype(dtype).name} {shape} {parts}",
                     seeds=FP32_SEEDS, truth_fn=exact)
     if wide:
@@ -205,7 +246,7 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
         return jax.jit(products_held(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3],
                                                         activation, segments)))
 
-    got, got_grads = ran(kernel_conv)(x, weights, shift, grads)
+    got, got_grads = ran(kernel)(x, weights, shift, grads)
     want, want_grads = ran(xla_conv1d)(x, weights, shift, grads)
     with jax.enable_x64(new_val=True):
         exact_pieces, exact_grads = jax.jit(products_held(lambda *drawn: truth(

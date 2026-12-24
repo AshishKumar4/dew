@@ -223,7 +223,7 @@ def test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once(
     with jax.set_mesh(mesh), spread_on(placement):
         _, held = joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
             update, {"layer0": numbers["layer0"]}, coeffs, 5, 1e-8))({"layer0": updates["layer0"]}))
-    assert held == 0, held
+    assert held == (), held
 
 
 def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_join():
@@ -249,7 +249,8 @@ def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_joi
         _, held = joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
             update, numbers, np.asarray(NEWTON_SCHULZ), 5, 1e-8))(updates))
     shared = [jax.ShapeDtypeStruct((1, 512, 2048), jnp.bfloat16)] * 2
-    assert held == joined_bytes(shared, 1, ns_operands(jnp.bfloat16)), held
+    want = joined_bytes(shared, 1, ns_operands(jnp.bfloat16))
+    assert sum(joined.held(None) for joined in held) == want, held
 
 
 @pytest.mark.mesh(devices=8)

@@ -49,6 +49,7 @@ class PromptSettings(RolloutSettings, total=False):
     sampling: Sampling | None
     admit: int | None
     generation_batches: int
+    rescore_chunk: int | None
 
 
 _NO_PENALTY = {"beta": 0.0, "reward_kl": 0.0}
