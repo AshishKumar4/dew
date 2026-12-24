@@ -112,6 +112,42 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes():
+    """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
+    gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
+    often at four passes as at one: each pass's partial left unreduced in its norm's map
+    (`sharding.rows_weighed_first`), summed once where the region typed it reduced (`sharding.gathered_over`),
+    where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32 all-reduces 23.6 times a
+    K=1 step's)."""
+    from sharded import between_devices
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.trace import collective
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
+
+    def reduced(steps: int) -> int:
+        # Each reduction of a vector a step runs, an async pair's by its -done, a loop's every trip.
+        loop = Loop(steps, layers=(1, 3), step_norm=False, gathered=True, backprop_steps=steps)
+        model = CausalTransformer(vocab_size=37, **{**TINY_DECODER, "num_layers": 4}, tie_embeddings=False,
+                                  loop=loop, mixture=Mixture(experts=4, top_k=2))
+        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=1,
+                          mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
+                          advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
+        rows = token_rows(37, 8, 17)
+        with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
+            trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
+                                   placed=at.start.placed_variables)
+        return sum(round(op.runs) * sum(len(shape) == 1 for shape in op.shapes)
+                   for op in between_devices(trainer.executable)
+                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start"))
+
+    once, looped = reduced(1), reduced(4)
+    assert once and looped == once, (once, looped)
+
+
 
 def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
     """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows

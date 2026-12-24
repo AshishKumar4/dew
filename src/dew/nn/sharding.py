@@ -1074,10 +1074,13 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     one copy, and a gradient reaching it through a product stays unreduced, each use's partial sum added
     as it lies, reduced over `axes` once where its transpose places it back as `spec` places it over the
     mesh's Explicit axes: the shard each device holds all-gathered whole in a map over the axes, whose
-    transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A
-    vector (a norm's scale, a bias), and a matrix not `reduced` (one a product with no operand the axes
-    split reads, which JAX types no reduced operand of), is held replicated over `axes`, so each of its uses
-    reduces its gradient as an Auto axis would. `dtype`, the narrower float a reduced matrix's every reader
+    transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A vector
+    reduced so (a norm's scale, its every read a row operation's weight, `rows_weighed_first`) is whole on
+    every device already where `spec` splits it over none of `axes`, its uses' partial sums reduced once
+    where it was typed (row 19914). A leaf not `reduced` (a matrix a product with no operand the axes split
+    reads, which JAX types no reduced operand of; a vector a read beside the rows meets outside a map) is
+    held replicated over `axes`, so each of its uses reduces its gradient as an Auto axis would. `dtype`,
+    the narrower float a reduced matrix's every reader
     computes it in where the caller knows one: its shards gathered in it (`narrowly`), the copy what those
     readers read and its partial sums still added and reduce-scattered in `x`'s dtype; `copy`, a step's copy
     of `x` in `dtype` (`dew.nn.copies`), gathered in its place (`narrowly`'s `copy`), so `x` itself never
@@ -1092,7 +1095,7 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     lying = kept_axes(aligned, explicit.__contains__)
     placed = jax.sharding.reshard(x, lying)
     kept = kept_axes(aligned, (explicit - dropped).__contains__)
-    if x.ndim < 2 or not reduced:
+    if not reduced:
         return jax.sharding.reshard(placed, kept)
     stacked = stacked_axes(mesh, dropped & explicit)
     if not stacked:
@@ -1620,6 +1623,99 @@ def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> C
     return _taken_first(operation, reductions_shared)
 
 
+def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Result]
+                                            ) -> Callable[Arguments, Result]:
+    """A public row operation of rows and the weights every row reads whole (a norm's scale), its results its
+    rows' (`sums_first`'s ingress otherwise): in an Explicit region splitting its rows over axes a weight lies
+    whole over (`rows_beside_whole`: a gathered loop's passes, `dew.nn.backbones.loop_gathering`), it runs on
+    each device's rows (`on_own_rows`), every implementation it chooses, kernel and XLA program alike, inside
+    one checked map over those axes. A weight typed `reduced` over them (a gathered loop's vector,
+    `gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's partial,
+    summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's scale
+    (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program did.
+    Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
+    weights (`weights_marked`), whose reads the analysis takes as mixing nothing."""
+    @functools.wraps(operation)
+    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = sums_taken((args, kwargs))
+        if _cache.READS_TRACED.value:
+            return weights_marked(operation, args, kwargs)
+        axes = rows_beside_whole((args, kwargs))
+        if axes:
+            return on_own_rows(operation, axes, args, kwargs)
+        args, kwargs = reductions_shared((args, kwargs))
+        return operation(*args, **kwargs)
+
+    return taken
+
+
+def weights_marked[Result](operation: Callable[..., Result], args: tuple, kwargs: dict) -> Result:
+    """`operation(*args, **kwargs)` as one marked call over its arrays (`derivatives.marked`), its weights
+    named (`derivative_kinds.RowWeights`): each array of fewer dimensions than its first, a row's, that every
+    row of it reads whole (its shape the rows' trailing one), as `rows_beside_whole` finds them placed."""
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import RowWeights
+
+    call, arrays = _over_arrays(operation, args, kwargs)
+    rows = arrays[0].shape
+    weights = tuple(position for position, array in enumerate(arrays)
+                    if 0 < array.ndim < len(rows) and array.shape == rows[-array.ndim:])
+    return derivatives.marked(RowWeights(weights), call)(*arrays)
+
+
+def _over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: dict
+                         ) -> tuple[Callable[..., Result], list[jax.Array]]:
+    """`operation` of `args` and `kwargs` as a function of their arrays alone, in order, and those arrays."""
+    leaves, structure = jax.tree.flatten((args, kwargs))
+    at = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+
+    def call(*arrays):
+        held = list(leaves)
+        for index, array in zip(at, arrays, strict=True):
+            held[index] = array
+        given, keywords = jax.tree.unflatten(structure, held)
+        return operation(*given, **keywords)
+
+    return call, [leaves[index] for index in at]
+
+
+def rows_beside_whole(tree) -> frozenset[str]:
+    """The Explicit axes the arrays of a row operation's operands (`tree`) split their rows over (a dimension
+    before the last) where an array of at least one dimension lies whole over every one of them (its
+    weight): what `on_own_rows` maps; none where an array splits its last dimension (a row's own, which the
+    operation reads whole) over one of them."""
+    parts = [spec_partitions(placed.spec, leaf.ndim) for leaf in jax.tree.leaves(tree)
+             if isinstance(leaf, jax.Array) and (placed := explicit_placement(jax.typeof(leaf))) is not None]
+    rows = frozenset(axis for each in parts for entry in each[:-1] for axis in mesh_axes(entry))
+    own = frozenset(axis for each in parts if each for axis in mesh_axes(each[-1]))
+    split = rows - own
+    weighed = any(each and not split & {axis for entry in each for axis in mesh_axes(entry)}
+                  for each in parts)
+    return split if weighed else frozenset()
+
+
+def on_own_rows[Result](operation: Callable[..., Result], axes: frozenset[str], args: tuple,
+                        kwargs: dict) -> Result:
+    """`operation(*args, **kwargs)` on each device's rows: in a checked map over `axes` (`rows_beside_whole`),
+    each array as its type places it over them, its reduction over them kept (a weight typed `reduced`,
+    read whole, its gradient each device's partial, as JAX's checked map types it), the rest as given; its
+    results placed as its rows, the first array split over `axes`, along their leading dimensions."""
+    call, arrays = _over_arrays(operation, args, kwargs)
+
+    def spec(array: jax.Array) -> jax.sharding.PartitionSpec:
+        placed = explicit_placement(jax.typeof(array))
+        if placed is None:
+            return jax.sharding.PartitionSpec()
+        return kept_axes(placed.spec, axes.__contains__).update(reduced=placed.spec.reduced & axes,
+                                                                unreduced=frozenset())
+
+    specs = tuple(map(spec, arrays))
+    entries = spec_partitions(next(each for each in specs if spec_axes(each)))
+    last = max(dim for dim, entry in enumerate(entries) if entry is not None)
+    return jax.shard_map(call, in_specs=specs, out_specs=jax.sharding.PartitionSpec(*entries[:last + 1]),
+                         axis_names=set(axes))(*placed_for_map(specs, tuple(arrays), axes))
+
+
 def _taken_first[**Arguments, Result](operation: Callable[Arguments, Result], retyped: Callable
                                       ) -> Callable[Arguments, Result]:
     """`operation` of its operands' sums where they hold partial ones (`sums_taken`), then as `retyped`
@@ -1959,12 +2055,19 @@ def summed_to(cotangent, operand):
     (`dew.nn.kernels.launches._typed`, row 9808), so its gradient of an operand every device holds the same
     of is each device's partial, which sums to the operand's, as JAX's own transposes give a replicated
     operand's (row 10526: a GEMM template's kernel gradient for a replicated matrix reached `ad.ct_check`
-    varying over the map's axis). `operand` an array or its type (`excess_axes`). `cotangent` as it is (None
-    included) where no axis is in excess, outside a checked map among them."""
+    varying over the map's axis). Over an axis `operand` is typed `reduced` over (a row operation's weight
+    in its map, `rows_weighed_first`), the partial is left unreduced, as JAX types that operand's cotangent:
+    its sum taken once, where the reduction was made (row 19914). `operand` an array or its type
+    (`excess_axes`). `cotangent` as it is (None included) where no axis is in excess, outside a checked map
+    among them."""
     if cotangent is None or operand is None:
         return cotangent
     axes = excess_axes(cotangent, operand)
-    return jax.lax.psum(cotangent, axes) if axes else cotangent
+    held = (operand if isinstance(operand, jax_core.ShapedArray) else jax.typeof(operand)).mat.reduced
+    summed = tuple(axis for axis in axes if axis not in held)
+    pending = tuple(axis for axis in axes if axis in held)
+    cotangent = jax.lax.psum(cotangent, summed) if summed else cotangent
+    return jax.lax.pcast(cotangent, pending, to="unreduced") if pending else cotangent
 
 
 def summed_like(cotangent, like):

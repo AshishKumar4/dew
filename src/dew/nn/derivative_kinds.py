@@ -205,6 +205,17 @@ class Activation:
 
 
 @dataclasses.dataclass(frozen=True)
+class RowWeights:
+    """A row operation's call as a reads analysis traces it (`dew.nn.sharding.rows_weighed_first`, under
+    `dew._cache.READS_TRACED`): its operands at `weights` (by position) are weights every implementation
+    reads whole beside each device's rows (a norm's scale), which its map takes typed reduced where a
+    gathered loop's region holds them so; a reader of which values meet which (`dew.nn.programs.mixed_reads`)
+    takes them as mixing nothing within it. Inlined, it lowers to its body."""
+
+    weights: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class Taken:
     """A predicate its launch knows the share of its walk's steps it holds at (`share`: a walk's first step
     its store, the rest each an add into it, `(steps - 1) / steps`), through a marked call, which a count of
@@ -246,7 +257,7 @@ class Quantized:
 
 
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken
-             | Activation | Rare | Quantized)
+             | Activation | Rare | Quantized | RowWeights)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 
