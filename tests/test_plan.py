@@ -1813,6 +1813,44 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     assert ahead1.artifact_key() != alt_bundle.artifact_key()
 
 
+def test_a_build_states_the_compiler_that_made_it_and_one_an_earlier_dew_saved_was_xlas():
+    """Programs XLA's CUDA backend compiled are refused on Rime's plugin for the same GPU, and Rime's on XLA's
+    (`BuildTarget.compiler`), though both read one generation; a build an earlier Dew pickled, which states no
+    compiler, was XLA's and loads as one."""
+    import copy
+    import pickle
+
+    from dew.nn.kernels.generation import built_target
+    from dew.training.ahead import BuildTarget, compiler_of
+
+    class Device:
+        def __init__(self, platform: str):
+            self.platform = platform
+
+    xla = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("gpu")]))
+    rime = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("rime_cuda")]))
+    assert xla.differences(rime) == ["compiler 'xla', not 'rime'"] and rime.differences(xla)
+    assert xla.compatibility_digest() != rime.compatibility_digest()
+    earlier = copy.copy(xla)
+    vars(earlier).pop("compiler")
+    earlier = pickle.loads(pickle.dumps(earlier))
+    assert earlier.compiler == "xla" and not xla.differences(earlier) and earlier.differences(rime)
+
+
+def test_a_build_loads_onto_the_devices_of_the_backend_that_compiled_it(monkeypatch):
+    """A process holding both CUDA backends, Rime's plugin its default, loads XLA's build onto its CUDA
+    devices and Rime's onto the plugin's (`BuildTarget.own_devices`)."""
+    from dew.nn.kernels.generation import built_target
+    from dew.training.ahead import BuildTarget
+
+    target = built_target("sm100")
+    xla, rime = (BuildTarget.built(target, 1, compiler=compiler) for compiler in ("xla", "rime"))
+    found = {"cuda": ["a CUDA device"], "rime_cuda": ["a device of Rime's plugin"]}
+    monkeypatch.setattr(jax, "devices", lambda backend=None: found[backend or "rime_cuda"])
+    monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
+    assert (xla.own_devices(), rime.own_devices()) == (found["cuda"], found["rime_cuda"])
+
+
 SCALE = 2
 """A module setting the wrapped function below reads."""
 
