@@ -225,16 +225,31 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
     assert verified == [True]
 
 
-@attending("reference")
-def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step():
-    """A gated delta net decoding with Rime's decode named (`delta_decode` 'rime', its conv and norm beside
-    the staged step, `linear._rime_decode_plan`) on an H100: a speculative block's one verify steps its
-    tokens in one staged launch a layer (not a launch a token, nor the chunked op), and every row of a block
-    decode emits the greedy walk."""
-    from dew.nn.kernels.lowered import reached_calls
+def kimi_delta(taps: int = 4, heads: int = 4):
+    """Kimi delta attention at a head's widths Rime's staged step takes, its conv of `taps`."""
+    from dew.nn.kda import KimiDeltaAttentionMixer
 
-    model = predictor(mixer=delta_net(4))
+    return KimiDeltaAttentionMixer(linear_num_heads=heads, linear_head_dim=128, linear_conv_kernel_dim=taps)
+
+
+@attending("reference")
+@pytest.mark.parametrize("mixer", [delta_net, kimi_delta], ids=["gated delta net", "kimi delta attention"])
+def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(mixer):
+    """A gated delta net and Kimi delta attention decoding with Rime's decode named (`delta_decode` 'rime',
+    its conv and norm beside the staged step, `linear.SteppedToken`) on an H100: a speculative block's one
+    verify steps its tokens in one staged launch a layer over the whole block (not a launch a token, nor the
+    chunked op), and so does the commit's fold of the rows keeping a part of them; every row of a block
+    decode emits the greedy walk."""
+    from dew.nn.kernels.lowered import kernel_launches, reached_calls
+
+    model = predictor(mixer=mixer(4))
     prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
+    rows, block = len(prompts), BLOCK.block
+
+    def committed(params, state, tokens, kept):
+        after, *_ = staged_verify(model, params, state, tokens)
+        return decode_ops(model, params, 0, None).commit(state, after, kept).cache
+
     with generation.assumed("sm90"), generation.chosen(delta_decode="rime", gated_delta_rule="xla"):
         params = moved(initialized(model, prompts), jax.random.key(1), 0.3)
         walk = checked(lambda prompts: drawn(model, params, prompts, GREEDY, steps + BLOCK.block))(prompts)
@@ -242,13 +257,26 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
         speculated = checked(lambda prompts: drawn(model, params, prompts, policy, steps))(prompts)
         state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
                                                             decode_ops(model, params, 0, None))[0], params)
-        tokens = jnp.zeros((len(prompts), BLOCK.block), jnp.int32)
-        lowered = jax.jit(functools.partial(staged_verify, model)).trace(params, state, tokens).lower(
-            lowering_platforms=("cuda",))
+        tokens = jnp.zeros((rows, block), jnp.int32)
+        verify, commit = (jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
+                          for step, given in ((functools.partial(staged_verify, model), (tokens,)),
+                                              (committed, (tokens, jnp.ones(rows, jnp.int32)))))
     np.testing.assert_array_equal(speculated, walk[:, :steps])
-    # One staged launch a layer over the verify's tokens, not a launch a token nor the chunked op.
-    stepped = collections.Counter(call.name for call in reached_calls(lowered) if call.kind == "rime")
-    assert stepped["recurrence_step_staged"] == model.num_layers, stepped
+
+    def stepping(calls) -> collections.Counter:
+        # Each Rime step by its name and the token rows `[rows, tokens]` its queries hold.
+        return collections.Counter((call.name, call.operands[0][:2]) for call in calls
+                                   if call.kind == "rime" and call.name.startswith("recurrence_step"))
+
+    # One staged launch a layer over the verify's whole block, as often as a run makes them (a loop's trips
+    # each: a launch a token loops over the block); the commit's fold one more a layer over the block, the
+    # kept tokens alone stepping (each launch the fold's branch may reach, the verify's set apart).
+    layers, whole = model.num_layers, ("recurrence_step_staged", (rows, block))
+    launched = [(call, times) for call, times in kernel_launches(verify) if stepping([call])]
+    assert stepping(call for call, _ in launched) == {whole: len(launched)}, launched
+    assert sum(times for _, times in launched) == layers, launched
+    folded = stepping(reached_calls(commit)) - stepping(reached_calls(verify))
+    assert folded == {whole: layers}, folded
 
 
 @attending("reference")

@@ -46,11 +46,12 @@ from .inputs import PLAIN_CALL, MixerCall
 from .kernels import recurrence
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
-from .kv_cache import Opened, compute_dtype, decode_tokens
+from .kv_cache import Opened, compute_dtype, decode_tokens, is_staged
 from .linear import (
     KEY_STEP,
     DepthwiseConv1d,
     RMSNormGated,
+    SteppedToken,
     decode_delta_rule,
     decode_kernel,
     fused_token,
@@ -233,13 +234,23 @@ class KimiDeltaAttention(nn.Module):
         # A caller watching or capturing the norm's call (`dense.watched_or_owned`) has it run as its module:
         # no kernel takes it in an epilogue then (train 1484's K-F3).
         fusing = not self.is_initializing() and not watched_or_owned(self.o_norm)
-        # An initialization runs the general path, where the layer makes its parameters.
-        # Not fusing, the decode step selects (and reports) its own route (`decode_delta_rule`).
-        if fed and fusing and decode_kernel(
+        # The conv's pieces, the queries and keys l2-normalized (`causal_conv1d`'s).
+        heads = ((self.qkv_features, self.head_dim),) * 2 + ((self.qkv_features, None),)
+        # An initialization runs the general path, where the layer makes its parameters. The fused step
+        # takes the conv, gates and norm in its launch; Rime's decode steps a staged call's tokens whole
+        # between the layer's own conv and norm (`SteppedToken`), as its plan took them; else each token's
+        # step selects (and reports) its own route (`decode_delta_rule`).
+        kernel = None
+        if fed and not self.is_initializing():
+            kernel = decode_kernel(
                 jax.ShapeDtypeStruct((B if admitted is None else admitted.rows, self.num_heads,
                                       self.head_dim, self.head_dim), wide),
-                groups=self.num_heads, fuses=True, tokens=fed, hooks=KEY_STEP) == 'fused':
+                groups=self.num_heads, fuses=fusing, tokens=fed, hooks=KEY_STEP)
+        fused = kernel == 'fused'
+        if fused:
             token = self._fused_token(taps, projected.dtype)
+        elif kernel == 'rime':
+            token = self._stepped_token(taps, heads, wide)
 
         def split(part):
             return part.reshape(*part.shape[:2], self.num_heads, self.head_dim)
@@ -249,13 +260,13 @@ class KimiDeltaAttention(nn.Module):
         # calls do, its pieces' output normed in their epilogue where its decoding rows' tokens norm theirs,
         # else both on the call's one row.
         normed = ((S > 1 or forked) and not steps_tokens and fusing
-                  and (admitted is None or token is not None))
+                  and (admitted is None or fused))
         # The epilogue's gate, weight and output dtype, the sequence's either path's.
         hooks = self._chunk_hooks(projected.dtype, normed)
         weight = {'weight': self.o_norm.variables['params']['weight']} if normed else {}
         normed_dtype = (self.o_norm.dtype or projected.dtype) if normed else None
         # Each token's own operands beside its convolved ones (`held_scan`'s `sides`).
-        per_token = {'g': g, 'beta': beta, **({'z': gate} if normed or token is not None else {})}
+        per_token = {'g': g, 'beta': beta, **({'z': gate} if normed or fused else {})}
 
         def scan(convolved, *, starts, valid, held, sides, forked=None):
             query, key, value = (split(part) for part in convolved)
@@ -283,7 +294,6 @@ class KimiDeltaAttention(nn.Module):
             # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
             ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
                                    **self.declared)
-        heads = ((self.qkv_features, self.head_dim),) * 2 + ((self.qkv_features, None),)
         shards = sequence_split(decode, tokens)
         if shards > 1:
             rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
@@ -303,12 +313,13 @@ class KimiDeltaAttention(nn.Module):
                             admitted=admitted, dtypes=(wide, projected.dtype if ported else wide),
                             # The chunked op names the recurrence's output before its gated norm.
                             named=not normed)
-        if token is not None:
+        if fused:
             # The fused step gated and normalized its output (`FUSED`), in its epilogue's dtype.
             return self.o_proj(out.astype(projected.dtype))
         if not normed:
-            # The scan read back in its projections' dtype, as Kimi's delta attention reads it.
-            out = self.o_norm(out.astype(projected.dtype), gate)
+            # The scan read back in its projections' dtype, as Kimi's delta attention reads it, a token
+            # kernel's a row's token whole (`SteppedToken`) by its heads.
+            out = self.o_norm(out.reshape(gate.shape).astype(projected.dtype), gate)
         return self.o_proj(out.reshape(B, S, self.qkv_features))
 
     def _chunk_hooks(self, operand, normed: bool) -> recurrence.Hooks:
@@ -319,6 +330,17 @@ class KimiDeltaAttention(nn.Module):
         output = norms.OutputNorm(self.norm_eps, 'sigmoid', read_in=jnp.dtype(operand).name)
         return dataclasses.replace(FUSED, conv=None, l2norm=False, scale=self.head_dim ** -0.5,
                                    output=output if normed else None, **self.declared)
+
+    def _stepped_token(self, taps, parts, wide):
+        """Decode tokens on Rime's step between the layer's conv and norm (`linear.SteppedToken` under
+        `KEY_STEP`), `held_scan`'s `token` over a token's own decay a key dimension and write gate (its
+        `sides`), the conv of `parts` in `wide`; a row `starts` marks enters a zero memory and history."""
+        def built(sides, valid, starts):
+            gates = {'log_decay': sides['g'], 'beta': sides['beta']}
+            return SteppedToken(KEY_STEP, taps, gates, valid, starts, parts=parts,
+                                heads=(self.num_heads,) * 3, widths=(self.head_dim,) * 3,
+                                dtype=jnp.dtype(wide), several=is_staged(), kernel='rime')
+        return built
 
     def _fused_token(self, taps, operand):
         """A decode token's conv, update and gated norm in one launch (`linear.fused_token` under
