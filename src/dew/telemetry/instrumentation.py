@@ -35,6 +35,8 @@ from dew.telemetry.compiles import (
 from dew.telemetry.trace import collective
 
 if TYPE_CHECKING:
+    from jax.extend.mlir import ir
+
     from dew.nn.kernels.targets import GpuTarget
 
 # A multiply-add is two FLOPs.
@@ -60,15 +62,19 @@ def _element(shape) -> str:
 
 def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
     """Each array a result holds, a tuple's every element in order: its element type (`_element`), its
-    dimensions and its bytes as XLA sizes them (`ShapeUtil::ByteSizeOfElements`): its layout's element
-    size where it packs one, else its type's width rounded up to whole bytes (`pred` and `s4` one byte
-    each), by its elements, rounded up."""
+    dimensions and its bytes as XLA sizes them (`_bytes`, its layout's element size where it packs one)."""
     if shape.tuple_shapes:
         return tuple(array for element in shape.tuple_shapes for array in _arrays(element))
     element, dims = _element(shape), tuple(shape.dimensions)
+    return ((element, dims, _bytes(element, dims, shape.layout.element_size_in_bits)),)
+
+
+def _bytes(element: str, dims: tuple[int, ...], bits: int = 0) -> int:
+    """The bytes an array of `element` type (`_element`) and `dims` holds as XLA sizes it
+    (`ShapeUtil::ByteSizeOfElements`): `bits` an element where its layout packs one, else its type's width
+    rounded up to whole bytes (`pred` and `s4` one byte each), by its elements, rounded up."""
     width = 1 if element == 'pred' else int(next(iter(_BITS.findall(element)), 0))
-    bits = shape.layout.element_size_in_bits or -(-width // 8) * 8
-    return ((element, dims, -(-bits * math.prod(dims) // 8)),)
+    return -(-(bits or -(-width // 8) * 8) * math.prod(dims) // 8)
 
 
 def array_bytes(shape) -> int:
@@ -122,8 +128,11 @@ class _Call:
     scratched: bool = False
 
 
+_RIME_KERNEL = "__rime$kernel"
+"""The custom call `librime_xla` lowers a Rime launch (a `rime.*` composite, `lowered.rime_launch`) to."""
+
 _XLA_CALLS: dict[str, _Call] = {
-    "__rime$kernel": _Call("rime"),
+    _RIME_KERNEL: _Call("rime"),
     **{target: _Call("gemm", scratched=True) for target in (
         "__cublas$gemm", "__cublas$lt$matmul", "__cublas$lt$matmul$f8", "__cublas$lt$matmul$mx")},
     # cuBLAS calls nothing here sizes, each its result and its scratch (the triangular solve's temp bytes,
@@ -332,9 +341,10 @@ def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
         if read.entry:
             entry = read.computation
         moved = described and collective(read.opcode)
-        sized = moved or (described and read.opcode == 'custom-call')
-        # A count reads the first result array's dimensions and its element type alone (`_first_dims`); only
-        # a description sizes the result's every array (`_arrays`: a collective's, a custom call's).
+        sized = moved or read.opcode == 'custom-call'
+        # A count reads the first result array's dimensions and its element type alone (`_first_dims`), but a
+        # custom call's every array (`_arrays`: its launch's bytes, `_launched`); a description sizes a
+        # collective's too.
         arrays = _arrays(proto.shape) if sized else ()
         dims = arrays[0][1] if arrays else _first_dims(proto.shape)
         element = _element(proto.shape)
@@ -786,20 +796,26 @@ def _stated_flops(config: str, kind: str) -> float | None:
 
 def _launched(module: hlo.NativeModule) -> tuple[float, float]:
     """The FLOPs `module` runs in its custom calls, whose work XLA's cost analysis cannot see and counts as -1
-    each, and the bytes its Pallas kernels state they move: each call's as Dew's FLOP count sizes it
-    (`_instruction_flops`; none where nothing sizes it). Counted as that analysis counts the instructions
-    beside them, so the two add: a loop's body once, whatever its trips, and a conditional's costliest
-    branch."""
+    each, and the bytes its kernels move: each call's FLOPs as Dew's FLOP count sizes them
+    (`_instruction_flops`; none where nothing sizes them), a Pallas kernel's bytes as it states them and a
+    Rime launch's its operands and results (`_rime_launched`). Counted as that analysis counts the
+    instructions beside them, so the two add: a loop's body once, whatever its trips, and a conditional's
+    costliest branch."""
     computations, entry = _read(hlo.walk(module), described=False)
 
     @functools.cache
     def counted(name: str) -> tuple[float, float]:
         flops = moved = 0.0
-        for each in computations[name].instructions.values():
+        held = computations[name]
+        for each in held.instructions.values():
             if each.op == 'custom-call':
-                flops += 1.0 + (_hardware(_instruction_flops(each, computations[name].shapes)) or 0.0)
-                if (kind := custom_call_kind(each.target)) in PALLAS:
+                flops += 1.0 + (_hardware(_instruction_flops(each, held.shapes)) or 0.0)
+                kind = custom_call_kind(each.target)
+                if kind in PALLAS:
                     moved += 1.0 + float(_stated_cost(each.config, kind).get('bytes_accessed', 0.0))
+                elif kind == 'rime':
+                    moved += 1.0 + sum(each.buffers) + sum(
+                        _bytes(held.elements[operand], held.shapes[operand]) for operand in each.operands)
             if within := [counted(called) for called in each.called if called in computations]:
                 taken = max if each.op == 'conditional' else sum
                 flops, moved = (held + taken(costs) for held, costs in zip(
@@ -1491,7 +1507,8 @@ def model_flops_utilization(
 def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0) -> float | None:
     """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
     and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
-    partitions it, and its custom calls, a GPU's kernels among them, by what they state (`_launched`):
+    partitions it, and its custom calls, a GPU's kernels among them, by what they state and a Rime launch by
+    what it reads and writes (`_launched`):
     `share` of each, the device's share of its rows. A device reading weights gathered whole
     reads more of them than its share, which their gather, priced apart over a slower link, outweighs. Read
     by this process's CPU client, which needs no device of
@@ -1503,16 +1520,56 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
     if not (peak and rate) or client is None:
         return None
-    module = program.compiler_ir("hlo")
-    if module is None:
+    module, held = program.compiler_ir("hlo"), program.compiler_ir("stablehlo")
+    if module is None or held is None:
         return None
     # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
     bindings = importlib.import_module("jaxlib._jax")
     lowered = module.as_hlo_module()
-    counted = bindings.hlo_module_cost_analysis(client, lowered)
+    counted = moving = bindings.hlo_module_cost_analysis(client, lowered)
     if not counted:
         return None
     launched, read = _launched(lowered)
+    # XLA's analysis prices a Rime launch's composite by the decomposition its kernel replaces, its fp32
+    # product and each epilogue stage stored apart: its bytes are its launch's (`_rime_launched`), its FLOPs
+    # its decomposition's products, which the launch runs.
+    if (apart := _rime_launched(held)) is not None:
+        moving, (_, read) = bindings.hlo_module_cost_analysis(client, apart), _launched(apart)
     flops = float(counted.get("flops", 0.0)) + launched
-    moved = float(counted.get("bytes accessed", 0.0)) + read
+    moved = float(moving.get("bytes accessed", 0.0)) + read
     return share * max(flops / peak, moved / rate)
+
+
+def _rime_launched(held: "ir.Module") -> hlo.NativeModule | None:
+    """The HLO module of a lowered program's StableHLO module `held` with each Rime launch
+    (`lowered.rime_launch`) the custom call `librime_xla` lowers it to (`_RIME_KERNEL`), reading its operands
+    and writing its results, its decomposition never called; None where it makes no Rime launch. Rewritten
+    in a copy, converted by XLA's bindings as JAX converts a GPU lowering (`Lowering.hlo`: its arguments
+    apart)."""
+    from jax.extend.mlir import ir
+    from jax.extend.mlir.dialects import stablehlo
+    from jax.interpreters import mlir
+
+    from dew.nn.kernels import lowered
+
+    with held.context:
+        module = ir.Module.parse(mlir.module_to_bytecode(held))
+        launches: list[ir.Operation] = []
+
+        def found(operation: ir.Operation) -> ir.WalkResult:
+            if lowered.rime_launch(operation) is not None:
+                launches.append(operation)
+            return ir.WalkResult.ADVANCE
+
+        module.operation.walk(found)
+        if not launches:
+            return None
+        for launch in launches:
+            call = stablehlo.CustomCallOp([value.type for value in launch.results], list(launch.operands),
+                                          _RIME_KERNEL, loc=launch.location, ip=ir.InsertionPoint(launch))
+            for composite, made in zip(launch.results, call.results, strict=True):
+                composite.replace_all_uses_with(made)
+            launch.erase()
+        converted = importlib.import_module("jaxlib._jax").mlir.mlir_module_to_xla_computation(
+            mlir.module_to_bytecode(module), use_tuple_args=False)
+    return converted.as_hlo_module()
