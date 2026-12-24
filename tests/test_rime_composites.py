@@ -900,8 +900,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
-    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step, named, against XLA's; a Mamba-2 step against
-    XLA's."""
+    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step, named, against XLA's; a Mamba-2 step
+    against XLA's."""
     from dew.nn import linear
     from dew.nn.inputs import MixerCall
     from dew.nn.kernels import generation
@@ -973,31 +973,32 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
     named = generation.chosen(delta_decode="rime") if supported else contextlib.nullcontext()
     with jax.set_mesh(mesh):
-        with generation.assumed("sm103"), named:
-            for active in (None, mask):
-                lowered = jax.jit(
-                    lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                        linear.decode_step(
-                            hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
-                ).lower(state, query, key_t, value, log_g, beta)
-                if supported:
-                    assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
-                got_out, got_state = linear.decode_step(
-                    hooks, state, query, key_t, value, log_g, beta, active)
-                ref_out, _, ref_state = recurrence.step_reference(
-                    hooks,
-                    recurrence.Step(
-                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
-                        active=active))
-                assert_rows_near(
-                    np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
-                    "stepped_out", scaled=2e-2)
-                assert_rows_near(
-                    np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
-                    "stepped_state", scaled=2e-2)
-                if active is not None:
-                    np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
-                    np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+        with generation.assumed("sm103"):
+            with named:
+                for active in (None, mask):
+                    lowered = jax.jit(
+                        lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
+                            linear.decode_step(
+                                hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
+                    ).lower(state, query, key_t, value, log_g, beta)
+                    if supported:
+                        assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
+                    got_out, got_state = linear.decode_step(
+                        hooks, state, query, key_t, value, log_g, beta, active)
+                    ref_out, _, ref_state = recurrence.step_reference(
+                        hooks,
+                        recurrence.Step(
+                            state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
+                            active=active))
+                    assert_rows_near(
+                        np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                        "stepped_out", scaled=2e-2)
+                    assert_rows_near(
+                        np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
+                        "stepped_state", scaled=2e-2)
+                    if active is not None:
+                        np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                        np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
             # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
             # through `decode_step` instead of attempting Mosaic with 2 heads.
