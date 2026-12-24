@@ -4,10 +4,11 @@ decaying alone (RG-LRU's, MinGRU's), routed by its selector (`DIAGONAL_SCAN`) to
 (`rime.diagonal_scan` and `_bwd`) or the chunked op's portable math (`recurrence_chunk.chunk`, row 1453).
 
 Rime's forward walks each span of a row's tokens from the state its summaries join to, a thread a channel, its
-states fp32 in registers, and writes each token's output once in `x`'s dtype and each span's entering state; its
-backward walks back from the final state's cotangent, recomputing each span's states from that entering state,
-and writes `dx` and `dg` once each. Neither keeps anything `[B, T, C]` but the operands (fla keeps each token's
-state in fp32). A log decay may serve a group of adjacent channels (`g [B, S, D / G]`, a head's), read as it is.
+states fp32 in registers, and writes each token's output once in `x`'s dtype and each span's entering state;
+its backward walks back from the final state's cotangent, recomputing each span's states from that entering
+state, and writes `dx` and `dg` once each. Neither keeps anything `[B, T, C]` but the operands (fla keeps each
+token's state in fp32). A log decay may serve a group of adjacent channels (`g [B, S, D / G]`, a head's), read
+as it is.
 """
 
 import dataclasses

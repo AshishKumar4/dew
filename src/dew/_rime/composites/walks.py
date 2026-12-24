@@ -1,9 +1,9 @@
-"""Rime's channel walks as `rime.*` composites: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t` a channel
-(`rime.diagonal_scan`) and its reverse (`rime.diagonal_scan_bwd`), each decomposing to its meaning a token at a
-time (`rime-xla/src/stage4_walk.rs`). A log decay may serve a group of adjacent channels, `g [B, T, C / G]` (a
-head's channels sharing its decay); the forward returns each span's entering state, `[B, spans, C]` fp32 at
-spans of `span_tokens` tokens (Rime's layout's, `rows_dispatch.diagonal_span`), which the backward reads in the
-call's entering state's place."""
+"""Rime's channel walks as `rime.*` composites: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t` a
+channel (`rime.diagonal_scan`) and its reverse (`rime.diagonal_scan_bwd`), each decomposing to its meaning a
+token at a time (`rime-xla/src/stage4_walk.rs`). A log decay may serve a group of adjacent channels, `g [B, T,
+C / G]` (a head's channels sharing its decay); the forward returns each span's entering state, `[B, spans, C]`
+fp32 at spans of `span_tokens` tokens (Rime's layout's, `rows_dispatch.diagonal_span`), which the backward
+reads in the call's entering state's place."""
 
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ from .common import _emit
 
 def _diagonal_meaning(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.Array | None,
                       span_tokens: int) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The diagonal recurrence a token at a time, every state fp32 and a token's decay its own exponential (its
-    group's), a packed document's first token (`starts`) its write alone, selected, never a state times a zero
-    decay; `(each token's state in x's dtype, the final state, each span's entering state)`, fp32 but the first."""
+    """The diagonal recurrence a token at a time, every state fp32 and a token's decay its own exponential
+    (its group's), a packed document's first token (`starts`) its write alone, selected, never a state times a
+    zero decay; `(each token's state in x's dtype, the final state, each span's entering state)`, fp32 but the
+    first."""
 
     def step(held, token):
         written, decay, first = token
@@ -32,7 +33,8 @@ def _diagonal_meaning(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.
     final, states = jax.lax.scan(step, held, (*tokens, firsts))
     states = jnp.swapaxes(states, 0, 1)
     spans = -(-x.shape[1] // span_tokens)
-    entering = jnp.concatenate([held[:, None], states[:, span_tokens - 1::span_tokens][:, :spans - 1]], axis=1)
+    exits = states[:, span_tokens - 1::span_tokens][:, :spans - 1]
+    entering = jnp.concatenate([held[:, None], exits], axis=1)
     return states.astype(x.dtype), final, entering
 
 
@@ -45,8 +47,8 @@ def _diagonal_scan_decomp(*operands: jax.Array, span_tokens: int,
 
 def _diagonal_scan_bwd_decomp(*operands: jax.Array, span_tokens: int,
                               uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Each channel's gradients, its decay's share its own (the caller sums a group's): of the forward's meaning
-    from the call's entering state, the first span's entering state."""
+    """Each channel's gradients, its decay's share its own (the caller sums a group's): of the forward's
+    meaning from the call's entering state, the first span's entering state."""
     del uses_pdl
     x, g, entering, *starts, dy, dfinal = operands
     given = starts[0] if starts else None
@@ -74,9 +76,9 @@ def diagonal_scan(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.Arra
 def diagonal_scan_bwd(x: jax.Array, g: jax.Array, entering: jax.Array, dy: jax.Array, dfinal: jax.Array,
                       starts: jax.Array | None = None, *, span_tokens: int,
                       uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.diagonal_scan_bwd`: `x`, `g`, the forward's `entering`, the documents, `dy [B, T, C]` in x's
-    dtype and `dfinal [B, C]` fp32; `(dx in x's dtype, dg [B, T, C] in g's, each channel's share of its decay's,
-    dstate [B, C] fp32)`, every state recomputed from its span's entering one."""
+    """Emit `rime.diagonal_scan_bwd`: `x`, `g`, the forward's `entering`, the documents, `dy [B, T, C]` in
+    x's dtype and `dfinal [B, C]` fp32; `(dx in x's dtype, dg [B, T, C] in g's, each channel's share of its
+    decay's, dstate [B, C] fp32)`, every state recomputed from its span's entering one."""
     operands = (x, g, entering, *(() if starts is None else (starts,)), dy, dfinal)
     return _emit("rime.diagonal_scan_bwd", _diagonal_scan_bwd_decomp, *operands, span_tokens=span_tokens,
                  uses_pdl=uses_pdl)
