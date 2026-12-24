@@ -73,9 +73,9 @@ def fresh_compilation_nonce() -> float:
 
 
 def recurrent_ahead(kind: str) -> dict:
-    """Qwen3.5-4B's gated delta net layer compiled ahead in a fresh process (`RECURRENT_AHEAD`) for the
-    compile-only GPU `kind` names: each program it lowered, each Mosaic GPU kernel lowered afresh, the
-    device kind, and whether each certification read its stored verdict."""
+    """Qwen3.5-4B's gated delta net layer on the recurrence template compiled ahead in a fresh process
+    (`RECURRENT_AHEAD`) for the compile-only GPU `kind` names: each program it lowered, each Mosaic GPU kernel
+    lowered afresh, the device kind, and whether each certification read its stored verdict."""
     import hashlib
 
     from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
@@ -107,8 +107,11 @@ def recurrent_ahead(kind: str) -> dict:
     devices = compile_only_gpus(kind, 1, 80 * 2**30)
     trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
                       mesh=MeshSpec().build(devices))
-    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
-    with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"),
+    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's, on the
+    # recurrence template (Mosaic GPU's kernels, which it lowers and certifies; Rime's launches take the rule
+    # where no call names a kernel).
+    with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla",
+                 gated_delta_rule="mosaic_gpu"),
           lowering_events() as (events, reused, _)):
         compile_ahead(trainer, token_rows(64, 1, 4097))
     return {"events": events, "modules": modules, "reused": reused, "kind": devices[0].device_kind,

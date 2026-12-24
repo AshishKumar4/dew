@@ -773,7 +773,8 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
         return (any(READ_SITES in traced.op_name for traced in inst.traced)
                 and ((len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == rows
                       and inst.dims[-2:] == (knots, rank))
-                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == rows and inst.dims[-1] == depth)))
+                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == rows
+                         and inst.dims[-1] == depth)))
 
     local_adapted = [inst for inst in insts if adapted(inst, local_rows)]
     replicated_adapted = [inst for inst in insts if adapted(inst, global_rows)]
