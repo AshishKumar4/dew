@@ -541,7 +541,8 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     )
     if hit is None:
         return None
-    return hit_row(*hit, named)
+    record, held = hit
+    return hit_row(record, held, named)
 
 
 def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:

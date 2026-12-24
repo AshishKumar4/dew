@@ -241,7 +241,7 @@ def recording(ci, monkeypatch):
     emulated file."""
     for name, value in (("DEW_XLA_CACHE_TOKEN", "token"), ("DEW_XLA_CACHE_URL", "https://cache.invalid")):
         monkeypatch.setenv(name, value)
-    for name in ("DEW_TASK_DEADLINE_AT", ci.RECORDS, ci.run_keys.BASELINES):
+    for name in ("DEW_TASK_DEADLINE_AT", ci.RECORDS):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ci.run_keys, "digest_table", lambda *rest, **named: lambda: None)
     monkeypatch.setattr(ci.run_keys, "installed", lambda *rest: {})
