@@ -356,12 +356,13 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
 
 
-@pytest.mark.parametrize("heads", [2, 8], ids=["heads", "grouped heads"])
-def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads):
+@pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8)], ids=["heads", "grouped heads"])
+def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads, kv_heads):
     """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), its query
-    heads its key heads' or grouped over them, the decode selector naming Rime's
-    (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a dense cache
-    (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode (check 1)."""
+    heads its key heads' or grouped over them past what XLA's folded attention takes (`FOLDED_PAIRS`), the
+    decode selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys
+    as a dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's
+    decode (check 1)."""
     with ahead_on_the_host(wherever=True):
         lengths = jnp.asarray([9, 32], jnp.int32)
 
@@ -375,9 +376,12 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 3)
         return tuple(jax.random.normal(each, (2, tokens, width, 64)).astype(jnp.bfloat16)
-                     for each, tokens, width in zip(keys, (1, 32, 32), (heads, 2, 2), strict=True))
+                     for each, tokens, width in zip(keys, (1, 32, 32), (heads, kv_heads, kv_heads),
+                                                    strict=True))
 
-    names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    with generation.routes() as taken:
+        names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    assert {route.choice for route in taken if route.kernel == "rime"} == {generation.Choice.DECODE}, taken
     assert names and all(name.startswith("rime.attention_decode") for name in names), names
     assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
                     seeds=FEWEST_SEEDS)
