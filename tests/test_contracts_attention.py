@@ -230,6 +230,42 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
                     seeds=FEWEST_SEEDS)
 
 
+def _scaled_output(out, scale):
+    """An output hook declared entrywise that is no gate: the output scaled by its side."""
+    return out * scale
+
+
+def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_past_its_launch():
+    """An output hook declared entrywise (`hooks.epilogue_hook`) that is no gate (`activations.Gated`), the
+    output scaled by a side, on Rime's launch: the launch states no gate, and its output takes the hook past
+    it, once; the output and the gradients of the queries, keys, values and scale on par with XLA's path
+    (check 1)."""
+    from dew.nn.kernels.templates.hooks import Hook, Kind, Side, epilogue_hook
+    from dew.nn.programs import equations
+
+    hook = epilogue_hook(_scaled_output)
+
+    def hooked(implementation):
+        def call(query, key, value, scale):
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True,
+                output_hook=Hook(hook, (Side(scale, Kind.OUTPUT),)))
+        return with_gradients(call)
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        operands = [jax.random.normal(each, (1, 64, 4, 64)).astype(jnp.bfloat16) for each in keys[:4]]
+        return (*operands, jax.random.normal(keys[4], (1, 64, 4, 64)).astype(jnp.bfloat16))
+
+    program = jax.make_jaxpr(hooked("rime"))(*draw(0))
+    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+              for each in equations(program.jaxpr) if each.primitive.name == "composite"
+              and each.params["name"] == "rime.attention"]
+    assert stated and not any(each.get("gate") for each in stated), stated
+    assert_as_exact(jax.jit(hooked("rime")), jax.jit(hooked("xla")), draw, "rime under a scaling output hook",
+                    seeds=FEWEST_SEEDS)
+
+
 def _composites(program, prefix: str = "rime.attention") -> list[dict]:
     """The attributes each composite of `program` whose name starts with `prefix` states, its name among
     them."""
@@ -320,11 +356,12 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
 
 
-def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys():
-    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), the decode
-    selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a
-    dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode
-    (check 1)."""
+@pytest.mark.parametrize("heads", [2, 8], ids=["heads", "grouped heads"])
+def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads):
+    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), its query
+    heads its key heads' or grouped over them, the decode selector naming Rime's
+    (`generation.chosen(decode="rime")`): Rime's decode launches over its keys as a dense cache
+    (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's decode (check 1)."""
     with ahead_on_the_host(wherever=True):
         lengths = jnp.asarray([9, 32], jnp.int32)
 
@@ -337,8 +374,8 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 3)
-        return tuple(jax.random.normal(each, (2, tokens, 2, 64)).astype(jnp.bfloat16)
-                     for each, tokens in zip(keys, (1, 32, 32), strict=True))
+        return tuple(jax.random.normal(each, (2, tokens, width, 64)).astype(jnp.bfloat16)
+                     for each, tokens, width in zip(keys, (1, 32, 32), (heads, 2, 2), strict=True))
 
     names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
     assert names and all(name.startswith("rime.attention_decode") for name in names), names

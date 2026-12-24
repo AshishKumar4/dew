@@ -76,9 +76,9 @@ def flash_target() -> tuple[str, int] | None:
     (`generation.lowering_capability`: an assumed one's, or the compile-only device a step compiled ahead is
     placed on, which the wheel cannot ask a device of this process about), None off a GPU or where its
     resources are unknown."""
-    if generation.lowering_capability() is None:
+    if (found := generation.lowering_generation()) is None or generation.lowering_capability() is None:
         return None
-    target = generation.gpu_target()
+    target = generation.gpu_target(found)
     return None if target.multiprocessors is None else (target.generation, target.multiprocessors)
 
 
@@ -126,7 +126,6 @@ class AttentionCase:
     softcap: float | None
     arithmetic: bool
     narrows: bool
-    folds: bool
     dropout: bool
     splash_mask: bool
     shards: int
@@ -203,10 +202,11 @@ _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate for
                       kind='handoff')
 
 def _flash_built() -> bool:
-    """Whether the installed FlashAttention wheel holds code for the GPU a call targets (`flash_built_for`
-    its `ARCHITECTURES`): a run host's question as a compile-ahead's, so the two decide alike."""
-    architectures = flash_architectures()
-    return architectures is not None and flash_built_for(device_generation(), architectures)
+    """Whether the installed FlashAttention wheel holds code for the GPU a call lowers for
+    (`generation.lowering_generation`, as `flash_target` tells the wheel; `flash_built_for` its
+    `ARCHITECTURES`): a run host's question as a compile-ahead's, so the two decide alike."""
+    architectures, found = flash_architectures(), generation.lowering_generation()
+    return architectures is not None and found is not None and flash_built_for(found, architectures)
 
 
 FLASH_SUPPORTS = (
@@ -214,8 +214,8 @@ FLASH_SUPPORTS = (
     _WHOLE_PRODUCTS,
     _ON_GPU,
     _Need('built', lambda case: _flash_built(),
-          lambda case: f"FlashAttention's wheel holds no code for {device_generation()} (built for "
-                       f"{', '.join(flash_architectures() or ('none here',))})", row=INHERENT),
+          lambda case: f"FlashAttention's wheel holds no code for {generation.lowering_generation()} (built "
+                       f"for {', '.join(flash_architectures() or ('none here',))})", row=INHERENT),
     _Need('document_bound', lambda case: case.documents is None or case.max_segments is not None,
                 "the call packs documents with no bound on a row's (`Coordinates.max_segments`), which its "
                 "packed sequences need", row=INHERENT),
@@ -260,8 +260,8 @@ FLASH_SUPPORTS = (
           "dew_flash_attn is not installed", row=INHERENT),
     _Need('binary_arch',
           lambda case: ((archs := flash_architectures()) is None or generation.assumption() is not None
-                        or flash_built_for(device_generation(), archs)),
-          lambda case: f"the installed dew_flash_attn holds no code for {device_generation()}",
+                        or _flash_built()),
+          lambda case: f"the installed dew_flash_attn holds no code for {generation.lowering_generation()}",
           row='roadmap: flash wheel architectures'),
 )
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
@@ -879,11 +879,10 @@ def reverse_only(kernel: str) -> bool:
 
 
 def decodes(case: AttentionCase) -> bool:
-    """Whether `case` routes through the `DECODE` selector (few query positions over key lengths)."""
+    """Whether `case` routes through the `DECODE` selector: a GPU's few query positions over key lengths,
+    its query heads grouped over its key heads (`heads % kv_heads`), as a decode step lays them."""
     if case.dropout or case.filled or not (case.lengths and case.queries <= DECODE_QUERIES
             and not (case.mask or case.spans_only or case.bias or case.causal) and case.window is None
             and case.documents is None):
         return False
-    if case.sinks or case.softcap is not None:
-        return generation.backend() == 'gpu' and case.heads % case.kv_heads == 0
-    return case.folds and case.heads == case.kv_heads
+    return generation.backend() == 'gpu' and case.heads % case.kv_heads == 0
