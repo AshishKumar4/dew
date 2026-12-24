@@ -87,17 +87,15 @@ def _apply_gemm_epilogue(acc: jax.Array, epilogue: str, bias: jax.Array | None,
     return _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dtype, round_pre_act).astype(out_dtype)
 
 
-def _untile_scales_32x4(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
-    """Invert Blackwell 128×4 scale tiling to `[..., rows, k_blocks]`."""
-    if scales.ndim == 2 or (scales.ndim == 3 and scales.shape[-1] == k_blocks):
+def _scales_in_rows(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
+    """Block scales `[..., rows, k_blocks]` as they lie, or in their tiles (rank 4 past a grouped operand's
+    groups, `formats.scales_in_tiles`) back in their rows (`formats.scales_in_rows`, each device's tiles
+    its own rows where an Explicit axis splits them)."""
+    from dew.nn.kernels import formats
+
+    if scales.ndim <= 3:
         return scales
-    if scales.ndim == 4 and scales.shape[-2:] == (32, 16):
-        rt, kt = scales.shape[:2]
-        return (scales.reshape(rt, kt, 32, 4, 4).transpose(0, 3, 2, 1, 4)
-                .reshape(rt * 128, kt * 4)[:rows, :k_blocks])
-    bsz, rt, kt = scales.shape[:3]
-    return (scales.reshape(bsz, rt, kt, 32, 4, 4).transpose(0, 1, 4, 3, 2, 5)
-            .reshape(bsz, rt * 128, kt * 4)[:, :rows, :k_blocks])
+    return formats.scales_in_rows(scales, (rows, k_blocks))
 
 
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
@@ -114,7 +112,7 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     if scale_mode in ("mxfp8", "block_scaled_mxfp8"):
         xf = x.astype(jnp.float32)
         rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _untile_scales_32x4(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
+        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
         sf = bits.e8m0_decoded(sb)
         return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
     if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
@@ -124,7 +122,7 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
         codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
         xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
         rows, cols = xf.shape[-2], xf.shape[-1]
-        sb = _untile_scales_32x4(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
+        sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
         sf = lax.bitcast_convert_type(sb, jnp.float8_e4m3fn).astype(jnp.float32)
         return (xf.reshape(*xf.shape[:-1], cols // 16, 16) * sf[..., None]).reshape(xf.shape)
     raise ValueError(f"Unsupported GEMM scale_mode: {scale_mode!r}")

@@ -1561,13 +1561,17 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
 
 
 def _laid_alike(lhs, lhs_scales, rhs, rhs_scales) -> tuple:
-    """Two block-scaled operands' scales as Rime's block-scaled launch reads them, alike: in their tiles
-    (the tcgen05 layout Rime takes rank-4 scales as) where both lay them so (`MxFp8.tiled`), else both in
-    rows (`formats.scales_in_rows`), which it reads as well."""
-    if lhs.tiled and rhs.tiled:
-        return lhs_scales, rhs_scales
+    """Two block-scaled operands' scales as Rime's block-scaled launch reads them, alike: in their tiles (the
+    tcgen05 layout Rime takes rank-4 scales as), an operand's in rows laid in them (`formats.scales_in_tiles`)
+    where its devices hold whole tiles of them (`formats.tiled_on_devices`), so only scales stored in rows (a
+    product's epilogue's) are laid out; else both in rows (`formats.scales_in_rows`), which it reads as
+    well."""
+    pairs = ((lhs, lhs_scales), (rhs, rhs_scales))
+    if all(operand.tiled or formats.tiled_on_devices(scales) for operand, scales in pairs):
+        return tuple(scales if operand.tiled else formats.scales_in_tiles(scales)
+                     for operand, scales in pairs)
     return tuple(formats.scales_in_rows(scales, formats.scale_extents(operand)) if operand.tiled else scales
-                 for operand, scales in ((lhs, lhs_scales), (rhs, rhs_scales)))
+                 for operand, scales in pairs)
 
 
 class ScaledPlan(NamedTuple):
