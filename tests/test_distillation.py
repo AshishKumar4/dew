@@ -37,7 +37,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.looping import exit_objective
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, selection
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.options import collecting, shapes_of
 from dew.nn.numerics import FP8, Numerics
@@ -1036,6 +1036,36 @@ def bf16_heads():
     targets = jax.random.randint(keys[4], (rows, positions), 0, vocab, jnp.int32)
     weights = jnp.ones((rows, positions), jnp.float32).at[0, :4].set(0.0)
     return states, reference, table, theirs, targets, weights
+
+
+def test_a_tempered_distillations_heads_take_the_fused_launch_and_a_capped_students_pin_refuses_it():
+    """A bf16 head distilled at temperature 1.5 (`chunked.head_distillation`), whose temperature scales its KL
+    alone: its vocabulary tiles' terms take Rime's fused launch unnamed on an sm90
+    (`_distill_tiled._distill_tile_terms`, row 20126); a student head with a soft cap, which Rime's loss
+    computes none of, refuses a `linear_ce='rime'` pin under `terms`."""
+    states, reference, table, theirs, targets, weights = bf16_heads()
+    teacher = OutputTable(theirs, vocab_major=True, precision=chunked.BF16)
+
+    def pulled(student):
+        # Its gradient's forward (`_distill_fwd`), which reads each tile's terms as its launch takes them.
+        def loss(states):
+            (losses, _, _), _ = chunked.head_distillation(
+                states, student, targets, weights, reference, teacher, weights > 0, 1.5, tile=(8, 128),
+                predict=True)
+            return jnp.sum(losses)
+
+        return jax.grad(loss)(states)
+
+    plain = OutputTable(table, vocab_major=True, precision=chunked.BF16)
+    with generation.assumed("sm90"), generation.routes() as routes:
+        jax.eval_shape(functools.partial(pulled, plain))
+    taken = [route.kernel for route in routes if route.choice == generation.Choice.LINEAR_CE]
+    assert "rime" in taken, routes
+    capped = OutputTable(table, vocab_major=True, precision=chunked.BF16, softcap=20.0)
+    with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        jax.eval_shape(functools.partial(pulled, capped))
+    assert refused.value.first.code == "terms", refused.value
 
 
 @pytest.mark.parametrize(("temperature", "gate", "spoiled"), [

@@ -28,6 +28,30 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 
 
 @dataclasses.dataclass(frozen=True)
+class HeadForm:
+    """A head as `LINEAR_CE_OP` reads it beyond its operands and precision, which every caller states: whether
+    it excludes a column, tempers its logits, scales or biases its columns or caps its logits, and whether its
+    vocabulary is one device's share of the rows' (`chunked._vocabulary_split`), refused under `sharding`
+    (row 20044)."""
+
+    excluded: bool = False
+    tempered: bool = False
+    scaled: bool = False
+    biased: bool = False
+    capped: bool = False
+    vocabulary_split: bool = False
+
+    def beyond(self, *, bias_taken: bool) -> tuple[str, ...]:
+        """The terms the head computes that Rime's loss does not, refused under `terms`: an excluded column, a
+        temperature, a column scale, a soft cap, and a column bias where its launch takes none (`bias_taken`:
+        the logits a launch stores for the head's backward hold none, nor do those its backward forms)."""
+        terms = (("excluded column", self.excluded), ("temperature", self.tempered),
+                 ("column scale", self.scaled), ("soft cap", self.capped),
+                 ("column bias", self.biased and not bias_taken))
+        return tuple(name for name, held in terms if held)
+
+
+@dataclasses.dataclass(frozen=True)
 class LinearCECase:
     """A head's fused loss as its selector reads it: whether its operands are matching bfloat16 or float16
     (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), its operands as
@@ -130,11 +154,17 @@ def _head_plan(x, weight, targets, bias) -> _HeadPlan | None:
                              jax.ShapeDtypeStruct((rows,), targets.dtype), bias))
 
 
-def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
-           plan: _HeadPlan | None, beyond: tuple[str, ...] = ()) -> generation.Route:
+def _planned(x, weight, targets, bias, form: HeadForm) -> _HeadPlan | None:
+    """The plan of a head of `form`'s launches (`_head_plan`), none of a vocabulary shard's: its logits are no
+    row's whole to normalize."""
+    return None if form.vocabulary_split else _head_plan(x, weight, targets, bias)
+
+
+def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool, plan: _HeadPlan | None,
+           form: HeadForm) -> generation.Route:
     """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`), Rime's planned at the
-    operands each device's launch reads in `plan` (`_head_plan`, None refusing it), the head's terms beyond
-    Rime's loss `beyond` (`LinearCECase.beyond`)."""
+    operands each device's launch reads in `plan` (`_planned`, None refusing it), its terms beyond Rime's loss
+    those its `form` states that the launch takes no bias for (`HeadForm.beyond`)."""
     from dew._rime import composites as rime
 
     dtype_ok = (jnp.dtype(x.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -142,26 +172,24 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
-                        lambda *local: rime.declined_here(launch, *_abstract(*local)), beyond)
+                        lambda *local: rime.declined_here(launch, *_abstract(*local)),
+                        form.beyond(bias_taken=bias is not None))
     return selection.decided(LINEAR_CE_OP, case)
 
 
 def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
-                    precision: jax.lax.PrecisionLike = None, logits: bool = False, best: bool = False,
-                    vocabulary_split: bool = False, beyond: tuple[str, ...] = ()
+                    precision: jax.lax.PrecisionLike, form: HeadForm, logits: bool = False, best: bool = False
                     ) -> tuple[jax.Array, ...] | None:
     """The head's fused loss on Rime's launches where `LINEAR_CE_OP` takes it (`_launch`'s outputs: `(loss,
     peak, mass, rest)`, with `best` its rows' predictions, with `logits` the logits it stores after them),
     its route reported and its launches run as the plan it admits says (`_head_plan`: whole, or each device's
     rows beside the whole head); else None, `dew.objectives.lm.chunked._forward` then running its chunked XLA
     program. A bf16 head (`precision` the `BF16_HEAD` algorithm) rounds each logit to bf16 before its bias
-    and softmax, as `chunked._tile_logits` does forward and backward. With `vocabulary_split`, `weight` is
-    one device's columns of the rows (`chunked._vocabulary_split`'s shard), refused under `sharding`: its
-    logits are no row's whole to normalize (row 20044); `beyond`, the terms the head computes that Rime's loss
-    does not, refused under `terms`."""
-    plan = None if vocabulary_split else _head_plan(x, weight, targets, bias)
+    and softmax, as `chunked._tile_logits` does forward and backward. Its selector reads the head's `form`
+    (`HeadForm`)."""
+    plan = _planned(x, weight, targets, bias, form)
     route = generation.published(_route(x, weight, targets, bias, precision=precision, logits=logits,
-                                        best=best, plan=plan, beyond=beyond))
+                                        best=best, plan=plan, form=form))
     if route.kernel != "rime":
         return None
     assert plan is not None, "a head Rime's selector admits has a plan"
@@ -177,20 +205,20 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
-                         precision: jax.lax.PrecisionLike) -> bool:
-    """Whether a plain head's gradients (the bounded head's, `chunked._bounded_head_bwd`, of no bias, cap,
-    temperature, scale, exclusion or picked target) take Rime's GEMMs, its logits' cotangent formed in the
-    first product's epilogue (`head_tile_gradients`): a bf16 head's (`BF16_HEAD`: its cotangent rounded to
-    bf16 as both its backward products read it), wherever `LINEAR_CE_OP` takes its fused loss of `states` and
-    `table` multiplied in `dtype`, the head's operands' (read, never converted here): asked unreported, the
-    gradients' own products reporting what runs."""
+                         precision: jax.lax.PrecisionLike, form: HeadForm) -> bool:
+    """Whether a head's gradients (the bounded head's, `chunked._bounded_head_bwd`, and a tiled
+    distillation's) take Rime's GEMMs, its logits' cotangent formed in the first product's epilogue (`head_tile_gradients`),
+    which forms no term of its `form` but its rows' (`HeadForm.beyond`, its bias too): a bf16 head's
+    (`BF16_HEAD`: its cotangent rounded to bf16 as both its backward products read it), wherever
+    `LINEAR_CE_OP` takes its fused loss of `states` and `table` multiplied in `dtype`, the head's operands'
+    (read, never converted here): asked unreported, the gradients' own products reporting what runs."""
     if precision is not BF16_HEAD:
         return False
     # The head's operands in `dtype` where they lie: the forward's route at the same placement (row 20060).
     x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype, sharding=jax.typeof(operand).sharding)
                  for operand in (states, table))
     return _route(x, weight, targets, None, precision=precision, logits=False, best=False,
-                  plan=_head_plan(x, weight, targets, None)).kernel == "rime"
+                  plan=_planned(x, weight, targets, None, form), form=form).kernel == "rime"
 
 
 def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
@@ -249,17 +277,16 @@ HeadTerms = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None, 
 
 
 def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array, *, best: bool,
-               vocabulary_split: bool = False, beyond: tuple[str, ...] = ()) -> HeadTerms | None:
+               precision: jax.lax.PrecisionLike, form: HeadForm) -> HeadTerms | None:
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`fused_linear_ce`'s `logits`): `(loss, peak, mass, rest, first, logits)`, each row's loss, maximum,
     exponentials' sum against it and that sum without the target's column (fp32 `[tokens]`), with `best` its
     first column at its maximum (int32 `[tokens]`, its prediction; else None), and the `[tokens, columns]`
     logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
     `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
-    column. None where `LINEAR_CE_OP` takes no launch (asked of the head's form as `fused_linear_ce`'s
-    `vocabulary_split` and `beyond`), the caller's own program then the chunk's."""
-    found = fused_linear_ce(states, matrix, targets, precision=BF16_HEAD, logits=True, best=best,
-                            vocabulary_split=vocabulary_split, beyond=beyond)
+    column. None where `LINEAR_CE_OP` takes no launch at the head's `precision` and `form` (its bias none of
+    the stored logits'), the caller's own program then the chunk's."""
+    found = fused_linear_ce(states, matrix, targets, precision=precision, form=form, logits=True, best=best)
     if found is None:
         return None
     loss, peak, mass, rest, *first, logits = found

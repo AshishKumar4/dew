@@ -27,13 +27,14 @@ merge."""
 
 
 def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take_it():
-    """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._rime_form`; rows 12136, 12457, 20126): a head's
+    """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._head_form`; rows 12136, 12457, 20126): a head's
     predictions take Rime's fused loss (its launch's `best`, each row's first column at its maximum), its
     loss, log partitions and predictions the chunked XLA program's for a head of exact logits; an excluded
     column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, prefers the XLA
     program unnamed (`linear_ce._preferred`) and refuses a `linear_ce='rime'` pin under `terms` in the tiled
     loss, the default whole head's gradient (`chunked._whole_head_terms`) and the fused head loss
-    (`chunked._fused_terms`) alike, as an fp32 head does under `dtype`."""
+    (`chunked._fused_terms`) alike, as an fp32 head does under `dtype`; a biased tiled head's forward takes
+    its bias, its backward refusing the pin."""
     x, w, t = _drawn_head(12136, 64, 64, 128)
     scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
     head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
@@ -72,6 +73,18 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
                   pytest.raises(selection.KernelRefused) as refused):
                 way(terms, predict=False, **kwargs)
             assert refused.value.first.code == "terms", (name, way.__name__, refused.value)
+    # A biased tiled head's forward takes its bias; its backward's products form no bias (`HeadForm.beyond`),
+    # so its gradient refuses the pin.
+    bias = jnp.asarray(np.random.default_rng(20126).standard_normal(128) * 0.25, jnp.float32)
+    biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
+    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as forward:
+        loss(biased, predict=False)
+    taken = [route.kernel for route in forward if route.choice == generation.Choice.LINEAR_CE]
+    assert taken == ["rime"], forward
+    with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        jax.grad(lambda x: jnp.sum(loss(biased, x=x, predict=False)[0]))(x)
+    assert refused.value.first.code == "terms", refused.value
     wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
     with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
           pytest.raises(selection.KernelRefused) as refused):
@@ -147,10 +160,12 @@ def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
     table = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=features)
     targets = jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
     with generation.assumed("sm100"), jax.set_mesh(mesh):
+        plain = linear_ce.HeadForm()
         forward = linear_ce._route(states, table, targets, None, precision=linear_ce.BF16_HEAD, logits=False,
-                                   best=False, plan=linear_ce._head_plan(states, table, targets, None)).kernel
+                                   best=False, plan=linear_ce._head_plan(states, table, targets, None),
+                                   form=plain).kernel
         probed = linear_ce.takes_head_gradients(states, table, targets, dtype=jnp.bfloat16,
-                                                precision=linear_ce.BF16_HEAD)
+                                                precision=linear_ce.BF16_HEAD, form=plain)
     assert forward == "xla" and not probed, (forward, probed)
 
 
@@ -254,7 +269,8 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
     def fused(states, table, targets):
         with generation.assumed(gpu), generation.chosen(linear_ce="rime"):
-            terms = linear_ce.head_terms(states, table, targets, best=False)
+            terms = linear_ce.head_terms(states, table, targets, best=False, precision=linear_ce.BF16_HEAD,
+                                         form=linear_ce.HeadForm())
         assert terms is not None
         loss, peak, mass, rest, _, logits = terms
         return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
