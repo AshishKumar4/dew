@@ -50,8 +50,9 @@ class Shares(NamedTuple):
         if isinstance(stack, PACKED_BANKS):
             mesh = {"depth": self.depth or None, "width": self.width or None}
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
-            placed = dataclasses.replace(stack, **{
-                name: P(*(mesh[axis] if axis in mesh else None for axis in axes)) for name, axes in leaves.items()})
+            specs = {name: P(*(mesh[axis] if axis in mesh else None for axis in axes))
+                     for name, axes in leaves.items()}
+            placed = dataclasses.replace(stack, **specs)
         else:
             placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
         return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
