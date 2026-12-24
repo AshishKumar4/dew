@@ -171,7 +171,8 @@ def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads
     hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', erase='read', unit_reads=True,
                   scale=query.shape[-1] ** -0.5)
     fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED and kernel != "rime"),
           generation.run_precision(fast), generation.chosen(gated_delta_rule=kernel)):
         return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta, erase_read=reads,
                                   state=state))
