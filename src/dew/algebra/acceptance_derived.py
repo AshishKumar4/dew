@@ -3,7 +3,7 @@
 Declarations: dew.algebra.acceptance.lse_folded_probabilities,
   dew.algebra.acceptance.normalized_values_product.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-rime 0.2.3; measured on cpu.
+rime 0.2.7; measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU

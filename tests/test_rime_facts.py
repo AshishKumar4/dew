@@ -120,7 +120,13 @@ def test_a_device_reads_its_own_skus_calibration() -> None:
     )
     cal_b200 = facts.calibrated_seconds("NVIDIA B200", "gemm", [sample_launch], 1.0e-4)
     assert math.isfinite(cal_b200) and cal_b200 > 0.0 and cal_b200 != 1.0e-4
-    assert facts.calibrated_seconds("NVIDIA B300 SXM6 AC", "attention", [sample_launch], 1.0e-4) == 1.0e-4
+    cal_b300 = facts.calibrated_seconds("NVIDIA B300 SXM6 AC", "attention", [sample_launch], 1.0e-4)
+    assert math.isfinite(cal_b300) and cal_b300 > 0.0 and cal_b300 != 1.0e-4
+    uncal_b300 = facts.calibrated_seconds(
+        "NVIDIA B300 SXM6 AC", "uncalibrated_family", [sample_launch], 1.0e-4
+    )
+    assert uncal_b300 == 1.0e-4
+    assert facts.calibrated_seconds("Tesla T4", "gemm", [sample_launch], 1.0e-4) == 1.0e-4
 
 
 def test_a_launch_of_unstated_shared_memory_is_not_one_of_none() -> None:

@@ -183,7 +183,7 @@ def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_stream
                                                sources=None, partial=True, splits=walk.slices)
         keyed = op.keyed(bound)
         pick = next(c for c in keyed.autotuning_configs if c.block_k == walk.config.block_k
-                    and c.stages > walk.config.stages and op.pinnable(bound, op.completed(bound, c)))
+                    and c.stages != walk.config.stages and op.pinnable(bound, op.completed(bound, c)))
         monkeypatch.setitem(op.get_autotuning_cache(), keyed.autotuning_cache_key,
                             tuning.Timings({pick: _timed(1.)}))
         chosen, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
