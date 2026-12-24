@@ -196,11 +196,13 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
 
 
 READ = """
-import json, sys
+import json, os, sys
 from pathlib import Path
 from dew import _code
 source = str(_code.SOURCE)
-opened, listed = set(), set()
+opened, listed, looked_at = set(), set(), set()
+isfile = os.path.isfile
+os.path.isfile = lambda path: looked_at.add(path) or isfile(path)
 
 
 def heard(event, arguments):
@@ -216,18 +218,23 @@ def heard(event, arguments):
 sys.addaudithook(heard)
 _code.code_digest("dew.communicators")
 held = _code.closure("dew.communicators")[0]
-print(json.dumps({"opened": sorted(opened), "listed": sorted(listed),
+plain = {str(_code.SOURCE / _code._TREE[name].removesuffix(".py")) + "/" for name in held
+         if not _code._TREE[name].endswith("__init__.py")}
+print(json.dumps({"opened": sorted(opened), "listed": sorted(listed), "asked": len(looked_at),
+                  "beneath": sorted(path for path in looked_at - {each + "__init__.py" for each in plain}
+                                    if any(map(path.startswith, plain))),
                   "closure": sorted(_code._TREE[name] for name in held)}))
 """
 
 
 def test_a_digest_reads_its_closures_files_alone(tmp_path):
-    """A code digest reads the files of its closure alone and lists no directory of Dew's: a test of a
-    record's code then reads, and so is keyed by, the code its record keys on (2026-11-23: a snapshot reading
-    every file whole made each such test's CI key every file, and any edit ran 61% of the suite again)."""
+    """A code digest reads the files of its closure alone, lists no directory of Dew's, and looks for no
+    module beneath one that is no package: a test of a record's code then reads, and so is keyed by, the
+    code its record keys on (2026-11-23: a snapshot reading every file whole made each such test's CI key
+    every file, and any edit ran 61% of the suite again)."""
     found = fresh(READ, platforms="cpu", cache_dir=tmp_path / "xla")
     assert found["opened"] and set(found["opened"]) <= set(found["closure"])
-    assert found["listed"] == []
+    assert found["listed"] == [] == found["beneath"] and found["asked"]
 
 
 TREES_LEFT = """
@@ -304,12 +311,13 @@ print(json.dumps(code_digest("dew.communicators")))
 def test_a_kept_closure_is_walked_again_where_a_lookup_it_made_finds_another_file(tmp_path):
     """A kept closure is held to its walk's lookups as well as its modules' contents: a module added that a
     guarded import of the closure would now find (an absent name the walk looked up) walks it again, its
-    module in the digest, while an edit beside the closure keeps it."""
+    module in the digest, while an edit beside the closure keeps it. A name it took of that module is looked
+    for as a module of its own once the module is a package."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
-    (tree / "dew" / "_guarded.py").write_text("try:\n    from dew import _maybe\nexcept ImportError:\n"
-                                              "    _maybe = None\n")
+    (tree / "dew" / "_guarded.py").write_text("try:\n    from dew._maybe import VALUE\nexcept ImportError:\n"
+                                              "    VALUE = None\n")
     communicators = tree / "dew" / "communicators.py"
     communicators.write_text(communicators.read_text() + "\nfrom dew import _guarded\n")
 
@@ -322,7 +330,14 @@ def test_a_kept_closure_is_walked_again_where_a_lookup_it_made_finds_another_fil
                                                         + "\n# edited\n")
     assert digest() == first
     (tree / "dew" / "_maybe.py").write_text("VALUE = 1\n")
-    assert digest() != first
+    assert (second := digest()) != first
+    (tree / "dew" / "_maybe.py").unlink()
+    (tree / "dew" / "_maybe").mkdir()
+    (tree / "dew" / "_maybe" / "__init__.py").write_text("")
+    (tree / "dew" / "_maybe" / "VALUE.py").write_text("HELD = 1\n")
+    assert (third := digest()) not in (first, second)
+    (tree / "dew" / "_maybe" / "VALUE.py").write_text("HELD = 2\n")
+    assert digest() != third
 
 
 def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_keeps_none(tmp_path):
