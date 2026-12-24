@@ -710,7 +710,8 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
         capped, counted = _capped(name, remat=remat)
         plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
         tree, *rest = plain(0)
-        program = jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr
+        # Traced as check 1's run below traces it, so that run reads this trace again.
+        program = jax.jit(counted).trace(tree, *rest, jnp.int32(2)).jaxpr.jaxpr
         coda = _typed({layer: leaves for layer, leaves in tree["params"].items()
                        if capped.loop.exits == (0,) and capped.num_layers - 1 in (group_layers(layer) or ())})
         filled = _filled(program, tree["params"])
@@ -1342,7 +1343,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     assert not stacked, stacked[:3]
     evaluated = scanning(training) if reads else training
     if reads:
-        program = jax.make_jaxpr(evaluated)(*draw(0)).jaxpr
+        # Traced as check 1's run below traces it, so that run reads this trace again.
+        program = jax.jit(evaluated).trace(*draw(0)).jaxpr.jaxpr
         lengths = {equation.params["length"] for equation in equations(program)
                    if equation.primitive is jax.lax.scan_p}
         # A pass's sub-blocks scanned: four layers' one and their three past the first, or two of three.
@@ -1428,7 +1430,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     reads by time shifting the anchor), its block a 3:1 hybrid's period, its attention reading its own keys
     or its prelude's (`kv_shared_layers`, row 19370: a publishing decoder traced every sub-block apart), runs
     each pass's sub-blocks as one scan of the period (`looping._spans`): one more sub-block grows its program
-    by less than a tenth of the two sub-blocks' program, where traced apart it grew it by three quarters (row
+    by less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program (row
     16551). Reading its prelude's, its logits and gradients are its
     passes' traced apart (its own keys' are held in tests/test_contracts_loops.py's spans)."""
     from test_residual_reads import moved_reads
@@ -1444,8 +1446,9 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     for shared in (False, True):
         two, three = (_step_size(model(blocks, shared=shared)) for blocks in (2, 3))
-        # A sub-block traced apart grows the step by three quarters of its two sub-blocks' program.
-        assert three - two < two / 10, (shared, two, three)
+        # A sub-block traced apart grows the step by three quarters of its two sub-blocks' program: a tenth of
+        # that is the bound.
+        assert three - two < 3 * two / 40, (shared, two, three)
     looped = model(2, shared=True)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
