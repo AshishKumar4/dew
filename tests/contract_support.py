@@ -498,7 +498,7 @@ def _training_mesh():
     tier part (`store_wire.COMPILED`): its prepare's devices are its host's CPUs and its store compiles for
     one compile-only GPU, so no mesh of its run's devices is one its prepare holds, and a launch's specs
     over a mesh are each order's own on the CPU lane's devices, where every case runs too (a
-    dry prepare of the NVFP4 product's cell: "Received incompatible devices for jitted computation")."""
+    prepare of the NVFP4 product's cell: "Received incompatible devices for jitted computation")."""
     from store_wire import COMPILED
 
     from dew.training import MeshSpec

@@ -4,7 +4,6 @@ code shares are read through it, so one replaced there is replaced for every cal
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import subprocess
