@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers: every layer
+  leaves the device before the first stack is placed, where each run's left gaps no stack fitted. The host holds
+  the stacked layers meanwhile.
 - Generation and serving hold each run of like layers in a step's program once, where every step held every
   layer apart, so the program a server compiles grows with the pattern that repeats and not with the depth.
   This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep

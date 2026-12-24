@@ -30,6 +30,7 @@ from dew.inference.tasks import resident
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_names import stacked_by_stage
 from dew.nn.kernels import generation
 
 
@@ -69,8 +70,8 @@ def step_products(model: CausalTransformer, held) -> int:
 def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
     """A decode over a store held on the host, its run naming no layer scan, holds each run of like layers
     once: a stack twice as deep steps through as many products, and draws the tokens its layers draw
-    unrolled. A store borrowed on the devices steps through its layers one by one over the very arrays its
-    caller holds, no second copy of them."""
+    unrolled. A store borrowed on the devices stacks none: it steps through its layers one by one, each leaf
+    its caller holds read where it lies but the projections a call packs."""
     shallow, deep = (functools.partial(stack, periods=periods) for periods in (2, 4))
     host = host_task(shallow), host_task(deep)
     products = [step_products(task.model, resident(task.model, task.variables)) for task in host]
@@ -83,25 +84,36 @@ def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
     given = hybrid_task(deep)
     borrowed = resident(given.model, given.variables)
     assert step_products(given.model, borrowed) > products[1]
-    held = {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(given.variables)}
-    assert {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(borrowed)} <= held
+    lent = dict(jax.tree_util.tree_leaves_with_path(given.variables))
+    read = [(leaf, lent[path]) for path, leaf in jax.tree_util.tree_leaves_with_path(borrowed)
+            if path in lent]
+    assert not stacked_by_stage(borrowed["params"]) and read
+    assert all(leaf.unsafe_buffer_pointer() == own.unsafe_buffer_pointer() for leaf, own in read)
 
 
-def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
+def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over(monkeypatch):
     """A store a task owns on the devices (a load's, `projections.staged_owned`) has each run its scan reads
-    stacked by stage through the host, each layer's arrays given up as its run's bank is placed, so the
-    devices hold one copy of the weights; no decode step stacks a run of its weights or states again (row
+    stacked by stage through the host, every layer's arrays given up before the first bank is placed, so the
+    devices hold one copy of the weights and no bank waits for a gap between layers; no decode step stacks a
+    run of its weights or states again (row
     14219, where every step stacked a load's runs into their banks), and it draws what the same weights
     held on the host draw (`tasks.resident`'s stacking)."""
-    from dew.nn.backbones.layer_names import stacked_by_stage
     from dew.nn.projections import packed_owned, staged_owned
 
     bound = hybrid_task(periodic_hybrid_model)
     given = jax.tree.map(jnp.array, bound.variables)
     layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(given)
               if "layers_" in jax.tree_util.keystr(path)]
-    owned = staged_owned(bound.model, packed_owned(bound.model, given))
-    assert stacked_by_stage(owned["params"]) and all(leaf.is_deleted() for leaf in layers)
+    packed, freed, put = packed_owned(bound.model, given), [], jax.device_put
+
+    def recorded(*args, **kwargs):
+        freed.append(all(leaf.is_deleted() for leaf in layers))
+        return put(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax, "device_put", recorded)
+        owned = staged_owned(bound.model, packed)
+    assert stacked_by_stage(owned["params"]) and freed and all(freed)
     assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=owned)), stacked
     loaded, host = bound.bind(owned), host_task(periodic_hybrid_model)
     for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
