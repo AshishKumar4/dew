@@ -820,7 +820,6 @@ def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
     np.testing.assert_array_equal(np.asarray(got), want)
 
 
-
 @COMPILES_ON_CPU
 @NATIVE_RIME
 def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rimes_gemm():
