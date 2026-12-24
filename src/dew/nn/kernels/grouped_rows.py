@@ -45,9 +45,11 @@ class Gather:
             return lax.div(self.table, jnp.asarray(self.slots, self.table.dtype))
         return self.table // self.slots
 
+
 def gather_rows(gather) -> jax.Array:
     """A gather's rows as an array (`Gather.rows`): a plain table as it is."""
     return gather.rows if isinstance(gather, Gather) else gather
+
 
 def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Array:
     """`x`'s rows along `axis` at `permutation`'s order, placed as `x` is where an Explicit axis splits it
@@ -132,6 +134,7 @@ def routed_rows(group_sizes: jax.Array, rows: int) -> jax.Array:
     """Whether each of `rows` rows belongs to a group (`[rows]` bool): a grouped call's routed rows, the rest
     its padding, which its pullbacks give zero cotangent."""
     return jnp.arange(rows) < jnp.sum(group_sizes)
+
 
 def as_groups(matrix: jax.Array) -> jax.Array:
     """`matrix` as a launch reads its matrices, `[groups, depth, width]` (each transposed where its call
