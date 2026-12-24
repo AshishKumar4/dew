@@ -574,7 +574,7 @@ FLASH_BACKWARD = (
 FLASH = Kernel[AttentionCase]('flash', (*FLASH_SUPPORTS, *FLASH_BACKWARD), reverse_only=True)
 CUDNN_NEEDS = (_FAST, *CUDNN_SUPPORTS)
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
-XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
+XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True, portable=True)
 INFERENCE = Kernel[AttentionCase]('inference', (_FAST, *TEMPLATE_SUPPORTS, _Need(
     'spans_only', lambda case: not case.spans_only,
     "the call's visibility is spans alone, which a differentiated call's xla attention would build "
@@ -728,7 +728,7 @@ ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     CUDNN,
     Kernel[AttentionCase]('tpu', TPU_SUPPORTS, reverse_only=True),
     XLA,
-    Kernel[AttentionCase]('reference', (), generic=True),
+    Kernel[AttentionCase]('reference', (), generic=True, portable=True),
     Kernel[AttentionCase]('template', TEMPLATE_SUPPORTS),
     INFERENCE,
     FLASH_INFERENCE,
@@ -759,7 +759,7 @@ DECODE = Op[AttentionCase](Choice.DECODE, (
     Kernel[AttentionCase]('template', (*TEMPLATE_SUPPORTS, decode_attention.PRODUCTS)),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, decode_attention.PRODUCTS), reverse_only=True),
     XLA,
-    Kernel[AttentionCase]('reference', (), generic=True),
+    Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered, DECODE_DECLARED)
 
 

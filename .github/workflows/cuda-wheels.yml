@@ -2,7 +2,7 @@
 # Grace), on the CUDA toolkit's own glibc-2.28 image; no GPU is needed to build. The wheels are the calling run's
 # artifacts, named dew-<tag>-cuda<CUDA version>-<machine>. On a release tag <tag>-v<version>, the build checks that
 # the tag is the version kernels/<package>/pyproject.toml carries; every build checks its wheel as PyPI will. Called
-# by each package's workflow (flash-attn.yml, cutlass.yml), whose own publish jobs upload the wheels: PyPI's
+# by the package's workflow (flash-attn.yml), whose own publish jobs upload the wheels: PyPI's
 # trusted publishing names the calling workflow's file and environment, and the publish jobs run no code from the
 # repository.
 

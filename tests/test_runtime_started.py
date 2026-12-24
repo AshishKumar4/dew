@@ -1,6 +1,5 @@
 """Before admission, a probe must exercise only the native library it was asked to initialize."""
 
-import functools
 import itertools
 import json
 import subprocess
@@ -114,9 +113,7 @@ def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused
 def test_a_programs_library_calls_are_read_with_the_types_they_read():
     """Read the actual library targets and operand types, including variant spellings."""
     from dew.nn.kernels import generation
-    from dew.nn.kernels.options import program
     from dew.runtime_calls import _library_program, program_calls
-    from dew.telemetry.instrumentation import hlo_instructions
 
     module = """HloModule calls
 
@@ -142,15 +139,9 @@ ENTRY main {
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103"), ("data",))
     square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16,
                                  sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
-    product = functools.partial(jax.numpy.matmul, preferred_element_type=None)
-    options = {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": True}
-    with generation.assumed("sm103"), jax.set_mesh(mesh), generation.chosen(grouped_matmul="mosaic"):
-        user = program(product, step=options)
-        before = user.compiled(square, square)
+    with generation.assumed("sm103"), jax.set_mesh(mesh):
         probe = _library_program("__cublas$lt$matmul", "bf16", (square, square))
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
-        for active in (before, user.compiled(square, square)):
-            assert any(op.target.startswith("mosaic_gpu") for op in hlo_instructions(active).values())
 
 
 _ORDINALS = itertools.count(1 << 20)

@@ -104,6 +104,7 @@ from .expert_routes import (
     gathered,
     slot_tokens,
 )
+from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
 from .kept_slices import BankProjection, BankReads, Kept, beside_kept
@@ -144,8 +145,8 @@ from .sharding import (
 SCORE_FUNCTIONS = ('softmax', 'sigmoid', 'sqrtsoftplus')
 
 # 'pallas' is the kernels, each launch running the first implementation that takes it
-# (`grouped_matmul.GROUPED`) or the one `generation.chosen(grouped_matmul=...)` names ('mosaic',
-# 'cutlass'); 'auto' is the kernels where they run the call, else XLA
+# (`grouped_matmul.GROUPED`) or the one `generation.chosen(grouped_matmul=...)` names ('rime');
+# 'auto' is the kernels where they run the call, else XLA
 # (`expert_projection`, through the GEMM template).
 GROUPED_MATMULS = ('auto', 'xla', 'pallas')
 EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
@@ -869,7 +870,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
                       tensor_scale: jax.Array | None = None, recipe: bool = True,
-                      weight_axes: LogicalAxes | None = None) -> jax.Array:
+                      weight_axes: LogicalAxes | None = None, partial: tuple[str, ...] = ()) -> jax.Array:
     """The grouped matmul of `x`'s expert-sorted rows, `[rows, in]`, through
     each expert's matrix in `kernel`, `[experts, in, out]`, `group_sizes`
     counting each expert's leading rows, under one precision contract for both
@@ -891,6 +892,9 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     permutation). `tensor_scale`, the rows' NVFP4 tensor scale under a delayed-scaling recipe that takes the
     experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721); none
     where not `recipe` (an adapter's factors', `expert_low_rank`, which train in the compute dtype).
+    `weight_axes`, the kernel's logical axes: where a mesh axis the partitioner holds splits its matrices,
+    each device projects through its own share of them (`expert_shares.on_shares`); within such a map
+    `partial` names the axes its share of their depth is cut along, over which its sums are added.
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -900,6 +904,13 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     stack, layer = (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
     packed = isinstance(stack, _PACKED_EXPERTS)
     compute = _projection_dtype(x, stack, *(() if bias is None else (bias,)), dtype=dtype)
+    if weight_axes is not None and (shares := bank_shares(kernel, weight_axes)) is not None:
+        def projected(x, kernels, sizes, landed, bias):
+            (share,) = kernels
+            return expert_projection(x, share, sizes, compute, implementation, precision, bias=bias,
+                                     scatter=landed, recipe=recipe, partial=shares.depth)
+
+        return on_shares(projected, (shares,), _plain_rows(x, compute), (kernel,), group_sizes, scatter, bias)
     with projection_role("experts"):
         if recipe and recipe_role() is not None and isinstance(stack, jax.Array):
             recipe_rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
@@ -915,23 +926,31 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     if isinstance(stack, formats.MxFp8Bank):
         from dew.nn.kernels import mxfp8_grouped
 
+        # A share of the depth is a partial sum, in fp32 and added over the devices before its one rounding,
+        # the bias in it once (`summed_shares`, `own_bias`).
         apart = _sums_after(scatter, packed)
-        b_in = None if bias is None else jnp.asarray(rounded_operand(bias, compute), compute)
+        held = own_bias(bias, partial)
+        b_in = None if held is None else jnp.asarray(rounded_operand(held, compute), compute)
         with _named(implementation):
             mx_val, ran = mxfp8_grouped.project_or_decode(
                 tokens, stack, group_sizes, compute=compute, precision=precision, layer=layer, gather=rows,
                 scatter=None if (apart or isinstance(scatter, Combined)) else scatter, bias=b_in,
-                weight_axes=weight_axes)
+                out_dtype=at_least_fp32(compute) if partial else None, weight_axes=weight_axes)
         if ran:
+            mx_val = summed_shares(mx_val, partial, compute)
             return _combined_with(mx_val, scatter) if isinstance(scatter, Combined) and apart else mx_val
         stack, layer, packed = mx_val, None, False
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
-        # layer or biased (`combined.Combined`'s), whose rows are summed after (`_combined_with`).
-        apart = _sums_after(scatter, packed or layer is not None or bias is not None)
-        out = gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute,
+        # layer or biased (`combined.Combined`'s), or a partial sum, whose rows are summed after
+        # (`_combined_with`).
+        apart = _sums_after(scatter, packed or layer is not None or bias is not None or bool(partial))
+        out = gemm.gemm(tokens, stack, group_sizes, compute=compute,
+                        out_dtype=at_least_fp32(compute) if partial else compute,
                         precision=precision, layer=layer, gather=rows,
-                        scatter=None if apart else scatter, **prologue, **_biased(bias, compute))
+                        scatter=None if apart else scatter, **prologue,
+                        **_biased(own_bias(bias, partial), compute))
+        out = summed_shares(out, partial, compute)
         return _combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out
 
 
@@ -955,15 +974,12 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
                        second: _ExpertKernel | Layered, group_sizes: jax.Array, dtype: Dtype | None,
                        implementation: str, precision: PrecisionLike) -> tuple[jax.Array, jax.Array]:
     """`expert_projection` of the same rows through two expert matrices of one shape (a gate's and an up
-    projection's), as one paired product (`gemm.gemm`'s `paired`): a launch that takes the pair reads
-    the rows once for both, and the call hands the two products on apart where its launch takes none
-    (`grouped_matmul._mosaic_takes`), each under `expert_projection`'s law. On an H100 the pair took 0.79
-    to 1.0 of the two products' time at the routings of DeepSeek-V3, Qwen3-30B-A3B and GPT-OSS-20B, its
-    outputs theirs bit for bit (FS-3699-PAIRED2-h100, ledger 3699). Both products take one compute dtype,
-    the rows' and both matrices' however a matrix is held; two stacks read at one layer index (`Layered`,
-    the same index: `ExpertMLP`'s kernels, `_one_layer`) pair at it, read in place, and stacks read at two
-    indices each at its own. `Gathered` rows are read and scaled where they lie, as `expert_projection`
-    reads them."""
+    projection's), as one paired product (`gemm.gemm`'s `paired`): a launch that takes the pair reads the rows
+    once for both, and the call hands the two products on apart where its launch takes none
+    (`grouped_matmul.APART`), each under `expert_projection`'s law. Both products take one compute dtype, the
+    rows' and both matrices' however a matrix is held; two stacks read at one layer index (`Layered`, the same
+    index: `ExpertMLP`'s kernels, `_one_layer`) pair at it, read in place, and stacks read at two indices each
+    at its own. `Gathered` rows are read and scaled where they lie, as `expert_projection` reads them."""
     compute, paired = _paired(x, first, second, dtype)
     first_rows, second_rows = (_apart(x, (first, second), group_sizes, compute, implementation, precision)
                                if paired is None else
@@ -973,7 +989,7 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
 
 def _mxfp8_gated(x, gate_stack: formats.MxFp8Bank, up_stack: formats.MxFp8Bank, down,
                  gate_layer, group_sizes, compute, implementation, precision, activation: str,
-                 limit, scatter) -> jax.Array:
+                 limit, scatter, partial: tuple[str, ...] = ()) -> jax.Array:
     from dew.nn.kernels import mxfp8_grouped
 
     tokens, rows = _streamed(_plain_rows(x, compute), compute, hooked=False)[:2]
@@ -984,7 +1000,7 @@ def _mxfp8_gated(x, gate_stack: formats.MxFp8Bank, up_stack: formats.MxFp8Bank, 
             weight_axes=EXPERT_AXES['gate_proj'])
     return _computed(expert_projection(
         hid, down, group_sizes, compute, implementation, precision, scatter=scatter,
-        weight_axes=EXPERT_AXES['down_proj']), compute)
+        weight_axes=EXPERT_AXES['down_proj'], partial=partial), compute)
 
 
 def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
@@ -994,13 +1010,28 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                   scatter: jax.Array | Combined | None = None,
                   scales: tuple[jax.Array | None, ...] | None = None,
                   noted: Callable[[jax.Array], None] | None = None,
-                  adapted: Callable[..., jax.Array] | None = None) -> jax.Array:
+                  adapted: Callable[..., jax.Array] | None = None,
+                  partial: tuple[str, ...] = ()) -> jax.Array:
     """A gated expert MLP's output (gate, up, down projections of `x`'s expert-sorted rows with `activation`,
     clamped by `limit`), fusing gate+up+activation when `gated_mlp.fuses_grouped` chooses fused (via the GEMM
     template's `gated_hook` or prepacked `MxFp8Bank` `mxfp8_grouped_gated`), else running apart (`_apart` +
     `gated_product` + `expert_projection`) or through a recipe chain (`_recipe_chain`). Outputs keep
-    `compute` dtype; `scatter`, `scales`, `noted`, and `adapted` match `expert_projection`."""
+    `compute` dtype; `scatter`, `scales`, `noted`, and `adapted` match `expert_projection`. Where a mesh axis
+    the partitioner holds splits the hidden features, each device runs the whole MLP over its own share of
+    them in one map (`expert_shares.gated_shares`), `partial` there the axes the down projection's sums are
+    added over; an MLP whose rows a call reads between its products maps each product on its own."""
     compute, paired = _paired(x, gate, up, dtype)
+    if (scales is None and noted is None and adapted is None
+            and (shares := gated_shares(gate, up, down)) is not None):
+        def own(x, kernels, sizes, landed, bias):
+            del bias
+            gates, ups, downs = _one_layer(kernels)
+            return gated_experts(x, gates, ups, downs, sizes, compute, implementation, precision,
+                                 activation, limit, landed, partial=shares[-1].depth)
+
+        return on_shares(own, shares, _plain_rows(x, compute), (gate, up, down), group_sizes, scatter)
+    if paired is not None and bank_shares(gate, EXPERT_AXES['gate_proj']) is not None:
+        paired = None
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = (None if isinstance(activation, Situ) or separate_activation(activation)
             else gated_hook(activation, limit))
@@ -1036,7 +1067,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     if (mxfp8_pair and fused and isinstance(activation, str)
             and isinstance(gate_stack, formats.MxFp8Bank) and isinstance(up_stack, formats.MxFp8Bank)):
         return _mxfp8_gated(x, gate_stack, up_stack, down, gate_layer, group_sizes, compute, implementation,
-                            precision, activation, limit, scatter)
+                            precision, activation, limit, scatter, partial)
     # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
     # `hook` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
@@ -1060,7 +1091,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
         def down_rows(landed: jax.Array | Combined | None) -> jax.Array:
             return _computed(expert_projection(
                 hidden, down, group_sizes, compute, implementation, precision, scatter=landed,
-                tensor_scale=down_scale, weight_axes=EXPERT_AXES['down_proj']), compute)
+                tensor_scale=down_scale, weight_axes=EXPERT_AXES['down_proj'], partial=partial), compute)
 
         return down_rows(scatter) if adapted is None else adapted_rows(adapted, 2, hidden, down_rows, scatter)
     gate_rows, up_rows, hidden = _paired_call(
@@ -1071,12 +1102,14 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
         # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
-        apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, _PACKED_EXPERTS))
+        apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, _PACKED_EXPERTS)
+                            or bool(partial))
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute,
-                        out_dtype=compute, precision=precision, layer=down_layer,
-                        scatter=None if apart else scatter,
+                        out_dtype=at_least_fp32(compute) if partial else compute, precision=precision,
+                        layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
                         applied_name=kept_gated_product(explicit=permutation is not None))
+        out = summed_shares(out, partial, compute)
     return _computed(_combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out,
                      compute)
 
@@ -1473,10 +1506,7 @@ def expert_dispatch[Parameters](
             # A pipeline's stages trace the dispatch inside their own manual
             # axes, which a jvp rule traced outside them cannot hold.
             return run(x, routing, parameters, input_weights, initial)
-        reader = (gathered_project if combined and dispatch != 'exchange' and not initializing
-                  and isinstance(gathered_project, ExpertProjection) else None)
-        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value,
-                                    reader=reader, dropped=capacity is not None)
+        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value, OFFLOADED.value)
         return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
@@ -1525,32 +1555,11 @@ def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, paramete
     return out, tuple(jnp.zeros(each.shape, each.dtype) for each in observed)
 
 
-def _grouped_chosen(run, operands) -> bool:
-    """A grouped binding with a matching launch pin or admitted measured pick.
-    Probe the dispatch abstractly only while the caller supplies either."""
-    from dew.nn.kernels import grouped_matmul, tuning
-
-    if not _cache.KERNEL_PINS.value and not tuning.reads_picks():
-        return False
-    with gemm.unbuilt(), grouped_matmul.weighed() as calls, generation.routes(alone=True):
-        jax.eval_shape(run, *operands)
-    return any(op.chosen(ba) is not None for call, _ in calls
-               for op, ba in call.bound.values() if isinstance(op, grouped_matmul.MosaicGmm))
-
-
 def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
-             offloaded: tuple[str, ...], *operands, reader, dropped: bool):
+             offloaded: tuple[str, ...], *operands):
     """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
     can linearize the stored primal after the layer that requested its expert activations has returned."""
     with recomputing(recomputed, retained=retained, offloaded=offloaded):
-        if reader is not None and _cache.EXPERT_WIRE.value:
-            # Weigh the whole banks before the grouped dispatch gathers
-            # any tensor partition the active routes can use in place.
-            x, routing, parameters, weights, initial = operands
-            ids = routing[0] if isinstance(routing, tuple) else routing
-            plan = reader.decode(x, ids, parameters, weights, initial, dropped=dropped)
-            if plan is not None and not _grouped_chosen(run, operands):
-                return plan(), ()
         return run(*operands)
 
 
@@ -2049,29 +2058,6 @@ class ExpertProjection(BankProjection):
 
     activation: GatedActivation
     swiglu_limit: float | None
-
-    def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
-        """Plan active local routes before forming a sort or any group tables."""
-        from dew.nn.kernels.templates.gemm import routed_vectors
-
-        if (self.implementation != 'auto' or any(self.delayed) or self.updates
-                or isinstance(self.activation, Situ)
-                or separate_activation(self.activation)
-                or self.activation not in ('swiglu', 'geglu', 'relu2')):
-            return None
-        kernels = _one_layer(parameters[:len(self.delayed)])
-        stacked = isinstance(kernels[0], Layered)
-        if any(isinstance(w, Layered) != stacked for w in kernels):
-            return None
-        layer = kernels[0].layer if stacked else None
-        banks = tuple(w.stack if stacked else w for w in kernels)
-        if any(isinstance(w, _PACKED_EXPERTS) or recipe_takes_experts(w) for w in banks):
-            return None
-        kept = None if self.kept is None else (
-            self.kept, self.kept.banks(kernels, parameters[len(self.delayed):], self.kept.count))
-        return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
-                                   limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
-                                   dtype=jnp.dtype(self.dtype), kept=kept)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  expert_ids: jax.Array, parameters: tuple) -> Projected:

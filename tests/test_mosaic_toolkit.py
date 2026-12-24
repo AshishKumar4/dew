@@ -940,33 +940,6 @@ def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
     assert columns((plgpu.RefUnion(narrow, wide), apart)) == columns(wide) + columns(apart) == 160
 
 
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("chip", ["sm100", "sm103"])
-def test_a_single_resident_tensor_memory_pair_holds_each_role_without_a_register_drop(chip):
-    """A CTA's two warpgroups fit at full allocation. Read the actual compiled input gradient."""
-    from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.templates.gemm import tiling
-
-    def rows(*shape):
-        return jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-
-    op = grouped_matmul.MosaicGmm()
-    tile = tiling.Tiles(128, 128, 64, 6, 16, warpgroups=1, cluster=2, family="tcgen05.pair")
-    with generation.assumed(chip):
-        ba = op.bind(rows(12288, 12288), rows(1, 4096, 12288), jax.ShapeDtypeStruct((1,), jnp.int32),
-                     out_dtype="float32", trans_rhs=True, dense=True, interpret=False)
-        traces = []
-        lowered = lowered_for(*op.lowering(ba, tile), chip, kept=traces)
-        binary, = assembled.binaries(lowered.compile(), decoded=True)
-        assert binary.uses_tmem and binary.spills == 0 and binary.registers <= op.registers(ba, tile)
-        assert binary.decreased is binary.raised is None
-        # One fp32 chunk per consumer thread. The load's layout hint introduces no second copy.
-        counted = emission.launched_kernels(traces[0].jaxpr.jaxpr)
-        assert counted
-        (_, launch), = counted
-        assert max(launch.live) == 64
-
-
 def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores * 2, side=None):
     """FlashAttention 4's relay on tcgen05: `S = q k` into tensor memory, read out by a role in tensor
     memory's layout (`Tcgen05Issuer.read`), `weighed(S, side)` (`side` a column vector,
@@ -1058,7 +1031,6 @@ def _check_relay(products, operands):
 @INTERPRETS
 def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_them_there():
     _check_relay(_relayed_products, _relayed_operands())
-
 
 
 def _keys_first_products(k, q_t, statistic, do, *, interpret):

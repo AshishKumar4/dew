@@ -25,7 +25,8 @@ B200's quantize of 12288 rows of 2560 and of 9216, either orientation, ran faste
 shape, its 64 x 128 tile 1.3 to 1.7 times as long, four warps within 8% of eight either way."""
 
 QUANTIZE: Op[QuantizeCase] = Op(
-    Choice.NVFP4_QUANTIZE, (Kernel('pallas', supports(NVFP4.depth)), Kernel('xla', (), generic=True)),
+    Choice.NVFP4_QUANTIZE,
+    (Kernel('pallas', supports(NVFP4.depth)), Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'pallas' if takes_launch(generation.device_generation()) else 'xla')
 """The NVFP4 quantization's selector: the launch where the products it feeds run block-scaled
 (`mx_quantize.takes_launch`), as MXFP8's, or a call names it, else XLA's passes

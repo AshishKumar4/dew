@@ -14,7 +14,7 @@ from low_precision_support import routed
 from dew import quantization
 from dew.nn import programs
 from dew.nn.dense import Dense
-from dew.nn.kernels import formats, gemm, generation, grouped_matmul, grouped_quantized, tuning
+from dew.nn.kernels import formats, gemm, generation
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import packed
 from dew.nn.kernels.templates.gemm.packed import WINDOW
@@ -140,8 +140,9 @@ def _flipped(form: bytes) -> bytes:
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
-    """`gemm.window_product`, the template's route decoding each stage in place, XLA's the whole matrix;
-    identity rows, each entry one weight; each group's rows even or odd depths, reading both steps."""
+    """`gemm.window_product`, Rime's route reading the words where they lie (`window_bits` its program),
+    XLA's the whole matrix decoded; identity rows, each entry one weight; each group's rows even or odd
+    depths, reading both steps."""
     weights = _two_steps()
     depth = weights.shape[0]
     rows = np.eye(depth, dtype=jnp.bfloat16)
@@ -160,7 +161,7 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
     else:
         window = Bf16Window.of(weights)
         want = jax.lax.dot(jnp.asarray(rows), jnp.asarray(weights), preferred_element_type=jnp.float32)
-    for kernel in ("mosaic", "xla"):
+    for kernel in ("rime", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
               generation.routes() as seen):
             got = jax.jit(lambda rows: gemm.window_product(
@@ -175,26 +176,24 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
-def test_a_window_product_runs_its_launch_unnamed_where_no_receipt_measured_it_behind():
-    """`gemm.window_product`'s selector (`window.WINDOW`) at 128 output columns: the template's launch on an
-    H100, where no receipt measured it, and XLA's decoded dot on an A100, whose receipt measured the launch
-    behind (row 13647)."""
+def test_a_window_product_takes_rimes_read_unnamed_on_a_gpu_rime_plans():
+    """`gemm.window_product`'s selector (`window.WINDOW`) unnamed: Rime's GEMM reading the window where it
+    lies on an H100 and an A100, its planner taking both, every width (no tile's columns a launch needs
+    whole)."""
     weights = _two_steps()
-    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
+    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1)[:, :96])
     rows = jax.ShapeDtypeStruct((64, weights.shape[0]), jnp.bfloat16)
-    for gpu, kernel in (("sm90", "mosaic"), ("sm80", "xla")):
+    for gpu in ("sm90", "sm80"):
         with generation.assumed(gpu), generation.routes() as seen:
             jax.eval_shape(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32), rows)
         taken = [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL]
-        assert taken == [kernel], (gpu, seen)
+        assert taken == ["rime"], (gpu, seen)
 
 
-@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+@pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
-    """`Bf16Window.columns`, each column's groups, bases and escapes its own; row 15047: a width of no
-    whole tile is no launch's, `window.takes_width`; `dew.nn.dense.column_product` keeps the whole call."""
-    from dew.nn.kernels.templates.gemm.window import takes_width
-
+    """`Bf16Window.columns`, each column's groups, bases and escapes its own (row 15047): the product of a
+    window's columns is those columns of its whole product, on Rime's read and XLA's decoded dot alike."""
     spans = ((0, 64), (128, 192))
     weights = np.asarray(np.random.default_rng(15047).normal(0.0, 4.0, (256, 192)), jnp.bfloat16)
     window = Bf16Window.of(weights)
@@ -206,7 +205,7 @@ def test_a_windows_columns_multiply_as_its_products_columns(kernel):
                                  rows, gpu="sm90", choice="grouped_matmul", kernel=kernel)[0])
 
     kept = window.columns(spans)
-    assert kept.shape == (256, 128) and takes_width(128) and not takes_width(96)
+    assert kept.shape == (256, 128)
     whole = product(window)
     sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
@@ -328,7 +327,7 @@ def test_a_window_products_rows_cotangent_keeps_a_cancellation():
     window = Bf16Window.of(weights)
     rows = jnp.ones((2, 256), jnp.bfloat16)
     cotangent = jnp.zeros((2, 64), jnp.float32).at[:, 0].set(1 + 2.0 ** -12).at[:, 1].set(1.0)
-    for kernel in ("mosaic", "xla", None):
+    for kernel in ("xla", None):
         chosen = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
         with jax.default_matmul_precision("highest"), generation.assumed("sm90"), chosen:
             [got] = jax.vjp(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32,
@@ -513,34 +512,18 @@ def test_gemm_over_a_window_its_packed_product_does_not_take_multiplies_its_deco
                                   rows.astype(np.float64) @ weights.astype(np.float64).T)
 
 
-def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows_launch():
+def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_rimes_read():
     """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`templates.product.declared`).
-    row 13686: a call routed to the decoded matrix's product took no window launch."""
+    row 13686: a call routed to the decoded matrix's product took no read of the window."""
     # Finite dyadics, sixteenths of small integers, their zeros positive: the identity's sums are each one
     # weight exactly (a signed zero's survival is the codec's own test).
     weights = (np.random.default_rng(13686).integers(-64, 64, (256, 64)) / 16.0).astype(jnp.bfloat16)
     window = Bf16Window.of(weights).checked()
     rows = jnp.asarray(np.eye(256, dtype=jnp.bfloat16))
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          jax.default_matmul_precision("highest"), tuning.seen() as seen):
+    with (generation.assumed("sm90"), jax.default_matmul_precision("highest"), generation.routes() as seen):
         got = gemm.gemm(rows, window, None, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-    assert any(isinstance(observed.op, grouped_quantized.MosaicWordPackedGmm) for observed in seen), seen
+    assert [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL] == ["rime"]
     np.testing.assert_array_equal(np.asarray(got).view(np.uint16), weights.view(np.uint16))
-
-
-def test_gemm_over_a_window_sums_exactly_where_its_call_asks():
-    """`gemm.gemm` takes the ordinary product's launch, its partial sums promoted
-    (`templates.product.declared`); the window's own launch promotes none (row 13686)."""
-    kernel = jnp.asarray(_drawn((256, 64)), jnp.bfloat16)
-    window = Bf16Window.of(jnp.where(jnp.isfinite(kernel), kernel, 0).astype(jnp.bfloat16)).checked()
-    rows = jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          jax.default_matmul_precision("highest"), tuning.seen() as seen):
-        jax.eval_shape(lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, interpret_on_cpu=True),
-                       rows)
-    assert [observed.arguments.arguments["exact_sums"] for observed in seen
-            if isinstance(observed.op, grouped_matmul.MosaicGmm) and observed.arguments.arguments["interpret"]
-            ] == [True]
 
 
 def _dot_arithmetics(lowered: jax.stages.Lowered) -> list:

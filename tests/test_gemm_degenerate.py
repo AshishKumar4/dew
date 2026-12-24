@@ -566,7 +566,7 @@ def test_a_reference_reads_a_transposed_matrix_stack_where_it_lies():
     def twin(matrix: str):
         # The cell's training step on the reference route, its matrix stored `matrix` (a k-major one's
         # gradient formed in its stored order, row 19471).
-        case = dict(zip(AXES["gemm"], ("v5e", "mosaic", "grouped", matrix, "row-scale", "bfloat16"),
+        case = dict(zip(AXES["gemm"], ("v5e", "rime", "grouped", matrix, "row-scale", "bfloat16"),
                         strict=True))
         with generation.assumed("v5e"), jax.sharding.use_abstract_mesh(_mesh("v5e")):
             return jax.jit(with_gradients(_call(case, REFERENCE))).trace(*_spec(case)).lower(
