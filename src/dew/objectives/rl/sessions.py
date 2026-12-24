@@ -89,7 +89,7 @@ FORK_PARENTS_KEY = "fork_parents"
 not its rows share one, so every share of a rollout packs one schema, its documents the pool's agreed most
 (`agreed_records`)."""
 VERSIONS_KEY = "versions"
-"""On a sampled id, the policy version its call was submitted under; -1 elsewhere."""
+"""On a sampled id, the policy version its call reports (`Draw.version`); -1 elsewhere."""
 SESSION_INDEX_KEY = "session_index"
 """Which of `pack`'s sessions each chain token comes from; -1 on padding."""
 CALL_INDEX_KEY = "call_index"

@@ -7,6 +7,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
+  weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
+  its budget's end.
+- A rollout draw still queued when new weights load, behind other requests or for a slot of Dew's own server,
+  reports the version that drew it. It reported the one it was submitted under, so an asynchronous scheduler
+  could replace a fresh rollout as stale.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
   back (`optax.MultiSteps`), a save, an evaluation, a cooldown, a pause or a preemption that falls inside an
   update happens at the step that commits it, and a run with checkpoints whose steps or data end inside an

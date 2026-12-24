@@ -2,7 +2,7 @@
 
 A `RolloutServer` takes one prompt of token ids at a time and resolves a
 future `Draw` with the sampled ids, their likelihoods and the policy version
-the request was submitted under. `load(variables, version)` pushes new
+served as the request left its queue. `load(variables, version)` pushes new
 weights while generation keeps running, so in-flight requests finish on
 whichever weights are resident when each token is drawn, and a draw's version
 is the oldest weights that may have produced any of its tokens.
@@ -24,11 +24,13 @@ likelihood, which only the trainer's rescoring has.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
+import socket
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -61,9 +63,12 @@ from .engine import Engine, settled
 from .serving import Server
 
 if TYPE_CHECKING:
+    import httpcore
     import httpx
 
     from dew.interop.pretrained import Pretrained
+
+    from .serving_rows import Ticket
 
 
 class InfrastructureError(RuntimeError):
@@ -184,8 +189,9 @@ class Draw:
     report it (vLLM, SGLang, a recording gateway). `finish_reason` is one of
     `FINISH_REASONS`, and the draw `terminated` where it is `stop` or
     `tool_calls`. `version` is the policy version being served when the
-    request was submitted, the oldest policy that may have produced any of
-    its ids.
+    request left its queue, for a remote engine or for a slot of Dew's own
+    server, the oldest policy that may have produced any of its ids: the one
+    it was submitted under, or a later one loaded while it waited.
 
     Two engine records are optional. `routed_experts` is the mixture's
     routing for every id the engine forwarded, as
@@ -372,10 +378,11 @@ class RolloutServer(Protocol):
 
     `submit` returns a future without waiting for generation, at a looped
     model's `loop_passes` where given (`Draw.loop_passes`); cancelling it
-    withdraws the draw where the server can (Dew's own, `NativeRolloutServer`,
-    frees its slot and its pages). `load`
+    withdraws the draw where the server can: Dew's own
+    (`NativeRolloutServer`) frees its slot and its pages, and
+    `VLLMGenerateServer` disconnects its request, which vLLM aborts. `load`
     replaces the served weights and sets `version`, and draws submitted
-    after it report that version.
+    after it report that version or a later one.
     """
 
     @property
@@ -439,6 +446,8 @@ class NativeRolloutServer:
         self._loading = threading.Lock()
         self._futures = threading.Lock()
         self._outstanding: set[Future[Draw]] = set()
+        self._reported: dict[Ticket, int] = {}
+        """The version each request still drawing reports: the one served as it took its slot."""
         self._closed = False
         self._started = False
 
@@ -451,7 +460,8 @@ class NativeRolloutServer:
         server._build, server._sampling, server._server, server._engine = build, sampling, None, None
         server._version, server._failure, server._woken = -1, None, threading.Event()
         server._loading, server._futures = threading.Lock(), threading.Lock()
-        server._outstanding, server._closed, server._started = set(), False, False
+        server._outstanding, server._reported = set(), {}
+        server._closed, server._started = False, False
         return server
 
     def _served(self, server: Server, version: int) -> None:
@@ -530,13 +540,16 @@ class NativeRolloutServer:
             with self._loading:
                 ticket = server.submit(np.asarray(ids, np.int32), budget, key=request,
                                        loop_passes=loop_passes)
-                version = self._version
+                with self._futures:
+                    self._reported[ticket] = self._version
         except BaseException:
             self._claimed(future)
             raise
 
         def resolve(done: Future[Generation[np.ndarray]]) -> None:
-            if not self._claimed(future):  # settled by `close`
+            with self._futures:
+                version = self._reported.pop(ticket)
+            if not self._claimed(future):  # settled by `close`, or cancelled
                 return
             try:
                 draw = Draw.generated(ids, done.result(), 0, version, loop_passes).checked(self.sampling)
@@ -589,6 +602,10 @@ class NativeRolloutServer:
             with self._loading:
                 server.reload(thaw(variables), progress)
                 self._version = version
+                # Between two steps: a request no step has seated is drawn from these weights whole.
+                with self._futures:
+                    self._reported.update({ticket: version for ticket in self._reported
+                                           if ticket.admitted is None})
 
         if engine is None:
             # A pooled server reloads on the run's thread, between the steps it takes there (`waited`), at
@@ -814,17 +831,75 @@ def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
         _refused(version, engines, _on_every(engines, step))
 
 
-def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = False) -> httpx.Response:
+class _Request:
+    """One draw's HTTP request, which `abort` ends from any thread while its engine still draws it.
+
+    A blocking client waits in its read until the engine answers, up to a
+    whole budget later, and closing the client from another thread leaves
+    that read waiting. So the request keeps a handle of its own on the
+    connection (`traced`) and shuts the connection down there: the read fails
+    at once, and the engine sees the disconnect and stops drawing. A request
+    aborted before it connects ends as it connects.
+    """
+
+    def __init__(self) -> None:
+        self._holding = threading.Lock()
+        self._connection: socket.socket | None = None
+        self.aborted = False
+
+    def __enter__(self) -> _Request:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._hold(None)
+
+    def traced(self, event: str, reported: Mapping[
+            str, httpcore.NetworkStream | httpcore.Request | Exception | None]) -> None:
+        """httpx's `trace` extension, called at each event of the request: keep the connection one opened."""
+        import httpcore
+
+        del event
+        opened = reported.get("return_value")
+        if isinstance(opened, httpcore.NetworkStream):
+            connection = opened.get_extra_info("socket")
+            self._hold(socket.fromfd(connection.fileno(), connection.family, connection.type))
+
+    def abort(self) -> None:
+        with self._holding:
+            self.aborted = True
+            self._shut()
+
+    def _hold(self, connection: socket.socket | None) -> None:
+        """Hold `connection` in place of the one held, which is let go."""
+        with self._holding:
+            earlier, self._connection = self._connection, connection
+            if self.aborted:
+                self._shut()
+        if earlier is not None:
+            earlier.close()
+
+    def _shut(self) -> None:
+        if self._connection is not None:
+            # An engine that hung up first leaves no connection to shut down.
+            with contextlib.suppress(OSError):
+                self._connection.shutdown(socket.SHUT_RDWR)
+
+
+def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = False,
+          request: _Request | None = None) -> httpx.Response:
     """POST `body`, refusing any answer but 200 and, when the call `reports`, a `success` that is not true.
 
     An engine that cannot be reached, times out, or answers 5xx or 429 raises
-    `InfrastructureError`; any other refusal raises RuntimeError.
+    `InfrastructureError`, as a `request` aborted while it waits does; any
+    other refusal raises RuntimeError.
     """
     import httpx
 
     route = path.split("?")[0]
+    extensions = None if request is None else {"trace": request.traced}
     try:
-        response = httpx.post(root.rstrip("/") + path, json=body, timeout=timeout)
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(root.rstrip("/") + path, json=body, extensions=extensions)
     except httpx.TransportError as error:
         raise InfrastructureError(f"{route} failed: {type(error).__name__}: {error}") from error
     if response.status_code >= 500 or response.status_code == 429:
@@ -901,7 +976,15 @@ _RETURN_IDS: dict[EngineProvider, dict[str, JSON]] = {"vllm": {"return_tokens_as
 
 
 class _RequestServer:
-    """The request pool, version and weight sync the HTTP rollout servers share."""
+    """The request pool, version and weight sync the HTTP rollout servers share.
+
+    A draw's future stays pending until its request ends, so its caller can
+    cancel it at any point: a draw still queued for a request thread is never
+    sent, and one in flight ends (`_Request.abort`), its thread free for the
+    next. A draw reports the version served as it is sent, not as it was
+    queued. None is sent while `load` pushes new weights: the engine would
+    hold it until they serve, then draw it from them under the version before.
+    """
 
     def __init__(self, sampling: Sampling, weights: WeightSync, version: int, workers: int):
         if sampling.temperature == 0:
@@ -916,6 +999,11 @@ class _RequestServer:
         self._weights = weights
         self._version = version
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dew-rollout-request")
+        self._sends = threading.Event()
+        """Set but while `load` pushes new weights."""
+        self._sends.set()
+        self._futures = threading.Lock()
+        self._outstanding: set[Future[Draw]] = set()
 
     @property
     def sampling(self) -> Sampling:
@@ -933,16 +1021,55 @@ class _RequestServer:
                              "(NativeRolloutServer)")
         seed = key_seed(key)
         assert seed is not None
-        return self._pool.submit(self._draw, _prompt(prompt), _budget(max_new_tokens), seed, self._version)
+        ids, budget, request = _prompt(prompt), _budget(max_new_tokens), _Request()
+        future: Future[Draw] = Future()
 
-    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int) -> Draw:
+        def drawn() -> Draw:
+            self._sends.wait()
+            if request.aborted:
+                raise CancelledError
+            with request:
+                return self._draw(ids, budget, seed, self._version, request)
+
+        def ended(sent: Future[Draw]) -> None:
+            if sent.cancelled():
+                # Never sent: its caller cancelled it while it was queued, or the server closed.
+                future.cancel()
+                future.set_running_or_notify_cancel()
+                return
+            failure = sent.exception()
+            settled(future, sent.result() if failure is None else failure)
+
+        def finished(done: Future[Draw]) -> None:
+            with self._futures:
+                self._outstanding.remove(done)
+            if done.cancelled() and not sending.cancel():
+                request.abort()
+
+        sending = self._pool.submit(drawn)
+        with self._futures:
+            self._outstanding.add(future)
+        sending.add_done_callback(ended)
+        future.add_done_callback(finished)
+        return future
+
+    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         raise NotImplementedError
 
     def load(self, variables: Variables, version: int) -> None:
-        self._weights(variables, version)
-        self._version = version
+        self._sends.clear()
+        try:
+            self._weights(variables, version)
+            self._version = version
+        finally:
+            self._sends.set()
 
     def close(self) -> None:
+        """Cancel every draw still outstanding, those in flight with the queued."""
+        with self._futures:
+            outstanding = list(self._outstanding)
+        for future in outstanding:
+            future.cancel()
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
@@ -974,6 +1101,11 @@ class OpenAIRolloutServer(_RequestServer):
     ValueError for the combinations these rules exclude, and for a
     temperature of zero. SGLang honors a seed only under
     `--enable-deterministic-inference`.
+
+    A cancelled SGLang draw ends its stream at the next chunk. vLLM's
+    completions route answers once, through the caller's client, so a
+    cancelled draw there runs to its end; `VLLMGenerateServer` disconnects
+    its own.
 
     With `routing=True`, every draw records vLLM's routed experts for
     routing replay (`dew.nn.protocols.Routes`); the engine must run with
@@ -1017,12 +1149,12 @@ class OpenAIRolloutServer(_RequestServer):
         self._routing = routing
         self._decode = decode
 
-    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int) -> Draw:
+    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         import openai
 
         try:
             if self._completion.provider == "sglang":
-                return self._streamed(prompt, budget, seed, version)
+                return self._streamed(prompt, budget, seed, version, request)
             completion = self._completion(
                 [list(prompt)],
                 budget,
@@ -1053,7 +1185,8 @@ class OpenAIRolloutServer(_RequestServer):
         string from the text it returns; a rollout reads the ids, which run through it."""
         return {"stop": list(self._sampling.stop)} if self._sampling.stop else {}
 
-    def _streamed(self, prompt: tuple[int, ...], budget: int, seed: int, version: int) -> Draw:
+    def _streamed(self, prompt: tuple[int, ...], budget: int, seed: int, version: int,
+                  request: _Request) -> Draw:
         """One SGLang draw, streamed, and cut at the policy's first EOS id.
 
         SGLang ends a request that names stop ids on its model's EOS ids as
@@ -1080,6 +1213,8 @@ class OpenAIRolloutServer(_RequestServer):
         with self._completion.stream([list(prompt)], budget, key=seed, sampling=unstopped, logprobs=0,
                                      extra_body=self._return_ids, **self._strings()) as chunks:
             for chunk in _engine_chunks(chunks, openai.APIError):
+                if request.aborted:
+                    raise CancelledError
                 # A chunk's ids may run ahead of its log-probabilities (SGLang slices the two apart),
                 # so each is read whole and they are matched by position.
                 for entry in chunk.choices:
@@ -1164,6 +1299,10 @@ class VLLMGenerateServer(_RequestServer):
     top-p and min-p alone, so a `Sampling` that sets a repetition, presence
     or frequency penalty, `no_repeat_ngram_size`, `min_new_tokens`,
     `typical_p` or `stop` raises ValueError too.
+
+    Cancelling a draw's future disconnects its request. vLLM then aborts it,
+    so a weight push, which waits for the draws in flight, waits for no draw
+    its caller gave up.
     """
 
     def __init__(self, base_url: str, sampling: Sampling, weights: WeightSync, *, version: int = 0,
@@ -1181,14 +1320,15 @@ class VLLMGenerateServer(_RequestServer):
         self._routing = routing
         self._timeout = timeout
 
-    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int) -> Draw:
+    def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         sampling = self._sampling
         parameters: dict[str, JSON] = {"temperature": sampling.temperature, "top_p": sampling.top_p,
                                        "top_k": sampling.top_k, "min_p": sampling.min_p,
                                        "max_tokens": budget, "seed": seed, "logprobs": 0,
                                        **_engine_stops(sampling, "vllm")}
         response = _post(self._root, "/inference/v1/generate",
-                         {"token_ids": list(prompt), "sampling_params": parameters}, self._timeout)
+                         {"token_ids": list(prompt), "sampling_params": parameters}, self._timeout,
+                         request=request)
         (choice,) = response.json()["choices"]
         tokens = tuple(choice["token_ids"])
         probabilities = tuple(float(entry["logprob"]) for entry in choice["logprobs"]["content"])

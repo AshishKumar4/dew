@@ -430,6 +430,35 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
             NativeRolloutServer(Server.from_task(task(policy), slots=2, capacity=128))
 
 
+def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
+    """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
+    first reports the version it took its slot under, and the second, which waited for it, the one loaded
+    meanwhile, no rollout of either refused by its prompt source."""
+    import time
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.objectives.rl.sessions import Status, Task
+    from dew.objectives.rl.sources import PromptSource
+
+    lone = task(Sampling(temperature=0.0))
+    inner = Server.from_task(lone, slots=1, capacity=128)
+    server = NativeRolloutServer(inner)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
+    try:
+        rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
+                                 key=jax.random.key(0))
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        sessions = [rollout.result() for rollout in rollouts]
+    finally:
+        source.close()
+        server.close()
+    assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
+    assert [call.version for session in sessions for call in session.calls] == [0, 1]
+
+
 # --- the weights a server draws with ------------------------------------------------------------------------
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
