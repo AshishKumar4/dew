@@ -542,12 +542,10 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         if g.ndim == 1 and kernel != 'mosaic_gpu':
             g = jnp.broadcast_to(g, value.shape[:3])
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
-        if kernel == 'fla':
-            out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
-                                  scale=scale, wide=wide_out, firsts=firsts, decay_bound=decay_bound)
-        elif kernel == 'rime':
-            out, final = rime_rule(query, key, own, None if hooks.decay == 'none' else g, beta, state,
-                                   starts=starts, max_segments=max_segments, scale=scale)
+        if kernel in ('fla', 'rime'):
+            out, final = _ported_rule(kernel, query, key, own, g, beta, state, starts, firsts,
+                                      decayed=hooks.decay != 'none', max_segments=max_segments, scale=scale,
+                                      wide=wide_out, decay_bound=decay_bound)
         else:
             if kernel == 'mosaic_gpu':
                 launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
@@ -1882,6 +1880,18 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
                       specs[:len(operands)], (four, memory))(*operands)
 
 
+def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts, *, decayed: bool,
+                 max_segments, scale, wide: bool, decay_bound):
+    """The delta rule on `kernel`, fla's port (`fla_rule`) or Rime's chunked launches (`rime_rule`, its decay
+    none where the call `decayed` nothing), for a call the port's rule takes: Rime's output in the tokens'
+    dtype, which its selector asks of the call (`RIME_SUPPORTS`)."""
+    if kernel == 'fla':
+        return fla_rule(query, key, value, g, beta, state, starts=starts, max_segments=max_segments,
+                        scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
+    return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts,
+                     max_segments=max_segments, scale=scale)
+
+
 def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
               scale: float | None = None):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
@@ -1892,12 +1902,11 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
-    segments = None if starts is None else query.shape[1] if max_segments is None else max_segments
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     operands = (query, key, value, g, beta, state, None if starts is None else jnp.asarray(starts, bool))
     specs = (four, four, four, decays, three, memory, resets)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
-    local = functools.partial(_without, functools.partial(rime_delta.local_rule, segments=segments,
+    local = functools.partial(_without, functools.partial(rime_delta.local_rule, segments=max_segments,
                                                           scale=scale), absent)
     present = [at for at, x in enumerate(operands) if x is not None]
     return manual_map(local, tuple(specs[at] for at in present), (four, memory))(

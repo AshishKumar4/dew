@@ -19,14 +19,14 @@ RCP_LN2 = 1.4426950408889634
 """1 / ln 2: Rime's launches take each chunk's decay cumulated in base 2 and exponentiate with `ex2`."""
 
 
-def chunk_table(starts, segments: int):
+def chunk_table(starts, segments: int | None):
     """A packed row's chunk table, `int32 [B, NC, 3]` (`composites.chunked`): each chunk's first token, its
     tokens and whether it starts a document, a document's chunks `CHUNK` tokens from its first, its last a
-    tail, at most `ceil(T / C) + segments` a row of `segments` documents, the rest of no tokens at the row's
-    first. `starts` `[B, T]` marks each document's first token; a row's first token not marked continues the
-    state the row enters with."""
-    batch, length = starts.shape
-    count = -(-length // chunked.CHUNK) + segments
+    tail, at most `ceil(T / C) + segments` a row of `segments` documents (its tokens where not stated), the
+    rest of no tokens at the row's first. `starts` `[B, T]` marks each document's first token; a row's first
+    token not marked continues the state the row enters with."""
+    length = starts.shape[1]
+    count = -(-length // chunked.CHUNK) + (length if segments is None else segments)
     tokens = jnp.arange(length, dtype=jnp.int32)
     marked = jnp.asarray(starts, bool)
     opened = jax.lax.cummax(jnp.where(marked | (tokens == 0), tokens, 0), axis=1)
@@ -82,9 +82,9 @@ def _by_key_heads(x, key_heads: int):
 def _walk(k, v, beta, exps, h0, chunks, decay: str):
     """The WY form and the state walk: `(W, inverse, H_c, V_new, final)`."""
     w, u, inverse = _rime_composites.recurrence_chunk_wu(k, v, beta, exps, chunks, decay=decay)
-    states, v_new, final = _rime_composites.recurrence_chunk_h(k, w, u, exps, h0, chunks, decay=decay,
+    states, corrected, final = _rime_composites.recurrence_chunk_h(k, w, u, exps, h0, chunks, decay=decay,
                                                                has_state_out=True)
-    return w, inverse, states, v_new, final
+    return w, inverse, states, corrected, final
 
 
 def _forward(query, key, value, g, beta, state, chunks, scale: float, decay: str, keep: bool):
@@ -93,9 +93,9 @@ def _forward(query, key, value, g, beta, state, chunks, scale: float, decay: str
     exps = None if g is None else _cumulated(g, begins)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
-    w, inverse, states, v_new, final = _walk(key, value, beta, exps, state, chunks, decay)
-    out = _rime_composites.recurrence_chunk_o(scaled, key, v_new, states, exps, chunks, decay=decay)
-    memory = checkpoint_name((w, inverse, states, v_new), Residual.DELTA_MEMORY) if keep else None
+    w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, chunks, decay)
+    out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks, decay=decay)
+    memory = checkpoint_name((w, inverse, states, corrected), Residual.DELTA_MEMORY) if keep else None
     return (out, final), (scaled, key, value, beta, exps, begins, state, chunks, memory)
 
 
@@ -107,14 +107,14 @@ def _backward(scale: float, decay: str, keep: bool, residual, cotangent):
         (key, value, gates, exps, state), dout = jax.lax.optimization_barrier(
             ((key, value, gates, exps, state), dout))
         memory = _walk(key, value, gates, exps, state, chunks, decay)[:4]
-    w, inverse, states, v_new = memory
+    w, inverse, states, corrected = memory
     dout = dout.astype(value.dtype)
-    exits, dh0, dv_new = _rime_composites.recurrence_chunk_bwd_dq_dh(
+    exits, dh0, dcorrected = _rime_composites.recurrence_chunk_bwd_dq_dh(
         scaled, key, dout, w, exps, dfinal.astype(jnp.float32), chunks, decay=decay)
     dq, dk, dw, *dg_scores = _rime_composites.recurrence_chunk_bwd_wy_key(
-        scaled, key, v_new, dout, states, exits, dv_new, exps, chunks, decay=decay)
+        scaled, key, corrected, dout, states, exits, dcorrected, exps, chunks, decay=decay)
     dk_wy, dv, dbeta, *dg_weights = _rime_composites.recurrence_chunk_wu_bwd(
-        key, value, gates, inverse, dw, dv_new, exps, chunks, decay=decay)
+        key, value, gates, inverse, dw, dcorrected, exps, chunks, decay=decay)
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk.astype(jnp.float32) + dk_wy.astype(jnp.float32), key_heads).astype(key.dtype)

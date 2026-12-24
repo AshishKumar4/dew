@@ -149,7 +149,7 @@ def recurrence_chunk_wu(k, v, beta, g=None, chunks=None, *, decay: str = "per_he
 
 
 def _h_decomp(*operands, decay: str, has_state_in: bool = False, has_state_out: bool = False,
-              has_chunks: bool = False, **attrs):
+              has_chunks: bool = False, **attrs) -> tuple[jax.Array, ...]:
     """The state launch's meaning: each chunk's entering state `H_c` (zero where it starts a document), `V_new
     = U - W H_c` in the tokens' dtype, `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T V_new`, a chunk of no
     tokens leaving the state as it is, its entering state zero; with `has_state_out` the last."""
@@ -177,10 +177,10 @@ def _h_decomp(*operands, decay: str, has_state_in: bool = False, has_state_out: 
     tokens = table[..., 1]
     starts = (table[..., 2] != 0) & (tokens > 0)
     xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, fall, starts, tokens))
-    final, (entering, corrected) = lax.scan(step, h, xs)
-    v_new = _tokened(jnp.moveaxis(corrected, 0, 1), at, held, length, u.dtype)
+    final, (entering, rows) = lax.scan(step, h, xs)
+    corrected = _tokened(jnp.moveaxis(rows, 0, 1), at, held, length, u.dtype)
     states = jnp.moveaxis(entering, 0, 2)
-    return (states, v_new, final) if has_state_out else (states, v_new)
+    return (states, corrected, final) if has_state_out else (states, corrected)
 
 
 def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, *, decay: str = "per_head",
@@ -198,24 +198,24 @@ def _o_decomp(*operands, decay: str, has_chunks: bool = False, **attrs):
     """The output launch's meaning: `O = (Q 2^g) H_c + (Q K^T 2^(g_i - g_j), causal) V_new` in the tokens'
     dtype, the queries scaled as the layer reads them."""
     del attrs
-    q, k, v_new, states = operands[:4]
+    q, k, corrected, states = operands[:4]
     (g, table), _ = _take_optional(operands, 4, decay != "none", has_chunks)
-    batch, length, heads, _ = v_new.shape
+    batch, length, heads, _ = corrected.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
     at, held, _ = _laid(table, length)
-    qc, kc, vc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), v_new))
+    qc, kc, vc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), corrected))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
     entering = jnp.einsum("bnihd,bhndv->bnihv", _scaled(qc, gc), _wide(states))
     within = jnp.einsum("bnhij,bnjhv->bnihv", _scores(qc, kc, gc, per_key), vc)
-    return _tokened(entering + within, at, held, length, v_new.dtype)
+    return _tokened(entering + within, at, held, length, corrected.dtype)
 
 
-def recurrence_chunk_o(q, k, v_new, states, g=None, chunks=None, *, decay: str = "per_head",
+def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, decay: str = "per_head",
                        accurate: bool = False, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_o`: each token's output of the scaled queries, keys, `V_new` and each
     chunk's entering state, the cumulative decays, a packed row's table where given."""
-    ops = [x for x in (q, k, v_new, states, g, chunks) if x is not None]
+    ops = [x for x in (q, k, corrected, states, g, chunks) if x is not None]
     return _emit("rime.recurrence_chunk_o", _o_decomp, *ops, decay=decay, has_chunks=chunks is not None,
                  accurate=accurate, uses_pdl=uses_pdl)
 
@@ -225,14 +225,15 @@ def _wu_bwd_decomp(*operands, decay: str, has_chunks: bool = False, **attrs):
     decay, the cumulative exponents, from `W`'s and `U`'s, the WY launch's meaning's pullback."""
     del attrs
     k, v, beta = operands[:3]
-    (g, _inverse, dw, du, table), _ = _take_optional(
-        operands, 3, decay != "none", True, True, True, has_chunks)
+    (g,), at = _take_optional(operands, 3, decay != "none")
+    _inverse, dw, du = operands[at:at + 3]
+    (table,), _ = _take_optional(operands, at + 3, has_chunks)
     table = dense_table(v.shape[0], v.shape[1]) if table is None else table
     keys = _grouped(k, v.shape[2]).astype(jnp.float32)
     wide = (keys, v.astype(jnp.float32), beta.astype(jnp.float32))
     meaning = functools.partial(_wu_meaning, table=table, decay=decay)
     if g is None:
-        (w, u, a), pulled = jax.vjp(lambda *x: meaning(*x, None), *wide)
+        (w, u, a), pulled = jax.vjp(lambda k, v, beta: meaning(k, v, beta, None), *wide)
     else:
         (w, u, a), pulled = jax.vjp(meaning, *wide, g.astype(jnp.float32))
     grads = pulled((dw.astype(w.dtype), du.astype(u.dtype), jnp.zeros_like(a)))
@@ -309,13 +310,14 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     scores, `dW = -dV_new H_c^T` under the delta rule, and the cumulative exponents' `dG = ln 2 (Q dQ - K
     dK)`, the chunk's last token adding its end's terms."""
     del attrs
-    q, k, v_new, dout, states, exits = operands[:6]
+    q, k, corrected, dout, states, exits = operands[:6]
     (dcorrected, g, table), _ = _take_optional(operands, 6, delta_rule, decay != "none", has_chunks)
-    batch, length, heads, _ = v_new.shape
+    batch, length, heads, _ = corrected.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
     at, held, last = _laid(table, length)
-    qc, kc, vc, doc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), v_new, dout))
+    qc, kc, vc, doc = (_chunked(x, at, held)
+                       for x in (_grouped(q, heads), _grouped(k, heads), corrected, dout))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
     entering, dh = _wide(states), _wide(exits)
     fall = _fall(gc, last, per_key)
@@ -346,12 +348,12 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     return tuple(grads)
 
 
-def recurrence_chunk_bwd_wy_key(q, k, v_new, dout, states, exits, dv_new=None, g=None, chunks=None, *,
-                                decay: str = "per_head", delta_rule: bool = True, accurate: bool = False,
+def recurrence_chunk_bwd_wy_key(q, k, corrected, dout, states, exits, dcorrected=None, g=None, chunks=None,
+                                *, decay: str = "per_head", delta_rule: bool = True, accurate: bool = False,
                                 uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_wy_key`: `(dQ, dK[, dW][, dG])`, a value head's, of the scaled queries,
     keys, `V_new`, the output's gradient, each chunk's entering state (`H_c`) and exit adjoint (`dH_{c+1}`),
     `dV_new` under the delta rule, the cumulative decays and a packed row's table where given."""
-    ops = [x for x in (q, k, v_new, dout, states, exits, dv_new, g, chunks) if x is not None]
+    ops = [x for x in (q, k, corrected, dout, states, exits, dcorrected, g, chunks) if x is not None]
     return _emit("rime.recurrence_chunk_bwd_wy_key", _wy_key_decomp, *ops, decay=decay, delta_rule=delta_rule,
                  has_chunks=chunks is not None, accurate=accurate, uses_pdl=uses_pdl)

@@ -901,8 +901,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
-    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step, named, against XLA's; a Mamba-2 step against
-    XLA's."""
+    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step, named, against XLA's; a Mamba-2 step
+    against XLA's."""
     from dew.nn import linear
     from dew.nn.inputs import MixerCall
     from dew.nn.kernels import generation
@@ -1563,10 +1563,10 @@ def _fused_decode_operands(tokens: int | None) -> tuple:
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
 def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
-    """The chunked delta rule's forward and backward (`rime_delta.rule`) over a packed row's chunk table
-    (`PACKED_SPANS`) as a layer hands them over (bf16 queries, keys and values, fp32 gates, decays and
-    states, two value heads 64 wide reading one key head), lowered for an sm103: each of its six launches
-    compiles to Rime's native kernel, none spilling."""
+    """The chunked delta rule's forward and backward (`rime_delta.local_rule`) over a packed row's documents
+    (`PACKED_SPANS`' first tokens, its chunk table theirs) as a layer hands them over (bf16 queries, keys and
+    values, fp32 gates, decays and states, two value heads 64 wide reading one key head), lowered for an
+    sm103: each of its six launches compiles to Rime's native kernel, none spilling."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import rime_delta
@@ -1581,10 +1581,13 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
                                     jnp.float32)])
     state = jax.ShapeDtypeStruct((1, heads, width, width), jnp.float32)
 
+    begins = [first for first, _, reset in PACKED_SPANS if reset]
+    starts = jnp.zeros((1, length), bool).at[0, begins].set(True)
+
     def trained(q, k, v, beta, h0, *decayed):
         def rule(q, k, v, beta, h0, *decayed):
-            return rime_delta.rule(q, k, v, decayed[0] if decayed else None, beta, h0, _packed_table(length),
-                                   width ** -0.5, decay, True)
+            g = decayed[0] if decayed else None
+            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, segments=3, scale=width ** -0.5)
         outputs, pulled = jax.vjp(rule, q, k, v, beta, h0, *decayed)
         return pulled(outputs)
 
