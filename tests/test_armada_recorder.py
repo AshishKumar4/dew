@@ -438,6 +438,24 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
     assert found == [f"3.12:{name}" for name in names]
 
 
+def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_path, monkeypatch,
+                                                                       cache_worker):
+    """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
+    key, which holds what ran before the fork and in the forked child alike."""
+    forks = ("import os, site, sys, sysconfig\nsite.addsitedir(sysconfig.get_paths()['purelib'])\n"
+             "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
+             "if pid == 0:\n    m.after()\n    sys.exit(0)\nassert os.waitpid(pid, 0)[1] == 0\n")
+    module = "def before():\n    return 1\n\n\ndef after():\n    return 2\n\n\ndef unused():\n    return 3\n"
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
+                         "    subprocess.run([sys.executable, 'tests/forks.py'], check=True)\n",
+        "forks.py": forks}, {"m.py": module})
+    assert reused() == [True]
+    for ran, held in (("return 3", True), ("return 2", False), ("return 1", False)):
+        (tmp_path / "src/m.py").write_text(module.replace(ran, "return 4"))
+        assert reused() == [held], ran
+
+
 def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(ci, tmp_path, monkeypatch,
                                                                                cache_worker):
     """A public runner's green rows are reused as a fleet task's are, once a task that holds the cache's
@@ -445,7 +463,7 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     can tell as that host found it; a red leaves nothing, and one whose inputs beside its code are not this
     checkout's, those every row shares among them, or that does not state what only its host can tell, is
     not kept, nor one planned before a red of it. That red revokes it on every class, as a green of any stands
-    for them all."""
+    for them all. A plan on its commit finds it though a later tree's run of the row ran other code."""
     monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
@@ -480,6 +498,16 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
         (tmp_path / "src/m.py").write_text(module.replace(old, new))
         assert reusable_now(ci, tests) == [reused, False], new
     (tmp_path / "src/m.py").write_text(module)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
+    assert keep(left, time.time())[1] == {"kept": 1}
+    monkeypatch.delenv(ci.run_keys.RAN)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "b" * 40)
+    (tmp_path / "src/m.py").write_text(module.replace("return 1", "return two() - 1"))
+    ci.task("3.12", tests[:1], "", tmp_path / "verdict.json", 600.0)
+    (tmp_path / "src/m.py").write_text(module)
+    for mainline, reused in (("b" * 40, False), ("a" * 40, True)):
+        monkeypatch.setenv("DEW_MAINLINE", mainline)
+        assert reusable_now(ci, tests) == [reused, False], mainline
     (tmp_path / "tests/fixtures").mkdir()
     (tmp_path / "tests/fixtures/f.txt").write_text("")
     assert reusable_now(ci, tests) == [False, False]

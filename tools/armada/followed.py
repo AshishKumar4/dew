@@ -39,6 +39,9 @@ files' groups and the audio and video files' rows (2026-11-14)."""
 SPAWNS = {"subprocess.Popen", "_posixsubprocess.fork_exec", "os.posix_spawn", "os.spawn", "os.exec",
           "os.fork", "os.forkpty"}
 """Audit events of a process start; a multiprocessing child's is executed.py's `CHILD_START`'s."""
+FORK = "os.fork"
+"""The audit event of a fork: a followed child's own child goes on in what it ran, and records itself
+(`follow`'s `begun`)."""
 TAKEN = "object.__getattr__"
 """The audit event of an attribute `object.__getattr__` takes, a function's `__code__` among them."""
 HIDDEN_INPUTS = (".github", ".armada.json", ".python-version", ".gitattributes", ".thresh")
@@ -778,7 +781,11 @@ def follow() -> None:
         return
     directory, root = Path(os.environ[CHILDREN]), os.environ["DEW_EXECUTED_ROOT"]
     where = str(directory)
-    log = (directory / f"{os.getpid()}.log").open("a", buffering=1)
+
+    def opened():
+        return (directory / f"{os.getpid()}.log").open("a", buffering=1)
+
+    log = opened()
     logged: set[str] = set()
     seen: set[str] = set()
 
@@ -836,6 +843,9 @@ def follow() -> None:
         elif event == TAKEN:
             if (taken := coded(event, args, root)) is not None:
                 recorded(taken)
+        elif event == FORK:
+            placing.forks = True
+            log.write("start\tfollowed\n")
         elif event in SPAWNS:
             if (listed := linker_cache(event, args)) is not None:
                 write("file", listed)
@@ -846,6 +856,23 @@ def follow() -> None:
             elif kind == "unfollowed":
                 write("unfollowed", 1)
                 noted(lambda: write("why", described(root, event, args)))
+
+    def begun() -> None:
+        """In a forked child: a log of its own, which holds all this process ran and read before it, as the
+        child goes on from there and nothing that ran here is seen again. A fork of a start's own (a
+        `preexec_fn`'s), which no `FORK` named, is no child of this process's to follow."""
+        nonlocal log
+        if getattr(placing, "forks", False):
+            log = opened()
+            before = [line for line in logged if not line.startswith("began\t")]
+            logged.clear()
+            write("began", time.time())
+            for line in before:
+                write(*line.split("\t", 1))
+        forked()
+
+    def forked() -> None:
+        placing.forks = False
 
     def closing() -> None:
         write("ended", time.time())
@@ -865,6 +892,7 @@ def follow() -> None:
     sys.monitoring.register_callback(FOLLOWER_TOOL, sys.monitoring.events.PY_START, started)
     sys.monitoring.set_events(FOLLOWER_TOOL, sys.monitoring.events.PY_START)
     sys.addaudithook(audited)
+    os.register_at_fork(after_in_parent=forked, after_in_child=begun)
 
 
 def gpu_memory(backend: str = "gpu") -> tuple[int, int] | str:
