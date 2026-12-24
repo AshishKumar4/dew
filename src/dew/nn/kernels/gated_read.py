@@ -75,7 +75,7 @@ GATED_READ = Op(Choice.GATED_READ, (
         Requirement("placement", lambda case: case.placed,
                     "the read needs complete rows on each device", row=INHERENT),
         Requirement("rows", lambda case: case.grid > 0, "the read has no rows", row=INHERENT))),
-    Kernel("xla", (), generic=True)), _read_preferred)
+    Kernel("xla", (), generic=True, portable=True)), _read_preferred)
 
 
 def implementation(streams, ways: int, dtype, *, axes=None) -> str:

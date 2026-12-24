@@ -1596,7 +1596,9 @@ class KVStore:
             # `[heads, pages, page_size, ...]` as `[heads, slots, 1, ...]`, the scales alike.
             pools, scales = ([leaf.reshape(leaf.shape[0], -1, 1, *leaf.shape[3:]) for leaf in leaves]
                              for leaves in (pools, scales))
-        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
+        # An inactive row reads one slot, so its unused output stays finite: worked out here, which a scan of
+        # layers does once (`programs.hoisted`), not in the call that reads a layer's own keys.
+        arrays = (query, pools[0], pools[-1], jnp.maximum(lengths, 1), table, *given, *sunk, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, split=split, starts=bool(given),
                                       sinks=bool(sunk), held=len(scales))
         return manual_map(local, specs, queries)(*arrays)
@@ -1855,7 +1857,7 @@ PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
         lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
                      "on this GPU", row='ledger 3648')),
     Kernel('tpu', TPU_PAGED_SUPPORTS),
-    Kernel('gathered', (), generic=True),
+    Kernel('gathered', (), generic=True, portable=True),
 ), _paged_preferred)
 """The paged selector: a decode step over a paged pool reads it on a GPU through the attention template's
 decode where its requirements hold (`TEMPLATE_PAGED_SUPPORTS`, `_paged_preferred`'s receipt), else Dew's
@@ -1878,8 +1880,8 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    Dequantizes block-scaled pools when `scales` is supplied. An inactive row reads one slot. Its backward
-    is the paged kernel's (`_paged_backward`)."""
+    Dequantizes block-scaled pools when `scales` is supplied. Its backward is the paged kernel's
+    (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
@@ -1887,8 +1889,7 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
         keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
         values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
-                                        key_value_seq_lengths=jnp.maximum(lengths, 1),
-                                        key_value_seq_starts=starts)[:, 0]
+                                        key_value_seq_lengths=lengths, key_value_seq_starts=starts)[:, 0]
 
 
 def _gathered_tangent(*operands, softcap=None):
@@ -1906,7 +1907,7 @@ def _paged_forward(query, key, value, table, lengths, starts=None, sinks=None,
     # Interpreted where the arrays lie off a GPU (Triton compiles on one alone), whatever GPU the step is
     # chosen for (`generation.assumed`), matching `_template_forward`.
     return decode_attention.attend_paged(
-        query, key, value, table, jnp.maximum(lengths, 1), starts, softcap=softcap, sinks=sinks,
+        query, key, value, table, lengths, starts, softcap=softcap, sinks=sinks,
         scales=scales, interpret=generation.placed_platform() != "gpu"), ()
 
 
@@ -1928,8 +1929,7 @@ def gpu_paged(softcap: float | None):
     (`bind`'s stated reverse), the sinks' among them: reverse mode runs the backward of whichever
     kernel the dispatch takes for it (`_gathered_attention`), a call cuDNN's width and determinism limits
     turn down included, and forward mode takes the forward-mode path's tangent (`_gathered_tangent`),
-    with no context of the caller's. An inactive row reads one slot, so its unused output stays
-    finite."""
+    with no context of the caller's."""
     return _paged(_paged_forward, softcap)
 
 
@@ -1948,12 +1948,12 @@ def _template_forward(query, key, value, table, lengths, starts=None, sinks=None
                       scales=None):
     """The attention template's decode over the pages (`attention_decode.attend`): one query a row over its
     keys from `starts` (a window's first, where given) to `lengths`, under the `softcap` and the `sinks`
-    `[heads]` the layer has. An inactive row reads one slot."""
+    `[heads]` the layer has."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
     rows = query.shape[0]
     keys = key.shape[1] if table is None else table.shape[1] * key.shape[2]
-    spans = template.spans(1, keys, rows, lengths=jnp.maximum(lengths, 1), starts=starts)
+    spans = template.spans(1, keys, rows, lengths=lengths, starts=starts)
     hooks = template.Hooks(score=Hook(None if softcap is None else template.Capped(softcap)),
                            initial=None if sinks is None else template.sinks(sinks, rows, 1, value.shape[-1]))
     # Interpreted where the arrays lie off a GPU (Mosaic GPU compiles on one alone), whatever GPU the step

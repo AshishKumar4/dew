@@ -388,8 +388,10 @@ def _banked(leaves: list) -> None:
     devices as soon as they have a block for it (`_placeable`), so the host holds one at a time where they
     have room, and where the weights nearly fill them those that wait for more rows to leave: a run's rows
     lie between other layers', and freed they leave gaps a layer wide, which hold no bank until those beside
-    them go too. Where a bank waits still once every row has left, for those placed lie among the gaps, the
-    latest of them come back, no more than it takes to leave room for each the host then holds, as they go."""
+    them go too. Once every row has left those that wait go the largest first where that leaves each a block,
+    else the smallest, which one block of just their bytes holds: it goes whole to a bank past half of it
+    (`dew.telemetry.room.placeable_in_turn`). Where neither fits, for those placed lie among the gaps, the
+    latest of them come back, no more than it takes."""
     waiting: collections.deque[tuple[int, _OnHost]] = collections.deque()
     settled: list[int] = []
 
@@ -398,24 +400,28 @@ def _banked(leaves: list) -> None:
 
     for at in sorted((at for at, leaf in enumerate(leaves) if isinstance(leaf, _Bank)),
                      key=lambda at: leaves[at].nbytes, reverse=True):
-        waiting.append((at, leaves[at].staged()))
-        leaves[at] = None
         while waiting and _placeable([waiting[0][1]]):
             # Named nowhere once placed, so the host holds no second stack as the next is staged.
             settled.append(waiting[0][0])
             place(*waiting.popleft())
+        waiting.append((at, leaves[at].staged()))
+        leaves[at] = None
 
     def taken_back(at: int) -> tuple[int, _OnHost]:
         leaf = leaves[at]
         return at, _to_host([leaf], lambda parts: parts[0].copy(), leaf.shape, leaf.sharding)
 
-    def largest_first() -> list[tuple[int, _OnHost]]:
-        return sorted(waiting, key=lambda each: each[1].nbytes, reverse=True)
+    def in_turn() -> list[tuple[int, _OnHost]] | None:
+        smallest = sorted(waiting, key=lambda each: each[1].nbytes)
+        return next((order for order in (smallest[::-1], smallest)
+                     if _placeable(held for _, held in order)), None)
 
-    while settled and not _placeable(held for _, held in largest_first()):
+    while (order := in_turn()) is None and settled:
         waiting.append(taken_back(settled.pop()))
-    last = collections.deque(largest_first())
+    # Where no order fits, the device says so itself.
+    last = collections.deque(order or waiting)
     waiting.clear()
+    del order
     while last:
         place(*last.popleft())
 

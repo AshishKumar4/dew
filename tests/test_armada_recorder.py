@@ -125,7 +125,9 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
     not one that listed JAX's devices, which loads it too, and so another build of it named in the wheel's
     place (`RIME_XLA_LIB_PATH`), the wheel's then no input; a wheel that carries no table, every file that
-    imported it; each though another interpreter's environment keeps its own.
+    imported it; each though another interpreter's environment keeps its own, and one beside them, the type
+    checkers', holds none (2026-12-24: it re-keyed each by every pin, and no runner's record matched the
+    fleet's key).
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -147,6 +149,7 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
 
     released()
     released(other)
+    (tmp_path / ".venv-tools").mkdir()
     # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
     egg = tmp_path / "site-packages/vendored.egg-info"
     egg.mkdir(parents=True)
