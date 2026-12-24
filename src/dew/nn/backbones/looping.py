@@ -69,6 +69,7 @@ from ..pass_rules import (
     SpanOffsets,
     TimedStep,
     TimeReads,
+    active_rows,
     answers_refined,
     bank_point,
     core_read,
@@ -81,6 +82,7 @@ from ..pass_rules import (
     initial_bank,
     later_times,
     loop_keys,
+    one_row,
     over_streams,
     plan_steps,
     refuse_refined,
@@ -610,7 +612,10 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     shift it was handed, as its input's dtype kept it, taken back off its output, so the stream keeps the
     layer's own update. Its state, `a` plus every layer's update, and its sub-blocks' offsets in at least
     float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
-    whoever evaluates it: a pass, a refined query."""
+    whoever evaluates it: a pass, a refined query. Outside training a pass's tables, its reads', its
+    controls' and its routers', are cut to the rows its weights reach (`pass_rules.active_rows`)."""
+    if not stack.keywords["train"]:
+        weights = active_rows(weights, reads.read_at.active_rows, reads.read_at.knot_rows)
     with passed_with(weights if module.loop.router_deltas else None):
         return _evaluation(module, reads, a, incoming, weights, span, stack, span_exchange=span_exchange)
 
@@ -706,11 +711,13 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
         return PassRead(applied, differential=True)
     sources, opened, weights = read
     site = module.loop_mid_reads[layer - span[0]]
-    tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
-    bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
+    keys, called = loop_keys(module, reads, reads.source_slots(span, layer, mid=True)), watched_or_owned(site)
+    # A site's own call cuts its tables to the rows its weights state, as its bank's read has them cut.
+    weights, tables = ((weights, site.read_parameters(keys)) if called
+                       else site.weighed_parameters(weights, keys))
+    bank = ReadBank(sources, opened, weights, LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled, active_rows=site.active_rows)
-    return PassRead(applied, bank, tables, reads.differential_attention,
-                    site if watched_or_owned(site) else None)
+    return PassRead(applied, bank, tables, reads.differential_attention, site if called else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights, *,
@@ -2043,7 +2050,10 @@ class _Passes:
         clock = None if messages is None else messages.clock(step)
         block_rng = self.pass_rng(step, 1)
         extra_block = {} if span_exchange is None else {"span_exchange": span_exchange}
-        with passed_with(self.loop.router_weights(step)), clocked(clock):
+        routing = self.loop.router_weights(step)
+        if routing is not None and not self.train:
+            routing = one_row(routing, self.loop.router_row(step))
+        with passed_with(routing), clocked(clock):
             out, bank, left = (
                 run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,

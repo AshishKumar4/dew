@@ -183,13 +183,82 @@ SPLITS = {"its batch rows split on an Explicit axis": (True, 0),
 an automatic axis by the rows' logical axes, which place a row kernel's operand there)."""
 
 
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["data", "sequence", "explicit data"])
+def test_a_scalar_times_read_on_a_split_axis_mixes_its_knots_by_each_devices_tokens(axis):
+    """A read whose time weighs every token alike (`at` `[knots]`) over 16 tokens an axis splits, 8 a
+    device: two rows of 8 over an Auto data axis, one sequence of 16 over an Auto sequence axis, two rows of
+    8 an Explicit data axis places, its knots' weights and tables whole on each. Its knots' and its bias's
+    mixes are a decode step's few rows' own arithmetic (`mixed_sources._source_rows`: the rows a device
+    holds of the sources as they are placed), whether flattened (its packed weights' one row of every token)
+    or rank-preserved under the Explicit placement, where counting its packed weights' one row of every
+    token, 16, or its flattened sources' one axis of rows, which places them as a batch's alone, or none
+    under the Explicit one formed their product (row 19859); 32 tokens form it."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+
+    knots, width = 3, 64
+    explicit = axis == "explicit data"
+    mesh = Mesh(np.array(jax.devices()[:2]), (axis.split()[-1],),
+                axis_types=(AxisType.Explicit if explicit else AxisType.Auto,))
+
+    def mixed(tokens: int) -> int:
+        """The products of the read's knots' weights (`[knots]`, packed `[1, knots]`) over `tokens` tokens."""
+        lead = (1, tokens) if axis == "sequence" else (2, tokens // 2)
+        placed = NamedSharding(mesh, PartitionSpec("data")) if explicit else None
+        values = tuple(jax.ShapeDtypeStruct((*lead, width), jnp.float32, sharding=placed) for _ in range(3))
+        traced = jax.make_jaxpr(lambda values, at, queries, bias: mixed_sources.portable_departure(
+            values, (1.0, 0.5, 0.5), at, queries, bias=bias, norm_eps=1e-6, scaled=True)[0])(
+            values, jax.ShapeDtypeStruct((knots,), jnp.float32),
+            jax.ShapeDtypeStruct((knots, width), jnp.float32),
+            jax.ShapeDtypeStruct((knots, 3, width), jnp.float32))
+        return sum(eq.primitive.name == "dot_general" and isinstance(left := eq.invars[0].aval, ShapedArray)
+                   and left.shape in ((knots,), (1, knots)) for eq in programs.equations(traced.jaxpr))
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm80"):
+        assert not mixed(16) and mixed(32)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_reads_shard_rows_are_read_from_its_sources_type_moving_none():
+    """The rows each shard of a read's map holds (`mixed_sources.shard_rows`, what an adapted shift is sized
+    by before its launch is chosen), over an Auto data axis beside an Explicit tensor axis splitting the
+    features: two rows of 8 are 4 a shard, the batch split over data and the tensor split moved onto the
+    tokens, as the map places them (`whole_rows`), read from the source's type, no reshard staged; the map's
+    own placement moves the features."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.row_maps import whole_rows
+    from dew.nn.sharding import residual_axes
+
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    source = jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16,
+                                  sharding=NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+    axes, counted = residual_axes(source), []
+
+    def reshards(program) -> int:
+        return sum(eq.primitive.name == "reshard" for eq in program.eqns)
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        sized = jax.make_jaxpr(lambda x: (counted.append(mixed_sources.shard_rows((x,), axes)), x)[1])(source)
+        mapped = jax.make_jaxpr(lambda x: whole_rows(x, axes, 1)[0])(source)
+    assert counted == [4] and not reshards(sized.jaxpr) and reshards(mapped.jaxpr), (counted, mapped)
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("copies", [False, True], ids=["its tables whole", "its tables a copy a device"])
 @pytest.mark.parametrize("split", list(SPLITS))
 def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split, copies):
     """An anchored read with its stream and a source unread on two devices whose data axis, Explicit or
     automatic, splits its sources' batch rows, or their features (moved onto the rows,
-    `norm_swiglu.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
+    `row_maps.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
     (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.as_replicas`, a
     loop's passes' copies, row 19614), and its outputs (placed back as the sources were) and every cotangent,
     the tables' summed over the shards or the copies, within a float32 sum's rounding of the read's float64
@@ -362,7 +431,8 @@ def test_a_reads_shares_each_hold_every_walk_they_emit_within_a_threads_register
 
     with generation.assumed("sm103"):
         budget = rows.column_tiles()
-    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, scaled=True, stream=False)
+    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, scaled=True, stream=False,
+                               device_rows=2048)
 
     def walk_of(tile) -> rows.ColumnWalk:
         partial = 2 if read.n - 1 in tile.sources else 0
@@ -780,7 +850,8 @@ def _check_derived_tile_non_aligned_pullback(n: int, rows: int, width: int) -> N
             if isinstance(v, mixed_sources.Partial) else v.reshape(-1, width) for v in values)
         shares, normed, *_ = mixed_sources._factored_read(
             flat_vals, at.reshape(-1, rows), 1, queries, starts=starts, known=None, valid=None,
-            norm_eps=1e-6, scaled=True, anchored=False, dtype=jnp.bfloat16)
+            norm_eps=1e-6, scaled=True, anchored=False, dtype=jnp.bfloat16,
+            device_rows=mixed_sources._source_rows(values))
         assert normed is not None
         return (jnp.sum(shares * share_w.reshape(-1, n))
                 + jnp.sum(normed.astype(jnp.float32) * norm_w.reshape(-1, width)))
@@ -1594,7 +1665,8 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
             w_flat, per = mixed_sources.row_weights(jnp.asarray(at_np), (b, s), r)
             _, _, dots, rms_inv, _ = mixed_sources._factored_read(
                 tuple(v.reshape(-1, width) for v in fixed_srcs), w_flat, per, q_stack[layer_idx],
-                known=None, valid=None, norm_eps=1e-6, scaled=True, anchored=False)
+                known=None, valid=None, norm_eps=1e-6, scaled=True, anchored=False,
+                device_rows=mixed_sources._source_rows(fixed_srcs))
             ref_layer = (dots * rms_inv * (width ** -0.5)).reshape(b, s, 2)
             assert_rows_near(np.asarray(got_fx[layer_idx], np.float64).reshape(-1, 2),
                              np.asarray(ref_layer, np.float64).reshape(-1, 2),

@@ -695,8 +695,11 @@ def _given(request) -> tuple[dict, dict]:
     inputs (the GPU it targets, its shared memory, topology and NVSHMEM). A Pallas Triton lowering's: the
     platform and compute capability it lowers for, its grid and what the grid's index maps take (`_mapped`),
     and each block's shape, the array it walks and the index map it is read at (`_index_map`), which its
-    kernel embeds as offsets; it reads nothing of the process. Either beside the devices its operands' types
-    are placed on (`_devices`)."""
+    kernel embeds as offsets; it reads nothing of the process. Never the devices its operands' types name:
+    the GPU a module is made for is its inputs' (Mosaic GPU's architecture and shared memory, Triton's
+    platform and compute capability), and what Dew derives from it (its multiprocessors) its launch's identity
+    holds; a served step's operands name no device where a lowering worker types them on its stand-in, and
+    keyed by them every kernel a worker lowered was made again (row 19820)."""
     if _kind(request) == "triton lowering":
         mapping = request.grid_mapping
         blocks = [(str(block.block_shape), str(block.block_aval), _typed(block.array_aval),
@@ -704,12 +707,11 @@ def _given(request) -> tuple[dict, dict]:
                   for block in mapping.block_mappings]
         return ({"name": request.name, "platform": request.platform,
                  "compute_capability": request.compute_capability, "grid": _typed(mapping.grid),
-                 "mapped": _mapped(mapping), "blocks": _typed(blocks),
-                 "operand devices": _devices([block.array_aval for block in mapping.block_mappings])}, {})
+                 "mapped": _mapped(mapping), "blocks": _typed(blocks)}, {})
     fields = [{field.name: getattr(stated, field.name) for field in dataclasses.fields(stated)
                if field.name not in ("jaxpr", "inputs")} for stated in (request, request.inputs)]
     given, read = ({name: _typed(value) for name, value in stated.items()} for stated in fields)
-    return {**given, "operand devices": _devices(fields[0].values())}, read
+    return given, read
 
 
 def _mapped(mapping) -> str:
@@ -734,28 +736,6 @@ def _index_map(closed) -> str:
     return program
 
 
-def _devices(values) -> tuple:
-    """The devices the abstract meshes of the operand types among `values` hold, each once: where a
-    lowering's operands are, which its module reads (the GPU and its multiprocessors), keyed once for its
-    request (`_given`) and never an operand's own. An operand made outside its launch's mesh (a grouped
-    GEMM's constant group table) holds none, which a lowering worker placing every operand on its mesh holds
-    as its others do: keyed apart, every grouped GEMM's lowering was made again on the tracing thread (row
-    17284)."""
-    from dew.algebra import terms
-
-    found = set()
-    pending = list(values)
-    while pending:
-        value = pending.pop()
-        if isinstance(value, tuple | list):
-            pending.extend(value)
-        elif isinstance(value, ShapedArray) and (device := value.sharding.mesh.abstract_device) is not None:
-            if (key := terms.plain_key(device, sized=True)) is None:
-                raise TypeError("ShapedArray has process-local placement")
-            found.add(key)
-    return tuple(sorted(found, key=repr))
-
-
 def _key(keyed: list) -> str:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
@@ -775,8 +755,8 @@ def _typed(value) -> JSON | Hashable:
         # An operand's type as its kernel's module reads it (`terms.unplaced`, as a held hook body's): its
         # shape, dtype, weak type, memory space and layout, never the mesh around its launch (a worker's own
         # `('launch',)` and its program's `('fsdp', 'tensor')`: every grouped GEMM and split decode attention
-        # keyed apart, lowered again on the tracing thread, row 17284), whose device its request keys once
-        # (`_devices`). A launch reading its mesh states it apart (its request's own meshes).
+        # keyed apart, lowered again on the tracing thread, row 17284), nor the device it names (`_given`). A
+        # launch reading its mesh states it apart (its request's own meshes).
         with terms.unplaced():
             typed = terms.plain_key(value, sized=True)
         if typed is None:

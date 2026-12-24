@@ -539,8 +539,12 @@ class Loop:
         change (`router_deltas`), or its residual reads' rows weigh them (`looping._read_pass`)."""
         if not self.router_deltas or residual_reads(self) is not None:
             return None
-        return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
-                              dtype=jnp.float32)
+        return jax.nn.one_hot(self.router_row(step), self.router_rows, dtype=jnp.float32)
+
+    def router_row(self, step) -> jax.Array:
+        """Later pass `step`'s (from 1, static or traced) row of a plain loop's router rows
+        (`router_weights`): its own, the last for a pass past them."""
+        return jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1)
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "planned_remat", "implicit",
                                          "exit_threshold", "exits", "gathered", "sampler", "horizon")
