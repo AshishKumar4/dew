@@ -898,7 +898,8 @@ def test_a_looped_mixture_replays_each_passs_own_routing(count, loop):
     def entry(layer: int, step: int) -> int:
         if step == 0:
             return layer
-        block, first = next((block, first) for block, (first, end) in enumerate(blocks) if first <= layer < end)
+        block = next(index for index, (start, end) in enumerate(blocks) if start <= layer < end)
+        first = blocks[block][0]
         return pass_offset(loop, layers, step, block) + layer - first
 
     # Every entry its own: the free choices moved one expert on per pass, apart from any router's choice.

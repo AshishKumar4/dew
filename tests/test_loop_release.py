@@ -24,8 +24,8 @@ a core read and the anchor shift."""
 
 
 def _looped(source: Pretrained, reads=READS, **loop) -> Pretrained:
-    """`source` looping its layers after the first (or the `layers` given) three times under `reads`, each later
-    pass's routers keeping their own change, every loop parameter drawn and moved off its draw."""
+    """`source` looping its layers after the first (or the `layers` given) three times under `reads`, each
+    later pass's routers keeping their own change, every loop parameter drawn and moved off its draw."""
     loop.setdefault("layers", (1, source.model.num_layers))
     model = source.model.clone(loop=Loop(3, step_norm=False, rule=reads, router_deltas=True, **loop))
     looped = source.with_model(model, key=3)

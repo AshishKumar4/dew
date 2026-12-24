@@ -119,10 +119,11 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
     held = _records.record(stated, SECTION)
     unread, missing = sorted(set(held) - set(FIELDS)), [name for name in FIELDS if name not in held]
     if unread:
-        raise ValueError(f"{SECTION} states {unread}, which the residual-read loop checkpoint extension reads "
-                         "none of: a loop computing by them is no loop it restates")
+        raise ValueError(f"{SECTION} states {unread}, which the residual-read loop checkpoint extension "
+                         "reads none of: a loop computing by them is no loop it restates")
     if missing:
-        raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension reads")
+        raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension "
+                         "reads")
     if _records.number(held["norm_eps"], "norm_eps") != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")
