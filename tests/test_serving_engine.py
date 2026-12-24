@@ -679,9 +679,11 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
     assert server.programs == ()
 
 
-def test_a_dropped_server_frees_its_cache_at_once():
+def test_a_dropped_server_frees_its_cache_at_once(caplog):
     """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
-    collector runs, so one built over the same name, or a trainer's step after it, has the room."""
+    collector runs, so one built over the same name, or a trainer's step after it, has the room: a request's
+    tokens callback that held the server and failed left the log its text alone, though a handler keeps each
+    record it is handed (row 19847)."""
     import gc
     import weakref
 
@@ -693,14 +695,20 @@ def test_a_dropped_server_frees_its_cache_at_once():
     model = decoder("attention").clone(max_seq_len=64)
     server = Server.from_task(TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
                                              sampling=Sampling(temperature=0.0)), slots=2, capacity=64)
-    server.submit([1, 2, 3], 4, key=0)
+    ticket = server.submit([1, 2, 3], 4, key=0)
+
+    def failing(_, held=server):
+        raise ValueError(f"no reader for {held.slots} slots")
+
+    ticket.add_tokens_callback(failing)
     server.run()
+    assert any("no reader for 2 slots" in record.getMessage() for record in caplog.records)
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
     assert held
     gc.collect()
     gc.disable()
     try:
-        del server
+        del server, ticket, failing
         assert not any(leaf() is not None for leaf in held)
     finally:
         gc.enable()
