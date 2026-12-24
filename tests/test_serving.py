@@ -216,7 +216,7 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     draws, whose every block is as wide as the plan's."""
     requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
     server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
-                               admission=1, preempts=True, narrows=True))
+                               admission=1, preempts=True, prepared=True, narrows=True))
     calls = [call for call in server.programs.calls.values() if (call.placement.width or 6) < 6]
     assert {call.size is not None for call in calls} == {True, False}
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
@@ -253,9 +253,9 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.
     server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=64,
                               cache=DenseKV())
-    reads: list[dict[int, int]] = []
-    for key in range(4):
-        server.submit((5, 6, 7), 20, key=key).add_tokens_callback(
+    reads, budgets = list[dict[int, int]](), (8, 12, 20, 36)
+    for key, budget in enumerate(budgets):
+        server.submit((5, 6, 7), budget, key=key).add_tokens_callback(
             lambda ticket, key=key: reads[-1].update({key: len(ticket.tokens)}))
     while server.busy:
         reads.append({})
@@ -264,9 +264,9 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     for read in reads:
         for key, drawn in read.items():
             most = {1: 4, 2: 2, 3: 2, 4: 1}[len(read)] + (held[key] == 0)
-            assert drawn - held[key] == most or drawn == 20 < held[key] + most, reads
+            assert drawn - held[key] == most or drawn == budgets[key] < held[key] + most, reads
             held[key] = drawn
-    assert {len(read) for read in reads} >= {1, 2, 4}, reads
+    assert {len(read) for read in reads} >= {1, 2, 3, 4}, reads
     assert {call.placement.width for call in server.programs.calls.values()} == {None}
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
         with pytest.raises(ValueError):

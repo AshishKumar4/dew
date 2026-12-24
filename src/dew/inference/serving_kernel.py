@@ -49,6 +49,7 @@ from dew.nn.kernels.options import (
     abstract_signature,
     answering as outer_program,
     compiler_options,
+    compiling_together,
 )
 from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
@@ -1898,6 +1899,16 @@ class Dispatched:
         if (held := self._executables.get(key)) is None:
             held = self._executables[key] = self._compiled(arguments)
         return held
+
+    def left(self, *arguments):
+        """The shapes of what a call with `arguments` returns, as its executable states them; where none is
+        compiled yet, as its lowering does within a block that compiles its calls at once
+        (`options.compiled_together`), beside the block's others, else traced for them alone."""
+        if (held := self._executables.get(self._key(arguments))) is not None:
+            return held[0].out_info
+        settled = (*arguments, self.settling.stated)
+        with self._reading(), inference_exchanges():
+            return self.program(*settled) if compiling_together() else self.program.shapes(*settled)
 
     def lowered(self, *arguments) -> None:
         """Within a block that compiles its calls at once (`options.compiled_together`), lower the step a call

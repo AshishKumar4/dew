@@ -275,20 +275,22 @@ class Programs:
         return admission if self._admitted is not None else dataclasses.replace(
             admission, keys=shaped(admission.keys, self._keyed_on))
 
-    def _admission_shapes(self, size: AdmittedSize) -> Admission:
-        """The shapes of an admission of `size` as a step takes it, with what its pieces' rows are left as by
-        their prefill on a mesh of its own, where the server runs one there; it compiles nothing."""
-        admission = self.blank(size.rows, size.piece.width, size.fields)
-        if self.apart is None:
+    def _seating(self, call: Call) -> Admission | None:
+        """The admission `call` takes as its step does. One to compile states no rows its pieces' prefill on a
+        mesh of its own leaves (`blank`): they are that program's to state (`PrefillMesh.left`), compiled
+        before the step or beside it, so a model is traced once for its prefill."""
+        admission = call.admission
+        if admission is None or self.apart is None or admission.prefilled is not None:
             return admission
+        assert call.size is not None
         with self.context():
             return dataclasses.replace(admission, prefilled=self.apart.left(
-                *self._prefill(size, admission), onto=self.landing))
+                *self._prefill(call.size, admission), onto=self.landing))
 
     def admitting_calls(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> list[Call]:
         """The admitting steps of `sizes`: of each the `StepSizes.whole` one, then those that read and run
         what `sizes` gives it."""
-        shapes = {size: self._admission_shapes(size) for size in sizes}
+        shapes = {size: self.blank(size.rows, size.piece.width, size.fields) for size in sizes}
         whole = self.sizes.whole
         return [Call(self.sizes.admitting(size, held), shapes[size], size)
                 for size, fewer in sizes.items() for held in (whole, *sorted({*fewer} - {whole}))]
@@ -296,7 +298,8 @@ class Programs:
     def _call(self, size: AdmittedSize | None, held: Held) -> Call:
         """The admitting step of `size`, or the decoding one where None, that reads and runs `held`."""
         return (self.decoding_call(held) if size is None else
-                Call(self.sizes.admitting(size, held), self._admission_shapes(size), size))
+                Call(self.sizes.admitting(size, held), self.blank(size.rows, size.piece.width, size.fields),
+                     size))
 
     def decoding_call(self, held: Held) -> Call:
         """The decoding step that reads and runs `held` (`StepSizes.read_to`), as a call."""
@@ -354,7 +357,7 @@ class Programs:
         """What `over`'s step takes for `call`: the weights and the state as `held`, or as shapes."""
         weights, *state = held or (over.weights, *over.state)
         return (over.model, weights, self.pad_id, call.placement, self.sizes.iterations(call.size), *state,
-                call.admission, self.transforms, self.stopping, self.grammar, self.progress, self.head)
+                self._seating(call), self.transforms, self.stopping, self.grammar, self.progress, self.head)
 
     def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots) -> tuple:
         """Run `call`'s step over the weights and the state, its kind remembered (`calls`)."""
@@ -385,9 +388,9 @@ class Programs:
         """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
         this process (`compile_row_keys`), in how many seconds on the slowest process; and first, with
         `movers`, the programs that change its state between them (`_moving`). Each is lowered in turn and
-        all compile at once, as many as the host's cores compile well (`options.compiled_together`), but a
-        prefill mesh's own programs, which compile in turn: one after another, a server prepared for one
-        prompt waited out every step's compile. Where one's compile writes a weight ahead of a read
+        all compile at once, as many as the host's cores compile well (`options.compiled_together`), a prefill
+        mesh's own programs among them: one after another, a server prepared for one prompt waited out every
+        step's compile. Where one's compile writes a weight ahead of a read
         (`Settling`), the rest of its kind compile again at once, stating none. The movers compile apart
         from the steps, a few small programs, some alike over every pool (`entry_programs`): a step that
         runs one as a larger pool compiles behind it waits for those alone, and no step's failure is
@@ -418,14 +421,16 @@ class Programs:
         return max(self.agreed("a server's row keys", keyed, float)[1])
 
     def _lowered_together(self, over: PoolPrograms, calls: Sequence[Call]) -> tuple[bool, ...]:
-        """Compile at once each step of `calls` not compiled yet; whether each kind then states its weights
-        settled (`Settling`). A pool's processes compile in turn; so does a server where one of several is
-        refused for the devices' memory."""
+        """Compile at once each step of `calls` not compiled yet, beside the prefills on a mesh of their own
+        of those that admit; whether each kind then states its weights settled (`Settling`). A pool's
+        processes compile in turn; so does a server where one of several is refused for the devices'
+        memory."""
         from dew.nn.kernels.templates.compiling import out_of_device_memory
 
         try:
             with compiled_together():
-                for call in calls if len(calls) > 1 and not self.pooled else ():
+                several = len(calls) > 1 or self.apart is not None
+                for call in calls if several and not self.pooled else ():
                     step = over.taken(call.placement, call.admission)
                     if isinstance(step, Dispatched) and call.size not in over.refused:
                         step.lowered(*self._arguments(over, call))
@@ -728,8 +733,9 @@ class Programs:
                 return None
             if self.apart is not None:
                 terms.append(placed_after(*self.apart.prepared(*self._prefill(size, call.admission))))
-            terms.append(placed_after(self.compiled(over, call), placed_bytes(
-                call.admission, jax.tree.map(lambda _: self.landing, call.admission))))
+            step, admission = self.compiled(over, call), self._seating(call)
+            terms.append(placed_after(step, placed_bytes(
+                admission, jax.tree.map(lambda _: self.landing, admission))))
         over.placed[size] = tuple(terms)
         return over.placed[size]
 

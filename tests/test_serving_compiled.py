@@ -131,6 +131,26 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
             model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
+def test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own():
+    """The rows a prefill on a mesh of its own leaves, whose shapes the step that seats them compiles from:
+    its lowering states them, in the block that compiles both, and then its executable (`Dispatched.left`), so
+    its function is traced once. Each size of an admission traced the model again for them."""
+    traced = []
+
+    def prefill(weights, rows, settled=False):
+        traced.append(settled)
+        return {"rows": rows @ weights, "first": rows[:, 0]}
+
+    shapes = jax.ShapeDtypeStruct((4, 8), jnp.float32), jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    program = serving_kernel.Dispatched(options.answering(prefill, static_argnums=(2,)), varying=(1,))
+    with options.compiled_together():
+        beside = program.left(*shapes)
+    program.prepared(*shapes)
+    for left in (beside, program.left(*shapes)):
+        assert {name: leaf.shape for name, leaf in left.items()} == {"rows": (2, 8), "first": (2,)}
+    assert traced == [True]
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
     """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over

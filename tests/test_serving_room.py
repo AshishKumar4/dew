@@ -5,6 +5,7 @@ several processes; each request drawing what it draws alone."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 import threading
 import types
 from pathlib import Path
@@ -127,16 +128,16 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
 def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tmp_path, prefill):
     """A server over two processes, the second's devices alone refusing each program that takes two prompts a
     group for their memory as it compiles, their step, or their prefill on a mesh of its own, of another
-    shape, before it: both hold the steps that admit one and have those refused, before either compiles
-    another (row 19898); once the devices have more room both compile what was refused, and admit two; and
-    each prompt draws what it draws alone."""
+    shape, before it: both hold the steps that admit one and have the narrower of those refused, before
+    either compiles another (row 19898), and ask for no wider one of two; once the devices have more room both
+    compile what was refused, and admit two; and each prompt draws what it draws alone."""
     # Within less than the four minutes a process waits for a vote its peer never casts.
     pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER,
                     **({"devices": 3, "prefill": True} if prefill else {"devices": 1}))
     lone = serving_task(capacity=192)
     lone = lone.bind(initialized(lone.model, key=3))
     for rank, report in enumerate(pool):
-        assert (report["held"], report["refused"]) == ([[1, 64], [1, 128]], [[2, 64], [2, 128]]), pool
+        assert (report["held"], report["refused"]) == ([[1, 64], [1, 128]], [[2, 64]]), pool
         assert report["most"] == 2, pool
         for turn, tokens in enumerate(report["drawn"]):
             key = turn % 2
@@ -380,22 +381,23 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
 
 
 def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compiles(crossover):
-    """A server whose pool's next size still compiles behind its steps, that size's steps lowered and none
-    done: rows withdrawn stop at the next step, which waits for no step's compile, though the program that
-    stops them is the larger pool's too; `Server.release` frees the server's copy of its weights, a compile
-    taking their shapes alone; and the server, handed weights again, serves on."""
+    """A server whose pool's next size still compiles behind its steps, its layout chosen and the step that
+    admits over it lowered and not done: rows withdrawn stop at the next step, which waits for no step's
+    compile, though the program that stops them is the larger pool's too; `Server.release` frees the server's
+    copy of its weights, a compile taking their shapes alone; and the server, handed weights again, serves
+    on."""
     import gc
-    import threading
     import weakref
 
     compiling, released = threading.Event(), threading.Event()
     lone, server, requests = long_rows(2, crossover)
+    behind = itertools.count(1)
 
     def held(event: str, seconds: float, **named: object) -> None:
-        """Keeps the thread that compiled a step of the larger pool until the release."""
+        """Keeps the thread that compiled a step of the larger pool until the release, but for the first,
+        whose compile chooses the pool's layout."""
         if (event == "/jax/core/compile/backend_compile_duration" and "_stepped" in str(named.get("fun_name"))
-                and server.programs.ahead is not None
-                and threading.current_thread().name.startswith("dew-compile")):
+                and threading.current_thread() is not threading.main_thread() and next(behind) > 1):
             compiling.set()
             released.wait()
 
@@ -543,7 +545,10 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     narrow, wide = ((AdmittedSize(1, Piece(width)), whole) for width in (64, 256))
     assert sizes.spared(narrow, wide) == 0.75 > sizes.spared(wide, narrow) > 0
 
-    ledger = Padding(compile_s=1.0, took={decoding: 2.0 ** -6})
+    ledger = Padding(compile_s=1.0)
+    # A pause of the thread that steps is no step's time.
+    for seconds in (2.0 ** -6, 9.0):
+        ledger.timed(decoding, seconds)
     runs = [ledger.paid(decoding, {half: 0.5, quarter: 0.75} if at < 90 else {half: 0.5})
             for at in range(200)]
     paid = [(at, step) for at, step in enumerate(runs, 1) if step is not None]
@@ -557,7 +562,8 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     ledger.compile_s = min(ledger.took.values())
     served(server, requests)
     server.programs.drained()
-    assert min(server.programs.over.decodes).slots < whole.slots
+    over = server.programs.over
+    assert min({*over.decodes}.union(*over.admits.values())).slots < whole.slots
 
 
 def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(crossover):
@@ -579,9 +585,10 @@ def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(cro
 
     server.sizes.read_to = watched
     for text in (prompt, prompt[:100]):
-        assert_drawn_alone(served(server, [(text, budget)]), lone, [(text, budget)])
-        if server.programs.behind is not None:
-            server.programs.behind[1].result()
+        tickets = submitted(server, [(text, budget)])
+        while server.busy:
+            stepped(server)
+        assert_drawn_alone(tickets, lone, [(text, budget)])
     assert not waited
     reaches = {call.placement.reach for call in server.programs.calls.values() if call.admission is None}
     assert None in reaches and len(reaches) > 1

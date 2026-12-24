@@ -135,11 +135,11 @@ class PrefillMesh:
             self.program.dropped(*arguments)
 
     def left(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
-        """The shapes of what `prefilled` returns; it compiles nothing."""
-        model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
+        """The shapes of what `prefilled` returns (`Dispatched.left`), for the step that seats it to compile
+        from."""
+        arguments = self._arguments(*call, shapes=True)
         with self.running():
-            left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
-                model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
+            left = self.program.left(*arguments)
         return _shaped(left, onto)
 
 
