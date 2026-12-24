@@ -1,6 +1,8 @@
 """Attention probability dropout on Rime's attention: a dropping call's forward and gradients on par with the
 reference path's (Check 1) across its visibility's forms and its dtypes."""
 
+import contextlib
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -44,7 +46,9 @@ def _drawing(dtype, *, sinks: bool):
         k = jax.random.normal(k_k, (ROWS, QUERIES, KV_HEADS, WIDTH), dtype)
         v = jax.random.normal(v_k, (ROWS, QUERIES, KV_HEADS, WIDTH), dtype)
         do = jax.random.normal(d_k, (ROWS, QUERIES, HEADS, WIDTH), dtype)
-        return q, k, v, (jax.random.normal(s_k, (HEADS,), dtype) if sinks else None), do, jax.random.key(seed)
+        # The seed's key as its bits, a draw's leaves numbers alone (the call wraps them, `_pulled`).
+        return (q, k, v, (jax.random.normal(s_k, (HEADS,), dtype) if sinks else None), do,
+                jax.random.key_data(jax.random.key(seed)))
 
     return draw
 
@@ -52,14 +56,19 @@ def _drawing(dtype, *, sinks: bool):
 def _pulled(case: dict, implementation: str):
     opts = _keywords(case)
 
-    def run(query, key, value, sinks, dout, rng):
+    def run(query, key, value, sinks, dout, bits):
+        rng = jax.random.wrap_key_data(bits)
+
         def call(q, k, v, s):
             return scaled_dot_product_attention(
                 q, k, v, implementation=implementation, sinks=s,
                 dropout_rate=RATE, dropout_rng=rng, deterministic=False, **opts)
 
-        out, pull = jax.vjp(call, query, key, value, sinks)
-        return (out, *pull(dout))
+        # Rime's arm declares its fp32 products TF32's, as its launch computes them (`TF32_PRODUCTS`).
+        with (jax.default_matmul_precision("tensorfloat32") if implementation == "rime"
+              else contextlib.nullcontext()):
+            out, pull = jax.vjp(call, query, key, value, sinks)
+            return (out, *pull(dout))
 
     return run
 
