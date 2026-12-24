@@ -11,6 +11,7 @@ accepted prefix would have left.
 import collections
 import contextlib
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -222,6 +223,60 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
                                          errors=checkify.user_checks), prompts)
     np.testing.assert_array_equal(speculated, walk[:, :steps])
     assert verified == [True]
+
+
+def kimi_delta(taps: int = 4, heads: int = 4):
+    """Kimi delta attention at a head's widths Rime's staged step takes, its conv of `taps`."""
+    from dew.nn.kda import KimiDeltaAttentionMixer
+
+    return KimiDeltaAttentionMixer(linear_num_heads=heads, linear_head_dim=128, linear_conv_kernel_dim=taps)
+
+
+@attending("reference")
+@pytest.mark.parametrize("mixer", [delta_net, kimi_delta], ids=["gated delta net", "kimi delta attention"])
+def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(mixer):
+    """A gated delta net and Kimi delta attention decoding with Rime's decode named (`delta_decode` 'rime',
+    its conv and norm beside the staged step, `linear.SteppedToken`) on an H100: a speculative block's one
+    verify steps its tokens in one staged launch a layer over the whole block (not a launch a token, nor the
+    chunked op), and so does the commit's fold of the rows keeping a part of them; every row of a block
+    decode emits the greedy walk."""
+    from dew.nn.kernels.lowered import kernel_launches, reached_calls
+
+    model = predictor(mixer=mixer(4))
+    prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
+    rows, block = len(prompts), BLOCK.block
+
+    def committed(params, state, tokens, kept):
+        after, *_ = staged_verify(model, params, state, tokens)
+        return decode_ops(model, params, 0, None).commit(state, after, kept).cache
+
+    with generation.assumed("sm90"), generation.chosen(delta_decode="rime", gated_delta_rule="xla"):
+        params = moved(initialized(model, prompts), jax.random.key(1), 0.3)
+        walk = checked(lambda prompts: drawn(model, params, prompts, GREEDY, steps + BLOCK.block))(prompts)
+        policy = Sampling(temperature=0.0, strategy=BLOCK)
+        speculated = checked(lambda prompts: drawn(model, params, prompts, policy, steps))(prompts)
+        state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
+                                                            decode_ops(model, params, 0, None))[0], params)
+        tokens = jnp.zeros((rows, block), jnp.int32)
+        verify, commit = (jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
+                          for step, given in ((functools.partial(staged_verify, model), (tokens,)),
+                                              (committed, (tokens, jnp.ones(rows, jnp.int32)))))
+    np.testing.assert_array_equal(speculated, walk[:, :steps])
+
+    def stepping(calls) -> collections.Counter:
+        # Each Rime step by its name and the token rows `[rows, tokens]` its queries hold.
+        return collections.Counter((call.name, call.operands[0][:2]) for call in calls
+                                   if call.kind == "rime" and call.name.startswith("recurrence_step"))
+
+    # One staged launch a layer over the verify's whole block, as often as a run makes them (a loop's trips
+    # each: a launch a token loops over the block); the commit's fold one more a layer over the block, the
+    # kept tokens alone stepping (each launch the fold's branch may reach, the verify's set apart).
+    layers, whole = model.num_layers, ("recurrence_step_staged", (rows, block))
+    launched = [(call, times) for call, times in kernel_launches(verify) if stepping([call])]
+    assert stepping(call for call, _ in launched) == {whole: len(launched)}, launched
+    assert sum(times for _, times in launched) == layers, launched
+    folded = stepping(reached_calls(commit)) - stepping(reached_calls(verify))
+    assert folded == {whole: layers}, folded
 
 
 @attending("reference")
@@ -485,6 +540,13 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(speculated, walk)
 
 
+def staged_verify(model, params, state, tokens):
+    """`model`'s staged call of `tokens` (a speculative block's one verify) from its decode `state`, every
+    token fed."""
+    return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
+                                                     rebuilds=False, staging=True)
+
+
 def one_block(model, params, sampling: Sampling, *, depths=None, ops=None):
     """The first block a speculative decode of `sampling` runs after its prompts, each row drafting as deep
     as `depths` says where given, traced: its tokens `[rows, block + 1]` and which it emitted."""
@@ -527,9 +589,10 @@ def test_a_row_past_its_own_draft_draws_as_an_active_row_beside_one_that_drafts_
 @pytest.mark.parametrize("top", [None, 5])
 def test_a_block_runs_its_chain_once_a_distribution_and_drafts_among_its_few_tokens(top):
     """A speculative block runs its chain once for each distribution it reads: the scores each candidate and
-    its last token are judged by, and those it drafted by, none again for the token a rejection draws (row
-    19437). It draws noise as wide as the vocabulary for the target's first token and the one that ends the
-    block, and for each candidate its draft proposes under a top-k over the `k` alone."""
+    its last token are judged by, and in the loop that drafts them those each was drafted by, none again for
+    the token a rejection draws (row 19437). It draws noise as wide as the vocabulary for the target's first
+    token and the one that ends the block, and for each candidate its draft proposes under a top-k over the
+    `k` alone."""
     runs, block = [], 4
 
     @struct.dataclass
@@ -549,11 +612,30 @@ def test_a_block_runs_its_chain_once_a_distribution_and_drafts_among_its_few_tok
             if equation.primitive.name == "random_bits"
             for out in equation.outvars if isinstance(out.aval, ShapedArray)]
     widths = collections.Counter(shape[-1] for shape in drew if shape)
-    drafts = block - 1
+    # The drafts' one loop body beside the verify's slots.
     if top is None:
-        assert len(runs) == (block + 1) + drafts and widths[model.vocab_size] == drafts + 2, (runs, widths)
+        assert len(runs) == (block + 1) + 1 and widths[model.vocab_size] == 1 + 2, (runs, widths)
     else:
-        assert (widths[model.vocab_size], widths[top]) == (2, drafts), widths
+        assert (widths[model.vocab_size], widths[top]) == (2, 1), widths
+
+
+@pytest.mark.parametrize("model, plan", [
+    (lambda: predictor(), {}), (lambda: predictor(num_nextn_predict_layers=2), {}),
+    (lambda: looping(), {"draft_passes": 1})], ids=["a depth", "two depths", "a loop's first pass"])
+def test_a_blocks_program_holds_a_draft_step_once_however_many_tokens_it_drafts(model, plan):
+    """A block that drafts six tokens holds as many matrix products as one that drafts four: each prediction
+    depth's block, or the loop's first passes, one body its drafts share (row 19928: unrolled, a program held
+    one for every token a block drafts, more than a scanned stack's own layers)."""
+    decoder, prompt = model(), jnp.asarray([[1, 2, 3]], jnp.int32)
+    params = initialized(decoder, prompt)
+
+    def products(block: int) -> int:
+        policy = Sampling(temperature=0, strategy=Speculative(block=block, **plan))
+        traced = jax.make_jaxpr(checkify.checkify(one_block(decoder, params, policy),
+                                                  errors=checkify.user_checks))(prompt)
+        return sum(each.primitive.name == "dot_general" for each in programs.equations(traced.jaxpr))
+
+    assert products(7) == products(5)
 
 
 @pytest.mark.parametrize("counts, state, folds", [
@@ -620,9 +702,7 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     def decoded(params, state, token):
         return decode_ops(model, params, 0, None).advance(state, token, jnp.ones(rows, bool)).logits
 
-    def verified(params, state, tokens):
-        return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
-                                                         rebuilds=False, staging=True)
+    verified = functools.partial(staged_verify, model)
 
     def committed(params, state, tokens, kept):
         after, *_ = verified(params, state, tokens)

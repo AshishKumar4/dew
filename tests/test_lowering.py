@@ -355,8 +355,8 @@ PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "
 lane adds its ops here."""
 
 
-PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv"),
-                     "expert layer": ("dew_",)}
+PER_SHARD_KERNELS = {"selective scan": ("selective_scan",),
+                     "packed recurrence": ("recurrence", "depthwise_conv1d"), "expert layer": ("dew_",)}
 """The name prefixes of an op's own kernels, where its step launches others too (a layer's projections, the
 GEMM's; an expert layer's combine of its routes, the routed sum's own selector's, which weighs a device's
 tokens: an H100's 384 fill Rime's one block a token in three waves of its 132 multiprocessors, a split's 192

@@ -1,10 +1,11 @@
-"""The short conv's kernels (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic, and the
-channel walks that take its layout (`templates.recurrence.walks`: the diagonal scan's, RWKV4's).
+"""The short conv's Rime route (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic, and the
+channel walks (`templates.recurrence.walks`: the diagonal scan's, RWKV4's).
 
-Host tests interpret the kernels at small shapes, where they hold the runs a program walks, the pieces
-it writes and each gradient to `xla_conv1d`, with the float64 conv as the truth. The GPU
-tier runs them on the GPU, with the training shapes' tests: there each output's and gradient's float64
-distance is held to XLA's own by tests/reference_error.py's rule.
+Host tests run the route's composites at small shapes, where they lower to their decompositions (the
+meaning Rime's kernels are held to in Rime's own gates), and hold the pieces they write and each gradient to
+`xla_conv1d`, with the float64 conv as the truth. The GPU tier runs Rime's kernels, with the training
+shapes' tests: there each output's and gradient's float64 distance is held to XLA's own by
+tests/reference_error.py's rule.
 """
 
 
@@ -19,7 +20,6 @@ from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from generation_support import RIME_LAUNCHES, interprets
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
-from test_recurrence_chunk import ROUTES, on_route
 
 from dew.nn.kernels import generation, short_conv
 from dew.nn.kernels.short_conv import xla_conv1d
@@ -28,8 +28,7 @@ pytestmark = pytest.mark.kernel
 
 
 DELTA = ((128, 128), (128, 128), (128, None))
-"""A delta rule's pieces at a warpgroup's widths (`templates.recurrence.conv.takes`): queries and keys of one
-128-wide head each, l2-normalised, and values."""
+"""A delta rule's pieces: queries and keys of one 128-wide head each, l2-normalised, and values."""
 
 
 SHARDED_SEEDS = 8
@@ -99,9 +98,8 @@ FP32_SEEDS = 8
 
 
 def kernel_conv(x, weights, activation, shift, *, valid, segments, parts, dtype):
-    return short_conv.conv(x, weights, shift, None if valid is None else valid.astype(jnp.int8), segments,
-                           parts, activation=activation, eps=1e-6, dtype=jnp.dtype(dtype),
-                           interpret=interprets())
+    return short_conv.conv(x, weights, shift, None if valid is None else valid.astype(jnp.int32), segments,
+                           parts, activation=activation, eps=1e-6, dtype=jnp.dtype(dtype))
 
 
 def truth(x, weights, shift, valid, parts, grads, activation=True, segments=None):
@@ -148,26 +146,24 @@ CONV_SHAPES = [
 ]
 PACKED_SHAPES = CONV_SHAPES[4], CONV_SHAPES[6]
 """Packed documents over one long piece, and over three, two of them normalised."""
-CONV_CELLS = [(*dtypes, *shape, route) for route, dtypes, shapes in (
-    (None, (jnp.bfloat16, jnp.bfloat16), CONV_SHAPES), (None, (jnp.float32, jnp.float32), CONV_SHAPES),
-    (None, (jnp.bfloat16, jnp.float32), PACKED_SHAPES),
-    *((route, (jnp.bfloat16, jnp.bfloat16), PACKED_SHAPES) for route in ROUTES if route is not None))
-    for shape in shapes]
-"""Every shape at each input dtype on the interpreter's route. A bf16 input's pieces rounded to fp32 take its
-bf16 pieces' walk but for that rounding, and another route (`ROUTES`: its bundle's copies, its facts' spans)
-a model's bf16: each over packed documents."""
+CONV_CELLS = [(*dtypes, *shape, True) for dtypes, shapes in (
+    ((jnp.bfloat16, jnp.bfloat16), CONV_SHAPES), ((jnp.float32, jnp.float32), CONV_SHAPES),
+    ((jnp.bfloat16, jnp.float32), PACKED_SHAPES)) for shape in shapes] + [
+    (dtype, dtype, shape, ((128, None),), taps, True, False, False, False)
+    for dtype in (jnp.bfloat16, jnp.float32) for shape, taps in (((2, 9), 2), ((1, 700), 4))]
+"""Every shape at each input dtype; a bf16 input's pieces rounded to fp32 over packed documents; and a biased
+conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the output gradients
+themselves, over a short row's few tokens and a long one's."""
 
 
-@pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, route", CONV_CELLS)
-def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, route):
-    """Each piece and the gradients of the projection, the taps and the bias, as XLA computes them, at
-    lengths that leave runs and a tile partly past the end, and over packed documents that start inside a
-    window: bf16 pieces and the projection's bf16 gradient rounded where XLA rounds them, and every fp32 leaf
-    (a call's of fp32 pieces, and the taps' and bias's gradients, fp32 sums over every token whatever the
-    pieces' dtype) on par with XLA's from float64 over seeded draws (check 1), on each route's bundle
-    (`on_route`)."""
-    with on_route(route):
-        computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed)
+@pytest.mark.parametrize("dtype, out, shape, parts, taps, bias, valid, packed, activation", CONV_CELLS)
+def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation):
+    """Each piece and the gradients of the projection, the taps and the bias, as XLA computes them, over
+    normalised and plain pieces, a valid mask and packed documents that start inside a window: bf16 pieces
+    and the projection's bf16 gradient rounded where XLA rounds them, and every fp32 leaf (a call's of fp32
+    pieces, and the taps' and bias's gradients, fp32 sums over every token whatever the pieces' dtype) on par
+    with XLA's from float64 over seeded draws (check 1)."""
+    computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, activation=activation)
 
 
 NARROW = ((24, None),)
@@ -208,98 +204,11 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
                            kernel=public)
 
 
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape, parts, taps", [((2, 9), ((128, None),), 2), ((1, 700), ((128, None),), 4)])
-def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, shape, parts, taps):
-    """A biased conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the
-    output gradients themselves: check 1's leaves of `test_the_kernels_compute_causal_conv1d` on the
-    interpreter's route, over a short row's few tokens and a long one's."""
-    computes_causal_conv1d(dtype, dtype, shape, parts, taps, bias=True, valid=False, packed=False,
-                           activation=False)
-
-
-def test_the_accurate_forms_sum_the_taps_gradient_compensated(accurate_forms):
-    """`test_the_kernels_compute_causal_conv1d`'s long biased row over packed documents under the run's
-    accurate forms, whose backward adds each tap's stage sums compensated into its running sum
-    (`conv._summed_into`'s exact sums, two halves a tap): check 1's leaves on the interpreter's route."""
-    computes_causal_conv1d(jnp.bfloat16, jnp.float32, (1, 700), ((128, None),), 4, bias=True, valid=False,
-                           packed=True)
-
-
-
-def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
-    """The conv pulled back wherever a program calls its pullback: its taps' and bias's gradients summed
-    compensated where its primal ran under the run's accurate forms, in fp32 where under the fast forms
-    (`conv._summed_into`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
-    from generation_support import assert_pulled_as_formed, pulled_across_forms
-
-    parts = ((128, None),)
-    x, weights, shift, _ = operands(1, 700, parts, bias=True)
-    segments = documents(1, 700)
-
-    def pieces(x, weights, shift):
-        return kernel_conv(x, weights, activation=True, shift=shift, valid=None, segments=segments,
-                           parts=parts, dtype=jnp.float32)
-
-    assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
-                                                cotangents(x, parts, jnp.float32)))
-
-
-@pytest.mark.parametrize("route", ROUTES)
-def test_a_packed_rows_long_documents_walk_their_stages_whole(route):
-    """A packed row of three long documents, each past a backward stage and the K-1 tokens either side of it,
-    over a normalised piece and a plain one: its stages inside one document walked with no select of a
-    token's document (`conv._stage_walk`'s solo walk, its norm's sums alike) beside the stages that cross a
-    document's start, check 1's leaves on each route's bundle (`on_route`)."""
-    segments = jnp.asarray(np.repeat(np.arange(1, 4), [300, 250, 150])[None], jnp.int32)
-    with on_route(route):
-        computes_causal_conv1d(jnp.bfloat16, jnp.bfloat16, (1, 700), ((128, 128), (128, None)), 4, bias=True,
-                               valid=False, packed=True, segments=segments)
-
-def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
-    """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
-    `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
-    partials joined apart, `conv._joined`) against every piece's one span, normalised and plain pieces over
-    packed documents that cross the spans' edges: the input's gradient bit for bit, each token's walked
-    alike, and the taps' and bias's gradients, its programs' partials summed in another grouping, on par
-    from float64 over seeded draws (check 1)."""
-    from generation_support import interprets
-
-    from dew.nn.kernels.templates.recurrence import conv, mainloop
-
-    shape, parts = (1, 700), ((128, 128), (128, 128), (256, None))
-    segments = documents(*shape)
-    family, _ = mainloop.issued(jnp.float32)
-
-    def gradients(spanned):
-        def backward(x, weights, shift, grads):
-            return conv.backward(x, weights, shift, None, segments, grads, parts=parts, activation=True,
-                                 eps=1e-6, family=family, interpret=interprets(), spanned=spanned)
-        return backward
-
-    def drawn(seed):
-        x, weights, shift, _ = operands(*shape, parts, bias=True, seed=seed)
-        return x, weights, shift, cotangents(x, parts, jnp.bfloat16, seed=seed + 1)
-
-    own = gradients(tuple(conv.TOKENS * (index + 1) for index in range(len(parts))))
-    one = gradients((conv.TOKENS,) * len(parts))
-    x, weights, shift, grads = drawn(0)
-    np.testing.assert_array_equal(np.asarray(own(x, weights, shift, grads)[0]),
-                                  np.asarray(one(x, weights, shift, grads)[0]))
-
-    def exact(x, weights, shift, grads):
-        _, (_, d_taps, d_bias) = truth(x, weights, shift, None, parts, grads, segments=segments)
-        return d_taps.T, d_bias
-
-    assert_as_exact(jax.jit(lambda *given: own(*given)[1:]), jax.jit(lambda *given: one(*given)[1:]), drawn,
-                    f"the conv backward's own spans {parts}", seeds=FP32_SEEDS, truth_fn=exact)
-
-
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
                            segments=None, kernel=kernel_conv):
-    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`, a packed
-    call's documents `segments` (`documents`' where None), of the conv `kernel` (the kernels' own call where
-    not given) against XLA's."""
+    """`test_the_kernels_compute_causal_conv1d`'s checks, under `activation`, a packed call's documents
+    `segments` (`documents`' where None), of the conv `kernel` (the kernels' own call where not given)
+    against XLA's."""
     segments = (documents(*shape) if segments is None else segments) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
@@ -348,140 +257,37 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
-QWEN_PIECES = ((2048, 128), (2048, 128), (4096, None))
-"""Qwen3.5's normalised conv pieces."""
-
-
-@pytest.mark.parametrize(("target", "length", "packed", "pieces", "taps", "dtype"), [
-    pytest.param("sm90", 1536, True, QWEN_PIECES, 4, jnp.bfloat16, id="a training row on an H100"),
-    pytest.param("sm103", 1585, True, QWEN_PIECES, 4, jnp.bfloat16, id="a ragged training row on a B300"),
-    pytest.param("sm100", 8, False, QWEN_PIECES, 4, jnp.bfloat16, id="a decode step on a B200"),
-    pytest.param("sm120", 4096, True, ((1024, 256),), 2, jnp.float32, id="wide fp32 heads on a small block")])
-def test_a_convs_training_step_compiles_spill_free(target, length, packed, pieces, taps, dtype):
-    """A normalised conv's forward and backward (Qwen3.5's pieces, or fp32 heads whose staged slots pass a
-    consumer card's 99 KiB block) compiled for `target` (compile-only), a training row, a ragged one and a
-    decode step's one turn: every kernel within its block and registers, none spilled."""
+def test_rwkv4s_channel_walk_spans_are_as_long_as_their_checkpoints_fit():
+    """RWKV4's channel walk over a row of 8,192 tokens and 4,096 channels on an H100 walks the spans its
+    waves finish soonest at among those whose checkpoints its backward keeps a turn fit each resident
+    program's share of a multiprocessor's shared memory (`walks.walk`), past the 128 tokens that once capped
+    them; its training step, its template named and compiled for an H100 (compile-only), holds that memory
+    and spills nothing (`mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    shaped, channels = jax.ShapeDtypeStruct, sum(width for width, _ in pieces)
-    documents = shaped((1, length), jnp.int32) if packed else None
-
-    def step(x, weights, documents, *grads):
-        def conv(x, weights):
-            return short_conv.conv(x, weights, None, None, documents, pieces, activation=True, eps=1e-6,
-                                   dtype=jnp.dtype(dtype), interpret=False)
-
-        out, pull = jax.vjp(conv, x, weights)
-        return out, pull(grads)
-
-    operands = (shaped((1, length, channels), dtype), shaped((channels, taps), jnp.float32), documents,
-                *(shaped((1, length, width), dtype) for width, _ in pieces))
-    case = KernelCase(f"a {length}-token conv", lambda: (step, operands))
-    (record,) = compile_mosaic_kernels([case], target)
-    assert record["kernels"] and not mosaic_failures([record]), mosaic_failures([record])
-
-
-def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
-    """A conv's taps the kernels take as a thread's registers hold its backward walk's turn of a token
-    (`short_conv.CONV`'s 'taps'): Qwen4's per-layer embedding's dilated conv, four taps three tokens apart
-    (ten wide, 8,192 bf16 channels), which XLA's conv took on a B300 where the kernels unrolled two to eight
-    taps, its forward and backward compiled for a B300 (compile-only) without a spill; 20 taps, whose walk a
-    thread holds at one channel a thread where two passed its registers; and 64 taps, whose walk no thread
-    holds at any layout, refused for its taps alone."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def case(taps, *, packed: bool):
-        bf16 = jnp.dtype(jnp.bfloat16)
-        return short_conv.ConvCase(placed=True, whole=True, shape=(1, 4096, 8192), dtype=bf16, out=bf16,
-                                   taps=taps, parts=((8192, None),), packed=packed)
-
-    kernel = short_conv.CONV.kernel("mosaic_gpu")
-    with generation.assumed("sm103", interpreted=True):
-        assert kernel.refused(case(10, packed=True)) is None
-        assert kernel.refused(case(20, packed=True)) is None
-        assert kernel.refused(case(40, packed=False)) is None
-        packed_refusal = kernel.refused(case(40, packed=True))
-        refusal = kernel.refused(case(64, packed=False))
-    assert packed_refusal is not None and packed_refusal.code == "taps", packed_refusal
-    assert refusal is not None and refusal.code == "taps", refusal
-
-    def call(*, packed: bool):
-        def _run():
-            def step(x, taps, documents, dy):
-                def conv(x, taps):
-                    return short_conv.conv(x, taps, None, None, documents, ((8192, None),), activation=True,
-                                           eps=1e-6, dtype=jnp.bfloat16, interpret=False)
-
-                out, pullback = jax.vjp(conv, x, taps)
-                return out, pullback(dy)
-
-            docs = jax.ShapeDtypeStruct((1, 1536), jnp.int32) if packed else None
-            return step, (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),
-                          jax.ShapeDtypeStruct((8192, 10), jnp.bfloat16),
-                          docs,
-                          (jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16),))
-
-        return _run
-
-    found = compile_mosaic_kernels([
-        KernelCase("a ten-tap conv on a B300", call(packed=False)),
-        KernelCase("a packed ten-tap conv on a B300", call(packed=True)),
-    ], "sm103")
-    assert not mosaic_failures(found), mosaic_failures(found)
-    for record in found:
-        launched = [k["kernel"] for k in record["kernels"]]
-        backward = [kernel for kernel in launched if "short_conv_backward" in kernel]
-        assert backward and any("short_conv" in kernel for kernel in set(launched) - set(backward)), launched
-
-
-@pytest.mark.parametrize("walk", ["diagonal scan", "rwkv4"])
-def test_a_channel_walks_spans_are_as_long_as_their_checkpoints_fit(walk):
-    """A channel walk (the diagonal scan's, RWKV4's) over a row of 8,192 tokens and 4,096 channels on an H100
-    walks the spans its waves finish soonest at among those whose checkpoints its backward keeps a turn fit
-    each resident program's share of a multiprocessor's shared memory (`walks.walk`), past the 256 and 128
-    tokens that once capped them; its training step, its template named and compiled for an H100
-    (compile-only), holds that memory and spills nothing (`mosaic_failures`)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.diagonal import diagonal_scan
     from dew.nn.kernels.rwkv4 import wkv4
     from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.recurrence import diagonal, wkv4 as wkv4_walk
+    from dew.nn.kernels.templates.recurrence import wkv4 as wkv4_walk
 
     rows, length, channels = 1, 8192, 4096
     bf16, f32, S = jnp.bfloat16, jnp.float32, jax.ShapeDtypeStruct
-    family = bundles.of("sm90", f32)
     with generation.assumed("sm90"):
-        if walk == "diagonal scan":
-            shape = diagonal.walk(rows, length, channels, bf16, family, interpret=False)
-        else:
-            shape = wkv4_walk.walk(rows, length, channels, family, interpret=False)
-    assert shape.span > (256 if walk == "diagonal scan" else 128), shape
+        shape = wkv4_walk.walk(rows, length, channels, bundles.of("sm90", f32), interpret=False)
+    assert shape.span > 128, shape
 
     def call():
         tokens = S((rows, length, channels), bf16)
-        if walk == "diagonal scan":
-            operands, choice = (tokens, S((rows, length, channels), f32)), "diagonal_scan"
-
-            def scanned(x, g):
-                return diagonal_scan(x, g)[0]
-        else:
-            operands, choice = (S((channels,), f32), S((channels,), f32), tokens, tokens), "wkv4"
-
-            def scanned(decay, first, key, value):
-                return wkv4(decay, first, key, value)[0]
+        operands = (S((channels,), f32), S((channels,), f32), tokens, tokens)
 
         def trained(*given):
-            with generation.chosen(**{choice: "mosaic_gpu"}):
-                out, pull = jax.vjp(scanned, *given)
+            with generation.chosen(wkv4="mosaic_gpu"):
+                out, pull = jax.vjp(lambda *given: wkv4(*given)[0], *given)
                 return pull(out)
 
         return trained, operands
 
-    found = compile_mosaic_kernels([KernelCase(f"{walk}'s walk over {length} tokens", call)], "sm90")
+    found = compile_mosaic_kernels([KernelCase(f"rwkv4's walk over {length} tokens", call)], "sm90")
     assert not mosaic_failures(found), mosaic_failures(found)
 
 

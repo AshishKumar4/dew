@@ -303,11 +303,11 @@ def distillation(teacher=None, dtype=jnp.float32):
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_path):
     """A LoRA run whose frozen base the CPU owns stores it banked; a fresh
-    process loads it through `dew.pipeline` with its layers spread back: the
-    trained model's record and every leaf of the trained state, to the bit,
-    so the function the run trained; and generates from it. Its logits are
-    no bitwise claim: its stack compiles plain where this test's scans
-    (`scanned_stacks`), two programs XLA holds to no common bits."""
+    process loads it through `dew.pipeline`: the trained model's record and
+    every leaf of the trained state, to the bit, read by its layers' names
+    (`stored_layers`: the task holds like layers stacked), so the function the
+    run trained; and generates from it. Its logits are no bitwise claim: the
+    two compile their stacks apart, two programs XLA holds to no common bits."""
     import json
     import subprocess
     import sys
@@ -332,9 +332,10 @@ def test_a_cpu_owned_lora_run_loads_through_the_pipeline_in_a_fresh_process(tmp_
     held = tmp_path / "held.npz"
     script = "\n".join((
         "import json, dew, jax, numpy as np, jax.numpy as jnp",
+        "from dew.nn.backbones.layer_names import stored_layers",
         "from dew.registry import ModelConfig, to_record",
         f"task = dew.pipeline({str(tmp_path / 'run')!r}, ema=False)",
-        "leaves = jax.tree_util.tree_leaves_with_path(task.variables)",
+        "leaves = jax.tree_util.tree_leaves_with_path(stored_layers(task.model, task.variables))",
         "saved = {jax.tree_util.keystr(path): np.asarray(leaf) for path, leaf in leaves}",
         f"np.savez({str(held)!r}, **saved)",
         "tokens = task(jnp.asarray([[1, 2, 3, 4]]), max_new_tokens=2, key=0).tokens",

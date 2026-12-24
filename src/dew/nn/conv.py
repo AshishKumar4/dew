@@ -33,6 +33,8 @@ from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from jax.typing import DTypeLike
 
+from dew._devices import on_cuda
+
 from . import programs
 from .derivatives import Realization, Statement, bind
 from .flops import conv_flops
@@ -171,7 +173,7 @@ def _conv_general_dilated(
             dilated = (functools.partial(_polyphase_depthwise_3x3, precision=precision)
                        if lhs.dtype == jnp.bfloat16 else _materialized_depthwise_3x3)
         return jax.lax.platform_dependent(
-            lhs, rhs, cuda=convolve if dilation[0] == 1 else lambda x, w: dilated(x, w, dilation[0]),
+            lhs, rhs, **on_cuda(convolve if dilation[0] == 1 else lambda x, w: dilated(x, w, dilation[0])),
             default=convolve)
     numbers = jax.lax.conv_dimension_numbers(lhs.shape, rhs.shape, dimension_numbers)
     # Float32 operands and results alone, the route measured: a 16-bit convolution's partials would round to

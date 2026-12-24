@@ -50,30 +50,59 @@ _permute = _permutation(padded=False)
 padded_rows = _permutation(padded=True)
 
 
-def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
-    """`jnp.argsort(ids, **sort)` of expert ids in `[0, bound]` (a dropped slot's sentinel `bound` among
-    them), keyed as the unsigned integers of the fewest of 16 and 32 bits that hold them, int32 out: XLA's
-    GPU sort runs an unsigned or 32-bit key beside its order as one radix sort (CUB's) and a signed 16-bit
-    one, a router's int16 ids, as a bitonic network of stages over every element."""
+class ExpertOrder(NamedTuple):
+    """Slots in their experts' order (`expert_order`)."""
+
+    slots: jax.Array
+    """The slot at each place, int32."""
+    ids: jax.Array
+    """Its expert, as the sort leaves the ids it ordered: no gather of them by `slots`."""
+
+    def runs(self, experts: int) -> tuple[jax.Array, jax.Array]:
+        """Where each of the first `experts` experts' slots start in the order and how many it has,
+        `[experts]` int32, found in the sorted ids: a count of them (`jnp.bincount`) adds one atomically for
+        each slot, into zeros a GPU writes or copies for each count."""
+        find = functools.partial(jnp.searchsorted, self.ids, jnp.arange(experts, dtype=self.ids.dtype),
+                                 method="scan_unrolled")
+        starts = find(side="left").astype(jnp.int32)
+        return starts, find(side="right").astype(jnp.int32) - starts
+
+
+def expert_order(ids: jax.Array, bound: int) -> ExpertOrder:
+    """The slots of `ids`, expert ids in `[0, bound]` (a dropped slot's sentinel `bound` among them), sorted
+    by expert and each expert's by slot, keyed as the unsigned integers of the fewest of 16 and 32 bits that
+    hold them: XLA's GPU sort runs an unsigned or 32-bit key beside its order as one radix sort (CUB's) and a
+    signed 16-bit one, a router's int16 ids, as a bitonic network of stages over every element."""
     keys = ids.astype(jnp.uint16 if bound <= jnp.iinfo(jnp.uint16).max else jnp.uint32)
-    return jnp.argsort(keys, **sort).astype(jnp.int32)
+    ordered, slots = jax.lax.sort((keys, jnp.arange(ids.size, dtype=jnp.int32)), num_keys=1)
+    return ExpertOrder(slots, ordered.astype(ids.dtype))
+
+
+def slot_tokens(order: jax.Array, top_k: int) -> jax.Array:
+    """The token of each slot of `order`, `top_k` slots a token. A slot is no negative number, whose floor XLA
+    would find by a comparison launched on its own."""
+    return jax.lax.div(order, jnp.asarray(top_k, order.dtype))
 
 
 def _inverted(order: jax.Array) -> jax.Array:
-    """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once."""
-    return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
+    """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once and none
+    read as a negative one."""
+    return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True,
+                                               wrap_negative_indices=False)
 
 
 def _local_capacity_positions(indices: jax.Array, num_experts: int) -> tuple[jax.Array, jax.Array]:
     local_len, top_k = indices.shape[-2], indices.shape[-1]
     flat = indices.reshape(-1, local_len * top_k)
-    order = expert_order(flat, num_experts, axis=-1, stable=True)
-    queued = jnp.take_along_axis(flat, order, axis=-1)
-    counts = jax.vmap(functools.partial(jnp.bincount, length=num_experts))(flat)
-    starts = jnp.cumsum(counts, axis=-1) - counts
-    places = jnp.arange(local_len * top_k) - jnp.take_along_axis(starts, queued, axis=-1)
+
+    def queued(ids: jax.Array) -> tuple[ExpertOrder, jax.Array, jax.Array]:
+        order = expert_order(ids, num_experts)
+        return order, *order.runs(num_experts)
+
+    order, starts, counts = jax.vmap(queued)(flat)
+    places = jnp.arange(local_len * top_k) - jnp.take_along_axis(starts, order.ids, axis=-1)
     rows = jnp.arange(flat.shape[0])[:, None]
-    positions = jnp.zeros(flat.shape, places.dtype).at[rows, order].set(places, unique_indices=True)
+    positions = jnp.zeros(flat.shape, places.dtype).at[rows, order.slots].set(places, unique_indices=True)
     return positions.reshape(indices.shape), counts
 
 
@@ -134,8 +163,8 @@ def capacity_positions(indices: jax.Array, num_experts: int,
 
 
 def _routes(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
-    """Each slot's token row (`tokens[rows]`: `rows` the slots' tokens in the experts' order, `order // top_k`
-    of the sorted slots `order`, and `table` each token's `top_k` slots, `[tokens, top_k]`, the order's
+    """Each slot's token row (`tokens[rows]`: `rows` the slots' tokens in the experts' order (`slot_tokens`
+    of the sorted slots `order`), and `table` each token's `top_k` slots, `[tokens, top_k]`, the order's
     inverse), bound with a reverse that reads each route's cotangent at its slot (`table`) and sums a
     token's `top_k` in at least fp32, rounded once: no scatter, where JAX's transpose of the gather adds
     every route's row into its token atomically."""
@@ -227,7 +256,7 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
 
     def cotangent_of(index: int):
         if index == 0:
-            return (summed[order // top_k] * weights.astype(wide).ravel()[order][:, None]).astype(
+            return (summed[slot_tokens(order, top_k)] * weights.astype(wide).ravel()[order][:, None]).astype(
                 projected.dtype)
         if index == 1:
             table = inverse.reshape(rows, top_k)

@@ -47,6 +47,7 @@ from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _cache, _environment, _facts
+from dew._devices import on_cuda
 from dew.algebra import tangents
 from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from dew.nn.derivative_kinds import Protected
@@ -725,7 +726,7 @@ def _softplus_value(x) -> jax.Array:
     def native(value: jax.Array) -> jax.Array:
         return jax.nn.softplus(value.astype(at_least_fp32(value.dtype))).astype(value.dtype)
 
-    return jax.lax.platform_dependent(given, cuda=native, rocm=native, default=softplus_series)
+    return jax.lax.platform_dependent(given, **on_cuda(native), rocm=native, default=softplus_series)
 
 
 softplus = contracted("test_softplus_holds_every_order")(tangents.derived(_softplus_value, "softplus"))
@@ -2159,7 +2160,7 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
     step's draw read them three times: 0.16 ms of a step at 128 rows of
     Qwen3-0.6B on an RTX 4080, the same bits (docs/performance.md)."""
     return jax.lax.platform_dependent(
-        logits, cuda=lambda x: jax.lax.optimization_barrier(x.astype(jnp.bfloat16)).astype(x.dtype),
+        logits, **on_cuda(lambda x: jax.lax.optimization_barrier(x.astype(jnp.bfloat16)).astype(x.dtype)),
         default=lambda x: rounded_to(x, jnp.bfloat16))
 
 
@@ -2242,7 +2243,7 @@ def bf16_held_product(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, whol
             lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), dimension_numbers,
             precision=jax.lax.Precision.DEFAULT, preferred_element_type=jnp.bfloat16))
 
-    return jax.lax.platform_dependent(lhs, rhs, cuda=written, default=rounded)
+    return jax.lax.platform_dependent(lhs, rhs, **on_cuda(written), default=rounded)
 
 
 def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.Array:

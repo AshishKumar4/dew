@@ -4,6 +4,7 @@ pipeline stacks them under (`stage_view`). The decoder's `stack` reads them here
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -19,6 +20,7 @@ from dew.mesh import LayoutRefused
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
+from ..kv_cache import STAGED
 from ..precision import at_least_fp32
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
@@ -47,19 +49,36 @@ block or its coda, whose like layers it scans where the run names no layer scan 
 trace's state, no kernel's price."""
 
 
-def scanned() -> bool:
-    """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
-    residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped decoder's parts
-    scan their like layers unless the run names separate calls: each part, and each pass of its block again,
-    would trace, lower and compile every layer (rows 16223, 16551). On an Explicit mesh (such as a gathered
-    loop's region, `loop_gathering._placed_passes`), stackability is derived from actual per-layer leaf
-    placements (`_explicit_stackable`, row 17118)."""
+def scanned(decoder: CausalTransformer | None = None) -> bool:
+    """Whether a stack scans its like layers, as the run names (`layer_scan`) or, where it names neither form,
+    as follows. Layers a store holds apart, a training step's, run as separate calls: a scan saves compilation
+    work but can copy residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped
+    decoder's parts scan their like layers: each part, and each pass of its block again, would trace, lower
+    and compile every layer (rows 16223, 16551). So does `decoder`, bound to a store that holds its
+    parameters' runs stacked on one stage (a decode's, `decoding`): each layer reads its rows where the run
+    lies, which separate calls would cut out of it again, and the program holds each run's body once whatever
+    its depth. On an Explicit mesh (such as a gathered loop's region, `loop_gathering._placed_passes`),
+    stackability is derived from actual per-layer leaf placements (`_explicit_stackable`, row 17118)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return LOOPED.get()
+    if LOOPED.get():
+        return True
+    held = {} if decoder is None else decoder.variables.get('params', {})
+    return 'stages' in held and stage_count(held) == 1
+
+
+def decoding() -> contextlib.AbstractContextManager[None]:
+    """Within the block a store is laid out as a decode reads it (`layer_names.scanned_store`): each run of
+    like layers stacked for its scan (`scanned`), unless the run names separate calls. A decode keeps no
+    residual for a scan to copy, the cost a training step's separate calls spare it. Unrolled, a server's
+    every step traced, lowered and compiled each of its layers, each pass of a looped block again."""
+    from dew.nn.kernels import generation
+
+    named = generation.kernel_named(generation.Choice.LAYER_SCAN)
+    return contextlib.nullcontext() if named is not None else generation.chosen(layer_scan="scanned")
 
 
 def _explicit_stackable(decoder: CausalTransformer, view: StackView) -> bool:
@@ -164,7 +183,7 @@ def _held_apart(decoder: CausalTransformer, span: tuple[int, int] | None):
     """A plain call over stacked weights or cache reads the corresponding layers. Skip the
     mapping when no collection needs it."""
     if (decoder.is_initializing() or pipeline_stages() > 1
-            or (scanned() and not (captures_any_method(decoder) and not _fetched(decoder, span)))):
+            or (scanned(decoder) and not (captures_any_method(decoder) and not _fetched(decoder, span)))):
         return None
     staged = stored_by_stage(decoder.variables)
     # Ordinary per-layer weights and caches need no scan view. A residual walk can call this
@@ -200,7 +219,10 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
                and decoder.is_mutable_collection('cache') and not _fetched(decoder, None)
                and not weights_on_host(decoder.variables) and not captures_any_method(decoder)
                and not view.holds(held) and not view.formed(held))
-    return (*view.banked, *formed, *(('cache',) if opening else ()))
+    formed = (*view.banked, *formed, *(('cache',) if opening else ()))
+    # What a staged call keeps of each token (`STAGED`) lies as the cache beside it, by whose paths a commit
+    # reads it (`staged_steps.committed`): cut back onto its layers, a run's would be found at none of them.
+    return formed if 'cache' not in formed or STAGED in formed else (*formed, STAGED)
 
 
 class ScannedSpan:
@@ -254,7 +276,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                                prior_bank, store, initialize=True)
         return unrolled(x, first, end)
     reading = isinstance(prior_bank, ReadBank | SpanReads) or spanned
-    if stages == 1 and not reading and not scanned():
+    if stages == 1 and not reading and not scanned(decoder):
         return unrolled(x, first, end)
     staged = stored_by_stage(decoder.variables)
     banked = () if staged else decoder.banked_collections(span)
@@ -368,8 +390,8 @@ def resident_view(decoder: CausalTransformer, span: tuple[int, int] | None = Non
                   banked: bool = False) -> StackView:
     """Read a whole scan plan or the runs belonging to this span. Only resident layers can
     share a periodic body. A layer provider ends its run to publish to the next layer."""
-    periodic = (scanned() and not banked and not decoder.provides and 'streaming' not in decoder.variables
-                and not weights_on_host(decoder.variables))
+    periodic = (scanned(decoder) and not banked and not decoder.provides
+                and 'streaming' not in decoder.variables and not weights_on_host(decoder.variables))
     parts = decoder.loop_spans()
     if span is not None:
         parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts

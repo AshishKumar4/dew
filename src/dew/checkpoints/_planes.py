@@ -745,13 +745,15 @@ async def place_plane_slice(
 
     chunks = read.chunks(shard_slices)
     if memory_kind not in DEVICE_MEMORY:
-        # Oversized shard placed in host memory: its tiles gathered on the host, where it lies, and put once:
-        # no device program may concatenate tiles in host memory (`on_host_memory`).
-        whole = np.empty(shard_shape, dtype=read.out_dtype)
-        for g_idx, l_idx, raw_bytes in chunks:
-            async with read.reserved(raw_bytes):
+        # Oversized shard placed in host memory: its tiles gathered on the host, where it lies, and put once
+        # (no device program may concatenate tiles in host memory, `on_host_memory`), under one reservation
+        # its whole charge clamps to the limiter's ceiling: no other read stages beside its gathered copy, and
+        # its tiles decode within it until the copy lands.
+        async with read.reserved(shard_raw):
+            whole = np.empty(shard_shape, dtype=read.out_dtype)
+            for g_idx, l_idx, _ in chunks:
                 whole[l_idx] = await read.decoded(g_idx)
-        return await put_ready(whole)
+            return await put_ready(whole)
     # Oversized shard: stage bounded host tiles directly to device and concatenate on device.
     split_axis = next((ax for ax, s in enumerate(chunks[0][1])
                        if (s.stop or 0) - (s.start or 0) < shard_shape[ax]), 0)

@@ -62,9 +62,9 @@ class RelativeBias:
     ones), clipped to `clip` where given (`clipped`) and scaled by the query's temperature where
     `temperature`, against a learned `[rank, extent]` bank (`relative_bank`, at zeros), read at the
     query's distance from each key (its place less the key's) and zero outside `[0, extent)` (Inkling 2,
-    modeling_inkling2_loop.py:231-262). It enters the logits as a `[B, H, Q, K]` dense bias in at least fp32
-    beside the call's own (`AttentionMetadata.position_bias`), O(Q K) memory at a prefill: a bias the fused
-    kernels take where they take a dense one, the reference's elsewhere."""
+    modeling_inkling2_loop.py:231-262). It enters the logits in at least fp32 beside the call's own
+    (`AttentionMetadata.position_bias`), in the form its route reads (`RelativeTerms`), a `[B, H, Q, K]` dense
+    bias where it reads no other."""
 
     rank: int
     extent: int
@@ -88,31 +88,32 @@ def relative_logits(states: jax.Array, bank: jax.Array, query_places: jax.Array,
 def _relative_read(states: jax.Array, bank: jax.Array, distance: jax.Array) -> jax.Array:
     """Each query's relative states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]` in at least
     fp32, read at each of its columns' `distance` `[B or 1, Q, C]` (int32) and zero outside `[0, extent)`:
-    `[B, H, Q, C]`, the one projection and lookup `relative_logits` and `relative_band` share."""
+    `[B, H, Q, C]`, the one projection and lookup every form of the bias shares. A query's heads read one
+    distance a column, so its lookup takes them together: XLA writes a gather's index out over every entry
+    and axis it names, 48 GiB of it over the heads of 64 prompts of 512 tokens in a cache of 4096."""
     extent = bank.shape[-1]
     wide = at_least_fp32(jnp.result_type(states, bank))
     profile = computed_einsum("bqhr,re->bhqe", states, bank, dtype=wide)
-    index = jnp.broadcast_to(jnp.clip(distance, 0, extent - 1)[:, None],
-                             (profile.shape[0], profile.shape[1], *distance.shape[1:]))
-    read = jnp.take_along_axis(profile, index, axis=-1)
+    places = jnp.broadcast_to(distance, (profile.shape[0], *distance.shape[1:]))
+    # A query's heads `[H, extent]` at its columns' one distance each.
+    heads = jax.vmap(lambda each, at: jnp.take(each, at, axis=-1, mode="clip"), in_axes=(1, 0), out_axes=1)
+    read = jax.vmap(heads)(profile, places)
     return jnp.where(((distance >= 0) & (distance < extent))[:, None], read, jnp.zeros((), wide))
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class RelativeTerms:
-    """A relative bias in both the forms a route may take (`attention.RouteBias`): each query's relative
-    states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]`, its queries at `query_slots` and its
-    keys at `key_slots`: a whole call's own tokens at their indices from the first key, or a cached block's
-    queries at their own slots from each row's first (`offset`, `[B]`; a padded query's slot negative). Its
-    band (`relative_band`) for the routes that read one, its writing out (`relative_logits`) for every
-    other, each formed only where a route reads it."""
+    """A relative bias in each form a route may take, formed only where one reads it: each query's relative
+    states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]`, its keys at their indices (`key_slots`)
+    and a row's queries at one of them after another (`query_slots`, `[B, Q]` or `[Q]`, -1 for padding): a
+    whole call's own tokens, or a cached call's slots. Any route takes them (`attention.RouteBias`), Rime's
+    launch its band (`relative_band`) and every other its writing out (`relative_logits`)."""
 
     states: jax.Array
     bank: jax.Array
     query_slots: jax.Array
     key_slots: jax.Array
-    offset: jax.Array | None = None
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -128,11 +129,8 @@ class RelativeTerms:
         return at_least_fp32(jnp.result_type(self.states, self.bank))
 
     def band(self):
-        """The band about each query (`relative_band`), the keys at their indices: a whole call's queries at
-        theirs, a cached block's at their slots."""
-        if self.offset is None:
-            return relative_band(self.states, self.bank, jnp.zeros((), jnp.int32))
-        return relative_band(self.states, self.bank, self.offset, query_slots=self.query_slots)
+        """The band about each query (`relative_band`)."""
+        return relative_band(self.states, self.bank, jnp.atleast_2d(self.query_slots))
 
     def dense(self, keys: int) -> jax.Array:
         """The bias written out over the call's `keys` (`relative_logits`), `[B, H, Q, K]`."""
@@ -142,47 +140,37 @@ class RelativeTerms:
         return relative_logits(self.states, self.bank, self.query_slots, self.key_slots)
 
 
-def relative_band(states: jax.Array, bank: jax.Array, offset: jax.Array,
-                  query_slots: jax.Array | None = None):
+def relative_band(states: jax.Array, bank: jax.Array, slots: jax.Array):
     """`relative_logits`' bias as a band (`attention.BandBias`): each query's relative states `states` `[B, Q,
-    H, rank]` against `bank` `[rank, extent]`, read at the query's place less each key's within its band and
-    zero outside `[0, extent)`, the keys at their indices and each query at its index plus `offset` (`[]` or
-    `[B]` int32: 0 for a prefill from the first key, a chunk's first place for a chunked one), or at its own
-    slot (`query_slots` `[B, Q]`: a cached block's, from each row's first, `offset`; a padded query's
-    negative, which reads nothing), each within its band where it lies within a `band.BAND_GROUP` of its
-    row's first. Formed a `band.BAND_GROUP` of queries at a time, each group's `[B, H, BAND_GROUP, extent]`
-    products gathered into its band and dropped, so no call holds every query's products beside the band
-    they are read into (an Inkling 2 prefill's 32768 queries' would hold 3.2 GiB a layer beside it). A
-    caller whose places are neither (counted places, `attention_key_positions`) takes `relative_logits`."""
+    H, rank]` against `bank` `[rank, extent]`, read at the query's slot less each key's within its band and
+    zero outside `[0, extent)`, the keys at their indices and the queries at `slots` of them as a band's lie
+    (`[B or 1, Q]` int32, `band.band_origins`). Formed a `band.BAND_GROUP` of queries at a time, each
+    group's `[B, H, BAND_GROUP, extent]` products gathered into its band and dropped, so no call holds every
+    query's products beside the band they are read into (an Inkling 2 prefill's 32768 queries' would hold
+    3.2 GiB a layer beside it). A caller whose places are not its keys' indices in turn (counted places,
+    `attention_key_positions`) takes `relative_logits`."""
     from .attention import BandBias
     from .kernels.templates import band
 
     batch, queries, heads, _ = states.shape
-    extent = bank.shape[-1]
-    wide = at_least_fp32(jnp.result_type(states, bank))
-    width = band.band_width(extent)
-    group = max(1, min(queries, band.BAND_GROUP))
+    extent, group = bank.shape[-1], band.BAND_GROUP
+    width, origins = band.band_width(extent), band.band_origins(slots, extent)
+    if not queries:
+        wide = at_least_fp32(jnp.result_type(states, bank))
+        return BandBias(jnp.zeros((batch, heads, 0, width), wide), origins, extent)
+
+    def banded(rows: jax.Array, leads: jax.Array) -> jax.Array:
+        # A column's distance is the query's from its band's first key less the column.
+        return _relative_read(rows, bank, leads[:, :, None] - jnp.arange(width, dtype=jnp.int32))
+
+    leads = slots - origins
+    if queries <= group:
+        return BandBias(banded(states, leads), origins, extent)
     groups = -(-queries // group)
-    padded = jnp.pad(states, ((0, 0), (0, groups * group - queries), (0, 0), (0, 0)))
-    offset = jnp.asarray(offset, jnp.int32)
-    origins = band.band_origins(offset, groups * group, extent)
-    # Each query's place, a padded one's none (-1).
-    places = (jnp.reshape(offset, (-1, 1)) + jnp.arange(queries, dtype=jnp.int32)[None, :]
-              if query_slots is None else jnp.reshape(jnp.asarray(query_slots, jnp.int32), (-1, queries)))
-    places = jnp.pad(places, ((0, 0), (0, groups * group - queries)), constant_values=-1)
-
-    def banded(index):
-        first = index * group
-        rows = jax.lax.dynamic_slice_in_dim(padded, first, group, axis=1)
-        at = jax.lax.dynamic_slice_in_dim(places, first, group, axis=1)
-        # Column c's distance: the query's place less its key's (`band_origins`' origin plus c); a query at
-        # no place reads nothing, whatever its band's origin.
-        lead = at - jax.lax.dynamic_slice_in_dim(origins, first, group, axis=1)
-        columns = jnp.arange(width, dtype=jnp.int32)[None, None, :]
-        return _relative_read(rows, bank, jnp.where((at >= 0)[:, :, None], lead[:, :, None] - columns, -1))
-
-    if groups == 0:
-        return BandBias(jnp.zeros((batch, heads, 0, width), wide), offset, extent)
-    by_group = jax.lax.map(banded, jnp.arange(groups))
+    padded = [jnp.pad(each, ((0, 0), (0, groups * group - queries), *((0, 0),) * (each.ndim - 2)))
+              for each in (states, leads)]
+    by_group = jax.lax.map(lambda index: banded(*(
+        jax.lax.dynamic_slice_in_dim(each, index * group, group, axis=1) for each in padded)),
+        jnp.arange(groups))
     values = jnp.moveaxis(by_group, 0, 2).reshape(batch, heads, groups * group, width)[:, :, :queries]
-    return BandBias(values, offset, extent)
+    return BandBias(values, origins, extent)

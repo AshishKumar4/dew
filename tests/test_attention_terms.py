@@ -155,39 +155,29 @@ def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts
 
     np.testing.assert_array_equal(run_rel(places), run_rel(None))
 
-    # `relative_band.dense` equals `relative_logits`, groups products per `BAND_GROUP`, and handles empties.
-    for extent, offset in ((1, 0), (5, 37), (300, [0, 1000]), (1024, 1)):
+    # `relative_band.dense` equals `relative_logits` wherever a row's padding lies among its queries (a share
+    # of them, and each row's first), groups products per `BAND_GROUP`, and handles empties.
+    for extent, offset, padding in ((1, 0, 0), (5, 37, 0.5), (300, [0, 1000], 0), (1024, 1, 0.1)):
         brng = np.random.default_rng([0x13138, extent])
         starts = np.broadcast_to(np.asarray(offset, np.int32), (2,))
         keys = BAND_QUERIES + int(starts.max())
         states = jnp.asarray(brng.integers(-3, 4, (2, BAND_QUERIES, 2, 3)), jnp.float32)
         bank = jnp.asarray(brng.integers(-3, 4, (3, extent)), jnp.float32)
-        offsets = jnp.asarray(offset, jnp.int32)
-        pos = starts[:, None] + np.arange(BAND_QUERIES)[None, :]
-        np.testing.assert_array_equal(
-            np.asarray(jax.jit(lambda s, b, o, k=keys: relative_band(s, b, o).dense(k))(
-                states, bank, offsets)),
-            np.asarray(jax.jit(lambda s, b, p=pos, k=keys: relative_logits(s, b, p, jnp.arange(k)))(
-                states, bank)))
-        ones = BandBias(jnp.ones((1, 1, BAND_QUERIES, band.band_width(extent)), jnp.float32), offsets, extent)
+        real = brng.random((2, BAND_QUERIES)) >= padding
+        real[:, :int(padding * BAND_QUERIES)] = False
+        pos = np.where(real, starts[:, None] + np.cumsum(real, axis=1) - 1, -1).astype(np.int32)
+        written = [np.moveaxis(np.asarray(jax.jit(formed)(states, bank, pos)), 1, 2)[real] for formed in (
+            lambda s, b, p, k=keys: relative_band(s, b, p).dense(k),
+            lambda s, b, p, k=keys: relative_logits(s, b, p, jnp.arange(k)))]
+        np.testing.assert_array_equal(*written)
+        ones = BandBias(jnp.ones((1, 1, BAND_QUERIES, band.band_width(extent)), jnp.float32),
+                        band.band_origins(pos, extent), extent)
         dist = pos[:, :, None] - np.arange(keys)[None, None, :]
         held = np.broadcast_to(np.asarray(jax.jit(lambda b, k=keys: b.dense(k))(ones))[:, 0], dist.shape)
-        assert (held[(dist >= 0) & (dist < extent)] == 1).all()
+        assert (held[real[..., None] & (dist >= 0) & (dist < extent)] == 1).all()
 
-    # A cached block's queries at their own slots from each row's first, the second row's last two padded
-    # (negative): its band reads each at its slot and a padded one nothing, as its writing out does.
-    brng = np.random.default_rng(0x19820)
-    starts = np.asarray([37, 1000], np.int32)
-    slots = starts[:, None] + np.arange(6, dtype=np.int32)[None, :]
-    slots[1, -2:] = -1
-    keys = 1100 + band.band_width(300)
-    states = jnp.asarray(brng.integers(-3, 4, (2, 6, 2, 3)), jnp.float32)
-    bank = jnp.asarray(brng.integers(-3, 4, (3, 300)), jnp.float32)
-    held = relative_band(states, bank, jnp.asarray(starts), query_slots=jnp.asarray(slots))
-    np.testing.assert_array_equal(np.asarray(held.dense(keys)),
-                                  np.asarray(relative_logits(states, bank, slots, jnp.arange(keys))))
-
-    traced = jax.make_jaxpr(lambda s, b: relative_band(s, b, jnp.int32(0)).values)(
+    first = np.arange(BAND_QUERIES, dtype=np.int32)[None]
+    traced = jax.make_jaxpr(lambda s, b: relative_band(s, b, first).values)(
         jax.ShapeDtypeStruct((1, BAND_QUERIES, 2, 3), jnp.float32),
         jax.ShapeDtypeStruct((3, 64), jnp.float32)).jaxpr
     shapes = [getattr(var.aval, "shape", ()) for eq in equations(traced, prune=programs.opaque)
@@ -196,16 +186,17 @@ def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts
     assert not any(shape[-2:] == (BAND_QUERIES, 64) for shape in shapes)
 
     empty_s, empty_b = jnp.zeros((2, 0, 3, 4), jnp.float32), jnp.zeros((4, 5), jnp.float32)
-    assert relative_band(empty_s, empty_b, jnp.int32(0)).dense(16).shape == relative_logits(
+    assert relative_band(empty_s, empty_b, jnp.zeros((2, 0), jnp.int32)).dense(16).shape == relative_logits(
         empty_s, empty_b, np.arange(0), np.arange(16)).shape
-    rowless = BandBias(jnp.zeros((0, 3, 7, band.band_width(5)), jnp.float32), jnp.int32(0), 5)
+    rowless = BandBias(jnp.zeros((0, 3, 7, band.band_width(5)), jnp.float32), jnp.zeros((0, 7), jnp.int32), 5)
     assert rowless.dense(16).shape == (0, 3, 7, 16)
 
 
 def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_out():
-    """Template route streams `relative_band` without `[B, H, Q, K]`; forced reference stages dense. Its bank
-    4 by 64: the shared 3 by 5 bank's 15 gradients sit at float32's last rounding in both arms, whose ratio
-    took 256 seeds to resolve (`seeds_for`; row 16856: Inconclusive at 40), this one's 8."""
+    """Template route streams `relative_band` without `[B, H, Q, K]`, a whole call's or a cached one's, whose
+    pieces are padded and holed; forced reference stages dense. Its bank 4 by 64: the shared 3 by 5 bank's 15
+    gradients sit at float32's last rounding in both arms, whose ratio took 256 seeds to resolve (`seeds_for`;
+    row 16856: Inconclusive at 40), this one's 8."""
     from dew.layout import coordinates
 
     spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=64)
@@ -230,8 +221,25 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
         step = jax.jit(jax.value_and_grad(summed, argnums=(0, 1), has_aux=True))
         return lambda p, x: {"out": (found := step(p, x))[0][1], "grads": found[1]}
 
+    # The row in two cached calls: its last tokens past padding at the piece's start, with a hole among them.
+    cut, real = 1024, np.ones((1, BANDED), bool)
+    real[0, cut:cut + 40] = real[0, cut + 100] = False
+
+    def cached(net):
+        def drawn(p, x):
+            pieces, held = [], {}
+            for piece in (slice(0, cut), slice(cut, BANDED)):
+                laid = AttentionMetadata(coordinates=coordinates(valid=jnp.asarray(real[:, piece])))
+                out, held = net.apply({**p, **held}, x[:, piece], MixerCall(laid, decode=True),
+                                      mutable=["cache"])
+                pieces.append(out)
+            return jnp.concatenate(pieces, axis=1)[0][np.flatnonzero(real[0])]
+
+        return drawn
+
     def staged(call) -> set:
-        program = jax.make_jaxpr(lambda p, x: layer.apply(p, x, call))(param_shapes, x_shape)
+        run = cached(layer) if call is None else lambda p, x: layer.apply(p, x, call)
+        program = jax.make_jaxpr(run)(param_shapes, x_shape)
         return {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
                 if isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.floating)}
 
@@ -239,6 +247,7 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
     banded = (1, HEADS, BANDED, band.band_width(spec.extent))
     with _tracing_on_rime():
         assert quadratic not in staged(MixerCall()) and quadratic in staged(stated)
+        assert not staged(None) & {(1, HEADS, queries, BANDED) for queries in (cut, BANDED - cut)}
     with generation.chosen(attention="reference"):
         assert banded not in staged(MixerCall()) and quadratic in staged(MixerCall())
 
@@ -246,6 +255,10 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
     assert_as_exact(_on_rime(stepped(layer, MixerCall())),
                     _on_rime(stepped(layer, stated)), draw, "a relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(wide))
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(attending("template")(jax.jit(cached(layer))),
+                    attending("reference")(jax.jit(cached(layer))), draw, "a cached relative bias as a band",
+                    seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
 
 def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
@@ -304,16 +317,16 @@ def test_a_band_bias_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path
     opts = _BAND_CASES[case]
     extent, causal, window = opts["extent"], opts["causal"], opts.get("window")
     bwidth = band.band_width(extent)
-    offset = jnp.asarray(opts.get("offset", 0), jnp.int32)
+    first = jnp.broadcast_to(jnp.asarray(opts.get("offset", 0), jnp.int32), (2,))
     rows = 1 if opts.get("shared") else 2
-    origins = band.band_origins(jnp.broadcast_to(offset, (2,)), queries, extent)
+    origins = band.band_origins(first[:, None] + jnp.arange(queries, dtype=jnp.int32), extent)
     at = origins[:, None, :, None] + jnp.arange(bwidth, dtype=jnp.int32)
     inside, clipped_at = (at >= 0) & (at < queries), jnp.clip(at, 0, queries - 1)
     keep = kept(queries, queries, causal=causal, sliding_window=window)
 
     @jax.jit
     def terms(q, k, v, vals, dout):
-        dense = BandBias(vals, offset, extent).dense(queries)
+        dense = BandBias(vals, origins, extent).dense(queries)
         out, dq, dk, dv, b_grad = traced_attention_terms(q, k, v, dout, keep, bias=dense)
         read = jnp.where(inside, jnp.take_along_axis(
             b_grad, jnp.broadcast_to(clipped_at, (*b_grad.shape[:-1], bwidth)), axis=-1), 0.0)
@@ -330,7 +343,7 @@ def test_a_band_bias_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path
 
     def attended(implementation):
         def call(q, k, v, vals):
-            bias = BandBias(vals, offset, extent)
+            bias = BandBias(vals, origins, extent)
             return scaled_dot_product_attention(
                 q, k, v, bias=bias.dense(queries) if implementation == "reference" else bias,
                 causal=causal, sliding_window=window, implementation=implementation)
@@ -343,11 +356,12 @@ def test_a_band_bias_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path
 
 def test_a_cached_blocks_band_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path():
     """A cached block's few queries over a cache wider than their band, each row's band from its own first
-    slot (`BandBias.offset` `[B]`, a decode or verify step's relative bias, `RelativeTerms.band`): on Rime's
-    attention, each row's band origins its own (`composites.Bias`' band), on par with its dense bias on the
-    reference path (check 1)."""
+    slot (`band.band_origins` of its queries' slots, a decode or verify step's relative bias,
+    `RelativeTerms.band`): on Rime's attention, each row's band origins its own (`composites.Bias`' band), on
+    par with its dense bias on the reference path (check 1)."""
     queries, keys, heads, kv_heads, width_d, extent = 6, 2048, 4, 2, 32, 300
-    offset = jnp.asarray([1000, 1700], jnp.int32)
+    slots = jnp.asarray([1000, 1700], jnp.int32)[:, None] + jnp.arange(queries, dtype=jnp.int32)[None, :]
+    origins = band.band_origins(slots, extent)
     bwidth = band.band_width(extent)
 
     def drawn(seed):
@@ -361,7 +375,7 @@ def test_a_cached_blocks_band_on_rime_is_on_par_with_its_dense_bias_on_the_refer
 
     def attended(implementation):
         def call(q, k, v, vals):
-            bias = BandBias(vals, offset, extent)
+            bias = BandBias(vals, origins, extent)
             return scaled_dot_product_attention(
                 q, k, v, bias=bias.dense(keys) if implementation == "reference" else bias,
                 implementation=implementation)

@@ -34,10 +34,12 @@ from serving_support import (
     flow_task,
     hybrid_model,
     hybrid_task,
+    narrowing,
     paged_rows,
     parallel_hybrid_model,
     placed,
     served,
+    stepped,
     submitted,
 )
 from sharded import assert_sharded
@@ -109,6 +111,8 @@ FLOWS = {
     # prefix's rows from the state its prompt left, and sent to the host and back.
     "ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, admission=1, hits=24,
                          prepared=True),
+    "drafters, a few rows at a time": Flow("drafter", (APART,), {"cache": DenseKV()}, admission=1),
+    "ring drafter, dense": Flow("ring drafter", (APART,), {"cache": DenseKV()}, admission=1),
     "ring drafter, spilled": Flow("ring drafter", states(TWELVE, (1,), ()), {"cache": held(
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
     "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
@@ -118,6 +122,11 @@ FLOWS = {
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
+    # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._lists`).
+    "drafted, launched": Flow("wide depths", (LAUNCHED[:3],), {"cache": unshared(16, page_size=16)},
+                              slots=2, target="sm90"),
+    # A step and an admission under a relative bias, whose queries read a dense cache's rows where they lie.
+    "biased, launched": Flow("biased", (LAUNCHED[:3],), {"cache": DenseKV()}, slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
@@ -189,7 +198,7 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     tier, which reads nothing back without its pages."""
     flow = FLOWS[name]
     server = assert_flows(flow)
-    if "weights" not in name and not flow.apart:
+    if "weights" not in name and flow.kind != "biased" and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     if name.startswith("offloaded"):
@@ -208,7 +217,7 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     draws, whose every block is as wide as the plan's."""
     requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
     server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
-                               admission=1, preempts=True, prepared=True))
+                               admission=1, preempts=True, prepared=True, narrows=True))
     calls = [call for call in server.programs.calls.values() if (call.placement.width or 6) < 6]
     assert {call.size is not None for call in calls} == {True, False}
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
@@ -226,20 +235,40 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     lone = dataclasses.replace(lone, sampling=dataclasses.replace(
         lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
     requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
-    server = Server.from_task(lone, slots=4, capacity=128, cache=DenseKV())
-    server.prepare([3])
+    server = narrowing(Server.from_task(lone, slots=4, capacity=128, cache=DenseKV()))
 
     def widths() -> set[int]:
         return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
 
     tickets = submitted(server, requests[:1])
     for _ in range(3):
-        server.step()
+        stepped(server)
     assert widths() == {4}
     tickets += submitted(server, requests[1:], first=1)
-    server.run()
+    while server.busy:
+        stepped(server)
     assert widths() == {4, 2, 1}
     assert_drawn_alone(tickets, lone, requests)
+
+    # Steps as wide as the plan's block, over weights whose every draft is kept: each block feeds a row as
+    # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.
+    server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=64,
+                              cache=DenseKV())
+    reads, budgets = list[dict[int, int]](), (8, 12, 20, 36)
+    for key, budget in enumerate(budgets):
+        server.submit((5, 6, 7), budget, key=key).add_tokens_callback(
+            lambda ticket, key=key: reads[-1].update({key: len(ticket.tokens)}))
+    while server.busy:
+        reads.append({})
+        server.step()
+    held = dict.fromkeys(range(4), 0)
+    for read in reads:
+        for key, drawn in read.items():
+            most = {1: 4, 2: 2, 3: 2, 4: 1}[len(read)] + (held[key] == 0)
+            assert drawn - held[key] == most or drawn == budgets[key] < held[key] + most, reads
+            held[key] = drawn
+    assert {len(read) for read in reads} >= {1, 2, 3, 4}, reads
+    assert {call.placement.width for call in server.programs.calls.values()} == {None}
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
         with pytest.raises(ValueError):
             Speculative(block=4, schedule=schedule)
@@ -288,13 +317,11 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     old = dataclasses.replace(old, sampling=dataclasses.replace(old.sampling, temperature=0.0))
     new = old.bind(initialized(old.model, jnp.ones((1, 4), jnp.int32), key=1))
     requests = [((*SHARED, 4, 5, 6), 20), ((*SHARED, 9), 20), ((5, 6), 20)]
-    server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
+    server = narrowing(Server.from_task(old, slots=2, capacity=64, admission=2, **options))
     tickets = submitted(server, requests)
     # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
     while not tickets[0].tokens:
-        server.step()
-        if server.programs.behind is not None:
-            server.programs.behind[1].result()
+        stepped(server)
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
     # Over shared pages the second prompt waits for the first one's, and the third takes its slot.

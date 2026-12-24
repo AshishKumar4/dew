@@ -331,8 +331,7 @@ def fused_step(hooks, token, held, taps, gate, beta, log_a, bias, z, weight, sta
     layer's operands in the order its fused token hands them: the conv's token, history and taps, the
     gates before their activations, A_log and dt_bias, the output gate and the gated norm's weight, and the
     state; or a staged call's `several` tokens, each token's own operands on an axis after the rows
-    (`recurrence.steps`); `launch` the step's other options (a token's `kernel`, a staged call's
-    `last`)."""
+    (`recurrence.steps`); `launch` the step's other options (its `kernel`, a staged call's `last`)."""
     from dew.nn.kernels import recurrence
 
     operands = recurrence.Step(state, token=token, held=held, taps=taps, gate=gate, beta=beta, log_a=log_a,

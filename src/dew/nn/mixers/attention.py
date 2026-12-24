@@ -89,10 +89,12 @@ from dew.nn.kv_cache import (
     KVSpec,
     KVStore,
     SlotLeaf,
+    cache_leaf,
     cached_validity,
     compute_dtype,
     cursor,
     filled_slots,
+    is_staged,
     kept,
     mixed_counts,
     mixed_positions,
@@ -413,6 +415,8 @@ class _Masking(NamedTuple):
     kept: jax.Array | None = None
     """The slots `[B, S, K]` of its row's cache each query reads alone, in their order (a QSA call's kept
     keys, `_kept_read`)."""
+    listed: bool = False
+    """Whether a cached call reads its rows' keys where they lie, as a mixed step's rows (`_lists`)."""
 
     def within(self, slots: int) -> _Masking:
         """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
@@ -1074,12 +1078,9 @@ class CausalSelfAttention(nn.Module):
             if together:
                 query, key = self._step_normed(query, key)
 
-        # A whole call whose places are its indices (none given, none counted), its keys more than a band
-        # holds and no QK-Clip maxima sown (whose probe writes every logit out): its relative bias in both
-        # forms (`RelativeTerms`), the route taking the band (template) or dense bias (every other).
-        indexed = (not decode and positions is None and logical_positions is None and not self.ctx.kv_shared
-                   and self.relative_bias is not None and not self._sows
-                   and band.band_width(self.relative_bias.extent) < key.shape[-3])
+        # Whether a row's queries lie at its keys' indices in turn: a cached call's, or one's given no places.
+        in_turn = (S > 1 if decode else positions is None and logical_positions is None
+                   and not self.ctx.kv_shared)
         positions, append, prefix = self._step_positions(key, positions, attention_metadata, decode, S)
         places = positions if logical_positions is None else logical_positions
         counted = places if decode or logical_positions is None else counted_places(
@@ -1127,7 +1128,10 @@ class CausalSelfAttention(nn.Module):
                 key_input=(call.site_inputs or {}).get('k'), gathers=gathers,
                 reach=self._phase_reach(rotary_positions, None if decode else tokens, places)))
             masking = self._reads_kept(masking, kept_keys, append, decode)
-        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed,
+        masking = masking._replace(listed=append is not None and prologues is None and reference is None
+                                   and not (self.ctx.attention_dropout_rate and train)
+                                   and self._lists(masking, append.store, attention_metadata))
+        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
                                 paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
@@ -1175,10 +1179,13 @@ class CausalSelfAttention(nn.Module):
         return self._tuned(query, places), key, prologues
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
-                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool, *,
+                    attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
                     paired: bool = False):
-        """Combine ALiBi, caller position_bias, and optional relative bias (`RelativeTerms` or dense); over
-        a reference's paired heads (`paired`) each head's bias its pair's (`paired_bias`)."""
+        """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
+        (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
+        whose form its route takes, where the call is one work list (`_lists`), or its queries lie `in_turn`
+        among more keys than a band holds and no QK-Clip maxima are sown, whose probe writes every logit
+        out."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1204,17 +1211,9 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
-        if indexed and bias is None:
+        if bias is None and (masking.listed or (
+                in_turn and not self._sows and band.band_width(spec.extent) < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
-        if (decode and bias is None and not self._sows and length <= band.BAND_GROUP
-                and band.band_width(spec.extent) < keys):
-            # A cached block, one band group of queries at their slots from each row's first (a padded
-            # query's negative): its band (`RelativeTerms.band`), each query within its row's, never its
-            # `[B, H, Q, K]` over the cache's every slot.
-            slots = jnp.reshape(jnp.asarray(positions, jnp.int32), (-1, length))
-            first = jnp.min(jnp.where(slots >= 0, slots, keys), axis=1)
-            return RelativeTerms(states, self.relative_bank, slots, key_slots,
-                                 offset=jnp.where(first < keys, first, 0))
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
 
@@ -1774,6 +1773,29 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         return self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
 
+    def _lists(self, masking: _Masking, store: KVStore, metadata: AttentionMetadata | None) -> bool:
+        """Whether a cached call's queries, each over its row's one document up to its own slot, run as a
+        mixed step's rows do (`_one_work_list`), each row's keys read where they lie (`_spanned`): a
+        speculative block's verify (`staged`, a few queries a row), whose forward read a dense copy of every
+        row's pages a layer and found by a sort of each slot's document which its queries see; and any call
+        under a relative bias, a decode step's one query or an admission's prompts, where the launch adds the
+        bias (`KVStore.attends_rows`' `biased`), which wrote its bias out over every slot of the cache and
+        turned every row's keys and values over to read them."""
+        queries = masking.query.shape[1]
+        if self.relative_bias is None and not (is_staged() and queries > 1):
+            return False
+        if queries > 1:
+            ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
+        else:
+            # A decode step's one query under its cursor's own mask, no group's later keys among its slots'.
+            ordinary = (masking.mask is not None and masking.mask is masking.cursor and masking.valid is None
+                        and masking.runs is None and masking.query_slots is None and not self._group_fields())
+        return (ordinary and masking.kept is None and not self._sows
+                and (metadata is None or metadata.position_bias is None)
+                and not (self._reads_places or self.ctx.kv_cache.documents)
+                and self._one_work_list(store, masking.query, query_sinks=self.projected_sinks,
+                                        biased=self.relative_bias is not None))
+
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
         """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
@@ -1911,13 +1933,20 @@ class CausalSelfAttention(nn.Module):
 
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
                   prologues: tuple[Hook, Hook] | None = None, gate=None):
-        """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow."""
+        """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow; a
+        call `masking` has `listed` as one work list over its rows' keys."""
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
-         key_places, groups, valid, runs, query_places, query_slots, reads, kept) = masking
+         key_places, groups, valid, runs, query_places, query_slots, reads, kept, listed) = masking
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
+        if listed:
+            attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
+                                      sinks)
+            if gate is not None:
+                attention = gated(attention, gate, self.ctx.output_gate_activation)
+            return checkpoint_name(attention, Residual.CONTEXT)
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
         held = (None if (valid is None and runs is None) or window is None
@@ -2028,8 +2057,7 @@ class CausalSelfAttention(nn.Module):
         live, prompt = layout.apart(positions)
         if admitted.tables is not None:
             # A paged row reads and writes through the pages its admission assigned.
-            self.put_variable("cache", TABLE, layout.seated(self.get_variable("cache", TABLE),
-                                                            admitted.tables))
+            self.put_variable("cache", TABLE, layout.seated(cache_leaf(self, TABLE), admitted.tables))
         token_rows = layout.token_rows()
         # The call's tokens' groups of the fields the layer reads whole, kept beside their keys (`GROUPS`).
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32) for name in self._group_fields()
@@ -2186,9 +2214,10 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(read(rows, chosen[0], live, None),
                              read(prompted, chosen[1], prompt, layout.owners))
 
-    def _one_work_list(self, store: KVStore, query) -> bool:
-        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap):
+    def _one_work_list(self, store: KVStore, query, *, query_sinks: bool = False, biased: bool = False) -> bool:
+        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`, each query
+        its own sinks (`query_sinks`) or a relative bias scoring its logits (`biased`) where they have them."""
+        if not store.attends_rows(query, self.ctx.attn_logit_softcap, query_sinks=query_sinks, biased=biased):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
@@ -2199,11 +2228,9 @@ class CausalSelfAttention(nn.Module):
 
     def _worked(self, store: KVStore, query, live, prompt, layout: AdmittedRows, window: int | None
                 ) -> jax.Array:
-        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list: each query at its
-        slot (`live` `[rows, fed]`, `prompt` `[A, W]`) over its row's keys up to it, under its `window`."""
-        from dew.nn.attention_masks import KeySpans
-
-        rows, slots, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
+        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list (`_spanned`), each
+        at its slot, `live` `[rows, fed]` and `prompt` `[A, W]`."""
+        rows, admitted, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
 
         def padded(x: jax.Array, fill: int) -> jax.Array:
             return jnp.pad(x, ((0, 0), (0, longest - x.shape[1]), *((0, 0),) * (x.ndim - 2)),
@@ -2211,13 +2238,25 @@ class CausalSelfAttention(nn.Module):
 
         # A padding piece's row is past the cache's; it reads row 0 over no key, as a padding query does its
         # own.
-        sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32), jnp.where(slots < rows, slots, 0)])
+        sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32),
+                                   jnp.where(admitted < rows, admitted, 0)])
         queries = jnp.concatenate([padded(side, 0) for side in layout.apart(query)])
-        ends = jnp.maximum(jnp.concatenate([padded(live, -1), padded(prompt, -1)]) + 1, 0)
+        slots = jnp.concatenate([padded(live, -1), padded(prompt, -1)])
+        out = self._spanned(store, queries, slots, sources, window, self.sinks)
+        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
+
+    def _spanned(self, store: KVStore, query, slots: jax.Array, sources: jax.Array | None,
+                 window: int | None, sinks: jax.Array | None) -> jax.Array:
+        """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
+        reads no key), over the keys of row `sources[b]`, or its own where None, up to it, under its `window`
+        and a head's `sinks` where it has them: read where they lie in one launch (`KVStore.attend_rows`), no
+        copy of the rows' keys made."""
+        from dew.nn.attention_masks import KeySpans
+
+        ends = jnp.maximum(slots + 1, 0)
         firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
         spans = KeySpans(firsts, ends, None, None, keys=store.keys_read)
-        out = store.attend_rows(queries, spans, sources, self.ctx.attn_logit_softcap, self.sinks)
-        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
+        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
