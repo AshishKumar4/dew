@@ -151,9 +151,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
 
     The pieces are named `conv` for a remat policy to keep.
 
-    On a GPU that runs Dew's Triton kernels all of it is one kernel forward
-    and one backward (`short_conv`), which save only `x`; elsewhere, and for
-    a conv they turn down (`short_conv.CONV`), `xla_conv1d`. On a mesh whose
+    On a GPU that runs Rime's kernels all of it is one kernel forward and
+    one backward (`short_conv`), which save only `x`; elsewhere, and for a
+    conv Rime's planner turns down (`short_conv.CONV`), `xla_conv1d`. On a mesh whose
     axes split only the rows of the conv's operands, as data and fsdp axes
     do, each shard convolves its own rows (`on_shards`), so the kernels
     take an fsdp run's convs too; a mesh splitting the time or channel axis
@@ -167,16 +167,14 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
-        rime_fits = short_conv._rime_conv_eligible(x, valid, segments, pieces, dtype)
-        case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
-                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1],
-                                   parts=pieces, packed=segments is not None, rime_fits=rime_fits)
-        chosen = select(short_conv.CONV, case).kernel
-        if chosen in ('rime', 'mosaic_gpu'):
-            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int8),
+        case = short_conv.ConvCase(whole=not automatic_axes(), shape=x.shape, dtype=jnp.dtype(x.dtype),
+                                   out=dtype, taps=kernel.shape[-1], parts=pieces, bias=bias is not None,
+                                   activation=activation, valid=valid is not None,
+                                   documents=segments is not None)
+        if select(short_conv.CONV, case).kernel == 'rime':
+            out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int32),
                                   None if segments is None else jnp.asarray(segments, jnp.int32),
-                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype,
-                                  interpret=generation.backend() != 'gpu', kernel=chosen)
+                                  pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype)
             out = out[0] if parts is None else out
         else:
             out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
@@ -247,7 +245,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
 
     def run(x_in, valid_in, docs_in):
         out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
-        batch, length, _ = x_in.shape
+        _, length, _ = x_in.shape
         taps_count = kernel.shape[1]
         wide = jnp.promote_types(at_least_fp32(x_in.dtype), out_dtype)
         padded = jnp.pad(x_in, ((0, 0), (taps_count - 1, 0), (0, 0))).astype(wide)
@@ -258,18 +256,18 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
         rank = document_ranks(real, begins)
         slot = jnp.take_along_axis(jnp.asarray(entered, jnp.int32), jnp.maximum(docs - 1, 0), axis=1) - 1
         slot = jnp.where(docs > 0, slot, -1)
-        rows = jnp.arange(batch)[:, None]
         history = jnp.asarray(held).astype(wide)
-        out_sharding = explicit_placement(jax.typeof(x_in))
 
         def read(tap):
-            """The token `K - 1 - tap` before each, of its own document, else of the history it enters."""
+            """The token `K - 1 - tap` before each, of its own document, else of the history it enters: each
+            row's read of its own history, a gather batched over the rows (`vmap`), so a mesh that splits the
+            rows reads each device's where they lie (row 19664: an explicit row index gathered every row's
+            histories to every device, and reduced and permuted them over a data and fsdp mesh)."""
             inside = padded[:, tap:tap + length]
             if tap == taps_count - 1:
                 return inside
-            indices = (rows, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2))
-            behind = (history.at[indices].get(out_sharding=out_sharding)
-                      if out_sharding is not None else history[indices])
+            behind = jax.vmap(lambda own, at, past: own[at, past])(
+                history, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2))
             behind = jnp.where((slot >= 0)[..., None], behind, 0)
             return jnp.where((rank >= taps_count - 1 - tap)[..., None], inside, behind)
 

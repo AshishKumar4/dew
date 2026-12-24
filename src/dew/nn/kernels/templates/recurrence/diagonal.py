@@ -32,7 +32,7 @@ from jax import lax
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import mosaic
-from dew.nn.kernels.templates.recurrence import conv, walks
+from dew.nn.kernels.templates.recurrence import walks
 from dew.nn.kernels.templates.recurrence.walks import (
     Program,
     Walk,
@@ -54,10 +54,9 @@ from dew.nn.kernels.templates.recurrence.walks import (
 
 def walk(rows: int, length: int, channels: int, dtype, family: mosaic.Family, interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels in `dtype`:
-    a program's channels the conv's (`conv.lanes`, whole lines a warp), its tokens `walks.walk`'s, the
+    a program's channels whole lines a warp (`walks.lanes`), its tokens `walks.walk`'s, the
     backward keeping its state a turn (one field)."""
-    lanes = conv.lanes(((channels, None),), dtype, packed=False)
-    return walks.walk(rows, length, channels, lanes, 1, family, interpret)
+    return walks.walk(rows, length, channels, walks.lanes(channels, dtype), 1, family, interpret)
 
 
 def _gate(program: Program, g_ref, token):

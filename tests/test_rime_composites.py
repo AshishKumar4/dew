@@ -430,7 +430,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, router, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
@@ -487,12 +487,11 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
         with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
-                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
+                               memory_blend="pallas", router="fused"):
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
             assert routed.routed_kernel(x, tbl) == "pallas"
-            assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
     # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
     with monkeypatch.context() as mp:
@@ -1044,8 +1043,8 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
                 whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
             assert selection.select(router.ROUTER, big_router).kernel == "rime"
             narrow_conv = short_conv.ConvCase(
-                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
-                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), packed=False, rime_fits=True)
+                whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
+                taps=4, parts=((24, None),))
             assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)

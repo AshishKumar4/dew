@@ -242,14 +242,16 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
 
 
 @functools.lru_cache(maxsize=512)
-def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, io_dtype: str) -> bool:
-    """Whether Rime's native recurrence planner admits `depthwise_conv1d` forward and backward."""
-    return (
-        _accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
-                 kind="conv1d_fwd", dtype=io_dtype, conv_width=taps)
-        and _accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
-                     kind="conv1d_bwd", dtype=io_dtype, conv_width=taps)
-    )
+def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, io_dtype: str, *,
+                   pieces: tuple[tuple[int, int, str], ...], has_bias: bool, has_silu: bool, has_valid: bool,
+                   has_documents: bool) -> bool:
+    """Whether Rime's native emitters admit `depthwise_conv1d`'s forward and backward of `pieces` (each its
+    width, its normalised heads' width or zero, and its output's dtype tag) on `sm`."""
+    return all(
+        _accepts(_rime.codegen_emit_depthwise_conv1d_ptx, sm, batch, seq_len, channels, taps,
+                 backward=backward, io_dtype=io_dtype, has_bias=has_bias, has_silu=has_silu,
+                 pieces=list(pieces), has_valid=has_valid, has_documents=has_documents)
+        for backward in (False, True))
 
 
 @functools.lru_cache(maxsize=512)

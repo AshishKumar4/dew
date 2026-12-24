@@ -408,14 +408,13 @@ def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
 
 
 def test_the_short_conv_holds_every_order():
-    """The short conv on its kernels (`short_conv.conv`, bound as a launch of XLA's conv by
-    `derivatives.bind`; interpreted off a GPU) as a layer reaches them (`linear.causal_conv1d`, the
-    kernels named, on an interpreted H100), with its bias and silu: every order finite wherever float64 is a
-    normal float32 and the causal depthwise conv as its definition sums it is, at inputs and taps whose
-    products near float32's ends. Two rows, which a mesh's data axis splits as the layer launches the kernels
-    per shard of its rows (`linear._per_row_shard`)."""
+    """The short conv on Rime's route (`short_conv.conv`, bound as a launch of XLA's conv by
+    `derivatives.bind`; its composites' decompositions off a GPU) as a layer reaches them
+    (`linear.causal_conv1d`, the route named, on an interpreted H100), with its bias and silu: every order
+    finite wherever float64 is a normal float32 and the causal depthwise conv as its definition sums it is,
+    at inputs and taps whose products near float32's ends. Two rows, which a mesh's data axis splits as the
+    layer launches the kernels per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.takes`).
         x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
@@ -428,11 +427,10 @@ def test_the_short_conv_holds_every_order():
 
 
 def _short_conv_kernel(x, taps, bias):
-    """The short conv on its kernels, interpreted off a GPU at an H100's facts (`generation.assumed`'s
-    `interpreted`): a module function, so the order programs `contract_support` makes once a function
-    (`_mesh_program`) serve every edge."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(short_conv="mosaic_gpu")):
+    """The short conv on Rime's route, lowered for an H100 off a GPU (`generation.assumed`), its composites
+    their decompositions there: a module function, so the order programs `contract_support` makes once a
+    function (`_mesh_program`) serve every edge."""
+    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(short_conv="rime"):
         return causal_conv1d(x, taps, activation=True, bias=bias)
 
 
