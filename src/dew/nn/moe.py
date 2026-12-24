@@ -1001,8 +1001,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = (None if isinstance(activation, Situ) or separate_activation(activation)
             else gated_hook(activation, limit))
-    gate_stack, gate_layer = (gate.stack, gate.layer) if isinstance(gate, Layered) else (gate, None)
-    up_stack, up_layer = (up.stack, up.layer) if isinstance(up, Layered) else (up, None)
+    gate_stack = gate.stack if isinstance(gate, Layered) else gate
     packed = isinstance(gate_stack, _PACKED_EXPERTS)
     with _named(implementation):
         # Asked of every call so the selector reports each grouped MLP's route; `whole` tracks whether the

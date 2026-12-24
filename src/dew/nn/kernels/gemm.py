@@ -1314,7 +1314,8 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     try:
         return grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
     except rime_hooks.Untranslatable as untranslatable:
-        _log.info("a scaled product's epilogue runs in XLA on its launch's fp32 sums: %s", untranslatable)
+        _log.info("a scaled product's epilogue runs in XLA on its launch's fp32 sums: %s",
+                  str(untranslatable))
         return None
 
 

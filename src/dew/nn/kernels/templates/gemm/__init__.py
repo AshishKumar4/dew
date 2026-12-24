@@ -31,8 +31,8 @@ from dew.nn.sharding import launched_whole
 
 __all__ = [
     "Gather", "as_given", "as_groups", "banks_shared", "gather_rows", "gradient_groups", "grouped_shape",
-    "grouped_spec", "layer_matrices", "product_sizes", "routed_group", "routed_rows",
-    "rows_gathered_wide", "rows_permuted", "scattered", "shares_matrix", "launched_whole",
+    "grouped_spec", "launched_whole", "layer_matrices", "product_sizes", "routed_group", "routed_rows",
+    "rows_gathered_wide", "rows_permuted", "scattered", "shares_matrix",
 ]
 """The template kernels' own reads of a grouped call's rows and groups (`grouped_rows`) and of its
 operands' placement (`sharding.launched_whole`), which they import from here."""
