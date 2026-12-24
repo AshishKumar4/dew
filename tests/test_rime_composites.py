@@ -547,6 +547,14 @@ def test_a_grouped_gemm_reads_its_matrices_where_they_lie_either_way():
     np.testing.assert_array_equal(np.asarray(laid_nk, np.float64), want)
 
 
+def _seam_reference(x, inv_rms, weight, w, *, span: int):
+    """The projection after a hyper-connection seam (row 19640) as its arithmetic reads: each row scaled by
+    its stream's inverse RMS over the stream's `span` depths and the norm's weight, rounded to bf16, times `w`
+    (`[width, depth]`) in fp32."""
+    made = (x.astype(jnp.float32) * jnp.repeat(inv_rms, span, axis=1) * weight).astype(jnp.bfloat16)
+    return made.astype(jnp.float32) @ w.astype(jnp.float32).T
+
+
 def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_backward():
     """Row 19640's consumer: the projection after a hyper-connection seam reads its rows scaled by each
     stream's inverse RMS (a `[rows, 4]` side in blocks of 128 depths, `axes.depth_blocks`) times the norm's
@@ -571,9 +579,7 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
     def project(x, inv_rms, weight, w):
         return composites.gemm(x, w, inv_rms, weight, prologue_a=program, output_dtype=jnp.float32)
 
-    def reference(x, inv_rms, weight, w):
-        made = (x.astype(jnp.float32) * jnp.repeat(inv_rms, span, axis=1) * weight).astype(jnp.bfloat16)
-        return made.astype(jnp.float32) @ w.astype(jnp.float32).T
+    reference = functools.partial(_seam_reference, span=span)
 
     lowered = jax.jit(project).lower(x, inv_rms, weight, w)
     assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
@@ -634,9 +640,7 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
     with generation.assumed("sm103"):
         got = jax.jit(step)(x, inv_rms, weight, w, cotangent)
 
-    def reference(x, inv_rms, weight, w):
-        made = (x.astype(jnp.float32) * jnp.repeat(inv_rms, span, axis=1) * weight).astype(jnp.bfloat16)
-        return made.astype(jnp.float32) @ w.astype(jnp.float32).T
+    reference = functools.partial(_seam_reference, span=span)
 
     want = (reference(x, inv_rms, weight, w), *jax.vjp(reference, x, inv_rms, weight, w)[1](cotangent))
     for label, value, held in zip(("value", "dx", "dinv_rms", "dweight", "dw"), got, want, strict=True):
@@ -724,9 +728,10 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 
     with jax.set_mesh(mesh), generation.assumed("sm103"):
         lowered = jax.jit(project).lower(rows, matrix)
-        text = lowered.compile().as_text()
+        (module,) = hlo.compiled_modules(lowered.compile())
     assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
-    exchanges = [op for op in ("all-gather", "all-reduce", "reduce-scatter", "all-to-all") if op in text]
+    collectives = ("all-gather", "all-reduce", "reduce-scatter", "all-to-all", "collective-permute")
+    exchanges = [each.opcode for each in hlo.instructions(module) if each.opcode.startswith(collectives)]
     assert not exchanges, exchanges
 
 

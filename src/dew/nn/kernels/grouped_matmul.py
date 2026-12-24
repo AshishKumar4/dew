@@ -367,7 +367,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
 
     # Rows past the groups hold the epilogue of a zero sum, which Rime's kernel writes as zeros: held where
     # the groups may not cover every row (`_rime_composites.unrouted_rows`).
-    uncovered = hook is not None and not _groups_cover_rows(case)
+    tail = None if _groups_cover_rows(case) else hook
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
@@ -375,8 +375,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         made = plan(tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype, b_layout=b_layout,
                     gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
                     hook=hook, prologue_a=prologue_a)
-        if uncovered:
-            made = _rime_composites.unrouted_rows(made, offsets, hook, sides[:len(epilogue_sides)], scatter)
+        if tail is not None:
+            made = _rime_composites.unrouted_rows(made, offsets, tail, sides[:len(epilogue_sides)], scatter)
         return as_stated(made)
 
     return grouped, (tokens, other, args[2], gather, sides, first, scatter)
@@ -454,7 +454,7 @@ RIME = selection.Kernel[GroupedCase]('rime', (
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
     *SUPPORTS,
-    _Need('rime', lambda case: isinstance(case.rime, RimeLaunch), lambda case: case.rime, row=INHERENT),
+    _Need('rime', lambda case: isinstance(case.rime, RimeLaunch), lambda case: str(case.rime), row=INHERENT),
 ), generic=True)
 """Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
 (`rime_composites_supported`, as every Rime selector reads it) and Rime's own planner takes the launch."""
