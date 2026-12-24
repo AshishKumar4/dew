@@ -20,8 +20,10 @@ from reference_error import as_given, assert_as_exact, equations
 from dew.nn import attention_masks, kv_cache, kv_formats
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.documents import cross_document_mask
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, rime_paged
+from dew.nn.mixers.attention import cached_documents
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
 PAGED_DERIVATIVE_SEEDS = 8
@@ -335,3 +337,17 @@ def test_a_block_scaled_tile_decodes_the_formats_edge_scales_as_the_format_does(
     np.testing.assert_array_equal(
         formats.decode_mx_tile(codes, edges, jnp.float32),
         formats.MxFp8(codes, jax.lax.bitcast_convert_type(edges, jnp.float8_e8m0fnu)).decoded(jnp.float32))
+
+
+def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():
+    """A multi-token cached call naming no documents continues its row's last (row 17325): over a row whose
+    cache holds three documents (slots 0-2, 3-5, 6-9, the call's own keys at 8 and 9, two slots unfilled),
+    its documents (`cached_documents`) are ascending ids with its padding last, as a packed sequences'
+    kernel reads them (the call's from 2, the earlier ones' all 1), so each of its queries sees its own
+    document's keys up to its own slot and none of the earlier documents' (`cross_document_mask`), where its
+    earlier documents' keys read as padding ahead of its own."""
+    kept = jnp.asarray([[1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 0, 0]])
+    held, slots = jnp.arange(12)[None] < 10, jnp.asarray([[8, 9]])
+    seen = cross_document_mask(cached_documents(slots, kept, held), causal=True, sliding_window=None)[:, 0]
+    expected = (kept[:, None, :] == 3) & (jnp.arange(12)[None, None, :] <= slots[:, :, None])
+    np.testing.assert_array_equal(seen, expected)
