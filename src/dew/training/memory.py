@@ -490,7 +490,8 @@ def step_admitted(executable: jax.stages.Compiled, devices: Sequence, held: int 
     return admitted(devices, *terms, placed=placed), terms
 
 
-MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'pool_bytes', 'largest_free_block_bytes', 'peak_bytes_in_use')
+MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'bytes_reserved', 'pool_bytes', 'largest_free_block_bytes',
+                'peak_bytes_in_use')
 
 
 def peak_memory_gib() -> float | None:
@@ -594,7 +595,8 @@ def first_run_failed(error: BaseException, step: int, fitted: JSON,
     (`dew.communicators.called`)."""
     now: list[JSON] = [{"id": device.id, "outside": outside_pool(device),
                         **{key: value for key, value in device_memory(device).items()
-                           if key in ('bytes_in_use', 'pool_bytes', 'largest_free_block_bytes')}}
+                           if key in ('bytes_in_use', 'bytes_reserved', 'pool_bytes',
+                                      'largest_free_block_bytes')}}
                        for device in local_devices(mesh)]
     return FirstRunFailed(step, error, fitted, now)
 

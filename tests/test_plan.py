@@ -507,6 +507,29 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     assert peak_memory_gib() == logged
 
 
+def test_a_workspace_a_device_holds_for_its_programs_is_room_for_their_temporaries_and_for_no_array(
+        monkeypatch):
+    """A device whose programs run one at a time in one workspace it keeps, as Rime's plugin's do, states
+    those bytes beside its arrays' (`bytes_reserved`): a program whose temporaries lie within them has the
+    rest for what it places beside, one that needs more takes the more, and no array lies there. Counted as
+    free, a decision pass beside a larger program's workspace placed arrays where that is; counted with
+    what is in use, a pass that already holds its own was refused for it."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import available, placeable
+    from dew.training.memory import admitted
+
+    limit, used, held = 64 << 30, 8 << 30, 10 << 30
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": used, "bytes_reserved": held})
+    device = jax.devices()[0]
+    rest = limit - used - held
+    assert placeable(device_memory(device)) == available(device_memory(device)) == rest
+    for temporaries in (0, held // 2, held):
+        assert admitted([device], 0, rest, temporaries) == 0
+    assert admitted([device], 0, 0, held + rest) == 0
+    assert admitted([device], 0, 1, held + rest) == -1
+
+
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
     compile left of all of LIMIT free, taken from LIMIT. `run` compiles it; None compiles it for BATCH."""
