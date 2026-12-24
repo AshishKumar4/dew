@@ -30,14 +30,14 @@ def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Resul
                                             ) -> Callable[Arguments, Result]:
     """A public row operation of rows and the weights every row reads whole (a norm's scale), its results its
     rows' (`sums_first`'s ingress otherwise): in an Explicit region splitting its rows over axes a weight lies
-    whole over (`rows_beside_whole`: a gathered loop's passes, `dew.nn.backbones.loop_gathering`), it runs on
-    each device's rows (`on_own_rows`), every implementation it chooses, kernel and XLA program alike, inside
-    one checked map over those axes. A weight typed `reduced` over them (a gathered loop's vector,
-    `sharding.gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's
-    partial, summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's
-    scale (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program
-    did. Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
-    weights (`weights_marked`), whose reads the analysis takes as mixing nothing."""
+    whole over, one typed `reduced` over them (`rows_beside_whole`: a gathered loop's vector,
+    `sharding.gathered_over`, in its passes, `dew.nn.backbones.loop_gathering`), it runs on each device's rows
+    (`on_own_rows`), every implementation it chooses, kernel and XLA program alike, inside one checked map
+    over those axes, the weight keeping its reduction there, so each call's gradient of it stays each
+    device's partial, summed once where it was typed, not once a call: a loop's every pass all-reduced each
+    norm's scale (row 19914). Elsewhere it runs as XLA places it. Traced for a gathered loop's reads
+    analysis (`_cache.READS_TRACED`), it is one marked call naming its weights (`weights_marked`), whose
+    reads the analysis takes as mixing nothing."""
     @functools.wraps(operation)
     def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
         args, kwargs = sums_taken((args, kwargs))
@@ -74,8 +74,10 @@ def _row_weights(arrays: Sequence[jax.Array]) -> frozenset[int]:
 def rows_beside_whole(tree) -> jax.sharding.PartitionSpec | None:
     """Where a row operation's row operands (`tree`'s arrays but its weights, `_row_weights`) split their
     tokens over Explicit axes, alike on each (their leading dimensions before the last of the one of fewest),
-    its weights whole over those axes and no array splitting another dimension over one: that placement of
-    the tokens, which `on_own_rows` maps; None otherwise (no weight, or nothing so split)."""
+    its weights whole over those axes, one typed `reduced` over one of them (a gathered loop's vector, its
+    gradient to keep each device's partial), and no array splitting another dimension over one: that
+    placement of the tokens, which `on_own_rows` maps; None otherwise, the operation run as XLA places it
+    (no weight reduced there: its map would reduce each call's gradient as XLA's program does)."""
     arrays = [leaf for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.Array) and leaf.ndim]
     weights = _row_weights(arrays) if arrays else frozenset()
     rows = [array for position, array in enumerate(arrays) if position not in weights]
@@ -89,7 +91,10 @@ def rows_beside_whole(tree) -> jax.sharding.PartitionSpec | None:
 
     leading = {tuple(map(mesh_axes, parts(array)[:tokens])) for array in rows}
     axes = frozenset(axis for entry in next(iter(leading)) for axis in entry)
-    if len(leading) != 1 or not axes or any(
+    reduced = frozenset().union(*(placed.spec.reduced for position, array in enumerate(arrays)
+                                  if position in weights
+                                  and (placed := explicit_placement(jax.typeof(array))) is not None))
+    if len(leading) != 1 or not axes & reduced or any(
             axes & set(mesh_axes(entry)) for position, array in enumerate(arrays)
             for entry in parts(array)[0 if position in weights else tokens:]):
         return None
