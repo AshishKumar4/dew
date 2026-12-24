@@ -277,6 +277,15 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple) -> list:
     return list(zip(tiles, stored, strict=True))
 
 
+def _read_sides(fn: Callable, lanes: int, hooks: Hooks, name: str, sides: tuple, dtype) -> tuple:
+    """The `sides` of `hooks`' `name` hook `fn` reads, in order: its element program's operands
+    (`rime_hooks.sides_read`, of `_side_tiles`), a side the hook does not read none of them."""
+    from dew._rime import hooks as rime_hooks
+
+    read = rime_hooks.sides_read(fn, lanes, _side_tiles(hooks, name, sides), dtype)
+    return tuple(side for side, kept in zip(sides, read, strict=True) if kept)
+
+
 def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
     """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
     programs do not say one of them, which its refusal states under its own code (`RIME`'s 'program')."""
@@ -326,9 +335,13 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     if isinstance(case.programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {case.programs}")
     hook, prologue_a = case.programs
-    epilogue_sides = tuple(args[4]) if hook is not None else ()
-    sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
-    several = bool(options['hooks'].out_dtypes)
+    hooks = options['hooks']
+    epilogue_sides = (_read_sides(hooks.after(), hooks.accumulators, hooks, 'epilogue', args[4], jnp.float32)
+                      if hook is not None else ())
+    prologue_sides = (_read_sides(hooks.before(), 1, hooks, 'prologue', args[3], jnp.dtype(args[0].dtype))
+                      if prologue_a is not None else ())
+    sides = (*epilogue_sides, *prologue_sides)
+    several = bool(hooks.out_dtypes)
 
     def as_stated(made):
         # A call stating its outputs' dtypes takes their tuple, one or more.

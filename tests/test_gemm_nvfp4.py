@@ -594,6 +594,29 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
             np.testing.assert_array_equal(np.asarray(restored.scales), np.asarray(stacked.scales))
 
 
+def test_a_bank_an_earlier_dew_packed_in_its_staged_form_restores_in_natural_order(tmp_path):
+    """A pre-cutover checkpoint's NVFP4 bank with no source weights beside it, its words an earlier Dew's
+    staged, bit-scrambled form (`formats.STAGED_FORM`: `bits.NVFP4_BFLOAT16_FORM`'s words of its codes in
+    the staged depth order, `formats.staged_depth`): `formats.restored` repacks each code at its own depth in
+    this Dew's natural order (`formats.FORM`), its block and tensor scales as stored, so the restored bank is
+    the one its codes make now."""
+    bank, _ = nvfp4_bank(3, 2, 256, 128)
+    words = np.asarray(bank.words)
+    # Its codes at their own depths (`[..., width, depth]` nibbles), then each staged position's depth's.
+    nibbles = ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
+    staged = formats.staged_form_rows(nibbles.shape[-1])
+    earlier = np.asarray(bits.packed(nibbles[..., staged].astype(np.uint32), bits.E2M1, np))
+    assert not np.array_equal(earlier, words)
+    _saved(tmp_path / "staged", {"bank": _EarlierBank(
+        jnp.asarray(earlier), jnp.asarray(bank.scales), jnp.asarray(bank.scale),
+        jnp.asarray(np.frombuffer(formats.STAGED_FORM, np.uint8)))})
+    restored = _restore(tmp_path / "staged", _template({"bank": bank}))["bank"]
+    assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
+    np.testing.assert_array_equal(np.asarray(restored.words), words)
+    for got, want in ((restored.scales, bank.scales), (restored.scale, bank.scale)):
+        np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     """`formats.restored` checks a stored or supplied bank's scale shape as a read one's (row 12161);
     beside it, a concrete bank the checkpoint holds none of kept as supplied, as any concrete leaf is."""

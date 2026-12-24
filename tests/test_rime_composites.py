@@ -790,6 +790,28 @@ def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
     np.testing.assert_array_equal(np.asarray(got), side - square * np.float32(3.0))
 
 
+def test_an_element_program_declares_only_the_sides_its_hook_reads():
+    """A hook need not read every side its call holds (a distillation's cotangent whose term folds away at a
+    temperature): its element program declares only the sides it reads (`hooks.sides_read`), which its
+    launch passes in order, so its value at each element (`hooks.apply`) is the hook's of those."""
+    from dew._rime import hooks
+
+    def epilogue(acc, unread, bias):
+        del unread
+        return acc + bias
+
+    rows, cols = 64, 96
+    rng = np.random.default_rng(19900)
+    acc = rng.standard_normal((rows, cols)).astype(np.float32)
+    bias = rng.standard_normal((cols,)).astype(np.float32)
+    column = jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32)
+    sides = [(column, ("columns",))] * 2
+    assert hooks.sides_read(epilogue, 1, sides, jnp.float32) == (False, True)
+    program = hooks.program(epilogue, 1, sides, ("rows", "columns"), jnp.float32, (jnp.float32,))
+    (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(bias)], rows=jnp.arange(rows)[:, None],
+                         cols=jnp.arange(cols)[None, :])
+    np.testing.assert_array_equal(np.asarray(got), acc + bias)
+
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
