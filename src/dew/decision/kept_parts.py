@@ -25,6 +25,7 @@ import numpy as np
 from dew._coordination import from_every_process
 from dew.batch import Variables
 from dew.decision.layout import Encoded, per_question
+from dew.decision.passes import PassPlan
 from dew.decision.shared_state import SharedPart, continuing, shared_part
 from dew.nn.inputs import RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import compiled_together
@@ -125,7 +126,8 @@ class KeptParts:
         shortest pass length that holds every process's part (`votes`, row 19896: each process took its own
         length into the one call), `counted` as a pass. A pool fills where any process's part is not held,
         each process computing its own in the one call and keeping the one it held; one whose rows continue
-        no part (None) computes a padding part of no tokens there, its cache held nowhere."""
+        no part (None) computes a padding part of no tokens there, its cache held nowhere; where no process
+        fills, it reads an empty cache of the part's shapes (`Decide._part_empty`), no call made."""
         leaves, structure = jax.tree.flatten(variables)
         if self.weights is None or self.weights[0] != structure or len(self.weights[1]) != len(leaves) or any(
                 held() is not leaf for held, leaf in zip(self.weights[1], leaves, strict=True)):
@@ -134,19 +136,23 @@ class KeptParts:
         cache = None if shared is None else self.caches.pop(shared, None)
         length = 0 if shared is None else self._shape(len(shared.tokens)).length
         blocks = shared is not None and shared.blocks is not None
-        votes = self.votes([int(cache is None), length, int(blocks)])
+        # A miss is a real part not held: a process over none misses nothing (row 19932: its vote filled
+        # every process's warm parts again).
+        votes = self.votes([int(shared is not None and cache is None), length, int(blocks)])
+        padding = SharedPart((), () if any(blocks for _, _, blocks in votes) else None, None)
         if any(missing for missing, _, _ in votes):
             shape = next(shape for shape in self.decide.pass_shapes
                          if shape.length >= max(length for _, length, _ in votes))
-            part = shared if shared is not None else SharedPart(
-                (), () if any(blocks for _, _, blocks in votes) else None, None)
-            filled = self.decide._part_cached(variables, part, shape.length)
+            filled = self.decide._part_cached(variables, shared or padding, shape.length)
             if shared is None:
                 return filled
             counted.add(shape, RowPlan.over(mesh_of(variables), 1).count, (shared,))
             if cache is None:
                 cache = filled
                 self.computed += 1
+        elif shared is None:
+            # No process fills: a padding pass reads an empty cache of the part's shapes, no call made.
+            return self.decide._part_empty(variables, padding, self.decide.pass_shapes[0].length)
         assert shared is not None and cache is not None
         self.reads += 1
         while len(self.caches) >= self.most:
@@ -154,29 +160,41 @@ class KeptParts:
         self.caches[shared] = cache
         return cache
 
-    def agreed(self, planned: PlannedPass[Encoded]) -> PlannedPass[Encoded]:
-        """`planned`, its rows' questions over a kept part, at the shape and widths every process's pass
-        takes (`votes`, row 19896): the first declared shape every process's rows fit, its options and
-        questions the most any process's take."""
-        rows = list(planned.rows)
-        plan = self.decide.planned(joins=False)
-        assert all(plan.add(row) for row in rows)
-        fits = [int(shape.length in plan.placing and max(plan.placing[shape.length].windows) < shape.rows)
-                for shape in self.decide.pass_shapes]
-        votes = self.votes([*fits, planned.options, planned.questions or 0])
+    def agreed(self, planned: PlannedPass[Encoded] | None, decide: Decide | None = None, *,
+               joins: bool = False) -> PlannedPass[Encoded]:
+        """`planned`, a pass of `decide`'s (the kept task's, its rows continuing parts, by default), at the
+        shape and widths every process's pass takes (`votes`, rows 19896, 19931): the first declared shape
+        every process's rows fit, its options and questions the most any process's take, as it stands where
+        that is its own; None, a process whose rows are not in this pass, pads it with the layout's shortest
+        row (`Decide._probe`), which every shape holds, its answers none, constraining none."""
+        decide = self.decide if decide is None else decide
+        shapes = decide.pass_shapes
+        if planned is None:
+            fits, options, questions = [1] * len(shapes), 0, 0
+        else:
+            plan = PassPlan.holding(decide, planned.rows, joins=joins)
+            fits = [int(shape.length in plan.alive and max(plan.placing[shape.length].windows) < shape.rows)
+                    for shape in shapes]
+            options, questions = planned.options, planned.questions or 0
+        votes = self.votes([*fits, options, questions])
         common = [index for index in range(len(fits)) if all(vote[index] for vote in votes)]
         if not common:
-            raise ValueError("a pool's passes over kept parts hold rows no one declared pass shape holds on "
-                             "every process; declare a longer or wider Budget")
-        agreed = plan.at(rows, self.decide.pass_shapes[common[0]])
-        return dataclasses.replace(agreed, options=max(vote[-2] for vote in votes),
-                                   questions=max(vote[-1] for vote in votes) or None, padding=planned.padding)
-
-    def padding(self, row: Encoded) -> PlannedPass[Encoded]:
-        """A pass of `row`, this process's first, laid as continuing a part of no tokens, its answers none:
-        what a process whose rows continue none runs where its pool's continue parts (`continues`)."""
-        laid = dataclasses.replace(row, forked=(1,) * len(row.tokens), forked_parents=(0,) * len(row.tokens))
-        return dataclasses.replace(self.decide._planned([laid], joins=False), padding=True)
+            raise ValueError("a pool's passes hold rows no one declared pass shape holds on every process; "
+                             "declare a longer or wider Budget")
+        shape = shapes[common[0]]
+        options, questions = max(vote[-2] for vote in votes), max(vote[-1] for vote in votes) or None
+        if planned is not None and (planned.shape, planned.options, planned.questions) == (
+                shape, options, questions):
+            return planned
+        if planned is None:
+            rows, padding = decide._probe, True
+            if decide is self.decide:
+                rows = [dataclasses.replace(row, forked=(1,) * len(row.tokens),
+                                            forked_parents=(0,) * len(row.tokens)) for row in rows]
+        else:
+            rows, padding = list(planned.rows), planned.padding
+        placed = PassPlan.holding(decide, rows, joins=joins).at(rows, shape)
+        return dataclasses.replace(placed, options=options, questions=questions, padding=padding)
 
     def _shape(self, tokens: int) -> PassShape:
         """The pass of the shortest length holding `tokens`."""
