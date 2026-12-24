@@ -1985,6 +1985,16 @@ def decode_programs(formats: Formats, rows: NamedSharding | None, options: dict[
             _compiled(*halves, rows, {**admission, **options} or None))
 
 
+class Shortage(NamedTuple):
+    """What the devices had to give where a compile refused an admitting step for their memory."""
+
+    apart: bool
+    """Whether those were the mesh its prompts prefill on (`Server.from_task`), or the server's own."""
+    room: int = 0
+    """The bytes this process's of them had as that compile began, the most of any it refused there; none
+    where a peer's alone refused it, which waits for no room here."""
+
+
 class PoolPrograms(NamedTuple):
     """What a server runs over its cache at one size of its pool (`Programs.made`)."""
 
@@ -2015,16 +2025,13 @@ class PoolPrograms(NamedTuple):
     """The bytes each admitting step places on each mesh it runs on (`Programs.terms`), as its compiles state
     them (`dew.telemetry.room.admission`); None where one states none. What room the devices have for them is
     read as it is admitted (`Programs._fits`)."""
-    refused: dict[AdmittedSize, int]
+    refused: dict[AdmittedSize, Shortage]
     """The admitting steps a compile refused for the devices' memory, which place more than any had to give: a
     TPU's compiler says so of a program too large for one, a GPU's of a kernel no config of runs in what is
-    left. Each by the bytes this process's devices had to give then, which say when it is asked again
-    (`Programs.refuses`)."""
-    refused_in: dict[AdmittedSize, int]
-    """The most bytes they had to give as a compile that refused each of those here began."""
-    asked: dict[AdmittedSize, int]
-    """The admitting steps asked for again here (`Programs._asked_again`), none compiled since: the bytes each
-    was refused in, which its compile finds the devices with more than, or waits for (`Programs._gone`). Each
+    left. Each with the room there was, which says when it is asked for again (`Programs.refuses`)."""
+    asked: dict[str, Shortage]
+    """The admitting steps asked for again here (`Programs._asked_again`), none compiled since, by the names
+    every process agreed: the room each was refused in, which its compile finds more than, or waits for. Each
     pool's own: one that compiles behind the steps takes no turn of the pool they run over."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the

@@ -849,8 +849,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
         assert_drawn_alone(served(server, four), lone, four)
     # Room that comes and goes, as a step's own arrays do, asks for it again, once no other compiles behind
     # the steps: that one ends as the room is gone, so it compiles as the room comes back, once, and not in
-    # room it was refused in already (row 19998). Refused among steps that compile at once it compiles twice a
-    # turn, once more alone to tell which was (`Programs.compile`).
+    # room it was refused in already (row 19998).
     for more in (1 << 30, 0, 1 << 30, 0):
         asked.append(0)
         with on((1 << 40) + more):
@@ -1122,6 +1121,31 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
     held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
     lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
     assert 0 < lent < 1 << 24 and going_on[1] - fresh[1] >= lent
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.usefixtures("unshared")
+def test_a_prefill_refused_on_a_mesh_of_its_own_is_asked_for_again_as_that_mesh_has_room(monkeypatch):
+    """Two prompts whose prefill together the devices of a mesh of its own refuse for their memory, beside a
+    server's with less to give throughout: the step that admits both runs once the prefill mesh has more. What
+    was refused was held by the least room of either mesh, which none freed on the prefill's raised (row
+    20035)."""
+    lone, two, short = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in (1, 2)], [True]
+    refused_for_memory(monkeypatch, lambda lowered: bool(short) and admits(lowered, 2))
+    own, beside = jax.devices()[:1], jax.devices()[1:2]
+    with stand_in_gpus(own, 1 << 39, share=1.0):
+        with stand_in_gpus(beside, 1 << 40, share=1.0):
+            server = narrowing(Server.from_task(lone, slots=2, capacity=128,
+                                                prefill_mesh=MeshSpec().build(beside)))
+            assert_drawn_alone(served(server, two), lone, two)
+            server.programs.drained()
+        assert {size.rows for size in sizes_run(server)} == {1}
+        short.clear()
+        with stand_in_gpus(beside, 1 << 41, share=1.0):
+            for _ in range(2):
+                assert_drawn_alone(served(server, two), lone, two)
+                server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) == 2
 
 
 @pytest.mark.mesh(devices=3)
