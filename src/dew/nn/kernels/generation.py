@@ -691,10 +691,14 @@ def device_generation() -> str:
 
 def _generation(device) -> str:
     """`device`'s own generation: a CUDA device's by its compute capability, a TPU's by its kind, another
-    platform's its name."""
+    platform's its name, Rime's PJRT plugin's among them: what a generation's facts choose are XLA's kernel
+    languages (Pallas's Mosaic GPU and Triton, cuDNN), which do not lower there; its composites plan by its
+    device's compute capability (`rime_capability`)."""
     from dew._devices import _lowering_target
 
     platform, cc = _lowering_target(device)
+    if platform in RIME_PLATFORMS:
+        return platform
     if cc is not None:
         return 'sm' + cc.replace('.', '')
     if platform == 'tpu':
@@ -1477,10 +1481,12 @@ def rime_capability() -> tuple[int, int] | None:
     """The CUDA compute capability Rime's kernels (`rime.*` composites) lower for: `lowering_capability`'s,
     which XLA's CUDA backend compiles them for, or the placed device's on Rime's PJRT plugin, which compiles
     the same composites itself."""
+    from dew._devices import _lowering_target
+
     if (found := lowering_capability()) is not None or assumption() is not None:
         return found
-    device = placed_device()
-    return capability(_generation(device)) if device.platform in RIME_PLATFORMS else None
+    platform, cc = _lowering_target(placed_device())
+    return capability('sm' + cc.replace('.', '')) if platform in RIME_PLATFORMS and cc is not None else None
 
 
 def lowering_architecture() -> Architecture | None:
