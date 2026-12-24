@@ -1,5 +1,5 @@
-"""Grouped GEMM: Hopper's `dew.nn.kernels.templates.gemm.mosaic_gpu` held to check 2's native GEMM
-contract (tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
+"""Grouped GEMM: the grouped products' routes and their check-2 native GEMM contract
+(tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
 
 
 import contextlib
