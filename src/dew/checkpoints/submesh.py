@@ -48,7 +48,9 @@ from dew.checkpoints._planes import (
     decide_compress_device,
     dtype_from_name,
     eligible_plane_array,
+    host_values,
     manifest_key,
+    on_host_memory,
     open_validated_plane_stores,
     place_plane_slice,
     plane_names_for,
@@ -316,7 +318,7 @@ class _HasProcessIndex(Protocol):
 def _replica_plane_shards(
     value: jax.Array, *, replica_id: int | None, parallel: bool, min_slice: int,
     host_of: Callable[[_HasProcessIndex], int] = lambda dev: dev.process_index,
-) -> tuple[tuple[tuple[tuple[slice, ...], jax.Array], ...], tuple[int, ...]]:
+) -> tuple[tuple[tuple[tuple[slice, ...], jax.Array | np.ndarray], ...], tuple[int, ...]]:
     """Plan this process's `(global_index, shard_slice)` fragments and Zarr chunk shape.
 
     When `parallel` holds and multiple processes hold replicas of shards at or above `min_slice`, splits
@@ -373,7 +375,7 @@ def _replica_plane_shards(
     local_by_key: dict[tuple, jax.Array] = {}
     for shard in value.addressable_shards:
         local_by_key.setdefault(_unique(shard.index), shard.data)
-    out: list[tuple[tuple[slice, ...], jax.Array]] = []
+    out: list[tuple[tuple[slice, ...], jax.Array | np.ndarray]] = []
     for skey, g_idx in slice_by_key.items():
         hosts = hosts_by_slice[skey][:splits]
         if me not in hosts or skey not in local_by_key:
@@ -387,7 +389,9 @@ def _replica_plane_shards(
         sub_g = tuple(slice(g_start + lo, g_start + hi) if ax == split_axis else s
                       for ax, s in enumerate(g_idx))
         sub_l = tuple(slice(lo, hi) if ax == split_axis else slice(None) for ax in range(len(shape)))
-        out.append((sub_g, local_by_key[skey][sub_l]))
+        # A shard in host memory gives its part on the host, where it lies (`host_values`).
+        local = local_by_key[skey]
+        out.append((sub_g, host_values(local, sub_l) if on_host_memory(local) else local[sub_l]))
     return tuple(out), chunk_shape
 
 

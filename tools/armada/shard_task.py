@@ -551,6 +551,9 @@ def _run_one_shard_task(
             "DEW_MAINLINE": str(task.get("main") or mainline),
             "TMPDIR": str(task_tmp),
             "ARMADA_ARTIFACTS": str(task_art),
+            # What its green rows ran on, for a task on the fleet to record them by (run_keys.py's `left_ran`):
+            # with no record of a runner's green, the next train ran the row again, none of its inputs changed.
+            "DEW_RAN": str(task_art / "ran"),
         }
         cmd = [
             "python3",

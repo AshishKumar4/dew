@@ -3,6 +3,7 @@ record keys the file's row in the test cache (tools/armada/ci.py's `cache_key`):
 read, imported and started, for the process's whole life, and its children's."""
 
 import json
+import time
 
 import pytest
 import wheels
@@ -117,7 +118,14 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     """A file's record names each installed distribution its run imported a module of (followed.py's `DIST`),
     keyed by its pins in the environment's locks: a bump of einops's pin reruns the file that imported einops
     and the one that read its installed version alone (importlib.metadata, which imports none of it, from a
-    wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest.
+    wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest,
+    the one that imported JAX among them, whose search for a plugin opens every installed one's metadata.
+    A bump of rime's reruns the file that took a name whose sources it changed (its wheel's
+    `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that
+    imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
+    not one that listed JAX's devices, which loads it too, and so another build of it named in the wheel's
+    place (`RIME_XLA_LIB_PATH`), the wheel's then no input; a wheel that carries no table, every file that
+    imported it; each though another interpreter's environment keeps its own.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -126,30 +134,76 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     (tmp_path / ".armada.json").write_text('{"environment": {"key": ["locks/cpu.txt"]}}\n')
     lock = tmp_path / "locks/cpu.txt"
     lock.parent.mkdir()
-    pinned = "einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
-    lock.write_text(pinned.format(1, 1))
+    pinned = ("einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
+              "rime=={} \\\n    --hash=sha256:dd\n")
+    lock.write_text(pinned.format(1, 1, 1))
+    names = {"SoftmaxTrack": "a", "blake3_domain_bytes": "a", "librime_xla.so": "a"}
+    table, other = (tmp_path / f".venv-{python}/lib/python{python}/site-packages/rime/parts.json"
+                    for python in ("3.12", "3.14"))
+
+    def released(at=table, **moved):
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.write_text(json.dumps({"format": 1, "names": names | moved, "files": {}}))
+
+    released()
+    released(other)
     # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
     egg = tmp_path / "site-packages/vendored.egg-info"
     egg.mkdir(parents=True)
     (egg / "PKG-INFO").write_text("Metadata-Version: 1.0\nName: vendored\nVersion: 1\n")
+    # The GPU compiled for, stated: a host without one describes none itself.
+    gpu = ("'cuda', topology='1x1x1', target_config='''platform_name: \"CUDA\" "
+           "gpu_device_info { core_count: 72 device_memory_size: 25769803776 "
+           "cuda_compute_capability { major: 8 minor: 6 } }'''")
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_array.py": "import einops\ndef test_array():\n    assert einops.rearrange\n",
         "test_b.py": PASSING["test_b.py"],
         "test_egg.py": f"import sys\nsys.path.insert(0, {str(egg.parent)!r})\n"
                        "from importlib.metadata import version\n"
                        "def test_egg():\n    assert version('vendored') == '1'\n",
+        "test_gpu.py": "from jax.experimental import topologies\n"
+                       f"def test_gpu():\n    assert topologies.get_topology_desc('', {gpu}).devices\n",
+        "test_jax.py": "import jax\ndef test_jax():\n    assert jax.devices('cpu')\n",
+        "test_named.py": "import rime\ndef test_named():\n    assert getattr(rime, 'Softmax' + 'Track')\n",
+        "test_rime.py": "import rime\ndef test_rime():\n    assert rime.blake3_domain_bytes('a', b'a')\n",
+        "test_vars.py": "import rime\ndef test_vars():\n    assert vars(rime)['SoftmaxTrack']\n",
         "test_version.py": "from importlib.metadata import version\n"
                            "def test_version():\n    assert version('einops')\n"}, {})
-    assert reused() == [True, True, True, True]
-    lock.write_text(pinned.format(2, 1))
-    assert reused() == [False, True, True, False]
-    lock.write_text(pinned.format(1, 2))
-    assert reused() == [True, True, False, True]
-    lock.write_text(pinned.format(1, 1))
+
+    def rerun():
+        names = ("array", "b", "egg", "gpu", "jax", "named", "rime", "vars", "version")
+        return [name for name, kept in zip(names, reused(), strict=True) if not kept]
+
+    assert rerun() == []
+    lock.write_text(pinned.format(2, 1, 1))
+    assert rerun() == ["array", "version"]
+    lock.write_text(pinned.format(1, 2, 1))
+    assert rerun() == ["egg"]
+    lock.write_text(pinned.format(1, 1, 2))
+    released(SoftmaxTrack="b")
+    assert rerun() == ["named", "vars"]
+    released(blake3_domain_bytes="b")
+    assert rerun() == ["rime", "vars"]
+    released(**{"librime_xla.so": "b"})
+    assert rerun() == ["gpu", "vars"]
+    table.unlink()
+    assert rerun() == ["gpu", "named", "rime", "vars"]
+    released()
+    lock.write_text(pinned.format(1, 1, 1))
+    named, keys = tmp_path / "librime_xla.so", []
+    monkeypatch.setenv("RIME_XLA_LIB_PATH", str(named))
+    for build, shipped in ((b"one", "a"), (b"two", "a"), (b"two", "b")):
+        named.write_bytes(build)
+        released(**{"librime_xla.so": shipped})
+        assert rerun() == ["gpu"]
+        keys.append(ci.digests.contents(ci.digests.followed.RIME_LIBRARY))
+    assert keys[0] != keys[1] == keys[2]
+    released()
+    monkeypatch.delenv("RIME_XLA_LIB_PATH")
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
-    assert reused() == [True, True, True, True]
+    assert rerun() == []
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
-    assert reused() == [False, False, False, False]
+    assert len(rerun()) == 9
 
 
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,
@@ -379,6 +433,53 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
     names = ("tests/test_lazy.py", "tests/test_later.py")
     found = [ci.reused("3.12", name, "", common)["name"] for name in names]
     assert found == [f"3.12:{name}" for name in names]
+
+
+def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(ci, tmp_path, monkeypatch,
+                                                                               cache_worker):
+    """A public runner's green rows are reused as a fleet task's are, once a task that holds the cache's
+    token keeps what they left (`left_ran`, `keep`): by what each executed and read, with what only its host
+    can tell as that host found it; a red leaves nothing, and one whose inputs beside its code are not this
+    checkout's, those every row shares among them, or that does not state what only its host can tell, is
+    not kept, nor one planned before a red of it. That red revokes it on every class, as a green of any stands
+    for them all."""
+    monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
+    monkeypatch.delenv("DEW_RECORDS", raising=False)
+    monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
+    written(tmp_path, {
+        "test_m.py": ON_SRC + "import os, m\ndef test_m():\n    assert m.one() == 1\n"
+                              "    assert not os.path.exists('tests/fixtures/f.txt')\n",
+        "test_red.py": "def test_red():\n    assert False\n"})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/m.py").write_text("def one():\n    return 1\n\n\ndef two():\n    return 2\n")
+    interpreter(tmp_path, "3.12")
+    tests = ["tests/test_m.py", "tests/test_red.py"]
+    ci.task("3.12", tests, "", tmp_path / "verdict.json", 600.0, "off")
+    left, = [json.loads(path.read_text()) for path in (tmp_path / "ran").iterdir()]
+    cached(monkeypatch, cache_worker[0])
+    assert reusable_now(ci, tests) == [False, False]
+
+    def keep(each: dict, since: float) -> tuple[list[dict], dict[str, int]]:
+        return ci.run_keys.keep([each], ci.shared, ci.reused_classes(), since)
+
+    planned_at = time.time()
+    for other in ({"common": "0" * 64}, {"stated": {}}, {"beside": {"dist": "0" * 64}}):
+        assert keep({**left, **other}, planned_at)[1]["kept"] == 0
+    assert keep(left, planned_at) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
+    # A red of it ends its green's epoch, whatever class either ran on; and no green planned before that red
+    # is kept in the epoch it begins, though one planned after is.
+    red = {"python": "3.12", "row": {"name": left["row"]["name"], "exitCode": 1}}
+    assert keep(red, planned_at) == ([red["row"]], {}) and reusable_now(ci, tests) == [False, False]
+    assert keep(left, planned_at)[1] == {"an epoch begun since its plan": 1}
+    assert keep(left, time.time()) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
+    module = (tmp_path / "src/m.py").read_text()
+    for old, new, reused in (("return 2", "return 3", True), ("return 1", "return 0", False)):
+        (tmp_path / "src/m.py").write_text(module.replace(old, new))
+        assert reusable_now(ci, tests) == [reused, False], new
+    (tmp_path / "src/m.py").write_text(module)
+    (tmp_path / "tests/fixtures").mkdir()
+    (tmp_path / "tests/fixtures/f.txt").write_text("")
+    assert reusable_now(ci, tests) == [False, False]
 
 
 def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_path, monkeypatch,

@@ -390,6 +390,8 @@ class Planned(NamedTuple):
     expected: list
     source: str = "def test_{}():\n    pass\n"
     census: bool = False
+    gone: dict | None = None
+    """The tests `CUT` no longer has, as recorded."""
 
 
 def under(seconds: float) -> tuple[float, float]:
@@ -564,6 +566,12 @@ CUTS = {
         {"": 900.0}, deadline="row"), [Late(480.0)]),
     "unrecorded, a whole file timed out": Planned(taking(None, tests=range(2)), 480, timed(
         whole=900.0, deadline="file"), [Late(480.0)]),
+    # A file rewritten since its record, most of whose seconds were tests' it no longer has, is cut by what
+    # its rows took, proven or not: by the 20 s left of its record one ran 1,707 s in a task planned at 333.
+    **{f"rewritten{name}": Planned(taking(20, tests=(0,)) | taking(None, tests=(1, 2, 3)), 480,
+                                   timed(groups(*[240.0] * 4), **tagged), [weight] * 4,
+                                   gone=taking(450, tests=(8, 9)))
+       for name, weight, tagged in (("", 240.0, {}), (", unproven", 480.0, {"unproven": "1/4 2/4 3/4 4/4"}))},
 }
 """How a file is cut and weighed, by what its tests are recorded at and what its last runs measured."""
 
@@ -572,7 +580,8 @@ def cut_of(ci, root: Path, case: Planned) -> list[dict]:
     """`CUT`'s tasks under `case`."""
     written(root, {"test_cut.py": "import pytest\n" + "".join(case.source.format(at) for at in case.record)})
     (root / "tests/test_durations.json").write_text(json.dumps(
-        {f"{CUT}::test_{at}": held for at, held in case.record.items() if held is not None}))
+        {f"{CUT}::test_{at}": held for at, held in (case.record | (case.gone or {})).items()
+         if held is not None}))
     python = "3.14" if case.census else "3.12"
     return [entry for entry in ci.plan(case.target, case.timings, census=case.census)
             if (entry["python"], entry["tests"]) == (python, CUT)]

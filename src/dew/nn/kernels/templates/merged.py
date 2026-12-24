@@ -409,22 +409,19 @@ def _block_work(launch: MergeLaunch, block: int, target: targets.GpuTarget, fami
 
 
 def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
-    """Price `_block_work` for `block` on `target`, quoting via `emission.quote_emitted` when Layer 2
-    calibration is active for `(target, "rows")` and preserving the analytical baseline otherwise."""
+                         epilogue: str | None, *, warps: float) -> _BlockCandidate:
+    """`_block_work` for `block` on `target`, at what its launch is quoted at (`emission.quote_emitted`,
+    calibrated as Rime quotes `"rows"`)."""
     total, launched, block_roles = _block_work(launch, block, target, family, epilogue)
     if launched == 0:
         return _BlockCandidate(block, total, 0, 0.0)
-    if calibrated:
-        # Mosaic GPU `merged_mosaic` (`family is not None`) uses zero SMEM (`merged_mosaic.py:90`);
-        # Triton (`family is None`) SMEM is compiler-internal.
-        emitted_launch = cost.EmittedLaunch(
-            "merge", total, launched, 1, warps, tuple(role.live for role in block_roles),
-            shared_bytes_cta=0 if family is not None else None,
-        )
-        seconds = cost.quote_emitted((emitted_launch,), target).calibrated(target, "rows")
-    else:
-        seconds = cost.launch_seconds(total, launched, target)
+    # Mosaic GPU `merged_mosaic` (`family is not None`) uses zero SMEM (`merged_mosaic.py:90`);
+    # Triton (`family is None`) SMEM is compiler-internal.
+    emitted_launch = cost.EmittedLaunch(
+        "merge", total, launched, 1, warps, tuple(role.live for role in block_roles),
+        shared_bytes_cta=0 if family is not None else None,
+    )
+    seconds = cost.quote_emitted((emitted_launch,), target).calibrated(target, "rows")
     return _BlockCandidate(block, total, launched, seconds)
 
 
@@ -443,18 +440,14 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
     return steps * (held / 4 if held >= 4 else (held / 4) ** 0.27)
 
 
-def priced_launch(
-    launch: MergeLaunch, target: targets.GpuTarget, *, calibrated: bool = True,
-) -> float | None:
-    """Price a native merge with the lowering and channel block the call selects, or None when exhausted.
-    Pass `calibrated=False` when combining with an uncalibrated caller launch on the analytical scale."""
+def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
+    """What a native merge is quoted at, with the lowering and channel block the call selects, or None when
+    exhausted."""
     if not launch.native:
         return None
     merge = selection.forced(generation.Choice.MERGE)
     selected = _selected_candidate(launch, target, merge=merge)
-    if selected is None:
-        return None
-    return selected.seconds if calibrated else cost.launch_seconds(selected.work, selected.programs, target)
+    return None if selected is None else selected.seconds
 
 
 def _mosaic_op(launch: MergeLaunch, target: targets.GpuTarget) -> "MergedPadded":
@@ -478,13 +471,11 @@ def _selected_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge
     if not isinstance(selected, MergeConfig):
         return None
     family = targets.family(target.generation)
-    calibrated = cost.calibration_active(target, "rows")
     warps = float(merged_mosaic.THREADS // mgpu_utils.WARP_SIZE)
     tile = max(selected.block, 64)
     with generation.as_target(target):
         epilogue = _hook_program(launch.call.output_mod, launch.call.output_kinds, launch.sides, 2, tile)
-    return _candidate_for_block(launch, selected.block, target, family, epilogue,
-                                calibrated=calibrated, warps=warps)
+    return _candidate_for_block(launch, selected.block, target, family, epilogue, warps=warps)
 
 
 def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
@@ -498,14 +489,11 @@ def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[i
 
 def _planned_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
                        ) -> _BlockCandidate:
-    """Choose the fastest channel block, gating warp-aware `emission.quote_emitted` calibration on active
-    `(target, "rows")` cells so uncalibrated targets retain their exact analytical baseline (rows 18914,
-    18917)."""
+    """Choose the channel block quoted fastest (`_candidate_for_block`)."""
     from dew.algebra import fusion
 
     call = launch.call
     family = targets.family(target.generation) if _uses_mosaic(target, merge) else None
-    calibrated = cost.calibration_active(target, "rows")
     warps = float(merged_mosaic.THREADS // mgpu_utils.WARP_SIZE if family is not None
                   else emission.TRITON_WARPS)
     blocks = _candidate_blocks(call.width, launch.slices, mosaic=family is not None)
@@ -516,12 +504,11 @@ def _planned_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge:
                  for tile in dict.fromkeys(tiles.values())}
     # Hold program digests only. A hook may close over a model's arrays.
     key = (launch._replace(call=call._replace(output_mod=None)), tuple(hooks.items()), family,
-           target, fusion.choice_context(), calibrated)
+           target, fusion.choice_context())
 
     def compute() -> _BlockCandidate:
         candidates = [
-            _candidate_for_block(launch, block, target, family, hooks[tiles[block]],
-                                 calibrated=calibrated, warps=warps)
+            _candidate_for_block(launch, block, target, family, hooks[tiles[block]], warps=warps)
             for block in blocks
         ]
         return min(candidates, key=lambda cand: (cand.seconds, -cand.block))
