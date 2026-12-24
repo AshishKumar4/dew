@@ -174,8 +174,8 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
 @functools.lru_cache(maxsize=1024)
 def _plan_of(sm: str, name: str, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
-    results = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
-    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(results), dict(attrs))
+    result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
+    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs))
 
 
 def _take_optional(
