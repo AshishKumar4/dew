@@ -23,7 +23,7 @@ from dew.mesh import (
     sums_taken,
 )
 
-from .sharding import placed_for_map, reductions_shared
+from .sharding import placed_for_map, reductions_shared, typed_mesh
 
 
 def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Result]
@@ -101,7 +101,8 @@ def on_own_rows[Result](operation: Callable[..., Result], tokens: jax.sharding.P
     """`operation(*args, **kwargs)` on each device's rows: in a checked map over the axes `tokens` places a
     row operation's tokens on (`rows_beside_whole`), each array as its type places it over them, its
     reduction over them kept (a weight typed `reduced`, read whole, its gradient each device's partial, as
-    JAX's checked map types it), the rest as given; its results' tokens placed as `tokens`. A weight reduced
+    JAX's checked map types it), the rest as given; its results' tokens placed as `tokens`; on the context's
+    mesh, else its rows' (`sharding.typed_mesh`). A weight reduced
     over some of those axes is reduced over every one first, as JAX's cast to each device's own takes it,
     its gradient summed over the others at the call."""
     axes = frozenset(spec_axes(tokens))
@@ -124,5 +125,7 @@ def on_own_rows[Result](operation: Callable[..., Result], tokens: jax.sharding.P
                                                                 unreduced=frozenset())
 
     specs = tuple(map(spec, arrays))
-    return jax.shard_map(call, in_specs=specs, out_specs=tokens, axis_names=set(axes))(
-        *placed_for_map(specs, tuple(arrays), axes))
+    # On the context's mesh, else the one its rows' type places them on, as a kernel's map runs.
+    with typed_mesh(arrays[0]):
+        return jax.shard_map(call, in_specs=specs, out_specs=tokens, axis_names=set(axes))(
+            *placed_for_map(specs, tuple(arrays), axes))
