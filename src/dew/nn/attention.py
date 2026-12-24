@@ -1517,6 +1517,23 @@ def _named_context(out, route: Route, output_hook, dropout_seed, mask_fill, quan
     return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
 
 
+def _regrouped(query, key, route: Route | None, implementation: str, facts: dict) -> bool:
+    """Whether a one-token step of grouped query heads takes its heads as query positions (`grouped_query`):
+    its keys' lengths alone hide its keys, and its route is another kernel's (cuDNN's, XLA's) than Rime's
+    decode, which packs a grouped query's heads itself, routed as the call holds them."""
+    hidden = ("mask", "bias", "sinks", "segment_ids", "key_valid", "key_runs", "block_groups", "image_groups",
+              "places")
+    if (facts["key_value_seq_lengths"] is None or query.shape[-3] != 1 or facts["causal"]
+            or facts["sliding_window"] is not None or query.shape[-2] <= key.shape[-2]
+            or query.shape[-2] % key.shape[-2] or facts["dropout"]
+            or any(facts[name] is not None for name in hidden)):
+        return False
+    if route is not None:
+        return route.kernel != 'rime'
+    return implementation not in ('auto', 'rime') or resolve_implementation(
+        implementation, query, key, published=False, **facts).kernel != 'rime'
+
+
 def attention_kernel(query, key, value, dtype=None, precision=None,
                      force_fp32_for_softmax=True, implementation: AttentionImpl = 'auto',
                      causal=False, sliding_window=None, mask=None, bias=None, sinks=None,
@@ -1545,10 +1562,18 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
-    if (key_value_seq_lengths is not None and query.shape[-3] == 1 and not causal and sliding_window is None
-            and query.shape[-2] > key.shape[-2] and query.shape[-2] % key.shape[-2] == 0
-            and all(x is None for x in (mask, bias, sinks, segment_ids, dropout_seed, key_valid, key_runs,
-                                        block_groups, image_groups, places))):
+    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
+    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
+    masked = with_key_starts(
+        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
+    facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
+             "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
+             "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
+             "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
+             "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
+             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
+             "value": value, "filled": mask_fill is not None}
+    if _regrouped(query, key, route, implementation, facts):
         query, key, prologues, in_key = _prologues_kept(query, key, prologues, keep=False, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
@@ -1564,17 +1589,6 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             query, key, value)
         out = out if packed is not None or output_hook is None else _output_applied(out, output_hook)
         return checkpoint_name(out, Residual.CONTEXT) if context_named else out
-    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
-    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
-    masked = with_key_starts(
-        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
-    facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
-             "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
-             "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
-             "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
-             "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
-             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
-             "value": value, "filled": mask_fill is not None}
     if route is None:
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:

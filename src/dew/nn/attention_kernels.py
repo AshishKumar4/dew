@@ -49,9 +49,16 @@ def cudnn_takes(dtype) -> bool:
     return _cudnn_takes(jnp.dtype(dtype))
 
 
+def chosen_for() -> str:
+    """The generation a call's kernels are chosen for: the GPU it lowers for
+    (`generation.lowering_generation`, a compile-only one a CPU process places it on among them), else the
+    devices it is placed on (`device_generation`: an assumption's, a TPU's, a host's)."""
+    return generation.lowering_generation() or device_generation()
+
+
 def cudnn_max_head_dim() -> int:
     """Max bf16/fp16 head width for cuDNN fused attention (256 on sm90+, 128 earlier)."""
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return 256 if named is not None and named >= (9, 0) else 128
 
 
@@ -157,8 +164,8 @@ class AttentionCase:
     def cell(self) -> tuple[str | None, "CallKind"]:
         """Declared receipt cell `(generation, CallKind)`; `measured=False` outside timed shapes."""
         if decodes(self):
-            return device_generation(), CallKind.of(self.dtype, decode=True)
-        where, kind = device_generation(), CallKind.of(self.dtype)
+            return chosen_for(), CallKind.of(self.dtype, decode=True)
+        where, kind = chosen_for(), CallKind.of(self.dtype)
         parts = MEASURED.get((where, kind))
         if parts is None:
             return where, kind
@@ -167,13 +174,12 @@ class AttentionCase:
 
 
 class CallKind(NamedTuple):
-    """Receipt grouping key: normalized dtype, decode flag, measured flag, width slice, cache."""
+    """Receipt grouping key: normalized dtype, decode flag, measured flag, width slice."""
 
     dtype: np.dtype
     decode: bool = False
     measured: bool = True
     widths: tuple[int, ...] | None = None
-    cache: bool = False
 
     @classmethod
     def of(cls, dtype, *, decode: bool = False) -> "CallKind":
@@ -185,7 +191,7 @@ _Need = Requirement[AttentionCase]
 
 
 def _flash_widest() -> int:
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return (FLASH_MAX_BACKWARD_HEAD_DIM if named is not None and named[0] == 8 and named[1] > 0
             else FLASH_MAX_HEAD_DIM)
 
@@ -266,7 +272,7 @@ FLASH_SUPPORTS = (
 )
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
     """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return own and bounded and not hidden and named is not None and named >= (9, 0)
 
 
@@ -623,7 +629,6 @@ class Timed:
     dtypes: tuple[str, ...] | None = None
     pairs: tuple[tuple[int, int], ...] | None = None
     cells: tuple[tuple[int, int, int, int, int, int], ...] | None = None
-    lengths: bool | None = None
     packed: bool | None = None
 
     def holds(self, case: AttentionCase) -> bool:
@@ -648,7 +653,6 @@ class Timed:
                      or (case.queries == case.keys and (rows, case.queries) in self.pairs))
                 and (self.cells is None
                      or (rows, case.queries, case.keys, heads, kv_heads, case.head_dim) in self.cells)
-                and (self.lengths is None or case.lengths == self.lengths)
                 and (self.packed is None or case.packed == self.packed))
 
 
@@ -699,15 +703,6 @@ _B200 = Timed(causal=True, windows=False,
               documents=Timed(causal=True, windows=False, dtypes=("bfloat16",), packed=True,
                               cells=((1, 12288, 12288, 16, 4, 256), (4, 12288, 12288, 16, 4, 256))),
               dtypes=("bfloat16",), cells=_B200_GRID + _B200_MODELS)
-_CACHE_CELLS = ((1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128))
-
-
-def _cache_steps(*cells: tuple[int, int, int]) -> Timed:
-    return Timed(causal=False, windows=False, documents=False, dtypes=("bfloat16",), lengths=True,
-                 cells=tuple((rows, 4, keys, 8, 8, width) for rows, keys, width in cells))
-
-
-_CACHE_KIND = CallKind.of(jnp.bfloat16)._replace(cache=True)
 _G4_FLASH = Timed(4096, 8192, (64, 256), (4,), windows=False, documents=False, heads=((32, 8),),
                   dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
 _G4_CUDNN = dataclasses.replace(_G4_FLASH, widths=(128,))
@@ -732,19 +727,6 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "FlashAttention-2 measured faster than the template on an A100 at every timed call; its forward "
         "holds check 1, its backward does not (dK's error past 1.5 times the reference's), so a "
         "differentiated call trains on Rime's attention")),
-    ('sm80', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured more than 15% faster than the default route (the attention template's "
-        "split walk and merge) on an A100 at every step over a full bf16 key cache timed but two, 32 query "
-        "heads over 8, check 1 holding for every arm; at eight rows over 32768 keys the template within 15%, "
-        "left to it")),
-    ('sm90', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS, (8, 32768, 64)), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured more than 15% faster than the default route on an H100 at every step "
-        "over a full bf16 key cache timed but one, 32 query heads over 8; at eight rows over 32768 keys at "
-        "width 128 the template within 15%, left to it")),
-    ('sm120', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured more than 15% faster than the default route on an RTX PRO 6000 at "
-        "every step over a full bf16 key cache timed but two, 32 query heads over 8, check 1 holding for "
-        "every arm; at eight rows over 32768 keys the template within 15%, left to it")),
     ('sm80', CallKind.of(jnp.float32)): Receipt(_FP32_STEPS, XLA, (
         "jax.nn's xla attention measured faster than the template's fp32 route on an A100 at Qwen3-8B's "
         "widths (32/8 heads x 128), its training step and its forward alike")),
@@ -765,7 +747,7 @@ DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIP
 
 MEASURED: dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]] = {}
 for (_where, _kind), _receipt in RECEIPTS.items():
-    _base = (_where, _kind._replace(widths=None, cache=False))
+    _base = (_where, _kind._replace(widths=None))
     MEASURED[_base] = (*MEASURED.get(_base, ()), (_kind, _receipt.timed))
 
 
