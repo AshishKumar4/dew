@@ -25,7 +25,7 @@ from jax.experimental.pallas import triton
 
 from dew.mesh import explicit_placement
 from dew.nn.derivatives import Statement, bind
-from dew.nn.kernels import formed_rows, generation, launches, norm_swiglu as norms, selection
+from dew.nn.kernels import formed_rows, generation, launches, norm_swiglu as norms, row_maps, selection
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates import outputs, rows as row_engine
@@ -81,7 +81,7 @@ GATED_READ = Op(Choice.GATED_READ, (
 def implementation(streams, ways: int, dtype, *, axes=None) -> str:
     """Choose between a row walk and the gate expression the GEMM epilogue can consume."""
     block = norms._blend_config(ways).block
-    spec = norms.shard_spec(axes, streams)
+    spec = row_maps.shard_spec(axes, streams)
     local = streams
     if spec is not None:
         # The launch owns whole rows on each device of this map.
@@ -252,10 +252,10 @@ def _flat(up, streams, d_read, other, *, walked: bool, interpret: bool) -> tuple
 
 
 def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """`read_reverse`'s launch on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split
+    """`read_reverse`'s launch on each shard's whole rows (`row_maps.whole_rows` of the streams: a split
     of a stream or its features moved onto their rows), the up product, the read's cotangent and the other
     cotangent placed as the streams' rows are."""
-    from dew.nn.kernels.norm_swiglu import whole_rows
+    from dew.nn.kernels.row_maps import whole_rows
 
     streams, entries, _ = whole_rows(streams, axes, 2)
     place = jax.sharding.PartitionSpec

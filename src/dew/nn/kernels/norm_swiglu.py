@@ -50,7 +50,6 @@ from jax.experimental import pallas as pl
 from jax.extend import core
 
 from dew._rime import rows_dispatch as _rime_rows
-from dew.mesh import explicit_placement, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -70,15 +69,14 @@ from ..sharding import (
     explicit_spec,
     manual_map,
     on_shards,
-    placed_on_mesh,
     reduced_by,
     spec_partitions,
     summed_to,
     typed_mesh,
-    whole_along,
 )
 from . import formed_rows, generation, selection, tuning
 from .generation import INHERENT, Choice
+from .row_maps import shard_spec, whole_rows
 from .selection import Kernel, Op, Requirement, select
 from .templates import layout
 from .templates.hooks import Hook, Side
@@ -332,27 +330,6 @@ def rows_placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
         return not automatic_axes() or spec is not None
 
 
-def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
-    """How a split mesh places the `first` operand: as its own type states where every axis splitting it is
-    explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, else, no axes
-    named beside an automatic axis, as its type places it by its Explicit axes, each automatic one whole in
-    a map (row 17873: an Explicit data split beside an Auto tensor axis); None where no mesh splits it or
-    neither places it (an automatic mesh's, no axes named). Its mesh the context's, else the one `first`'s
-    type places it on (`sharding.typed_mesh`, row 17924)."""
-    with typed_mesh(first):
-        split = automatic_axes()
-        if not split:
-            return None
-        mesh = jax.sharding.get_abstract_mesh()
-        if all(mesh.axis_types[mesh.axis_names.index(name)] == jax.sharding.AxisType.Explicit
-               for name in split):
-            return jax.typeof(first).sharding.spec
-        if axes is not None:
-            return placed_on_mesh(first, axes)
-        typed = explicit_placement(jax.typeof(first))
-        return None if typed is None else typed.spec
-
-
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
     `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), each dimension's Explicit axes and the
@@ -373,37 +350,6 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     entries = spec_partitions(spec, gate_up.ndim)
     place = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(gate_up))
     return place(*entries), place(*entries[:-2], entries[-1])
-
-
-def whole_rows(first, axes, whole: int) -> tuple:
-    """`(first, entries, placed)`: `first` with its last `whole` dimensions whole on every device (a row's
-    features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
-    leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no Explicit
-    axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last leading
-    dimension it divides beside the Explicit axes already splitting it, else gathers (`whole_along`).
-    Auto axes then take the remaining space in logical order, one axis at a time
-    (`sharding.placed_on_mesh`, rows 17036 and 17940). With no `axes` beside an Auto
-    axis, its rows as its type places them, each Auto axis whole in a map (`shard_spec`, row 17873); refused
-    (ValueError) where neither places it (an Auto mesh's, no axes named)."""
-    lead, placed = first.ndim - whole, explicit_spec(first)
-    if placed is not None:
-        for axis in reversed(range(lead, first.ndim)):
-            now = spec_partitions(jax.typeof(first).sharding.spec, first.ndim)
-            moving = mesh_axes(now[axis])
-            if moving:
-                # Prefer a destination preserving every split in the current
-                # layout before making room for the Explicit axes alone.
-                layout = shard_spec(axes, first)
-                held = spec_partitions(layout, first.ndim) if layout is not None else now
-                onto = next((dim for spec in (held, now) for dim in reversed(range(lead))
-                             if first.shape[dim] % math.prod(placed.mesh.shape[name]
-                                 for name in (*mesh_axes(spec[dim]), *moving)) == 0), None)
-                first = whole_along(first, axis, onto=onto)
-    spec = shard_spec(axes, first)
-    if spec is None:
-        raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
-                         f"explicit placement states")
-    return first, spec_partitions(spec, first.ndim)[:lead], placed
 
 
 @overload

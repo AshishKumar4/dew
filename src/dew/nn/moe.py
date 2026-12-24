@@ -111,6 +111,7 @@ from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
+from .pass_rules import RowWeights, weighed_rows
 from .precision import (
     at_least_fp32,
     capped_logits,
@@ -183,17 +184,17 @@ _FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.outside_pricing(
 """The open `fixed_routers` block's findings, None outside one."""
 
 
-_PASS_WEIGHTS: contextvars.ContextVar[jax.Array | None] = _cache.traced_ambient(contextvars.ContextVar(
+_PASS_WEIGHTS: contextvars.ContextVar[RowWeights | None] = _cache.traced_ambient(contextvars.ContextVar(
     "dew_router_pass_weights", default=None))
 """The weights a loop's later pass gives its routers' pass rows (`passed_with`), None outside one: a traced
 value its layers read, which a reverse applying them again binds again (`_cache.traced_ambient`)."""
 
 
 @contextlib.contextmanager
-def passed_with(weights: jax.Array | None) -> Iterator[None]:
+def passed_with(weights: RowWeights | None) -> Iterator[None]:
     """Within the block, a loop's later pass's `weights` over its routers' pass rows (`Router.pass_delta`,
-    `Loop.router_deltas`): `[rows]` a pass's alike over its tokens, or `[..., rows]` a token's own; None,
-    a first pass's, which reads its routers as stored."""
+    `Loop.router_deltas`): `[rows]` (or `ActiveRows`) a pass's alike over its tokens, or `[..., rows]` a
+    token's own; None, a first pass's, which reads its routers as stored."""
     token = _PASS_WEIGHTS.set(weights)
     try:
         yield
@@ -201,7 +202,7 @@ def passed_with(weights: jax.Array | None) -> Iterator[None]:
         _PASS_WEIGHTS.reset(token)
 
 
-def pass_weights() -> jax.Array | None:
+def pass_weights() -> RowWeights | None:
     """The weights the open later pass gives its routers' pass rows (`passed_with`), None outside one."""
     return _PASS_WEIGHTS.get()
 
@@ -214,16 +215,24 @@ def pass_weighed(path: tuple[str, ...]) -> bool:
     return path[-1:] == ("router_pass_delta",) or path[-2:] in (("gate", "kernel"), ("gate", "pass_delta"))
 
 
-def pass_change(wide: jax.Array, delta: jax.Array, weights: jax.Array, *,
+def pass_kernel(weights: jax.Array, delta: jax.Array, wide: jax.Array) -> jax.Array:
+    """A pass's change of a router's kernel where its rows weigh every token alike (`weights` `[rows]`, the
+    rows they reach, `weighed_rows`): its rows of change `delta` `[rows, in, experts]` summed by them, a small
+    product of as many rows as a device holds of the tokens `wide` (`xla_products.token_rows`), a decode
+    step's few."""
+    return xla_products.small_product('r,rde->de', weights, delta, tokens=xla_products.token_rows(wide, 1))
+
+
+def pass_change(wide: jax.Array, delta: jax.Array, weights: RowWeights, *,
                 precision: PrecisionLike = None) -> jax.Array:
     """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
     rows of change `delta` `[rows, in, experts]` (`Router.pass_delta`) weighed by the pass's `weights`
-    (`pass_weights`): a pass's rows alike over its tokens (`[rows]`), a token's own (its time's,
-    `ResidualReads.row_weights`), or its row's over each of its tokens (`[B, 1, rows]`, a refined query's row
-    times), each row's change of the logits summed in fp32."""
+    (`pass_weights`, `ResidualReads.row_weights`): alike over its tokens (`[rows]`), a token's own, or its
+    row's over its tokens (`[B, 1, rows]`), each row's change of the logits summed in fp32."""
+    weights, delta = weighed_rows(weights, delta)
     if weights.ndim == 1:
-        kernel = xla_products.small_product('r,rde->de', weights, delta, tokens=math.prod(wide.shape[:-1]))
-        return xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
+        return xla_products.small_product('...d,de->...e', wide, pass_kernel(weights, delta, wide),
+                                          precision=precision)
     changes = xla_products.small_product('...d,rde->...re', wide, delta, precision=precision)
     rows = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
     return xla_products.small_product('...r,...re->...e', rows, changes)
@@ -733,8 +742,7 @@ class Router(nn.Module):
         kernel = self.kernel
         if weights is not None and weights.ndim == 1:
             # A pass's rows alike over its tokens: its change of the kernel, one product.
-            kernel = kernel + xla_products.small_product('r,rde->de', weights, self.pass_delta,
-                                            tokens=math.prod(wide.shape[:-1]))
+            kernel = kernel + pass_kernel(*weighed_rows(weights, self.pass_delta), wide)
         logits = xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
         if weights is not None and weights.ndim > 1:
             logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)

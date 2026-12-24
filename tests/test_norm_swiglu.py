@@ -675,7 +675,7 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
 def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_kernel_by_its_placement():
     """A bf16 SwiGLU's operands split by an Explicit data axis of two beside an Auto tensor axis of two, no
     logical axes named, on an H100: Rime's launch takes them, placed as their type places them, the Auto
-    axis whole in its map (`norm_swiglu.shard_spec`), where its admission refused them before any shard was
+    axis whole in its map (`row_maps.shard_spec`), where its admission refused them before any shard was
     mapped (row 17873)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -818,7 +818,7 @@ def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_x
     its operands' cotangents as XLA's program does, the output `reduced` over the axis, the map's specs
     carrying its operands' reduction (`sharding.reduced_by`), where their dimensions alone placed its output
     plainly (row 17929's review), and a batch split's rows read off a spec JAX refuses to unpack while it
-    holds a reduction (`norm_swiglu.whole_rows`, row 17979)."""
+    holds a reduction (`row_maps.whole_rows`, row 17979)."""
     mesh, factors = _split_products(jnp.bfloat16, values=False, batch=batch)
 
     def placed(implementation: str):

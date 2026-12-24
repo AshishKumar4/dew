@@ -863,6 +863,92 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
     assert shapes == [(*ids.shape, streams.emb_features)] * (COUNTED_CAP - 1), shapes
 
 
+
+@pytest.mark.parametrize(('count', 'loop'), [
+    (None, Loop(3, layers=(1, 3), step_norm=False)),
+    (2, Loop(3, layers=(1, 3), step_norm=False)),
+    (None, Loop(2, blocks=((0, 1), (2, 3)), step_norm=False)),
+], ids=['every', 'counted', 'blocks'])
+def test_a_looped_mixture_replays_each_passs_own_routing(count, loop):
+    """A routing record of a looped mixture (an engine's, replayed in training, R3) holds an entry each time
+    a layer runs (`looping.routed_layers`: the stack's layers, then each later pass's block at its
+    `pass_offset`, block by block): each pass's routers choose the experts its own entries hold, every pass
+    run or a count given per call (each pass a step of one scan), whatever the routers would choose; a record
+    of one entry a stack layer replays each layer's entry on every pass."""
+    from dew.batch import sown_calls
+    from dew.nn.backbones.layer_names import layer_index
+    from dew.nn.backbones.looping import pass_offset, routed_layers
+    from dew.nn.moe import ROUTER_COLLECTION, ROUTER_INDICES
+
+    experts = 4
+    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=experts, top_k=2), dtype='float32')
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    passes = {} if count is None else {'loop_passes': jnp.int32(count)}
+    layers, blocks = model.num_layers, loop.schedule(model.num_layers)
+
+    def chosen(**replay) -> dict[int, list[np.ndarray]]:
+        _, sown = model.apply(variables, ids, train=True, mutable=[ROUTER_COLLECTION], **passes, **replay)
+        calls: dict[int, list[np.ndarray]] = {}
+        for path, (indices,) in sown_calls(sown[ROUTER_COLLECTION], ROUTER_INDICES):
+            layer = next(index for index in map(layer_index, path) if index is not None)
+            calls.setdefault(layer, []).append(np.asarray(indices).reshape(*ids.shape, 2))
+        return calls
+
+    def entry(layer: int, step: int) -> int:
+        if step == 0:
+            return layer
+        block = next(index for index, (start, end) in enumerate(blocks) if start <= layer < end)
+        first = blocks[block][0]
+        return pass_offset(loop, layers, step, block) + layer - first
+
+    # Every entry its own: the free choices moved one expert on per pass, apart from any router's choice.
+    free = chosen()
+    record = np.zeros((*ids.shape, routed_layers(loop, layers), 2), np.int32)
+    for layer, calls in free.items():
+        for step, indices in enumerate(calls):
+            record[:, :, entry(layer, step)] = (indices + step + 1) % experts
+    ran = loop.steps if count is None else count
+    for layer, calls in chosen(routed_experts=jnp.asarray(record)).items():
+        held = calls[:ran] if loop.repeats(layer, layers) else calls
+        for step, indices in enumerate(held):
+            np.testing.assert_array_equal(indices, record[:, :, entry(layer, step)],
+                                          err_msg=f'{layer} {step}')
+    for layer, calls in chosen(routed_experts=jnp.asarray(record[:, :, :layers])).items():
+        for step, indices in enumerate(calls[:ran] if loop.repeats(layer, layers) else calls):
+            np.testing.assert_array_equal(indices, record[:, :, layer], err_msg=f'{layer} {step} stack entry')
+
+
+def test_each_exits_coda_replays_its_own_routing():
+    """Where every pass exits through a routed coda (`Loop(exits=True)`), the record holds each exit's coda
+    its own entries after the later passes' blocks (`looping.routed_exit_offset`), the last pass's coda the
+    stack's own: moving one exit's entries moves that pass's exit state alone, each other pass's exit as it
+    was, bit for bit, and moving the stack's own moves the logits and no exit."""
+    from dew.nn.backbones.looping import routed_exit_offset, routed_layers
+
+    experts, loop = 4, Loop(3, layers=(1, 3), step_norm=False, exits=True)
+    model = tiny(num_layers=4, loop=loop, mixture=Mixture(experts=experts, top_k=2), dtype='float32')
+    ids = tokens(jax.random.key(1))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+    def run(record):
+        logits, sown = model.apply(variables, ids, train=True, mutable=['exits'],
+                                   routed_experts=jnp.asarray(record))
+        return np.asarray(logits), [np.asarray(state) for state in sown['exits']['states']]
+
+    record = np.zeros((*ids.shape, routed_layers(loop, 4), 2), np.int32)
+    record[..., 1] = 1
+    logits, states = run(record)
+    assert len(states) == loop.steps - 1
+    for of, slot in [*((of, routed_exit_offset(loop, 4, of)) for of in range(loop.steps - 1)), (None, 3)]:
+        moved = record.copy()
+        moved[:, :, slot] = (record[:, :, slot] + 2) % experts
+        moved_logits, moved_states = run(moved)
+        for at, (state, was) in enumerate(zip(moved_states, states, strict=True)):
+            assert np.array_equal(state, was) == (at != of), (of, at)
+        assert np.array_equal(moved_logits, logits) == (of is not None), of
+
+
 def test_a_count_of_passes_captures_the_calls_the_loop_it_stands_for_does():
     """Under a capture of each module's call (`capture_intermediates`) a count of passes given per call
     captures each call its passes make, in their order, as the loop it stands for does. A cut count's are

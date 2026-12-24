@@ -52,7 +52,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from typing import Any, NamedTuple, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -74,6 +74,9 @@ from .sharding import (
     whole_first,
     whole_tables,
 )
+
+if TYPE_CHECKING:
+    from .pass_rules import RowWeights
 
 
 @dataclasses.dataclass(frozen=True)
@@ -389,6 +392,17 @@ class DepthAttention(nn.Module):
         bias = None if self.bias is None else held('bias', self.bias)
         return ReadTables(stacked('query', self.queries), bias, *adapters, identities, keys)
 
+    def weighed_parameters(self, at, keys: jax.Array | Replicas | None = None
+                           ) -> tuple[jax.Array, ReadTables]:
+        """The row weights `at` and the tables they contract (`read_parameters`): every row, or the run of
+        them a pass weighs where `at` states it (`pass_rules.ActiveRows`), each table cut to it, the adapters'
+        products among them, and the loop's `keys`, a source's each, whole."""
+        from .pass_rules import weighed_rows
+
+        tables = self.read_parameters(keys)
+        at, rows = weighed_rows(at, tables._replace(keys=None))
+        return jnp.asarray(at, jnp.float32), rows._replace(keys=tables.keys)
+
     def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
@@ -420,7 +434,8 @@ class DepthAttention(nn.Module):
     def _anchored_read(self, values, at, keys, valid):
         """An anchored site's read of its operands and those operands, its tables last."""
         assert self.anchored is not None, "a mixing site's read moves no stream it departs from"
-        operands = (tuple(values), jnp.asarray(at, jnp.float32), valid, self.read_parameters(keys))
+        at, tables = self.weighed_parameters(at, keys)
+        operands = (tuple(values), at, valid, tables)
         read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled,
                                  active_rows=self.active_rows)
         return read, operands
@@ -500,7 +515,8 @@ class ReadBank:
 
     sources: tuple[jax.Array, ...]
     opened: jax.Array
-    weights: jax.Array
+    weights: RowWeights
+    """The reads' row weights, `ActiveRows` where a watched site's own call cuts its tables by them."""
     parameters: LayerRows
     first: int = struct.field(pytree_node=False)
     starts: tuple[float, ...] = struct.field(pytree_node=False)
@@ -946,7 +962,9 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    on_xla = _under_a_tile(values) or (fixed_scores is not None and scalar_time_prefers_xla(values, at))
+    # Priced only where a shift is offered (adapters): a decode step's tokens or a scalar time's read XLA's.
+    on_xla = adapted and (_under_a_tile(values)
+                          or (fixed_scores is not None and scalar_time_prefers_xla(values, at)))
     if adapted and not on_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
@@ -1041,12 +1059,13 @@ def _under_a_tile(values) -> bool:
     grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
     and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
     departure in the reduction its adapters' product is (`_formed_departure`). Its launch a grouped product's,
-    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows and the GPU alone)."""
-    from .kernels import generation, selection
+    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows each shard of its map
+    holds, `mixed_sources.shard_rows`, and the GPU alone)."""
+    from .kernels import generation, mixed_sources, selection
     from .kernels.xla_products import under_a_tile
 
     return (selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla")
-            and under_a_tile(math.prod(_leaf(values[0]).shape[:-1])))
+            and under_a_tile(mixed_sources.shard_rows(values, residual_axes(_leaf(values[0])))))
 
 
 def _shift_launches(values) -> bool:

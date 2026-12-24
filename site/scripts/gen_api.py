@@ -100,7 +100,7 @@ DEW_GROUPS: list[tuple[str, list[str]]] = [
                               "dew.interop.autoencoders.pretrained"]),
     ("Decision models", ["dew.decision", "dew.decision.config", "dew.decision.data", "dew.decision.objective",
                          "dew.decision.rows", "dew.decision.layout", "dew.decision.task",
-                         "dew.decision.formats"]),
+                         "dew.decision.passes", "dew.decision.formats"]),
     ("Conditions and evaluation", ["dew.inputs", "dew.inputs.condition", "dew.inputs.encoders",
                                    "dew.interop.encoders", "dew.eval", "dew.eval.calibration",
                                    "dew.eval.harness"]),

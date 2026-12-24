@@ -108,7 +108,8 @@ type Routing = np.ndarray | Mapping[str, np.ndarray]
 """An engine's routing record (`Draw.routed_experts`): `[forwarded ids, layers, top_k]` expert ids, one
 array for a model whose layers route at one site, or one a routed site keyed by its path, as the trainer
 replays it (`dew.nn.inputs.LayerInputs.experts`: `feedforward`, `mixer`, a composed mixer's
-`mixer/<branch>`)."""
+`mixer/<branch>`); a looped model's `layers` an entry each time a layer runs, its later passes' blocks
+after its own layers (`dew.nn.backbones.looping.routed_layers`)."""
 
 
 def _routing(record: Routing, forwarded: int) -> Routing:

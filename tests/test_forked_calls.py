@@ -19,6 +19,7 @@ from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
 from reference_error import assert_as_exact, assert_rows_near, dew_path
 
+from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD
 from dew.data.forked_rows import ForkedRows
 from dew.layout import Forks, coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -27,8 +28,10 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.engram import Engram, PLELayer
 from dew.nn.hyper_connections import HyperConnections
-from dew.nn.inputs import MixerCall
+from dew.nn.inputs import MixerCall, ModelInputs
 from dew.nn.memory import Gate, InContextMemory, LinearMemory, MLPMemory, Objective
+from dew.nn.mixers import AttentionMixer
+from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives.lm.objective import LMObjective
 
 VOCAB = 37
@@ -38,6 +41,11 @@ WIDTH = 24
 ROWS = [[3, 4, 5, 6, 7, 8, 9, 10, 11], [3, 4, 5, 6, 7, 8, 9, 12], [3, 4, 5, 6, 7, 8, 9, 13, 14, 15],
         [3, 4, 5, 6, 7, 8, 9, 10, 16], [20, 21, 22, 23, 24]]
 """Four rows over one prompt of seven tokens, two of them sharing an eighth, and a row of its own."""
+
+ROW_BLOCKS = [np.asarray(blocks, np.int32) for blocks in (
+    [0, 0, 0, 0, 1, 1, 1, 2, 2], [0, 0, 0, 0, 1, 1, 1, 2], [0, 0, 0, 0, 1, 1, 1, 2, 2, 2],
+    [0, 0, 0, 0, 1, 1, 1, 2, 2], [0, 0, 1, 1, 1])]
+"""`ROWS`' blocks: the prompt's two and each row's own, which a prefix cut inside would read in part."""
 
 FORK_SEEDS = 64
 """Check 1's declared seeds for rows over forks against the rows laid out whole: `seeds_for`, paired, sized
@@ -106,7 +114,24 @@ def engram_model() -> CausalTransformer:
     return attention_model(engram=lookup, hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
 
 
+IN_BLOCKS = LayerKind(mixer=AttentionMixer(bidirectional_blocks=True))
+"""Causal attention that reads each block whole (`block_bidirectional`)."""
+BLOCKED = {
+    "attention in blocks": lambda: attention_model(layer_types=("blocks",) * 2, kinds={"blocks": IN_BLOCKS}),
+    "windowed attention in blocks": lambda: attention_model(
+        layer_types=("blocks",) * 2, kinds={"blocks": dataclasses.replace(IN_BLOCKS, window=2)}),
+    "mla in blocks": lambda: attention_model(
+        mixer={"class": "mla", "fields": {**MLA, "bidirectional_blocks": True}}),
+    "looped hybrid in blocks": lambda: hybrid_model(
+        "gated_delta_net", {"class": "attention", "fields": {"bidirectional_blocks": True}}).clone(
+            loop=Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(knots=2, anchor_shift=True)))),
+}
+"""The decoders whose rows lie in blocks (`ROW_BLOCKS`), each token reading its own block whole and the
+earlier ones, over forks too: attention, attention past a window of two, latent attention, and a gated
+delta net beside attention, its every pass over the forks reading the earlier passes' residuals."""
+
 MODELS = {
+    **BLOCKED,
     "attention": lambda: attention_model(),
     "windowed attention": lambda: attention_model(layer_types=("windowed", "windowed"),
                                                   kinds={"windowed": LayerKind(window=4)}),
@@ -137,13 +162,15 @@ def test_rows_over_forks_score_and_train_as_the_rows_laid_out_whole(kind):
     alone give (check 1, over drawn weights, float64 truth): each document over its ancestors, each token
     scored from its predecessor, a document's first from its parent's last (`Forks.predecessors`), and the
     gradient of a shared token summed over the rows that read it. A decoder whose rows an objective lays
-    whole (`UNSHARED`) computes them so all the same."""
+    whole (`UNSHARED`) computes them so all the same, and one whose rows lie in blocks (`BLOCKED`) reads each
+    block whole within its document."""
     model = MODELS[kind]()
     objective = LMObjective(model, WIDTH - 1)
     assert model.fork_refusal(train=True) is None
     assert objective.shares_prefixes(train=True) is (kind not in UNSHARED)
-    shared = ForkedRows.pack(ROWS, WIDTH)
-    whole = ForkedRows.pack(ROWS, WIDTH, share=False, documents=1)
+    fields = {BLOCKS_FIELD: ROW_BLOCKS} if kind in BLOCKED else None
+    shared = ForkedRows.pack(ROWS, WIDTH, fields=fields)
+    whole = ForkedRows.pack(ROWS, WIDTH, share=False, documents=1, fields=fields)
     assert shared.coordinates.forks is not None and whole.coordinates.forks is None
     assert shared.tokens.shape[0] < whole.tokens.shape[0]
     weights = jnp.asarray(np.random.default_rng(7).uniform(0.5, 1.5, (len(ROWS), max(map(len, ROWS)) - 1)),
@@ -151,10 +178,13 @@ def test_rows_over_forks_score_and_train_as_the_rows_laid_out_whole(kind):
     initialized = jax.jit(objective.init)
 
     def scored(objective, forks):
+        rows = ModelInputs(jnp.asarray(forks.tokens), token_fields={
+            COORDINATES_FIELD: forks.coordinates,
+            **{name: jnp.asarray(field) for name, field in forks.fields.items()}})
+
         def run(variables):
             def loss(params):
-                losses = forks.targets(objective.token_scores({**variables, "params": params}, forks.tokens,
-                                                              coordinates=forks.coordinates).losses)
+                losses = forks.targets(objective.token_scores({**variables, "params": params}, rows).losses)
                 return jnp.sum(losses * weights), losses
 
             grads, losses = jax.grad(loss, has_aux=True)(variables["params"])
