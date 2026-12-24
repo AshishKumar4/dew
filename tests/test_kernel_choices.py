@@ -153,11 +153,18 @@ def test_only_the_retained_selector_decisions_reach_the_diagnostics(caplog):
         assert len([r for r in caplog.records if r.name == generation.__name__]) == 1
 
 
-def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages(monkeypatch):
+def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages():
     """Where Rime's PJRT plugin compiles the program, a selector runs Rime's composites or JAX's own
     operations, and a launch in one of XLA's kernel languages is refused before any of its requirements is
     asked, a generic one too; named, it raises. Where XLA compiles the program, all run."""
+    import jax
+
     from dew.nn.kernels import selection
+
+    class RimeDevice:
+        """A device of Rime's PJRT plugin for CUDA as a call's placement reads it (`placed_platform`)."""
+
+        platform = "rime_cuda"
 
     asked: list[str] = []
 
@@ -171,24 +178,24 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
     choice = generation.Choice("grouped_matmul")
     mosaic, triton = kernel("mosaic"), kernel("vector", generic=True)
     rime, xla = kernel("rime", rime=True), kernel("xla", generic=True, portable=True)
-    monkeypatch.setattr(generation, "placed_platform", lambda: "rime_cuda")
-    taken = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "call")
-    assert (taken.kernel, taken.refusal and taken.refusal.code) == ("rime", None) and asked == ["rime"]
-    asked.clear()
-    portable = selection.decided(selection.Op(choice, (mosaic, triton, xla)), "call")
-    assert portable.kernel == "xla" and asked == ["xla"]
-    asked.clear()
-    # A Rime kernel stands in for the preferred launch before the portable kernels declared ahead of it.
-    rime_last = kernel("rime", generic=True, rime=True)
-    behind = selection.decided(selection.Op(choice, (mosaic, xla, rime_last)), "call")
-    assert (behind.kernel, behind.preferred, behind.refusal.code) == ("rime", "mosaic", "compiler")
-    asked.clear()
-    try:
-        selection.decided(selection.Op(choice, (mosaic, xla)), "call", "mosaic")
-    except selection.KernelRefused as refused:
-        assert refused.first.code == "compiler" and asked == []
-    else:
-        raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the program")
-    monkeypatch.undo()
+    with jax.default_device(RimeDevice()):
+        taken = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "call")
+        assert (taken.kernel, taken.refusal and taken.refusal.code) == ("rime", None) and asked == ["rime"]
+        asked.clear()
+        portable = selection.decided(selection.Op(choice, (mosaic, triton, xla)), "call")
+        assert portable.kernel == "xla" and asked == ["xla"]
+        asked.clear()
+        # A Rime kernel stands in for the preferred launch before the portable kernels declared ahead of it.
+        rime_last = kernel("rime", generic=True, rime=True)
+        behind = selection.decided(selection.Op(choice, (mosaic, xla, rime_last)), "call")
+        assert (behind.kernel, behind.preferred, behind.refusal.code) == ("rime", "mosaic", "compiler")
+        asked.clear()
+        try:
+            selection.decided(selection.Op(choice, (mosaic, xla)), "call", "mosaic")
+        except selection.KernelRefused as refused:
+            assert refused.first.code == "compiler" and asked == []
+        else:
+            raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the "
+                                 "program")
     compiled_by_xla = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles")
     assert compiled_by_xla.kernel == "mosaic"
