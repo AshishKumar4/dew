@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,7 +31,7 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 class LinearCECase:
     """A head's fused loss as its selector reads it: whether its operands are matching bfloat16 or float16
     (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), its operands as
-    each device's launch reads them (`local`, `_local_head`; None where a mesh splits its contraction or its
+    each device's launch reads them (`local`, `_head_plan`'s; None where a mesh splits its contraction or its
     vocabulary), and why Rime does not run that launch (`declined` of them, asked once and only where the
     selector weighs it), None where it does."""
 
@@ -85,45 +86,46 @@ def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best:
     return (*merged, *more)
 
 
-def _local_head(x, weight, targets, bias) -> tuple | None:
-    """The head's operands as each device's launch reads them: as they are where every device reads them
-    whole (`sharding.launched_whole`); each device's rows of `x` and `targets` beside the whole head, as
-    `gemm`'s device rows read a matrix, where every automatic mesh axis splits the rows
-    (`projections.rows_split`), each row's loss its own; each device's share where Explicit axes split the
-    rows or the vocabulary alone, the launches partitioned as the operands' types place them (a row's terms
-    its own, each vocabulary tile's terms merged once gathered, `rime.linear_ce_merge`). None where a mesh
-    splits the contraction, a row's logits then partial sums, or where an automatic axis splits no rows."""
+class _HeadPlan(NamedTuple):
+    """How each device's launch reads a head (`_head_plan`): `split`, the rows' split where every active mesh
+    axis splits the rows alone (None where every device reads the operands whole), and `local`, the operands
+    each device's launch reads."""
+
+    split: jax.sharding.PartitionSpec | None
+    local: tuple
+
+
+def _head_plan(x, weight, targets, bias) -> _HeadPlan | None:
+    """The one plan the head's selector admits and its launch runs (`fused_linear_ce`): the operands as they
+    are where every device reads them whole (`sharding.launched_whole`); each device's rows of `x` and
+    `targets` beside the whole head, as `gemm`'s device rows read a matrix, where every active mesh axis,
+    Auto or Explicit, splits the rows alone (`projections.rows_split`), each row's loss its own. None where
+    an axis splits the head's vocabulary or contraction and no rows: a device's logits are then no row's
+    whole to normalize (its vocabulary tiles' terms merged across devices, row 20044)."""
     from dew.nn.kernels.projections import device_rows, rows_split
-    from dew.nn.sharding import automatic_axes, explicit_spec, launched_whole
+    from dew.nn.sharding import launched_whole
 
     operands = (x, weight, targets, bias)
     if launched_whole(*operands):
-        return operands
-    if automatic_axes():
-        if (split := rows_split(x)) is None:
-            return None
-        rows = device_rows(x, split).shape[0]
-        return (jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype), weight,
-                jax.ShapeDtypeStruct((rows,), targets.dtype), bias)
-    placed = [None if each is None else explicit_spec(each) for each in operands]
-    # The contraction is each product operand's last dimension.
-    if any(sharding is not None and sharding.spec[-1] is not None for sharding in placed[:2]):
+        return _HeadPlan(None, operands)
+    if (split := rows_split(x)) is None:
         return None
-    return tuple(each if sharding is None
-                 else jax.ShapeDtypeStruct(sharding.shard_shape(each.shape), each.dtype)
-                 for each, sharding in zip(operands, placed, strict=True))
+    rows = device_rows(x, split).shape[0]
+    return _HeadPlan(split, (jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype), weight,
+                             jax.ShapeDtypeStruct((rows,), targets.dtype), bias))
 
 
-def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool) -> generation.Route:
+def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
+           plan: _HeadPlan | None) -> generation.Route:
     """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`), Rime's planned at the
-    operands each device's launch reads (`_local_head`)."""
+    operands each device's launch reads in `plan` (`_head_plan`, None refusing it)."""
     from dew._rime import composites as rime
 
     dtype_ok = (jnp.dtype(x.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
                 and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype))
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
-                        _local_head(x, weight, targets, bias),
+                        None if plan is None else plan.local,
                         lambda *local: rime.declined_here(launch, *_abstract(*local)))
     return selection.decided(LINEAR_CE_OP, case)
 
@@ -133,26 +135,25 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
                     ) -> tuple[jax.Array, ...] | None:
     """The head's fused loss on Rime's launches where `LINEAR_CE_OP` takes it (`_launch`'s outputs: `(loss,
     peak, mass, rest)`, with `best` its rows' predictions, with `logits` the logits it stores after them),
-    its route reported; else None, `dew.objectives.lm.chunked._forward` then running its chunked XLA
+    its route reported and its launches run as the plan it admits says (`_head_plan`: whole, or each device's
+    rows beside the whole head); else None, `dew.objectives.lm.chunked._forward` then running its chunked XLA
     program. A bf16 head (`precision` the `BF16_HEAD` algorithm) rounds each logit to bf16 before its bias
     and softmax, as `chunked._tile_logits` does forward and backward."""
+    plan = _head_plan(x, weight, targets, bias)
     route = generation.published(_route(x, weight, targets, bias, precision=precision, logits=logits,
-                                        best=best))
+                                        best=best, plan=plan))
     if route.kernel != "rime":
         return None
+    assert plan is not None, "a head Rime's selector admits has a plan"
     from dew.mesh import spec_partitions
-    from dew.nn.kernels.projections import rows_split
-    from dew.nn.sharding import launched_whole, on_shards
+    from dew.nn.sharding import on_shards
 
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     operands = (x, weight, targets, bias)
-    # Each device's rows where a mesh splits them (`_local_head`), the head whole on each, every output a
-    # row's.
-    split = None if launched_whole(*operands) else rows_split(x)
-    if split is None:
+    if plan.split is None:
         return launch(*operands)
-    return on_shards(launch, split, operands, whole=(1, 3),
-                     out_specs=jax.sharding.PartitionSpec(*spec_partitions(split)[:1]))
+    return on_shards(launch, plan.split, operands, whole=(1, 3),
+                     out_specs=jax.sharding.PartitionSpec(*spec_partitions(plan.split)[:1]))
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
@@ -168,7 +169,8 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
     # The head's operands in `dtype` where they lie: the forward's route at the same placement (row 20060).
     x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype, sharding=jax.typeof(operand).sharding)
                  for operand in (states, table))
-    return _route(x, weight, targets, None, precision=precision, logits=False, best=False).kernel == "rime"
+    return _route(x, weight, targets, None, precision=precision, logits=False, best=False,
+                  plan=_head_plan(x, weight, targets, None)).kernel == "rime"
 
 
 def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:

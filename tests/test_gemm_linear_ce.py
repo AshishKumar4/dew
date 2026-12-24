@@ -104,7 +104,7 @@ def test_linear_cross_entropy_compiles_on_rimes_launches(gpu: str, with_bias: bo
                          ids=["rows", "rows and tensor"])
 def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_otherwise(axes):
     """A head's fused loss on a compile-only sm100 mesh (row 20042): where every automatic axis splits its
-    rows, Rime's launches run on each device's rows (`linear_ce._local_head`), the head whole on each;
+    rows, Rime's launches run on each device's rows (`linear_ce._head_plan`), the head whole on each;
     where an axis splits none (a tensor axis, splitting the head's vocabulary or contraction, its logits
     partial on each device), its selector refuses Rime under `sharding` and the chunked XLA program runs
     it, no Rime composite left to the partitioner."""
@@ -139,7 +139,7 @@ def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_othe
 def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
     """Whether a bf16 head's gradients take Rime's GEMMs (`linear_ce.takes_head_gradients`) is asked of its
     states and table where they lie (row 20060): under an Explicit mesh splitting the head's contraction,
-    which no device's fused loss holds a whole logit of (`_local_head`), the probe refuses as the forward's
+    which no device's fused loss holds a whole logit of (`_head_plan`), the probe refuses as the forward's
     route does, where stand-ins of no placement took Rime's launch the forward never ran."""
     from jax.sharding import AxisType, NamedSharding
 
@@ -151,11 +151,47 @@ def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
     targets = jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
     with generation.assumed("sm100"), jax.set_mesh(mesh):
         forward = linear_ce._route(states, table, targets, None, precision=linear_ce.BF16_HEAD, logits=False,
-                                   best=False).kernel
+                                   best=False, plan=linear_ce._head_plan(states, table, targets, None)).kernel
         probed = linear_ce.takes_head_gradients(states, table, targets, dtype=jnp.bfloat16,
                                                 precision=linear_ce.BF16_HEAD)
     assert forward == "xla" and not probed, (forward, probed)
 
+
+
+@pytest.mark.parametrize("split", ["rows", "vocabulary"])
+def test_an_explicit_meshs_loss_runs_each_devices_rows_on_rime_and_refuses_a_vocabulary_split(split):
+    """The public chunked loss of a bf16 head over an Explicit mesh (row 20076): rows split across its
+    devices run Rime's launches on each device's 128 rows, the head whole on each, as the plan the selector
+    admits says (`linear_ce._head_plan`); a vocabulary split beside whole states, no device's logits a row's
+    whole, is refused under `sharding` and the chunked XLA program runs it, no Rime launch compiled."""
+    from jax.sharding import AxisType, NamedSharding
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
+                         devices=generation.compile_only_gpus("sm100", 2, 2**34))
+    rows, whole = (PartitionSpec("data"), PartitionSpec()) if split == "rows" else (PartitionSpec(),
+                                                                                     PartitionSpec("data"))
+    given = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, rows)),
+             jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, whole)),
+             jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, rows)))
+
+    def fn(a, weight, targets):
+        loss, _, _ = chunked.chunked_cross_entropy(
+            a, OutputTable(weight, vocab_major=True, precision=chunked.BF16), targets, chunks=2,
+            tile=(256, 256), predict=False)
+        return loss
+
+    with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
+        lowered = jax.jit(fn).trace(*given).lower(lowering_platforms=("cuda",))
+    found = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
+             if route.choice == generation.Choice.LINEAR_CE}
+    calls = kernel_calls(lowered)
+    if split == "rows":
+        assert found == {("rime", None)}, found
+        assert any(call.name.split("__")[0] == "linear_ce" and (128, 256) in call.operands
+                   for call in calls), calls
+    else:
+        assert found <= {("xla", "sharding")}, found
+        assert not {call.name.split("__")[0] for call in calls} & LAUNCHES, calls
 
 def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
     """A bf16 head's states `[tokens, features]` and matrix `[vocab, features]` of eighths, drawn at `keys`'

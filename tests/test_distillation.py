@@ -884,13 +884,20 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
     given = jax.tree.map(shaped, (params, token_batch(rows, vocab)))
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
-    heads = [each for each in hlo_instructions(compiled).values()
-             if any("distill_tiled" in traced for traced in each.traced)]
+    every = hlo_instructions(compiled)
+    heads = [each for each in every.values() if any("distill_tiled" in traced for traced in each.traced)]
     # The fused kernels: Rime's launches (`__rime$kernel`, whose work the count does not size), sized calls.
     kernels = [each for each in heads
                if each.op == "custom-call" and (each.flops or each.target == "__rime$kernel")]
     products = kernels + [each for each in heads if each.op == "dot" or "dot" in each.fused]
-    assert kernels and not [(each.op, each.dims) for each in products if vocab in each.dims], products
+
+    def whole(each) -> list:
+        """Each array `each` stores or reads that spans the whole vocabulary: every result of a launch's
+        tuple (its stored logits after its terms) and every operand."""
+        read = [every[name].shapes or (every[name].dims,) for name in each.operands]
+        return [dims for dims in (*(each.shapes or (each.dims,)), *itertools.chain(*read)) if vocab in dims]
+
+    assert kernels and not [(each.op, whole(each)) for each in products if whole(each)], products
     # A gather bundled with the embedding's, which reads its fp32 table whole, holds that one's array too.
     gathered = [(element, shape) for each in heads if each.op in ("all-gather", "all-gather-done")
                 for element, shape in zip(each.arrays, each.shapes, strict=True)]
