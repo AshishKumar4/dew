@@ -597,8 +597,9 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
 def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_assignment_does():
     """A plan Rime's plugin states of a step (`RimePlan`, `rime.plan`'s JSON): a forward's product `h`, named
     and read past the backward's start, a scan's stack it writes a row a turn, the backward's gradient beside
-    a library call's scratch, and the step's output. Its peak is the step holding the most temporaries, with
-    every output and parameter, the scratch a workspace, the reservation's rest unattributed; its profile
+    a library call's scratch, the step's output, and a value Rime's fusion made anew, of no name. Its peak is
+    the step holding the most temporaries, with every output and parameter, the scratch a workspace, the
+    reservation's rest unattributed; its profile
     (`LiveProfile.of`) reads `h` a residual its forward last reads at step 1 (each step named by what it
     makes), the stack one, and what recomputing `h` frees of the peak, its bytes, as a buffer assignment of
     XLA's reads them."""
@@ -618,10 +619,11 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
                tensor("temporary", 512, 2, 3, f"{backward}/dot_general"),
                tensor("workspace", 1024, 2, 2, f"{backward}/dot_general", shape=(1024,)),
                tensor("output", 64, 3, 3, f"{backward}/reduce_sum", number=0),
-               tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice")]
+               tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice"),
+               tensor("temporary", 8, 0, 0, None)]
     for index, each in enumerate(tensors):
         each["storage"] = index
-    steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7]},
+    steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7, 8]},
              {"kind": "kernel", "reads": [2], "writes": [3]},
              {"kind": "library", "reads": [2, 0], "writes": [4, 5]},
              {"kind": "kernel", "reads": [4, 2, 7], "writes": [6]}]
@@ -639,6 +641,6 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     profile = LiveProfile.of(read.intervals(), frozenset({(1, 0)}))
     held = {buffer.buffer: buffer for buffer in profile.held}
     assert held[2].residual and held[2].until == 2 and not held[3].residual and held[7].stack == (0, 0)
-    assert held[2].scaled is None
+    assert held[2].scaled is None and held[8].op_name == ""
     assert profile.most == 1888
     assert profile.frees(lambda op_name, names: "h" in names) == 256

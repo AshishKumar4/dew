@@ -197,7 +197,8 @@ class RimePlan:
     (`rime.plan`, read off the executable Rime serializes), each tensor one memory over one flat order of
     steps, a loop's body inline: its bytes, shape, dtype, kind (`parameter` and `output` with the entry
     parameter's and output's number, `temporary`, `workspace` for a library call's scratch), the first and
-    last step it lives in, the name stack of the op making it, its `checkpoint_name` names and its source;
+    last step it lives in, the name stack of the op making it (none for a value Rime's fusion made anew), its
+    `checkpoint_name` names and its source;
     each step's reads and writes (a kernel's results, then its scratch); each loop's stacks, a state tensor
     it writes a row a turn; and the temporaries' whole reservation. A tensor's memory is its own, an update
     in place sharing the tensor it updates, so a step holds each tensor live there once. Its dimensions'
@@ -234,7 +235,7 @@ class RimePlan:
         tensor = self.tensors[index]
         kind, role = ("temporary", "workspace") if tensor["kind"] == "workspace" else (tensor["kind"], "")
         return {"bytes": tensor["bytes"], "shape": tuple(tensor["shape"]), "dtype": tensor["dtype"],
-                "kind": kind, "instruction": f"tensor {index}", "op_name": tensor["name"],
+                "kind": kind, "instruction": f"tensor {index}", "op_name": tensor["name"] or "",
                 "source": tensor["source"] or "", "names": tuple(tensor["names"]),
                 "parameter": tensor["number"] if kind == "parameter" else None, "role": role,
                 "dims": (None,) * len(tensor["shape"]), "stack": self.stacks.get(index)}
@@ -270,7 +271,8 @@ class RimePlan:
     def intervals(self) -> tuple[LiveInterval, ...]:
         """Each tensor over its steps, one schedule the whole program's: its uses the steps reading it, each
         with the name of what the step makes (the first tensor it writes)."""
-        named = [self.tensors[step["writes"][0]]["name"] if step["writes"] else "" for step in self.steps]
+        named = [(self.tensors[step["writes"][0]]["name"] if step["writes"] else None) or ""
+                 for step in self.steps]
         return tuple(LiveInterval(
             **self.described(index), allocation=0, trace=0, timeline=0, whole=True, complete=True,
             start=tensor["first"], end=tensor["last"] + 1, buffer=index, storage=tensor["storage"],
