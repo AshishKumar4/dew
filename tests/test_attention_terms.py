@@ -193,7 +193,7 @@ def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts
 
 
 def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_out():
-    """Template route streams `relative_band` without `[B, H, Q, K]`, a whole call's or a cached one's, whose
+    """Rime's route streams `relative_band` without `[B, H, Q, K]`, a whole call's or a cached one's, whose
     pieces are padded and holed; forced reference stages dense. Its bank 4 by 64: the shared 3 by 5 bank's 15
     gradients sit at float32's last rounding in both arms, whose ratio took 256 seeds to resolve (`seeds_for`;
     row 16856: Inconclusive at 40), this one's 8."""
@@ -256,7 +256,7 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
                     _on_rime(stepped(layer, stated)), draw, "a relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(wide))
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
-    assert_as_exact(attending("template")(jax.jit(cached(layer))),
+    assert_as_exact(_on_rime(jax.jit(cached(layer))),
                     attending("reference")(jax.jit(cached(layer))), draw, "a cached relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 

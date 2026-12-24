@@ -1730,11 +1730,10 @@ admission beside them (`_rime_planned`)."""
 RIME_ROWS = rows_dispatch.rime_kernel(
     (*RIME_READS,
      Requirement('query_sinks', lambda case: not case.query_sinks,
-                 "Rime's decode folds a head's sinks, not each query's own", row="roadmap: Rime's decode over "
-                 "a query's own sinks"),
-     Requirement('biased', lambda case: not case.biased,
-                 "Rime's decode adds no relative bias to its logits", row="roadmap: Rime's decode over a "
-                 "relative bias's band")),
+                 "Rime's decode folds a head's sinks, not each query's own",
+                 row="roadmap: Rime's decode over a query's own sinks"),
+     Requirement('biased', lambda case: not case.biased, "Rime's decode adds no relative bias to its logits",
+                 row="roadmap: Rime's decode over a relative bias's band")),
     _rime_planned,
     lambda case: f"Rime's plan admits no decode of {case.rows} rows over {case.keys} keys on this GPU")
 """Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""

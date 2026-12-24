@@ -1183,9 +1183,9 @@ class CausalSelfAttention(nn.Module):
                     paired: bool = False):
         """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
         (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
-        whose form its route takes, where the call is one work list (`_lists`), or its queries lie `in_turn`
-        among more keys than a band holds and no QK-Clip maxima are sown, whose probe writes every logit
-        out."""
+        whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
+        step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
+        probe writes every logit out."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1212,7 +1212,7 @@ class CausalSelfAttention(nn.Module):
         if spec.temperature:
             states = self._tuned(states, places)
         if bias is None and (masking.listed or (
-                in_turn and not self._sows and band.band_width(spec.extent) < keys)):
+                (in_turn or decode) and not self._sows and band.band_width(spec.extent) < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
@@ -2214,9 +2214,10 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(read(rows, chosen[0], live, None),
                              read(prompted, chosen[1], prompt, layout.owners))
 
-    def _one_work_list(self, store: KVStore, query, *, query_sinks: bool = False, biased: bool = False) -> bool:
+    def _one_work_list(self, store: KVStore, query, *, query_sinks: bool = False,
+                       biased: bool = False) -> bool:
         """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`, each query
-        its own sinks (`query_sinks`) or a relative bias scoring its logits (`biased`) where they have them."""
+        its own sinks (`query_sinks`) or a relative bias scoring its logits (`biased`) where it has them."""
         if not store.attends_rows(query, self.ctx.attn_logit_softcap, query_sinks=query_sinks, biased=biased):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
