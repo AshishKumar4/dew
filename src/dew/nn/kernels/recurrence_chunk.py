@@ -809,15 +809,15 @@ class PortCase:
     segments: int | None = None
     wide: bool = False
     erase: str = 'tied'
-    slots: tuple[int, int, int] | None = None
+    slots: tuple[int, int, int, bool] | None = None
     state_read: tuple[str, int] = ('after', 1)
     """A shard's rows and tokens (`tokens`), its packed rows' documents bound (`segments`; None, its rows'
     tokens in turn), whether its caller reads its output wider than the operands (`wide`), its erase
     (`erase`, `Hooks.erase`: a read's and an untied one's laid tokens correct their keys' writes along reads
     of their own, `_erases_laid`), a forked call's table of memories where each document enters one slot
-    of it (`slots`: its given memories, the held its documents leave and its documents; None unforked, or
-    where a document enters more, an entry write, an added slot or a turn), and the state each query reads
-    (`state_read`, `_read_state`'s): what Rime's launches take and plan at (`RIME_DELTA`)."""
+    of it (`slots`: its given memories, the held its documents leave, its documents and whether each adds its
+    entry write; None unforked, or where a document enters more, an added slot or a turn), and the state each
+    query reads (`state_read`, `_read_state`'s): what Rime's launches take and plan at (`RIME_DELTA`)."""
 
     @property
     def widest(self) -> int:
@@ -1139,7 +1139,7 @@ def _rime_delta_plan(case: PortCase, sm: str) -> bool:
 @functools.lru_cache(maxsize=256)
 def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
                         segments: int | None, per_key: bool | None, reads: bool, training: bool,
-                        slots: tuple[int, int, int] | None, delta: bool, sm: str,
+                        slots: tuple[int, int, int, bool] | None, delta: bool, sm: str,
                         state_read: tuple[str, int] = ('after', 1)) -> bool:
     """`_rime_delta_plan` of a call's shapes, a forked call's table of memories its `slots`, the delta rule's
     or the linear rule's (`delta`), each query reading the state `state_read` names."""
@@ -1151,25 +1151,28 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     scalars = jax.ShapeDtypeStruct((batch, length, value_heads), jnp.float32)
     g = None if per_key is None else jax.ShapeDtypeStruct(
         (batch, length, value_heads, *((key_width,) if per_key else ())), jnp.float32)
-    given, held, documents = (0, 0, 0) if slots is None else slots
-    state = jax.ShapeDtypeStruct((batch, *((given,) if slots else ()), value_heads, key_width, value_width),
-                                 jnp.float32)
+    given, held, documents, entered = (0, 0, 0, False) if slots is None else slots
+    memory = (value_heads, key_width, value_width)
+    state = jax.ShapeDtypeStruct((batch, *((given,) if slots else ()), *memory), jnp.float32)
     starts = None if segments is None else jax.ShapeDtypeStruct((batch, length), jnp.bool_)
     forks = None if slots is None else jax.ShapeDtypeStruct((batch, documents), jnp.int32)
+    # A forked call's documents' entry writes, where it gives them: its forks table's third column and the
+    # writes' own operand (`rime_delta.local_rule`'s `entries`).
+    entries = jax.ShapeDtypeStruct((batch, documents, *memory), jnp.float32) if entered else None
 
-    def launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores):
-        def ruled(query, key, value, g, beta, state, reads):
+    def launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries):
+        def ruled(query, key, value, g, beta, state, reads, entries):
             return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads,
-                                         stores, segments=segments, scale=key_width ** -0.5, held=held,
-                                         delta=delta, readout=state_read)
-        operands = (query, key, value, g, beta, state, reads)
+                                         stores, entries, segments=segments, scale=key_width ** -0.5,
+                                         held=held, delta=delta, readout=state_read)
+        operands = (query, key, value, g, beta, state, reads, entries)
         if not training:
             return ruled(*operands)
         return jax.vjp(ruled, *operands)[1](ruled(*operands))
 
     with _rime_composites.planned(sm) as verdicts:
         jax.eval_shape(launches, keys, keys, values, g, scalars, state, starts, keys if reads else None,
-                       forks, forks, forks)
+                       forks, forks, forks, entries)
     return bool(verdicts) and all(reason is None for _, reason in verdicts)
 
 
@@ -1680,13 +1683,14 @@ def _documents_bound(starts, forked: Forked | None, max_segments: int | None, le
     return length if max_segments is None else max_segments
 
 
-def _slots_entered(forked: Forked | None, state) -> tuple[int, int, int] | None:
-    """A forked call's table of memories where each document enters one slot of it (`PortCase.slots`), with
-    or without its entry write: its given memories, the held its documents leave and its documents; None
-    unforked, or where a document enters more (an added slot, a turn)."""
+def _slots_entered(forked: Forked | None, state) -> tuple[int, int, int, bool] | None:
+    """A forked call's table of memories where each document enters one slot of it (`PortCase.slots`): its
+    given memories, the held its documents leave, its documents and whether each adds its entry write
+    (`Forked.entry`), which Rime's planner plans as the walks take it; None unforked, or where a document
+    enters more (an added slot, a turn)."""
     if forked is None or state is None or forked.adds is not None or forked.turning is not None:
         return None
-    return state.shape[1], forked.held, forked.loads.shape[1]
+    return state.shape[1], forked.held, forked.loads.shape[1], forked.entry is not None
 
 
 def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None) -> tuple:
@@ -2368,7 +2372,7 @@ class ScanCase:
     apart: int = 0
     turns: int = 0
     segments: int | None = None
-    slots: tuple[int, int, int] | None = None
+    slots: tuple[int, int, int, bool] | None = None
     wide: bool = False
     """What Rime's linear rule plans a shard's call at (`RIME_SCAN`): its rows and tokens, its keys' width and
     its heads' shape (key heads, value heads, the values' width) a shard (`shard`), its packed rows' documents
@@ -2436,7 +2440,7 @@ math."""
 def scan_case(x, B, chunk_size: int, shard: tuple[int, int, int, tuple[int, int, int]], *,
               padded: bool = False, call: base.Call | None = None, product: str = 'forward',
               forked: bool = False, dtype: jnp.dtype | None = None, tables: int = 0,
-              segments: int | None = None, slots: tuple[int, int, int] | None = None,
+              segments: int | None = None, slots: tuple[int, int, int, bool] | None = None,
               wide: bool = False) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
