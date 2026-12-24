@@ -1,4 +1,4 @@
-"""The GPU tier: its files and records, a file's dry prepare on the CPU, and a GPU lane's run of its rows.
+"""The GPU tier: its files and records, and a GPU lane's prepare and run of its rows.
 Loaded by tools/armada/ci.py by its path (`ci._sibling`), which hands itself here as `ci`: the names ci.py's
 code shares are read through it, so one replaced there is replaced for every caller."""
 
@@ -151,30 +151,19 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
                               names, exclude=held, strict=strict, until=until)
 
 
-def prepare_shared(python: str) -> str:
-    """What every dry prepare's row shares: every row's (`shared`) and the prepare's own recipe
-    (`prepares.RECIPE`), which runs beside what its tests record."""
-    common = ci.shared(python)
-    digest = hashlib.sha256(common.encode())
-    recipe = hashlib.sha256()
-    for path in ci.prepares.RECIPE:
-        read = path.encode() + Path(path).read_bytes()
-        digest.update(read)
-        recipe.update(read)
-    prepared = digest.hexdigest()
-    ci.run_keys.SHARED_PARTS[prepared] = {**ci.run_keys.SHARED_PARTS[common],
-                                          "the prepare's recipe": recipe.hexdigest()[:16]}
-    return prepared
+VARIANTS = {"users": ("users_process", {"DEW_TEST_USERS_ARITHMETIC": "1"})}
+"""A GPU lane's processes of a file beside its own, by name: the mark of the tests one runs and the
+environment it runs under. XLA reads a process's flags once, so tests that must open under a user's flags
+(no deterministic ops, JAX's own matmul precision) are a process of their own: under its word the suite's
+conftest runs the marked GPU tests and skips the others, as without it it skips the marked ones, so both
+processes select and cut a file alike and each test runs in one."""
 
 
-def prepared_row(name: str) -> bool:
-    """Whether a verdict's row `name` is a dry prepare's (`dry_prepared`), no run of its file's tests."""
-    return ":" in name and ci.prepares.prepared_group(ci.parsed_row(name)[2], ci.VARIED)
-
-
-def dry_prepared(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str) -> int:
-    """A task's dry prepares of GPU tier files on this CPU (prepares.py's `run`)."""
-    return ci.prepares.run(ci, python, tests, split, out, deadline, cache)
+def booked_cpus() -> int:
+    """The CPUs this task's threads may use: the count its node booked it (the fleet agent sets OMP_NUM_THREADS
+    from the task's booked cores), else every CPU its affinity spans, which a task its node leaves unpinned
+    would read as the whole node's."""
+    return int(os.environ.get("OMP_NUM_THREADS") or 0) or max(1, len(os.sched_getaffinity(0)))
 
 
 def lane_units(python: str, tests: list[str], within: float | None = None) -> dict[str, tuple[str, str, str]]:
@@ -241,12 +230,21 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
         return 1
     units = ci.lane_units(python, tests, max(1.0, left()))
     verdicts = {name: out.with_name(f"{out.name}.{index}") for index, name in enumerate(units)}
-    threads = str(max(1, ci.prepares.booked_cpus() // processes))
+    threads, wire = str(max(1, ci.booked_cpus() // processes)), ci.tier_wire()
 
     def prepared(name: str, verdict: Path) -> int:
+        """`name`'s process, within what is left of the prepare less what its own end may take past its deadline
+        (its grace, its group's settling, its reader's last ten seconds); with none left it is not started, its
+        row saying so."""
         file, group, variant = units[name]
-        return ci.prepares.process(ci, python, file, group, verdict, left(), unit=name,
-                                   threads=threads, users=bool(variant), variant=variant)
+        if (mine := left() - ci.session.GRACE - ci.SETTLE - 10.0) <= 0:
+            why = "not prepared: its lane's prepare had no time left for it"
+            ci.running.write_verdict(verdict, [ci.stale_row(python, file, ci.varied(group, variant), why)])
+            return 0
+        return ci.tested(python, [file], group, verdict, mine, "off", ci.session.GRACE, "",
+                         {"JAX_PLATFORMS": "cpu", wire.PREPARE: "1", "OMP_NUM_THREADS": threads,
+                          **(ci.VARIANTS[variant][1] if variant else {}), wire.UNIT: name},
+                         recorded=False, variant=variant)
 
     with concurrent.futures.ThreadPoolExecutor(processes) as pool:
         for done in [pool.submit(prepared, name, verdict) for name, verdict in verdicts.items()]:
@@ -485,7 +483,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
         return _emit_unstarted_lane(out, python, tests, expected_rows, unstarted_why)
     total, budget, held, units = preflight
     token = os.environ["DEW_XLA_CACHE_TOKEN"]
-    threads = str(max(1, ci.prepares.booked_cpus() // processes))
+    threads = str(max(1, ci.booked_cpus() // processes))
     tests = list(units)
 
     measures = ci.lane_measures(python, units, held, token, until=task_ends)
