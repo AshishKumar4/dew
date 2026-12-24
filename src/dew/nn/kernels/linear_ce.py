@@ -41,7 +41,8 @@ class LinearCECase:
 
     @functools.cached_property
     def refusal(self) -> str | None:
-        return self.declined(*self.local)
+        # A head a mesh splits is refused under `sharding`, never planned.
+        return None if self.local is None else self.declined(*self.local)
 
 
 LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR_CE, (
@@ -134,10 +135,11 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
 
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     operands = (x, weight, targets, bias)
-    if launched_whole(*operands):
+    # Each device's rows where a mesh splits them (`_local_head`), the head whole on each, every output a
+    # row's.
+    split = None if launched_whole(*operands) else rows_split(x)
+    if split is None:
         return launch(*operands)
-    # Each device's rows (`_local_head`), the head whole on each; every output a row's.
-    split = rows_split(x)
     return on_shards(launch, split, operands, whole=(1, 3),
                      out_specs=jax.sharding.PartitionSpec(*spec_partitions(split)[:1]))
 
