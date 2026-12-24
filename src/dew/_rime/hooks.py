@@ -69,25 +69,22 @@ def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple
     return "groups" in axes, along(row), along(col)
 
 
-def program(fn: Callable, lanes: int, sides: Sequence[tuple[jnp.dtype, Sequence[str | None]]],
+def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence) -> str:
-    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` and of each side's tile
-    (`sides`, each its dtype and its axes), its outputs stored as `out_dtypes`, the tile lying on `tile_axes`
-    (an epilogue's `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
+    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`) and of
+    each side's tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of
+    one and blocks of the depth one value wide, and the launch axes the side lies on, which say where each
+    element reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
+    `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
+    places = [_side_index(axes, tile_axes) for _, axes in sides]
     tiles = [jax.ShapeDtypeStruct(TILE, tile_dtype)] * lanes
-    laid = []
-    for dtype, axes in sides:
-        group, row, col = _side_index(axes, tile_axes)
-        del group
-        laid.append(jax.ShapeDtypeStruct((TILE[0] if row == "*" else 1, TILE[1] if col == "*" else 1), dtype))
-    traced = jax.make_jaxpr(fn)(*tiles, *laid)
+    traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
     builder = _rime.HookBuilder(lanes)
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    for (dtype, axes), var in zip(sides, traced.jaxpr.invars[lanes:], strict=True):
-        group, row, col = _side_index(axes, tile_axes)
-        env[var] = builder.side(tag(dtype), group, row, col)
+    for (tile, _), place, var in zip(sides, places, traced.jaxpr.invars[lanes:], strict=True):
+        env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)

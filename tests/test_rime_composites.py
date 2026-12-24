@@ -562,7 +562,9 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
     inv_rms = jnp.asarray(0.5 + rng.random((rows, streams)), jnp.float32)
     weight = jnp.asarray(0.75 + rng.random(depth) * 0.5, jnp.float32)
     w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
-    sides = [(jnp.dtype(jnp.float32), ("rows", depth_blocks(span))), (jnp.dtype(jnp.float32), ("depth",))]
+    # Each side's tile as the hook takes it at the program's tile: the blocks' inverse RMS one value a row.
+    sides = [(jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), ("rows", depth_blocks(span))),
+             (jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32), ("depth",))]
     program = hooks.program(lambda tile, inv, scale: tile * inv * scale, 1, sides, ("rows", "depth"),
                             jnp.bfloat16, (jnp.bfloat16,))
 
@@ -587,6 +589,94 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
         assert_rows_near(np.asarray(got, np.float32).reshape(got.shape[0], -1),
                          np.asarray(want, np.float32).reshape(want.shape[0], -1), f"rms seam d{name}",
                          scaled=2e-2)
+
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_rimes_gemm():
+    """Row 19640 through `gemm.gemm`'s own prologue: the projection after a hyper-connection seam names each
+    stream's inverse RMS on its rows and blocks of the depth (`axes.depth_blocks`, a `[rows, streams]` side,
+    one value a block) and the norm's weight on its depth, its hook taking each tile as a launch hands it (its
+    dimensions of one given back, `Hooks.before`). Rime's GEMM takes it (a B300 compile-only), and
+    interpreted, its value and every operand's gradient are the float64 program's, each block's value read
+    over its depths."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.axes import depth_blocks
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, streams, span, width = 64, 4, 128, 128
+    depth = streams * span
+
+    def project(x, inv_rms, weight, w):
+        prologue = Hook(lambda tile, inv, scale: tile * inv * scale,
+                        (Side(inv_rms, ("rows", depth_blocks(span))), Side(weight, (None, "depth"))))
+        return gemm.gemm(x, w, None, transpose_rhs=True, prologue=prologue, out_dtype=jnp.float32)
+
+    def step(x, inv_rms, weight, w, cotangent):
+        out, pull = jax.vjp(project, x, inv_rms, weight, w)
+        return out, *pull(cotangent)
+
+    specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
+        ((rows, depth), jnp.bfloat16), ((rows, streams), jnp.float32), ((1, depth), jnp.float32),
+        ((width, depth), jnp.bfloat16), ((rows, width), jnp.float32)))
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        lowered = jax.jit(project).lower(*specs[:4])
+    assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
+
+    rng = np.random.default_rng(19640)
+    x = jnp.asarray(rng.standard_normal((rows, depth)), jnp.bfloat16)
+    inv_rms = jnp.asarray(0.5 + rng.random((rows, streams)), jnp.float32)
+    weight = jnp.asarray(0.75 + rng.random((1, depth)) * 0.5, jnp.float32)
+    w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
+    cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.float32)
+    with generation.assumed("sm103", interpreted=True):
+        got = jax.jit(step)(x, inv_rms, weight, w, cotangent)
+
+    def reference(x, inv_rms, weight, w):
+        made = (x.astype(jnp.float32) * jnp.repeat(inv_rms, span, axis=1) * weight).astype(jnp.bfloat16)
+        return made.astype(jnp.float32) @ w.astype(jnp.float32).T
+
+    want = (reference(x, inv_rms, weight, w), *jax.vjp(reference, x, inv_rms, weight, w)[1](cotangent))
+    for label, value, held in zip(("value", "dx", "dinv_rms", "dweight", "dw"), got, want, strict=True):
+        assert_rows_near(np.asarray(value, np.float64).reshape(value.shape[0], -1),
+                         np.asarray(held, np.float64).reshape(held.shape[0], -1), f"rms seam {label}",
+                         scaled=2e-2)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
+def test_a_prologue_side_laid_against_the_launchs_order_keeps_xlas_product():
+    """A prologue's side whose axes name the depth before the rows (`[depth, rows]`, its hook reading its tile
+    as it lies), where Rime's element program reads every side in the launch's order (`Hooks.sides_in_order`):
+    Rime's GEMM is never handed it (a B300 compile-only), the product XLA's, and interpreted its value is
+    the program's, each row scaled by its own column of the side."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    size, width = 128, 64
+
+    def project(x, scale, w):
+        prologue = Hook(lambda tile, side: tile * side.T, (Side(scale, ("depth", "rows")),))
+        return gemm.gemm(x, w, None, transpose_rhs=True, prologue=prologue, out_dtype=jnp.float32)
+
+    specs = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((size, size), (size, size),
+                                                                           (width, size)))
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.routes() as routes):
+        lowered = jax.jit(project).lower(*specs)
+    assert not [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert products and all(route.kernel != "rime" for route in products), products
+
+    rng = np.random.default_rng(1964)
+    x, scale = (jnp.asarray(rng.standard_normal(spec.shape), jnp.bfloat16) for spec in specs[:2])
+    w = jnp.asarray(rng.standard_normal(specs[2].shape) * 0.1, jnp.bfloat16)
+    with generation.assumed("sm103", interpreted=True):
+        got = jax.jit(project)(x, scale, w)
+    made = (np.asarray(x, np.float64) * np.asarray(scale, np.float64).T).astype(jnp.bfloat16)
+    want = np.asarray(made, np.float64) @ np.asarray(w, np.float64).T
+    assert_rows_near(np.asarray(got, np.float64), want, "a side against the launch's order", scaled=1e-2)
 
 
 @COMPILES_ON_CPU

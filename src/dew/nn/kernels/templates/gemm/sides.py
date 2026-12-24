@@ -18,24 +18,30 @@ LAUNCH_AXES = {'prologue': ('rows', 'depth'), 'epilogue': ('rows', 'columns')}
 reads at its tile's group (`axes.GROUPS`) and XLA's program at each row (`axes.at_rows`)."""
 
 
+def launch_axis(axis, hook: str):
+    """The launch axis a `hook`'s side's `axis` follows: a prologue's block of depths (`axes.depth_blocks`)
+    the depth's, any other axis its own."""
+    return 'depth' if hook == 'prologue' and side_axes_of.blocks_of(axis) is not None else axis
+
+
 def in_launch_order(axes: tuple, hook: str) -> bool:
     """Whether a `hook`'s side on `axes` names the launch axes it follows in the order the launch lays its
     tile (`LAUNCH_AXES[hook]`: a prologue's rows before its depth, an epilogue's rows before its columns), so
     a GPU launch reads its tile as it reads its own (`hooks.sides_in_order`)."""
-    named = [axis for axis in axes if axis in LAUNCH_AXES[hook]]
+    named = [launch_axis(axis, hook) for axis in axes if launch_axis(axis, hook) in LAUNCH_AXES[hook]]
     return named == sorted(named, key=LAUNCH_AXES[hook].index)
 
 
 def split(sides: tuple[Side, ...], hook: str,
           group_sizes: jax.Array | np.ndarray | jax.ShapeDtypeStruct | None) -> tuple[tuple, tuple]:
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
-    each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
-    a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
-    axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`); an epilogue's
-    `whole` its leading axis held whole before its launch axes, its hook taking it entry by entry
-    (`axes.WHOLE_AXIS`, a hook declaring each row and column its own, `ColumnLocal(rows_local=True)`),
-    beside no groups, runs or dimension of one: each entry a launch's side tile laid whole after the last,
-    as its copy stages it."""
+    each a launch axis the hook's operands follow (a prologue's depth in blocks too, `axes.depth_blocks`, one
+    value a block of its depths), `groups` beside no rows (one value a group of the call's, a dense product's
+    one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch axis; an epilogue's `runs`
+    its runs' axis between its rows and its columns (`axes.RUNS`); an epilogue's `whole` its leading axis held
+    whole before its launch axes, its hook taking it entry by entry (`axes.WHOLE_AXIS`, a hook declaring each
+    row and column its own, `ColumnLocal(rows_local=True)`), beside no groups, runs or dimension of one: each
+    entry a launch's side tile laid whole after the last, as its copy stages it."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:
@@ -48,7 +54,7 @@ def split(sides: tuple[Side, ...], hook: str,
                                    or any(axis in (None, GROUPS, RUNS) for axis in axes)):
             raise ValueError(f"a side operand's axis held whole ({WHOLE_AXIS!r}) is an epilogue's leading "
                              f"one, beside no groups, runs or dimension of one, not {hook} axes {axes}")
-        named = [axis for axis in axes if axis not in (None, GROUPS, RUNS, WHOLE_AXIS)]
+        named = [launch_axis(axis, hook) for axis in axes if axis not in (None, GROUPS, RUNS, WHOLE_AXIS)]
         if (len(axes) != array.ndim or not named or any(axis not in LAUNCH_AXES[hook] for axis in named)
                 or any(extent != 1 for axis, extent in zip(axes, array.shape, strict=True) if axis is None)):
             raise ValueError(f"a {hook} side operand of shape {array.shape} does not take axes {axes}: one "
