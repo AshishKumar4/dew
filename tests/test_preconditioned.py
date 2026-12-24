@@ -160,17 +160,20 @@ def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
     return at
 
 
-def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1):
+def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1,
+                                kernel: str = "mosaic_gpu"):
     """The chunked op's delta rule erasing along `reads` (`recurrence.Hooks.erase` 'read') on the recurrence
-    template under the run's fast forms at an H100's facts, its queries, keys and reads repeated `group`
-    times over their heads first (each value head a key head of its own where `group` is the call's)."""
+    template (or `kernel`) under the run's fast forms at an H100's facts, its queries, keys and reads repeated
+    `group` times over their heads first (each value head a key head of its own where `group` is the
+    call's)."""
     query, key, reads = (jnp.repeat(x, group, axis=2) for x in (query, key, reads))
     # Its reads unit keys (`read_erase_operands`'), declared so: the template takes no other read erase.
     hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', erase='read', unit_reads=True,
                   scale=query.shape[-1] ** -0.5)
     fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED and kernel != "rime"),
+          generation.run_precision(fast), generation.chosen(gated_delta_rule=kernel)):
         return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta, erase_read=reads,
                                   state=state))
 
@@ -195,6 +198,19 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
     assert_as_exact(jax.jit(with_gradients(read_erased_on_the_template)),
                     jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
                     sixteen_bit_read_erase, "a grouped read erase on the template", seeds=SEEDS,
+                    truth_fn=jax.jit(with_gradients(read_erased)))
+
+
+def test_a_read_erase_on_rimes_launches_is_as_exact_as_on_the_portable_route():
+    """A 16-bit delta rule erasing along reads of its own through the chunked op on Rime's chunked launches
+    (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
+    over two value heads, `TEMPLATED`), on par from float64 with the portable route's under the run's fast
+    forms, which rounds a 16-bit call's intermediates as fla's kernels do (`recurrence_chunk.fast_rounding`;
+    check 1, the truth its recurrence a token at a time): its output, final memory and every operand's
+    gradient, the reads' among them through the WY launch's backward."""
+    assert_as_exact(jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="rime"))),
+                    jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="xla"))),
+                    sixteen_bit_read_erase, "a read erase on Rime's launches", seeds=SEEDS,
                     truth_fn=jax.jit(with_gradients(read_erased)))
 
 

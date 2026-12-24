@@ -1623,7 +1623,9 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
     varying = bool(jax.typeof(value).mat.varying) if varying is None else varying
-    segments = None if starts is None else value.shape[1] if max_segments is None else max_segments
+    # A forked call packs its rows by its documents' firsts where it gives no starts (`rime_rule`).
+    packed = starts is not None or forked is not None
+    segments = (value.shape[1] if max_segments is None else max_segments) if packed else None
     return PortCase(bound=bound, varying=varying, dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     call=call, family=family, device=device, product=product, delta=delta,
@@ -1944,9 +1946,12 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
     row's first taking `state` unless its first token begins a document of its own; a forked call's
     (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave."""
+    Dv]` or of those its documents leave, its rows packed by its documents' firsts where it gives no starts
+    (`Forked.starts`, as `port_case` plans it)."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
+    if forked is not None and starts is None:
+        starts = forked.starts(value.shape[1])
     scale = key.shape[-1] ** -0.5 if scale is None else scale
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     loads, stores = (None, None) if forked is None else (forked.loads, forked.stores)
