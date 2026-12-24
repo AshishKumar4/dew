@@ -13,14 +13,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels import generation, selection, xla_products
-from dew.nn.kernels.gemm import (
-    _UNBUILT,
-    RimeRead,
-    _abstract,
-    decoded_matrix,
-    rime_read,
-    wide_transpose,
-)
+from dew.nn.kernels.gemm import _UNBUILT, RimeRead, _abstract, decoded_matrix, rime_read, wide_transpose
 from dew.nn.kernels.grouped_rows import grouped_spec, product_sizes
 
 

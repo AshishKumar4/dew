@@ -111,7 +111,7 @@ def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:
     hidden = not gates.depth and not ups.depth and gates.width == ups.width == downs.depth
     # Each device's hidden features are its share of the gates' width, which a down bank split along a depth
     # its codes hold past its own (`_laid_depth`) does not lay alike: each projection then maps on its own.
-    return shares if hidden and not (downs.depth and _past(down)) else None
+    return shares if hidden and not (downs.depth and _padded(down)) else None
 
 
 def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gathered, banks: tuple[Bank, ...],
@@ -136,24 +136,25 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
     return manual_map(product, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
 
 
-def _past(bank: Bank) -> int:
-    """The depths an NVFP4 bank's codes hold past its own matrices' (`NvFp4.depth`: zero codes under zero
-    scales, gpt-oss's 2880 held as 3072); 0 for any other bank."""
+def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:
+    """An NVFP4 bank's matrices (a stack's) and the depths its codes hold past their own (`NvFp4.depth`: zero
+    codes under zero scales, gpt-oss's 2880 held as 3072); None for any other bank, or one holding none
+    past."""
     stack = bank.stack if isinstance(bank, Layered) else bank
     if not isinstance(stack, formats.NvFp4) or stack.depth is None:
-        return 0
-    return 8 * stack.words.shape[-1] - stack.depth
+        return None
+    return stack, 8 * stack.words.shape[-1] - stack.depth
 
 
 def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares) -> tuple:
     """The rows and banks as a split of the first bank's depth lays them: a bank whose codes hold depths past
-    its own (`_past`) is split along their whole depth, the rows zero past their own, so each device's share
+    its own (`_padded`) is split along their whole depth, the rows zero past their own, so each device's share
     of the rows meets its share of the codes, the zero codes past the depth adding zeros to its partial sum;
     as given where nothing splits the depth or the bank holds none past its own."""
     bank = banks[0]
-    if not first.depth or not (past := _past(bank)):
+    if not first.depth or (padded := _padded(bank)) is None:
         return x, banks
-    stack = bank.stack if isinstance(bank, Layered) else bank
+    stack, past = padded
     whole = dataclasses.replace(stack, depth=None)
     tokens = x.tokens if isinstance(x, Gathered) else x
     padded = jnp.pad(tokens, ((0, 0), (0, past)))
