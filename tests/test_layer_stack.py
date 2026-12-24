@@ -1026,16 +1026,55 @@ def test_a_trainers_programs_scan_their_decoders_like_layers():
 
     batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
 
-    def loops(scope: bool | None = None) -> int:
+    def compiled(scope: bool | None = None) -> tuple[int, bool]:
         trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
                           mesh=MeshSpec())
         trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
         with contextlib.nullcontext() if scope is None else stacked(scope):
-            state = trainer.initial_state()
+            state = trainer._as_step(trainer.initial_state())
             trainer.compile(state, batch)
-        return trainer.executable.as_text().count(" while(")
+        return trainer.executable.as_text().count(" while("), "stages" in state.variables["params"]
 
-    default, named, reference = loops(), loops(scope=True), loops(scope=False)
-    assert default > reference < named, (default, named, reference)
+    # Its state holds its runs stacked as the scan reads them, as a named scan's, none stacked in its step.
+    (default, held), (named, stacks) = compiled(), compiled(scope=True)
+    reference, laid = compiled(scope=False)
+    assert default > reference < named and held and stacks and not laid, (default, named, reference)
     with pytest.raises(ValueError):
         Diagnostics(kernels=Kernels(layer_scan="plain"))
+
+
+def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):
+    """A run under a trainer's default scan, its state's runs stacked (`decoder_stages.stored_scanned`),
+    resumes a checkpoint a run saved on its layers (an unrolled run's, as every run saved before the
+    default) and trains on as that run does, to two programs' rounding; its state read back by layer
+    (`Trainer.stored`, what an export writes) is that run's tree."""
+    import optax
+    from model_support import stacked
+    from reference_error import assert_rows_near
+
+    from dew.checkpoints import Checkpoints
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import Trainer
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1, dtype="float32")
+    batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
+
+    def run(directory=None) -> Trainer:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
+                          checkpoints=None if directory is None else Checkpoints(str(directory)))
+        trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+        return trainer
+
+    with stacked(scanned=False):
+        run(tmp_path / "run").fit(batch, steps=1, checkpoint_every=1, log_every=100)
+        laid = run().fit(batch, steps=2, log_every=100)
+    resumed = run(tmp_path / "run")
+    state = resumed.fit(batch, steps=2, resume="require", log_every=100)
+    assert int(state.step) == 2 and "stages" in state.variables["params"]
+    stored = resumed.stored(state).variables["params"]
+    assert jax.tree.structure(stored) == jax.tree.structure(laid.variables["params"])
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(stored),
+                                 jax.tree.leaves(laid.variables["params"]), strict=True):
+        assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
+                         jax.tree_util.keystr(path), scaled=2.0 ** -14)

@@ -1740,7 +1740,7 @@ class CausalTransformer(LinearProducts):
         if self.loop is not None and stages > 1:
             return ()
         held = 'stages' in dict(dict(store).get('params', {}))
-        scans = decoder_stages.stored_scanned() or (stages == 1 and held)
+        scans = decoder_stages.stored_scanned(self) or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
             view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages))
         if stages == 1 and not (scans and view.repeats):

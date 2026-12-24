@@ -68,14 +68,19 @@ def trained() -> Iterator[None]:
         TRAINED.reset(token)
 
 
-def stored_scanned() -> bool:
-    """Whether a one-stage state holds its stacks' runs stacked as their scan reads them
-    (`CausalTransformer.stage_sites`): where the run names the scan (`layer_scan="scanned"`). A trainer's
-    default scan (`trained`) reads a state on its layers, its runs stacked within each step, so its looped
-    blocks may read gathered (`loop_gathering`) and a teacher read its student's rows where they lie."""
+def stored_scanned(decoder: CausalTransformer) -> bool:
+    """Whether a one-stage state holds `decoder`'s runs stacked as their scan reads them
+    (`CausalTransformer.stage_sites`): where the run names the scan (`layer_scan="scanned"`), and under a
+    trainer's default scan (`trained`), which would otherwise stack them inside every step and unstack their
+    gradients (a 4-layer 2048-wide step's temporaries 575 MB against 284 MB stored stacked, on an H100 and
+    a B300 alike), but for a looped block whose read its plan chooses (`Loop.gathered` unstated): a block
+    read gathered reads its stored layers (`dew.training.planning.FitSearch.gathered_copy`)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
-    return kernel_named(Choice.LAYER_SCAN) == "scanned"
+    named = kernel_named(Choice.LAYER_SCAN)
+    if named is not None:
+        return named == "scanned"
+    return TRAINED.get() and not (decoder.loop is not None and decoder.loop.gathered is False)
 
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
