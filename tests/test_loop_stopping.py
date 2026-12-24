@@ -384,8 +384,8 @@ class _WholeRowCompacted(nn.Module):
 
 def _compaction_branch_ops(exe) -> list[tuple[int, set[str]]]:
     """Return `(all_gathers, launching)` for each branch of the inner compaction `conditional`: the modules
-    that launch a Mosaic kernel in it, by name. A module's launches may number otherwise at each branch's rows,
-    each priced at its own (attention splits a row's queries in two launches or takes them whole in one)."""
+    that launch a Mosaic kernel in it, by name. A module's launches may number otherwise at each branch's
+    rows, each priced at its own (attention takes a row's queries whole in one launch, or split in two)."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import hlo_module
 
