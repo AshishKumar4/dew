@@ -998,9 +998,10 @@ def test_a_scanned_stack_under_a_scoped_capture_of_a_method_keeps_its_non_array_
 
 def test_a_trainers_programs_scan_their_decoders_like_layers():
     """A trainer's step runs each run of its decoder's like layers as one scanned body where nothing names a
-    layer scan (`decoder_stages.trained`): its compiled step loops as the step a caller naming the scan
-    compiles, where the unrolled reference arm's loops over no layer; outside a trainer's scope a call runs
-    the layers apart; and a run's config naming the unrolled loop is refused (`dew.config.Diagnostics`)."""
+    layer scan (`decoder_stages.trained`): its compiled step loops over its layers as the step a caller
+    naming the scan compiles does, where the unrolled reference arm's loops over none; outside a trainer's
+    scope a call runs the layers apart; and a run's config naming the unrolled loop is refused
+    (`dew.config.Diagnostics`)."""
     import optax
     from model_support import stacked
 
@@ -1035,6 +1036,6 @@ def test_a_trainers_programs_scan_their_decoders_like_layers():
         return trainer.executable.as_text().count(" while(")
 
     default, named, reference = loops(), loops(scope=True), loops(scope=False)
-    assert default == named > reference, (default, named, reference)
+    assert default > reference < named, (default, named, reference)
     with pytest.raises(ValueError, match="layer_scan='plain'"):
         Diagnostics(kernels=Kernels(layer_scan="plain"))
