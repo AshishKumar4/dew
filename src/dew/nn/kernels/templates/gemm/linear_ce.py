@@ -751,10 +751,10 @@ def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.
                 (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
                 x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
                 has_bias=bias is not None, interpret=True, logits=logits, best=best)
-        return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
+        return MOSAIC_LINEAR_CE.eligible_tile(MOSAIC_LINEAR_CE.bind(
             *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
-            interpret=False, logits=logits, best=best))
+            interpret=False, logits=logits, best=best), generation.gpu_target())
 
     route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu))
     return (generation.published(route) if published else route).kernel == "mosaic"
