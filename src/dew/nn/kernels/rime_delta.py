@@ -2,7 +2,8 @@
 (`rime.recurrence_chunk_{wu,h,o}`), the carry back, the per-chunk gradients and the WY form's transpose
 backward (`rime.recurrence_chunk_bwd_{dq_dh,wy_key}`, `rime.recurrence_chunk_wu_bwd`), over the layer's `[B,
 T, H, D]` operands, grouped queries read in place, a packed row's documents each a chunk table's chunks of
-their own (`chunk_table`), a forked call's each entering a slot of its table of memories (`fork_table`)."""
+their own (`chunk_table`), a forked call's each entering a slot of its table of memories
+(`document_tables`)."""
 
 from __future__ import annotations
 
@@ -44,26 +45,41 @@ def chunk_table(starts, segments: int | None):
     return jax.vmap(row)(begins, marked).astype(jnp.int32)
 
 
-def fork_table(table, starts, loads, stores, *, entered: bool = False):
-    """A forked call's forks table, `int32 [B, NC, 2]` (`composites.chunked`), over its chunk table `table`
-    (`chunk_table` of `starts`): each document's first chunk the table slot it enters (`loads` `[B, D]`,
-    `recurrence_chunk.Chunk.loads`), its last chunk the held slot it leaves its final in (`stores`), -1 and
-    zero at every other chunk and past the row's last; its documents numbered by their first tokens, the
-    row's first beginning one whatever it holds (`dew.layout.document_firsts`). Where its documents add entry
-    writes (`entered`), `[B, NC, 3]`: each document's first chunk the document, -1 at every other."""
-    batch, length = starts.shape
-    begun = jnp.asarray(starts, bool).at[:, 0].set(True)
-    number = jnp.cumsum(begun, axis=1, dtype=jnp.int32) - 1
-    first, real = jnp.clip(table[..., 0], 0, length - 1), table[..., 1] > 0
-    opens = real & jnp.take_along_axis(begun, first, axis=1)
-    # A chunk closes its document where the next one holds none of its tokens: it opens another or holds none.
-    continued = jnp.concatenate([real[:, 1:] & ~opens[:, 1:], jnp.zeros((batch, 1), bool)], axis=1)
-    document = jnp.clip(jnp.take_along_axis(number, first, axis=1), 0, loads.shape[1] - 1)
-    load = jnp.where(opens, jnp.take_along_axis(jnp.asarray(loads, jnp.int32), document, axis=1), -1)
-    stored = jnp.take_along_axis(jnp.asarray(stores, jnp.int32), document, axis=1)
-    store = jnp.where(real & ~continued, stored, 0)
-    words = [load, store, jnp.where(opens, document, -1)] if entered else [load, store]
-    return jnp.stack(words, axis=-1)
+def document_tables(firsts, loads, stores, length: int, *, entered: bool = False):
+    """A forked call's chunk table `int32 [B, NC, 3]` and forks table `int32 [B, NC, 2]`
+    (`composites.chunked`), laid from its documents' first slots (`firsts` `[B, D]`, the row's first slot
+    first and `S` past its last, `dew.layout.document_firsts`) and their slots (`loads`, `stores` `[B, D]`,
+    `recurrence_chunk.Chunk.loads`): each document's chunks `CHUNK` tokens from its first, its last a tail,
+    at most `ceil(T / C) + D` a row, the rest of no tokens at the row's first; a document's first chunk
+    starts it and enters its table slot (`loads`'), its last leaves its final in its held slot (`stores`'),
+    -1 and zero at every other chunk. Where its documents add entry writes (`entered`), the forks table `[B,
+    NC, 3]`: each document's first chunk the document, -1 at every other."""
+    firsts = jnp.asarray(firsts, jnp.int32)
+    documents = firsts.shape[1]
+    ends = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
+    tokens = jnp.maximum(jnp.minimum(ends, length) - firsts, 0)
+    sizes = -(-tokens // chunked.CHUNK)
+    begun = jnp.cumsum(sizes, axis=1) - sizes
+    chunk = jnp.arange(-(-length // chunked.CHUNK) + documents, dtype=jnp.int32)
+
+    def row(firsts, tokens, sizes, begun, loads, stores):
+        # Each chunk's document: the last whose chunks begin at or before it (an empty one's begin with the
+        # next's), and its place among that document's chunks.
+        document = jnp.clip(jnp.searchsorted(begun, chunk, side="right", method="compare_all") - 1, 0,
+                            documents - 1)
+        within = chunk - begun[document]
+        real = within < sizes[document]
+        opens, closes = real & (within == 0), real & (within == sizes[document] - 1)
+        start = jnp.where(real, firsts[document] + within * chunked.CHUNK, 0)
+        taken = jnp.where(real, jnp.minimum(tokens[document] - within * chunked.CHUNK, chunked.CHUNK), 0)
+        table = jnp.stack([start, taken, opens.astype(jnp.int32)], axis=-1)
+        words = [jnp.where(opens, loads[document], -1), jnp.where(closes, stores[document], 0)]
+        if entered:
+            words.append(jnp.where(opens, document, -1))
+        return table, jnp.stack(words, axis=-1)
+
+    return jax.vmap(row)(firsts, tokens, sizes, begun, jnp.asarray(loads, jnp.int32),
+                         jnp.asarray(stores, jnp.int32))
 
 
 def _segment_begins(table, length: int):
@@ -206,8 +222,9 @@ head `i // (Hv / Hk)`), the natural log decay a token `g` (`[B, T, Hv]` a head's
 dimension's, None without one), the write gates `[B, T, Hv]` fp32 (the linear rule's None, its values as they
 come), each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, the correction's reads of its own `[B, T, Hk,
 Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + beta k v^T`) or None (the keys'),
-a packed row's chunk table (`chunk_table`) or None, a forked call's forks table (`fork_table`) or None, and
-its documents' entry writes `[B, D, Hv, Dk, Dv]` fp32, each added to the memory it enters, or None;
+a packed row's chunk table (`chunk_table`; a forked call's, `document_tables`) or None, a forked call's forks
+table (`document_tables`) or None, and its documents' entry writes `[B, D, Hv, Dk, Dv]` fp32, each added to
+the memory it enters, or None;
 `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the backward reads the forward's
 memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's documents leave their finals in,
 `delta` the rule, `readout` the state each query reads (`local_rule`'s). A forked call's `state` is its given
@@ -215,22 +232,26 @@ memories `[B, S', Hv, Dk, Dv]` fp32, each document entering its slot of them or 
 values' dtype, the final state fp32 (a forked call's row's last document's)."""
 
 
-def local_rule(query, key, value, g, beta, state, starts=None, reads=None, loads=None, stores=None,
-               entries=None, *, segments: int | None, scale: float, held: int = 0, delta: bool = True,
+def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
+               stores=None, entries=None, *, segments: int | None, scale: float, held: int = 0,
+               delta: bool = True,
                readout: tuple[str, int] = ("after", 1)):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]` at most `segments` a row, each a sequence of its own, the row's first
     taking `state` unless it begins a document of its own, and the correction's reads of its own where it
     erases along them, read in the keys' dtype as the WY launch reads its keys. A forked call's documents
-    (`loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`) each enter their slot of `state`'s
-    given memories `[B, S', Hv, Dk, Dv]` or of those they leave, adding its entry write where `entries` `[B,
-    D, Hv, Dk, Dv]` gives them. The linear rule's where not `delta`, its write gate `beta` or None. Each query
-    reads the state `readout` names, `(form, ranks)` (`composites.chunked.READOUTS`: after its token's update,
-    before it, or apart from each group of `ranks` tokens' writes)."""
+    (`firsts`, `loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`; its `starts` None) each
+    enter their slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those they leave, laid on
+    chunks from their firsts (`document_tables`), adding its entry write where `entries` `[B, D, Hv, Dk, Dv]`
+    gives them. The linear rule's where not `delta`, its write gate `beta` or None. Each query reads the state
+    `readout` names, `(form, ranks)` (`composites.chunked.READOUTS`: after its token's update, before it, or
+    apart from each group of `ranks` tokens' writes)."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
-    chunks = None if starts is None else chunk_table(starts, segments)
-    forks = None if loads is None else fork_table(chunks, starts, loads, stores, entered=entries is not None)
+    if loads is None:
+        chunks, forks = (None if starts is None else chunk_table(starts, segments)), None
+    else:
+        chunks, forks = document_tables(firsts, loads, stores, value.shape[1], entered=entries is not None)
     wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)

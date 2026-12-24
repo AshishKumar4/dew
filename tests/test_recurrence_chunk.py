@@ -952,24 +952,24 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, entries):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
-    each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
-    `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
-    memory and every operand's gradient, the given memories' included, a 16-bit call's (`narrowed_draw`), on
-    par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
-    the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
-    gradient's walk adding a document's entering gradient to its slot's and a held slot's to its leaver's
-    final, the same launches' arithmetic; with `entries` each document adding its entry write to the memory
+    each document entering its slot of the table of memories (`Chunk.loads`; the chunk and forks tables its
+    walks read, laid from the documents' firsts, `rime_delta.document_tables`) and a storing one leaving its
+    final in a held slot, its output, the row's last memory and every operand's gradient, the given memories'
+    included, a 16-bit call's (`narrowed_draw`), on par from float64 with each document a call of its own on
+    the same rule from its slot's memory (check 1, the truth each alone the recurrence a token at a time):
+    the states' walk taking up a slot, and the gradient's walk adding a document's entering gradient to its
+    slot's and a held slot's to its leaver's final, the same launches' arithmetic; with `entries` each document adding its entry write to the memory
     it enters (`Chunk.entry_key`, `Forked.entry`), its gradient the memory's it entered."""
     from dew.nn.kernels import rime_delta
     from dew.nn.kernels.chunked_launch import Forked
 
     def ours(operands):
-        forked = entering_documents(operands)
-        entry = Forked.of(forked, forked.starts, None, jnp.float32).entry
+        forked = entering_documents(operands, by_firsts=True)
+        entry = Forked.of(forked, None, forked.firsts, jnp.float32).entry
         written = None if entry is None else recurrence_chunk._entry_writes(entry, forked.value.shape[2])
         tokens = (forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state)
-        out, final = rime_delta.local_rule(*tokens, forked.starts, None, forked.loads, forked.stores, written,
-                                           segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
+        out, final = rime_delta.local_rule(*tokens, None, None, forked.firsts, forked.loads, forked.stores,
+                                           written, segments=None, scale=hooks.scale, held=HELD)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
     def alone(hooks, piece):
@@ -998,7 +998,7 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
     check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`, its rows packed by the documents' firsts, `Forked.starts`)."""
+    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,

@@ -1293,8 +1293,10 @@ def _operand_precision(operand) -> tuple[jnp.dtype, int, int]:
     return dt, min(int(jnp.finfo(dt).nmant), operand.parts * part_bits - 1), sub_exp
 
 
-def _fla_layout(common) -> _KernelLayout:
-    """`(inter_dtype, inter_nmant, stored_sub_exp, chunk_size)` for the `fla` recurrence kernel."""
+def _chunked_layout(common) -> _KernelLayout:
+    """`(inter_dtype, inter_nmant, stored_sub_exp, chunk_size)` for the chunked kernels that round their WY
+    form and corrected values to the operands' common dtype in chunks of `recurrence.CHUNK_SIZE`: `fla`'s, and
+    Rime's launches (`dew._rime.composites.chunked`, the same 64-token chunks and roundings)."""
     from dew.nn.kernels import recurrence
 
     common_dt = jnp.dtype(common)
@@ -1530,17 +1532,18 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
 
 def _recurrence_route_admits(call, operands, options, facts, source_dtype, common, seq_len) -> bool:
     """Check the actual forward and pullback layouts after proving token equivalence: the Mosaic template's as
-    its launch held them, fla's at the operands' common dtype, the TPU Pallas scan's fp32 (`_tpu_layout`).
-    The forward's alone at the compile point, past every derivative (`fusion.LOWERED_AS_REWRITTEN`): its
-    pullback, which no derivative there forms, cannot refuse it (a TPU's training kernel holds an fp32 state
-    in bf16 parts its forward's scan does not, row 17274)."""
+    its launch held them, fla's and Rime's at the operands' common dtype (`_chunked_layout`), the TPU Pallas
+    scan's fp32 (`_tpu_layout`). The forward's alone at the compile point, past every derivative
+    (`fusion.LOWERED_AS_REWRITTEN`): its pullback, which no derivative there forms, cannot refuse it (a TPU's
+    training kernel holds an fp32 state in bf16 parts its forward's scan does not, row 17274)."""
     layouts = set()
     for vjp in (False,) if fusion.LOWERED_AS_REWRITTEN.get() else (False, True):
         admitted, kernels, captured = _recurrence_kernels(call, operands, options, vjp=vjp)
         if not admitted:
             return False
         for kernel in kernels:
-            layout = (captured if kernel == "mosaic_gpu" else _fla_layout(common) if kernel == "fla"
+            layout = (captured if kernel == "mosaic_gpu"
+                      else _chunked_layout(common) if kernel in ("fla", "rime")
                       else _tpu_layout() if kernel == "tpu" else None)
             if layout is None:
                 return False
