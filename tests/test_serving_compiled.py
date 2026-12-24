@@ -140,9 +140,10 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
 def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting):
     """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
     H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
-    loop's own counter (Rime's launches apart until row 19991, `_read_by_rime_alone`). By an index fetched from an array each layer's page pool was copied out every step,
-    however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
-    page tables, one for them all, which each layer sliced out and wrote back."""
+    loop's own counter (Rime's launches apart until row 19991, `_read_by_rime_alone`). By an index fetched
+    from an array each layer's page pool was copied out every step, however few tokens the step drew (row
+    19928). Nor does the loop over its layers write their cursors or page tables, one for them all, which each
+    layer sliced out and wrote back."""
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
     server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,

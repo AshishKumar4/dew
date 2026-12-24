@@ -20,7 +20,6 @@ import pytest
 from gpu_flow import Cell, repeats_bit_for_bit, run_cells
 from test_norm_swiglu import fused_seam
 
-
 pytestmark = pytest.mark.gpu(reason="each ordered schedule's kernels: their partials' order on the GPU")
 
 RUNS = 4
