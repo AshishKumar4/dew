@@ -39,6 +39,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A pool whose processes load a remote rollout engine at two versions at once, as threads of each may, is told
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
+- The `cuda12` and `cuda13` extras no longer install `dew-cutlass`: no kernel of Dew's runs from it.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
