@@ -21,7 +21,8 @@ from dew.nn.protocols import OutputTable
 from dew.objectives.lm import chunked
 
 LAUNCHES = frozenset({"linear_ce", "linear_ce_merge"})
-"""Rime's fused loss's launches, by their composites' names: each vocabulary tile's terms, then their merge."""
+"""Rime's fused loss's launches, by their composites' names: each vocabulary tile's terms, then their
+merge."""
 
 
 def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
