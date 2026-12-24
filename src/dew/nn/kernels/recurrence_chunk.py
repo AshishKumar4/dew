@@ -65,7 +65,10 @@ from dew.nn.sharding import (
     with_partitions,
 )
 
-from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, targets
+from dew._rime.rows_dispatch import rime_kernel
+
+from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, rime_delta
+from . import targets
 from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
@@ -542,6 +545,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         if kernel == 'fla':
             out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
                                   scale=scale, wide=wide_out, firsts=firsts, decay_bound=decay_bound)
+        elif kernel == 'rime':
+            out, final = rime_rule(query, key, own, None if hooks.decay == 'none' else g, beta, state,
+                                   starts=starts, max_segments=max_segments, scale=scale)
         else:
             if kernel == 'mosaic_gpu':
                 launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
@@ -767,6 +773,12 @@ class PortCase:
     tpu_device: bool = False
     tpu_geometry: bool = False
     chunk_size: int = recurrence.CHUNK_SIZE
+    tokens: tuple[int, int] = (1, 1)
+    segments: int | None = None
+    wide: bool = False
+    """A shard's rows and tokens (`tokens`), its packed rows' documents bound (`segments`; None, its rows'
+    tokens in turn), and whether its caller reads its output wider than the operands (`wide`): what Rime's
+    launches plan at (`RIME_DELTA`)."""
 
     @property
     def widest(self) -> int:
@@ -1050,8 +1062,62 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 """The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
 
+RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
+    _varying(),
+    Requirement('form', lambda case: (case.delta and case.readout and not (case.apart or case.turns)
+                                      and not (case.transition or case.reads or case.forked)),
+                "a form other than the delta rule's own erase beside a decay along the keys, read after the "
+                "update, of documents entering none of another's: Rime's chunked launches compute that one",
+                row=INHERENT, kind='handoff'),
+    Requirement('wide', lambda case: not case.wide,
+                "an output its caller reads wider than the operands, which Rime's output launch writes in "
+                "the tokens' dtype", row=INHERENT, kind='handoff'),
+)
+"""What Rime's chunked delta rule needs of a call (`rime_delta.rule`): the form its launches compute and an
+output in the tokens' dtype; Rime's own planner admits the rest at the call's operands
+(`_rime_delta_plan`)."""
+
+
+def _rime_delta_plan(case: PortCase, sm: str) -> bool:
+    """Whether Rime's own planner takes every launch of the call's product at its shard's operands
+    (`composites.planned`, as XLA's pass plans them): the forward's, and the backward's where it trains."""
+    return _rime_delta_planned(case.dtype, case.key_width, case.heads, case.tokens, case.segments,
+                               case.per_key if case.decayed else None, case.product == 'training', sm)
+
+
+@functools.lru_cache(maxsize=256)
+def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
+                        segments: int | None, per_key: bool | None, training: bool, sm: str) -> bool:
+    """`_rime_delta_plan` of a call's shapes."""
+    from dew._rime import composites as _rime_composites
+
+    (key_heads, value_heads, value_width), (batch, length) = heads, tokens
+    keys = jax.ShapeDtypeStruct((batch, length, key_heads, key_width), dtype)
+    values = jax.ShapeDtypeStruct((batch, length, value_heads, value_width), dtype)
+    scalars = jax.ShapeDtypeStruct((batch, length, value_heads), jnp.float32)
+    g = None if per_key is None else jax.ShapeDtypeStruct(
+        (batch, length, value_heads, *((key_width,) if per_key else ())), jnp.float32)
+    state = jax.ShapeDtypeStruct((batch, value_heads, key_width, value_width), jnp.float32)
+    starts = None if segments is None else jax.ShapeDtypeStruct((batch, length), jnp.bool_)
+
+    def launches(query, key, value, g, beta, state, starts):
+        def ruled(query, key, value, g, beta, state):
+            return rime_delta.local_rule(query, key, value, g, beta, state, starts, segments=segments,
+                                         scale=key_width ** -0.5)
+        if not training:
+            return ruled(query, key, value, g, beta, state)
+        return jax.vjp(ruled, query, key, value, g, beta, state)[1](ruled(query, key, value, g, beta, state))
+
+    with _rime_composites.planned(sm) as verdicts:
+        jax.eval_shape(launches, keys, keys, values, g, scalars, state, starts)
+    return bool(verdicts) and all(reason is None for _, reason in verdicts)
+
+
+RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_plan,
+                         "Rime's chunked launches' planner refuses the call on this target")
+
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
-                               (MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)))
+                               (RIME_DELTA, MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)))
 """The delta rule's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells: the B200's two gated delta net forward cells, the last a receipt gave the port, retired once
 the template's forward launches ran Qwen3.5-27B's in 322 us against the port's 390, row 17163): the
@@ -1532,12 +1598,14 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
     varying = bool(jax.typeof(value).mat.varying) if varying is None else varying
+    segments = None if starts is None else value.shape[1] if max_segments is None else max_segments
     return PortCase(bound=bound, varying=varying, dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     call=call, family=family, device=device, product=product, delta=delta,
                     decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
                     apart=apart, turns=turns, transition=transition, reads=reads is not None,
-                    tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size)
+                    tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size,
+                    tokens=tuple(shard_value.shape[:2]), segments=segments, wide=wide)
 
 
 def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None) -> tuple:
@@ -1812,6 +1880,37 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     return manual_map(functools.partial(_blocked_rule, segments=segments, scale=scale, wide=wide,
                                         decay_bound=decay_bound),
                       specs[:len(operands)], (four, memory))(*operands)
+
+
+def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
+              scale: float | None = None):
+    """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
+    operands; `g` None where the rule decays nothing), on each shard (`manual_map`): rows where the rules
+    split them, value heads with the key heads they read, the time axis whole (`_shard_specs`). Each packed
+    document runs as a sequence of its own, its chunks a table's of its own, the row's first taking `state`
+    unless its first token begins a document of its own."""
+    dtype = jnp.result_type(query, key, value)
+    query, key, value = (x.astype(dtype) for x in (query, key, value))
+    B, _, Hv, Dv = value.shape
+    scale = key.shape[-1] ** -0.5 if scale is None else scale
+    state = (varying_like(jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32), query, key, value, beta)
+             if state is None else state.astype(jnp.float32))
+    segments = None if starts is None else query.shape[1] if max_segments is None else max_segments
+    four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
+    local = functools.partial(rime_delta.local_rule, segments=segments, scale=scale)
+    operands, specs = [query, key, value, g, beta, state], [four, four, four, decays, three, memory]
+    if starts is not None:
+        operands.append(jnp.asarray(starts, bool))
+        specs.append(resets)
+    if g is None:
+        local = functools.partial(_without, local, 3)
+        del operands[3], specs[3]
+    return manual_map(local, tuple(specs), (four, memory))(*operands)
+
+
+def _without(function, at: int, *operands):
+    """`function` of `operands` with None at `at`: a shard map's operand of nothing."""
+    return function(*operands[:at], None, *operands[at:])
 
 
 def _shard_specs(shape: tuple[int, ...], key_heads: int, decay_ndim: int) -> tuple:
