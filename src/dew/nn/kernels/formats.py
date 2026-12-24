@@ -396,10 +396,12 @@ def columns_of(leaf: jax.Array | np.ndarray, spans: Sequence[tuple[int, int]],
 
 def _e2m1_values(codes: jax.Array) -> jax.Array:
     """E2M1 codes' values (`bits.nvfp4_coded`'s uint32 codes), float32, read from the codes' table
-    (`fake_quant.E2M1`): a selection, no arithmetic."""
+    (`fake_quant.E2M1`): a selection, no arithmetic, each value placed where its code is (an Explicit
+    split's codes' placement, which JAX does not infer of a table read at them)."""
     from dew.nn import fake_quant
+    from dew.nn.sharding import explicit_spec
 
-    return jnp.asarray(fake_quant.E2M1)[codes]
+    return jnp.asarray(fake_quant.E2M1).at[codes].get(out_sharding=explicit_spec(codes))
 
 
 def _natural_codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Array:

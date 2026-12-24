@@ -131,6 +131,11 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
+    if _makes_nothing(decomposition, args, clean):
+        # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
+        if planning is not None:
+            planning[1].append((name, None))
+        return decomposition(*args, **clean)
     if planning is not None:
         planned_sm, verdicts = planning
         verdicts.append((name, _verdict(composite_plan(planned_sm, name, decomposition, clean, args))))
@@ -184,6 +189,15 @@ def _plan_of(sm: str, name: str, decomposition: Callable, attrs: tuple[tuple[str
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
     result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
     return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs))
+
+
+def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
+    """Whether a composite at `args` makes no element: every output of its decomposition empty, which only an
+    empty operand allows (its shapes traced only then)."""
+    if all(math.prod(jnp.shape(arg)) for arg in jax.tree.leaves(args)):
+        return False
+    made = jax.eval_shape(lambda *operands: decomposition(*operands, **attrs), *args)
+    return not any(math.prod(leaf.shape) for leaf in jax.tree.leaves(made))
 
 
 def _take_optional(
