@@ -120,8 +120,8 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
 
     given = [operand for operand in (state, starts) if operand is not None]
     # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
-    return _per_product(DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts)), run,
-                        x, g, state, starts, parameters=())
+    chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts))
+    return _per_product(chosen, run, x, g, state, starts, parameters=())
 
 
 def _rime_scan(x, g, state, starts, span_tokens: int):

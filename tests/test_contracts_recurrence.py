@@ -505,16 +505,19 @@ def test_the_wkv4_scans_pullback_sums_as_its_primals_forms():
 @functools.cache
 def _channel_arms(scan_fn, choice, named: str):
     """The channel walks share the native matrix's token oracles, each walk its `named` kernel (Rime's
-    diagonal walk, its composites' meaning off a GPU; the template's WKV walk, interpreted). Include each
-    final state in the same loss as the outputs, one token per field of the carry."""
+    diagonal walk, planned for an sm90 and lowered to its composites' meaning off a GPU; the template's WKV
+    walk, interpreted). Include each final state in the same loss as the outputs, one token per field of
+    the carry."""
     from walk_matrix import TRUTHS
+
+    interpreted = INTERPRETED and named != "rime"
 
     def joined(out, final):
         carry = final.reshape(out.shape[0], -1, out.shape[-1]).astype(out.dtype)
         return jnp.concatenate([out, carry], axis=1)
 
     def kernel(*operands):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=interpreted),
               generation.chosen(**{choice: named})):
             return joined(*scan_fn(*operands))
 
