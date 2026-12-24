@@ -993,7 +993,7 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
         current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
         if current in (None, UNREAD):
             return "no epoch of its own"
-        if isinstance(current, records.Epoch) and current.at > since:
+        if getattr(current, "at", 0.0) > since:  # One begun here just now is a bare name.
             return "an epoch begun since its plan"
         _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
         return "kept" if green else "not written"

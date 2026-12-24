@@ -398,7 +398,7 @@ def gpu(code: types.CodeType, platform: object) -> str | None:
     return "compiler" if made is not None and code.co_filename.endswith(made) else None
 
 
-def watched(write: Callable[[str], None], path) -> object:
+def watched(write: Callable[[str], None], path) -> importlib.machinery.ModuleSpec | None:
     """The spec `rime` is imported by from `path`, whose loader, once it has run it, gives the package and its
     extension a class that passes each name taken of either to `write` (`RIME`): the modules a run holds are
     the ones it would, whichever way it reaches a name (an attribute, `from`, `getattr`, a pickle's)."""

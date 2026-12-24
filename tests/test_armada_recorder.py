@@ -121,9 +121,10 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest,
     the one that imported JAX among them, whose search for a plugin opens every installed one's metadata.
     A bump of rime's reruns the file that took a name whose sources it changed (its wheel's
-    `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that imported it (row 19743:
-    each reran the suite); of its library for XLA, the one that compiled for a GPU, not one that listed JAX's
-    devices, which loads it too; a wheel that carries no table, every file that imported it.
+    `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that
+    imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
+    not one that listed JAX's devices, which loads it too; a wheel that carries no table, every file that
+    imported it.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
