@@ -118,7 +118,7 @@ def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_trut
 def test_a_maps_reverse_beside_an_auto_axis_walks_each_shards_rows_by_their_placement():
     """A map's reverse walked on four devices, an Explicit data axis of two splitting its batch of tokens
     beside an Auto tensor axis of two, no logical axes named: each shard walks its own rows as their
-    placement places them (`norm_swiglu.whole_rows`, the Auto axis holding them whole), where the Auto axis
+    placement places them (`row_maps.whole_rows`, the Auto axis holding them whole), where the Auto axis
     refused them (row 17873); the map's gradient summed over the shards, both within a float32 sum's
     rounding of their float64 truth."""
     from jax.sharding import AxisType, Mesh

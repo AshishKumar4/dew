@@ -962,7 +962,9 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    on_xla = _under_a_tile(values) or (fixed_scores is not None and scalar_time_prefers_xla(values, at))
+    # Priced only where a shift is offered (adapters): a decode step's tokens or a scalar time's read XLA's.
+    on_xla = adapted and (_under_a_tile(values)
+                          or (fixed_scores is not None and scalar_time_prefers_xla(values, at)))
     if adapted and not on_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
@@ -1057,12 +1059,13 @@ def _under_a_tile(values) -> bool:
     grouped products no caller names Mosaic's: a decode step's one token. The launch would pad every source
     and side to its tile's rows, a launch each, and multiply rows no token holds, where XLA forms the token's
     departure in the reduction its adapters' product is (`_formed_departure`). Its launch a grouped product's,
-    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows and the GPU alone)."""
-    from .kernels import generation, selection
+    a kernel a run names for them names it (`xla_products.under_a_tile` reads the rows each shard of its map
+    holds, `mixed_sources.shard_rows`, and the GPU alone)."""
+    from .kernels import generation, mixed_sources, selection
     from .kernels.xla_products import under_a_tile
 
     return (selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla")
-            and under_a_tile(math.prod(_leaf(values[0]).shape[:-1])))
+            and under_a_tile(mixed_sources.shard_rows(values, residual_axes(_leaf(values[0])))))
 
 
 def _shift_launches(values) -> bool:

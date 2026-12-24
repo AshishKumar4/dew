@@ -215,6 +215,14 @@ def pass_weighed(path: tuple[str, ...]) -> bool:
     return path[-1:] == ("router_pass_delta",) or path[-2:] in (("gate", "kernel"), ("gate", "pass_delta"))
 
 
+def pass_kernel(weights: jax.Array, delta: jax.Array, wide: jax.Array) -> jax.Array:
+    """A pass's change of a router's kernel where its rows weigh every token alike (`weights` `[rows]`, the
+    rows they reach, `weighed_rows`): its rows of change `delta` `[rows, in, experts]` summed by them, a small
+    product of as many rows as a device holds of the tokens `wide` (`xla_products.token_rows`), a decode
+    step's few."""
+    return xla_products.small_product('r,rde->de', weights, delta, tokens=xla_products.token_rows(wide, 1))
+
+
 def pass_change(wide: jax.Array, delta: jax.Array, weights: RowWeights, *,
                 precision: PrecisionLike = None) -> jax.Array:
     """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
@@ -223,8 +231,8 @@ def pass_change(wide: jax.Array, delta: jax.Array, weights: RowWeights, *,
     row's over its tokens (`[B, 1, rows]`), each row's change of the logits summed in fp32."""
     weights, delta = weighed_rows(weights, delta)
     if weights.ndim == 1:
-        kernel = xla_products.small_product('r,rde->de', weights, delta, tokens=math.prod(wide.shape[:-1]))
-        return xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
+        return xla_products.small_product('...d,de->...e', wide, pass_kernel(weights, delta, wide),
+                                          precision=precision)
     changes = xla_products.small_product('...d,rde->...re', wide, delta, precision=precision)
     rows = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
     return xla_products.small_product('...r,...re->...e', rows, changes)
@@ -736,8 +744,7 @@ class Router(nn.Module):
         kernel = self.kernel
         if weights is not None and weights.ndim == 1:
             # A pass's rows alike over its tokens: its change of the kernel, one product.
-            kernel = kernel + xla_products.small_product('r,rde->de', *weighed_rows(weights, self.pass_delta),
-                                                         tokens=math.prod(wide.shape[:-1]))
+            kernel = kernel + pass_kernel(*weighed_rows(weights, self.pass_delta), wide)
         logits = xla_products.small_product('...d,de->...e', wide, kernel, precision=precision)
         if weights is not None and weights.ndim > 1:
             logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)
