@@ -325,20 +325,21 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     stated (`run_keys.probe_miss`).
 
     The shared store gives 450 reads a second, however many ask (2026-12-24: 57 of a plan's 66 s went to
-    20,476 of them), so a class is asked only what can change its answer: its epoch once a green run may stand
-    in it, and no green run whose key is known not to hold here."""
+    20,476 of them), so one listing names the classes the row ran on, and each is asked only what can change
+    its answer: its epoch once a green run may stand in it, and no green run whose key is known not to hold
+    here."""
     reading = ci.run_keys.Reading() if reading is None else reading
     place = ci.row(python, name, split)
     base = os.environ.get("DEW_GRADED_RESULT_BASE") or ci.mainline()
-    ran: list[str] = []
+    try:
+        ran = ci.records.ran_on(python, place, common, token, until=until)
+    except ci.Unread:
+        why.append(ci.records.MISSED["unread"])
+        return None
 
     def on(each: str) -> dict | None:
         """The green record of a run on class `each` that stands here, if any."""
-        found = ci.records.read(ci.record_key(python, place, each, common), token, until=until)
-        if found is None:
-            why.append(ci.records.MISSED["shared"])
-            return None
-        ran.append(each)
+        found = ci.recorded(ci.record_key(python, place, each, common), token, until=until)
         epoch = functools.cache(lambda: ci.epoch(python, place, each, common, token, until)[0])
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
@@ -346,8 +347,10 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         recorded_set = found["depends"] if admitted else None
         parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
         key = None if parts is None else ci.run_keys.hashed(common, parts)
-        why.append("task placement or inline provenance required" if not admitted
-                   else ci.records.missed(found, key, epoch() if key == found["key"] else None))
+        why.append("task placement or inline provenance required" if found and not admitted
+                   else ci.records.missed(found, key, epoch() if found and key == found["key"] else None))
+        if found is None:
+            return None
         if changed is not None and why[-1] == ci.records.MISSED["inputs"]:
             changed.append(ci.run_keys.changed_parts(found.get("parts"), ci.run_keys.part_digests(parts)))
             if probed is not None and (miss := ci.run_keys.probe_miss(changed[-1], found, parts or [])):
@@ -390,12 +393,15 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         return None
 
     for each in classes:
+        if each not in ran:
+            why.append(ci.records.MISSED["shared"])
+            continue
         try:
             if (record := on(each)) is not None:
                 return record, each
         except ci.Unread:
             why.append(ci.records.MISSED["unread"])
-    if changed is None or ran:
+    if changed is None or not ran.isdisjoint(classes):
         return None
     for each in classes:
         # What every row shares, and the row's own parts at the same boundary: its last run's executed

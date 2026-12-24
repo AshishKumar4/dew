@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 
@@ -255,8 +256,8 @@ def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_ca
         ci, tmp_path, monkeypatch, cache_worker):
     """When .armada.json or CLASSES lists an inactive CPU class ahead of the serving class, an edited
     file's miss still reports the active class's changed input rather than the inactive class's missing
-    shared epoch, and asks the store no more than each class's last run and, where it has one, for a green
-    one of the row's inputs as they are and for main's own."""
+    shared epoch, and asks the store no more than which classes the row ran on and, of each, for its last
+    run, a green one of the row's inputs as they are and main's own."""
     assert ci.CLASSES[0] == "GenuineIntel-6-106"
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker,
                                   "AuthenticAMD-25-17", "GenuineIntel-6-143")
@@ -270,7 +271,7 @@ def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_ca
     seen.clear()
     kept = ci.reusable("3.12", [("tests/test_a.py", ""), ("tests/test_b.py", ""), ("tests/test_c.py", "")],
                        common, missed, changed, impact=impact)
-    assert len([path for path in seen if "/test_c.py/" in path]) <= 4
+    assert len([path for path in seen if "/test_c.py/" in urllib.parse.unquote(path)]) <= 4
     assert sorted(kept) == [("tests/test_a.py", ""), ("tests/test_b.py", "")]
     assert missed == {ci.records.MISSED["inputs"]: 1}
     assert impact["missed_by_file"] == {"tests/test_c.py": 1}
