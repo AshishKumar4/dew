@@ -342,8 +342,9 @@ def warpgroups(target, mosaic: bool) -> bool:
 
 def has_gpu_backend() -> bool:
     """Whether the current GPU target admits either Mosaic warpgroup walks or Pallas Triton (`sm80+`/ROCm),
-    excluding targets like T4 (`sm75`) that have neither backend (row 17799)."""
-    return warpgroups(_target(), mosaic=True) or generation.triton_runs()
+    excluding targets like T4 (`sm75`) that have neither backend (row 17799), and programs Rime's PJRT plugin
+    compiles, which lower neither (`generation.xla_lowers`)."""
+    return generation.xla_lowers() and (warpgroups(_target(), mosaic=True) or generation.triton_runs())
 
 
 def block_shape(block: int, outputs: int = 1) -> tuple[int, int]:

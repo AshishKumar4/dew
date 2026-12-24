@@ -28,7 +28,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
-from dew.nn.sharding import automatic_axes, gathered_over, gathered_whole
+from dew.nn.sharding import gathered_over, gathered_whole
 from dew.quantization import packed_values
 
 
@@ -135,39 +135,6 @@ def _grouped_pair(rows, first, second):
     """`gemm.gemm`'s paired product over `GROUPS`, its two outputs side by side."""
     return jnp.concatenate(gemm.gemm(rows, first, jnp.asarray(GROUPS), paired=second, out_dtype=rows.dtype,
                                      out_dtypes=(rows.dtype,) * 2), axis=-1)
-
-
-def test_a_normed_product_holds_every_order():
-    """`normed_product`: a pre-norm's RMS norm and its projection as one product, its derivative
-    the norm's and the projection's, its eager twin's through the binder's launch (`derivatives.bind`)."""
-    def inputs(seed: int, scale: float) -> tuple:
-        (cotangent,) = normal_draw([151, seed], (6, 4))
-        return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
-                normal_draw([150, seed], (6, 16), (16,), (16, 4), scale=scale), cotangent)
-
-    for offset, after_cast in ((False, True), (True, False)):
-        fused, plain = _normed(offset, after_cast)
-        assert_drawn_contract(fused, inputs, 1.0,
-                              f"a normed product ({'1 + w' if offset else 'w'})", truth_fn=plain,
-                              plain_fn=plain)
-
-
-@functools.cache
-def _normed(offset: bool, after_cast: bool):
-    """The normed product (`normed_product`) at a rounding order and the plain norm times the matrix it is
-    held to, one pair an order, so each order's programs compile once across the edges."""
-    from dew.nn.kernels.normed_product import normed_product
-
-    def fused(rows, scale, matrix):
-        return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
-                              scale_after_cast=after_cast, out_dtype=rows.dtype)
-
-    def plain(rows, scale, matrix):
-        wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
-        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
-        return (normed * (1 + scale if offset else scale)) @ matrix
-
-    return fused, plain
 
 
 def test_an_adapted_product_holds_every_reverse_order():
@@ -508,28 +475,9 @@ def test_a_broadcast_summing_its_gradient_wide_holds_every_order():
                     truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("form", ["gram", "polynomial"])
-def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent(form):
-    """`symmetric_gram`, `symmetric_polynomial` on Mosaic SYRK (row 15563: the forward held its operand
-    still, so the loss's cotangent `2 f` moved with nothing and the second derivative read `4 * width`)."""
-    width = 64
-    eye = jnp.eye(width, dtype=jnp.bfloat16)[None]
-
-    def loss(scale):
-        with generation.assumed("sm90"), generation.chosen(syrk="mosaic"):
-            if form == "gram":
-                out = symmetric_gram(scale * eye, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-            else:
-                out = symmetric_polynomial(scale * eye, jnp.asarray([0.0, 0.0, 1.0]), out_dtype=jnp.bfloat16,
-                                           interpret_on_cpu=True, symmetric=True)
-        return jnp.sum(out.astype(jnp.float32) ** 2)
-
-    assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
-
-
 def test_a_symmetric_gram_and_polynomial_hold_every_order():
-    """`symmetric_gram`, `symmetric_polynomial` on XLA's route and the native SYRK launch, its derivatives
-    bound to its portable formula by `derivatives.bind` (rows 11941, 15626)."""
+    """`symmetric_gram`, `symmetric_polynomial` hold every order against their plain formulas (rows 11941,
+    15626)."""
     (x_fat,) = normal_draw(11941, (2, 6, 10))
     (d_fat,) = normal_draw(11942, (2, 6, 10))
     (c_gram,) = normal_draw(11943, (2, 6, 6))
@@ -570,90 +518,6 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order():
         (dx_big,) = pull(big_dy)
         np.testing.assert_array_equal(np.asarray(dx_big), np.asarray([[[2.0 ** 126]]], jnp.float32))
 
-    # The native Mosaic SYRK launch (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
-    # every order through the binder's launch (`symmetric._launched_gram`, `_launched_polynomial`).
-    (x_bf,) = normal_draw(11948, (1, 64, 64))
-    (d_bf,) = normal_draw(11949, (1, 64, 64))
-    (c_bf,) = normal_draw(11950, (1, 64, 64))
-    sym_bf = 0.5 * (x_bf + jnp.swapaxes(x_bf, -1, -2))
-    d_sym_bf = 0.5 * (d_bf + jnp.swapaxes(d_bf, -1, -2))
-    (_, p_bf) = normal_draw(11951, (1,), (3,))
-    (_, dp_bf) = normal_draw(11952, (1,), (3,))
-
-    def native_gram_bf(operand):
-        with _native_syrk():
-            return symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
-                                  interpret_on_cpu=True)
-
-    def plain_gram_bf(operand):
-        x = operand.astype(jnp.bfloat16)
-        return jax.lax.dot_general(x, x, (((2,), (2,)), ((0,), (0,))),
-                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-    assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, "symmetric_gram native mosaic bf16",
-                    truth_fn=plain_gram, plain_fn=plain_gram_bf, taking=BOUND_ORDERS)
-
-    # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
-    (x_rect,) = normal_draw(11953, (1, 128, 64))
-    (d_rect,) = normal_draw(11954, (1, 128, 64))
-
-    def native_gram_t32(operand):
-        with _native_syrk():
-            return symmetric_gram(operand.astype(jnp.bfloat16), transpose=True, out_dtype=jnp.float32,
-                                  interpret_on_cpu=True)
-
-    def plain_gram_t32(operand):
-        x = operand.astype(jnp.bfloat16)
-        return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-
-    assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
-                    "symmetric_gram native transposed f32", truth_fn=plain_gram_t,
-                    plain_fn=plain_gram_t32, taking=BOUND_ORDERS)
-
-    def native_poly_bf(operand, poly):
-        with _native_syrk():
-            return symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
-                                        interpret_on_cpu=True)
-
-    assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    "symmetric_polynomial native mosaic bf16", truth_fn=plain_poly,
-                    plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
-                    taking=BOUND_ORDERS)
-
-    # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
-    def native_poly_32(operand, poly):
-        with _native_syrk():
-            return symmetric_polynomial(operand.astype(jnp.bfloat16), poly.astype(jnp.float32),
-                                        out_dtype=jnp.float32, interpret_on_cpu=True)
-
-    assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    "symmetric_polynomial native mosaic f32",
-                    truth_fn=plain_poly, plain_fn=_poly_wide, taking=BOUND_ORDERS)
-    # The pullback finite wherever one order of it is: c = (0, 0, 2^100) at A = 2^-60 I under a cotangent
-    # 2^40 I pulls back 2^81 I (the cotangent scaled first was 2^140); c2 = 2^-100 at A = 2^40 I under
-    # 2^100 I pulls back 2^41 I (the products first were 2^140).
-    eye = np.eye(64, dtype=np.float32)[None]
-    for coeffs, matrix, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** -60, 2.0 ** 40, 2.0 ** 81),
-                                        ((0.0, 0.0, 2.0 ** -100), 2.0 ** 40, 2.0 ** 100, 2.0 ** 41)):
-        _, pull = jax.vjp(native_poly_32, jnp.asarray(matrix * eye, jnp.bfloat16), jnp.asarray(coeffs))
-        np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(scale * eye))[0], np.float32), want * eye)
-
-
-@contextlib.contextmanager
-def _native_syrk():
-    """The native SYRK launch named on an H100, interpreted, where no automatic mesh axis keeps XLA's dot."""
-    named = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-    with generation.assumed("sm90"), named:
-        yield
-
-
-def _poly_wide(operand, poly):
-    """`c0 I + c1 A + c2 (A @ A)` of `operand` rounded to bf16 and `poly` in float32, summed in float32."""
-    x = operand.astype(jnp.bfloat16)
-    sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-    p = poly.astype(jnp.float32)
-    return p[0] * jnp.eye(x.shape[-1], dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
-
 
 def test_a_ternary_weight_product_holds_every_order():
     """`gemm.ternary_weight_product`: 2-bit packed BitNet b1.58 weights decoded inline, `linear_tangent`
@@ -684,7 +548,7 @@ def test_a_ternary_weight_product_holds_every_order():
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
     x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
-    for kernel in ("mosaic", "xla"):
+    for kernel in ("rime", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
               generation.routes() as seen):
             def fn(a, s):
@@ -711,10 +575,8 @@ def _check_ternary_weight_product_contract() -> None:
     (cotangent,) = normal_draw(8551, (64, 64))
 
     def product(rows):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
-        with choose:
-            return gemm.ternary_weight_product(rows, weights, quantize_activations=False,
-                                               out_dtype=jnp.float32, interpret_on_cpu=True)
+        return gemm.ternary_weight_product(rows, weights, quantize_activations=False,
+                                           out_dtype=jnp.float32, interpret_on_cpu=True)
 
     def plain(rows):
         return jax.lax.dot(rows.astype(jnp.bfloat16), decoded, preferred_element_type=jnp.float32)
@@ -904,8 +766,7 @@ def test_a_once_rounded_biased_layer_holds_every_order():
     def rounded(x, kernel, bias):
         return x @ kernel + bias
 
-    with (_projection_scope(), generation.assumed("sm90", interpreted=True),
-          generation.chosen(grouped_matmul="mosaic")):
+    with _projection_scope(), generation.assumed("sm90", interpreted=True):
         assert_contract(mapped, primals, direction, cotangent, "a mapped bias", truth_fn=rounded,
                         plain_fn=rounded, taking=BOUND_ORDERS)
 
@@ -1894,8 +1755,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order():
 
 
 def test_an_fp8_codes_product_holds_every_order():
-    """`gemm.fp8_codes_product` through the template's converting launch on an A100,
-    `linear_tangent` (row 8548)."""
+    """`gemm.fp8_codes_product` through Rime's read of the codes on an A100, `linear_tangent` (row
+    8548)."""
     (raw,) = normal_draw(8548, (128, 256), scale=1.0)
     matrix = raw.astype(jnp.float8_e4m3fn)
     (x,) = normal_draw(8552, (64, 256), scale=1.0)
@@ -1903,10 +1764,8 @@ def test_an_fp8_codes_product_holds_every_order():
     (cotangent,) = normal_draw(8554, (64, 128))
 
     def product(rows):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
-        with choose:
-            return gemm.fp8_codes_product(rows.astype(jnp.float8_e4m3fn), matrix, out_dtype=jnp.float32,
-                                          interpret_on_cpu=True)
+        return gemm.fp8_codes_product(rows.astype(jnp.float8_e4m3fn), matrix, out_dtype=jnp.float32,
+                                      interpret_on_cpu=True)
 
     def plain(rows):
         return jax.lax.dot_general(rows.astype(jnp.float8_e4m3fn).astype(jnp.float32),
@@ -1919,8 +1778,8 @@ def test_an_fp8_codes_product_holds_every_order():
 
 
 def test_a_window_product_holds_every_order():
-    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window decoded in the
-    template's stages; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
+    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window read where it lies by
+    Rime's GEMM; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
     from dew.nn.kernels import formats
 
     depth = 256
@@ -1933,9 +1792,7 @@ def test_a_window_product_holds_every_order():
     (cotangent,) = normal_draw(5390, (64, 64))
 
     def product(rows):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
-        with choose:
-            return gemm.window_product(rows, window, out_dtype=jnp.float32, interpret_on_cpu=True)
+        return gemm.window_product(rows, window, out_dtype=jnp.float32, interpret_on_cpu=True)
 
     def grouped(rows):
         with generation.chosen(grouped_matmul="xla"):

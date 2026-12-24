@@ -37,19 +37,18 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
     scope) holds that choice and its kernel's name alone, what it reads: an identity states it (a marked
     span's key, `dew._stated`) whatever the op's declared cells hold, one no statement holds among them, where
     it walked every cell at each span (the grouped GEMM's 0.26 s a span: 29 of a ternary product's 53 s, and
-    143 of a wide MLP contract's 167 s)."""
+    143 of a wide MLP contract's 167 s). The selective scan's selector is one that declares cells."""
     from dew._stated import stated
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.recurrence_selective import SELECTIVE
 
-    (scope, _), cell = next(iter(grouped_matmul.GROUPED.declared.items()))
-    op = dataclasses.replace(grouped_matmul.GROUPED,
-                             declared={**grouped_matmul.GROUPED.declared, (scope, object()): cell})
+    (scope, _), cell = next(iter(SELECTIVE.declared.items()))
+    op = dataclasses.replace(SELECTIVE, declared={**SELECTIVE.declared, (scope, object()): cell})
 
     def doubled(x):
         return 2 * x
 
-    with generation.chosen(grouped_matmul="xla"):
-        bound, plain = op.bound(doubled), grouped_matmul.GROUPED.bound(doubled)
+    with generation.chosen(selective_scan="xla"):
+        bound, plain = op.bound(doubled), SELECTIVE.bound(doubled)
     assert bound is not doubled
     assert stated(bound, "an op's bound call") == stated(plain, "its op's own bound call")
 
@@ -152,3 +151,51 @@ def test_only_the_retained_selector_decisions_reach_the_diagnostics(caplog):
                 assert kept.kernel == "apart" and kept.forced == "fused"
         assert retained == [kept]
         assert len([r for r in caplog.records if r.name == generation.__name__]) == 1
+
+
+def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages():
+    """Where Rime's PJRT plugin compiles the program, a selector runs Rime's composites or JAX's own
+    operations, and a launch in one of XLA's kernel languages is refused before any of its requirements is
+    asked, a generic one too; named, it raises. Where XLA compiles the program, all run."""
+    import jax
+
+    from dew.nn.kernels import selection
+
+    class RimeDevice:
+        """A device of Rime's PJRT plugin for CUDA as a call's placement reads it (`placed_platform`)."""
+
+        platform = "rime_cuda"
+
+    asked: list[str] = []
+
+    def kernel(name: str, **flags: bool) -> selection.Kernel:
+        def holds(_) -> bool:
+            asked.append(name)
+            return True
+        takes = selection.Requirement("takes", holds, row=generation.INHERENT)
+        return selection.Kernel(name, (takes,), **flags)
+
+    choice = generation.Choice("grouped_matmul")
+    mosaic, triton = kernel("mosaic"), kernel("vector", generic=True)
+    rime, xla = kernel("rime", rime=True), kernel("xla", generic=True, portable=True)
+    with jax.default_device(RimeDevice()):
+        taken = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "call")
+        assert (taken.kernel, taken.refusal and taken.refusal.code) == ("rime", None) and asked == ["rime"]
+        asked.clear()
+        portable = selection.decided(selection.Op(choice, (mosaic, triton, xla)), "call")
+        assert portable.kernel == "xla" and asked == ["xla"]
+        asked.clear()
+        # A Rime kernel stands in for the preferred launch before the portable kernels declared ahead of it.
+        rime_last = kernel("rime", generic=True, rime=True)
+        behind = selection.decided(selection.Op(choice, (mosaic, xla, rime_last)), "call")
+        assert (behind.kernel, behind.preferred, behind.refusal.code) == ("rime", "mosaic", "compiler")
+        asked.clear()
+        try:
+            selection.decided(selection.Op(choice, (mosaic, xla)), "call", "mosaic")
+        except selection.KernelRefused as refused:
+            assert refused.first.code == "compiler" and asked == []
+        else:
+            raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the "
+                                 "program")
+    compiled_by_xla = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles")
+    assert compiled_by_xla.kernel == "mosaic"

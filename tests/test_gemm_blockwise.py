@@ -9,15 +9,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_store import ShapedAlike
-from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
+from blockwise_matrix import CUBLASLT_PRECISION
 from generation_support import INTERPRETS
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections
+from dew.nn.kernels import gemm, generation, grouped_quantized, projections
 from dew.nn.kernels.templates.gemm import quantized, tiling
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import Hook
 
 
 def _every_block(code: float) -> np.ndarray:
@@ -52,12 +51,6 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
                         jnp.float8_e4m3fn, interpret_on_cpu)
     np.testing.assert_array_equal(out, np.full(out.shape, blockwise_matrix.DEPTH // 128 * 2.0 ** 122,
                                                np.float32))
-
-
-RECEIPT_CELLS = {"routed gate forward": grouped_cells.ROUTED_GATE,
-                 "routed gate input gradient": grouped_cells.ROUTED_DOWN}
-"""DeepSeek-V3's routed gate, its input gradient launched at the down projection's extents: the products a
-GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BLOCKWISE_FP8`)."""
 
 
 def _exact_operands(seed: int):
@@ -167,72 +160,6 @@ def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(targ
         assert step_scales.within(plan, 0, tile, 128).windows == 1
         assert step_scales.within(plan, 1 << 20, tile, 128) == plan
     assert step_scales.loads_of(tile, family, 1, found).slots == 1
-
-
-def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:
-    """`_shares_hold_check_1` against cuBLASLt's FP8 GEMM at extents a receipt timed on Hopper, as a
-    model's call reaches it unnamed, through the template's walk (`gemm.BLOCKWISE_FP8`)."""
-    taken = _shares_hold_check_1(RECEIPT_CELLS[name], f"blockwise receipt {name}")
-    assert "mosaic" in taken, taken
-
-
-def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
-                         arm=blockwise_matrix.cublaslt_arm) -> set[str]:
-    """`gemm.blockwise_fp8_product` against cuBLASLt's FP8 GEMM (docs/design/testing.md's reference); the
-    kernels its route took. Codes as `uint8` bits: a receipt extent's float64 stack is 28 GiB."""
-    rows, depth, width, groups, per = cell
-    sizes = np.full((groups,), rows // groups, np.int32)
-    share, blocks = rows // groups, depth // 128
-
-    def codes(rng, shape):
-        # E4M3 codes as their bits, drawn as bytes (normals for a receipt's 3.7 billion codes take a minute a
-        # draw), each a random sign and mantissa at a binade from 2^-2 to 2^1 (exponent fields 5 to 8:
-        # magnitudes 0.25 to 3.75, as a unit normal's codes mostly are), no NaN: one buffer, rewritten in
-        # place, its sign, the field's low two bits and the mantissa kept (0x9F), the field raised by 5
-        # (0x28).
-        drawn = rng.integers(0, 256, size=shape, dtype=np.uint8)
-        np.bitwise_and(drawn, np.uint8(0x9F), out=drawn)
-        return np.add(drawn, np.uint8(0x28), out=drawn)
-
-    # The experts' matrices one bank for every seed, as a model's weights are across its calls, each seed its
-    # own rows and scales: a GPU tier's prepare holds several seeds' draws at once (`arm_store`'s truth draw,
-    # its first draws and the next seed's), each the one bank, within the prepare's memory (a bank
-    # a seed exceeded it).
-    bank = codes(np.random.default_rng(4518), (groups, width, depth))
-
-    @ShapedAlike
-    def draw(seed):
-        # NumPy's, as a site's draws are (a GPU tier's prepare computes on no device).
-        rng = np.random.default_rng(4519 + seed)
-        return (codes(rng, (rows, depth)), bank,
-                rng.uniform(0.5, 2.0, size=(blocks, rows)).astype(np.float32),
-                rng.uniform(0.5, 2.0, size=(groups, blocks, width // per)).astype(np.float32))
-
-    def read(bits):
-        return jax.lax.bitcast_convert_type(bits, jnp.float8_e4m3fn)
-
-    def unnamed(x, w, row_scales, column_scales):
-        return gemm.blockwise_fp8_product(read(x), read(w), sizes, row_scales, column_scales,
-                                          out_dtype=jnp.float32)
-
-    def truth(x, w, row_scales, column_scales):
-        wide = jnp.float64
-
-        def expert(operands):
-            # An expert's share of rows by its matrix, each code times its block's scales (exact).
-            codes, matrix, by_rows, by_columns = operands
-            scaled = read(codes).astype(wide) * jnp.repeat(by_rows.T.astype(wide), 128, axis=1)
-            columns = jnp.repeat(jnp.repeat(by_columns.astype(wide), 128, axis=0), per, axis=1)
-            return scaled @ (read(matrix).astype(wide) * columns.T).T
-
-        row_blocks = jnp.transpose(row_scales.reshape(blocks, groups, share), (1, 0, 2))
-        return jax.lax.map(expert, (x.reshape(groups, share, depth), w, row_blocks, column_scales)).reshape(
-            rows, width)
-
-    with generation.routes() as routes:
-        assert_as_exact(jax.jit(unnamed), arm(cublaslt_shares), draw, label, seeds=blockwise_matrix.SEEDS,
-                        truth_fn=jax.jit(truth))
-    return {route.kernel for route in routes if route.choice == "blockwise_fp8"}
 
 
 E5M2_EDGES = {
@@ -414,26 +341,6 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
     blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down")[first:], fused[first:],
                                            separate[first:])
     assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
-
-
-def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool = False) -> None:
-    """`quantized` epilogues: (129/128)(127/128) = 1 - 2^-14 rounds to 1 in bf16, so subtracting 1
-    encodes +0, not an FMA's negative residual; raw code bytes, before a down projection can hide it."""
-
-    def activate(x):
-        return x * (127 / 128) - 1
-
-    x = jnp.full((256, 256), 129 / 128, dtype=jnp.bfloat16)
-    fp4 = gpu == "sm100"
-    finish = quantized.QuantizedRows(activate, recipe="nvfp4" if fp4 else "blockwise_fp8")
-    sides = (Side(jnp.full(x.shape[:1], 2.0 ** -14, jnp.float32), ("rows",)),) if fp4 else ()
-    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
-        rounded, codes, _ = gemm.gemm(x, jnp.eye(256, dtype=x.dtype), epilogue=Hook(finish, sides),
-                                      out_dtypes=(x.dtype, jnp.uint8, jnp.uint8 if fp4 else jnp.float32),
-                                      out_dtype=x.dtype, interpret_on_cpu=interpret)
-    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
-    np.testing.assert_array_equal(rounded, x)
-    np.testing.assert_array_equal(codes, np.uint8(0))
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():

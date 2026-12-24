@@ -196,7 +196,7 @@ def _reader(name: str, args: tuple) -> Callable | None:
     from dew.nn.kernels.templates import base, report
 
     for reader, kinds in ((refusals.refusals_of, (str,)), (generation.kernel_named, (str,)),
-                          (precision.wide_cpu_arithmetic, ()), (generation.cutlass_architecture, (int, int)),
+                          (precision.wide_cpu_arithmetic, ()),
                           (generation.gpu_placed, ()), (report.certifying_kind, ()),
                           *((setting, ()) for setting in base.SETTINGS)):
         typed = len(args) == len(kinds) and all(map(isinstance, args, kinds))
@@ -228,12 +228,10 @@ def _restored(found: tuning.Rebuilt, region: Region) -> RegionDecision | None:
     x64 setting the weighing read them under (`fusion.weighed_widths`: a float32 region's x64 is off whatever
     the process's, row 15711)."""
     from dew.algebra.fusion import RegionDecision, weighed_widths
-    from dew.algebra.step_ab import Candidate
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:
-        case ((bool(taken), bool(launchable), bool(launched), Analysis() as analysis,
-               (Candidate() | None) as candidate), tuple() as reads):
+        case ((bool(taken), bool(launchable), bool(launched), Analysis() as analysis), tuple() as reads):
             pass
         case _:
             return None
@@ -251,4 +249,4 @@ def _restored(found: tuning.Rebuilt, region: Region) -> RegionDecision | None:
             _log.debug("stored fusion facts unreadable: %s", str(rejected))
             return None
     _facts.replay(checked)
-    return RegionDecision(taken, launchable, launched, analysis, candidate)
+    return RegionDecision(taken, launchable, launched, analysis)

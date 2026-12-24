@@ -19,15 +19,23 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.algebra import bits
 from dew.nn.kernels.formats import (
-    NVFP4_GROUP,
     NVFP4_STAGE as NVFP4_STEP,
     TERNARY_GROUP,
     TERNARY_STAGE as TERNARY_STEP,
     WINDOW,
     WindowLayout,
-    nvfp4_staged_depth,
 )
 from dew.nn.kernels.templates import product as product_formats, swizzling
+
+NVFP4_GROUP = product_formats.NVFP4.depth * 32 // bits.E2M1.width
+"""The depths the engine's staged NVFP4 decode groups (`nvfp4_staged_depth`), which no launch takes since
+Rime's GEMM reads NVFP4 words where they lie in their natural order: this module goes with the template's
+engine."""
+
+
+def nvfp4_staged_depth(group, word, code):
+    """The depth the engine's staged decode gives word `word`'s code `code` of group `group`."""
+    return NVFP4_GROUP * group + product_formats.NVFP4.depth * code + word
 
 if TYPE_CHECKING:
     from dew._rime.facts import Work

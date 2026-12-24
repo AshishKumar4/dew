@@ -499,19 +499,33 @@ _VERSION_RELATIVE = f"dew/{VERSION_FILE}"
 class _Tree(Mapping[str, str]):
     """Dew's modules by name, each looked up as it is asked for, its file's path under `SOURCE`: no directory
     is listed, so a closure's walk reads, and its run is keyed by, the files of its closure alone. Each name's
-    answer is the snapshot's (`looked`), the same at every later ask."""
+    answer is the snapshot's (`looked`), the same at every later ask. None is looked for where no directory
+    could hold it (`_holds`): a walk asks for each name one module takes of another, and nine in ten of the
+    places it looked at were beneath a module that has none."""
 
     def __init__(self) -> None:
         self.looked: dict[str, str | None] = {}
+        self.directories: dict[str, bool] = {}
         self._lock = threading.Lock()
 
     def _lookup(self, module: str) -> str | None:
         with self._lock:
             if module in self.looked:
                 return self.looked[module]
-        found = _located(module)
+        above = module.rpartition(".")[0]
+        found = _located(module) if not above or self._holds(above) else None
         with self._lock:
             return self.looked.setdefault(module, found)
+
+    def _holds(self, package: str) -> bool:
+        """Whether a directory of `package`'s name is there, as this snapshot first found it."""
+        above = package.rpartition(".")[0]
+        if not above:
+            return package in PACKAGES
+        if package not in self.directories:
+            self.directories[package] = self._holds(above) and os.path.isdir(
+                SOURCE / package.replace(".", "/"))
+        return self.directories[package]
 
     @overload
     def get(self, key: str, /) -> str | None: ...

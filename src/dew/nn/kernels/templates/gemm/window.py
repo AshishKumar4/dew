@@ -1,47 +1,61 @@
-"""A frozen bfloat16 matrix's lossless 13-bit window's product (`window_product`, row 5387): its words and
-meta halves (`formats.Bf16Window`) streamed into the Mosaic GEMM mainloop and each stage decoded in place
-into the bfloat16 weights it stores, bit for bit (`MosaicWindowPackedGmm`, `packed.weight_format('window')`),
-where a receipt finds that faster than the decoded matrix's GEMM; else the decoded matrix's XLA dot."""
+"""A frozen bfloat16 matrix's lossless 13-bit window's product (`window_product`, row 5387): its words read
+where they lie by Rime's GEMM (`formats.Bf16Window`: its byte and nibble planes each depth's lanes, its meta's
+base and escapes its sides, `window_bits` the one decode), each weight its stored bfloat16 bits again, where
+Rime takes the call; else the decoded matrix's XLA dot."""
 
 from __future__ import annotations
 
-import dataclasses
-from typing import ClassVar
+import functools
 
 import jax
 import jax.numpy as jnp
 
+from dew._rime.composites import packing
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, gemm_words, grouped_quantized, xla_products
-from dew.nn.kernels.formats import Bf16Window
-from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
+from dew.nn.kernels import gemm, gemm_words, xla_products
+from dew.nn.kernels.formats import WINDOW as LAYOUT, Bf16Window, window_bits
+from dew.nn.kernels.templates.axes import GROUPS, depth_blocks
+from dew.nn.kernels.templates.gemm import launched_whole
 
 WINDOW_ROW = "ledger 5387"
 
-
-@dataclasses.dataclass(frozen=True)
-class MosaicWindowPackedGmm(grouped_quantized.MosaicWordPackedGmm):
-    """`MosaicWordPackedGmm` of a lossless bfloat16 window (`formats.Bf16Window`, row 5387): its stages
-    decoded in place, a staged matrix alone (its meta halves are its columns')."""
-    DEFAULT_FMT: ClassVar[str] = "window"
-
-
-WINDOW = gemm_words.word_packed_op(
-    "Mosaic's window-decoding stages", "the decoded matrix's XLA product", WINDOW_ROW,
-    behind={"sm80": "an A100's ran 2-11x XLA's at decode rows and ~8x at prefill (one 64x64 tile a call, row "
-                    "13647)"})
-
-WINDOW_COLUMNS = 64
-"""The column unit a `MosaicWindowPackedGmm` tile takes whole: a window of a multiple of it takes the launch,
-one of no whole multiple no legal Mosaic window-packed tile holds (widths 64, 128, 192 and 256 taken, 96 and
-160 refused on an interpreted H100), its partial tile not padded."""
+WINDOW_PACKING = packing(LAYOUT.group, LAYOUT.words, (8, LAYOUT.block_words, 0),
+                         (4, LAYOUT.block_words, LAYOUT.byte_words))
+"""How a window's words lie as Rime's GEMM reads them: a group's bytes (sign and mantissa, or an escape's
+index) in `byte_blocks` blocks of `block_words` words, then its 4-bit offsets in one block of them
+(`WindowLayout.byte_depth`, `nibble_depth`)."""
 
 
-def takes_width(width: int) -> bool:
-    """Whether a window of `width` output columns is one the launch's tiles take whole (`WINDOW_COLUMNS`): a
-    product of some of a window's columns takes the route the whole window's does only where it is (row
-    15047, `dew.nn.dense.column_product`)."""
-    return width % WINDOW_COLUMNS == 0
+def _window_sides(meta: jax.Array) -> tuple[jax.Array, ...]:
+    """A window's meta words as its read's sides (`[..., width, depth / group]` uint32 each): its groups'
+    base, then its two escape words (`WindowLayout.base_word`, `escape_words`)."""
+    meta = jnp.asarray(meta, jnp.uint32)
+    return tuple(meta[..., word::LAYOUT.meta_words] for word in (LAYOUT.base_word, *LAYOUT.escape_words))
+
+
+@functools.cache
+def _window_read(*, grouped: bool) -> str:
+    """The program Rime's GEMM reads a window's words through (`WINDOW_PACKING`): each depth's byte and
+    offset its lanes, its group's base and escape words its sides (`_window_sides`, a bank's by its group),
+    its weight's bfloat16 bits by `window_bits` read as its value, exact."""
+    from dew._rime import hooks as rime_hooks
+
+    def read(byte, offset, base, low, high):
+        held = window_bits(byte, offset, base, (low, high))
+        return jax.lax.bitcast_convert_type((held & 0xFFFF) << 16, jnp.float32)
+
+    axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(LAYOUT.group))
+    tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint32)
+    return rime_hooks.program(read, 2, [(tile, axes)] * 3, ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
+                              unsigned=(0, 1))
+
+
+WINDOW_READ = gemm_words.RimeRead(WINDOW_PACKING, _window_read, _window_sides)
+"""How Rime's GEMM reads a window where it lies."""
+
+WINDOW = gemm_words.word_packed_op("the decoded matrix's XLA product", WINDOW_ROW)
+"""The window product's selector: Rime's read of it where it takes the call, else the decoded matrix's XLA
+dot."""
 
 
 @jax.checkpoint
@@ -49,7 +63,7 @@ def _decoded_dot(rows: jax.Array, window: Bf16Window, group_sizes: jax.Array | N
     """The window's decoded matrix's XLA dot (`xla_products.decoded_dot`), decoded here and again in its
     derivative (`jax.checkpoint`): what the derivative holds is the window, packed, which a scan over layers
     forwards, where it stacked each step's decoded copy in bfloat16 (row 14220)."""
-    return xla_products.decoded_dot(rows, window.decoded(), group_sizes)
+    return xla_products.decoded_dot(rows, gemm.decoded_matrix(window, rows), group_sizes)
 
 
 def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | None = None, *,
@@ -57,17 +71,17 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     """`lhs @ window` for a lossless bfloat16 window (`formats.Bf16Window`, row 5387: `[depth, width]`
     dense, or `[groups, depth, width]` grouped by `group_sizes`): `lhs` rounded to bfloat16, each product of
     a decoded weight (its stored bits again) exact, summed in fp32 and rounded once to `out_dtype` (`lhs`'s
-    where None); decoded a stage at a time in the GEMM mainloop where the selector takes it (`WINDOW`), else
-    the decoded matrix's XLA dot (`xla_products.decoded_dot`). Frozen: its gradient is the rows' alone."""
+    where None); read where it lies by Rime's GEMM where the selector takes it (`WINDOW`), else the
+    decoded matrix's XLA dot (`xla_products.decoded_dot`). Frozen: its gradient is the rows' alone."""
     rows = lhs.astype(jnp.bfloat16)
     meta = jnp.asarray(window.meta)
-    launch = MosaicWindowPackedGmm()
-    dense, words, sizes, bank, mosaic = gemm_words.word_packed(
-        WINDOW, launch, window, lhs, group_sizes, grouped_spec(meta),
+    dense, words, sizes, bank, rime = gemm_words.word_packed(
+        WINDOW, WINDOW_READ, window, lhs, group_sizes, meta,
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu)
-    if mosaic:
-        value, pulled, portable = gemm_words.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense)
+    if rime:
+        value, pulled, portable = gemm_words.word_packed_rules(WINDOW_READ, bank, interpret_on_cpu,
+                                                               dense=dense)
         product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes, meta)

@@ -13,10 +13,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from test_rime_composites import NATIVE_RIME
 
 from dew.nn.kernels import gemm, generation
 
-ROUTES = ("rime", "xla")
+ROUTES = (pytest.param("rime", marks=NATIVE_RIME), "xla")
+"""The routes each flow names: Rime's where the active JAX build lowers its composites (a named Rime refuses
+a call it cannot run), and XLA's everywhere."""
 DEFAULT = jax.lax.Precision.DEFAULT
 """The products' precision, whatever the run's: Rime's tensor cores sum at it, and small integers keep its
 sums exact."""
@@ -199,7 +202,7 @@ def normed_plain(sizes_of: tuple[int, ...], x, mean_square, weight, cotangent, w
 def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped):
     """A kernel gradient (`gemm.gemm_t`) of rows an RMS norm's apply forms as its prologue (a `[rows]` mean
     square, a `[depth]` weight), dense and over groups some of which are empty: on par with the normed rows'
-    own product (check 1, against float64)."""
+    own product (check 1, against float64), on XLA's route whichever route the call names."""
     from reference_error import assert_as_exact
 
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -210,9 +213,14 @@ def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped)
 
     def ours(x, mean_square, weight, cotangent):
         prologue = Hook(_normed, (Side(mean_square, ("rows",)), Side(weight, ("depth",))))
-        with _routed(route):
-            return gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
-                               precision=DEFAULT)
+        with _routed(route), generation.routes() as found:
+            gradient = gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
+                                   precision=DEFAULT)
+        # Rime's GEMMs take no prologue on a kernel gradient yet: a call naming Rime hands off to XLA's,
+        # the name kept on its route, which this pins until Rime admits it (then its route is Rime's).
+        admitted = {(each.kernel, each.forced) for each in found if each.choice == "grouped_matmul"}
+        assert admitted == {("xla", route)}, found
+        return gradient
 
     plain = functools.partial(normed_plain, sizes_of)
     assert_as_exact(jax.jit(ours), jax.jit(plain), functools.partial(normed_draw, rows, depth, width),

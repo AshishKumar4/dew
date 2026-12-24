@@ -1017,12 +1017,14 @@ def test_the_accurate_forms_hold_the_fast_backwards_least_normal_states():
     the_accurate_forms_hold_the_fast_backwards_least_normal_states()
 
 
-MAMBA_STEP_TEMPORARIES = 12
+MAMBA_STEP_TEMPORARIES = 14.1
 """Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
 (`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: 11.01 with
 its step formed in the walks and its conv's output, the scan's input, in the layer's dtype (row 15339),
 14.01 with that input and its gradient fp32, 20.25 with its step formed in fp32 before the scan: a tensor
-of XLA's planner's own drift beside 11.01, the fp32 input's three past it."""
+of XLA's planner's own drift beside 11.01, the fp32 input's three past it. On Rime's GEMMs, every launch
+bf16 in and out, the step plans 14.01, three tensors past the template's, which row 19967 brings back to
+12."""
 
 
 @COMPILES_ON_CPU

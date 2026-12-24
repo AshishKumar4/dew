@@ -865,7 +865,7 @@ class ChannelCase:
                         lambda case: f"{case.channels} channels, no whole number of a warpgroup's "
                                      f"{block_scan.THREADS}", row=row),
         )
-        return Op(choice, (Kernel('mosaic_gpu', needs), Kernel('xla', (), generic=True)))
+        return Op(choice, (Kernel('mosaic_gpu', needs), Kernel('xla', (), generic=True, portable=True)))
 
     @classmethod
     def kernel(cls, op: Op["ChannelCase"], dtype, x, *operands) -> str:
@@ -1177,7 +1177,8 @@ RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_plan,
                          "Rime's chunked launches' planner refuses the call on this target")
 
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
-                               (RIME_DELTA, MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)))
+                               (RIME_DELTA, MOSAIC, FLA_PORT, TPU_PORT,
+                                Kernel('xla', (), generic=True, portable=True)))
 """The delta rule's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells: the B200's two gated delta net forward cells, the last a receipt gave the port, retired once
 the template's forward launches ran Qwen3.5-27B's in 322 us against the port's 390, row 17163): the
@@ -2542,7 +2543,7 @@ its values `x`, keys `B`, queries `C`, write gate the step and its decay the rat
 SCAN: Op[ScanCase] = Op(Choice.SSD, (RIME_SCAN,
                                      Kernel('mosaic_gpu', (_varying(), TPU_RATED, *TEMPLATE_SUPPORTS)),
                                      SSD_PORT, TPU_SCAN,
-                                     Kernel('xla', (), generic=True)))
+                                     Kernel('xla', (), generic=True, portable=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`: its own dtypes, widths
 and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on

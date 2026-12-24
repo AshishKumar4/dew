@@ -63,7 +63,7 @@ RIME_ROUTER = _rime_rows.rime_kernel(
     lambda case: f"rime.router native planner declined {case.experts} experts with top-{case.top_k}")
 
 ROUTER: Op[RouterCase] = Op(
-    Choice.ROUTER, (RIME_ROUTER, Kernel('xla', (), generic=True)),
+    Choice.ROUTER, (RIME_ROUTER, Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
 """The router selector: Rime's launch on a GPU, else XLA's router; a GPU's call Rime's launch refuses (a
 router it does not compute, its planner's, or a jaxlib lowering no Rime composite) XLA's with that refusal on

@@ -125,7 +125,9 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
     not one that listed JAX's devices, which loads it too, and so another build of it named in the wheel's
     place (`RIME_XLA_LIB_PATH`), the wheel's then no input; a wheel that carries no table, every file that
-    imported it; each though another interpreter's environment keeps its own.
+    imported it; each though another interpreter's environment keeps its own, and one beside them, the type
+    checkers', holds none (2026-12-24: it re-keyed each by every pin, and no runner's record matched the
+    fleet's key).
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -147,6 +149,7 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
 
     released()
     released(other)
+    (tmp_path / ".venv-tools").mkdir()
     # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
     egg = tmp_path / "site-packages/vendored.egg-info"
     egg.mkdir(parents=True)
@@ -435,6 +438,26 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
     assert found == [f"3.12:{name}" for name in names]
 
 
+def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_path, monkeypatch,
+                                                                       cache_worker):
+    """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
+    key, which holds what ran before the fork and in the forked child alike, though that child is killed."""
+    forks = ("import os, signal, site, sys, sysconfig\n"
+             "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
+             "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
+             "if pid == 0:\n    m.after()\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+             "assert os.waitpid(pid, 0)[1] == signal.SIGKILL\n")
+    module = "def before():\n    return 1\n\n\ndef after():\n    return 2\n\n\ndef unused():\n    return 3\n"
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
+                         "    subprocess.run([sys.executable, 'tests/forks.py'], check=True)\n",
+        "forks.py": forks}, {"m.py": module})
+    assert reused() == [True]
+    for ran, held in (("return 3", True), ("return 2", False), ("return 1", False)):
+        (tmp_path / "src/m.py").write_text(module.replace(ran, "return 4"))
+        assert reused() == [held], ran
+
+
 def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(ci, tmp_path, monkeypatch,
                                                                                cache_worker):
     """A public runner's green rows are reused as a fleet task's are, once a task that holds the cache's
@@ -442,7 +465,7 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     can tell as that host found it; a red leaves nothing, and one whose inputs beside its code are not this
     checkout's, those every row shares among them, or that does not state what only its host can tell, is
     not kept, nor one planned before a red of it. That red revokes it on every class, as a green of any stands
-    for them all."""
+    for them all. A plan on its commit finds it though a later tree's run of the row ran other code."""
     monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
@@ -477,6 +500,16 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
         (tmp_path / "src/m.py").write_text(module.replace(old, new))
         assert reusable_now(ci, tests) == [reused, False], new
     (tmp_path / "src/m.py").write_text(module)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
+    assert keep(left, time.time())[1] == {"kept": 1}
+    monkeypatch.delenv(ci.run_keys.RAN)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "b" * 40)
+    (tmp_path / "src/m.py").write_text(module.replace("return 1", "return two() - 1"))
+    ci.task("3.12", tests[:1], "", tmp_path / "verdict.json", 600.0)
+    (tmp_path / "src/m.py").write_text(module)
+    for mainline, reused in (("b" * 40, False), ("a" * 40, True)):
+        monkeypatch.setenv("DEW_MAINLINE", mainline)
+        assert reusable_now(ci, tests) == [reused, False], mainline
     (tmp_path / "tests/fixtures").mkdir()
     (tmp_path / "tests/fixtures/f.txt").write_text("")
     assert reusable_now(ci, tests) == [False, False]
@@ -523,6 +556,44 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     record = followed.recorded(log, {}, ("tools/armada/session.py::cut",))["tests/a.py"]
     assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/session.py::cut",
                                  "tools/armada/session.py::placed"] and record["why"] is None
+
+
+def test_each_start_of_a_followed_child_owes_a_record_of_its_own(tmp_path, monkeypatch):
+    """A file keeps a key only where each start its children made has the log of its own child: the log of
+    what a spawn runs beside its worker (the resource tracker) stands for no other start, one that ran with
+    no recorder (`python -S`); and what a child logs up to its end is read, however late."""
+    followed = load("followed", "tools/armada")
+    log, children = tmp_path / "lifetime.log", tmp_path / "lifetime.log.children"
+    children.mkdir()
+    log.write_text(f"\t{followed.ROOT}7\ntests/a.py\tvisit\ntests/a.py\tstart:followed\n\tclosed\n")
+
+    def child(pid: int, parent: int, *lines: str) -> None:
+        (children / f"{pid}.log").write_text("".join(f"{line}\n" for line in (
+            "owner\ttests/a.py", "began\t0", f"parent\t{parent}", *lines)))
+
+    # A child that spawned a worker, beside its tracker, and ran another Python that logged nothing.
+    child(20, 7, "start\tfollowed", "start\tfollowed", "closed\t1")
+    child(21, 20, "file\tsrc/worker.py", "closed\t1")
+    child(22, 20, "helper\t1", "closed\t1")
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == ["1 child logs for 2 starts of one process"]
+    child(23, 20, "file\tsrc/other.py", "closed\t1")
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/other.py", "src/worker.py"]
+    # One still running keeps none; one that ends as it is asked after leaves all it logged by then.
+    child(23, 20, "file\tsrc/other.py")
+    monkeypatch.setattr(followed, "over", lambda pid: False)
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == ["1 of 4 children still running"]
+
+    def ending(pid: int) -> bool:
+        if pid == 23:
+            with (children / "23.log").open("a") as late:
+                late.write("file\tsrc/late.py\n")
+        return True
+
+    monkeypatch.setattr(followed, "over", ending)
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/late.py", "src/other.py",
+                                                                    "src/worker.py"]
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):

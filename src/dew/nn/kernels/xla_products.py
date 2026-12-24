@@ -16,6 +16,7 @@ import numpy as np
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import Dtype, PrecisionLike
 
+from dew._devices import on_cuda
 from dew._rime.op_work import eight
 
 from ... import _facts
@@ -70,8 +71,10 @@ def _on_platform(kernel, fallback, interpret_on_cpu: bool):
     target = generation.gpu_target()
     tpu = targets.tpu(target)
     if not interpreted(interpret_on_cpu):
-        # Rime's PJRT plugin runs none of XLA's kernel languages: its program takes `fallback`.
-        return {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}, fallback
+        native = functools.partial(kernel, interpret=False)
+        # Rime's PJRT plugin compiles a CUDA program as XLA's CUDA backend does: its kernel's selector runs
+        # Rime's composites there, refusing XLA's kernel languages (`selection.Kernel`).
+        return ({'tpu': native} if tpu else on_cuda(native)), fallback
     if not tpu and targets.capability(target.generation) is None:
         raise ValueError("interpret_on_cpu interprets the kernel as the GPU or TPU this CPU process "
                          "emulates; state it with generation.assumed(...)")

@@ -541,10 +541,11 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
                                 value=sixteen(updates.value), beta=updates.beta)
     query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
     laid = dataclasses.replace(given, query=query, log_decay=g)
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with generation.assumed("sm90" if interprets() else None):
         out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
         every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
-    assert out.shape == given.query.shape[:3] + given.value.shape[-1:]
+    assert out.shape == given.query.shape[:2] + given.value.shape[2:]
     np.testing.assert_array_equal(np.asarray(out), np.asarray(every[:, 1::2]))
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
@@ -775,11 +776,12 @@ DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
 
 
-def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
-    """`draw`'s packed operands of `length` tokens over a table of `GIVEN` memories a row, with `entries` an
-    entry write a document (`Chunk.entry_key`: two terms a document, a weight a value head), and cotangents
-    of the output and the row's last memory."""
-    (operands,) = draw(hooks, packed=True, seed=seed, length=length)
+def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH,
+                 value_width: int | None = None):
+    """`draw`'s packed operands of `length` tokens (values `value_width` wide where given) over a table of
+    `GIVEN` memories a row, with `entries` an entry write a document (`Chunk.entry_key`: two terms a document,
+    a weight a value head), and cotangents of the output and the row's last memory."""
+    (operands,) = draw(hooks, packed=True, seed=seed, length=length, value_width=value_width)
     keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 9), 6)
     given = 0.3 * jax.random.normal(keys[0], (ROWS, GIVEN, *operands.state.shape[1:]))
     out = jax.random.normal(keys[1], operands.value.shape)
@@ -961,7 +963,8 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     def ours(operands):
         forked = entering_documents(operands)
         out, final = rime_delta.local_rule(
-            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state, forked.starts,
+            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state,
+            forked.starts,
             None, forked.loads, forked.stores, segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
@@ -983,15 +986,18 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks):
-    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call whose
-    documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the row's
-    last memory and every gradient on par from float64 with each document alone on Rime's route
+    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
+    whose documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the
+    row's last memory and every gradient on par from float64 with each document alone on Rime's route
     (`assert_forked_on_par`, check 1)."""
     from generation_support import interprets
 
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
-        assert_forked_on_par('rime', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
-                             f"rime {hooks} a forked call's documents on its route", seeds=8, alone=True)
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
+    # the narrowest its launches lay.
+    with generation.assumed("sm90" if interprets() else None):
+        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, value_width=16))
+        assert_forked_on_par('rime', hooks, drawn, f"rime {hooks} a forked call's documents on its route",
+                             seeds=8, alone=True)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
@@ -1016,10 +1022,10 @@ def _bf16(operands, *extra):
                                             if getattr(operands, name) is not None})
 
 
-def narrowed_draw(hooks, seed: int):
+def narrowed_draw(hooks, seed: int, value_width: int | None = None):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
     recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
-    operands, seeded = entered_draw(hooks, seed)
+    operands, seeded = entered_draw(hooks, seed, value_width=value_width)
     return _bf16(operands, 'beta'), seeded
 
 
