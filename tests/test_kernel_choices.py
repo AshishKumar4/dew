@@ -178,6 +178,11 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
     portable = selection.decided(selection.Op(choice, (mosaic, triton, xla)), "call")
     assert portable.kernel == "xla" and asked == ["xla"]
     asked.clear()
+    # A Rime kernel stands in for the preferred launch before the portable kernels declared ahead of it.
+    rime_last = kernel("rime", generic=True, rime=True)
+    behind = selection.decided(selection.Op(choice, (mosaic, xla, rime_last)), "call")
+    assert (behind.kernel, behind.preferred, behind.refusal.code) == ("rime", "mosaic", "compiler")
+    asked.clear()
     try:
         selection.decided(selection.Op(choice, (mosaic, xla)), "call", "mosaic")
     except selection.KernelRefused as refused:

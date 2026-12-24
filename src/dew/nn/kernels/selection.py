@@ -358,6 +358,8 @@ def _forced_order[C](op: Op[C], first: Kernel[C]) -> list[Kernel[C]]:
 def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, None]:
     """Try a measured winner first. If it refuses the call, its answer is still valid when
     the preference rule or the default order reaches it. Never derive an unneeded plan."""
+    from . import generation
+
     rejected: dict[str, Refusal] = {}
     if op.declared and isinstance(case, Celled) and (record := op.declared.get(cell := case.cell)):
         winner, receipt = record
@@ -377,6 +379,10 @@ def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, N
     else:
         first = op.kernel(preferred)
         candidates = [first, *(k for k in op.kernels if k is not first)]
+    if not (candidates[0].portable or candidates[0].rime or generation.xla_lowers()):
+        # Where Rime compiles the program, its composites stand in for the kernel languages the target's kernel
+        # is in: a Rime kernel goes before the portable ones.
+        candidates = [candidates[0], *sorted(candidates[1:], key=lambda k: not k.rime)]
     for kernel in candidates:
         failed = rejected.get(kernel.name) or kernel.refused(case)
         if failed is None:
