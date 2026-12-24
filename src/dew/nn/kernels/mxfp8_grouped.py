@@ -93,7 +93,7 @@ MXFP8_VECTOR: selection.Kernel[MxFp8GroupedCase] = selection.Kernel(
 
 MXFP8_GROUPED: selection.Op[MxFp8GroupedCase] = selection.Op(
     generation.Choice.GROUPED_MATMUL,
-    (selection.Kernel("xla", (), generic=True), MXFP8_VECTOR),
+    (selection.Kernel("xla", (), generic=True, portable=True), MXFP8_VECTOR),
     preferred=lambda _: MXFP8_VECTOR.name,
 )
 """Canonical grouped selector for prepacked `MxFp8Bank` projections: Pallas Triton on sm80+/ROCm whole-shard

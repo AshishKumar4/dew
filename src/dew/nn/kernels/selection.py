@@ -100,17 +100,33 @@ class Kernel[C]:
     `generic`, taking what the others turn down; whether it is `reverse_only`: it defines its reverse-mode
     derivative alone (a `jax.custom_vjp`, its backward traced after the call), so forward mode takes its
     tangents from another path computing the same function (`dew.nn.attention.forward_differentiable`);
-    forward mode differentiates the others, JAX's own products or stating their own tangents, as written."""
+    forward mode differentiates the others, JAX's own products or stating their own tangents, as written.
+
+    What compiles its launches: JAX's own operations, which every backend compiles (`portable`: XLA's program,
+    a reference, products apart or joined, each running its own selection); Rime's composites (`rime`), which
+    XLA's CUDA backend lowers through Rime's custom calls and Rime's PJRT plugin compiles itself; else one of
+    XLA's kernel languages (Pallas's Mosaic GPU, Triton and TPU, cuDNN, CUTLASS), which only XLA lowers, so a
+    program Rime's plugin compiles refuses it (`generation.xla_lowers`). Whether a kernel takes what others
+    turn down (`generic`) says nothing of this: a generic kernel may be a Triton launch."""
 
     name: str
     supports: tuple[Requirement[C], ...]
     generic: bool = False
     reverse_only: bool = False
+    portable: bool = False
+    rime: bool = False
 
     def refusals(self, case: C, forced: bool = False) -> Iterator[Refusal]:
         """The refusals `case` gets of the kernel's requirements, in their order, each requirement evaluated
         only as the next refusal is asked for, since a requirement may plan the call its predecessors admit;
-        forcing passes over measured preferences. A selector asks for the first (`refused`)."""
+        forcing passes over measured preferences. A selector asks for the first (`refused`). A kernel in
+        one of XLA's kernel languages is refused first where XLA does not compile the program."""
+        from . import generation
+
+        if not (self.portable or self.rime) and not generation.xla_lowers():
+            yield Refusal('compiler', "Rime's PJRT plugin compiles the program: it lowers Rime's composites "
+                          "and JAX's operations, and none of XLA's kernel languages (Pallas, Triton, cuDNN, "
+                          "CUTLASS)", generation.INHERENT)
         for requirement in self.supports:
             if forced and requirement.kind == 'measured':
                 continue

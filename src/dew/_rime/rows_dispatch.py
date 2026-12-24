@@ -443,6 +443,7 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], plan: Callable[[C, str]
                 kind=kind,
             ),
         ),
+        rime=True,
     )
 
 

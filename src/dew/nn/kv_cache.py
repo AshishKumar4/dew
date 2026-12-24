@@ -1855,7 +1855,7 @@ PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
         lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
                      "on this GPU", row='ledger 3648')),
     Kernel('tpu', TPU_PAGED_SUPPORTS),
-    Kernel('gathered', (), generic=True),
+    Kernel('gathered', (), generic=True, portable=True),
 ), _paged_preferred)
 """The paged selector: a decode step over a paged pool reads it on a GPU through the attention template's
 decode where its requirements hold (`TEMPLATE_PAGED_SUPPORTS`, `_paged_preferred`'s receipt), else Dew's

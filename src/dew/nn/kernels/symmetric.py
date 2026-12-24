@@ -72,7 +72,7 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
         selection.Requirement(
             'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
-    selection.Kernel('xla', (), generic=True)),
+    selection.Kernel('xla', (), generic=True, portable=True)),
     preferred=lambda case: 'mosaic' if not case.empty and case.measured() else 'xla')
 """Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
 12485): its preference Mosaic SYRK where the shape rule its receipts timed it ahead of XLA's batched dot by

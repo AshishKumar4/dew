@@ -824,7 +824,7 @@ APART = Apart()
 MOSAIC = _launch_kernel(MosaicGmm.name, FP32_MEASURED)
 CUTLASS = _launch_kernel(CutlassGmm.name, DECLARED_ONLY)
 """CUTLASS's launches, on their declared cells alone (`DECLARED_ONLY`)."""
-XLA = selection.Kernel[GroupedCase]('xla', (), generic=True)
+XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 VECTOR = selection.Kernel[GroupedCase]('vector', (
     _Need('direction', _drawn,
           "a vector's transpose and kernel gradient use the ordinary derivative products",
@@ -841,7 +841,7 @@ RIME = selection.Kernel[GroupedCase]('rime', (
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
     *SUPPORTS,
     _Need('rime', lambda case: _rime_plan(case) is not None, lambda case: _rime_refusal(case), row=INHERENT),
-), generic=True)
+), generic=True, rime=True)
 """Rime's GEMMs (`dew._rime.composites`, `_rime_plan`) where the active JAX lowers its composites
 (`rime_composites_supported`, as every Rime selector reads it): a draw's decode GEMV (`rime.splitk_gemv`)
 of a matrix lying depth-contiguous, a product (`rime.gemm`, `rime.grouped_gmm`) whose matrix it reads where
@@ -850,7 +850,7 @@ it lies, its width unpadded, and a kernel gradient (`rime.grouped_tgmm`), where 
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),
-    generic=True)
+    generic=True, portable=True)
 """A paired call's or products' in one launch: each product its own call (`APART`), the launches that take
 each its own."""
 

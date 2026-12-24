@@ -110,7 +110,7 @@ RIME_CONV = _rime_rows.rime_kernel(
 
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,
-    (RIME_CONV, Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
+    (RIME_CONV, Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True, portable=True)),
     lambda case: ('rime' if _rime_rows.rime_planned(case, _rime_conv_plan)
                   else 'mosaic_gpu') if generation.backend() == 'gpu' else 'xla')
 """The conv selector: `rime` or `mosaic_gpu` on a GPU where its requirements hold, else XLA's conv."""

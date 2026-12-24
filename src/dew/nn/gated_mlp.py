@@ -751,7 +751,8 @@ def _apart_walk(walked: Callable, hook, dtype: jnp.dtype, biases: tuple[Hook | N
     return None if gate is None or up is None else gate + up
 
 
-GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)
+GATED_MLP: Op[GatedCase] = Op(
+    Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True, portable=True)), priced)
 """The fused MLP's selector: fused where its price wins (`priced`) and its requirements hold, the wide form
 where the paired one hands the call on, else the projections apart; a call naming one runs it."""
 

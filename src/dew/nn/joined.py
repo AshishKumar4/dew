@@ -266,7 +266,8 @@ def _join(choice: Choice) -> Op[JoinCase]:
     generation timed (over a packed step's tokens, on an A100 and an H100; 0.43 to 0.51 of apart on a B200,
     their kernels a few heads wide), so it is the default on any generation, one no receipt timed among
     them."""
-    return Op(choice, (Kernel[JoinCase]('joined', JOIN_SUPPORTS), Kernel('apart', (), generic=True)),
+    return Op(choice, (Kernel[JoinCase]('joined', JOIN_SUPPORTS, portable=True),
+                       Kernel('apart', (), generic=True, portable=True)),
               lambda case: 'joined')
 
 
@@ -702,8 +703,8 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
 (`projection_requirements`), what its columns share, and, last, a launch that takes it (head review of
 4d6c7a69c F4: the launch asked before the structural refusals), or the run's recipe that takes them alike."""
 
-BESIDES = {choice: Op(choice, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS),
-                               Kernel[BesideCase]('apart', (), generic=True)))
+BESIDES = {choice: Op(choice, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS, portable=True),
+                               Kernel[BesideCase]('apart', (), generic=True, portable=True)))
            for choice in (Choice.QKV, Choice.GATE_UP)}
 """The side-by-side product's selector of each choice a layer runs projections side by side for (an attention
 layer's query, key and value; a gated MLP's gate and up): the projections side by side where every

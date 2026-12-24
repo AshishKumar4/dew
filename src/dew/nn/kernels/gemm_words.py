@@ -61,7 +61,7 @@ def word_packed_op(stages: str, reference: str, row: str, *, behind: Mapping[str
                 'launch', lambda case: case.tile is not None,
                 f"no legal tile of {stages} holds this shape on the target", row),
         )),
-        selection.Kernel('xla', (), generic=True),
+        selection.Kernel('xla', (), generic=True, portable=True),
     ))
 
 

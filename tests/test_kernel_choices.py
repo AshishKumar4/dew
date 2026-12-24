@@ -152,3 +152,37 @@ def test_only_the_retained_selector_decisions_reach_the_diagnostics(caplog):
                 assert kept.kernel == "apart" and kept.forced == "fused"
         assert retained == [kept]
         assert len([r for r in caplog.records if r.name == generation.__name__]) == 1
+
+
+def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages(monkeypatch):
+    """Where Rime's PJRT plugin compiles the program, a selector runs Rime's composites or JAX's own
+    operations, and a launch in one of XLA's kernel languages is refused before any of its requirements is
+    asked, a generic one too; named, it raises. Within an assumed target XLA compiles for, all run."""
+    from dew.nn.kernels import selection
+
+    asked: list[str] = []
+
+    def kernel(name: str, **flags: bool) -> selection.Kernel:
+        def holds(_) -> bool:
+            asked.append(name)
+            return True
+        return selection.Kernel(name, (selection.Requirement("takes", holds, row=generation.INHERENT),), **flags)
+
+    choice = generation.Choice("grouped_matmul")
+    mosaic, triton = kernel("mosaic"), kernel("vector", generic=True)
+    rime, xla = kernel("rime", rime=True), kernel("xla", generic=True, portable=True)
+    monkeypatch.setattr(generation, "placed_platform", lambda: "rime_cuda")
+    taken = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "call")
+    assert (taken.kernel, taken.refusal and taken.refusal.code) == ("rime", None) and asked == ["rime"]
+    asked.clear()
+    portable = selection.decided(selection.Op(choice, (mosaic, triton, xla)), "call")
+    assert portable.kernel == "xla" and asked == ["xla"]
+    asked.clear()
+    try:
+        selection.decided(selection.Op(choice, (mosaic, xla)), "call", "mosaic")
+    except selection.KernelRefused as refused:
+        assert refused.first.code == "compiler" and asked == []
+    else:
+        raise AssertionError("a named launch in an XLA kernel language ran where Rime compiles the program")
+    with generation.assumed("sm100"):
+        assert selection.decided(selection.Op(choice, (mosaic, rime, xla)), "assumed call").kernel == "mosaic"

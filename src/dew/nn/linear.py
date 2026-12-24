@@ -1497,7 +1497,7 @@ DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
                                  "its token runs the step alone", row=INHERENT, kind='handoff'))),
     RIME_DECODE,
     Kernel('step', (*_LAUNCH, _widths(fused=False))),
-    Kernel('xla', (), generic=True)), _decode_preferred,
+    Kernel('xla', (), generic=True, portable=True)), _decode_preferred,
     named_from={(Choice.GATED_DELTA_RULE, 'xla'): 'xla'})
 """The decode selector of both recurrence callers (a gated delta net's layer, `decode_step`'s), by what each
 kernel takes (no table of GPUs): the step (`recurrence.step` alone, `decode_gated_delta_rule`) between a

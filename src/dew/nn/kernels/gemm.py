@@ -735,7 +735,7 @@ BATCHED: selection.Op[BatchedCase] = selection.Op(generation.Choice.GROUPED_MATM
         selection.Requirement(
             'rows', lambda case: case.rows, "its left operand contracts an axis other than its last: the "
             "template's rows would be a transposed copy", BATCHED_ROW))),
-    selection.Kernel('xla', (), generic=True)))
+    selection.Kernel('xla', (), generic=True, portable=True)))
 """A batched product's selector (`batched_product`): the template's grouped product, its batches the groups,
 wherever its operands are 16-bit and its left operand's rows its own; else XLA's dot as the caller wrote
 it."""
@@ -1085,7 +1085,7 @@ PACKED = selection.Kernel[PackedCase]('packed', (
 
 
 NVFP4: selection.Op[PackedCase] = selection.Op(generation.Choice.NVFP4, (
-    PACKED, selection.Kernel('xla', (), generic=True)), lambda case: 'xla',
+    PACKED, selection.Kernel('xla', (), generic=True, portable=True)), lambda case: 'xla',
     declared={cell: (PACKED, receipt) for cell, receipt in NVFP4_CELLS.items()})
 """An NVFP4 product's selector (`nvfp4_product`): the matrix decoded once a call and its product (`gemm`),
 but the template's mainloop decoding each stage of the packed matrix in place (`mosaic_gpu.gmm`'s `scales`)
@@ -1329,7 +1329,7 @@ STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK
     "product on warpgroup MMA or tcgen05's scaled windows, its matrix K-major, a step 128 deep, its column "
     "scales each a column's or a multiple of its tile's columns", 'ledger 4518'),))
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True)))
+    STEP_SCALED, selection.Kernel('xla', (), generic=True, portable=True)))
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
 several outputs): the template's walk (`STEP_SCALED`, `mosaic_gpu.gmm`'s `step_scales`) wherever it plans a
 tile, else the scaled blocks summed in XLA (`xla_products.step_scaled`). XLA's arm runs a product a 128-deep
@@ -1538,7 +1538,7 @@ def _block_scaled_op(choice: generation.Choice, product: str, *,
         f"the template plans no block-scaled tile here: {product} on a family whose products take block "
         "scales (tcgen05's), whole 128s of rows, columns and depth", 'ledger 4519', kind=planned_kind)
     template = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK, planned))
-    return selection.Op(choice, (template, selection.Kernel('xla', (), generic=True)), None)
+    return selection.Op(choice, (template, selection.Kernel('xla', (), generic=True, portable=True)), None)
 
 
 MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
