@@ -29,10 +29,6 @@ from .templates.gemm import gather_rows
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
-DECODE_ROWS = 16
-"""The rows of one tensor-core product's tile (an `mma` m16 fragment): a draw's rows at most these fill less
-than one tile of a GEMM's walk, which pads them, and XLA's product takes them (`_decode_dot`)."""
-
 
 def stage_choice(choice: generation.Choice) -> str | None:
     """An explicit portable product takes its producer and consumer with it."""
@@ -127,21 +123,14 @@ def _drawn(case: GroupedCase) -> bool:
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
 
 
-def under_a_tile(rows: int) -> bool:
-    """Whether a product's `rows` fill less than one tile of a GPU GEMM's walk (a decode step's few,
-    `DECODE_ROWS`), which would pad them and multiply rows no token holds; none where a caller names the
-    kernel of its grouped products."""
-    return (generation.backend() == "gpu" and rows < DECODE_ROWS
-            and selection.forced(generation.Choice.GROUPED_MATMUL) in (None, "xla"))
-
-
 def _decode_dot(case: GroupedCase) -> bool:
-    """A draw's dense rows that fit one tensor-core tile (`DECODE_ROWS`), of a 16-bit product with no stage
-    its launch must run: XLA's product (cuBLASLt) takes it, a GEMM's tile padding them and Rime's decode GEMV
-    reading its matrix once a row (row 19817)."""
+    """A draw's dense rows that fit one tensor-core tile (`targets.WARP_PRODUCT_ROWS`, an `mma` m16
+    fragment's), of a 16-bit product with no stage its launch must run: XLA's product (cuBLASLt) takes it, a
+    GEMM's tile padding them and Rime's decode GEMV reading its matrix once a row (row 19817)."""
+    rows = case.extents[0]
     return (bool(_cache.EXPERT_WIRE.value) and case.kind.dense and _drawn(case) and not case.kind.fp8
             and not case.kind.promoted and case.whole and not case.product.refusal
-            and case.product.compute in (jnp.float16, jnp.bfloat16) and case.extents[0] <= DECODE_ROWS
+            and case.product.compute in (jnp.float16, jnp.bfloat16) and rows <= targets.WARP_PRODUCT_ROWS
             and not case.required)
 
 
