@@ -549,10 +549,18 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             g = jnp.broadcast_to(g, value.shape[:3])
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
         if kernel in ('fla', 'rime'):
-            out, final = _ported_rule(kernel, query, key, own, g, beta, state, starts, firsts,
-                                      decayed=hooks.decay != 'none', max_segments=max_segments, scale=scale,
-                                      wide=wide_out, decay_bound=decay_bound, erase=(erase_left, correction),
-                                      forked=carried, delta=hooks.delta, state_read=_read_state(hooks))
+            ported = functools.partial(_ported_rule, kernel, decayed=hooks.decay != 'none',
+                                       max_segments=max_segments, scale=scale, wide=wide_out,
+                                       decay_bound=decay_bound, erase=(erase_left, correction),
+                                       delta=hooks.delta, state_read=_read_state(hooks))
+
+            def launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
+                del skip  # Added after, as the ports' launches take none.
+                return ported(q, k, v, decay, write, memory, starts, firsts, forked=table)
+
+            # A turned call's documents each in its own frame (`_turned_or_plain`), Rime's launches unturned.
+            out, final = _turned_or_plain(launch, query, key, own, g, beta, state, None, turn, starts=starts,
+                                          firsts=firsts, forked=carried, scale=scale, group=hooks.group)
             if own_weight is not None:
                 # Rime's launches read the state before the update; its own write's weight is added after,
                 # `((q own beta k) . 1) v`, each value head's queries and keys its key head's.
@@ -1098,15 +1106,15 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
-    Requirement('form', lambda case: (not case.turns
-                                      and (case.erase in ('tied', 'read', 'untied') if case.delta
-                                           else not case.transition)
+    Requirement('form', lambda case: ((case.erase in ('tied', 'read', 'untied') if case.delta
+                                       else not case.transition)
                                       and (not case.forked or case.slots is not None)),
                 "a form other than the delta rule's erase along its keys or along reads of its own (a read "
                 "erase's, an untied one's laid tokens), or the linear rule's write at its gate, beside a "
-                "decay along the keys, read after the update, before it or apart from a group's writes, of "
-                "documents each entering one slot of a table of memories (no entry write, added slot or "
-                "turn): Rime's chunked launches compute those", row=INHERENT, kind='handoff'),
+                "decay along the keys, read after the update, before it or apart from a group's writes, its "
+                "state turned or not, of documents each entering one slot of a table of memories (no entry "
+                "write, added slot or turn): Rime's chunked launches compute those", row=INHERENT,
+                kind='handoff'),
     Requirement('wide', lambda case: not case.wide,
                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
                 "the tokens' dtype", row=INHERENT, kind='handoff'),
@@ -1118,8 +1126,11 @@ rest at the call's operands (`_rime_delta_plan`)."""
 
 def _rime_delta_plan(case: PortCase, sm: str) -> bool:
     """Whether Rime's own planner takes every launch of the call's product at its shard's operands
-    (`composites.planned`, as XLA's pass plans them): the forward's, and the backward's where it trains."""
-    return _rime_delta_planned(case.dtype, case.key_width, case.heads, case.tokens, case.segments,
+    (`composites.planned`, as XLA's pass plans them): the forward's, and the backward's where it trains; a
+    turned call's queries and keys a value head's each (`_turned_or_plain`)."""
+    _, value_heads, width = case.heads
+    heads = (value_heads, value_heads, width) if case.turns else case.heads
+    return _rime_delta_planned(case.dtype, case.key_width, heads, case.tokens, case.segments,
                                case.per_key if case.decayed else None,
                                case.delta and case.erase in ('read', 'untied'), case.product == 'training',
                                case.slots, case.delta, sm, case.state_read)

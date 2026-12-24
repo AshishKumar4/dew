@@ -549,6 +549,33 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
 
+def test_a_turned_call_on_rimes_launches_reads_its_documents_frames():
+    """A turned call (`TURNED`, Mamba-3's state turning its key pairs) of packed documents named onto Rime's
+    chunked launches at an H100's facts: its output and final memory bit for bit those of the same launches,
+    unturned, over its queries, keys and entering memory in its documents' frames (`turned.bound`, each
+    value head's), Rime's launches taking a turned call through its frames (`_turned_or_plain`)."""
+    from generation_support import interprets
+
+    from dew.nn.kernels.templates.recurrence import turned
+
+    # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
+    (given,) = draw(TURNED, packed=True, seed=7420, value_width=16)
+    sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
+    given = dataclasses.replace(given, query=sixteen(given.query), key=sixteen(given.key),
+                                value=sixteen(given.value))
+    heads = given.value.shape[2]
+    query, key = (jnp.repeat(x, heads // x.shape[2], axis=2) for x in (given.query, given.key))
+    query, key, state, _, _ = turned.bound(query, key, given.value, given.state, None, given.turn,
+                                           given.starts, None)
+    framed = dataclasses.replace(given, query=query, key=key, state=state, turn=None)
+    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+        out, final = chunk_on('rime', TURNED, given, chunk_size=CHUNK)
+        unturned = dataclasses.replace(TURNED, turns=0)
+        plain_out, plain_final = chunk_on('rime', unturned, framed, chunk_size=CHUNK)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(plain_out))
+    np.testing.assert_array_equal(np.asarray(final), np.asarray(plain_final))
+
+
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
     """`operands` with `hooks`' transition's own: erase vectors of unit norm (`erase_key`, `erase_read`;
     RWKV7's, additive, `a` scaled so `a b^T` stays inside the decay, a key's `exp(g) / 2` at most), or a log
