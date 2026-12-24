@@ -1,12 +1,15 @@
 """A module applied at its own scope over variables and streams a caller supplies (`dew.nn.scoped`)."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
 
-from dew.nn.scoped import applied_in_scope
+from dew.nn import programs
+from dew.nn.scoped import applied_in_scope, staged_scan
 
 
 def test_a_module_applied_at_its_own_scope_draws_each_calls_masks_from_its_key_alone():
@@ -72,3 +75,35 @@ def test_a_module_applied_over_rows_counts_the_draws_of_the_streams_its_rows_dre
         assert not np.array_equal(after["dropout"], before["dropout"])
     else:
         np.testing.assert_array_equal(after["dropout"], before["dropout"])
+
+
+def test_a_staged_scans_loop_computes_once_what_no_iteration_changes():
+    """A stack's scan staged with its loop's unchanging work moved out (`staged_scan` by `programs.hoisted`)
+    computes what Flax's own scan does, and its loop holds neither a value each layer works out of what
+    entered the loop nor the sum each layer leaves alike in the carry; a table wider than a layer's share of
+    the carry stays with the layer that reads it, and what is worked out of the table alone does not."""
+    def layer(module, carry, index):
+        x, _, bank = carry
+        table = places[:, None] - slots
+        x = x + places * 3 + table.max(axis=1) + (table + x[:, None]).min(axis=1) + index
+        return (x, places.sum(), bank.at[index].set(x)), None
+
+    class Stack(nn.Module):
+        once: bool
+
+        @nn.compact
+        def __call__(self, x):
+            scan = nn.scan(layer, length=4)
+            return (staged_scan(scan, programs.hoisted) if self.once else scan)(
+                self, (x, jnp.int32(0), jnp.zeros((4, 8), jnp.int32)), jnp.arange(4))[0]
+
+    x, places, slots = (jax.random.randint(jax.random.key(seed), (size,), 0, 1000, jnp.int32)
+                        for seed, size in enumerate((8, 8, 64)))
+    jax.tree.map(np.testing.assert_array_equal, *(Stack(once).apply({}, x) for once in (True, False)))
+    held = {}
+    for once in (True, False):
+        traced = jax.make_jaxpr(functools.partial(Stack(once).apply, {}))(x)
+        (loop,) = (each for each in programs.equations(traced.jaxpr) if each.primitive is jax.lax.scan_p)
+        held[once] = {each.primitive.name for each in programs.scan_body(loop).eqns}
+    assert held[False] - held[True] >= {"mul", "reduce_sum", "reduce_max"}
+    assert {"sub", "reduce_min"} <= held[True]

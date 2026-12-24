@@ -55,10 +55,10 @@ from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
-from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
+from dew.nn.host_memory import Index, fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
-from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
+from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
 from dew.nn.kv_formats import KVDtype, ScalePair, dequantize, format_of, hadamard, quantize, rotated
 from dew.nn.paged_entries import (
     GroupedRows,
@@ -72,7 +72,7 @@ from dew.nn.paged_entries import (
 from dew.nn.precision import declares_fp32_products
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import manual_map, sequence_shards
+from dew.nn.sharding import automatic_axes, manual_map, sequence_shards
 
 if TYPE_CHECKING:
     from dew.nn.inputs import Admitted
@@ -96,6 +96,9 @@ CURSOR = "cache_index"
 POSITION = "next_position"
 """A wrapper's per-row next position, past the last its row holds (`dew.nn.inputs.next_position`),
 which for a text row is its cursor's count of tokens."""
+LAYERS_ALIKE = frozenset({TABLE, CURSOR})
+"""The leaves every layer of a run holds alike, whatever it holds of its own: a call gives each its same
+tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
 ROW_CURSORS = frozenset({CURSOR, POSITION})
 """The per-row cursors a paged server seats a row at, from the row's own place in its pages."""
 PLACES = "cached_places"
@@ -728,26 +731,34 @@ class Banked(struct.PyTreeNode):
         return jax.lax.dynamic_index_in_dim(self.bank, self.layer, 0, keepdims=False)
 
 
-def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None) -> dict:
+def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
+                   entering: Mapping, hosted: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
-    storage leaf (`POOLED`) the run's bank with the layer (`Banked`), which the layer's `KVStore` reads
-    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice. With `rows` (a
-    call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows `rows` names
-    of its own: a bank's layer slice gathered and written back where it lies, a layer's slice gathered, a
-    paged store's leaves as they are (regrouped by their pages before the call, `deferred_runs`)."""
+    storage leaf (`POOLED`), and a page table, written as a prompt is admitted alone, the run's bank with the
+    layer (`Banked`), read and written in place, one in host memory at the layer as `hosted` counts it where a
+    loop counts its layers twice (`decoder_stack._scanned_run`); every other leaf (a cursor) that layer's.
+    With `rows` (a call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows
+    `rows` names of its own: a bank's layer slice gathered and written back where it lies, a layer's slice
+    gathered, a paged store's leaves as they are (regrouped by page before the call, `deferred_runs`).
+    `entering`, the run's cache as the call entered it, hands every layer its first layer's cursor and page
+    table (`LAYERS_ALIKE`), from which a loop works out the tokens' places once (`programs.hoisted`)."""
     paged = _paged_stores(cache)
 
-    def at(path, leaf):
-        pooled = leaf_name(path) in POOLED
-        held = None if pooled else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+    def at(path, leaf, entered):
+        name = leaf_name(path)
+        bank, place = (entered, 0) if name in LAYERS_ALIKE else (leaf, layer)
+        if name == TABLE:
+            return Banked(bank, place)
+        held = None if name in POOLED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
         if rows is not None and path[:-1] not in paged:
             if held is not None:
                 return jnp.take(held, rows, axis=0)
             mine = jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
             leaf = jax.lax.dynamic_update_index_in_dim(leaf, jnp.take(mine, rows, axis=0), layer, 0)
-        return Banked(leaf, layer) if held is None else held
+        return held if held is not None else Banked(leaf, hosted if hosted is not None and on_host(leaf)
+                                                    else layer)
 
-    return jax.tree_util.tree_map_with_path(at, cache)
+    return jax.tree_util.tree_map_with_path(at, cache, entering)
 
 
 @dataclasses.dataclass
@@ -832,11 +843,17 @@ def pooled_in(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
     return lambda path: leaf_name(path) in POOLED and path[:-1] in paged
 
 
-def cache_from_layer(cache: Mapping, written: Mapping, layer: jax.Array | int) -> dict:
+def cache_from_layer(cache: Mapping, written: Mapping, layer: Index) -> dict:
     """The run's cache after its layer `layer`, handed it as `cache_at_layer` hands it, left `written`: each
-    bank as the layer wrote it in place, and every other leaf's slice written back at the layer."""
-    return jax.tree.map(lambda leaf, value: value.bank if isinstance(value, Banked)
-                        else jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0), cache, written)
+    bank as written in place, what the layer left of the cursor and table it was handed alike with the others
+    (`LAYERS_ALIKE`) as every layer's, and every other leaf's slice written back at the layer."""
+    def left(path, leaf, value):
+        if isinstance(value, Banked):
+            return value.bank
+        if leaf_name(path) in LAYERS_ALIKE:
+            return jnp.broadcast_to(value, leaf.shape)
+        return jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0)
+    return jax.tree_util.tree_map_with_path(left, cache, written)
 
 
 def on_device(fn: Callable[..., jax.Array], leaf: jax.Array, *others: jax.Array, banked: bool = False
@@ -1381,26 +1398,34 @@ class KVStore:
             scale = None if scale is None else jnp.swapaxes(scale if rows is None else rows.of(scale), 1, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
-    def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
+    def attends_rows(self, query: jax.Array, softcap: float | None, *, query_sinks: bool = False,
+                     biased: bool = False) -> bool:
         """Whether Rime's decode reads this cache for `query` as one work list (`attend_rows`): its rows'
         keys as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it dequantizes),
-        on a GPU whose plan admits the step."""
+        each query head's sinks a head's (`query_sinks`: `[H]`, not each query's own) and no relative bias
+        scoring its logits (`biased`), on a GPU whose plan admits the step; no mesh axis left to XLA to split
+        the rows around its one launch (`sharding.per_shard`), and no other kernel named for the steps that
+        read it (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
+        if automatic_axes() or forced(
+                Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'rime'):
+            return False
         pool = self._get(self.payloads[0][0])
         case = PagedCase(heads=query.shape[2], kv_heads=self.kv_heads, head_dim=query.shape[3],
                          value_dim=self._value_width(), dtype=query.dtype,
                          pool=pool.dtype, page_size=self.layout.page_size, quantized=self.layout.quantized,
                          groups=self.layout.groups, head_shards=1, softcap=softcap, arithmetic=False,
-                         named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read)
+                         named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read,
+                         query_sinks=query_sinks, biased=biased)
         return RIME_ROWS.refused(case) is None
 
-    def attend_rows(self, query: jax.Array, spans, sources: jax.Array, softcap: float | None,
+    def attend_rows(self, query: jax.Array, spans, sources: jax.Array | None, softcap: float | None,
                     sinks: jax.Array | None = None) -> jax.Array:
         """`query` `[B, T, H, D]` through Rime's decode over this cache's rows (`attends_rows`): batch row
-        `b` over row `sources[b]`'s keys under `spans` (`attention.KeySpans`), read where they lie, a dense
-        cache's rows by `sources`, a paged pool's by those rows' tables, a quantized cache's codes dequantized
-        in the walk by their scales (`scale_shape`: a cache keeping its keys as its values reads the keys'
-        twice), each query head from its sink's value-free logit where the layer has `sinks` `[H]`. One call
-        over a serving step's work list (ledger 3623)."""
+        `b` over row `sources[b]`'s keys, its own where None, under `spans` (`attention.KeySpans`), read where
+        they lie, a dense cache's rows by `sources`, a paged pool's by those rows' tables, a quantized cache's
+        codes dequantized in the walk by their scales (`scale_shape`: a cache keeping its keys as its values
+        reads the keys' twice), each query head from its sink's value-free logit where the layer has `sinks`
+        `[H]`. One call over a serving step's work list (ledger 3623)."""
         from dew.nn import attention_rime
 
         pools = [self._get(name) for name, _ in self.payloads]
@@ -1411,8 +1436,9 @@ class KVStore:
             keys, values = (pools[0], pools[-1]) if scales is not None else self.read()
             cache = composites.DecodeCache(keys, values, sources=sources, scales=scales)
         else:
-            cache = composites.DecodeCache(pools[0], pools[-1], table=self._absolute(self._table())[sources],
-                                           scales=scales)
+            table = self._absolute(self._table())
+            cache = composites.DecodeCache(pools[0], pools[-1], scales=scales,
+                                           table=table if sources is None else table[sources])
         return attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
@@ -1597,7 +1623,8 @@ class PagedCase:
     (`arithmetic`); the `AttentionImpl` it `named`; its `rows`, each one's `queries` and the `keys` each
     reads (its table's slots of pages, or a compact cache's capacity), which a kernel that plans the step
     plans it over (`_rime_planned`); whether it reads each row from its window's first key (`windowed`);
-    whether the layer has attention sinks (`sinks`); and whether a quantized model's rule owns the step's
+    whether the layer has attention sinks (`sinks`), each query its own (`query_sinks`, `[B, T, H]`); whether
+    a relative bias scores its logits (`biased`); and whether a quantized model's rule owns the step's
     products and quantizes them (`owned`, read where the case is built, `_rule_owned`), which every paged
     kernel forms inside its launch, past the rule: the gathered rows through the layer's attention, which
     routes by the rule (`dew.nn.attention`'s `AttentionCase.quantized`), take it there."""
@@ -1620,6 +1647,8 @@ class PagedCase:
     keys: int
     windowed: bool = False
     sinks: bool = False
+    query_sinks: bool = False
+    biased: bool = False
     owned: bool = dataclasses.field(init=False, default_factory=_rule_owned)
 
 
@@ -1699,7 +1728,14 @@ query-head split within the pool's key heads, and arithmetic other than the refe
 admission beside them (`_rime_planned`)."""
 
 RIME_ROWS = rows_dispatch.rime_kernel(
-    RIME_READS, _rime_planned,
+    (*RIME_READS,
+     Requirement('query_sinks', lambda case: not case.query_sinks,
+                 "Rime's decode folds a head's sinks, not each query's own", row="roadmap: Rime's decode over "
+                 "a query's own sinks"),
+     Requirement('biased', lambda case: not case.biased,
+                 "Rime's decode adds no relative bias to its logits", row="roadmap: Rime's decode over a "
+                 "relative bias's band")),
+    _rime_planned,
     lambda case: f"Rime's plan admits no decode of {case.rows} rows over {case.keys} keys on this GPU")
 """Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""
 

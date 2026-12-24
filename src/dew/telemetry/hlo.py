@@ -42,6 +42,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 
+from dew._devices import RIME_PLATFORMS
+
 if TYPE_CHECKING:
     from google.protobuf.descriptor_pool import DescriptorPool
     from google.protobuf.message import Message
@@ -437,9 +439,20 @@ def scheduled(module: NativeModule | Module | bytes) -> dict[str, tuple[str, ...
 
 def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule]:
     """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable (a
-    compile-only one's): every reader's, of a program of any size (`walk`)."""
+    compile-only one's) or Rime compiled it (`rime_compiled`): every reader's, of a program of any size
+    (`walk`)."""
     executable = compiled.runtime_executable()
-    return [] if executable is None else executable.hlo_modules()
+    return [] if executable is None or rime_compiled(compiled) else executable.hlo_modules()
+
+
+def rime_compiled(compiled: jax.stages.Compiled) -> bool:
+    """Whether Rime's PJRT plugin compiled `compiled` (`RIME_PLATFORMS`): to a plan of its own, of which no
+    HLO module is. A program compiled for devices this process has not (`communicators.loaded_program`) XLA
+    compiled."""
+    from dew.communicators import loaded_program
+
+    loaded = loaded_program(compiled)
+    return loaded is not None and any(device.platform in RIME_PLATFORMS for device in loaded.devices)
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:

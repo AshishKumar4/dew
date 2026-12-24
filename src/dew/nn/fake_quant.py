@@ -17,6 +17,7 @@ import ml_dtypes
 import numpy as np
 from flax import linen as nn
 
+from dew._devices import on_cuda
 from dew.algebra import tangents
 from dew.nn.derivatives import contracted, straight_through
 from dew.nn.float_bits import bitwise, exact_power2, largest_magnitude, raw_fields
@@ -172,7 +173,7 @@ def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
 
         if clipped.dtype != jnp.float32:
             return rounded(clipped)
-        return jax.lax.platform_dependent(clipped, cuda=converted, default=rounded)
+        return jax.lax.platform_dependent(clipped, **on_cuda(converted), default=rounded)
 
     return bitwise(quantize, sums_taken(values))
 

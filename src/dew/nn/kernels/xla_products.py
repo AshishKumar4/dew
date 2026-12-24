@@ -70,6 +70,7 @@ def _on_platform(kernel, fallback, interpret_on_cpu: bool):
     target = generation.gpu_target()
     tpu = targets.tpu(target)
     if not interpreted(interpret_on_cpu):
+        # Rime's PJRT plugin runs none of XLA's kernel languages: its program takes `fallback`.
         return {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}, fallback
     if not tpu and targets.capability(target.generation) is None:
         raise ValueError("interpret_on_cpu interprets the kernel as the GPU or TPU this CPU process "

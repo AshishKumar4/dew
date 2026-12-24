@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import NotRequired, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -145,7 +145,7 @@ def rime_ready() -> bool:
 
 def target_sm() -> str | None:
     """Native CUDA SM tag (`sm_80`, `sm_90a`, `sm_100a`, ...) for the active lowering target, or None."""
-    cap = generation.lowering_capability()
+    cap = generation.rime_capability()
     if cap is None or cap < (8, 0):
         return None
     major, minor = cap
@@ -243,14 +243,26 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
 
 
 @functools.lru_cache(maxsize=512)
-def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, io_dtype: str) -> bool:
-    """Whether Rime's native recurrence planner admits `depthwise_conv1d` forward and backward."""
-    return (
-        accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
-                 kind="conv1d_fwd", dtype=io_dtype, conv_width=taps)
-        and accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
-                     kind="conv1d_bwd", dtype=io_dtype, conv_width=taps)
-    )
+def diagonal_planned(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
+                     gate_group: int, has_starts: bool) -> bool:
+    """Whether Rime's native channel walk admits the diagonal recurrence's forward and backward
+    (`rime.diagonal_scan` and `_bwd`) on `sm`, a log decay serving `gate_group` channels."""
+    return all(
+        accepts(_rime.codegen_emit_diagonal_scan_ptx, sm, batch, seq_len, channels, io_dtype=io_dtype,
+                 gate_dtype=gate_dtype, gate_group=gate_group, has_starts=has_starts, backward=backward)
+        for backward in (False, True))
+
+
+@functools.lru_cache(maxsize=512)
+def diagonal_span(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
+                  gate_group: int, has_starts: bool) -> int:
+    """The tokens of a span of Rime's channel walk on `sm` (its layout's), at which the forward returns each
+    span's entering state: the composites' `span_tokens`, which Rime refuses where its layout derives
+    another."""
+    walk = _rime.codegen_emit_diagonal_scan_ptx(sm, batch, seq_len, channels, io_dtype=io_dtype,
+                                                gate_dtype=gate_dtype, gate_group=gate_group,
+                                                has_starts=has_starts)
+    return int(walk["layout"]["tokens"])
 
 
 @functools.lru_cache(maxsize=512)
@@ -282,14 +294,32 @@ class StagedStepAttrs(TypedDict, closed=True):
     norm_round_in: bool
     stochastic_bf16_state: bool
     accurate: bool
+    readout: str
+    has_own: bool
+    has_write_gate: bool
     last_only: bool
+    has_output: bool
+    gate_activation: str
+    norm_rounded: bool
+    gates: str
+    write_step: bool
+    gate_bound: NotRequired[float]
+    gate_limit_lo: NotRequired[float]
+    gate_limit_hi: NotRequired[float]
 
 
 @dataclasses.dataclass(frozen=True)
 class StagedStep:
     """`rime.recurrence_step_staged`'s form (`dew.nn.kernels.recurrence._rime_staged_form`): its operands'
     dtype tags (`*_dtype`, a conv's and a gated norm's where it has them) and its attributes, which its
-    composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike."""
+    composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike.
+    `gates` is where its decay and write gate come from: 'given', formed before the launch; 'law', formed in
+    it from their pre-activations (in `gate_dtype`) by the gate law (`recurrence.gate_law`: its `gate_bound`,
+    the step's `gate_limit_lo` and `gate_limit_hi`, each where that end is closed, and `write_step`, the step
+    its write gate); 'rated', a head's rate times the write gate. Its readout, own write's weight, write gate
+    without the delta rule and gated norm's activation and rounding are the hooks'; `last_only` writes the
+    state and history once, after the last token (a verify's and a commit's), and without `has_output` it
+    writes no output (a fold's)."""
 
     io_dtype: str
     state_dtype: str
@@ -314,20 +344,41 @@ class StagedStep:
     gate_first: bool = False
     norm_eps: float = 1e-6
     norm_round_in: bool = False
+    readout: str = "after"
+    has_own: bool = False
+    has_write_gate: bool = False
     last_only: bool = False
     """Whether it keeps the state and the history after the call's last token alone, not after each: the form
     whose state its launch may write over the one it reads (`inplace`)."""
+    has_output: bool = True
+    gate_activation: str = "silu"
+    norm_rounded: bool = False
+    gates: str = "given"
+    gate_bound: float | None = None
+    gate_limit_lo: float | None = None
+    gate_limit_hi: float | None = None
+    write_step: bool = False
+    gate_dtype: str | None = None
 
     def attrs(self) -> StagedStepAttrs:
-        """Its composite's attributes: each but its operands' dtype tags."""
-        return {"decay": self.decay, "delta_rule": self.delta_rule, "conv_width": self.conv_width,
-                "conv_order": self.conv_order, "key_heads": self.key_heads, "has_bias": self.has_bias,
-                "has_silu": self.has_silu, "has_skip": self.has_skip, "has_active": self.has_active,
-                "qk_l2norm": self.qk_l2norm, "q_scale": self.q_scale,
-                "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
-                "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
-                "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate,
-                "last_only": self.last_only}
+        """Its composite's attributes: each but its operands' dtype tags, a gate law's bound and limits
+        where it has them."""
+        attrs: StagedStepAttrs = {
+            "decay": self.decay, "delta_rule": self.delta_rule, "conv_width": self.conv_width,
+            "conv_order": self.conv_order, "key_heads": self.key_heads, "has_bias": self.has_bias,
+            "has_silu": self.has_silu, "has_skip": self.has_skip, "has_active": self.has_active,
+            "qk_l2norm": self.qk_l2norm, "q_scale": self.q_scale,
+            "has_gated_rmsnorm": self.has_gated_rmsnorm, "gate_first": self.gate_first,
+            "norm_eps": self.norm_eps, "norm_round_in": self.norm_round_in,
+            "stochastic_bf16_state": self.stochastic_bf16_state, "accurate": self.accurate,
+            "readout": self.readout, "has_own": self.has_own, "has_write_gate": self.has_write_gate,
+            "last_only": self.last_only, "has_output": self.has_output,
+            "gate_activation": self.gate_activation, "norm_rounded": self.norm_rounded,
+            "gates": self.gates, "write_step": self.write_step}
+        for name in ("gate_bound", "gate_limit_lo", "gate_limit_hi"):
+            if (value := getattr(self, name)) is not None:
+                attrs[name] = value
+        return attrs
 
 
 @functools.lru_cache(maxsize=512)
@@ -339,7 +390,8 @@ def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int,
         _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
         io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
-        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, **step.attrs())
+        cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, gate_dtype=step.gate_dtype,
+        **step.attrs())
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct

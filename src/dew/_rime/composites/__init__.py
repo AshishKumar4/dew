@@ -44,11 +44,9 @@ from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
     recurrence,
-    recurrence_bwd,
     recurrence_chunk_bwd_dq_dh,
     recurrence_chunk_bwd_wy_key,
     recurrence_step,
-    recurrence_step_pool,
     recurrence_step_staged,
 )
 from .rows import (
@@ -67,6 +65,7 @@ from .rows import (
     swiglu,
     top_k_mask,
 )
+from .walks import diagonal_scan, diagonal_scan_bwd
 
 __all__ = [
     "COMPOSITE_VERSION",
@@ -93,6 +92,8 @@ __all__ = [
     "chunked_prefix_scan",
     "depthwise_conv1d_bwd",
     "depthwise_conv1d_fwd",
+    "diagonal_scan",
+    "diagonal_scan_bwd",
     "gather_row",
     "gemm",
     "grouped_gmm",
@@ -105,11 +106,9 @@ __all__ = [
     "mixed_sources",
     "planned",
     "recurrence",
-    "recurrence_bwd",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
     "recurrence_step",
-    "recurrence_step_pool",
     "recurrence_step_staged",
     "reduction",
     "rime_composites_supported",

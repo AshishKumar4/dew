@@ -23,15 +23,22 @@ def band_width(extent: int) -> int:
     return whole(BAND_GROUP + extent + BAND_ALIGN - 2, BAND_ALIGN)
 
 
-def band_origins(offset: jax.Array, queries: int, extent: int) -> jax.Array:
-    """The key each query's band column 0 holds, `[B or 1, Q]` int32: of query `q` in group `g` (`q //
-    BAND_GROUP`), the last whole `BAND_ALIGN` at or before `offset + g BAND_GROUP - (extent - 1)`, where
-    `offset` (`[]` or `[B]`) is a query's place less its index, the key it is at (0 for a prefill from the
-    first key, a chunk's first place for a chunked one). Column `c` of query `q`'s band is key `origin + c`;
-    every key from `extent - 1` before the query's place through its place is within its `band_width`."""
-    groups = (jnp.arange(queries, dtype=jnp.int32) // BAND_GROUP) * BAND_GROUP
-    start = jnp.reshape(jnp.asarray(offset, jnp.int32), (-1, 1)) + groups[None, :] - (extent - 1)
-    return jnp.floor_divide(start, BAND_ALIGN) * BAND_ALIGN
+def band_origins(slots: jax.Array, extent: int) -> jax.Array:
+    """The key each query's band column 0 holds, `[B or 1, Q]` int32, of queries at `slots` of their keys
+    (`[B or 1, Q]` int32), a row's in order, each a slot past the one before it, and -1 at a padding query,
+    which reads no key: of each group of `BAND_GROUP`, the last whole `BAND_ALIGN` at or before the first key
+    its first real query's `extent` reaches. Column `c` of a query's band is key `origin + c`. A group's real
+    queries span no more slots than it holds queries, so every key from `extent - 1` before a query's slot
+    through its slot is within its `band_width`."""
+    rows, queries = slots.shape
+    groups = -(-queries // BAND_GROUP)
+    last = jnp.iinfo(jnp.int32).max
+    held = jnp.pad(jnp.where(slots >= 0, slots, last), ((0, 0), (0, groups * BAND_GROUP - queries)),
+                   constant_values=last)
+    firsts = jnp.min(held.reshape(rows, groups, BAND_GROUP), axis=-1)
+    reached = jnp.where(firsts == last, 0, firsts) - (extent - 1)
+    origins = jnp.floor_divide(reached, BAND_ALIGN) * BAND_ALIGN
+    return jnp.repeat(origins, BAND_GROUP, axis=1)[:, :queries]
 
 
 def band_read(rows: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Array:
@@ -46,12 +53,11 @@ def band_read(rows: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Array
     return jnp.where(inside, read, jnp.zeros((), read.dtype))
 
 
-def band_dense(values: jax.Array, offset: jax.Array, extent: int, keys: int) -> jax.Array:
-    """A band's `values` `[B or 1, H or 1, Q, band_width(extent)]` (`band_origins`) written out over `keys`,
-    `[B or 1, H or 1, Q, K]`: each key in a query's band its column's value, every other key's zero
-    (`band_read`)."""
+def band_dense(values: jax.Array, origins: jax.Array, keys: int) -> jax.Array:
+    """A band's `values` `[B or 1, H or 1, Q, band_width(extent)]` from its `origins` (`band_origins`) written
+    out over `keys`, `[B or 1, H or 1, Q, K]`: each key in a query's band its column's value, every other
+    key's zero (`band_read`)."""
     rows, heads, queries, width = values.shape
-    origins = band_origins(offset, queries, extent)
     # The rows the values and the origins broadcast to: a row of either broadcasts, none of either is none.
     batch = jnp.broadcast_shapes((rows,), (origins.shape[0],))[0]
     return band_read(jnp.broadcast_to(values, (batch, heads, queries, width)),
