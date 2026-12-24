@@ -461,8 +461,9 @@ def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Vari
 
 
 def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
-    """`variables`, a tree its caller owns and gives up, with each run `model`'s scan on one stage reads
-    stacked by stage as that scan reads it in place (`layer_names.scanned_store`), through the host
+    """`variables`, a tree its caller owns and gives up, with each run `model`'s decode scans on one stage
+    (`decoder_stages.decoding`: every run of like layers, unless the run names separate calls) stacked by
+    stage as that scan reads it in place (`layer_names.scanned_store`), through the host
     (`_handed_rows`): each run's rows freed as its bank is placed, so the devices hold one copy of the
     weights throughout and no call stacks a run again (row 14219: a decode over a store held a layer at a
     time stacked every run into its bank each step). A bank's rows read as they are read (`StoredRow`),
@@ -471,6 +472,7 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
     task keeps) is never given up: a run holding one stacks where it lies (`layer_names.stacked_rows`). A
     tree split for training (`dew.batch.freeze`) stays on its layers, its frozen members and their flags
     held by a layer's paths; a task reads its tree whole (`thaw`) and stacks that."""
+    from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
 
     if training_split(variables):
@@ -481,7 +483,8 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
         borrows = any(id(row) in kept for row in rows)
         return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
 
-    return materialized(scanned_store(model, variables, stack=stack))
+    with decoding():
+        return materialized(scanned_store(model, variables, stack=stack))
 
 
 def training_split(variables: Variables) -> bool:

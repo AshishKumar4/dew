@@ -356,7 +356,8 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    # The block's like layers one scan a pass where the run names no layer scan (`_part`).
+    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
+    # holds them (`_part`).
     with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
@@ -545,7 +546,7 @@ def _scan_reads(module) -> bool:
     (`decoder_stack._run_store`)."""
     from .decoder_stages import scanned
 
-    return (scanned() and not module.is_initializing()
+    return (scanned(module) and not module.is_initializing()
             and not module.drops_masks and not adapter_dropout()
             and not weights_on_host(module.variables)
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
@@ -909,8 +910,8 @@ def _part(model, x, *, decode: bool, **stack):
     block, its coda after the last pass or a pass's exit, a piece of a walk run piece by piece), its like
     layers one scan and a period of unlike layers repeated (a hybrid's) one scan of its period where the run
     names no layer scan (`decoder_stages.LOOPED`): unrolled, a looped decoder's step traced, lowered and
-    compiled every layer of every part, and of every pass again (rows 16223, 16551). Decode keeps its layers
-    apart."""
+    compiled every layer of every part, and of every pass again (rows 16223, 16551). A decode's layers run as
+    its store holds them (`decoder_stages.scanned`)."""
     from .decoder_stages import LOOPED
 
     with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):

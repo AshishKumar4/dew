@@ -718,11 +718,13 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         # their slices of its bank and step them in place (`donated_state`), the loop carrying the bank
         # whole, no copy of it (row 14271); an unrolled stack's layers write their next states apart, into
         # the buffers the loop carries, which their gather made states of their own, where stepped in place
-        # on the gathered rows the loop copied each back.
-        from dew.nn.backbones.decoder_stages import scanned
+        # on the gathered rows the loop copied each back. A run's bank holds its layers before its rows
+        # (`kv_cache.row_axis`), whichever way the stack came to scan.
         from dew.nn.kernels.templates.recurrence.step import donated_state
+        from dew.nn.kv_cache import row_axis
 
-        with donated_state() if scanned() else contextlib.nullcontext():
+        banked = any(row_axis(path) for path, _ in jax.tree_util.tree_leaves_with_path(carry.state.cache))
+        with donated_state() if banked else contextlib.nullcontext():
             state = regrouped_advance(ops, carry.state, rows, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)

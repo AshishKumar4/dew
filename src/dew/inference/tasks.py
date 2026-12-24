@@ -1733,15 +1733,16 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     replicated on the mesh the tree's arrays sit on, or committed to this process's default device as it
     is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
     moving them. A task's generations and a server's steps read their weights so, where a host leaf would
-    be copied to the device again at each call. A store held a layer at a time has each run of layers its
-    stack scans stacked where its rows lie, as its scan reads it, stacked by stage
-    (`layer_names.scanned_store`), its projections packed in those banks alone (`projections.packed_owned`):
-    each step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
-    call (row 14219). A host store's runs stack on the host, and the devices hold the one copy placed. A
-    borrowed store already on the devices (a jitted init's) keeps every array its caller holds: its runs'
-    banks are the returned store's own, beside the rows they stack, a copy that each scanned step otherwise
-    made and dropped again (row 14305), no more memory than one such step held, now held as long as the
-    returned store (a task's `placed`); the projections of its layers held apart pack so too
+    be copied to the device again at each call. A host store held a layer at a time has each run of like
+    layers stacked on the host, as its decode's scan reads it, stacked by stage (`layer_names.scanned_store`,
+    `decoder_stages.decoding`), its projections packed in those banks alone (`projections.packed_owned`), and
+    the devices hold the one copy placed: each step reads its runs where they lie, where a scanned run's
+    layers were stacked into its bank at each call (row 14219). A borrowed store already on the devices (a
+    jitted init's) keeps every array its caller holds, and its layers run apart, each read where it lies:
+    banks of its own would hold the weights twice. Where the run names the scan (`layer_scan`), those banks
+    are the returned store's own, beside the rows they stack, a copy that each scanned step otherwise made
+    and dropped again (row 14305), no more memory than one such step held, now held as long as the returned
+    store (a task's `placed`); the projections of its layers held apart pack so too
     (`projections.packed_beside`), as each call packed them; its other leaves are read where they lie. A
     server reloaded with a caller's layers stacks banks of its own (`Server.reload`), beside a task's that a
     caller keeps. A store
@@ -1759,7 +1760,12 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     stored = decoding_storage(model, variables)
     if fetched_with_layers(stored.get('params', {})):
         return held(stored)
-    scanned = scanned_store(model, stored)
+    from dew.nn.backbones import decoder_stages
+
+    on_host = all(isinstance(leaf, np.ndarray | np.generic) for leaf in jax.tree.leaves(
+        stored.get('params', {})))
+    with decoder_stages.decoding() if on_host else contextlib.nullcontext():
+        scanned = scanned_store(model, stored)
     if scanned is not stored:
         scanned = packed_owned(model, scanned, banks=True)
     return held(packed_beside(model, scanned))

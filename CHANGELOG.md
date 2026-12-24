@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Generation and serving hold each run of like layers in a step's program once, where every step held every
+  layer apart, so the program a server compiles grows with the pattern that repeats and not with the depth.
+  This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep
+  running a layer at a time, since stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")`
+  compiles every layer apart as before; training is unchanged.
 - A served request names the conversation or agent it goes on (`Server.submit(session_id=...)`): the prefix
   pages its requests read and wrote stay, on the device and in the host tier, after every other's, until
   `Server.close_session`, or `PagedKV(session_ttl=...)` seconds with no request. `Server.sleep_session` moves

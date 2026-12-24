@@ -177,10 +177,10 @@ class CausalTransformer(LinearProducts):
 
     Each run of like layers (layers whose resolved specs give the same
     parameter shapes and computation), and a step's periodic repeats, run as
-    one scanned body (`decoder_stages.scanned`), so compile time grows with
-    the period, not the depth. The variables tree stays the unscanned one
-    (`StackView`). `init` always draws a run of like layers under
-    the scan, once per run. When the mesh has a stage axis larger than one, the
+    one scanned body where the stack scans (`decoder_stages.scanned`), so
+    compile time grows with the period, not the depth. The variables tree
+    stays the unscanned one (`StackView`). `init` always draws a run of like
+    layers under the scan, once per run. When the mesh has a stage axis larger than one, the
     stack runs as a pipeline.
     """
     vocab_size: int
@@ -883,7 +883,7 @@ class CausalTransformer(LinearProducts):
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
         self.groups = (StackView.planned(self.scan_keys, self.loop_spans(), limit=self.bank_layers).groups
-                       if decoder_stages.scanned() else StackView.plain(0, self.num_layers).groups)
+                       if decoder_stages.scanned(self) else StackView.plain(0, self.num_layers).groups)
         self.mtp = decoder_predictions.depths(self, types, kinds, mixer_spec, gated_mlp, routed, wiring)
         if self.dspark is not None:
             assert routed is not None

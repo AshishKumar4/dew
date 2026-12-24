@@ -1,15 +1,19 @@
-"""A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of
-layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
-placed, and one a task owns on the devices (a load's) at its load, through the host, and the cache its
-holders open so, which each step reads and writes where they lie (row 14219), drawing what the stack run
-unrolled draws over the same store; a store a task borrows on the devices a layer at a time has its runs
-stacked once beside the caller's arrays (row 14305), as a host-memory layout's and a training split's are
-not; the weights a released server's reload borrows are read where they lie where laid out as it holds
+"""A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of like
+layers stacked there as its one-stage scan reads it, stacked by stage, before it is placed, and one a task
+owns on the devices (a load's) at its load, through the host, and the cache its holders open so, which each
+step reads and writes where they lie (row 14219), one body a run in the step's program, drawing what the
+stack run unrolled draws over the same store; a store a task borrows on the devices a layer at a time is
+read where the caller's arrays lie, its layers unrolled, as a host-memory layout's and a training split's
+are; the weights a released server's reload borrows are read where they lie where laid out as it holds
 them."""
+
+import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from model_support import decoder
 from serving_support import (
     BUDGETS,
     DELTA_NET,
@@ -22,21 +26,28 @@ from serving_support import (
 )
 
 from dew.inference import TextGeneration
+from dew.inference.tasks import resident
+from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
-
-pytestmark = pytest.mark.usefixtures("scanned_stacks")
-"""A task's resident store holds its runs as the scan reads them, which a stack under
-`layer_scan="scanned"` does (`scanned_stacks`), every layer unrolled the default (row 4074)."""
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.kernels import generation
 
 
-def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
-    """`LM_HYBRID`'s pattern at toy size, two periods of three gated delta nets to an attention layer, which
-    a scanned stack runs as one periodic run (`decoder_stages.one_stage_runs`)."""
+def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16, periods: int = 2) -> CausalTransformer:
+    """`LM_HYBRID`'s pattern at toy size, `periods` of three gated delta nets to an attention layer, which a
+    scanned stack runs as one periodic run (`decoder_stages.one_stage_runs`)."""
     return CausalTransformer(
-        vocab_size=vocab_size, emb_features=width, num_layers=8, num_heads=2, num_kv_heads=2, head_dim=8,
-        mlp_features=2 * width, max_seq_len=64, dtype="float32",
-        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        vocab_size=vocab_size, emb_features=width, num_layers=4 * periods, num_heads=2, num_kv_heads=2,
+        head_dim=8, mlp_features=2 * width, max_seq_len=64, dtype="float32",
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * periods,
         kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+
+
+def looped_model(periods: int) -> CausalTransformer:
+    """As many like layers, all but the first and last run twice a token (`Loop`)."""
+    layers = 4 * periods
+    return decoder().clone(vocab_size=VOCAB, num_layers=layers, max_seq_len=64,
+                           loop=Loop(2, layers=(1, layers - 1)))
 
 
 def host_task(stack=hybrid_model) -> TextGeneration:
@@ -44,6 +55,36 @@ def host_task(stack=hybrid_model) -> TextGeneration:
     store stacks there before it places them."""
     bound = hybrid_task(stack)
     return bound.bind(jax.device_get(bound.variables))
+
+
+def step_products(model: CausalTransformer, held) -> int:
+    """The matrix products in the program of one decode step of `model` over `held`, a scanned body's once."""
+    cache = model.apply(held, 2, method="init_cache", mutable=["cache"])[1]["cache"]
+    traced = jax.make_jaxpr(lambda held, cache: model.apply(
+        {**held, "cache": cache}, jnp.ones((2, 1), jnp.int32), decode=True, mutable=["cache"]))(held, cache)
+    return sum(each.primitive.name == "dot_general" for each in programs.equations(traced.jaxpr))
+
+
+@pytest.mark.parametrize("stack", [periodic_hybrid_model, looped_model], ids=["periodic", "looped"])
+def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
+    """A decode over a store held on the host, its run naming no layer scan, holds each run of like layers
+    once: a stack twice as deep steps through as many products, and draws the tokens its layers draw
+    unrolled. A store borrowed on the devices steps through its layers one by one over the very arrays its
+    caller holds, no second copy of them."""
+    shallow, deep = (functools.partial(stack, periods=periods) for periods in (2, 4))
+    host = host_task(shallow), host_task(deep)
+    products = [step_products(task.model, resident(task.model, task.variables)) for task in host]
+    assert products[0] == products[1] > 0
+    drawn = host[1](PROMPTS[0], BUDGETS[1], key=0).host()
+    with generation.chosen(layer_scan="plain"):
+        unrolled = host_task(deep)(PROMPTS[0], BUDGETS[1], key=0).host()
+    np.testing.assert_array_equal(drawn.tokens, unrolled.tokens)
+
+    given = hybrid_task(deep)
+    borrowed = resident(given.model, given.variables)
+    assert step_products(given.model, borrowed) > products[1]
+    held = {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(given.variables)}
+    assert {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(borrowed)} <= held
 
 
 def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
