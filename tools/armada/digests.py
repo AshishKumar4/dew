@@ -186,17 +186,26 @@ def distribution(name: str) -> bytes:
 
 def rime_part(name: str) -> bytes:
     """What a run that took public name `name` of the installed `rime`, or read the library `name` of it,
-    takes of it (followed.py's `RIME`): the digest of the sources that name rests on, which its wheel carries
+    takes of it (followed.py's `RIME`), in every environment here: the one digest where they agree, as those
+    of one lock do, and else each environment's own, since the name does not say whose interpreter ran."""
+    held = {venv.name: _rime_of(venv, name) for venv in sorted(Path(".").glob(".venv-*"))}
+    if len(set(held.values())) > 1:
+        return hashlib.sha256(repr(held).encode()).digest()
+    return next(iter(held.values()), distribution("rime"))
+
+
+def _rime_of(venv: Path, name: str) -> bytes:
+    """`rime_part` of environment `venv`: the digest of the sources `name` rests on, which its wheel carries
     (`rime/parts.json`), or `MISSING` where it has none of that name. All of the package, its pins
     (`distribution`), for no name and for a wheel that carries no table."""
-    tables = sorted(Path(".").glob(".venv-*/lib/python3*/site-packages/rime/parts.json"))
-    if not name or not tables:
+    table = next(venv.glob("lib/python3*/site-packages/rime/parts.json"), None)
+    if not name or table is None:
         return distribution("rime")
-    held = _parts(str(tables[-1]), tables[-1].stat().st_mtime_ns).get(name)
+    held = _parts(str(table), table.stat().st_mtime_ns).get(name)
     return MISSING if held is None else held.encode()
 
 
-@functools.lru_cache(maxsize=2)
+@functools.lru_cache(maxsize=16)
 def _parts(path: str, stamp: int) -> dict[str, str]:
     """The digests in the table at `path`, read once while its modification time is `stamp`."""
     table = json.loads(Path(path).read_text())

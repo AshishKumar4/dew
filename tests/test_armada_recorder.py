@@ -124,7 +124,7 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that
     imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
     not one that listed JAX's devices, which loads it too; a wheel that carries no table, every file that
-    imported it.
+    imported it; each though another interpreter's environment keeps its own.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
     reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
@@ -137,17 +137,23 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
               "rime=={} \\\n    --hash=sha256:dd\n")
     lock.write_text(pinned.format(1, 1, 1))
     names = {"SoftmaxTrack": "a", "blake3_domain_bytes": "a", "librime_xla.so": "a"}
-    table = tmp_path / ".venv-3.12/lib/python3.12/site-packages/rime/parts.json"
-    table.parent.mkdir(parents=True)
+    table, other = (tmp_path / f".venv-{python}/lib/python{python}/site-packages/rime/parts.json"
+                    for python in ("3.12", "3.14"))
 
-    def released(**moved):
-        table.write_text(json.dumps({"format": 1, "names": names | moved, "files": {}}))
+    def released(at=table, **moved):
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.write_text(json.dumps({"format": 1, "names": names | moved, "files": {}}))
 
     released()
+    released(other)
     # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
     egg = tmp_path / "site-packages/vendored.egg-info"
     egg.mkdir(parents=True)
     (egg / "PKG-INFO").write_text("Metadata-Version: 1.0\nName: vendored\nVersion: 1\n")
+    # The GPU compiled for, stated: a host without one describes none itself.
+    gpu = ("'cuda', topology='1x1x1', target_config='''platform_name: \"CUDA\" "
+           "gpu_device_info { core_count: 72 device_memory_size: 25769803776 "
+           "cuda_compute_capability { major: 8 minor: 6 } }'''")
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_array.py": "import einops\ndef test_array():\n    assert einops.rearrange\n",
         "test_b.py": PASSING["test_b.py"],
@@ -155,7 +161,7 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
                        "from importlib.metadata import version\n"
                        "def test_egg():\n    assert version('vendored') == '1'\n",
         "test_gpu.py": "from jax.experimental import topologies\n"
-                       "def test_gpu():\n    assert topologies.get_topology_desc('', 'cuda').devices\n",
+                       f"def test_gpu():\n    assert topologies.get_topology_desc('', {gpu}).devices\n",
         "test_jax.py": "import jax\ndef test_jax():\n    assert jax.devices('cpu')\n",
         "test_named.py": "import rime\ndef test_named():\n    assert getattr(rime, 'Softmax' + 'Track')\n",
         "test_rime.py": "import rime\ndef test_rime():\n    assert rime.blake3_domain_bytes('a', b'a')\n",
