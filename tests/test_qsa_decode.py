@@ -1066,7 +1066,8 @@ def test_a_draft_that_chooses_its_keys_once_leaves_a_greedy_requests_tokens_its_
     """Blocks whose prediction depth chooses its keys once (`Speculative.share_selection`): the first step it
     drafts keeps what a step alone does, and each after it that and the token it was fed; and a greedy
     request, served beside another, draws the tokens the model draws one a step, each verified under its own
-    choice. A draft of a loop's own passes, which runs no prediction depth, is refused one."""
+    choice. A draft of a loop's own passes, which runs no prediction depth, is refused one, and so is a model
+    whose prediction depth attends over every key."""
     from jax.experimental import checkify
 
     from dew.inference.serving import Server
@@ -1104,5 +1105,13 @@ def test_a_draft_that_chooses_its_keys_once_leaves_a_greedy_requests_tokens_its_
         temperature=0.0, pad_token_id=0, strategy=Speculative(block=4, share_selection=True)))
     requests = [(tuple(prompts[0].tolist()), 20), (tuple(prompts[1, :5].tolist()), 12)]
     assert_drawn_alone(served(Server.from_task(sharing, slots=2, capacity=64), requests), walked, requests)
+    # Over a cache no longer than a query's budget, every step reads each key and none chooses.
+    wide = model.clone(mixer=mixers.build("qsa_attention", **{**QSA_FIELDS, "indexer_budget": 64}))
+    walked, sharing = (dataclasses.replace(task, model=wide) for task in (walked, sharing))
+    assert_drawn_alone(served(Server.from_task(sharing, slots=2, capacity=64), requests), walked, requests)
     with pytest.raises(ValueError):
         Speculative(draft_passes=2, share_selection=True)
+    whole = decoder(max_seq_len=64, num_nextn_predict_layers=1)
+    every = TextGeneration(whole, initialized(whole, jnp.ones((1, 4), jnp.int32)), sampling=sharing.sampling)
+    with pytest.raises(ValueError):
+        every(prompts, 4, key=0)

@@ -1374,6 +1374,13 @@ class CausalTransformer(LinearProducts):
         put_opened(self, named_caches(self.dspark_stages, batch_size))
 
     @property
+    def prediction_selects(self) -> bool:
+        """Whether its prediction depths' mixer chooses the keys each query reads (`PredictsSparsely`)."""
+        types = self.per_layer_types
+        kind = self.layer_kinds(types)[decoder_predictions.prediction_kind(self, types)]
+        return (kind.mixer or self.layer_mixer).shares_pass_selection
+
+    @property
     def drafts_blocks(self) -> bool:
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None

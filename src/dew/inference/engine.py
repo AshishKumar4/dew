@@ -63,7 +63,7 @@ class Timed[T](Future[T]):
         super().add_done_callback(functools.partial(called_back, fn))
 
 
-def called_back[T, R](callback: Callable[[Future[T]], R], future: Future[T]) -> None:
+def called_back[F: Future, R](callback: Callable[[F], R], future: F) -> None:
     """Call `callback(future)`. An exception it raises is logged by its text and `future`'s name: a record
     that held `future`, as the standard library's of a failed callback does, would keep alive all its
     callers' callbacks hold, a server and its cache among them, wherever a handler keeps records."""

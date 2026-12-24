@@ -81,6 +81,7 @@ from dew.inference.serving_room import (
     Waiting,
     agreed_fits,
     fits_now,
+    least_spare,
     least_times,
     next_size,
     placed_after,
@@ -164,6 +165,9 @@ class Programs:
         what it reads and runs; and what it settles (`call_ahead`)."""
         self._uncompiled: set[tuple[AdmittedSize | None, Held]] = set()
         """The steps that did not compile behind the others."""
+        self._refused_in: dict[AdmittedSize, int] = {}
+        """The most bytes this process's devices had to give as a compile refused each admitting step for
+        their memory, over any of its pools."""
         self.agreed_ready = False
         """Whether every process held a larger pool's programs ready as the last step agreed
         (`larger_ready`)."""
@@ -317,7 +321,7 @@ class Programs:
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
         return PoolPrograms(model, shapes_of(weights), formats, state, chosen, step, admitting, {}, {}, set(),
-                            {}, {}, set(), None if self.apart is None else lending_program(formats),
+                            {}, {}, {}, None if self.apart is None else lending_program(formats),
                             compiled_for(halt_program(formats), state[1], state[1].active))
 
     def open(self, model: nn.Module, shapes: Slots, variables: Variables) -> None:
@@ -421,7 +425,7 @@ class Programs:
                     or not out_of_device_memory(refused.error_code_string, refused.payloads)):
                 raise
             _log.info("a server admits no %s: %s", size, str(refused))
-            over.refused.add(size)
+            over.refused[size] = self._refused_in[size] = max(self._spare(), self._refused_in.get(size, 0))
 
     def compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -449,6 +453,11 @@ class Programs:
         """Keep no program of the step that did not compile behind the others on some process, the decoding
         one or the admitting one of `size` that reads and runs `held`, and try it there no more."""
         self._uncompiled.add((size, held))
+        self._dropped(size, held)
+
+    def _dropped(self, size: AdmittedSize | None, held: Held) -> None:
+        """Let go of the program of the decoding step, or the admitting one of `size`, that reads and runs
+        `held`, where this process compiled it."""
         compiled = self.over.decodes if size is None else self.over.admits.get(size, set())
         if held in compiled:
             compiled.discard(held)
@@ -553,7 +562,8 @@ class Programs:
         weights = self.over.weights
         over = self.made(model, self.shapes(model, weights), weights)
         # What no device had room for over a smaller pool, none has over this one.
-        over.refused.update(*(held.refused for held in smaller.values()))
+        for held in smaller.values():
+            over.refused.update(held.refused)
         self.compile(over, calls, movers=True)
         for count, held in smaller.items():
             over.grown[count] = self._move_onto(over, held)
@@ -662,6 +672,7 @@ class Programs:
         else one that takes every piece of their prompts compiles here (`Waiting.lasting`), as does a size
         that did not compile behind the steps, or whose rows run at their own counts of a loop's passes."""
         whole = self.sizes.whole
+        self._asked_again(said)
         ready = {size for size in list(self.over.admits) if said and whole in held_by_all(
             held["admits"].get(repr(size), ()) for held in said)}
         while True:
@@ -687,6 +698,33 @@ class Programs:
             if known is None:
                 return size, {}, None
             self.terms(size)
+
+    def _spare(self) -> int:
+        """The bytes this process's devices have to give now, the least of any (`least_spare`)."""
+        lie = (*(() if self.apart is None else (self.apart.whole,)), self.landing)
+        return least_spare([device for lies in lie for device in lies.addressable_devices])
+
+    def refuses(self) -> dict[str, bool]:
+        """The admitting steps a compile refused for these devices' memory (`PoolPrograms.refused`), by name:
+        each whether they have no more to give now than the most they had as one was refused it, so what comes
+        and goes with a step's own arrays asks for none again (`_asked_again`)."""
+        refused = list(self.over.refused.items())
+        spare = self._spare() if refused else 0
+        return {repr(size): spare <= then for size, then in refused}
+
+    def _asked_again(self, said: Sequence[Mapping]) -> None:
+        """Forget each admitting step some process `said` it was refused, once every one that was has more to
+        give than then, every process alike: a server that began beside a trainer's arrays admits as many
+        rows as any once they are gone. What the others compiled of it goes too, so they compile a pool's
+        program together (row 19433)."""
+        named = {name for held in said for name in held["refuses"]}
+        still = {name for held in said for name, kept in held["refuses"].items() if kept}
+        for size in {*self.over.refused, *self.over.admits} if named - still else ():
+            if repr(size) in named - still:
+                self.over.refused.pop(size, None)
+                self.over.placed.pop(size, None)
+                for held in list(self.over.admits.get(size, ())):
+                    self._dropped(size, held)
 
     def _known(self, candidates: Iterable[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for the admissions compiled, or refused as they compiled, of the

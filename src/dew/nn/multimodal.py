@@ -364,6 +364,10 @@ class MultimodalTransformer(DecoderWrapper):
         return self.language_model.num_nextn_predict_layers
 
     @property
+    def prediction_selects(self) -> bool:
+        return self.language_model.prediction_selects
+
+    @property
     def replaced_ids(self) -> frozenset[int]:
         """The ids `_fused` replaces wherever they occur (`dew.nn.protocols.ReplacesTokens`): Gemma 4's
         placeholders, which read as padding. Another family's read its table, but at the slots a call's

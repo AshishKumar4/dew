@@ -124,6 +124,7 @@ __all__ = [
     "ModelKwarg",
     "OutputTable",
     "Predicting",
+    "PredictsSparsely",
     "ProjectionGroup",
     "ProjectsParameters",
     "QuantizesInputs",
@@ -1659,6 +1660,21 @@ def prediction_depths(model: nn.Module) -> int:
     """How many multi-token prediction depths the model declares; none unless it is `Predicting`. Its
     shortest call reads one token more: each depth pairs a state with the token after it."""
     return model.num_nextn_predict_layers if isinstance(model, Predicting) else 0
+
+
+@runtime_checkable
+class PredictsSparsely(Protocol):
+    """A decoder that says whether its prediction depths choose the keys each query reads (QSA's do), a choice
+    the steps of one draft can share (`dew.sampling.strategies.Speculative.share_selection`)."""
+
+    @property
+    def prediction_selects(self) -> bool: ...
+
+
+def predicts_sparsely(model: nn.Module) -> bool:
+    """Whether the model's prediction depths choose the keys each query reads; none's unless it says so
+    (`PredictsSparsely`)."""
+    return isinstance(model, PredictsSparsely) and model.prediction_selects
 
 
 @runtime_checkable

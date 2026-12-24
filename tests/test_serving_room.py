@@ -684,13 +684,30 @@ def refused_for_memory(monkeypatch, refuses) -> tuple[type[Exception], dict]:
 def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypatch):
     """Four prompts, on devices whose compiler refuses the step that takes them all for the devices' memory,
     as a TPU's does before the step runs: the server goes on with fewer at a time, each request drawing what
-    it draws alone, and prepares for more prompts without that step. A compile that fails otherwise raises."""
+    it draws alone, and prepares for more prompts without that step. It asks for that one again only where its
+    devices have more to give than it was ever refused in, and runs it once it compiles. A compile that fails
+    otherwise raises."""
     lone, four = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in range(1, 5)]
-    refused, stated = refused_for_memory(monkeypatch, lambda lowered: admits(lowered, 4))
-    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+    asked, short = [], [True]
+
+    def refuses(lowered):
+        if admits(lowered, 4):
+            asked.append(lowered)
+            return bool(short)
+        return False
+
+    refused, stated = refused_for_memory(monkeypatch, refuses)
+    on = functools.partial(stand_in_gpus, jax.devices()[:1], share=1.0)
+    with on(1 << 40):
         server = Server.from_task(lone, slots=4, capacity=128)
         assert_drawn_alone(served(server, four), lone, four)
-        assert max(size.rows for size in sizes_run(server)) < 4
+    # Room that comes and goes, as a step's own arrays do, asks for it again once.
+    for more in (1 << 30, 0, 1 << 30, 0):
+        with on((1 << 40) + more):
+            assert_drawn_alone(served(server, four), lone, four)
+            server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) < 4 and len(asked) == 2
+    with on(1 << 40):
         server.prepare([40])
         assert {size.rows for size in server.programs.over.admits} == {1, 2}
         stated.clear()
@@ -698,6 +715,12 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
         submitted(failing, four)
         with pytest.raises(refused):
             failing.run()
+    short.clear()
+    for _ in range(2):
+        with on(1 << 41):
+            assert_drawn_alone(served(server, four), lone, four)
+            server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) == 4
 
 
 def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, crossover):

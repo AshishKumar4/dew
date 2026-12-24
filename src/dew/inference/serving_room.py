@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from dew._devices import device_memory
 from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.telemetry.instrumentation import compiled_memory
-from dew.telemetry.room import admission, spare_bytes, unclaimed
+from dew.telemetry.room import admission, available, spare_bytes, stated, unclaimed
 
 if TYPE_CHECKING:
     import jax
@@ -35,6 +35,15 @@ def times_over(devices: Sequence[Device], memory: Sequence[Mapping[str, int]],
     if not placed:
         return ample if spare >= 0 else 0.0
     return max(0.0, min(ample, (placed + spare) / placed))
+
+
+def least_spare(devices: Sequence[Device]) -> int:
+    """The bytes the allocator of each of `devices` has to give (`dew.telemetry.room.available`), the least of
+    any; 0 where one states no memory."""
+    memory = [device_memory(device) for device in devices]
+    if not stated(memory):
+        return 0
+    return min(available(held, unclaimed(device, held)) for device, held in zip(devices, memory, strict=True))
 
 
 def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:

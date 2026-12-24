@@ -261,11 +261,13 @@ def assert_flows(flow: Flow) -> Server:
                     with compiled_on_this_thread() as met:
                         for step in range(flow.idle):
                             server.step()
-                            assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
+                            assert not any(ticket.tokens for ticket in tickets)
+                            # One prepared for none runs them in the step its last piece takes, which draws.
+                            assert server.steps == 0 or not flow.prepared
                             if step == 0:
                                 met.clear()
                         server.step()
-                    assert server.steps == 1
+                    assert server.steps == 1 or not flow.prepared
                     # A server's first step compiles what every piece of its first prompt runs.
                     assert not met, met
                 # A step that runs draws a token at least, some again after a preemption.

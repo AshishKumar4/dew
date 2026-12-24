@@ -1134,12 +1134,7 @@ class Server:
             retired = sorted({slot for held in said for slot in held["retired"]})
             if retired:
                 self._stopped(retired)
-            if moves := [tuple(pair) for held in said for pair in held["moves"]]:
-                group = self.sizes.group
-                with self.programs.context():
-                    for sources, targets in by_group(moves, self.groups, group, group, group // 2, 1):
-                        self._resident, self._carried = self.programs.moved(
-                            self._resident, self._carried, sources, targets)
+            self._moved_down([tuple(pair) for held in said for pair in held["moves"]])
             if part := max(held["part"] for held in said):
                 # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
                 self._grow_pool(part, self._sizes_said(said))
@@ -1446,6 +1441,7 @@ class Server:
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
                                      for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
+                         "refuses": self.programs.refuses(),
                          "calls_behind": self.programs.compiles_behind, "moves": moves,
                          "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
 
@@ -1482,6 +1478,16 @@ class Server:
             row.slot = slot
         self._restores = [(moved.get(slot, slot), entry) for slot, entry in self._restores]
         return [list(pair) for pair in moved.items()]
+
+    def _moved_down(self, moves: Sequence[tuple[int, int]]) -> None:
+        """Move the rows every process said on the devices, `(from, to)` each (`_compacted`)."""
+        if not moves:
+            return
+        group = self.sizes.group
+        with self.programs.context():
+            for sources, targets in by_group(moves, self.groups, group, group, group // 2, 1):
+                self._resident, self._carried = self.programs.moved(
+                    self._resident, self._carried, sources, targets)
 
     def _due(self, row: Row, end: int) -> int:
         """The slots `row` holds once a call prefills its prompt to `end`: the piece's, and where it ends the

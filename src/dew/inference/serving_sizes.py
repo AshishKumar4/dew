@@ -19,8 +19,15 @@ from dew.inference.serving_caches import SHARED_PAGES_FROM
 from dew.inference.serving_kernel import AdmittedSize, Held, Piece, Placement
 from dew.inference.serving_moves import held_by_all
 from dew.inference.serving_room import Waiting
-from dew.inference.serving_rows import (NextPiece, PagedRows, Row, Rows, admission_counts, admitted_writes,
-                                        call_writes)
+from dew.inference.serving_rows import (
+    NextPiece,
+    PagedRows,
+    Row,
+    Rows,
+    admission_counts,
+    admitted_writes,
+    call_writes,
+)
 from dew.inference.tasks import shape_bucket
 from dew.nn.protocols import WorksBySlot
 from dew.sampling.strategies import opening_acceptance

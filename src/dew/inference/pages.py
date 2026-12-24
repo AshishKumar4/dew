@@ -159,6 +159,11 @@ class Yielding[K]:
     def __getitem__(self, key: K) -> int:
         return self._ordinary[key] if key in self._ordinary else self._owned[key]
 
+    def giving(self, *, owned: bool) -> Iterator[K]:
+        """Those that may give way to one `owned` by a live session, every one, or to one of none, those of no
+        session as they were kept, in the order they do."""
+        return iter(self) if owned else iter(self._ordinary)
+
     def keep(self, key: K, value: int, *, owned: bool) -> None:
         """Hold `value` by `key`, the last of its rank to give way."""
         self.pop(key)
@@ -217,8 +222,10 @@ class HostTier:
         elif self._free:
             slot = self._free.popleft()
         else:
-            giving = next((held for held in self._held if (owned or held not in self.owners)
-                           and held not in self._reading and self._held[held] not in sparing), None)
+            # One kept before a live session read it still ranks as it was kept.
+            giving = next((held for held in self._held.giving(owned=owned)
+                           if (owned or held not in self.owners) and held not in self._reading
+                           and self._held[held] not in sparing), None)
             if giving is None:
                 return None
             slot = self._held[giving]

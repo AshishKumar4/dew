@@ -204,7 +204,9 @@ class DecodeOps:
     returns every position's logits and hidden states. `propose` runs one of
     the model's `depths` prediction depths over a candidate token at an
     explicit target position, in the given prediction phase, and returns its
-    logits and hidden state. `record` and `draft` are a block drafter's:
+    logits and hidden state; `selects` says whether those depths choose the keys
+    each query reads, which a draft may share (`Speculative.share_selection`).
+    `record` and `draft` are a block drafter's:
     `record` appends the states `verify` returned for a stretch's real
     positions to the drafter's windows, and `draft` drafts the next block from
     each row's first token, handing each position's logits to a `choose`.
@@ -237,6 +239,7 @@ class DecodeOps:
     propose: Propose | None = None
     embed: Callable[[jax.Array, jax.Array | None], jax.Array] | None = None
     depths: int = 0
+    selects: bool = False
     record: Record | None = None
     draft: DraftBlock | None = None
     draft_tree: DraftTree | None = None
@@ -903,7 +906,8 @@ class Speculative(_Speculating):
     the tokens it was fed since. A draft proposes other candidates by it than
     by a choice of its own at every step, which the verify holds to the
     target's distribution all the same: the target's own queries each choose
-    their keys, as in a decode of one token a step.
+    their keys, as in a decode of one token a step. A model none of whose
+    prediction depths is sparse is refused it.
     """
 
     block: int = struct.field(pytree_node=False, default=4)
@@ -940,12 +944,13 @@ class Speculative(_Speculating):
     def refused(self, ops: DecodeOps) -> None:
         """Refuse a model with no draft or no verify (`refuse_undrafted`), a draft of a loop's first passes
         (`draft_passes`) of a model that loops none of its layers, or a shared selection
-        (`share_selection`) of a block drafter's."""
+        (`share_selection`) of one whose prediction depths choose no keys, or that drafts with a block
+        drafter."""
         if self.draft_passes is None:
             refuse_undrafted(ops)
-            if self.share_selection and ops.draft is not None:
-                raise ValueError("share_selection is a prediction depth's choice of keys, and this model "
-                                 "drafts with its block drafter, which runs none")
+            if self.share_selection and not ops.selects:
+                raise ValueError("share_selection is a sparse prediction depth's choice of keys (a "
+                                 "qsa_attention mixer's), and this model drafts with none")
         elif ops.verify is None or ops.shallow is None:
             raise ValueError("a draft of the loop's first passes (draft_passes) drafts with a model that "
                              "loops its layers, and this model loops none: draft with its prediction depths "

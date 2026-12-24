@@ -1979,9 +1979,11 @@ class PoolPrograms(NamedTuple):
     """The bytes each admitting step places on each mesh it runs on (`Programs.terms`), as its compiles state
     them (`dew.telemetry.room.admission`); None where one states none. What room the devices have for them is
     read as it is admitted (`Programs._fits`)."""
-    refused: set[AdmittedSize]
-    """The admitting steps a compile refused for the devices' memory, which place more than any holds: a TPU's
-    compiler says so of a program too large for one, a GPU's of a kernel no config of runs in what is left."""
+    refused: dict[AdmittedSize, int]
+    """The admitting steps a compile refused for the devices' memory, which place more than any had to give: a
+    TPU's compiler says so of a program too large for one, a GPU's of a kernel no config of runs in what is
+    left. Each by the bytes this process's devices had to give then, which say when it is asked again
+    (`Programs.refuses`)."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""

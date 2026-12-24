@@ -90,6 +90,7 @@ from dew.nn.protocols import (
     VisitDrafting,
     logits_width,
     prediction_depths,
+    predicts_sparsely,
     refuse_prefix,
 )
 from dew.nn.scatter import gather_positions
@@ -870,7 +871,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     elif not depths or not exposed:
         made = ops()
     else:
-        made = ops(*_drafting(model, params, pad_id), depths)
+        made = ops(*_drafting(model, params, pad_id), depths, selects=predicts_sparsely(model))
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
 
