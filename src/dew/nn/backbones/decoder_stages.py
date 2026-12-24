@@ -20,6 +20,7 @@ from dew.mesh import LayoutRefused
 from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
+from ..kv_cache import STAGED
 from ..precision import at_least_fp32
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
@@ -218,7 +219,10 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
                and decoder.is_mutable_collection('cache') and not _fetched(decoder, None)
                and not weights_on_host(decoder.variables) and not captures_any_method(decoder)
                and not view.holds(held) and not view.formed(held))
-    return (*view.banked, *formed, *(('cache',) if opening else ()))
+    formed = (*view.banked, *formed, *(('cache',) if opening else ()))
+    # What a staged call keeps of each token (`STAGED`) lies as the cache beside it, by whose paths a commit
+    # reads it (`staged_steps.committed`): cut back onto its layers, a run's would be found at none of them.
+    return formed if 'cache' not in formed or STAGED in formed else (*formed, STAGED)
 
 
 class ScannedSpan:

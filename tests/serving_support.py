@@ -105,14 +105,16 @@ def flow_task(kind: str) -> TextGeneration:
     depths (`depths`, `priced` where a row drafts as deep as it pays), a stack of recurrent and attention
     layers with one (`hybrid depths`), a block drafter's (`drafter`; `ring drafter`, one of whose layers keeps
     each row's last few places in a ring of its own), and a loop's first passes (`loop`), of
-    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends)."""
+    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends). Its weights lie on the
+    host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which every stack
+    holds one."""
     from model_support import decoder, initialized, moved
     from speculative_support import longrope_drafter
 
     from dew.nn.block_draft import MarkovBlockDraft
     from dew.quantization import Quantization
 
-    plain, looped = decoder().clone(max_seq_len=128), {"loop": Loop(3, step_norm=False)}
+    plain, looped = decoder().clone(max_seq_len=128, num_layers=2), {"loop": Loop(3, step_norm=False)}
     models = {
         "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
@@ -125,7 +127,7 @@ def flow_task(kind: str) -> TextGeneration:
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
-        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2),
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
                                            num_nextn_predict_layers=1)}
     models["priced"] = models["depths"]
@@ -139,7 +141,7 @@ def flow_task(kind: str) -> TextGeneration:
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
     # Over more tokens than the model has prediction depths.
     variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)
-    task = TextGeneration(model, variables, sampling=policy)
+    task = TextGeneration(model, jax.device_get(variables), sampling=policy)
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
@@ -155,8 +157,12 @@ def padded(prompt: Sequence[int]) -> ModelInputs:
 def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl: str | None = None,
                 target: str | None = None) -> tuple[list[int], int, bool]:
     """What `kind`'s task draws after `prompt` alone at `key`, under row keys of `impl` and the kernels of
-    `target` where given: its tokens, how many of them it drew, and whether a stop ended them."""
-    with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target):
+    `target` where given, each of its layers run apart: its tokens, how many of them it drew, and whether a
+    stop ended them."""
+    from dew.nn.kernels import generation
+
+    apart = contextlib.nullcontext() if target else generation.chosen(layer_scan="plain")
+    with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target), apart:
         return drew(flow_task(kind)(padded(prompt), budget, key=key), budget)
 
 

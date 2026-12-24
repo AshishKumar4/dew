@@ -109,6 +109,8 @@ FLOWS = {
     # prefix's rows from the state its prompt left, and sent to the host and back.
     "ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, admission=1, hits=24,
                          prepared=True),
+    "drafters, a few rows at a time": Flow("drafter", (APART,), {"cache": DenseKV()}, admission=1),
+    "ring drafter, dense": Flow("ring drafter", (APART,), {"cache": DenseKV()}, admission=1),
     "ring drafter, spilled": Flow("ring drafter", states(TWELVE, (1,), ()), {"cache": held(
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
     "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),

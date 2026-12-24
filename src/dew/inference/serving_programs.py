@@ -414,7 +414,7 @@ class Programs:
         self.agreed("a server's row keys", keyed, int)
 
     def _lowered_together(self, over: PoolPrograms, calls: Sequence[Call]) -> tuple[bool, ...]:
-        """Compile at once each step of `calls` not compiled yet, and whether each kind then states its weights
+        """Compile at once each step of `calls` not compiled yet; whether each kind then states its weights
         settled (`Settling`). A pool's processes compile in turn; so does a server where one of several is
         refused for the devices' memory."""
         from dew.nn.kernels.templates.compiling import out_of_device_memory
