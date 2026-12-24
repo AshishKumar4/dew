@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol
@@ -1549,7 +1550,9 @@ def _custom(instruction, operands, shape):
     in place among them; an output it updates in place and states none of, its operand's, as its
     `operand_dims` attribute states that operand where it does (a buffer a launch fills, whose own provenance
     is a constant's: `outputs.OPERAND_DIMS`); a cuBLAS call's from its dot's dimension numbers, its
-    workspace's from none; a CUB sort's as a sort's (`_SORTS`); else unknown."""
+    workspace's from none; a CUB sort's as a sort's (`_SORTS`); else unknown. The stated outputs are the
+    call's arrays in order, however its results nest: a launch beside its scratch returns `((results...),
+    scratch)`, its results the first arrays."""
     attributes = instruction.frontend_attributes.map
     stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
     # An output's alias by its place among the call's results: a lone result's index empty, its place first.
@@ -1557,24 +1560,27 @@ def _custom(instruction, operands, shape):
                for alias in instruction.output_operand_aliasing}
     # A cuBLAS call's own provenance its dot's, an accumulator it updates in place and its workspace alike.
     if stated or (aliased and not xla_gemm(instruction.custom_call_target)):
-        elements = list(shape.tuple_shapes) if shape.tuple_shapes else [shape]
         given = json.loads(stated) if stated else []
         fills = json.loads(filled) if filled else []
-        outputs = []
-        for index, element in enumerate(elements):
+        arrays = itertools.count()
+
+        def output(element, path: tuple[int, ...]):
+            if element.tuple_shapes:
+                return [output(inner, (*path, at)) for at, inner in enumerate(element.tuple_shapes)]
+            index = next(arrays)
             if index < len(given) and given[index] is not None:
                 # As the launch states it, one it updates in place among them: an accumulator's sums of what
                 # it adds (a Rime launch's dQ into the zeros it is handed), whatever buffer they start from.
-                outputs.append(_stated_dims(given[index], operands))
-            elif (index,) in aliased:
+                return _stated_dims(given[index], operands)
+            if (path or (0,)) in aliased:
                 # An operand updated in place (a ref a kernel adds into): its own, as its fill states it.
-                operand = aliased[(index,)]
+                operand = aliased[path or (0,)]
                 fill = fills[operand] if operand < len(fills) else None
-                outputs.append(operands[operand] if fill is None else _stated_dims(fill, operands))
-            else:
-                # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
-                outputs.append(_filled(element, None))
-        return outputs if shape.tuple_shapes else outputs[0]
+                return operands[operand] if fill is None else _stated_dims(fill, operands)
+            # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
+            return _filled(element, None)
+
+        return output(shape, ())
     if instruction.custom_call_target in _SORTS:
         # Each sorted output its operands' positions, as a `sort`'s (`_reordered`); its trailing scratch
         # none's.

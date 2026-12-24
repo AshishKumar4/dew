@@ -63,9 +63,9 @@ def preconditioned_keys(key, log_decay, beta, state=None, starts=None, *, center
     k = key.astype(work)
     flat = (rows, length, heads * width)
     written = (beta.astype(work)[..., None] * k * k).reshape(flat)
-    decay = jnp.broadcast_to(log_decay.astype(work)[..., None], key.shape).reshape(flat)
+    # A key head's log decay serves its channels as it is (`diagonal_scan`'s group), never spread over them.
     entering = None if state is None else state.astype(work).reshape(rows, heads * width)
-    moment, final = diagonal_scan(written, decay, entering, starts=starts)
+    moment, final = diagonal_scan(written, log_decay.astype(work), entering, starts=starts)
     written = _squashed(k, moment.astype(work).reshape(key.shape), center, x, eps)
     return written, final.reshape(rows, heads, width)
 
