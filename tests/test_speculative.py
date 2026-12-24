@@ -604,7 +604,8 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     apart, the verify over the whole call's tokens; the state and the conv's history
     written once, after the last token, by the verify, and alone, with no output, by the commit's fold (row
     19341); and the verify runs every other launch a decode token runs, the same kernel over the same arrays
-    (row 17289's review). So with the fused token named, over a conv of four taps or of one, whose history
+    (row 17289's review), one over the call's token rows (a SiLU product on Rime) the same kernel over its
+    tokens. So with the fused token named, over a conv of four taps or of one, whose history
     holds nothing (row 19462), and by default where the state fills more than a wave, in which a lone token
     runs the step alone (row 19394)."""
     from dew.nn.kernels.lowered import reached_calls
@@ -672,7 +673,15 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    assert staged >= token - collections.Counter(reading(token, states | histories | filters)), listed
+    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, but a
+    # launch over the call's token rows (a layer's SiLU product on Rime), which reads its `block` tokens a
+    # row where the token read one, the same kernel.
+    others = token - collections.Counter(reading(token, states | histories | filters))
+    rowed = collections.Counter(call for call in others.elements()
+                                if any(shape[0] == rows for shape, _ in call[2][0]))
+    assert staged >= others - rowed, listed
+    assert (collections.Counter(name for name, _, _ in staged.elements())
+            >= collections.Counter(name for name, _, _ in rowed.elements())), listed
 
 
 @pytest.mark.parametrize("valid, segments", [
