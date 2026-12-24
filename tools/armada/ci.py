@@ -122,6 +122,7 @@ It has coverage_report.py's `DEADLINE` and armada's timeout past it; a pass with
 cut short is refused (`report`), its coverage partial. A target well under CI's keeps tasks short.
 """
 
+import base64
 import functools
 import hashlib
 import importlib.util
@@ -531,7 +532,8 @@ def main() -> int:
         print(json.dumps(gangs()))
         return 0
     if args.operation == "keep":
-        with given_mainline(args.main), lzma.open(args.ran, "rt") as left:
+        left = lzma.decompress(base64.b64decode(args.ran.read_text())).decode().splitlines()
+        with given_mainline(args.main):
             kept = run_keys.keep([json.loads(line) for line in left], shared)
         print("green runs of other hosts:",
               ", ".join(f"{count} {why}" for why, count in kept.most_common()) or "none")
