@@ -229,8 +229,8 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
 def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step():
     """A gated delta net decoding with Rime's decode named (`delta_decode` 'rime', its conv and norm beside
     the staged step, `linear._rime_decode_plan`) on an H100: a speculative block's one verify steps its
-    tokens on that step as a lone token does (not the chunked op), and every row of a block decode emits
-    the greedy walk."""
+    tokens in one staged launch a layer (not a launch a token, nor the chunked op), and every row of a block
+    decode emits the greedy walk."""
     from dew.nn.kernels.lowered import reached_calls
 
     model = predictor(mixer=delta_net(4))
@@ -246,8 +246,9 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
         lowered = jax.jit(functools.partial(staged_verify, model)).trace(params, state, tokens).lower(
             lowering_platforms=("cuda",))
     np.testing.assert_array_equal(speculated, walk[:, :steps])
-    stepped = {call.name for call in reached_calls(lowered) if call.kind == "rime"}
-    assert "recurrence_step_staged" in stepped, stepped
+    # One staged launch a layer over the verify's tokens, not a launch a token nor the chunked op.
+    stepped = collections.Counter(call.name for call in reached_calls(lowered) if call.kind == "rime")
+    assert stepped["recurrence_step_staged"] == model.num_layers, stepped
 
 
 @attending("reference")
