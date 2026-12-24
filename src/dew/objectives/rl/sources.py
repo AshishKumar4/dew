@@ -74,10 +74,20 @@ def _draw_failure(drawn: Future[Draw]) -> str | None:
     raise failure
 
 
+def _drawn_by(server: RolloutServer, draw: Future[Draw] | None) -> int | None:
+    """The version `draw` is being drawn by (`RolloutServer.drawing`) or was, None for no draw yet and for
+    one its engine gave nothing of."""
+    if draw is None or not draw.done():
+        return None if draw is None else server.drawing(draw)
+    return None if draw.cancelled() or draw.exception() is not None else draw.result().version
+
+
 @dataclass
 class _Handle:
     wake: threading.Event = field(default_factory=threading.Event)
     cancelled: bool = False
+    first: Future[Draw] | None = None
+    """The session's first call, None before it."""
 
 
 class EnvironmentSource:
@@ -150,6 +160,12 @@ class EnvironmentSource:
                 handle.cancelled = True
                 handle.wake.set()
 
+    def oldest(self, future: Future[Session]) -> int | None:
+        """The version an unfinished session's first call is or was drawn by: the server's only rises."""
+        with self._lock:
+            handle = self._handles.get(future)
+        return None if handle is None else _drawn_by(self.server, handle.first)
+
     def close(self) -> None:
         """Cancel every session and wait for the running ones to release their environments."""
         with self._lock:
@@ -169,6 +185,7 @@ class EnvironmentSource:
         if handle.cancelled:
             return None
         pending = self.server.submit(context, self.max_new_tokens, key=key, **counted_by)
+        handle.first = handle.first or pending
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
@@ -262,6 +279,8 @@ class PromptSource:
             raise ValueError("a rollout generates at least one token")
         self.server, self.reward, self.decode, self.max_new_tokens = server, reward, decode, max_new_tokens
         self._scorers = ThreadPoolExecutor(max_workers=scorers, thread_name_prefix="dew-reward")
+        self._draws: dict[Future[Session], Future[Draw]] = {}
+        """Each unfinished rollout's draw."""
 
     def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
                loop_passes: int | None = None) -> list[Future[Session]]:
@@ -280,6 +299,10 @@ class PromptSource:
         on any other server."""
         for future in futures:
             future.cancel()
+
+    def oldest(self, future: Future[Session]) -> int | None:
+        """The version an unfinished rollout is or was drawn by."""
+        return _drawn_by(self.server, self._draws.get(future))
 
     def close(self) -> None:
         """Stop the reward threads: a reward running finishes, and a rollout whose reward has not
@@ -325,9 +348,11 @@ class PromptSource:
 
         def withdrawn(done: Future[Session]) -> None:
             # A rollout cancelled (`cancel`) withdraws its draw.
+            del self._draws[done]
             if done.cancelled():
                 drawn.cancel()
 
+        self._draws[scored] = drawn
         drawn.add_done_callback(chained)
         scored.add_done_callback(withdrawn)
         return scored

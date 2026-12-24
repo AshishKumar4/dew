@@ -135,10 +135,11 @@ def test_a_run_drawing_further_batches_resumes_after_the_last_it_drew(tmp_path):
 class Served:
     """An asynchronous scheduler's session source and the weights it serves (`Asynchronous`): each task
     answered at once with its scripted sessions, each call stamped with the served version, each
-    submission's task and its count of a looped model's passes (`loop_passes`) recorded."""
+    submission's task and its count of a looped model's passes (`loop_passes`) recorded. `began` holds the
+    version each unfinished session's first call was drawn under."""
 
-    def __init__(self, sessions):
-        self.sessions, self.submitted, self.version = sessions, [], -1
+    def __init__(self, sessions, began=None):
+        self.sessions, self.submitted, self.version, self.began = sessions, [], -1, began or {}
 
     def load(self, variables, updates):
         del variables
@@ -157,6 +158,9 @@ class Served:
 
     def cancel(self, futures):
         del futures
+
+    def oldest(self, future):
+        return self.began.get(future)
 
 
 def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_its_steps_count():
@@ -211,6 +215,20 @@ def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_i
     for step, counts in packed:
         assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+
+
+def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
+    """Three rollouts submitted under version 0, two updates of lag allowed: at the third update the one
+    drawing since version 0 is stale, and neither the one that waited for version 2 to begin nor the one
+    still waiting is."""
+    from dew.objectives.rl.scheduler import Asynchronous, _Sample
+
+    began = {Future(): 0, Future(): 2, Future(): None}
+    served = Served({}, began)
+    objective, _ = composed("dapo", TinyHead(vocab_size=VOCAB), 15, behavior_importance=2.0)
+    acquisition = Asynchronous(served, served, objective, width=16, rows=4, max_lag=2)
+    samples = [_Sample(index, 0, 0, future) for index, future in enumerate(began)]
+    assert [acquisition.stale(sample, 3) for sample in samples] == [True, False, False]
 
 
 SPLIT_STEPS = 3

@@ -432,8 +432,9 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
 
 def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
     """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
-    first reports the version it took its slot under, and the second, which waited for it, the one loaded
-    meanwhile, no rollout of either refused by its prompt source."""
+    first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
+    no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
+    still prefilling as the weights load, which prefills again under them (row 19887)."""
     import time
 
     from dew.data.prompts import PromptRecord
@@ -451,12 +452,26 @@ def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
         while inner.steps < 2:
             time.sleep(0.001)
         server.load(lone.variables, 1)
+        assert [source.oldest(rollout) for rollout in rollouts] == [0, None]
         sessions = [rollout.result() for rollout in rollouts]
     finally:
         source.close()
         server.close()
     assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
     assert [call.version for session in sessions for call in session.calls] == [0, 1]
+
+    lone = task(Sampling(temperature=0.0), 1024)
+    inner = Server.from_task(lone, slots=1, capacity=1024, chunk=2)
+    server = NativeRolloutServer(inner)
+    try:
+        draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        assert server.drawing(draw) is None
+        assert draw.result().version == 1
+    finally:
+        server.close()
 
 
 # --- the weights a server draws with ------------------------------------------------------------------------

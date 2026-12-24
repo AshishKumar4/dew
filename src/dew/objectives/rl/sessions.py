@@ -382,13 +382,19 @@ class SessionSource(Protocol):
     source given `loop_passes` draws every call of its sessions at that count
     of a looped model's passes (`RolloutServer.submit`'s), which a run that
     samples its count hands it (`RolloutScheduler.draws_passes`).
-    `cancel` stops the sessions whose results are no longer wanted.
+    `cancel` stops the sessions whose results are no longer wanted. `oldest`
+    is the version of the oldest policy an unfinished session has drawn by,
+    None while its first call waits for the engine, which draws it by the
+    version served then; a source that cannot tell gives the version the
+    session was submitted under.
     """
 
     def submit(self, task: Task, samples: int, *, version: int, key: jax.Array,
                loop_passes: int | None = None) -> Sequence[Future[Session]]: ...
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None: ...
+
+    def oldest(self, future: Future[Session]) -> int | None: ...
 
 
 @dataclass
