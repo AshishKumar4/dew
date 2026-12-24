@@ -380,9 +380,11 @@ read."""
 
 
 _UNREAD_VARIABLES = re.compile(
-    # Where a process keeps its compiled programs and how its client allocates device memory, each a process's
-    # own (a test runner's share of one GPU, its job's cache directory).
-    r"^(XLA_PYTHON_CLIENT_|JAX_COMPILATION_CACHE_|JAX_PERSISTENT_CACHE_"
+    # Where a process keeps its compiled programs and how its client allocates device memory and pinned host
+    # memory, each a process's own (a test runner's share of one GPU, its job's cache directory; what Dew
+    # writes as it prepares a training process, `dew._devices.preallocate_gpu_pool`).
+    r"^(XLA_PYTHON_CLIENT_|XLA_CLIENT_MEM_FRACTION$|XLA_PJRT_GPU_HOST_MEMORY_"
+    r"|JAX_COMPILATION_CACHE_|JAX_PERSISTENT_CACHE_"
     # A profiler's injection libraries (Nsight Systems', CUPTI's), which observe a run.
     r"|CUDA_INJECTION64_PATH$|NVTX_INJECTION64_PATH$"
     # Which devices a process sees: a compile-only target is lowered for alike on a host with none.

@@ -67,6 +67,7 @@ import numpy as np
 import rime as _rime
 from jax._src import cache_key
 from jax.experimental import serialize_executable
+from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
@@ -254,12 +255,14 @@ class Executable:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
-        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
+        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`). Devices with no memory
+        for it refuse it as they do one compiled (`compiling.OutOfDeviceMemory`)."""
         with measured("deserialized"):
             _wheel_targets_registered()
             in_tree, out_tree = self.trees
-            loaded = serialize_executable.deserialize_and_load(
-                self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
+            with compiling.refusals_told(devices):
+                loaded = serialize_executable.deserialize_and_load(
+                    self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
 
@@ -947,11 +950,17 @@ class BuildTarget:
         of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
         backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
         default, else the process's own."""
+        return jax.devices(self.own_backend)
+
+    @property
+    def own_backend(self) -> str | None:
+        """The backend whose devices are its own (`own_devices`): the host's for a CPU's build, Rime's
+        plugin's for Rime's, CUDA's for a CUDA GPU's build; None for the process's default."""
         if self.cpu is not None:
-            return jax.devices("cpu")
+            return "cpu"
         if self.compiler == "rime":
-            return jax.devices(RIME_PLATFORMS[0])
-        return jax.devices("cuda") if capability(self.generation) is not None else jax.devices()
+            return RIME_PLATFORMS[0]
+        return "cuda" if capability(self.generation) is not None else None
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
@@ -1181,10 +1190,10 @@ class KeptProgram:
     devices: tuple[int, ...]
     """The ids of the devices it runs on, among the devices of its file's target (`jax.devices()`)."""
 
-    def loaded(self) -> jax.stages.Compiled:
-        """The executable, loaded onto this process's devices of the ids it was compiled for; refused,
-        naming them, where the process holds none of an id."""
-        held = {device.id: device for device in jax.devices()}
+    def loaded(self, devices: Sequence) -> jax.stages.Compiled:
+        """The executable, loaded onto those of `devices`, its file's target's own (`own_devices`), of the
+        ids it was compiled for; refused, naming them, where `devices` hold none of an id."""
+        held = {device.id: device for device in devices}
         if missing := [number for number in self.devices if number not in held]:
             raise ValueError(f"a kept program runs on devices {list(self.devices)}, and this process holds "
                              f"none of {missing}")
@@ -1300,8 +1309,16 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
     if programs.kept is None:
         raise ValueError(f"{path} holds programs compiled ahead by name, none kept by its program "
                          "(`keeping`)")
-    here = BuildTarget.of(jax.devices())
-    differences = ([] if here.cpu is not None or jax.devices()[0].platform != "cpu"
+    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on; a
+    # process without that backend compiles every call.
+    if (backend := programs.target.own_backend) is not None and backend not in backends():
+        _log.warning("the programs kept at %s were compiled for devices of %s, which this process has none "
+                     "of, and every call compiles", path, backend)
+        yield programs
+        return
+    devices = programs.target.own_devices()
+    here = BuildTarget.of(devices)
+    differences = ([] if here.cpu is not None or devices[0].platform != "cpu"
                    else ["this host states no processor"]) + programs.target.differences(here)
     if differences:
         _log.warning("the programs kept at %s were compiled for another target than this process's, and "
@@ -1310,7 +1327,8 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         return
     # Each entry carries its native `PlacedProgramKey` (`options.placed`) straight from save to load,
     # so a call matches only when lowered to the same program over those exact devices in order.
-    with options.taking({key: each.loaded for key, each in programs.kept.items()}):
+    loaders = {key: functools.partial(each.loaded, devices) for key, each in programs.kept.items()}
+    with options.taking(loaders):
         yield programs
 
 
@@ -2156,7 +2174,10 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
+    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
+    # languages.
+    rime = not on_tpus and compiler_of(devices) == "rime"
+    with under_numerics(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)

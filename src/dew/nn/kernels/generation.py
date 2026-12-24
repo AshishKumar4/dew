@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, deviceless, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -118,7 +118,7 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
         return contextlib.nullcontext()
     found = assumption()
     return assumed(target, interpreted=found is not None and found.interpreted,
-                   portable=found is not None and found.portable)
+                   portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
@@ -672,22 +672,19 @@ def device_generation() -> str:
 
     The generation is 'sm89' for a GPU of compute capability 8.9, 'v6e' for a
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
-    names. A call placed off the process's default backend (`placed_platform`),
-    as a host-layout run's on a GPU host's CPU, takes its platform's name, so
-    every choice keyed on the target follows it there; one placed on a GPU its
-    GPU's own, where the default backend is a GPU's too (XLA's CUDA backend or
-    Rime's plugin, which one process may hold both of), the GPU is Rime's
-    plugin's or a compile-only one (`deviceless`: a step compiled ahead on a
-    CPU host), or an abstract mesh states it.
+    names. A call placed off the process's default backend (`placed_platform`)
+    on another platform than a GPU's, as a host-layout run's on a GPU host's
+    CPU, takes its platform's name, so every choice keyed on the target follows
+    it there; one placed on a GPU its GPU's own, whatever the default: a GPU
+    the process runs on (XLA's CUDA backend or Rime's plugin, which one process
+    may hold both of), a compile-only one (`deviceless`: a step compiled ahead
+    on a CPU host) or an abstract mesh's.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    platform, default = placed_platform(), jax.default_backend()
-    on_its_gpu = is_gpu(platform) and (is_gpu(default) or platform in RIME_PLATFORMS
-                                       or jax.sharding.get_abstract_mesh().abstract_device is not None
-                                       or deviceless(placed_devices()[0]))
-    if platform != default and not on_its_gpu:
+    platform = placed_platform()
+    if platform != jax.default_backend() and not is_gpu(platform):
         return platform
     return _generation(placed_device())
 
@@ -1501,8 +1498,10 @@ def rime_capability() -> tuple[int, int] | None:
     the same composites itself."""
     from dew._devices import _lowering_target
 
-    if (found := lowering_capability()) is not None or assumption() is not None:
+    if (found := lowering_capability()) is not None:
         return found
+    if (assumed_here := assumption()) is not None:
+        return capability(assumed_here.generation) if assumed_here.rime else None
     platform, cc = _lowering_target(placed_device())
     return capability('sm' + cc.replace('.', '')) if _rime_lowers(platform) and cc is not None else None
 
@@ -1519,7 +1518,7 @@ def lowering_generation() -> str | None:
     (`placed_device`, concrete or a compile-only mesh's), before any conversion to a CUDA capability
     (`lowering_capability`). A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
     if (found := assumption()) is not None:
-        return None if found.interpreted else found.generation
+        return None if found.interpreted or found.rime else found.generation
     device = placed_device()
     # Within a platform's branch (`lowered_by_each`), the GPU's own where XLA's CUDA backend lowers it.
     if (lowered := LOWERED_FOR.get()) is not None:
@@ -1538,7 +1537,7 @@ def lowering_platform() -> str | None:
     if (platform := backend()) != 'gpu':
         return platform
     if (found := assumption()) is not None and not found.interpreted:
-        return 'cuda'
+        return RIME_PLATFORMS[0] if found.rime else 'cuda'
     return LOWERED_FOR.get() or programs.lowering_platform(placed_device())
 
 

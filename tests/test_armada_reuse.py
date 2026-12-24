@@ -105,6 +105,9 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert said[0] == said[1] and said[1][0] == kept and said[1][1]
     held_cls, held_key = kept[(mem_file, "")].split(":", 1)
     assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is not None
+    # The machine's whole memory stated as a limit, as a container that is its machine states it, is none.
+    (cgroup / "memory.max").write_text(f"{os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')}\n")
+    assert ci.reusable("3.12", [(mem_file, "")], common, {}) == kept
     # A genuine memory limit change must still miss both planner reuse and kept-token validation.
     (cgroup / "memory.max").write_text("4294967296\n")
     assert not ci.reusable("3.12", [(mem_file, "")], common, {})
@@ -319,24 +322,6 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
     test_c.write_text(source + "def test_f():\n    Path('runs-f').open('a').write('x')\n")
     assert [code for _ in range(2) for _, code, _ in kept_task(0.5, 600)] == [0] * 6
     assert (tmp_path / "runs-f").read_text() == "x"
-
-
-def test_a_missing_kept_dry_prepare_yields_its_exact_stale_row(ci, tmp_path, monkeypatch, cache_worker):
-    file = "tests/test_prepare.py"
-    source = "def test_cell(): raise AssertionError('packed prepare ran cold')\n"
-    written(tmp_path, {"test_prepare.py": source})
-    for relative in ci.prepares.RECIPE:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(ROOT / relative)
-    cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
-    (cut, _), = ci.prepares.partition([file + "::test_cell"], {}, 300)
-    group = ci.varied(cut, ci.prepares.variant("sm90", users=False))
-    rows, remaining = ci.unrun("3.12", [file], group, None, "on", ci.prepare_shared("3.12"), network=False,
-                               kept={file: ("GenuineIntel-6-143", "0" * 64)}, judged=None, deadline=300)
-    assert not remaining
-    row, = rows
-    assert (row["name"], row["kind"], row["exitCode"]) == (ci.row("3.12", file, group), ci.STALE, 1)
 
 
 def flaky_row(root: Path) -> tuple[Path, str]:

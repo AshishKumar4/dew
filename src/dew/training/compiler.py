@@ -320,7 +320,8 @@ class Building:
                                           handed)(state.variables))
                 jax.block_until_ready(made[-1])
             except jax.errors.JaxRuntimeError as error:
-                if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
+                if not compiling.out_of_device_memory(error.error_code_string, error.payloads,
+                                                      local_devices(mesh)):
                     raise
                 return None
             return made[-1], *allocation(made[-1])

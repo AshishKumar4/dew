@@ -1962,6 +1962,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                          None)
             if isinstance(local, jax.Device):
                 mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
+        # On Rime's plugin a device refuses a pass itself: the pinned release's programs each hold a workspace
+        # its bytes in use count, which a compiled pass's own would be counted beside.
         if mesh is None or not any(
                 d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts], ()

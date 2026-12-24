@@ -55,14 +55,7 @@ from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_
 from dew.nn.kernels import launches
 
 from .. import programs
-from ..precision import (
-    EXACT_FLOAT32,
-    activation_and_slope,
-    at_least_fp32,
-    float32_dot_general,
-    rms_weighted,
-    rounded_to,
-)
+from ..precision import EXACT_FLOAT32, activation_and_slope, float32_dot_general, rms_weighted, rounded_to
 from ..sharding import (
     automatic_axes,
     excess_axes,
@@ -73,6 +66,7 @@ from ..sharding import (
     spec_partitions,
     summed_to,
     typed_mesh,
+    widened_whole,
 )
 from . import formed_rows, generation, selection, tuning
 from .generation import INHERENT, Choice
@@ -372,7 +366,8 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
     """`local(*operands)` as it runs: whole where no mesh axis splits, else on each shard (`on_shards`) of
     whole rows, the first operand's last `whole` dimensions whole on every device (`whole_rows`), the others
     placed as its rows and those marked `replicated` (a norm's weight) whole on every shard, widened
-    (`_widened`), so the weight's gradient sums over the shards before it is rounded to its own dtype. Every
+    (`sharding.widened_whole`), so the weight's gradient sums over the shards before it is rounded to its own
+    dtype. Every
     output takes the first operand's place, an Explicit one's as it was given; with `kept`, each keeps only
     the last `kept` of the first's whole dimensions (a collapsed read's features of its streams'), or each
     output its own of a tuple (written streams beside a value a row: `formed_statistics`). Its map on the
@@ -393,7 +388,7 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
 
         specs = tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept)
         outputs = on_shards(local, kept_spec(whole),
-                            tuple(_widened(operand) if index in weights else operand
+                            tuple(widened_whole(operand) if index in weights else operand
                                   for index, operand in enumerate((first, *operands[1:]))), weights,
                             out_specs=specs)
         if placed is None:
@@ -1410,12 +1405,6 @@ def _norm(epsilon: float, dtype, offset: bool, after_cast: bool, scale, activati
     stored = jnp.dtype(jnp.float32 if scale is None else scale.dtype).name
     return _Norm(float(epsilon), jnp.dtype(dtype).name, offset, stored, after_cast, activation,
                  not generation.cuda_at_least(8, 0))
-
-
-def _widened(scale):
-    """Widen a replicated weight before mapping, so its gradient sums over row shards before the
-    stored dtype's rounding. A local kernel widens its own load in `_weight`."""
-    return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
 @dataclasses.dataclass(frozen=True)

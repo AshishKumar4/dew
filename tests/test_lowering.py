@@ -726,11 +726,23 @@ def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():
 def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():
     """A blocked running sum sums in `cumsum`'s dtype throughout, so a requested int8 wraps as `cumsum`'s
     does and a bool counts in the default integer; a running maximum or minimum of infinities is
-    infinite, as numpy's is."""
+    infinite, as numpy's is. Over any length it builds no array past its slots' pairs, a block of them at
+    most: cut into 64 blocks whatever its length, a decoding step's one token of each row built a 64 x 64
+    triangle a row to count itself."""
     import jax.numpy as jnp
 
     from dew.layout import prefix_max, prefix_min, prefix_sum
+    from dew.nn import programs
 
+    rng = np.random.default_rng(3)
+    for length in (1, 5, 63, 64, 65, 130):
+        x = rng.integers(-9, 9, size=(4, length), dtype=np.int32)
+        for prefix, whole in ((prefix_sum, np.cumsum), (prefix_max, np.maximum.accumulate),
+                              (prefix_min, np.minimum.accumulate)):
+            np.testing.assert_array_equal(prefix(x), whole(x, axis=1))
+            most = max(math.prod(programs.shape_of(out)) for equation in programs.equations(
+                jax.make_jaxpr(prefix)(x).jaxpr) for out in equation.outvars)
+            assert most <= 4 * length * min(length, 64), (prefix.__name__, length, most)
     wrapped = prefix_sum(np.full((1, 200), 1, np.int8), dtype=jnp.int8)
     expected = jnp.cumsum(jnp.full((1, 200), 1, jnp.int8), axis=1, dtype=jnp.int8)
     np.testing.assert_array_equal(wrapped, expected)

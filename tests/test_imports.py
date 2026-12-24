@@ -230,22 +230,107 @@ print(json.dumps([cuda_plugin(), imported, [os.environ.get(name) for name in FRA
 whether Abseil's flags read as parsed after it, then the fraction a training process's preparation writes."""
 
 
-def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_them(tmp_path):
-    """`import dew` writes no GPU pool fraction where JAX's CUDA plugin is installed (row 15456: it held every
-    importing process to 95%, one that trained nothing or shared its GPU among them) and marks no Abseil
-    flag parsed (row 15457: it parsed them for the whole process, for Grain, which reads its own); a training
-    process's preparation writes Dew's 95% (`preallocate_gpu_pool`)."""
+def with_cuda_plugin(tmp_path: Path, script: str, platform: str = "") -> list:
+    """What `script` prints last, as JSON, from a process of its own on the CPU, JAX's CUDA plugin installed
+    beside it and no pool's fraction named: put there by JAX_PLATFORMS, or by `platform`, which the script
+    is given in its place."""
     plugin = tmp_path / "plugins" / "jax_plugins" / "xla_cuda12"
     plugin.mkdir(parents=True)
     (plugin / "__init__.py").write_text("def initialize():\n    pass\n")
     env = {name: value for name, value in os.environ.items()
            if name not in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_CLIENT_MEM_FRACTION", "DEW_POOL_WRITTEN")}
     env |= {"JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join((str(SOURCE), str(tmp_path / "plugins")))}
-    ran = subprocess.run([sys.executable, "-c", POOLED], env=env, capture_output=True, text=True, timeout=120)
+    if platform:
+        del env["JAX_PLATFORMS"]
+    ran = subprocess.run([sys.executable, "-c", script, *([platform] if platform else [])], env=env,
+                         capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    plugged, imported, prepared, parsed = json.loads(ran.stdout.splitlines()[-1])
+    return json.loads(ran.stdout.splitlines()[-1])
+
+
+def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_them(tmp_path):
+    """`import dew` writes no GPU pool fraction where JAX's CUDA plugin is installed (row 15456: it held every
+    importing process to 95%, one that trained nothing or shared its GPU among them) and marks no Abseil
+    flag parsed (row 15457: it parsed them for the whole process, for Grain, which reads its own); a training
+    process's preparation writes Dew's 95% (`preallocate_gpu_pool`)."""
+    plugged, imported, prepared, parsed = with_cuda_plugin(tmp_path, POOLED)
     assert plugged and imported == [None, None] and not parsed
     assert sorted(prepared, key=str) == ["0.95", None]
+
+
+ELSEWHERE = """
+import json, logging, sys
+import jax
+from dew._devices import cuda_plugin, pool_statement
+from dew._process import pooled
+warned = []
+class Kept(logging.Handler):
+    def emit(self, record):
+        warned.append(record.getMessage())
+logging.getLogger("dew").addHandler(Kept(logging.WARNING))
+if sys.argv[1:]:
+    jax.config.update("jax_platforms", sys.argv[1])
+opened = jax.devices()
+pooled(joins=False)
+print(json.dumps([cuda_plugin(), pool_statement(opened[0]), warned]))
+"""
+"""A process whose backend opened before Dew prepared it, on the platform it names by argument or its
+environment's, printing what it says of its GPU pool and what Dew warned of."""
+
+BESIDE = """
+import json, logging, sys
+import jax
+from jax._src import xla_bridge
+from dew._process import pooled
+from dew.training.memory import pool_record
+warned = []
+class Kept(logging.Handler):
+    def emit(self, record):
+        warned.append(record.getMessage())
+logging.getLogger("dew").addHandler(Kept(logging.WARNING))
+# JAX opens no backend of this name on a host whose GPUs it sees none of.
+xla_bridge.hardware_utils.has_visible_nvidia_gpu = lambda: True
+xla_bridge.register_backend_factory("cuda", xla_bridge.make_cpu_client)
+jax.config.update("jax_platforms", sys.argv[1])
+opened = jax.devices()
+class Gpu:
+    platform, device_kind, runtime_type = "gpu", "a stand-in", "stand-in"
+    client = property(lambda self: self)
+    def __init__(self, built):
+        self.platform_version = built
+    def local_devices(self):
+        return [self]
+    def memory_stats(self):
+        return {"bytes_limit": 8, "bytes_in_use": 0}
+pooled(joins=False)
+print(json.dumps([*(pool_record([Gpu(built)]) for built in ("cuda 13", "rocm 60400")),
+                  pool_record(opened[:1]), len(warned)]))
+"""
+"""A process that opened a CUDA backend, here a stand-in, beside the CPU's before Dew prepared it, in the
+order its argument names them, printing what a plan over a GPU of CUDA's, one over a GPU of ROCm's and one
+over the CPU record of their pool, and how often Dew warned."""
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["by its environment", "by JAX's own setting"])
+def test_a_process_off_the_cuda_backend_states_no_pool_of_its_whatever_is_installed(tmp_path, named):
+    """A process on another backend than XLA's CUDA (the CPU, as Rime's plugin) states that platform and no
+    pool's share, and is not warned that its plans are held to JAX's 75% of each GPU, though JAX's CUDA
+    plugin is installed: the backend JAX opened took no pool of XLA's, whatever chose it."""
+    plugged, stated, warned = with_cuda_plugin(tmp_path, ELSEWHERE, "" if named else "cpu")
+    assert plugged and stated == {"share": None, "source": "cpu"} and not warned
+
+
+@pytest.mark.parametrize("platforms", ["cpu,cuda", "cuda,cpu"])
+def test_a_plan_states_the_pool_of_its_own_devices_whichever_backend_is_the_default(tmp_path, platforms):
+    """A plan over CUDA's devices in a process whose default backend is another it opened beside CUDA's
+    states the share of each GPU JAX's pool took, and the process is warned its plans are held to it: read
+    from the default backend, it stated the CPU's and no share, and warned of nothing (row 20098). A plan
+    over the CPU's devices there, or over ROCm's, which JAX calls `gpu` too (row 20104), states no pool of
+    CUDA's, though its plugin is installed."""
+    gpus, rocm, cpus, warnings = with_cuda_plugin(tmp_path, BESIDE, platforms)
+    assert gpus == {"limit": 8, "share": 0.75, "source": "jax"} and warnings == 1
+    assert rocm == {"limit": 8, "share": None, "source": "rocm"}
+    assert cpus == {"limit": None, "share": None, "source": "cpu"}
 
 
 WORKERS = """

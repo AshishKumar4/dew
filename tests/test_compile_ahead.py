@@ -113,6 +113,44 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+@pytest.mark.parametrize("split", [1, 2])
+def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes(split):
+    """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
+    gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
+    often at four passes as at one: each pass's partial left unreduced in its norm's map
+    (`weighed_rows.rows_weighed_first`), summed once where the region typed it reduced
+    (`sharding.gathered_over`), where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32
+    all-reduces 23.6 times a K=1 step's); in an accumulating step of two microbatches too, whose window hands
+    the region every matrix (row 20072: its vectors went unread and reduced every pass)."""
+    from sharded import between_devices
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.trace import collective
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
+
+    def reduced(steps: int) -> int:
+        # Each reduction of a vector a step runs, an async pair's by its -done, a loop's every trip.
+        loop = Loop(steps, layers=(1, 3), step_norm=False, gathered=True, backprop_steps=steps)
+        model = CausalTransformer(vocab_size=37, **{**TINY_DECODER, "num_layers": 4}, tie_embeddings=False,
+                                  loop=loop, mixture=Mixture(experts=4, top_k=2))
+        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=split,
+                          mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
+                          advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
+        rows = token_rows(37, 8, 17)
+        with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
+            trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
+                                   placed=at.start.placed_variables)
+        return sum(round(op.runs) * sum(len(shape) == 1 for shape in op.shapes)
+                   for op in between_devices(trainer.executable)
+                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start"))
+
+    once, looped = reduced(1), reduced(4)
+    assert once and looped == once, (once, looped)
+
+
 
 def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
     """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
@@ -138,36 +176,6 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
     looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
               if collective(op.op) == "all-reduce" and op.runs > 1]
     assert not looped, looped
-
-
-def test_a_steps_collective_options_reduce_scatter_a_loops_summed_gradient_once_after_it():
-    """A loop over two compile-only H100s summing into its carry each trip's gradient of a weight split over
-    the devices (its rows split too: each trip's sum reduce-scattered to the weight's split) reduce-scatters
-    the sum once after the loop under the step's collective options (`memory.COLLECTIVES`' reduce-scatter
-    code motion), where XLA's default reduce-scattered it every trip inside the loop (row 19914: a looped
-    block's every pass reduce-scattered its weights' gradients, twice a K=1 step's)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from sharded import between_devices
-
-    from dew.telemetry.trace import collective
-    from dew.training.memory import COLLECTIVES
-
-    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
-
-    def summed(rows, weight):
-        def trip(carry, row):
-            return carry + jax.grad(lambda held: jnp.sum(jnp.tanh(row @ held)))(weight), None
-        return jax.lax.scan(trip, jnp.zeros_like(weight), rows)[0]
-
-    split, rowed = NamedSharding(mesh, P("fsdp", None)), NamedSharding(mesh, P(None, "fsdp", None))
-    lowered = jax.jit(summed, in_shardings=(rowed, split), out_shardings=split).lower(
-        jax.ShapeDtypeStruct((4, 16, 256), jnp.float32), jax.ShapeDtypeStruct((256, 512), jnp.float32))
-
-    def looped(options) -> list:
-        return [(op.op, op.runs) for op in between_devices(lowered.compile(options))
-                if collective(op.op) in ("all-reduce", "reduce-scatter") and op.runs > 1]
-
-    assert looped({}) and not looped(dict(COLLECTIVES)), (looped({}), looped(dict(COLLECTIVES)))
 
 
 
@@ -1487,6 +1495,39 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
         compile_ahead(empty_tr, batch, resume="require")
     ckpt.close()
     empty_ckpt.close()
+
+
+@pytest.mark.parametrize("platform, code, told", [
+    ("tpu", "RESOURCE_EXHAUSTED", True), ("rime_cuda", "RESOURCE_EXHAUSTED", True),
+    ("tpu", "INVALID_ARGUMENT", False), ("gpu", "RESOURCE_EXHAUSTED", False)])
+def test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is(
+        monkeypatch, platform, code, told):
+    """A program an earlier process kept, loaded onto devices whose runtime refuses it, no cause stated: on a
+    TPU, or a GPU Rime's plugin runs, for the device's memory, which a server and a scoring warm-up take as
+    the room it has (`compiling.OutOfDeviceMemory`), as of a program compiled there. Another failure of
+    theirs, or a GPU's of XLA's, which states a refusal for memory as one, is raised as it is."""
+    from types import SimpleNamespace
+
+    from jax.experimental import serialize_executable
+
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.training.ahead import Executable
+
+    kept = Executable.of(jax.jit(jnp.sin).lower(1.0).compile())
+
+    class Refused(jax.errors.JaxRuntimeError):
+        """The runtime's refusal, as it states it."""
+
+        error_code_string = code
+        payloads = property(lambda self: {})
+
+    def refusing(*args, **options):
+        raise Refused("no memory for its workspace")
+
+    monkeypatch.setattr(serialize_executable, "deserialize_and_load", refusing)
+    with pytest.raises(OutOfDeviceMemory if told else Refused) as refused:
+        kept.loaded([SimpleNamespace(platform=platform, client=None)])
+    assert refused.value.error_code_string == code
 
 
 def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(

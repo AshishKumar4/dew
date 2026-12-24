@@ -664,6 +664,11 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
     base_env = verdict_store._keyed_environment()
     monkeypatch.setenv("XLA_RENDEZVOUS_STALL_FD", "9")
     assert verdict_store._keyed_environment() == base_env
+    # What sizes a process's own pools, Dew's own as it prepares a training process among it, whose sizes
+    # follow its host's memory and its processes: a prepared process reads what another stored.
+    for name in (*_devices.FRACTIONS, _devices.HOST_PREALLOCATE, _devices.HOST_LIMIT_MB, _devices.WRITTEN):
+        monkeypatch.setenv(name, "0.5")
+        assert verdict_store._keyed_environment() == base_env, name
 
     # The library of Rime's that XLA's CUDA builds call names what they compile, and nothing where none is.
     assert _builds.rime_xla_digest() is None or _devices.cuda_plugin()

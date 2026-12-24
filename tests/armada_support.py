@@ -43,11 +43,9 @@ def loaded(tmp_path: Path, monkeypatch):
 
 
 APART = ("DEW_XLA_CACHE_URL", "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN", "DEW_TEST_CACHE",
-         "DEW_CPU_CLASSES", "ARMADA_ARTIFACTS", "DEW_UNRECORDED", "DEW_SPLIT_EVENLY",
-         "DEW_GRADED_RESULT_BASE")
+         "DEW_CPU_CLASSES", "ARMADA_ARTIFACTS", "DEW_GRADED_RESULT_BASE")
 """What CI's environment names that these tests' runs of its tools must not see (`apart`): the task's own
-test cache and artifacts, and its split task's report of the tests its record lacks and
-its cut (split.py), which a nested run must neither write nor take."""
+test cache and artifacts, which a nested run must neither write nor take."""
 
 
 def apart(monkeypatch) -> None:
