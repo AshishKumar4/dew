@@ -70,15 +70,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- Serving and RL measured where users run them. [5315, 5568, 19955, 20074, 20108]
 - P0 findings. [16709]
+- Serving and RL measured where users run them. [5315, 5568, 20108]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
-- P0 findings. [20064, 20065]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
