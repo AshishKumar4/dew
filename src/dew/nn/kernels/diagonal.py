@@ -14,11 +14,12 @@ import dataclasses
 
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import automatic_axes, varying, varying_like
+from dew.nn.sharding import grouped_heads, manual_map, varying, varying_like
 
 from . import recurrence
 from .generation import INHERENT, Choice
@@ -39,11 +40,10 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 @dataclasses.dataclass(frozen=True)
 class DiagonalCase:
     """A diagonal recurrence's call as its selector reads it (`DIAGONAL_SCAN`): whether its operands vary over
-    a mesh's manual axes, whether no mesh axis splits them (`whole`), `x`'s shape `[B, T, C]` and dtype, `g`'s
-    dtype, the channels a log decay serves (`group`), and whether it packs documents."""
+    a mesh's manual axes, `x`'s shape `[B, T, C]` and dtype, `g`'s dtype, the channels a log decay serves
+    (`group`), and whether it packs documents."""
 
     varying: bool
-    whole: bool
     shape: tuple[int, ...]
     dtype: np.dtype
     gate_dtype: np.dtype
@@ -61,14 +61,12 @@ class DiagonalCase:
 
 SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
     _varying(),
-    Requirement('placement', lambda case: case.whole,
-                "a mesh axis splits the scan's operands, and the walk sees whole arrays", row='ledger 1306'),
     Requirement('dtype', lambda case: case.dtype in DTYPES and case.gate_dtype in DTYPES,
-                lambda case: f"{case.dtype} writes and {case.gate_dtype} gates; the walk takes 16-bit and fp32 "
-                             "ones", row=INHERENT),
+                lambda case: f"{case.dtype} writes and {case.gate_dtype} gates; the walk takes 16-bit and "
+                             "fp32 ones", row=INHERENT),
 )
-"""What Rime's walk needs of a call: operands no mesh axis splits, in dtypes it reads; its planner admits the
-rest on the device's target (`RIME_DIAGONAL`)."""
+"""What Rime's walk needs of a call: operands in dtypes it reads, walked a shard of rows at a time on a mesh
+(`manual_map`); its planner admits the rest on the device's target (`RIME_DIAGONAL`)."""
 
 
 def _rime_diagonal_plan(case: DiagonalCase, sm: str) -> bool:
@@ -83,7 +81,7 @@ DIAGONAL_SCAN: Op[DiagonalCase] = Op(Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kerne
 
 
 def _case(x, g, *operands, starts=None) -> DiagonalCase:
-    return DiagonalCase(bool(varying(x, g, *operands)), not automatic_axes(), x.shape, jnp.dtype(x.dtype),
+    return DiagonalCase(bool(varying(x, g, *operands)), x.shape, jnp.dtype(x.dtype),
                         jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None)
 
 
@@ -100,23 +98,31 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
     channels (one, each channel its own; a head's, preconditioned's), `state` `[B, D]` the state entering,
     zero where None, `starts` `[B, S]` packed documents' first tokens, each from a zero state; `(output [B, S,
     D] in `x`'s dtype, final state [B, D] in at least fp32)`, on the kernel its selector gives each product
-    (`DIAGONAL_SCAN`, `_per_product`): Rime's channel walk (`_rime_scan`) or the portable math
-    (`_diagonal_portable`). A call of no tokens walks none: its final state is the one entering."""
+    (`DIAGONAL_SCAN`, `_per_product`): Rime's channel walk (`_rime_scan`), per shard of rows on a mesh
+    (`manual_map`), or the portable math (`_diagonal_portable`). A call of no tokens walks none: its final
+    state is the one entering."""
     if x.shape[1] == 0:
         wide = at_least_fp32(x.dtype)
         return x, jnp.zeros((x.shape[0], x.shape[-1]), wide) if state is None else state.astype(wide)
 
-    def run(kernel, x, g, state, starts):
-        if kernel != 'rime':
-            return _diagonal_portable(x, g, state, starts, chunk_size)
-        # A zero state enters as the call's operands vary (`varying_like`).
-        held = (state.astype(jnp.float32) if state is not None
-                else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
+    def walked(x, g, state, *given):
+        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.diagonal_span`).
+        starts = jnp.asarray(given[0], jnp.int32) if given else None
         sm = _rime_rows.target_sm()
         walk = None if sm is None else _case(x, g, starts=starts).walk(sm)
         assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_DIAGONAL`)"
-        return _rime_scan(x, g, held, None if starts is None else jnp.asarray(starts, jnp.int32),
-                          _rime_rows.diagonal_span(*walk))
+        return _rime_scan(x, g, state, starts, _rime_rows.diagonal_span(*walk))
+
+    def run(kernel, x, g, state, starts):
+        if kernel != 'rime':
+            return _diagonal_portable(x, g, state, starts, chunk_size)
+        rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
+        three, two = P(rows, None, None), P(rows, None)
+        # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
+        held = (state.astype(jnp.float32) if state is not None
+                else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
+        operands = (x, g, held, *([] if starts is None else [starts]))
+        return manual_map(walked, (three, three, two, two)[:len(operands)], (three, two))(*operands)
 
     given = [operand for operand in (state, starts) if operand is not None]
     # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
