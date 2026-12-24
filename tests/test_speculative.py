@@ -225,6 +225,35 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
 
 
 @attending("reference")
+def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step():
+    """A gated delta net decoding with Rime's decode named (`delta_decode` 'rime', its conv and norm beside
+    the staged step, `linear._rime_decode_plan`) on an H100: a speculative block's one verify steps its
+    tokens on that step as a lone token does, the chunked op among none of its routes, and every row of a
+    block decode emits the greedy walk."""
+    from dew.nn.kernels.generation import Choice
+
+    model = predictor(mixer=delta_net(4))
+    prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
+    with generation.assumed("sm90"), generation.chosen(delta_decode="rime", gated_delta_rule="xla"):
+        params = moved(initialized(model, prompts), jax.random.key(1), 0.3)
+        walk = checked(lambda prompts: drawn(model, params, prompts, GREEDY, steps + BLOCK.block))(prompts)
+        policy = Sampling(temperature=0.0, strategy=BLOCK)
+        speculated = checked(lambda prompts: drawn(model, params, prompts, policy, steps))(prompts)
+        state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
+                                                            decode_ops(model, params, 0, None))[0], params)
+        tokens = jnp.zeros((len(prompts), BLOCK.block), jnp.int32)
+        def verified(params, state, tokens):
+            return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
+                                                             rebuilds=False, staging=True)
+
+        with generation.routes() as found:
+            jax.eval_shape(verified, params, state, tokens)
+    np.testing.assert_array_equal(speculated, walk[:, :steps])
+    assert not [route for route in found if route.choice == Choice.GATED_DELTA_RULE], found
+    assert {route.kernel for route in found if route.choice == Choice.DELTA_DECODE} == {"rime"}, found
+
+
+@attending("reference")
 def test_a_block_across_a_longrope_change_answers_each_token_as_the_walk_does():
     """A stretch verified from before LongRoPE's change to past it answers each of its tokens as the walk a
     token at a time does: the one that reaches the change at the short table over the cache as it stands,

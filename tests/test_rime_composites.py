@@ -1001,6 +1001,28 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
                         np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
                         np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
+            # A state past the staged step's plan (fp32, keys of 128 and values of 512 on an H100) takes the
+            # plain `rime.recurrence_step`, its meaning given the composite's attributes as every
+            # decomposition is.
+            if supported:
+                draw = functools.partial(jax.random.fold_in, prng)
+                wide_state = jax.random.normal(draw(21), (batch_size, heads, 128, 512), jnp.float32) * 0.1
+                wide_q, wide_k = (jax.random.normal(draw(at), (batch_size, heads, 128), jnp.bfloat16) * 0.2
+                                  for at in (22, 23))
+                wide_v = jax.random.normal(draw(24), (batch_size, heads, 512), jnp.bfloat16)
+                with generation.assumed("sm90"), generation.chosen(delta_decode="rime"):
+                    plain = functools.partial(linear.decode_step, linear.STEP, active=None)
+                    lowered = jax.jit(plain).lower(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+                    assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+                    got_out, got_state = plain(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+                ref_out, _, ref_state = recurrence.step_reference(linear.STEP, recurrence.Step(
+                    wide_state, query=wide_q, key=wide_k, value=wide_v, log_decay=log_g, beta=beta))
+                assert_rows_near(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                                 "plain_out", scaled=2e-2)
+                assert_rows_near(np.asarray(got_state, np.float32).reshape(-1, 512),
+                                 np.asarray(ref_state, np.float32).reshape(-1, 512), "plain_state",
+                                 scaled=2e-2)
+
             # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
             # through `decode_step` instead of attempting Mosaic with 2 heads.
             with monkeypatch.context() as mp:
