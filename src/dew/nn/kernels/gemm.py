@@ -1328,25 +1328,27 @@ def _scaled_run(route: generation.Route, launch: Callable, portable: Callable, *
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None) -> str | None:
+                    out_forms: tuple | None) -> tuple[str | None, Callable[[tuple], tuple]]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
-    (`grouped_matmul.epilogue_program`); None where it has none, or where Rime's programs do not say it (a
-    formed output, a next product's quantized rows, `quantized.QuantizedRows`): the launch stores its fp32
-    sums then, and XLA takes the epilogue on them (`_finished`)."""
+    (`grouped_matmul.epilogue_program`), beside the sides of a launch's that its launch passes (those the
+    epilogue reads, `grouped_matmul.read_sides`); None and no sides where it has none, or where Rime's
+    programs do not say it (a formed output, a next product's quantized rows, `quantized.QuantizedRows`):
+    the launch stores its fp32 sums then, and XLA takes the epilogue on them (`_finished`)."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import grouped_matmul
 
     if epilogue is None:
-        return None
+        return None, lambda sides: ()
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
                   out_forms=out_forms)
     try:
-        return grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
+        program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
     except rime_hooks.Untranslatable as untranslatable:
         _log.info("a scaled product's epilogue runs in XLA on its launch's fp32 sums: %s",
                   str(untranslatable))
-        return None
+        return None, lambda sides: ()
+    return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32)
 
 
 def _scaled_outputs(made, sides: tuple, epilogue: Callable | None, program: str | None, dtypes: tuple,
@@ -1398,7 +1400,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    program = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
+    program, read = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
     stored = dtypes[0] if program is not None or epilogue is None else jnp.dtype(jnp.float32)
     per = kernel.shape[1] // column_scales.shape[-1]
 
@@ -1408,8 +1410,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its columns.
         columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
         made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
-                                columns.astype(jnp.float32), *(sides if program is not None else ()),
-                                scale_mode='step_scales_1x128', output_dtype=stored, hook=program)
+                                columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
+                                output_dtype=stored, hook=program)
         return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
 
     def portable(lhs, kernel, sizes, row_scales, column_scales, *sides):
@@ -1652,7 +1654,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         sides = tiles
         axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
     out_forms = quantized.forms_of(forms, dtypes) or None
-    program = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
+    program, read = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
     stored = dtypes[0] if program is not None or finish is None else jnp.dtype(jnp.float32)
     mode = _scale_mode(lhs.codes)
 
@@ -1663,8 +1665,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
             made = rime.grouped_gmm(
                 lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg,
-                *(side_args if program is not None else ()),
+                *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg, *read(side_args),
                 scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none', output_dtype=stored,
                 hook=program)
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)
