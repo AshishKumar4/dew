@@ -8,7 +8,6 @@ import logging
 import math
 import pickle
 import subprocess
-import sys
 import time
 
 _log = logging.getLogger(__name__)
@@ -30,23 +29,29 @@ import grain.python, dew.data.lowering, psutil
 print(psutil.Process().memory_full_info().uss)
 """
 """What a loading worker runs before its first record, as `worker_start` measures it: prepared as Grain's
-workers are (they are spawned: `multiprocessing.spawn.prepare` runs the run's main module again as
-`__mp_main__`), importing what a worker of a read imports to run its steps (Grain and Dew's data lowering);
-then its private bytes (USS), what it holds that no other process shares."""
+spawned workers are (`multiprocessing.spawn.prepare`: this process's import path, directory and start
+settings), its main module left out (`MAIN_KEYS`), importing what a worker of a read imports to run its steps
+(Grain and Dew's data lowering); then its private bytes (USS), what it holds that no other process shares."""
+
+
+MAIN_KEYS = frozenset({"init_main_from_name", "init_main_from_path"})
+"""What spawn's preparation runs the main module by in a child (`spawn.get_preparation_data`), which the
+measure of a worker's start leaves out: a script of no main guard, a quickstart's, run again there trained
+itself a second time inside the measure, a sizing of a run its workers might not even read."""
 
 
 @functools.cache
 def worker_start() -> tuple[float, int]:
     """How long a loading worker of this process takes to start and the bytes it then holds alone, measured
-    once in a fresh interpreter run as a worker of this process's would be (`WORKER`): its seconds and its
-    private bytes. A main module whose run as a worker fails is measured importing alone, its bytes
-    `WORKER_PROCESS_BYTES`. Where no process may start (a sandbox that refuses one: the live site's training
-    contexts), a worker never starts: infinite seconds, which size no worker (`Loading.resolved`), the run
-    reading in its process (2026-12-13: the measure's refused start failed every training cell)."""
+    once in a fresh interpreter prepared as a worker of this process's is, its main module never run
+    (`WORKER`, `MAIN_KEYS`): its seconds and its private bytes. Where no worker can start here (a sandbox
+    refusing a process its start, 2026-12-13: the refused measure failed every training cell; or a child that
+    cannot import what a worker imports), infinite seconds, which size no worker (`Loading.resolved`), the run
+    reading in its process."""
     from multiprocessing import spawn
 
     prepared = {key: value for key, value in spawn.get_preparation_data("dew-loading-worker").items()
-                if key != "authkey"}
+                if key != "authkey" and key not in MAIN_KEYS}
     began = time.perf_counter()
     try:
         done = subprocess.run([spawn.get_executable(), "-c", WORKER,
@@ -55,11 +60,8 @@ def worker_start() -> tuple[float, int]:
         return time.perf_counter() - began, int(done.stdout.split()[-1])
     except PermissionError as refused:
         _log.info("no loading worker may start here (%s): the run reads in its process", str(refused))
-        return math.inf, WORKER_PROCESS_BYTES
-    except (subprocess.CalledProcessError, ValueError, IndexError) as error:
-        _log.warning("a loading worker's start, its main module run again, failed (%s); measured importing "
-                     "alone, at %d MiB", str(error), WORKER_PROCESS_BYTES // 2**20)
-        began = time.perf_counter()
-        subprocess.run([sys.executable, "-c", "import grain.python, dew.data.lowering"], check=True,
-                       capture_output=True)
-        return time.perf_counter() - began, WORKER_PROCESS_BYTES
+    except subprocess.CalledProcessError as failed:
+        said = (failed.stderr or "").strip().splitlines()
+        _log.warning("a loading worker cannot start here (%s): the run reads in its process",
+                     said[-1] if said else str(failed))
+    return math.inf, WORKER_PROCESS_BYTES

@@ -236,10 +236,11 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     `mosaic`, `interpreted` off a GPU as an H100's or launched on the GPU it runs on; XLA's top-k of its order
     keys, `xla`), is `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer
     entries than k and one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every
-    number, each route alike; a row wider than a warpgroup's registers hold walks its tiles (`_top_k_tiled`),
-    its quota past half a tile and its ties across tiles, staged in shared memory or, past it, reread; and a
-    window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs (`selected_runs`)
-    and each query's own run do."""
+    number, each route alike, and keeps a quota its digit's last key closes from the next digit's keys
+    under it (the radix pick's bin boundary); a row wider than a warpgroup's registers hold walks its tiles
+    (`_top_k_tiled`), its quota past half a tile and its ties across tiles, staged in shared memory or, past
+    it, reread; and a window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs
+    (`selected_runs`) and each query's own run do."""
     from dew.nn.attention_masks import KeyBits
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import attention as template
@@ -257,6 +258,9 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     wide = rng.integers(-40, 41, (1, 2, 20000)).astype(np.float32)
     allowed = rng.random(wide.shape) < 0.7
     widest = rng.integers(-300, 301, (1, 1, 65536)).astype(np.float32)
+    # 24 scores of 1 among 40 of 0.375: their order keys' top bytes are 0xBF and 0xBE, so the quota ends at
+    # the last key of the top byte's bin with keys in the bin under it.
+    closing = np.where(np.arange(64) % 8 < 3, 1.0, 0.375).astype(np.float32)[None, None]
     assumed = generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext()
     with assumed, generation.chosen(top_k=kernel):
         mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
@@ -264,9 +268,11 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
         tiled = {picked: top_k_keys(jnp.asarray(wide), jnp.asarray(allowed), picked)
                  for picked in (700, 9000)}
         unstaged = top_k_keys(jnp.asarray(widest), jnp.ones(widest.shape, bool), 30000)
+        closed = top_k_keys(jnp.asarray(closing), jnp.ones(closing.shape, bool), 24)
     expected = selection_mask(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks), windows)
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(expected))
     np.testing.assert_array_equal(np.asarray(edges)[0, 0, :6], [True, False, True, True, False, False])
+    np.testing.assert_array_equal(np.asarray(closed), closing == 1)
     for picked, found in tiled.items():
         np.testing.assert_array_equal(np.asarray(found), np.asarray(selection_mask(
             top_k_selection(jnp.asarray(wide), jnp.asarray(allowed), picked), wide.shape[-1])))
