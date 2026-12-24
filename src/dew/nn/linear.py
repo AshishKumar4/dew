@@ -1151,16 +1151,8 @@ def decode_gated_delta_rule(query, key, value, g, beta, state, active=None, *,
     `[B]` marks False keeps its state untouched and outputs zeros. On a mesh
     the step runs per shard (`manual_map`), each shard's rows and heads with
     their state, as `fla_rule` runs: the kernel has no partitioning rule, and
-    the state is most of a decode step's bytes. A verify's tokens `[B, S, H, D]` (their `active` `[B, S]`)
-    run in one call of the steps (`recurrence.steps`, Rime's staged step where it takes them), each from the
-    state the one before left, the last's state returned."""
+    the state is most of a decode step's bytes."""
     work = jnp.float32
-    if query.shape[1] > 1:
-        out, _, final = recurrence.steps(STEP, recurrence.Step(
-            state, query=query.astype(work) * key.shape[-1] ** -0.5, key=key.astype(work),
-            value=value.astype(work), log_decay=g.astype(work), beta=beta.astype(work), active=active),
-            last=True)
-        return out, final
     query, key, value = (x[:, 0].astype(work) for x in (query, key, value))
     out, final = stepped_per_shard(STEP, state, query * key.shape[-1] ** -0.5, key, value,
                                    g[:, 0].astype(work), beta[:, 0].astype(work), active,
@@ -1700,13 +1692,6 @@ class GatedDeltaNet(nn.Module):
         state = None if held is None else held.astype(wide)
         if self.householders > 1 and query.shape[1] == 1 and forked is None:
             return self._updates_token(query, key, value, sides, held, valid, hooks, wide)
-        if (stepped == 'rime' and query.shape[1] > 1 and held is not None and forked is None
-                and self.householders == 1):
-            # A verify's tokens on Rime's staged step, which the call's decode kernel admitted for them
-            # (`_rime_decode_plan`), as a lone token steps: not the chunked op.
-            query, key = (repeat_kv_heads(x, self.num_v_heads) for x in (query, key))
-            return decode_gated_delta_rule(query, key, value, sides['g'], sides['beta'], held, valid,
-                                           kernel=stepped)
         if query.shape[1] > 1 or forked is not None:
             # fla's layer hands its rule the projections' dtype, the queries and keys on their own heads and
             # the gates beside them; a DeltaProduct's updates in turn, the chunked op's tokens, its log decay
