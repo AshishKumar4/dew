@@ -332,6 +332,27 @@ def test_a_ppo_rollout_scores_its_actor_and_pays_its_kl_in_reward():
     assert not np.array_equal(np.asarray(paid[RETURNS_KEY]), np.asarray(unpaid[RETURNS_KEY]))
 
 
+def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
+    """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
+    trainer may read a step in microbatches, and its objective's loss states its actor's pooled statistics as
+    its own (`Aux.pooled`: the effective sample size, the token means), which a split step pools over its
+    microbatches as the actor's own step does (row 19889: PPO's rollout refused a split and its loss dropped
+    them, a split step logging its last microbatch's)."""
+    from dew.batch import part
+    from dew.objectives.base import Step
+
+    trainer, rollout = build_ppo(split=2, behavior_importance=(0.5, 5.0))
+    assert rollout.splits_rows and isinstance(trainer.objective, PPOObjective)
+    state = trainer.place()[0]
+    batch = rollout(state, {"task_id": np.asarray([31, 32], np.int32)}, jax.random.key(5),
+                    objective=trainer.objective)
+    step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=state.averaged)
+    _, aux = trainer.objective.loss(state.variables, batch, step)
+    _, actor = trainer.objective.actor.loss(part(state.variables, "policy"), batch,
+                                            dataclasses.replace(step, ema=part(state.averaged, "policy")))
+    assert "mismatch/ess" in actor.pooled and set(actor.pooled) <= set(aux.pooled), (actor.pooled, aux.pooled)
+
+
 class ForklessCritic(nn.Module):
     """A critic that takes no forked calls (`fork_parents`)."""
 

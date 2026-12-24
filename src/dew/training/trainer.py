@@ -613,7 +613,7 @@ class Trainer(Generic[Loss, Effects]):
         if self.phase_passes.sampled is not None and "variables" in layout.host:
             raise ValueError("sampled_passes runs each count at its cap's plan where devices hold the state")
         self.layout = self.objective.placement(layout)
-        whole = read_whole(self.split, self.step, self.layout, self.rollout, self.mesh)
+        whole = read_whole(self.split, self.step, self.layout, self.rollout)
         self._given_split = 1 if whole is not None else self.split
         self._shape = self._afresh_shape()
         for derived in ("state_mesh", "_staging"):

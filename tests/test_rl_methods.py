@@ -343,7 +343,9 @@ def test_a_rollout_run_read_in_microbatches_trains_as_it_trains_whole(fields):
 def test_a_rollout_stating_no_row_split_is_read_whole():
     """A trainer reads the batches of a rollout in microbatches only where the rollout states a step may split
     them by row (`dew.training.rollout.RowSplit`), as the RL scheduler does: one that states nothing, or that
-    it may not, is refused a split as its trainer is built and trains read whole."""
+    it may not, is refused a split as its trainer is built and trains read whole. A chunk of rescored rows is
+    a positive count, refused otherwise wherever a run states it: the scheduler, its prompt factories and a
+    prompt rollout's config (row 19894: the factories took none)."""
     objective, _ = composed("dapo", TinyHead(vocab_size=VOCAB), 15)
 
     def unstated(state, batch, key, *, objective):
@@ -366,6 +368,10 @@ def test_a_rollout_stating_no_row_split_is_read_whole():
     for refused in (0, 2.0):
         with pytest.raises(ValueError):
             RolloutScheduler(Synchronous(Scripted({})), groups=2, rescore_chunk=refused)
+        with pytest.raises(ValueError):
+            RolloutScheduler.sampled(objective, completion_length, rescore_chunk=refused)
+        with pytest.raises(ValueError):
+            PromptRollout(completion_length, rescore_chunk=refused)
 
 
 def test_a_run_drawing_further_batches_past_its_orders_end_trains_the_groups_it_admitted():

@@ -24,7 +24,7 @@ import pytest
 from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, assert_rows_near
 from room_support import Landing, Quoted, nospace, scheduled
 from token_support import write_token_corpus
 
@@ -219,6 +219,22 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time():
     assert errors.shape == (60,)
     assert_fp32_reduction_bound([loss], [float(np.mean(errors))], [float(np.mean(np.abs(errors)))],
                                 terms=60 * 2)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit"])
+def test_a_step_read_in_microbatches_over_rows_a_data_axis_splits_trains_as_it_trains_whole(explicit):
+    """A run whose data axis splits each step's 16 rows over its devices, Auto or Explicit (its rows' types
+    carrying the split), reads them in two microbatches (`split=2`) and lands at the weights the run reading
+    them whole does (row 19888: an Explicit axis refused every split)."""
+    def trained(split: int):
+        mesh = MeshSpec(explicit=explicit)
+        return make_trainer(objective=RowMeanRegression(), split=split, mesh=mesh).fit(
+            dataset(train=lambda: Counting(16), batch=16), steps=3, log_every=3)
+
+    whole, split = (jax.device_get(trained(count).variables["params"]) for count in (1, 2))
+    for got, want in zip(jax.tree.leaves(split), jax.tree.leaves(whole), strict=True):
+        assert_rows_near(np.asarray(got), np.asarray(want), "split", scaled=1e-5)
 
 
 REFUSED = "CUDA_ERROR_INVALID_VALUE at a validation graph's build"
