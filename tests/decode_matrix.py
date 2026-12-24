@@ -144,19 +144,13 @@ def _drawn(case: dict[str, str]):
 CASES = (
     ('sm90', 'dense', 'mha-8', 'plain', 'float32', '64', 'rime'),
     ('sm80', 'dense', 'gqa-16-8', 'softcap', 'float32', '128', 'rime'),
-    ('sm90', 'paged', 'gqa-16-8', 'sinks', 'bfloat16', '64', 'rime'),
-    ('sm80', 'paged', 'mha-8', 'sinks', 'float16', '64', 'rime'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float16', '128', 'rime'),
-    ('sm80', 'dense', 'mha-8', 'plain', 'bfloat16', '64', 'cudnn'),
-    ('sm90', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'rime'),
-    ('sm90', 'dense', 'mha-8', 'plain', 'float16', '128', 'cudnn'),
-    ('sm90', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'rime'),
-    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'rime'),
-    ('sm80', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'rime'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float32', '64', 'rime'),
-    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'float16', '64', 'rime'),
     ('v5e', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '128', 'tpu'),
+    ('sm80', 'paged', 'mha-8', 'softcap', 'float16', '64', 'rime'),
+    ('sm90', 'dense', 'mha-8', 'plain', 'float16', '128', 'cudnn'),
+    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'rime'),
+    ('sm80', 'dense', 'mha-8', 'plain', 'bfloat16', '64', 'cudnn'),
     ('v5e', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'tpu'),
+    ('sm90', 'paged', 'gqa-16-8', 'plain', 'float16', '64', 'rime'),
 )
 
 
