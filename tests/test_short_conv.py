@@ -200,13 +200,15 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
     launched = {call.name for call in kernel_calls(jax.jit(step).lower(x, weights, shift, grads))
                 if call.kind == "rime"}
     assert {"depthwise_conv1d_fwd", "depthwise_conv1d_bwd"} <= launched, launched
-    computes_causal_conv1d(dtype, dtype, (2, 16), NARROW, 4, bias=True, valid=False, packed=False)
+    computes_causal_conv1d(dtype, dtype, (2, 16), NARROW, 4, bias=True, valid=False, packed=False,
+                           kernel=public)
 
 
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
-                           segments=None):
+                           segments=None, kernel=kernel_conv):
     """`test_the_kernels_compute_causal_conv1d`'s checks, under `activation`, a packed call's documents
-    `segments` (`documents`' where None)."""
+    `segments` (`documents`' where None), of the conv `kernel` (the kernels' own call where not given)
+    against XLA's."""
     segments = (documents(*shape) if segments is None else segments) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
@@ -229,7 +231,7 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     def exact(x, weights, shift, grads):
         return held(truth(x, weights, shift, kept, parts, grads, activation, segments))
 
-    assert_as_exact(jax.jit(conv(kernel_conv)), jax.jit(conv(xla_conv1d)), drawn,
+    assert_as_exact(jax.jit(conv(kernel)), jax.jit(conv(xla_conv1d)), drawn,
                     f"the conv to {jnp.dtype(out).name} {jnp.dtype(dtype).name} {shape} {parts}",
                     seeds=FP32_SEEDS, truth_fn=exact)
     if wide:
@@ -244,7 +246,7 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
         return jax.jit(products_held(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3],
                                                         activation, segments)))
 
-    got, got_grads = ran(kernel_conv)(x, weights, shift, grads)
+    got, got_grads = ran(kernel)(x, weights, shift, grads)
     want, want_grads = ran(xla_conv1d)(x, weights, shift, grads)
     with jax.enable_x64(new_val=True):
         exact_pieces, exact_grads = jax.jit(products_held(lambda *drawn: truth(
