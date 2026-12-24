@@ -22,6 +22,7 @@ from generation_support import COMPILES_ON_CPU
 from reference_error import assert_computes_the_oracle, assert_rows_near
 
 from dew._rime import composites
+from dew._rime.composites.chunked import CHUNK
 from dew.nn.kernels.lowered import kernel_calls, kernel_launches
 from dew.telemetry import hlo
 
@@ -1450,69 +1451,87 @@ def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 
 
-def _chunked_wy_forward(q, k, u, w, g, *, chunk: int, decay: str, delta_rule: bool):
-    """The chunked recurrence the chunked backward composites differentiate, a token at a time within each
-    chunk from the state entering it (the first a zero one): each token's corrected value `V_new = U - W H_c`
-    under the delta rule (else `U`), the state `S_t = 2^(g_t - g_{t-1}) S_{t-1} + k_t V_new_t^T` (`g` the
-    chunk's cumulative base-2 log decay, a head's `[BH, T]` or a key dimension's `[BH, T, Dk]`, zero before
-    its first token) and the output `S_t^T q_t`. Returns the outputs `[BH, T, Dv]`, the corrected values and
-    each chunk's exit state `[BH, NC, Dk, Dv]`."""
-    bh, seq, dk = q.shape
-    nchunks = seq // chunk
-    if decay == "none":
-        g = jnp.zeros((bh, seq, 1), q.dtype)
-    elif decay == "per_head":
-        g = g[..., None]
-    state = jnp.zeros((bh, dk, u.shape[2]), q.dtype)
-    outs, corrected, exits = [], [], []
-    for c in range(nchunks):
+PACKED_SPANS = ((0, 40, False), (40, 64, True), (104, 26, False), (130, 20, True))
+"""A packed row of 150 tokens as a chunk table lays it (`composites.chunked`): documents starting at tokens 40
+and 130, each starting a chunk of its own, a chunk and a tail between them, the row's first continuing the
+state it enters with; each chunk's first token, its tokens and whether it starts a document."""
+
+
+def _packed_table(length: int) -> jax.Array:
+    """`PACKED_SPANS`' table, `int32 [1, NC, 3]`, with an entry past the row's last chunk of no tokens."""
+    return jnp.asarray([[*((first, n, int(reset)) for first, n, reset in PACKED_SPANS), (length, 0, 0)]],
+                       jnp.int32)
+
+
+def _chunked_wy_forward(q, k, u, w, g, h0, *, decay: str, delta_rule: bool):
+    """The chunked recurrence the chunked composites compute, a token at a time within each of
+    `PACKED_SPANS`' chunks from the state entering it (zero where it starts a document): each token's
+    corrected value `V_new = U - W H_c` under the delta rule (else `U`), the state `S_t = 2^(g_t - g_{t-1})
+    S_{t-1} + k_t V_new_t^T` (`g` the chunk's cumulative base-2 log decay, a head's `[B, T, H]` or a key
+    dimension's `[B, T, H, Dk]`, zero before its first token) and the output `S_t^T q_t`, over `[B, T, H, D]`
+    operands (`q`, `k` a value head's). Returns the outputs, the corrected values, each chunk's entering
+    state `[B, H, NC, Dk, Dv]` (the entry past the row's zero) and the final state."""
+    g = (jnp.zeros((*q.shape[:3], 1), q.dtype) if decay == "none"
+         else g[..., None] if decay == "per_head" else g)
+    state, entering = h0, []
+    outs, corrected = jnp.zeros(u.shape, u.dtype), jnp.zeros(u.shape, u.dtype)
+    for first, tokens, reset in PACKED_SPANS:
+        state = jnp.zeros_like(state) if reset else state
         entry, before = state, jnp.zeros_like(g[:, 0])
-        for t in range(c * chunk, (c + 1) * chunk):
-            v_new = u[:, t] - jnp.einsum("bk,bkv->bv", w[:, t], entry) if delta_rule else u[:, t]
+        entering.append(entry)
+        for t in range(first, first + tokens):
+            v_new = u[:, t] - jnp.einsum("bhk,bhkv->bhv", w[:, t], entry) if delta_rule else u[:, t]
             state = (jnp.exp2(g[:, t] - before)[..., None] * state
-                     + jnp.einsum("bk,bv->bkv", k[:, t], v_new))
+                     + jnp.einsum("bhk,bhv->bhkv", k[:, t], v_new))
             before = g[:, t]
-            outs.append(jnp.einsum("bk,bkv->bv", q[:, t], state))
-            corrected.append(v_new)
-        exits.append(state)
-    return jnp.stack(outs, 1), jnp.stack(corrected, 1), jnp.stack(exits, 1)
+            outs = outs.at[:, t].set(jnp.einsum("bhk,bhkv->bhv", q[:, t], state))
+            corrected = corrected.at[:, t].set(v_new)
+    entering.append(jnp.zeros_like(state))
+    return outs, corrected, jnp.stack(entering, 2), state
 
 
 @pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
 def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients(decay, delta_rule):
     """`rime.recurrence_chunk_bwd_dq_dh` then `rime.recurrence_chunk_bwd_wy_key` (their decompositions, in
-    float64) give the chunked recurrence's gradients (`_chunked_wy_forward`, differentiated by JAX a token at
-    a time): the corrected values' `dV_new`, the queries' and keys', the WY rows' `dW` under the delta rule
-    and the cumulative log decay's `dG`, each within float64's rounding of the oracle's, the second taking
-    `dV_new` under the delta rule alone, as Rime's kernel does (their earlier decompositions passed the
-    output's cotangent as `dV_new`, left the carry undecayed and `dG` zero)."""
+    float64) over a packed row's chunk table (`PACKED_SPANS`, its entering state and its final state's
+    gradient given, two value heads reading one key head) give the chunked recurrence's gradients
+    (`_chunked_wy_forward`, differentiated by JAX a token at a time): the corrected values' `dV_new`, the
+    entering state's, each value head's queries' and keys', the WY rows' `dW` under the delta rule and the
+    cumulative log decay's `dG`, each within float64's rounding of the oracle's over a chunk's sums and the
+    carry's; the second takes `dV_new` under the delta rule alone, as Rime's kernel does."""
     rng = np.random.default_rng(19610)
-    bh, chunk, nchunks, dk, dv = 2, 4, 3, 5, 6
-    seq = chunk * nchunks
+    length, key_heads, heads, dk, dv = 150, 1, 2, 5, 6
     with jax.enable_x64(new_val=True):
         def normal(*shape):
             return jnp.asarray(rng.standard_normal(shape) / 2, jnp.float64)
 
-        q, k, w, u, dout = (normal(bh, seq, width) for width in (dk, dk, dk, dv, dv))
-        steps = -rng.uniform(0.05, 0.5, (bh, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ())))
-        g = jnp.asarray(np.cumsum(steps, axis=2).reshape(bh, seq, *steps.shape[3:]))
-        forward = functools.partial(_chunked_wy_forward, chunk=chunk, decay=decay, delta_rule=delta_rule)
-        _, v_new, exits = forward(q, k, u, w, g)
-        wanted = jax.grad(lambda *args: jnp.sum(dout * forward(*args)[0]), argnums=(0, 1, 2, 3, 4))(
-            q, k, u, w, g)
-        decayed = (g,) if decay != "none" else ()
-        weighed = (w,) if delta_rule else ()
-        dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
-            q, k, dout, *weighed, *decayed, decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
+        q, k = normal(1, length, key_heads, dk), normal(1, length, key_heads, dk)
+        w, u, dout = normal(1, length, heads, dk), normal(1, length, heads, dv), normal(1, length, heads, dv)
+        h0, dfinal = normal(1, heads, dk, dv), normal(1, heads, dk, dv)
+        steps = -rng.uniform(0.05, 0.5, (1, length, heads, *((dk,) if decay == "per_key_dim" else ())))
+        g = jnp.asarray(np.concatenate(
+            [np.cumsum(steps[:, first:first + n], axis=1) for first, n, _ in PACKED_SPANS], axis=1))
+        qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q, k))
+        forward = functools.partial(_chunked_wy_forward, decay=decay, delta_rule=delta_rule)
+        _, v_new, entering, _ = forward(qv, kv, u, w, g, h0)
+
+        def loss(*operands):
+            out, _, _, final = forward(*operands)
+            return jnp.sum(dout * out) + jnp.sum(dfinal * final)
+
+        wanted = jax.jit(jax.grad(loss, argnums=tuple(range(6))))(qv, kv, u, w, g, h0)
+        table, decayed = _packed_table(length), None if decay == "none" else g
+        exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
+            q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule)
         found = composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed, decay=decay,
-            delta_rule=delta_rule, requested_chunk_size=chunk)
-    pairs = [(dv_new, wanted[2], "dV_new"), (found[0], wanted[0], "dQ"), (found[1], wanted[1], "dK"),
-             *([(found[2], wanted[3], "dW")] if delta_rule else []),
+            q, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table, decay=decay,
+            delta_rule=delta_rule)
+    pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
+             (found[1], wanted[1], "dK"), *([(found[2], wanted[3], "dW")] if delta_rule else []),
              *([(found[-1], wanted[4], "dG")] if decay != "none" else [])]
     for got, want, label in pairs:
-        assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=64)
+        assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=4 * CHUNK)
 
 
 def _fused_decode_operands(tokens: int | None) -> tuple:
@@ -1542,35 +1561,39 @@ def _fused_decode_operands(tokens: int | None) -> tuple:
 
 @NATIVE_RIME
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
-def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay, delta_rule):
-    """The chunked backward composites' operands as Dew hands them over (bf16 queries, keys and values,
-    fp32 decays and states, `dV_new` under the delta rule alone), lowered for an sm103 at Rime's chunk of
-    64: each compiles to Rime's native kernel, the reverse carry's handing the second its adjoints."""
+def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
+    """The chunked delta rule's forward and backward (`rime_delta.rule`) over a packed row's chunk table
+    (`PACKED_SPANS`) as a layer hands them over (bf16 queries, keys and values, fp32 gates, decays and
+    states, two value heads 64 wide reading one key head), lowered for an sm103: each of its six launches
+    compiles to Rime's native kernel, none spilling."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import rime_delta
     from dew.nn.kernels.templates import assembled
 
-    bh, seq, chunk, width = 2, 128, 64, 64
-    vectors = [jax.ShapeDtypeStruct((bh, seq, width), jnp.bfloat16) for _ in range(5)]
+    length, key_heads, heads, width = 150, 1, 2, 64
+    keys = jax.ShapeDtypeStruct((1, length, key_heads, width), jnp.bfloat16)
+    values = jax.ShapeDtypeStruct((1, length, heads, width), jnp.bfloat16)
+    gates = jax.ShapeDtypeStruct((1, length, heads), jnp.float32)
     decays = ([] if decay == "none" else
-              [jax.ShapeDtypeStruct((bh, seq, *((width,) if decay == "per_key_dim" else ())), jnp.float32)])
-    exits = jax.ShapeDtypeStruct((bh, seq // chunk, width, width), jnp.float32)
+              [jax.ShapeDtypeStruct((1, length, heads, *((width,) if decay == "per_key_dim" else ())),
+                                    jnp.float32)])
+    state = jax.ShapeDtypeStruct((1, heads, width, width), jnp.float32)
 
-    def backward(q, k, dout, w, v_new, exits, *decayed):
-        dh_chunks, _, dv_new = composites.recurrence_chunk_bwd_dq_dh(
-            q, k, dout, *((w,) if delta_rule else ()), *decayed, decay=decay, delta_rule=delta_rule,
-            requested_chunk_size=chunk)
-        return composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, exits, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed,
-            decay=decay, delta_rule=delta_rule, requested_chunk_size=chunk)
+    def trained(q, k, v, beta, h0, *decayed):
+        def rule(q, k, v, beta, h0, *decayed):
+            return rime_delta.rule(q, k, v, decayed[0] if decayed else None, beta, h0, _packed_table(length),
+                                   width ** -0.5, decay, True)
+        outputs, pulled = jax.vjp(rule, q, k, v, beta, h0, *decayed)
+        return pulled(outputs)
 
-    lowered = lowered_for(backward, (*vectors, exits, *decays), "sm103")
-    names = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
-    assert sorted(names) == ["recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key"], names
+    lowered = lowered_for(trained, (keys, keys, values, gates, state, *decays), "sm103")
+    names = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
+    assert names == sorted(f"recurrence_chunk_{name}" for name in ("wu", "h", "o", "wu_bwd", "bwd_dq_dh",
+                                                                    "bwd_wy_key")), names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert len(native) == 2 and all(each.spills == 0 for each in native), native
+    assert len(native) == 6 and all(each.spills == 0 for each in native), native
 
 
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])

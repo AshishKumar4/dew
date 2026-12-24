@@ -65,6 +65,11 @@ def _tokened(y, at, held, length: int, dtype):
     return jnp.zeros((batch, length, *y.shape[3:]), dtype).at[rows, place].set(flat, mode="drop")
 
 
+def _wide(x):
+    """`x` in at least fp32, as the launches hold their states, gates and decays' gradients."""
+    return x.astype(jnp.promote_types(x.dtype, jnp.float32))
+
+
 def _grouped(x, heads: int):
     """A key head's operand `[..., Hk, D]` at each of the `heads` value heads reading it (`h // (Hv / Hk)`).
     """
@@ -147,7 +152,7 @@ def _h_decomp(*operands, decay: str, has_state_in: bool = False, has_state_out: 
               has_chunks: bool = False, **attrs):
     """The state launch's meaning: each chunk's entering state `H_c` (zero where it starts a document), `V_new
     = U - W H_c` in the tokens' dtype, `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T V_new`, a chunk of no
-    tokens leaving the state as it is; with `has_state_out` the last."""
+    tokens leaving the state as it is, its entering state zero; with `has_state_out` the last."""
     del attrs
     k, w, u = operands[:3]
     (g, h0, table), _ = _take_optional(operands, 3, decay != "none", has_state_in, has_chunks)
@@ -158,17 +163,19 @@ def _h_decomp(*operands, decay: str, has_state_in: bool = False, has_state_out: 
     kc, wc, uc = (_chunked(x, at, held) for x in (_grouped(k, heads), w, u))
     gc = _chunked(g, at) if g is not None else jnp.zeros(uc.shape[:4], jnp.float32)
     fall = _fall(gc, last, per_key)
-    h = (jnp.zeros((batch, heads, k.shape[-1], dv), jnp.float32) if h0 is None else h0.astype(jnp.float32))
+    h = jnp.zeros((batch, heads, k.shape[-1], dv), uc.dtype) if h0 is None else _wide(h0)
 
     def step(state, chunk):
         kc_, wc_, uc_, gc_, fall_, starts, tokens = chunk
         state = jnp.where(starts[:, None, None, None], 0.0, state)
-        corrected = (uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype).astype(jnp.float32)
+        corrected = _wide((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
         kept = _scaled(kc_, (fall_[:, None] if per_key else fall_[:, None, :]) - gc_)
         after = _decayed(state, fall_, per_key) + jnp.einsum("bihd,bihv->bhdv", kept, corrected)
-        return jnp.where((tokens > 0)[:, None, None, None], after, state), (state, corrected)
+        some = (tokens > 0)[:, None, None, None]
+        return jnp.where(some, after, state), (jnp.where(some, state, 0.0), corrected)
 
-    starts, tokens = table[..., 2] != 0, table[..., 1]
+    tokens = table[..., 1]
+    starts = (table[..., 2] != 0) & (tokens > 0)
     xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, fall, starts, tokens))
     final, (entering, corrected) = lax.scan(step, h, xs)
     v_new = _tokened(jnp.moveaxis(corrected, 0, 1), at, held, length, u.dtype)
@@ -199,7 +206,7 @@ def _o_decomp(*operands, decay: str, has_chunks: bool = False, **attrs):
     at, held, _ = _laid(table, length)
     qc, kc, vc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), v_new))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
-    entering = jnp.einsum("bnihd,bhndv->bnihv", _scaled(qc, gc), states.astype(jnp.float32))
+    entering = jnp.einsum("bnihd,bhndv->bnihv", _scaled(qc, gc), _wide(states))
     within = jnp.einsum("bnhij,bnjhv->bnihv", _scores(qc, kc, gc, per_key), vc)
     return _tokened(entering + within, at, held, length, v_new.dtype)
 
@@ -229,8 +236,9 @@ def _wu_bwd_decomp(*operands, decay: str, has_chunks: bool = False, **attrs):
     else:
         (w, u, a), pulled = jax.vjp(meaning, *wide, g.astype(jnp.float32))
     grads = pulled((dw.astype(w.dtype), du.astype(u.dtype), jnp.zeros_like(a)))
-    dk, dv, dbeta = grads[0].astype(k.dtype), grads[1].astype(v.dtype), grads[2].astype(jnp.float32)
-    return (dk, dv, dbeta) if g is None else (dk, dv, dbeta, grads[3].astype(jnp.float32))
+    dk, dv, dbeta = grads[0].astype(k.dtype), grads[1].astype(v.dtype), _wide(grads[2]).astype(
+        _wide(beta).dtype)
+    return (dk, dv, dbeta) if g is None else (dk, dv, dbeta, grads[3].astype(_wide(g).dtype))
 
 
 def recurrence_chunk_wu_bwd(k, v, beta, inverse, dw, du, g=None, chunks=None, *, decay: str = "per_head",
@@ -248,7 +256,7 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's causal decayed
     scores, `K_dec = K 2^(g_last - g)`) in the tokens' dtype; `dH_c = 2^g_last dH_{c+1} + Q_dec^T dO`, less
     `W^T dV_new` under the delta rule, zero leaving a chunk that starts a document, a chunk of no tokens
-    passing it on."""
+    passing it on, its own zero."""
     del attrs
     q, k, dout = operands[:3]
     (w, g, dh_final, table), _ = _take_optional(operands, 3, delta_rule, decay != "none", has_state_out,
@@ -264,8 +272,7 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     fall = _fall(gc, last, per_key)
     kept = _scaled(kc, (fall[:, :, None] if per_key else fall[:, :, None, :]) - gc)
     seen = _scaled(qc, gc)
-    carry0 = (jnp.zeros((batch, heads, dk, dv), jnp.float32) if dh_final is None
-              else dh_final.astype(jnp.float32))
+    carry0 = jnp.zeros((batch, heads, dk, dv), doc.dtype) if dh_final is None else _wide(dh_final)
 
     def back(dh, chunk):
         s, kept_, seen_, do_, w_, fall_, starts, tokens = chunk
@@ -274,7 +281,8 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
         if delta_rule:
             before = before - jnp.einsum("bjhd,bjhv->bhdv", w_, dcorrected)
         before = jnp.where(starts[:, None, None, None], 0.0, before)
-        return jnp.where((tokens > 0)[:, None, None, None], before, dh), (dh, dcorrected)
+        some = (tokens > 0)[:, None, None, None]
+        return jnp.where(some, before, dh), (jnp.where(some, dh, 0.0), dcorrected)
 
     starts, tokens = table[..., 2] != 0, table[..., 1]
     xs = tuple(jnp.moveaxis(x, 1, 0) for x in (scores, kept, seen, doc, wc, fall, starts, tokens))
@@ -309,7 +317,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     at, held, last = _laid(table, length)
     qc, kc, vc, doc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), v_new, dout))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
-    entering, dh = states.astype(jnp.float32), exits.astype(jnp.float32)
+    entering, dh = _wide(states), _wide(exits)
     fall = _fall(gc, last, per_key)
     decays = _decays(gc, per_key)
     ds = jnp.einsum("bnihv,bnjhv->bnhij", doc, vc)
@@ -334,7 +342,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
         at_last = (jnp.arange(CHUNK) == last[..., None])[..., None, None]
         terms = terms + jnp.where(at_last, end[:, :, None], 0)
         dg = jnp.log(2.0) * (terms if per_key else jnp.sum(terms, axis=-1))
-        grads.append(_tokened(dg, at, held, length, jnp.float32))
+        grads.append(_tokened(dg, at, held, length, _wide(g).dtype))
     return tuple(grads)
 
 

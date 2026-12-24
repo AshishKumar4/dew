@@ -34,7 +34,7 @@ def chunk_table(starts, segments: int):
 
     def row(begins_row, marked_row):
         (first,) = jnp.nonzero(begins_row, size=count, fill_value=length)
-        after = jnp.concatenate([first[1:], jnp.full((1,), length, jnp.int32)])
+        after = jnp.append(first[1:], length)
         taken = jnp.minimum(after, length) - first
         real = first < length
         start = jnp.where(real, first, 0)
@@ -66,9 +66,10 @@ def _cumulated(g, begins):
 
 def _uncumulated(dg, begins):
     """`_cumulated`'s transpose: each token's natural log decay's gradient from the cumulative exponents',
-    the later tokens' of its chunk summed (`begins` their first tokens')."""
+    the later tokens' of its chunk summed and scaled into base 2 as the forward's were (`begins` their first
+    tokens')."""
     ends = jnp.concatenate([begins[:, 1:], jnp.ones_like(begins[:, :1])], axis=1)
-    flipped = _cumulated(jnp.flip(dg, axis=1) / RCP_LN2, jnp.flip(ends, axis=1))
+    flipped = _cumulated(jnp.flip(dg, axis=1), jnp.flip(ends, axis=1))
     return jnp.flip(flipped, axis=1)
 
 
@@ -92,11 +93,10 @@ def _forward(query, key, value, g, beta, state, chunks, scale: float, decay: str
     exps = None if g is None else _cumulated(g, begins)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
-    gates = beta.astype(jnp.float32)
-    w, inverse, states, v_new, final = _walk(key, value, gates, exps, state, chunks, decay)
+    w, inverse, states, v_new, final = _walk(key, value, beta, exps, state, chunks, decay)
     out = _rime_composites.recurrence_chunk_o(scaled, key, v_new, states, exps, chunks, decay=decay)
     memory = checkpoint_name((w, inverse, states, v_new), Residual.DELTA_MEMORY) if keep else None
-    return (out, final), (scaled, key, value, gates, exps, begins, state, chunks, memory)
+    return (out, final), (scaled, key, value, beta, exps, begins, state, chunks, memory)
 
 
 def _backward(scale: float, decay: str, keep: bool, residual, cotangent):
@@ -133,10 +133,10 @@ rule = derivatives.bind(
 """The chunked delta rule on Rime's launches, `(out, final)`: queries and keys `[B, T, Hk, Dk]` (normalized as
 the layer wants them), values `[B, T, Hv, Dv]` (value head `i` reading key head `i // (Hv / Hk)`), the natural
 log decay a token `g` (`[B, T, Hv]` a head's, `[B, T, Hv, Dk]` a key dimension's, None without one), the write
-gates `[B, T, Hv]`, each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, and a packed row's chunk table
-(`chunk_table`) or None; `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the
-backward reads the forward's memory or rebuilds it (`recomputed_memory`). The output in the values' dtype, the
-final state fp32."""
+gates `[B, T, Hv]` fp32, each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, and a packed row's chunk
+table (`chunk_table`) or None; `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether
+the backward reads the forward's memory or rebuilds it (`recomputed_memory`). The output in the values' dtype,
+the final state fp32."""
 
 
 def local_rule(query, key, value, g, beta, state, starts=None, *, segments: int | None, scale: float):
@@ -146,5 +146,5 @@ def local_rule(query, key, value, g, beta, state, starts=None, *, segments: int 
     taking `state` unless it begins a document of its own."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     chunks = None if starts is None else chunk_table(starts, segments)
-    return rule(query, key, value, None if g is None else g.astype(jnp.float32), beta,
-                state.astype(jnp.float32), chunks, scale, decay, not recomputed_memory())
+    wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
+    return rule(query, key, value, *wide, chunks, scale, decay, not recomputed_memory())

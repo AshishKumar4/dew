@@ -20,6 +20,14 @@ from .attention import (
     qsa_attention_bwd,
     qsa_attention_fwd,
 )
+from .chunked import (
+    recurrence_chunk_bwd_dq_dh,
+    recurrence_chunk_bwd_wy_key,
+    recurrence_chunk_h,
+    recurrence_chunk_o,
+    recurrence_chunk_wu,
+    recurrence_chunk_wu_bwd,
+)
 from .common import (
     COMPOSITE_NAMES,
     COMPOSITE_VERSION,
@@ -35,8 +43,6 @@ from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
     recurrence,
-    recurrence_chunk_bwd_dq_dh,
-    recurrence_chunk_bwd_wy_key,
     recurrence_step,
     recurrence_step_staged,
 )
@@ -90,6 +96,10 @@ __all__ = [
     "recurrence",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
+    "recurrence_chunk_h",
+    "recurrence_chunk_o",
+    "recurrence_chunk_wu",
+    "recurrence_chunk_wu_bwd",
     "recurrence_step",
     "recurrence_step_staged",
     "reduction",

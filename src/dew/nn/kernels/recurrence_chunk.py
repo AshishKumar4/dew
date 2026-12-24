@@ -1891,26 +1891,26 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     unless its first token begins a document of its own."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
-    B, _, Hv, Dv = value.shape
     scale = key.shape[-1] ** -0.5 if scale is None else scale
-    state = (varying_like(jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32), query, key, value, beta)
-             if state is None else state.astype(jnp.float32))
     segments = None if starts is None else query.shape[1] if max_segments is None else max_segments
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
-    local = functools.partial(rime_delta.local_rule, segments=segments, scale=scale)
-    operands, specs = [query, key, value, g, beta, state], [four, four, four, decays, three, memory]
-    if starts is not None:
-        operands.append(jnp.asarray(starts, bool))
-        specs.append(resets)
-    if g is None:
-        local = functools.partial(_without, local, 3)
-        del operands[3], specs[3]
-    return manual_map(local, tuple(specs), (four, memory))(*operands)
+    operands = (query, key, value, g, beta, state, None if starts is None else jnp.asarray(starts, bool))
+    specs = (four, four, four, decays, three, memory, resets)
+    absent = tuple(at for at, x in enumerate(operands) if x is None)
+    local = functools.partial(_without, functools.partial(rime_delta.local_rule, segments=segments,
+                                                          scale=scale), absent)
+    present = [at for at, x in enumerate(operands) if x is not None]
+    return manual_map(local, tuple(specs[at] for at in present), (four, memory))(
+        *(operands[at] for at in present))
 
 
-def _without(function, at: int, *operands):
-    """`function` of `operands` with None at `at`: a shard map's operand of nothing."""
-    return function(*operands[:at], None, *operands[at:])
+def _without(function, absent: tuple[int, ...], *operands):
+    """`function` of `operands` with None at each of `absent`, ascending: a shard map's operands of
+    nothing."""
+    operands = list(operands)
+    for at in absent:
+        operands.insert(at, None)
+    return function(*operands)
 
 
 def _shard_specs(shape: tuple[int, ...], key_heads: int, decay_ndim: int) -> tuple:
