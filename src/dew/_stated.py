@@ -1,5 +1,5 @@
 """One statement of a user's code and the values it reads, as a canonical versioned digest equal in every
-process that holds an equal value (`stated`): what a rung record's key holds of a model
+process that holds an equal value, iterated alike (`stated`): what a rung record's key holds of a model
 (`dew.training.rungs`), a program's trees as its digest states them (`dew.nn.kernels.options.program_digest`)
 and what holds a data step's own code (`dew.data.plan.StepIdentity`), which reads no training module.
 
@@ -746,7 +746,10 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
            own: bool = True, here: bool = False) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.StatedWalk`); with `own` False, a value
+    holds an equal value iterated alike, computed in `O(V + E + B)` via Rime (`rime.StatedWalk`): a mapping's
+    and a set's members in the order they iterate, which code reading them traces in (a set of strings
+    iterates as its process's hash seed orders it, so two seeds may state it, and trace from it, apart); a
+    config key (`config_key`) states them in no order. With `own` False, a value
     that holds a user's own code has none (`Unestablished`), nor one that holds an array on a device (a
     program closing over a model's weights, which naming it would read whole); with `here`, a device of this
     process's is stated by its place among them, so each process of a run states alike what it does on its
