@@ -400,7 +400,7 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
 
     # A release's widths: attention heads 256 wide, a quarter turned, the indexer's 64-wide heads
     # turned by the layer's own tables over as many dims (`rope.rotate`); the gated delta nets' heads 128
-    # wide, whose short conv's pieces lay whole warpgroups of channels (`short_conv.SUPPORTS`' 'blocks').
+    # wide, their short conv's normalised pieces too.
     indexed = {"mixer": {"class": "qsa_attention", "fields": {**QSA, "indexer_head_dim": 64}}}
     delta = {"mixer": {"class": "gated_delta_net", "fields": {
         **GATED_DELTA, "linear_key_head_dim": 128, "linear_value_head_dim": 128}}}

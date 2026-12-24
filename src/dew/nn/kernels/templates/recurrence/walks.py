@@ -1,28 +1,76 @@
-"""A channel walk on Mosaic GPU, the recurrences whose state is a few values a channel (the diagonal scan,
-`diagonal`; RWKV4's WKV, `wkv4`): a program takes a row, a span of its tokens and a block of channels, each
-thread its channels walking the span's tokens in order, the short conv's layout (`conv`): each token's
-channels read in whole lines, no exchange between threads. A call over several spans summarises each,
-XLA's associative scan joins the summaries for each span's entering state, and a launch walks each span
-from its own.
-"""
+"""A channel walk on Mosaic GPU, the recurrences whose state is a few values a channel (RWKV4's WKV, `wkv4`;
+the diagonal scan walks on Rime's channel walk, `dew.nn.kernels.diagonal`): a program takes a row, a span of
+its tokens and a block of channels, each thread its channels walking the span's tokens in order: each token's
+channels read in whole lines, no exchange between threads. A call over several spans summarises each, XLA's
+associative scan joins the summaries for each span's entering state, and a launch walks each span from its
+own."""
 
 import dataclasses
 from collections.abc import Callable
 
+import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime import facts as cost
 from dew.algebra import scaled
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import mosaic, outputs, scan
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.recurrence import conv
 
-TURN = conv.UNROLLED
-"""The tokens a turn of a walk reads at once, their loads issued before the first is used (`conv.UNROLLED`);
-a backward keeps its state a turn."""
+TURN = 8
+"""The tokens a turn of a walk reads at once, their loads issued before the first is used, so the loads
+overlap (a token a turn, each load's latency was the walk's); a backward keeps its state a turn."""
+
+TOKENS = 64
+"""The fewest tokens a program walks where the call has them: its spans whole multiples of them (`span`)."""
+
+
+def _tokens(length: int) -> int:
+    """The tokens a span of a call of `length` is a multiple of: `TOKENS`, or the call's own where shorter."""
+    return min(TOKENS, length)
+
+
+def _kept(kept, value: jax.Array) -> jax.Array:
+    """`value` where the scalar `kept` holds, else zeros (`mosaic.laid`)."""
+    return jnp.where(mosaic.laid(kept, value), value, jnp.zeros_like(value))
+
+
+def channels_at(ref, row, token, columns, length: int):
+    """`ref`'s program's channels (`columns`) at `token` of `row`, fp32, zero before the row's first and
+    past its last."""
+    return _loaded_at(ref, row, token, columns, length).astype(jnp.float32)
+
+
+def _loaded_at(ref, row, token, columns, length: int):
+    """`channels_at`'s channels as loaded, in `ref`'s dtype: a 16-bit pair a register."""
+    inside = (token >= 0) & (token < length)
+    at = ref.at[row, jnp.clip(token, 0, length - 1), columns]
+    return _kept(inside, plgpu.load(at, layout=scan.blocked(columns.size), optimized=False))
+
+
+def stored_where(ref, at: tuple, value, when) -> None:
+    """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own), `ref`
+    a launch's output (`scan.owned_store`)."""
+    @pl.when(when)
+    def _():
+        scan.owned_store(ref.at[at], value.astype(ref.dtype))
+
+
+def span(length: int, rows: int, programs: int, target: targets.GpuTarget, resident: int,
+         most: int | None = None) -> int:
+    """The tokens a program of a call of `rows` rows of `length` tokens walks, `programs` a row's channels
+    taking: whole multiples of `_tokens`, the row's spans those whose launch finishes soonest as its waves run
+    (`cost.waved_spans`), a wave the device's multiprocessors' `resident` programs each (one where no fact
+    states its multiprocessors), among those of at most `most` tokens where given (the checkpoints' room,
+    `walk`)."""
+    tokens = _tokens(length)
+    blocks = -(-length // tokens)
+    wave = cost.wave(target.multiprocessors, resident)
+    fewest = 1 if most is None else -(-blocks // (most // tokens))
+    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave, fewest)) * tokens
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,7 +109,7 @@ def walk(rows: int, length: int, channels: int, lanes: int, fields: int, family:
          interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels, `lanes` a
     program, its backward keeping `fields` fp32 vectors of them a turn (`Walk.checkpoints`): its tokens as
-    many as leave its launch's waves soonest done (`conv.span`), each multiprocessor holding as many programs
+    many as leave its launch's waves soonest done (`span`), each multiprocessor holding as many programs
     as fit at a thread's most registers, as its launch compiles them (`resources.thread_programs`), among the
     spans of whole turns whose checkpoints each of those programs' share of a multiprocessor's shared memory
     holds (`resources.program_shared`), as its kernel allocates them (`resources.shared_bytes`)."""
@@ -82,8 +130,8 @@ def walk(rows: int, length: int, channels: int, lanes: int, fields: int, family:
         while least < most:
             middle = (least + most + 1) // 2
             least, most = (middle, most) if staged(middle) <= shared else (least, middle - 1)
-    span = conv.span(length, rows, channels // lanes, target, resident, most * TURN)
-    return Walk(rows, length, channels, whole(span, TURN), lanes, fields, family, interpret)
+    tokens = span(length, rows, channels // lanes, target, resident, most * TURN)
+    return Walk(rows, length, channels, whole(tokens, TURN), lanes, fields, family, interpret)
 
 
 class Program:
@@ -99,7 +147,7 @@ class Program:
 
     def channels(self, ref, token):
         """`ref`'s channels at `token`, fp32, zero outside the row."""
-        return conv.channels_at(ref, self.row, token, self.columns, self.shape.length)
+        return channels_at(ref, self.row, token, self.columns, self.shape.length)
 
     def parameter(self, ref):
         """A `[D]` parameter's channels, fp32."""
@@ -120,13 +168,13 @@ class Program:
 
     def summary(self, ref):
         """`ref`'s channels at this program's span (`[B, spans, D]`)."""
-        return conv.channels_at(ref, self.row, self.block, self.columns, self.shape.spans)
+        return channels_at(ref, self.row, self.block, self.columns, self.shape.spans)
 
     def summarised(self, ref, value) -> None:
         scan.owned_store(ref.at[self.row, self.block, self.columns], value)
 
     def stored(self, ref, token, value) -> None:
-        conv.stored_where(ref, (self.row, token, self.columns), value, token < self.shape.length)
+        stored_where(ref, (self.row, token, self.columns), value, token < self.shape.length)
 
     def turns(self, body: Callable, carried, *, reverse: bool = False):
         """`body(turn, tokens, carried)` over the span's turns, `turn` its index and `tokens` its `TURN`
@@ -213,24 +261,6 @@ def fresh(shape: Walk, starts):
         return jnp.zeros((shape.rows, shape.spans, 1), bool)
     padded = jnp.pad(jnp.asarray(starts, bool), ((0, 0), (0, shape.spans * shape.span - shape.length)))
     return padded.reshape(shape.rows, shape.spans, shape.span).any(axis=-1)[..., None]
-
-
-RAISES = (64, 32, 16, 8, 4, 2, 1)
-"""The powers of two a product's mantissa is raised by in turn where it falls below `2^(1 - power)`
-(`normalised`), which bring any normal mantissa back to `[1, 2)`."""
-
-
-def normalised(mantissa, exponent):
-    """A product's mantissa raised back to `[1, 2)` by `RAISES`' powers of two, its exponent (fp32, whole)
-    lowered with each, every step exact: a factor at most one that is normal alone then multiplies a mantissa
-    of at least one, and the product stays normal (a mantissa raised only to `[1/2, 1]` times a decay of
-    e^-87.25 fell below float32's least normal, ReviewRecurrenceBatch). Zero stays zero, its exponent lowered,
-    which `extended` reads as zero."""
-    for power in RAISES:
-        low = mantissa < 2.0 ** (1 - power)
-        mantissa = jnp.where(low, mantissa * 2.0 ** power, mantissa)
-        exponent = jnp.where(low, exponent - float(power), exponent)
-    return mantissa, exponent
 
 
 LARGE = 2.0 ** 64
@@ -320,17 +350,6 @@ def multiplied(first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
 def added(first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
     """Two scaled values' sum (`scaled.add`), held (`held`)."""
     return held(scaled.add(first, second))
-
-
-def chosen(condition, first: scaled.Scaled, second: scaled.Scaled) -> scaled.Scaled:
-    """`first` where `condition`, else `second` (`scaled.where`), held."""
-    return held(scaled.where(condition, first, second))
-
-
-def zero_decay(decay: scaled.Scaled):
-    """Whether a span's decay is numerically zero (a gate of -inf): not a cut, which a flag carries (an
-    infinite value entering it is NaN, as the walk's `0 inf`)."""
-    return decay.significand == 0
 
 
 def valued(value: scaled.Scaled):
