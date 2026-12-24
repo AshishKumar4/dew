@@ -915,9 +915,11 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
         out, final = document_by_document(hooks, operands)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    # The gate widens the truth's inputs (`reference_error._truth_and_terms`), its outputs theirs.
+    truth = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands)))
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
                     functools.partial(entered_draw, hooks), f"rime {hooks} a forked call's documents", seeds=8,
-                    truth_fn=jax.jit(with_gradients(theirs)))
+                    truth_fn=truth)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
