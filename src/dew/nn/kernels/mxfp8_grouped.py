@@ -113,7 +113,7 @@ and supported on T4/sm75 and CPU)."""
 
 def admits_named() -> bool:
     """Whether the active `GROUPED_MATMUL` selection targets `MXFP8_GROUPED` rather than another named
-    grouped kernel (such as `'mosaic'`, `'rime'`, or `'cutlass'`)."""
+    grouped kernel (such as `'rime'` or `'mosaic'`)."""
     return generation.kernel_named(generation.Choice.GROUPED_MATMUL) in _NAMED_KERNELS
 
 

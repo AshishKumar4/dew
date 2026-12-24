@@ -2300,9 +2300,8 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
               rounded_once: bool = False, laid: bool = False) -> Hook | None:
     """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
     dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
-    where the product's launch takes it (`gemm.epilogue_capable` of the hook itself: not a named CUTLASS, nor
-    a named kernel refusing the product, nor XLA's route, where the bias is added after the product as
-    before). None where the run's low-precision recipe takes the product (it adds its bias by its own rule,
+    where the product's launch takes it (`gemm.epilogue_capable` of the hook itself: not a named kernel
+    refusing the product, nor XLA's route, where the bias is added after the product as before). None where the run's low-precision recipe takes the product (it adds its bias by its own rule,
     a once-rounded one in the caller's fp32 sums that quantize), a mesh splits the bias or the operands (a
     launch refuses a split side, `launched_whole`), or the bias is of another dtype than the output but the
     caller rounds it once with the product (`rounded_once`, `dew.nn.dense._rounds_once`), as flax's

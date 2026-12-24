@@ -160,7 +160,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
     def dense_hook_geometry(self, ba, config, target) -> bool:
         """Whether `config`'s fragment spans every axis the call's hooks need whole: every one, for a
-        launch whose fragments run no hook program (CUTLASS's contract refuses one apart)."""
+        launch whose fragments run no hook program."""
         del ba, config, target
         return True
 

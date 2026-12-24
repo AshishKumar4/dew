@@ -65,8 +65,8 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
 def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, args: tuple, *,
                    element_fn: Callable | None = None, named: bool = False, dense: bool = True):
     """Execute an unfoldable vmapped GEMM preserving named dispatch:
-    - Named `cutlass` / `xla` run through `dispatch_fn` so CUTLASS FFI sequential batching (row 4389) and
-      route selection stay active (raising `KernelRefused` when the named route refuses the call).
+    - Named `xla` runs through `dispatch_fn` so route selection stays active (raising `KernelRefused` when
+      the named route refuses the call).
     - Non-batchable forced kernels (`mosaic`) run the named kernel once a batch
       element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
       each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
@@ -78,7 +78,7 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
     in_axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
     chosen = selection.forced(generation.Choice.GROUPED_MATMUL)
-    batchable = dense and not named and chosen in ('cutlass', 'xla')
+    batchable = dense and not named and chosen == 'xla'
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None or named or not dense:
