@@ -946,8 +946,9 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('entries', [False, True], ids=["slots alone", "entry writes"])
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
-def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
+def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, entries):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
     each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
     `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
@@ -955,14 +956,18 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
     the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
     gradient's walk adding a document's entering gradient to its slot's and a held slot's to its leaver's
-    final, the same launches' arithmetic."""
+    final, the same launches' arithmetic; with `entries` each document adding its entry write to the memory
+    it enters (`Chunk.entry_key`, `Forked.entry`), its gradient the memory's it entered."""
     from dew.nn.kernels import rime_delta
+    from dew.nn.kernels.chunked_launch import Forked
 
     def ours(operands):
         forked = entering_documents(operands)
-        out, final = rime_delta.local_rule(
-            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state, forked.starts,
-            None, forked.loads, forked.stores, segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
+        entry = Forked.of(forked, forked.starts, None, jnp.float32).entry
+        written = None if entry is None else recurrence_chunk._entry_writes(entry, forked.value.shape[2])
+        tokens = (forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state)
+        out, final = rime_delta.local_rule(*tokens, forked.starts, None, forked.loads, forked.stores, written,
+                                           segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
     def alone(hooks, piece):
@@ -976,22 +981,27 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     # The gate widens the truth's inputs (`reference_error._truth_and_terms`), its outputs theirs.
     truth = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands)))
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
-                    ShapedAlike(functools.partial(narrowed_draw, hooks)),
-                    f"rime {hooks} a forked call's documents, against each alone", seeds=8, truth_fn=truth)
+                    ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries)),
+                    f"rime {hooks} a forked call's documents{' with entry writes' * entries}, against each "
+                    "alone", seeds=8, truth_fn=truth)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('entries', [False, True], ids=["slots alone", "entry writes"])
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
-def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks):
-    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call whose
-    documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the row's
-    last memory and every gradient on par from float64 with each document alone on Rime's route
-    (`assert_forked_on_par`, check 1)."""
+def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries):
+    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
+    whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
+    H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
+    terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
+    check 1)."""
     from generation_support import interprets
 
     with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
-        assert_forked_on_par('rime', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
-                             f"rime {hooks} a forked call's documents on its route", seeds=8, alone=True)
+        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries))
+        assert_forked_on_par('rime', hooks, drawn,
+                             f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route",
+                             seeds=8, alone=True)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
@@ -1016,10 +1026,11 @@ def _bf16(operands, *extra):
                                             if getattr(operands, name) is not None})
 
 
-def narrowed_draw(hooks, seed: int):
-    """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
-    recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
-    operands, seeded = entered_draw(hooks, seed)
+def narrowed_draw(hooks, seed: int, entries: bool = False):
+    """`entered_draw`'s operands (its entry writes where `entries`) with their queries, keys, values and write
+    gate in bf16, a 16-bit call as the recurrence template's fast backward trains it
+    (`mainloop_backward.fast_backward_form`)."""
+    operands, seeded = entered_draw(hooks, seed, entries=entries)
     return _bf16(operands, 'beta'), seeded
 
 

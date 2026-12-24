@@ -76,7 +76,7 @@ from . import (
     rime_delta,
     targets,
 )
-from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
+from .chunked_launch import Forked, entry_write, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, decided, forced, select, selected
@@ -1671,11 +1671,10 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
 
 
 def _slots_entered(forked: Forked | None, state) -> tuple[int, int, int] | None:
-    """A forked call's table of memories where each document enters one slot of it (`PortCase.slots`): its
-    given memories, the held its documents leave and its documents; None unforked, or where a document enters
-    more (an entry write, an added slot, a turn)."""
-    if forked is None or state is None or any(part is not None
-                                              for part in (forked.entry, forked.adds, forked.turning)):
+    """A forked call's table of memories where each document enters one slot of it (`PortCase.slots`), with
+    or without its entry write: its given memories, the held its documents leave and its documents; None
+    unforked, or where a document enters more (an added slot, a turn)."""
+    if forked is None or state is None or forked.adds is not None or forked.turning is not None:
         return None
     return state.shape[1], forked.held, forked.loads.shape[1]
 
@@ -1984,19 +1983,22 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
     row's first taking `state` unless its first token begins a document of its own; a forked call's
     (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave; the linear rule's where not `delta`; each query reading the state
-    `state_read` names (`_read_state`)."""
+    Dv]` or of those its documents leave, plus its entry write where it gives them (`Forked.entry`,
+    `_entry_writes`); the linear rule's where not `delta`; each query reading the state `state_read` names
+    (`_read_state`)."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     loads, stores = (None, None) if forked is None else (forked.loads, forked.stores)
+    entries = None if forked is None or forked.entry is None else _entry_writes(forked.entry, value.shape[2])
     operands = (query, key, value, g, beta, state, None if starts is None else jnp.asarray(starts, bool),
-                None if reads is None else reads.astype(dtype), loads, stores)
-    # A forked call's table of memories has its slots beside its rows; its documents' slots are a row's.
+                None if reads is None else reads.astype(dtype), loads, stores, entries)
+    # A forked call's table of memories has its slots beside its rows, as its documents' entry writes; its
+    # documents' slots are a row's.
     table = memory if forked is None else jax.sharding.PartitionSpec(memory[0], None, *memory[1:])
     documents = jax.sharding.PartitionSpec(memory[0], None)
-    specs = (four, four, four, decays, three, table, resets, four, documents, documents)
+    specs = (four, four, four, decays, three, table, resets, four, documents, documents, table)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
         rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held,
@@ -2004,6 +2006,15 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     present = [at for at, x in enumerate(operands) if x is not None]
     return manual_map(local, tuple(specs[at] for at in present), (four, memory))(
         *(operands[at] for at in present))
+
+
+def _entry_writes(entry: tuple, heads: int) -> jax.Array:
+    """A forked call's documents' entry writes `[B, D, Hv, Dk, Dv]` fp32 (`Forked.entry`'s `(key [B, D, R,
+    Hk, Dk], value [B, D, R, Hv, Dv], weight [B, D, Hv])`, each value head's keys its key head's): `weight
+    sum_r key_r value_r^T` (`chunked_launch.entry_write`), each added to the memory its document enters."""
+    key, value, weight = entry
+    key = jnp.repeat(key, heads // key.shape[3], axis=3)
+    return entry_write(jnp.moveaxis(key, 2, 3), jnp.moveaxis(value, 2, 3), weight[..., None, None])
 
 
 def _without(function, absent: tuple[int, ...], *operands):

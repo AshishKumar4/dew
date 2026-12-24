@@ -181,18 +181,31 @@ def recurrence_chunk_wu(k, v, beta, g=None, reads=None, chunks=None, *, decay: s
                  has_chunks=chunks is not None, accurate=accurate, uses_pdl=uses_pdl)
 
 
-def _slots(forks, given: int, held: int) -> dict[str, int]:
+def _slots(forks, given: int, held: int, entries: int = 0) -> dict[str, int]:
     """A forked call's table of memories as its walks' attributes state it (`slots_given`, `slots_held`): its
-    `given` memories and its `held`; none for an unforked call."""
-    return {} if forks is None else {'slots_given': given, 'slots_held': held}
+    `given` memories and its `held`, and its documents' entry writes where it adds them (`slots_entries`);
+    none for an unforked call."""
+    if forks is None:
+        return {}
+    return {'slots_given': given, 'slots_held': held, **({'slots_entries': entries} if entries else {})}
 
 
 def _forks(forks, batch: int, chunks: int):
-    """Each chunk's forks entry (`int32 [B, NC, 2]`, a forked call's): the slot it enters and the held slot it
-    leaves, as the walks hold them to the table; for an unforked call none entered or left."""
+    """Each chunk's forks entry (`int32 [B, NC, 2 or 3]`, a forked call's): the slot it enters, the held slot
+    it leaves and the document whose entry write it adds (-1 for none, and every chunk without entries), as
+    the walks hold them to the table; for an unforked call none entered or left."""
     if forks is None:
-        return jnp.full((batch, chunks), -1, jnp.int32), jnp.zeros((batch, chunks), jnp.int32)
-    return forks[..., 0], forks[..., 1]
+        none = jnp.full((batch, chunks), -1, jnp.int32)
+        return none, jnp.zeros((batch, chunks), jnp.int32), none
+    entered = forks[..., 2] if forks.shape[-1] > 2 else jnp.full(forks.shape[:2], -1, jnp.int32)
+    return forks[..., 0], forks[..., 1], entered
+
+
+def _entry(entries, document):
+    """Each row's document's entry write `[B, Hv, Dk, Dv]` at `document` `[B]` of `entries` `[B, D, Hv, Dk,
+    Dv]` (-1, none)."""
+    taken = jnp.take_along_axis(entries, jnp.maximum(document, 0)[:, None, None, None, None], axis=1)[:, 0]
+    return jnp.where((document >= 0)[:, None, None, None], taken, 0.0)
 
 
 def _slot(memories, slot):
@@ -204,19 +217,23 @@ def _slot(memories, slot):
 
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
               has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
-              slots_given: int = 0, slots_held: int = 0, **attrs) -> tuple[jax.Array, ...]:
+              slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0,
+              **attrs) -> tuple[jax.Array, ...]:
     """The state launch's meaning: each chunk's entering state `H_c` (zero where it starts a document; a
     forked call's document its slot's), `V_new = U - W H_c` in the tokens' dtype (the linear rule's, without
     `delta_rule`, `U` as it comes, no `V_new` returned), `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T
     V_new`, a chunk of no tokens leaving the state as it is, its entering state zero; with `has_state_out` the
-    last, and a forked call's held memories, each the final its document leaves. The linear rule's write gate
-    (`has_write_gate`, its operand after `U`) scales its decayed keys, `K 2^(g_last - g) beta`."""
+    last, and a forked call's held memories, each the final its document leaves; each forked document adding
+    its entry write (`slots_entries`, its operand after the forks table) to the memory it enters. The linear
+    rule's write gate (`has_write_gate`, its operand after `U`) scales its decayed keys, `K 2^(g_last - g)
+    beta`."""
     del attrs
     k, *rest = operands
     w, u = (rest[0], rest[1]) if delta_rule else (None, rest[0])
     first = 3 if delta_rule else 2
-    (gate, g, h0, table, forks), _ = _take_optional(operands, first, has_write_gate, decay != "none",
-                                                     has_state_in, has_chunks, slots_given > 0)
+    (gate, g, h0, table, forks, entries), _ = _take_optional(
+        operands, first, has_write_gate, decay != "none", has_state_in, has_chunks, slots_given > 0,
+        slots_entries > 0)
     batch, length, heads, dv = u.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
@@ -233,12 +250,14 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
 
     def step(carry, chunk):
         state, stored = carry
-        kc_, wc_, uc_, gc_, bc_, fall_, starts, tokens, load, store = chunk
+        kc_, wc_, uc_, gc_, bc_, fall_, starts, tokens, load, store, document = chunk
         some = tokens > 0
         if given is None:
             state = jnp.where(starts[:, None, None, None], 0.0, state)
         else:
             memory = _slot(jnp.concatenate([given, stored], axis=1), load)
+            if entries is not None:
+                memory = memory + _entry(_wide(entries), document)
             state = jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
         corrected = uc_
         if w is not None:
@@ -253,29 +272,32 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
 
     tokens = table[..., 1]
     starts = (table[..., 2] != 0) & (tokens > 0)
-    loads, stores = _forks(forks, batch, table.shape[1])
-    xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, bc, fall, starts, tokens, loads, stores))
+    loads, stores, documents = _forks(forks, batch, table.shape[1])
+    xs = tuple(jnp.moveaxis(x, 1, 0)
+               for x in (kc, wc, uc, gc, bc, fall, starts, tokens, loads, stores, documents))
     (final, stored), (entering, rows) = lax.scan(step, (h, stored), xs)
     states = jnp.moveaxis(entering, 0, 2)
     corrected = (_tokened(jnp.moveaxis(rows, 0, 1), at, held, length, u.dtype),) if delta_rule else ()
     return (states, *corrected, *((final,) if has_state_out else ()), *((stored,) if slots_held else ()))
 
 
-def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, *, beta=None, held: int = 0,
-                       decay: str = "per_head", has_state_out: bool = False, accurate: bool = False,
-                       uses_pdl: bool = False):
+def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entries=None, *, beta=None,
+                       held: int = 0, decay: str = "per_head", has_state_out: bool = False,
+                       accurate: bool = False, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_h`: `(H_c [B, Hv, NC, Dk, Dv], V_new[, H_final][, held])` of keys, the WY
     launch's `W` and `U`, the cumulative decays and the entering state where given, a packed row's table where
     given; a forked call's `forks` table and `h0` its given memories `[B, S', Hv, Dk, Dv]`, `held` the slots
-    its documents leave their finals in. Without `W` the linear rule's (`delta_rule` false): `U` its values as
-    the states take them, no `V_new`, its write gate `beta` `F32 [B, T, Hv]` where given scaling its decayed
-    keys (`has_write_gate`)."""
-    ops = [x for x in (k, w, u, beta, g, h0, chunks, forks) if x is not None]
+    its documents leave their finals in, `entries` `F32 [B, D, Hv, Dk, Dv]` where given each document's entry
+    write, added to the memory it enters (its forks table's third word). Without `W` the linear rule's
+    (`delta_rule` false): `U` its values as the states take them, no `V_new`, its write gate `beta` `F32 [B,
+    T, Hv]` where given scaling its decayed keys (`has_write_gate`)."""
+    ops = [x for x in (k, w, u, beta, g, h0, chunks, forks, entries) if x is not None]
     gated = {} if beta is None else {'has_write_gate': True}
     linear = {} if w is not None else {'delta_rule': False, **gated}
     return _emit("rime.recurrence_chunk_h", _h_decomp, *ops, decay=decay, **linear,
                  has_state_in=h0 is not None, has_state_out=has_state_out, has_chunks=chunks is not None,
-                 **_slots(forks, 0 if h0 is None else h0.shape[1], held),
+                 **_slots(forks, 0 if h0 is None else h0.shape[1], held,
+                          0 if entries is None else entries.shape[1]),
                  accurate=accurate, uses_pdl=uses_pdl)
 
 
@@ -358,16 +380,17 @@ def recurrence_chunk_wu_bwd(k, v, beta, inverse, dw, du, g=None, reads=None, chu
 
 
 def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool = False,
-                  has_chunks: bool = False, slots_given: int = 0, slots_held: int = 0, readout: str = "after",
-                  ranks: int = 1, **attrs):
+                  has_chunks: bool = False, slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0,
+                  readout: str = "after", ranks: int = 1, **attrs):
     """The carry back's meaning, from the last chunk: each chunk's adjoint of the state it leaves `dH_{c+1}`,
-    the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's decayed scores of
-    the state each query reads, `_scores`; `K_dec = K 2^(g_last - g)`) in the tokens' dtype; `dH_c = 2^g_last
-    dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less
-    `W^T dV_new` under the delta rule, zero leaving a chunk that starts a document, a chunk of no tokens
-    passing it on, its own zero. A forked call's document adds the gradient of the state it entered to its
-    slot's, and leaves the state before it none; a storing one's last chunk takes its held slot's up: the
-    given memories' gradients in the entering state's place, the held ones' after."""
+    the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's decayed scores of the
+    state each query reads, `_scores`; `K_dec = K 2^(g_last - g)`) in the tokens' dtype; `dH_c = 2^g_last
+    dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less `W^T dV_new` under the delta rule, zero
+    leaving a chunk that starts a document, a chunk of no tokens passing it on, its own zero. A forked call's
+    document adds the gradient of the state it entered to its slot's, and leaves the state before it none; a
+    storing one's last chunk takes its held slot's up: the given memories' gradients in the entering state's
+    place, the held ones' after, and where its documents add entry writes (`slots_entries`) each one's
+    gradient, the state's it entered, after them (zero for a document entering no chunk)."""
     del attrs
     q, k, dout = operands[:3]
     (w, g, dh_final, table, forks), _ = _take_optional(operands, 3, delta_rule, decay != "none",
@@ -386,11 +409,12 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     carry0 = jnp.zeros((batch, heads, dk, dv), doc.dtype) if dh_final is None else _wide(dh_final)
     slots = slots_given + slots_held
     dslots = jnp.zeros((batch, slots, heads, dk, dv), jnp.float32)
+    dentries = jnp.zeros((batch, slots_entries, heads, dk, dv), jnp.float32)
     rows = jnp.arange(batch)
 
     def back(carry, chunk):
-        dh, dslots = carry
-        s, kept_, seen_, do_, w_, fall_, starts, tokens, load, store = chunk
+        dh, dslots, dentries = carry
+        s, kept_, seen_, do_, w_, fall_, starts, tokens, load, store, document = chunk
         some = tokens > 0
         if forks is not None:
             dh = dh + _slot(dslots, jnp.where(some & (store > 0), slots_given + store, 0))
@@ -404,35 +428,40 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
             entered = some & (load >= 0)
             slot = jnp.where(entered & (load > 0), load - 1, slots)
             dslots = dslots.at[rows, slot].add(before, mode="drop")
+            added = jnp.where(entered & (document >= 0), document, slots_entries)
+            dentries = dentries.at[rows, added].set(before, mode="drop")
             before = jnp.where(entered[:, None, None, None], 0.0, before)
         some = some[:, None, None, None]
-        return (jnp.where(some, before, dh), dslots), (jnp.where(some, dh, 0.0), dcorrected)
+        return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0), dcorrected)
 
     starts, tokens = table[..., 2] != 0, table[..., 1]
-    loads, stores = _forks(forks, batch, table.shape[1])
+    loads, stores, documents = _forks(forks, batch, table.shape[1])
     xs = tuple(jnp.moveaxis(x, 1, 0)
-               for x in (scores, kept, seen, doc, wc, fall, starts, tokens, loads, stores))
-    (dh0, dslots), (exits, dcorrected) = lax.scan(back, (carry0, dslots), xs, reverse=True)
+               for x in (scores, kept, seen, doc, wc, fall, starts, tokens, loads, stores, documents))
+    carry = (carry0, dslots, dentries)
+    (dh0, dslots, dentries), (exits, dcorrected) = lax.scan(back, carry, xs, reverse=True)
     dcorrected = _tokened(jnp.moveaxis(dcorrected, 0, 1), at, held, length, dout.dtype)
     if forks is None:
         return jnp.moveaxis(exits, 0, 2), dh0, dcorrected
     dgiven, dheld = dslots[:, :slots_given], dslots[:, slots_given:]
-    return (jnp.moveaxis(exits, 0, 2), dgiven, dcorrected, *((dheld,) if slots_held else ()))
+    return (jnp.moveaxis(exits, 0, 2), dgiven, dcorrected, *((dheld,) if slots_held else ()),
+            *((dentries,) if slots_entries else ()))
 
 
 def recurrence_chunk_bwd_dq_dh(q, k, dout, w=None, g=None, dh_final=None, chunks=None, forks=None, *,
-                               given: int = 0, held: int = 0, decay: str = "per_head",
+                               given: int = 0, held: int = 0, entries: int = 0, decay: str = "per_head",
                                delta_rule: bool = True, readout: str = "after", ranks: int = 1,
                                accurate: bool = False, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_dq_dh`: `(dH_{c+1} [B, Hv, NC, Dk, Dv], dH_0, dV_new)` of the scaled
     queries, keys, the output's gradient, `W` under the delta rule, the cumulative decays, the final state's
     gradient where given and a packed row's table where given; a forked call's `forks` table over `given`
-    memories and `held`, `dH_0` the given memories' gradients `[B, S', Hv, Dk, Dv]`, the held ones' after;
-    each query reading the state its `readout` names (`recurrence_chunk_o`'s)."""
+    memories and `held`, `dH_0` the given memories' gradients `[B, S', Hv, Dk, Dv]`, the held ones' after, and
+    its `entries` documents' entry writes' after them; each query reading the state its `readout` names
+    (`recurrence_chunk_o`'s)."""
     ops = [x for x in (q, k, dout, w, g, dh_final, chunks, forks) if x is not None]
     return _emit("rime.recurrence_chunk_bwd_dq_dh", _dq_dh_decomp, *ops, decay=decay, delta_rule=delta_rule,
                  has_state_out=dh_final is not None, has_chunks=chunks is not None,
-                 **_slots(forks, given, held), **_readout(readout, ranks), accurate=accurate,
+                 **_slots(forks, given, held, entries), **_readout(readout, ranks), accurate=accurate,
                  uses_pdl=uses_pdl)
 
 
