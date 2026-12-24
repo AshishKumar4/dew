@@ -62,8 +62,8 @@ class GroupedCase:
     """Its product's rows, depth and width (`_extents_of`): a kernel gradient's rows the ones it sums over, a
     product's those it walks (`walked_rows`)."""
     paired: bool = False
-    """Whether it is several products in one launch: a pair's (`gmm_call`'s `paired`), matrices side by side
-    (`beside`) or products chained (`chained`), which run apart (`APART`)."""
+    """Whether it is several products in one launch: a pair's (`gmm_call`'s `paired`) or matrices side by side
+    (`beside`), which run apart (`APART`)."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
     required: tuple[generation.Choice, ...] = ()
@@ -154,11 +154,10 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     """What `case` carries that Rime's launch does not take, None where nothing: on a GPU, every operand
     whole, no pair, FP8 scales or promoted sum, hooks its programs say (a kernel gradient's none, one over a
     Parted prologue's ranges none), no epilogue over grouped rows its groups may not all cover (its rows past
-    them hold the epilogue of a zero sum, which Rime writes as zeros), and no side matrices, joined rows or
-    chained products. Its dtypes, its matrix's orientation (`b_layout`) and its groups' rows, routed or not,
-    are the planner's to judge. A kernel gradient is `rime.grouped_tgmm`'s, its rows' groups summed apart (a
-    dense one's one group, `[1, K, N]`), the cotangent's rows gathered where a table reads them
-    (`gathered_steps`)."""
+    them hold the epilogue of a zero sum, which Rime writes as zeros), and no side matrices. Its dtypes, its
+    matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the planner's to judge. A
+    kernel gradient is `rime.grouped_tgmm`'s, its rows' groups summed apart (a dense one's one group, `[1, K,
+    N]`), the cotangent's rows gathered where a table reads them (`gathered_steps`)."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if not case.placed or targets.tpu(case.target):
         return "no CUDA GPU of sm80 or later runs the call"
@@ -185,8 +184,8 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     if hooks.ranges > 1:
         return f"a prologue over {hooks.ranges} column ranges of its rows side by side (a Parted prologue)"
     # A kernel gradient's call is `(tokens, cotangent, sizes, prologue operands)` (`tgmm_call`); a product's
-    # its side matrices beside, then a bank's first matrix, gathered rows and scattered rows where it has
-    # them, and no pair, joined rows, matrices beside or chained products (`gmm_call`).
+    # its pair or side matrices (refused as `case.paired`), then a bank's first matrix, gathered rows and
+    # scattered rows where it has them (`gmm_call`).
     if gradient:
         tables = args[4] if len(args) > 4 else None
         if len(args) > 5 or (tables is not None and tables[0] is not None):
@@ -196,8 +195,6 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     banked = len(optional) > 1 and optional[1] is not None
     if hooks.epilogue is None and any(args[4]):
         return "epilogue operands without an epilogue hook"
-    if len(optional) > 4 or (optional and optional[0] is not None):
-        return f"matrices beside the product, or joined or chained products ({len(optional)} more operands)"
     if case.kind.dense and (banked or case.gathered or case.scattered):
         return "a dense product of a bank's matrix, or gathered or scattered rows"
     if hooks.epilogue is not None and not case.kind.dense and not _groups_cover_rows(case):
@@ -415,8 +412,8 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
 
 
 class Apart:
-    """`launched`'s sentinel for products no launch takes whole: a pair's, matrices side by side or chained
-    products (`gemm._apart`), each through the launch that takes it."""
+    """`launched`'s sentinel for products no launch takes whole: a pair's or matrices side by side
+    (`gemm._apart`), each through the launch that takes it."""
 
     name = 'apart'
 
@@ -495,8 +492,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     tabled = 4 if gradient else 7
     gathered = len(arguments) > tabled and arguments[tabled] is not None
     scattered = not gradient and len(arguments) > 8 and arguments[8] is not None
-    # A pair, matrices side by side, rows joined or products chained (`gmm_call`'s further operands) run
-    # apart.
+    # A pair or matrices side by side (`gmm_call`'s further operands) run apart.
     paired = not gradient and any(value is not None for value in (*arguments[5:6], *arguments[9:]))
     beside = gradient and len(arguments) > 5 and bool(arguments[5])
     table = arguments[tabled] if len(arguments) > tabled else None
@@ -557,9 +553,8 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
              paired: jax.Array | jax.ShapeDtypeStruct | None = None, first: jax.Array | None = None,
-             gather: jax.Array | None = None, scatter: jax.Array | None = None,
-             joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (), *, out_dtype,
-             trans_rhs: bool, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
+             gather: jax.Array | None = None, scatter: jax.Array | None = None, beside: tuple = (), *,
+             out_dtype, trans_rhs: bool, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
              dense: bool = False) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` times its matrix of `kernel`, both
     of one dtype, with its hooks (`gemm.gemm`). `promoted`, the declared product's
@@ -571,14 +566,9 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
     lies (a banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32 `[rows]`, the rows of `tokens` the
     product's rows are, in order (a mixture of experts' tokens read where they lie, row 1376); `scatter`,
     int32 `[rows]` a permutation, the output row each product row lands at (its slots written in token order);
-    Mosaic GPU's launch alone takes either; `joined`, rows of `tokens`' shape that `paired` multiplies into
-    the one product (`mosaic_gpu.gmm`'s `joined`: a paired product's input gradient, row 6783); `beside`,
-    matrices of `kernel`'s groups and depth side by side with it, each its own output (Mosaic GPU's launch
-    alone takes them: `mosaic_gpu.gmm`'s `beside`, row 6794); `chained`, further `(rows, matrix)` products
-    summed with it over their contractions joined end to end (Mosaic GPU's launch alone: `mosaic_gpu.gmm`'s
-    `chained`, a multi-matrix input gradient, row 8282)."""
-    optional = (paired, first, gather, scatter, joined, tuple(beside) or None,
-                tuple(map(tuple, chained)) if chained else None)
+    `beside`, matrices of `kernel`'s groups and depth side by side with it, each its own output (row 6794),
+    which its products apart take."""
+    optional = (paired, first, gather, scatter, tuple(beside) or None)
     last = max((place for place, value in enumerate(optional) if value is not None), default=-1)
     arguments = (tokens, kernel, sizes, tuple(prologue_operands), tuple(epilogue_operands),
                  *optional[:last + 1])

@@ -147,21 +147,21 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                   joined, beside, chained):
+                   beside):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                           scatter, joined, beside, chained)
+                           scatter, beside)
 
     @dispatched.def_vmap
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
-                  paired, first, gather, scatter, joined, beside, chained):
+                  paired, first, gather, scatter, beside):
         args = (lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                joined, beside, chained)
+                beside)
         if not any(jax.tree.leaves(in_batched)):
             plain_out = dispatch_fn(*args)
             return plain_out, jax.tree.map(lambda _: False, plain_out)
         lhs_b, rhs_b, sizes_b, pro_b, epi_b, *_ = in_batched
         if (dense and not sizes_b and not named and paired is None and first is None and gather is None
-                and scatter is None and joined is None and not beside and not chained):
+                and scatter is None and not beside):
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             fold = functools.partial(_folded_hook, axis_size=axis_size, rows_each=rows_each)
             before = fold(prologue, prologue_arrays, prologue_axes, tuple(pro_b))

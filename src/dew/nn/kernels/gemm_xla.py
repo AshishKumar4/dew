@@ -88,22 +88,18 @@ def direct_dtype(lhs, lhs_axis: int, rhs, rhs_axis: int, out_dtype, precision: j
 
 def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                  epilogue_arrays, epilogue_axes, dtypes, several: bool, *, paired: jax.Array | None = None,
-                 first: jax.Array | None = None, joined: jax.Array | None = None, beside: tuple = (),
-                 chained: tuple = (), scatter=None):
+                 first: jax.Array | None = None, beside: tuple = (), scatter=None):
     """The template's portable mainloop at `config` (docs/design/kernel-templates.md's `xla_mainloop`):
     `gemm`'s arithmetic in XLA, the kernels' products of `lhs`'s dtype summed in at least fp32 (an fp64
     product's in fp64, which no kernel takes), one rounding, a dense call's as XLA's own dot
-    (`xla_products.xla_dot`: one group of every row, nothing to mask, no ragged dot to trace);
-    with `config.compute`, the products of the operands rounded to it, its tangent the MoE projection's
+    (`xla_products.xla_dot`: one group of every row, nothing to mask, no ragged dot to trace); with
+    `config.compute`, the products of the operands rounded to it, its tangent the MoE projection's
     (`xla_products.portable_projection`, whose sum, at least fp32, it reads); with `paired`, both matrices'
-    products, the epilogue's two accumulators; with `first`, the groups' matrices of a stacked `rhs` from
-    that one (`_grouped`), sliced out, as XLA's ragged dot reads a matrix a group, a pair's second stack's
-    alike; with `joined` too, the paired matrix multiplies those rows, the two accumulators added once
-    (`mosaic_gpu.joined_sum`, the launch's own finish) where no epilogue is given; with `beside`, each of
-    those matrices' products too, an output each; with `chained`, each `(rows, matrix)` product too, each
-    summed apart and added in order into the one output (the plain program's sum). Groups sharing one matrix
+    products, the epilogue's two accumulators; with `first`, the groups' matrices of a stacked `rhs` from that
+    one (`_grouped`), sliced out, as XLA's ragged dot reads a matrix a group, a pair's second stack's alike;
+    with `beside`, each of those matrices' products too, an output each. Groups sharing one matrix
     (`shares_matrix`) multiply it as one group of their routed rows, their sides each group's still."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, routed_group, shares_matrix
+    from dew.nn.kernels.templates.gemm import routed_group, shares_matrix
 
     transpose_rhs, precision, compute, dense = (config.transpose_rhs, config.precision, config.compute,
                                                 config.dense)
@@ -115,10 +111,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         paired = None if paired is None else layer_of(paired)
     # A transposed read's matrices as given, `[groups, width, depth]`, each product contracting the depth
     # where it lies (`xla_ragged_dot`'s and `xla_dot`'s `transposed`), the portable projection's too.
-    matrices = (rhs, *(() if paired is None else (paired,)), *beside, *(matrix for _, matrix in chained))
-    rows = ((lhs, *(each for each, _ in chained)) if chained else (lhs,) * len(matrices) if joined is None
-            else (lhs, joined))
-    epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
+    matrices = (rhs, *(() if paired is None else (paired,)), *beside)
+    rows = (lhs,) * len(matrices)
     prologue_arrays = sides.rows(prologue_arrays, prologue_axes, group_sizes, lhs.shape[0])
     epilogue_arrays = sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
     if one_matrix:
@@ -136,8 +130,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         products = tuple(row if prologue is None else prologue(row, *prologue_arrays).astype(lhs.dtype)
                          for row in rows)
         wide = at_least_fp32(lhs.dtype)
-        direct = (config.direct_bf16 and dense and epilogue is None and not chained
-                  and len(products) == len(dtypes))
+        direct = config.direct_bf16 and dense and epilogue is None and len(products) == len(dtypes)
         accs = []
         for index, (product, each) in enumerate(zip(products, matrices, strict=True)):
             if dense:
@@ -152,7 +145,6 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
                                                         precision=precision, preferred_element_type=wide,
                                                         transposed=transpose_rhs))
         accs = tuple(accs)
-    accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
     return stored_products(outs, dtypes, epilogue, several=several, scatter=scatter)
 

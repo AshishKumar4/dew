@@ -1,8 +1,8 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
-launch (`_one_launch`, `_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by
-(`_launch_route`, `_rime_route`), and its bf16 parts' counts (`part_counts`). A launch-side module: it reads
-the grouped selector (`grouped_matmul`), which `gemm`'s callers import where a call decides, so a model's
-import of the product's front door loads no launch machinery (row 5556)."""
+launch (`_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by (`_rime_route`), and its bf16
+parts' counts (`part_counts`). A launch-side module: it reads the grouped selector (`grouped_matmul`), which
+`gemm`'s callers import where a call decides, so a model's import of the product's front door loads no launch
+machinery (row 5556)."""
 
 from __future__ import annotations
 
@@ -63,53 +63,10 @@ class RoutePull(NamedTuple):
 type ConsumerPlan = Consumer | RmsRead | Callable[[], RoutePull]
 
 
-def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
-    """The one launch an input gradient's products (`reached`'s `(cotangent, matrix)` pairs) take whole over
-    their joined depths, as `_input_cotangents` calls it: `(cotangent, matrix, form, route)`, `_gemm`'s first
-    product, its `form` and the route Rime's GEMMs take it by (`_rime_route`, found unreported: `_gemm` runs
-    and reports it, the call selected once, row 8735), else None. Its forms, in turn: every product of some
-    depth (a product of none adds nothing), in the portable program's transpose order (`chained`: one
-    accumulator over joined depths, row 8282); else a paired product's two, each matrix and each cotangent of
-    one shape (`joined`, the matrix `paired`, row 6783). Cotangents of one dtype and no gathered rows;
-    elsewhere each product runs as before, the next adding it in its epilogue. `whole`, whether a launch sees
-    the operands whole (no automatic mesh axis splits them). Its sum stored in `dtype`, as a prologue's VJP
-    reads it too (`_input_cotangents`)."""
-    if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
-        return None
-    forms = []
-    nonempty = [(d, matrix) for d, matrix in reached if d.shape[1]]
-    if len(nonempty) > 1:
-        (d, matrix), *rest = nonempty[::-1]
-        forms.append((d, matrix, {'chained': tuple(rest)}))
-    if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
-        (d, matrix), (d_paired, paired) = reached
-        forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
-    for d, matrix, form in forms:
-        route = _launch_route(d, matrix, form, group_sizes, dtype, options, whole)
-        if route:
-            return d, matrix, form, route
-    return None
-
-
 DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
-"""A dense call's one group's size as a route's question binds it (`_launch_route`, `_keeps_launch`,
-`side_by_side`): abstract, as its operands are, no array made (a compile-only GPU's client makes none: a
-composed step's fit search priced a dense launch)."""
-
-
-def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whole: bool):
-    """The route Rime's GEMMs take `d @ matrix` in `form` (`_one_launch`'s) by, as `_gemm` makes it
-    (`_rime_route`), else False."""
-    interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    sizes = DENSE_SIZES if group_sizes is None else group_sizes
-    out = jnp.dtype(dtype)
-    call, product = _gemm_call(d, matrix, sizes, None, (), (), None, (), (), (out,), several=False,
-                               transpose_rhs=options['transpose_rhs'], interpret=interpret,
-                               precision=options['precision'], dense=options['dense'],
-                               paired=form.get('paired'), first=options['first'], gather=None, scatter=None,
-                               summed_as=(dtype,), joined=form.get('joined'), chained=form.get('chained', ()))
-    return _rime_route(grouped_matmul.grouped_case(*call, product=product, whole=whole,
-                                                     derived=options.get('derived', False)))
+"""A dense call's one group's size as a route's question binds it (`_keeps_launch`, `side_by_side`): abstract,
+as its operands are, no array made (a compile-only GPU's client makes none: a composed step's fit search
+priced a dense launch)."""
 
 
 def _rime_route(case: grouped_matmul.GroupedCase) -> generation.Route | Literal[False]:
