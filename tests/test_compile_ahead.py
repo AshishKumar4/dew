@@ -690,6 +690,8 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ahead_mod, "tpu_compiler_identity", probed_identity)
         tpu_built_a = BuildTarget.of(tpu_devices)
+        # Its programs load onto the TPUs whatever backend the process lists first (row 20109).
+        assert tpu_built_a.own_backend == "tpu"
         assert tpu_built_a.tpu_compiler == "libtpu:build-a"
         probes = 0
         key_a = pretrace_key_for(

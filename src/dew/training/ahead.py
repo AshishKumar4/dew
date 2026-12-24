@@ -953,11 +953,14 @@ class BuildTarget:
     @property
     def own_backend(self) -> str | None:
         """The backend whose devices are its own (`own_devices`): the host's for a CPU's build, Rime's
-        plugin's for Rime's, CUDA's for a CUDA GPU's build; None for the process's default."""
+        plugin's for Rime's, CUDA's for a CUDA GPU's build, the TPU's for a TPU's (whose compiler it seals,
+        `tpu_compiler`, or whose chips it lays out, `chips`); None for the process's default."""
         if self.cpu is not None:
             return "cpu"
         if self.compiler == "rime":
             return RIME_PLATFORMS[0]
+        if self.tpu_compiler is not None or self.chips is not None:
+            return "tpu"
         return "cuda" if capability(self.generation) is not None else None
 
     def held(self, devices: Sequence) -> None:
