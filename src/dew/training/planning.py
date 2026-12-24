@@ -645,24 +645,25 @@ class Parting:
             return self.estimate
         return self.estimate - self.estimate * sum(joined.held(group) for joined in self.sets) // whole
 
-    def group(self, shortfall: int | None) -> int:
-        """The most stacks joined at a time whose release covers `shortfall`, the most any process fell short
-        by (`gather`), so every process parts alike: the fewest, longest batched products that fit (row
-        19914: a step parted one stack at a time ran each of its thousands of small products apart); one
-        where none covers it or a process measured no shortfall."""
+    def group(self, shortfall: int | None, below: int | None = None) -> int:
+        """The most stacks joined at a time, fewer than `below` (all where None), whose release covers
+        `shortfall`, the most any process fell short by (`gather`), so every process parts alike: the fewest,
+        longest batched products that fit (row 19914: a step parted one stack at a time ran each of its
+        thousands of small products apart); one where none covers it or a process measured no shortfall."""
         shortfalls = self.gather(shortfall)
         if any(short is None for short in shortfalls):
             return 1
         short = max(shortfalls)
-        most = max((len(joined.counts) for joined in self.sets), default=1)
+        most = max((len(joined.counts) for joined in self.sets), default=1) if below is None else below
         return next((group for group in range(most - 1, 1, -1) if self.frees(group) >= short), 1)
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
         """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
-        them joined as many at a time as cover `shortfall` (`group`), deferred where none covers it."""
-        if not self.estimate or rung.ns_group is not None:
+        them joined as many at a time as cover `shortfall`, fewer than it joins (`group`), deferred where
+        none covers it; none where it joins one at a time, or its run states its group (no joined sets)."""
+        if not self.estimate or rung.ns_group == 1:
             return None
-        group = self.group(shortfall)
+        group = self.group(shortfall, rung.ns_group)
         parted = dataclasses.replace(rung, ns_group=group)
         frees = self.frees(group) if updating is None else min(self.frees(group), updating)
         if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
@@ -1493,8 +1494,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                     first if once else coarsest)
 
         narrow, group = self.narrow, self.ns_group
-        parting = self.parting = Parting(self.stacks_count() if group is None else 0, self.gather,
-                                         sets=self.stacks_agreed() if group is None else ())
+        # A run that states its own group notes no joined sets, so it parts nothing (`Parting.after`); a
+        # search resumed at a group a plan chose parts on from it.
+        parting = self.parting = Parting(self.stacks_count(), self.gather, sets=self.stacks_agreed())
 
         def parted(rung: Rung, first: int = 0, *, once: bool = False) -> int | None:
             return self.parted(rung, parting, named, ask, first, once=once)
@@ -2089,7 +2091,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
         explicit = remat_stated(self.objective) if self.stated_remat is None else self.stated_remat
         # Every process reads the same places: the count gathered, as the search gathers it.
-        groups = (None, 1) if origin.ns_group is None and self.stacks_count() else (plan.ns_group,)
+        # Joined, at the plan's own group where it parted them partly, and one at a time.
+        joined = origin.ns_group is None and self.stacks_count()
+        groups = tuple(dict.fromkeys((None, plan.ns_group, 1))) if joined else (plan.ns_group,)
         start = dataclasses.replace(origin, ns_group=groups[0])
         ladder = self.ladder(start, start.narrow, start.ns_group, remat_set=explicit,
                              defaults=((False, True), (False, False), (True, False)))
@@ -2131,7 +2135,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
         for probe in self.probes:
             lighter = [*([{**probe.rung, "narrow": False}] if copies and probe.rung.get("narrow") else []),
-                       *([{**probe.rung, "ns_group": 1}] if parts and probe.rung.get("ns_group") is None
+                       *([{**probe.rung, "ns_group": 1}] if parts and probe.rung.get("ns_group") != 1
                          else [])]
             if any(json.dumps(rung, sort_keys=True) not in measured for rung in lighter):
                 return True
@@ -2141,27 +2145,34 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                first: int = 0, *, once: bool = False) -> int | None:
         """`rung`, asked joined and missed, asked parted at once where its last attempt's miss leaves it so
         (`Parting.after`), from `candidates[first]` (there alone, `once`): joining as many stacks at a time as
-        the count says cover the miss, then, where those miss too, each alone. A miss of it measures what
-        parting freed against the joined rung's at the same split (`Parting.measured`), none where either
-        measured nothing there."""
+        the count says cover the miss, at that split alone, then each alone as before. A miss of each alone
+        measures what parting freed against the joined rung's at the same split (`Parting.measured`), none
+        where either measured nothing there; a rung parted one at a time already parts no further."""
+        alone = dataclasses.replace(rung, ns_group=1)
+        if alone in self.asked:
+            return None
         at = named[self.asked.index(rung)]
         short, updating = self.missed_with_update(at)
         variant = parting.after(rung, short, updating)
         if variant is None or variant in self.asked:
             return None
-        asking = [variant, *([dataclasses.replace(rung, ns_group=1)] if variant.ns_group != 1 else [])]
-        for each in (each for each in asking if each not in self.asked):
+
+        def said(group: int) -> str:
             # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
             # measured it) and what the miss's peak held of the update's own values.
-            split = ask(each, "the step does not fit the devices with its Newton-Schulz stacks joined, short "
-                        f"by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
-                        f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
-                        f"{each.ns_group} at a time (%s)", first, first if once else 0, once=once)
-            if split is not None:
-                return split
-        if (last := self.last_probe(named[-1])) is not None:
+            return (f"the step does not fit the devices with its Newton-Schulz stacks joined, short by "
+                    f"{gib(short)}, within the {gib(parting.estimate)} they hold and the {gib(updating)} its "
+                    f"miss's peak holds of the update; compiling it again joining {group} at a time (%s)")
+
+        # A partial join at the miss's own split alone: walked to a finer one, it could settle the plan there
+        # where each stack alone at this split was never asked.
+        if variant.ns_group != 1 and (split := ask(variant, said(variant.ns_group), first, first,
+                                                   once=True)) is not None:
+            return split
+        split = ask(alone, said(1), first, first if once else 0, once=once)
+        if split is None and (last := self.last_probe(named[-1])) is not None:
             parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
-        return None
+        return split
 
     def stacks_joined(self) -> tuple[newton_schulz.JoinedSet, ...]:
         """The Newton-Schulz stacks the step's updates join (`Candidate.joined`), those of the step this

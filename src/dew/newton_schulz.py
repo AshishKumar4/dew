@@ -70,19 +70,23 @@ them all. A context every trace reads, so a trace kept outside the compile point
 (`dew.nn.kernels.options.trace_context`)."""
 
 class JoinedSet(NamedTuple):
-    """A set of stacks of one matrix shape and dtype an iteration traced joined, as a release parts it
+    """A kind of stacks of one matrix shape and dtype an iteration traced joined, as a release parts it
     (`joining`): the bytes one matrix of it holds on a device as joined (`joined_bytes`), the devices its
-    matrices spread over, and each stack's matrices, in the order `spread_stacks` takes them."""
+    matrices spread over, and the matrices of every stack of that shape in the order `spread_stacks` takes
+    them, 0 for a stack this kind joins none of (one iterating where it lies, or joined as the other kind,
+    `_spread_orthogonalized`'s even and uneven)."""
 
     matrix_bytes: int
     devices: int
     counts: tuple[int, ...]
 
     def held(self, group: int | None) -> int:
-        """What a device holds at most at once of the set's joined copies where it joins `group` stacks at a
-        time (all where None, `spread_stacks`): the largest join's share, a stack iterating alone none."""
+        """What a device holds at most at once of this kind's joined copies where its shape's stacks join
+        `group` at a time (all where None): `spread_stacks`' cut of every stack of the shape, each cut's
+        stacks of this kind joined where two or more are, the largest join's share."""
         size = group or len(self.counts)
-        joins = [self.counts[start:start + size] for start in range(0, len(self.counts), size)]
+        joins = [[count for count in self.counts[start:start + size] if count]
+                 for start in range(0, len(self.counts), size)]
         return max((-(-sum(join) // self.devices) * self.matrix_bytes for join in joins if len(join) > 1),
                    default=0)
 
@@ -314,7 +318,8 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         if joined is not None:
             # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
             joined.extend(JoinedSet(matrix_bytes(stacks[together[0]][0], work), apart * within,
-                                    tuple(stacks[index][0].shape[0] for index in together))
+                                    tuple(stacks[index][0].shape[0] if index in together else 0
+                                          for index in members))
                           for together in (even, uneven) if len(together) > 1)
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
         for together in [[index] for index in alone] + ([even] if even else []):
