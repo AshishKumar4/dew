@@ -236,10 +236,12 @@ def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("weight_only", [False, True])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):
-    """A task quantized for serving gives Qwix's own logits and greedy draws bit for bit, its kernels stored
-    in the rule's dtype and the task it came from left as it was; over host weights it keeps host storage,
-    a quantized kernel's buffers included, and places once the weights its generations read."""
+    """A task quantized for serving gives Qwix's own logits and greedy draws bit for bit, both run a layer at
+    a time (a scan of the runs its own store stacks rounds as another program), its kernels stored in the
+    rule's dtype and the task it came from left as it was; over host weights it keeps host storage, a
+    quantized kernel's buffers included, and places once the weights its generations read."""
     from dew.inference import TextGeneration
+    from dew.nn.kernels import generation
     from dew.sampling import Sampling
 
     pytest.importorskip("qwix")
@@ -252,20 +254,21 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     qtype = jnp.int8 if dtype == "int8" else jnp.float8_e4m3fn
     reference, expected_variables = _direct_ptq(model, variables, qtype, weight_only)
     expected_logits = jax.jit(reference.apply)(expected_variables, prompt)
-    logits = jax.jit(served.model.apply)(served.variables, prompt)
+    with generation.chosen(layer_scan="plain"):
+        logits = jax.jit(served.model.apply)(served.variables, prompt)
     np.testing.assert_array_equal(logits, expected_logits)
     assert not np.array_equal(logits, jax.jit(model.apply)(variables, prompt))
     assert jnp.dtype(qtype) in {leaf.dtype for leaf in jax.tree.leaves(served.variables)}
     assert jnp.dtype(qtype) not in {leaf.dtype for leaf in jax.tree.leaves(task.variables)}
-    actual = served(prompt, key=7).host()
-    expected = TextGeneration(reference, expected_variables, sampling=task.sampling,
-                              max_new_tokens=task.max_new_tokens)(prompt, key=7).host()
     hosted = task.bind(jax.device_get(variables)).quantized(spec)
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(hosted.variables))
     assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(hosted.placed))
-    for drawn in (actual, hosted(prompt, key=7).host()):
-        for found, wanted in zip(jax.tree.leaves(drawn), jax.tree.leaves(expected), strict=True):
-            np.testing.assert_array_equal(found, wanted)
+    with generation.chosen(layer_scan="plain"):
+        expected, *drawn = (each(prompt, key=7).host() for each in (
+            TextGeneration(reference, expected_variables, sampling=task.sampling,
+                           max_new_tokens=task.max_new_tokens), served, hosted))
+    for each in drawn:
+        jax.tree.map(np.testing.assert_array_equal, each, expected)
 
 
 PACKED_SEEDS = 256
@@ -720,6 +723,13 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     # it takes one.
     paged = {name for choice, name in owned if choice is Choice.PAGED_DECODE}
     assert paged == generic if step == "decode" else paged <= generic, owned
+    # So are they where a run names it for its paged steps, whose work list reads the pages through the
+    # template (row 19957: the mixed step ran it whatever was named).
+    with generation.chosen(paged_decode="gathered", attention="template"):
+        named = taken(*routes_of(model))
+    reads = {name for choice, name in named if choice is Choice.PAGED_DECODE}
+    assert "work list" not in {choice for choice, _ in named}, named
+    assert reads == generic if step == "decode" else reads <= generic, named
 
 
 HOST_SEEDS = 8
