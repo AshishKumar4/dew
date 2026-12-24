@@ -228,8 +228,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     FP8: ClassVar[bool] = False
     """Whether the launch multiplies FP8 operands (`_fp8`): a forward product's alone."""
     STEPS: ClassVar[tuple[int, ...] | None] = None
-    """The depths its stage takes where its stage is its own (a packed matrix's decode,
-    `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
+    """The depths its stage takes where its stage is its own; None: its family's (`mosaic.Family.depths`)."""
     CLAIMS: ClassVar[bool] = True
     """Whether its launch schedules a claimed tile through its grid and `persist` (`Tiles.claimed`,
     `mosaic_gpu.gmm`'s); else a fixed wave of programs walks its tiles, a claimed tile refused (the kernel

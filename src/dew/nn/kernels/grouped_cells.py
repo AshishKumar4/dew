@@ -1,7 +1,7 @@
 """Dew: what kind of call a grouped product is (`Kind`: what it makes, `Made`), which the grouped selector
-reads (`grouped_matmul.GroupedCase.kind`), and the receipts behind the cells other products' selectors
-declare (the packed NVFP4 kernel's, `NVFP4_CELLS`; the adapted shift's, `ADAPTED_SHIFT_XLA_RECEIPTS`), each
-as Dew's records name it."""
+reads (`grouped_matmul.GroupedCase.kind`), the receipts behind the cells other products' selectors declare
+(the adapted shift's, `ADAPTED_SHIFT_XLA_RECEIPTS`), each as Dew's records name it, and the rows a matrix of
+a decode-sized NVFP4 call multiplies (`NVFP4_DECODE_ROWS`)."""
 
 import enum
 from typing import NamedTuple
@@ -48,33 +48,6 @@ def adapted_shift_prefers_xla(generation_name: str) -> bool:
     return any(gen == generation_name for gen, _ in ADAPTED_SHIFT_XLA_RECEIPTS)
 
 
-class PackedRows(enum.Enum):
-    """An NVFP4 call's size as its receipts measure it (`gemm.PackedCase.cell`): decode-sized (at most
-    `NVFP4_DECODE_ROWS` rows a matrix, the packed matrix's bytes its time) or a prefill."""
-
-    DECODE = 'decode'
-    PREFILL = 'prefill'
-
-
 NVFP4_DECODE_ROWS = 64
-"""The most rows each matrix of a decode-sized NVFP4 call multiplies (`gemm.PackedCase.rows`): the receipts'
-largest decode row count, each timed on one matrix."""
-
-PACKED_FASTER = ("Llama-3-8B's q/o, up and down projections at 1, 16 and 64 rows on an A100-SXM4-40GB, "
-                 "CUPTI, arms rotated: the packed kernel faster than the matrix decoded once a call, in a "
-                 "small fraction of its temporary memory; at 4096 rows slower, each row tile decoding the "
-                 "matrix again")
-"""The receipt behind the packed NVFP4 kernel's declared A100 cell (`NVFP4_CELLS`)."""
-PACKED_FASTER_SM90 = ("Llama-3-8B's q/o, up and down projections at 1, 16 and 64 rows on a GH200, CUPTI, "
-                      "arms rotated: the packed kernel faster than the matrix decoded once a call, in a "
-                      "small fraction of its temporary memory; at 4096 rows slower, its stage decode "
-                      "unhidden under the products")
-"""The receipt behind the packed NVFP4 kernel's declared H100 cell (`NVFP4_CELLS`)."""
-
-NVFP4_CELLS: dict[tuple[str, PackedRows], str] = {
-    ('sm80', PackedRows.DECODE): PACKED_FASTER,
-    ('sm90', PackedRows.DECODE): PACKED_FASTER_SM90,
-}
-"""The NVFP4 product's declared cells (`gemm.NVFP4`), (device generation, call size) to the receipt by which
-the packed kernel runs them: a literal of them, which the selector reads and thresh's declared-set seam
-registers (.thresh/thresh.cue)."""
+"""The most rows each matrix of a decode-sized NVFP4 call multiplies (`gemm.PackedCase.decode_sized`): its
+packed bytes, read once by Rime's GEMM, its time, where its matrix decoded whole is written and read again."""

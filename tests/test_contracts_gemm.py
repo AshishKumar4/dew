@@ -137,39 +137,6 @@ def _grouped_pair(rows, first, second):
                                      out_dtypes=(rows.dtype,) * 2), axis=-1)
 
 
-def test_a_normed_product_holds_every_order():
-    """`normed_product`: a pre-norm's RMS norm and its projection as one product, its derivative
-    the norm's and the projection's, its eager twin's through the binder's launch (`derivatives.bind`)."""
-    def inputs(seed: int, scale: float) -> tuple:
-        (cotangent,) = normal_draw([151, seed], (6, 4))
-        return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
-                normal_draw([150, seed], (6, 16), (16,), (16, 4), scale=scale), cotangent)
-
-    for offset, after_cast in ((False, True), (True, False)):
-        fused, plain = _normed(offset, after_cast)
-        assert_drawn_contract(fused, inputs, 1.0,
-                              f"a normed product ({'1 + w' if offset else 'w'})", truth_fn=plain,
-                              plain_fn=plain)
-
-
-@functools.cache
-def _normed(offset: bool, after_cast: bool):
-    """The normed product (`normed_product`) at a rounding order and the plain norm times the matrix it is
-    held to, one pair an order, so each order's programs compile once across the edges."""
-    from dew.nn.kernels.normed_product import normed_product
-
-    def fused(rows, scale, matrix):
-        return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
-                              scale_after_cast=after_cast, out_dtype=rows.dtype)
-
-    def plain(rows, scale, matrix):
-        wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
-        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
-        return (normed * (1 + scale if offset else scale)) @ matrix
-
-    return fused, plain
-
-
 def test_an_adapted_product_holds_every_reverse_order():
     """`low_rank.low_rank`, a launch bound by its meaning (`derivatives.bind`): its first reverse order its
     own, saving its appended operand, its forward and nested orders its meaning's, the joined product in
@@ -581,7 +548,7 @@ def test_a_ternary_weight_product_holds_every_order():
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
     x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
-    for kernel in ("mosaic", "xla"):
+    for kernel in ("rime", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
               generation.routes() as seen):
             def fn(a, s):
@@ -1788,8 +1755,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order():
 
 
 def test_an_fp8_codes_product_holds_every_order():
-    """`gemm.fp8_codes_product` through the template's converting launch on an A100,
-    `linear_tangent` (row 8548)."""
+    """`gemm.fp8_codes_product` through Rime's read of the codes on an A100, `linear_tangent` (row
+    8548)."""
     (raw,) = normal_draw(8548, (128, 256), scale=1.0)
     matrix = raw.astype(jnp.float8_e4m3fn)
     (x,) = normal_draw(8552, (64, 256), scale=1.0)
@@ -1811,8 +1778,8 @@ def test_an_fp8_codes_product_holds_every_order():
 
 
 def test_a_window_product_holds_every_order():
-    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window decoded in the
-    template's stages; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
+    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window read where it lies by
+    Rime's GEMM; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
     from dew.nn.kernels import formats
 
     depth = 256

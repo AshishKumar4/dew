@@ -1,37 +1,48 @@
 """BitNet b1.58 ternary weight product (`ternary_weight_product`, row 1464): 2-bit packed ternary weights
-(`formats.TernaryWeights`, `{-1, 0, +1}`, 16 codes/uint32) decoded inline in the Mosaic GEMM mainloop
-(`MosaicTernaryPackedGmm`) with optional per-token int8 absmax activation quantization and straight-through
-estimator (STE) gradients (`fla/modules/fused_bitlinear.py`)."""
+(`formats.TernaryWeights`, `{-1, 0, +1}`, 16 codes/uint32) read where they lie by Rime's GEMM (`TERNARY_READ`)
+with optional per-token int8 absmax activation quantization and straight-through estimator (STE) gradients
+(`fla/modules/fused_bitlinear.py`)."""
 
 from __future__ import annotations
 
 import dataclasses
 import functools
-from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._rime.composites import packing
 from dew.nn import precision
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
-from dew.nn.kernels import gemm, gemm_words, grouped_quantized
-from dew.nn.kernels.formats import TernaryWeights, scale_factor
+from dew.nn.kernels import gemm, gemm_words
+from dew.nn.kernels.formats import TERNARY_GROUP, TernaryWeights, scale_factor, ternary_code_value
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
 
-
-@dataclasses.dataclass(frozen=True)
-class MosaicTernaryPackedGmm(grouped_quantized.MosaicWordPackedGmm):
-    """`MosaicWordPackedGmm` of 2-bit BitNet b1.58 ternary weights (`formats.TernaryWeights`, rows 1464,
-    5387), supporting both staged decode and direct in-register swapped decode at skinny rows."""
-    DEFAULT_FMT: ClassVar[str] = "ternary"
+TERNARY_PACKING = packing(TERNARY_GROUP, TERNARY_GROUP // 16, (2, TERNARY_GROUP // 16, 0))
+"""How a ternary matrix's words lie as Rime's GEMM reads them: a group's 2-bit codes in one block of 16 words,
+word `w`'s code `c` the depth `16c + w` (`formats.ternary_staged_depth`)."""
 
 
-TERNARY_WEIGHT = gemm_words.word_packed_op("Mosaic's ternary-decoding stages",
-                                            "the decoded matrix's XLA product", TERNARY_WEIGHT_ROW)
+@functools.cache
+def _ternary_read(*, grouped: bool) -> str:
+    """The program Rime's GEMM reads a ternary matrix's words through (`TERNARY_PACKING`): each depth's code
+    its lane, its value `{-1, 0, +1}` (`formats.ternary_code_value`), unscaled, exact in bfloat16; a bank's
+    no different (it reads no side)."""
+    from dew._rime import hooks as rime_hooks
+
+    del grouped
+    return rime_hooks.program(ternary_code_value, 1, [], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
+                              unsigned=(0,))
+
+
+TERNARY_READ = gemm_words.RimeRead(TERNARY_PACKING, _ternary_read)
+"""How Rime's GEMM reads a ternary matrix where it lies, its scale its caller's (`factored`)."""
+
+TERNARY_WEIGHT = gemm_words.word_packed_op("the decoded matrix's XLA product", TERNARY_WEIGHT_ROW)
 
 
 def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -50,23 +61,22 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
                            interpret_on_cpu: bool = False) -> jax.Array:
     """BitNet b1.58 `lhs @ weights` for 2-bit packed ternary `weights` (`formats.TernaryWeights`, row 1464):
     optionally quantizes `lhs` per token to int8 (`quantize_activations=True`, STE gradient w.r.t. `lhs`),
-    decodes staged uint32 ternary words inline in the GEMM mainloop on sm80/sm90 into exact bf16
-    `{-1, 0, +1}`, accumulates exact integer products in fp32, applies `(peak / 127) * weights.scale` via
-    `precision.twice_scaled`, and rounds once to `out_dtype`."""
+    reads the uint32 ternary words where they lie on Rime's GEMM into exact bf16 `{-1, 0, +1}` where it takes
+    the call (`TERNARY_WEIGHT`), accumulates exact integer products in fp32, applies `(peak / 127) *
+    weights.scale` via `precision.twice_scaled`, and rounds once to `out_dtype`."""
     # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
     # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
     # in it (`gemm_words.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
     # grouped copy (row 14220).
-    launch = MosaicTernaryPackedGmm()
-    dense, words, sizes, bank, mosaic = gemm_words.word_packed(
-        TERNARY_WEIGHT, launch, weights, lhs, group_sizes,
+    dense, words, sizes, bank, rime = gemm_words.word_packed(
+        TERNARY_WEIGHT, TERNARY_READ, weights, lhs, group_sizes,
         jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
         name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
-    if mosaic:
-        # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
-        # (a closure's arrays key its bound spans, `derivatives.bind`).
+    if rime:
+        # The bank's scale a host constant, one, its product unscaled: its rules close over no array a trace
+        # makes (a closure's arrays key its bound spans, `derivatives.bind`).
         one = np.ones((), np.float32)
-        value, pulled, portable = gemm_words.word_packed_rules(launch, lambda w: bank(w, one),
+        value, pulled, portable = gemm_words.word_packed_rules(TERNARY_READ, lambda w: bank(w, one),
                                                                interpret_on_cpu, dense=dense)
         product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))

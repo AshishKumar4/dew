@@ -213,7 +213,7 @@ def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_e
     chosen = contextlib.nullcontext() if named is None else generation.chosen(grouped_matmul=named)
     with generation.assumed("sm90"), chosen, generation.routes() as seen:
         got = np.asarray(jax.jit(product)(rows)), np.asarray(jax.jit(call)(rows, vectors))
-    assert any(route.kernel == (named or "mosaic") for route in seen), seen
+    assert any(route.kernel == (named or "rime") for route in seen), seen
     routed = int(sizes.sum())
     owner = np.concatenate([np.repeat(np.arange(2), sizes), np.full(128 - routed, 1)])
     products = np.concatenate([np.asarray(rows, np.float32)[:routed] @ np.asarray(weights[0], np.float32),

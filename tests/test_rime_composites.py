@@ -785,6 +785,28 @@ def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
     np.testing.assert_array_equal(np.asarray(got), side - square * np.float32(3.0))
 
 
+def test_an_element_program_declares_only_the_sides_its_hook_reads():
+    """A hook need not read every side its call holds (a distillation's cotangent whose term folds away at a
+    temperature): its element program declares only the sides it reads (`hooks.sides_read`), which its
+    launch passes in order, so its value at each element (`hooks.apply`) is the hook's of those."""
+    from dew._rime import hooks
+
+    def epilogue(acc, unread, bias):
+        del unread
+        return acc + bias
+
+    rows, cols = 64, 96
+    rng = np.random.default_rng(19900)
+    acc = rng.standard_normal((rows, cols)).astype(np.float32)
+    bias = rng.standard_normal((cols,)).astype(np.float32)
+    column = jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32)
+    sides = [(column, ("columns",))] * 2
+    assert hooks.sides_read(epilogue, 1, sides, jnp.float32) == (False, True)
+    program = hooks.program(epilogue, 1, sides, ("rows", "columns"), jnp.float32, (jnp.float32,))
+    (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(bias)], rows=jnp.arange(rows)[:, None],
+                         cols=jnp.arange(cols)[None, :])
+    np.testing.assert_array_equal(np.asarray(got), acc + bias)
+
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
@@ -1547,6 +1569,18 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     read = [call for call in kernel_calls(lowered) if call.name == "gemm"]
     assert all(specs[1].shape in {shape for shape, _ in call.signature[0]} for call in read), read
 
+    # Rows 19502, 19504: under `vmap`, each lane's rows folded over the one matrix (a dense product, the input
+    # gradient handed to the ordinary products through the fold's redispatch, `GroupedCase.derived`) and each
+    # lane's own matrix folded into a grouped product whose host-known groups hold every row
+    # (`_routes_every_row`): each fold's products Rime's GEMMs, apart.
+    lanes = [jax.ShapeDtypeStruct((2, *each.shape), each.dtype) for each in specs]
+    for in_axes, operands in (((0, None, 0), (lanes[0], specs[1], lanes[2])), (0, tuple(lanes))):
+        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
+              generation.routes() as routes):
+            jax.jit(jax.vmap(step, in_axes=in_axes)).trace(*operands).lower()
+        taken = {(route.choice.value, route.kernel) for route in routes}
+        assert ("grouped_matmul", "rime") in taken, (in_axes, taken)
+
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
@@ -1722,23 +1756,6 @@ def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         jax.jit(step).trace(*shapes).lower()
-    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
-
-
-@NATIVE_RIME
-def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
-    """Rows 19502, 19504: a laid bf16 product's step under `vmap` and a call naming Rime's GEMMs: its rows
-    folded over one matrix (a dense product, `templates.gemm.batched`) keep the reverse pass's role through
-    the fold's redispatch (`GroupedCase.derived`), the input gradient handed to the ordinary products; each
-    lane's own matrix folds into a grouped product whose host-known groups hold every row, which Rime's
-    grouped GEMM takes (`_routes_every_row`)."""
-    from dew.nn.kernels import generation
-
-    step, (x, w, cotangent) = _named_step(384, 512, 768)
-    lanes = [jax.ShapeDtypeStruct((2, *each.shape), each.dtype) for each in (x, w, cotangent)]
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
-        jax.jit(jax.vmap(step, in_axes=(0, None, 0))).trace(lanes[0], w, lanes[2]).lower()
-        jax.jit(jax.vmap(step)).trace(*lanes).lower()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 
 

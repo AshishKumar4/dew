@@ -258,6 +258,15 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple) -> list:
     return list(zip(tiles, stored, strict=True))
 
 
+def _read_sides(fn: Callable, lanes: int, hooks: Hooks, name: str, sides: tuple, dtype) -> tuple:
+    """The `sides` of `hooks`' `name` hook `fn` reads, in order: its element program's operands
+    (`rime_hooks.sides_read`, of `_side_tiles`), a side the hook does not read none of them."""
+    from dew._rime import hooks as rime_hooks
+
+    read = rime_hooks.sides_read(fn, lanes, _side_tiles(hooks, name, sides), dtype)
+    return tuple(side for side, kept in zip(sides, read, strict=True) if kept)
+
+
 def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
     """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
     programs do not say one of them, which its refusal states (`RIME`)."""
@@ -284,12 +293,9 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | str:
     plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     launch, operands = _rime_launch(case, plan)
-    with _rime_composites.planned(sm) as verdicts:
-        jax.eval_shape(launch, *operands)
-    if verdicts and all(reason is None for _, reason in verdicts):
+    if (reason := _rime_composites.declined(sm, launch, *operands)) is None:
         return RimeLaunch(plan, launch, operands)
-    reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
-    return "Rime's own planner declines the launch the call makes: " + ("; ".join(reasons) or "no composite")
+    return f"Rime's own planner declines the launch the call makes: {reason}"
 
 
 def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
@@ -311,9 +317,13 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     if isinstance(programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {programs}")
     hook, prologue_a = programs
-    epilogue_sides = tuple(args[4]) if hook is not None else ()
-    sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
-    several = bool(options['hooks'].out_dtypes)
+    hooks = options['hooks']
+    epilogue_sides = (_read_sides(hooks.after(), hooks.accumulators, hooks, 'epilogue', args[4], jnp.float32)
+                      if hook is not None else ())
+    prologue_sides = (_read_sides(hooks.before(), 1, hooks, 'prologue', args[3], jnp.dtype(args[0].dtype))
+                      if prologue_a is not None else ())
+    sides = (*epilogue_sides, *prologue_sides)
+    several = bool(hooks.out_dtypes)
 
     def as_stated(made):
         # A call stating its outputs' dtypes takes their tuple, one or more.

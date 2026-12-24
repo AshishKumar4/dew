@@ -926,14 +926,18 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: _ExpertKe
     if isinstance(stack, formats.MxFp8Bank):
         from dew.nn.kernels import mxfp8_grouped
 
+        # A share of the depth is a partial sum, in fp32 and added over the devices before its one rounding,
+        # the bias in it once (`summed_shares`, `own_bias`).
         apart = _sums_after(scatter, packed)
-        b_in = None if bias is None else jnp.asarray(rounded_operand(bias, compute), compute)
+        held = own_bias(bias, partial)
+        b_in = None if held is None else jnp.asarray(rounded_operand(held, compute), compute)
         with _named(implementation):
             mx_val, ran = mxfp8_grouped.project_or_decode(
                 tokens, stack, group_sizes, compute=compute, precision=precision, layer=layer, gather=rows,
                 scatter=None if (apart or isinstance(scatter, Combined)) else scatter, bias=b_in,
-                weight_axes=weight_axes)
+                out_dtype=at_least_fp32(compute) if partial else None, weight_axes=weight_axes)
         if ran:
+            mx_val = summed_shares(mx_val, partial, compute)
             return _combined_with(mx_val, scatter) if isinstance(scatter, Combined) and apart else mx_val
         stack, layer, packed = mx_val, None, False
     with _named(implementation):
@@ -985,7 +989,7 @@ def paired_projections(x: jax.Array | Gathered, first: _ExpertKernel | Layered,
 
 def _mxfp8_gated(x, gate_stack: formats.MxFp8Bank, up_stack: formats.MxFp8Bank, down,
                  gate_layer, group_sizes, compute, implementation, precision, activation: str,
-                 limit, scatter) -> jax.Array:
+                 limit, scatter, partial: tuple[str, ...] = ()) -> jax.Array:
     from dew.nn.kernels import mxfp8_grouped
 
     tokens, rows = _streamed(_plain_rows(x, compute), compute, hooked=False)[:2]
@@ -996,7 +1000,7 @@ def _mxfp8_gated(x, gate_stack: formats.MxFp8Bank, up_stack: formats.MxFp8Bank, 
             weight_axes=EXPERT_AXES['gate_proj'])
     return _computed(expert_projection(
         hid, down, group_sizes, compute, implementation, precision, scatter=scatter,
-        weight_axes=EXPERT_AXES['down_proj']), compute)
+        weight_axes=EXPERT_AXES['down_proj'], partial=partial), compute)
 
 
 def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel | Layered,
@@ -1063,7 +1067,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: _ExpertKernel |
     if (mxfp8_pair and fused and isinstance(activation, str)
             and isinstance(gate_stack, formats.MxFp8Bank) and isinstance(up_stack, formats.MxFp8Bank)):
         return _mxfp8_gated(x, gate_stack, up_stack, down, gate_layer, group_sizes, compute, implementation,
-                            precision, activation, limit, scatter)
+                            precision, activation, limit, scatter, partial)
     # The selector fuses a pair alone, of a gated product with a hook and no adapter's update (its `paired`,
     # `hook` and `unadapted` requirements).
     if paired is None or hook is None or not fused or isinstance(down_stack, formats.MxFp8Bank):
