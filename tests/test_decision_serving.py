@@ -1,9 +1,12 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
 import functools
+import gc
 import importlib.util
 import json
+import operator
 import sys
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -237,7 +240,8 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     """One window per pass, all windows together and splitting a planned pass after admission
     give the same answers in the same order without a compile on the first live pass. A device with room
     between one window's pass and all of them holds the windows its whole pass's compile reads room for,
-    past the declared counts: fewer passes than one window each."""
+    past the declared counts: fewer passes than one window each. What its whole pass's compile was refused
+    is held no more, by the program or its device."""
     from dew.nn.kernels.options import keeping, release
     from dew.telemetry.instrumentation import compiled_memory
     from dew.telemetry.room import admission
@@ -250,12 +254,13 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     jax.clear_caches()
     narrow = ScoringServer(*replace(task, budget=replace(task.budget, rows=1)).scoring())
     futures = [narrow.submit(body) for body in bodies]
-    peaks = []
+    peaks, compiled = [], []
 
     def measured(program, lowered, executable):
         charged = compiled_memory(executable)
         if charged is not None:
             peaks.append(least_limit(jax.devices()[0], [admission(charged)]))
+            compiled.append((peaks[-1], weakref.ref(executable)))
 
     with keeping(measured):
         narrow.compile_waiting()
@@ -276,6 +281,8 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     with stand_in_gpus(jax.devices(), (small + max(peaks)) // 2, share=1):
         split = [limited.submit(body) for body in bodies]
         limited.compile_waiting()
+        gc.collect()
+        assert max(compiled, key=operator.itemgetter(0))[1]() is None
         with Compiles(None) as warm:
             limited.run()
     sized = sum(value for name, value in limited.metrics().items() if name.endswith("/passes"))

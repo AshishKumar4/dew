@@ -530,6 +530,37 @@ def test_a_workspace_a_device_holds_for_its_programs_is_room_for_their_temporari
     assert admitted([device], 0, 1, held + rest) == -1
 
 
+@pytest.mark.parametrize("platform", ["rime_cuda", "gpu"])
+def test_a_pool_that_grows_gives_no_more_than_its_gpu_has_free(monkeypatch, platform):
+    """A GPU whose pool grows gives what the pool holds free and what the CUDA driver says is free now, on
+    XLA's plugin and on Rime's: a trainer beside a server on Rime's took memory after the server opened, whose
+    limit was read as it did, and steps were admitted into it that failed as they were placed (row 20112)."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from dew.telemetry.room import available, placeable, placeable_in_turn, spare_bytes, unclaimed
+
+    limit, used, pool, held, free = 64 << 30, 8 << 30, 10 << 30, 4 << 30, 3 << 30
+
+    def told(unused, whole) -> int:
+        unused._obj.value, whole._obj.value = free, limit
+        return 0
+
+    class Driver:
+        """A CUDA driver with one GPU, another program holding all but `free` bytes of it."""
+
+        def __getattr__(self, name):
+            return told if name == "cuMemGetInfo_v2" else lambda *given: 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda library: Driver())
+    device = SimpleNamespace(platform=platform, local_hardware_id=0)
+    memory = {"bytes_limit": limit, "bytes_in_use": used, "pool_bytes": pool, "bytes_reserved": held}
+    grows, rest = unclaimed(device, memory), pool - used + free
+    assert grows == free and available(memory, grows) == placeable(memory, grows) == rest
+    assert placeable_in_turn(memory, grows, [rest]) and not placeable_in_turn(memory, grows, [rest + 1])
+    assert spare_bytes([device], [memory], 0, held + rest) == 0
+
+
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
     compile left of all of LIMIT free, taken from LIMIT. `run` compiles it; None compiles it for BATCH."""
