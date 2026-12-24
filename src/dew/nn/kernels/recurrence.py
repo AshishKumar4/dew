@@ -981,10 +981,10 @@ def _joined(rows: Step, parameters: Step) -> Step:
 
 def _rime_update(hooks: Hooks) -> bool:
     """Whether Rime's decode steps state `hooks`' update: one a token of the delta rule's own erase (or none)
-    beside a decay along the keys alone, its readout after it, of one rank and no own write's weight, a write
-    gate under the delta rule alone."""
-    return not (_referenced(hooks) or hooks.reads != 'after' or hooks.own_weight or hooks.ranks != 1
-                or (hooks.gated_write and not hooks.delta))
+    beside a decay along the keys alone, its readout after it, of one rank and no own write's weight. A write
+    gate without the delta rule (Mamba-2's step) the staged step reads (`StagedStep.has_write_gate`), the
+    plain step none (`rime_step_plan`)."""
+    return not (_referenced(hooks) or hooks.reads != 'after' or hooks.own_weight or hooks.ranks != 1)
 
 
 def _rime_decay(hooks: Hooks) -> str:
@@ -1016,7 +1016,7 @@ def rime_step_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_d
     from dew._rime import rows_dispatch as _rime_rows
 
     if (hooks.conv is not None or hooks.output is not None or not _rime_update(hooks)
-            or jnp.dtype(state_dtype) != jnp.float32
+            or (hooks.gated_write and not hooks.delta) or jnp.dtype(state_dtype) != jnp.float32
             or len(state_shape) != 4):
         return False
     step_dtype = jnp.float32 if (hooks.l2norm or hooks.scale is not None) else io_dtype
