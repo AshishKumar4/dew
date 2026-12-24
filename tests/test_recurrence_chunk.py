@@ -989,14 +989,16 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
-@pytest.mark.parametrize('entries', [False, True], ids=["slots alone", "entry writes"])
+@pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
+                         ids=["slots alone", "entry writes", "by firsts alone"])
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
-def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries):
+def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
     """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
     whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
-    check 1)."""
+    check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
+    `Chunk.starts`, its rows packed by the documents' firsts, `Forked.starts`)."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
@@ -1004,7 +1006,7 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     with generation.assumed("sm90" if interprets() else None):
         drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries, value_width=16))
         site = f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route"
-        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True)
+        assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True, by_firsts=by_firsts)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)

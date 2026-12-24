@@ -10634,7 +10634,7 @@ null,
 2147823616,
 "task"
 ],
-"tests/test_compile_ahead.py::test_a_gated_delta_steps_mosaic_kernels_compile_ahead_for_the_gpu_it_targets": [
+"tests/test_compile_ahead.py::test_a_gated_delta_steps_rime_kernels_compile_ahead_for_the_gpu_it_targets": [
 73.578,
 42.361,
 2147823616,
@@ -38180,7 +38180,7 @@ null,
 2768568320,
 "task"
 ],
-"tests/test_lowering.py::test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forward_once": [
+"tests/test_lowering.py::test_a_remat_rung_keeping_the_delta_rules_residuals_runs_its_forward_once": [
 22.807,
 40.97,
 2768568320,

@@ -545,10 +545,9 @@ def _gated_delta_net(policy):
     return loss, variables, x
 
 
-def _template_launches(policy) -> int:
-    """The recurrence template's launches in a bf16 gated delta net's forward and gradient
-    (`_gated_delta_net`), lowered for an assumed H100 (whose training cell the template takes), the loss
-    under the remat rung `policy`."""
+def _rule_launches(policy) -> int:
+    """The recurrence's own launches (Rime's chunked launches) in a bf16 gated delta net's forward and
+    gradient (`_gated_delta_net`), lowered for an assumed H100, the loss under the remat rung `policy`."""
     loss, variables, x = _gated_delta_net(policy)
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
@@ -556,37 +555,37 @@ def _template_launches(policy) -> int:
     return len(_own_launches(lowered, ("recurrence",)))
 
 
-def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forward_once():
+def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_its_forward_once():
     """A gated delta net under a remat rung that saves its delta rule's names (`DELTA_RULE_RESIDUALS`: its
-    output and the template's inverse and memory, named as the port names its own) runs the template's
-    forward launches once, as the layer without remat does, where the rung that saves nothing ('full')
-    replays them in the backward: a Qwen3.5-4B training step at 4x6,144 tokens a device under 'full' ran
-    each GDN layer's forward twice, 63.6 ms of its 1.6 s on an H100 (row 2023)."""
+    output and the rule's memory, named as the port names its own) runs the rule's forward launches once, as
+    the layer without remat does, where the rung that saves nothing ('full') replays them in the backward: a
+    Qwen3.5-4B training step at 4x6,144 tokens a device under 'full' ran each GDN layer's forward twice,
+    63.6 ms of its 1.6 s on an H100 (row 2023)."""
     from dew.nn.residuals import DELTA_RULE_RESIDUALS
 
-    unrematted, saved, full = (_template_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
+    unrematted, saved, full = (_rule_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
     assert unrematted == saved < full, (unrematted, saved, full)
 
 
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     """A packed gated delta net on a mesh splitting its rows runs on each device's rows, as its lowered GPU
-    program states it: lowered for an H100 over two devices and two rows, its recurrence template's Mosaic
-    GPU calls are one device's over one row, operand for operand (`recurrence_chunk.template_rule`, a
-    per-shard map); no scan (a cumsum, a reduce window) runs along the batch's flattened tokens, whose split
-    over a mesh XLA's GPU partitioner expands into a loop a token (the packed documents' offsets come from
-    the batch's `Coordinates.firsts`, a sort of each row's slots); and its only collectives are its
-    parameters' gradients' sums. On the whole batch every device of a 2xH100 FSDP run ran the
-    template on the global rows, and each layer's offsets took 97 loops of a token an iteration (row 1897,
+    program states it: lowered for an H100 over two devices and two rows, its recurrence's Rime launches are
+    one device's over one row, operand for operand (`recurrence_chunk.rime_rule`, a per-shard map); no scan
+    (a cumsum, a reduce window) runs along the batch's flattened tokens, whose split over a mesh XLA's GPU
+    partitioner expands into a loop a token (the packed documents' offsets come from the batch's
+    `Coordinates.firsts`, a sort of each row's slots); and its only collectives are its parameters'
+    gradients' sums. On the whole batch every device of a 2xH100 FSDP run ran the recurrence on the global
+    rows, and each layer's offsets took 97 loops of a token an iteration (row 1897,
     CONTRIBUTING's multi-device lowering). The final executable's loops need a GPU's compile; this proves
     their cause absent from the program it compiles."""
     (sharded, parameters), (local, _) = _packed_step(rows=2, devices=2), _packed_step(rows=1, devices=1)
     operations = _operations(sharded)
 
     def recurrences(lowered) -> list:
-        # The recurrence's own Mosaic GPU launches, each its operands' and results' shapes and types: its
+        # The recurrence's own Rime launches, each its operands' and results' shapes and types: its
         # projections' (the GEMM's) run on XLA's mesh, not a map's.
         return [call.signature for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"])
-                if call.kind == "mosaic_gpu"]
+                if call.kind == "rime"]
 
     calls = recurrences(sharded)
     assert calls and calls == recurrences(local)
@@ -616,23 +615,22 @@ def _split_delta_forward(length: int, devices: int) -> jax.stages.Lowered:
 
 def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice():
     """A gated delta net on a mesh splitting its sequence runs the recurrence on each device's slice, as its
-    lowered H100 program states it: over two devices and 384 tokens, every kernel call of the layer over one
-    device's 192 tokens is among its calls, operand for operand, but the conv's, which reads its three-token
-    halo too, beside its slice's summary (the rule's write from zero, its transfer chained in XLA,
-    `recurrence_chunk.transferred`), where the rule ran the whole sequence on
-    every device before (row 1437); and its collectives are the halo's and the summaries' gathers alone, no
-    activation reduced (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the
-    GEMM's) run on XLA's mesh, not a map's."""
+    lowered H100 program states it: over two devices and 384 tokens, every kernel call of the layer reads one
+    device's 192 tokens (the conv's its three-token halo too, beside them), each slice entering the memory
+    its summaries chain (the rule's write from zero, its transfer chained in XLA,
+    `recurrence_chunk.transferred`), where the rule ran the whole sequence on every device before (row 1437);
+    and its collectives are the halo's and the summaries' gathers alone, no activation reduced
+    (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the GEMM's) run on XLA's
+    mesh, not a map's."""
     def kernels(lowered: jax.stages.Lowered) -> list[tuple]:
         # The layer's own launches, each the arrays it reads (`_own_launches`).
         return [call.signature[0] for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"])]
 
     sharded = _split_delta_forward(384, 2)
     operations = _operations(sharded)
-    calls, local = kernels(sharded), kernels(_split_delta_forward(192, 1))
-    convolved = [(((1, 195, 512), dtype), *rest) for (shape, dtype), *rest in local if shape == (1, 192, 512)]
-    assert convolved and all(call in calls for call in convolved), (calls, local)
-    assert all(call in calls for call in local if call[0][0] != (1, 192, 512)), (calls, local)
+    calls = kernels(sharded)
+    extents = {extent for call in calls for shape, _ in call for extent in shape}
+    assert calls and 384 not in extents and {192, 195} <= extents, calls
     collectives = {_collective(name) for name, *_ in operations if _collective(name)}
     assert collectives <= {"all-gather", "collective-permute"}, collectives
 

@@ -160,17 +160,20 @@ def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
     return at
 
 
-def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1):
+def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1,
+                                kernel: str = "mosaic_gpu"):
     """The chunked op's delta rule erasing along `reads` (`recurrence.Hooks.erase` 'read') on the recurrence
-    template under the run's fast forms at an H100's facts, its queries, keys and reads repeated `group`
-    times over their heads first (each value head a key head of its own where `group` is the call's)."""
+    template (or `kernel`) under the run's fast forms at an H100's facts, its queries, keys and reads repeated
+    `group` times over their heads first (each value head a key head of its own where `group` is the
+    call's)."""
     query, key, reads = (jnp.repeat(x, group, axis=2) for x in (query, key, reads))
     # Its reads unit keys (`read_erase_operands`'), declared so: the template takes no other read erase.
     hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', erase='read', unit_reads=True,
                   scale=query.shape[-1] ** -0.5)
     fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED and kernel != "rime"),
+          generation.run_precision(fast), generation.chosen(gated_delta_rule=kernel)):
         return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta, erase_read=reads,
                                   state=state))
 
@@ -196,6 +199,36 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
                     jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
                     sixteen_bit_read_erase, "a grouped read erase on the template", seeds=SEEDS,
                     truth_fn=jax.jit(with_gradients(read_erased)))
+
+
+def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule():
+    """A 16-bit delta rule erasing along reads of its own on Rime's chunked launches
+    (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
+    over two value heads, `TEMPLATED`), its reads its keys, on par from float64 with fla's chunked rule
+    (`fla_rule`, its kernels interpreted off a GPU) of the same rule tied to its keys: the bar a delta rule's
+    Rime route is held to, fla's rounding (bf16 products into fp32 sums), where no fla kernel erases along
+    reads of their own (check 1, the truth its recurrence a token at a time): its output, final memory and
+    every operand's gradient, the keys' through both their writes and their reads."""
+    def tied(query, key, value, log_decay, beta, state):
+        return read_erased_on_the_template(query, key, value, log_decay, beta, state, key, kernel="rime")
+
+    def ported(query, key, value, log_decay, beta, state):
+        hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', scale=query.shape[-1] ** -0.5)
+        fast = dataclasses.replace(generation.numerics(), forms='fast')
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+              generation.run_precision(fast), generation.chosen(gated_delta_rule="fla")):
+            return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta, state=state))
+
+    def truth(query, key, value, log_decay, beta, state):
+        return read_erased(query, key, value, log_decay, beta, state, key)
+
+    def draw(seed):
+        # Its keys its unit reads (`read_erase_operands`'), so the tied rule's keys are the read erase's.
+        q, _, v, g, beta, state, reads, cotangents = sixteen_bit_read_erase(seed)
+        return q, reads, v, g, beta, state, cotangents
+
+    assert_as_exact(jax.jit(with_gradients(tied)), jax.jit(with_gradients(ported)), draw,
+                    "a read erase on Rime's launches", seeds=SEEDS, truth_fn=jax.jit(with_gradients(truth)))
 
 
 @pytest.mark.parametrize("per_key", [False, True], ids=["pgdn", "pkda"])

@@ -550,6 +550,13 @@ class Forked:
         return tuple(placed[path[0].name] if len(path) == 1 else placed[path[0].name][path[1].idx]
                      for path, _ in jax.tree_util.tree_flatten_with_path(self)[0])
 
+    def starts(self, length: int) -> jax.Array:
+        """Each document's first token among a call's `length`, `[B, S]` bool: the documents' boundaries
+        (`firsts`), which a call giving its firsts alone (no `Chunk.starts`) packs its rows by."""
+        firsts = jnp.asarray(self.firsts, jnp.int32)
+        empty = rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts)
+        return scatter_rows(empty, firsts, jnp.ones_like(firsts, bool))
+
     def tokens(self, length: int) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Each of a call's `length` tokens' part in its walk, `[B, S]` int each, the documents walked in
         place (a document's memory taken up at its first token, mid-chunk wherever it falls): the table slot
