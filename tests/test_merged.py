@@ -406,6 +406,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.kernel_step_seconds is not None
+    kernel_step = target.kernel_step_seconds
 
     def plan(spec, slices):
         launch = _state_launch(spec, slices, 64, batch=1, heads=1, queries=1, rows=1)
@@ -416,17 +417,27 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
 
     single_passes, multi_passes = 1, 2
     chunk = merged_mosaic.TRITON_SLICES
-    for spec in (SPECS["fold"], SPECS["natural"]):
-        block = plan(spec, 2 * chunk).block
+
+    def step_of(block: int) -> float:
         held = block * chunk / merged.TRITON_THREADS
-        step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
-        jump = np.float64((2 * chunk * multi_passes - chunk * single_passes) * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 2 * chunk) - waited(spec, chunk)), jump,
-                                   f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)",
-                                   roundings=8)
-        further = np.float64(chunk * multi_passes * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 3 * chunk) - waited(spec, 2 * chunk)), further,
-                                   f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8)
+        return kernel_step * (held / 4 if held >= 4 else (held / 4) ** 0.27)
+    for spec in (SPECS["fold"], SPECS["natural"]):
+        p1, p2, p3 = plan(spec, chunk), plan(spec, 2 * chunk), plan(spec, 3 * chunk)
+        w1, w2, w3 = (cost.chained(p.work, target) for p in (p1, p2, p3))
+        jump = np.float64(
+            2 * chunk * multi_passes * step_of(p2.block) - chunk * single_passes * step_of(p1.block)
+        )
+        assert_computes_the_oracle(
+            np.float64(w2 - w1), jump,
+            f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)", roundings=8,
+        )
+        further = np.float64(
+            3 * chunk * multi_passes * step_of(p3.block) - 2 * chunk * multi_passes * step_of(p2.block)
+        )
+        assert_computes_the_oracle(
+            np.float64(w3 - w2), further,
+            f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8,
+        )
     # Slices short of a whole chunk fill it (`merged_mosaic.chunk_slices`), their padded slots priced as the
     # others: the same slot-bound wait as the slots that chunk holds.
     width = merged_mosaic.chunk_slices(chunk + 1, mosaic=False)

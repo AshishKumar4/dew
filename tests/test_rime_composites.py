@@ -1037,9 +1037,11 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
 
         sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
         sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
-        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) != "rime"
+        sk_bad = jax.ShapeDtypeStruct((8, 4, 8), jnp.float32)
+        assert norm_swiglu.sinkhorn_kernel("auto", sk_bad, 4) != "rime"
         if supported:
             assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
             big_router = router.RouterCase(
                 whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
             assert selection.select(router.ROUTER, big_router).kernel == "rime"
