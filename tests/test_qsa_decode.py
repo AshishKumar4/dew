@@ -21,6 +21,7 @@ from serving_support import (
     assert_same_draws,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
+    narrowing,
     served,
 )
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
@@ -385,9 +386,9 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
                          ids=["dense", "paged-in-pieces"])
 def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
     """A server of QSA rows of twice the least reach a step reads (`SHARED_PAGES_FROM`), prepared for its
-    prompts (`Server.prepare`), admits them in steps that read that many slots of each row (`Dense.reach`; row
-    19417: a prompt's every piece copied its row's whole capacity of keys), and each request draws what it
-    draws alone."""
+    prompts (`Server.prepare`), admits them in steps that read that many slots of each row once those have
+    compiled (`Dense.reach`; row 19417: a prompt's every piece copied its row's whole capacity of keys), and
+    each request draws what it draws alone."""
     from dew.inference.serving import Server
     from dew.inference.serving_caches import SHARED_PAGES_FROM
 
@@ -396,11 +397,14 @@ def test_a_qsa_servers_admitting_steps_read_their_rows_to_their_reach(options):
     lone = TextGeneration(model, initialized(model), sampling=Sampling(temperature=0.0))
     requests = [(np.arange(length, dtype=np.int32) % 7 + 1, budget)
                 for length, budget in ((12, 20), (5, 9), (22, 30))]
-    server = Server.from_task(lone, slots=2, capacity=capacity, admission=1,
-                              **({"cache": DenseKV()} | options))
+    server = narrowing(Server.from_task(lone, slots=2, capacity=capacity, admission=1,
+                                        **({"cache": DenseKV()} | options)))
     server.prepare([prompt for prompt, _ in requests])
-    tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
-    server.run()
+    for _ in range(2):
+        server.programs.drained()
+        server.programs.calls.clear()
+        tickets = [server.submit(prompt, budget, key=key) for key, (prompt, budget) in enumerate(requests)]
+        server.run()
     admitted = {call.placement.reach for call in server.programs.calls.values() if call.admission is not None}
     assert admitted == {SHARED_PAGES_FROM}, admitted
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True)):

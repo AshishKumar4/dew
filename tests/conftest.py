@@ -333,7 +333,8 @@ def _named_records(request, directory: Path) -> None:
 @pytest.fixture
 def scanned_stacks():
     """The test's decoders scanning their stacks (`generation.chosen(layer_scan="scanned")`) for the whole
-    test: a test of the scanned path while it is no default (row 4074)."""
+    test: a test of the scanned path, which a store held a layer at a time takes only where it is named
+    (row 4074)."""
     from dew.nn.kernels import generation
 
     with generation.chosen(layer_scan="scanned"):
