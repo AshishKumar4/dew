@@ -82,7 +82,6 @@ from .sparse_selection import (
     top_k_keys,
 )
 
-
 RANK_CHUNK = 1024
 """The most windows one pass of a query's chunked ranking scores (`_windows_winners`): the width the
 Mosaic top-k mask held in its registers, where the chunks were measured (rows 19335, 19417)."""
