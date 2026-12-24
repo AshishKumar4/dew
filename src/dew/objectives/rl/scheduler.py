@@ -134,6 +134,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import math
 import threading
 import time
 from collections import Counter, deque
@@ -152,6 +153,7 @@ from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables, part
 from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
 from dew.inference.rollouts import counted
+from dew.mesh import batch_axes
 from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
@@ -588,14 +590,19 @@ class Asynchronous:
 
 
 def _by_chunk(score: Callable[[Mapping[str, np.ndarray]], tuple[np.ndarray, ...]],
-              packed: Mapping[str, np.ndarray], chunk_rows: int | None) -> tuple[np.ndarray, ...]:
+              packed: Mapping[str, np.ndarray], chunk_rows: int | None,
+              mesh: jax.sharding.Mesh | None) -> tuple[np.ndarray, ...]:
     """The columns `score` gives `packed`'s rows, scored `chunk_rows` at a time in their order and joined,
     so the devices hold one chunk's forward; all at once where None or where the batch holds no more rows.
-    Every chunk is one shape, which one compiled program scores: a short last chunk is filled with copies of
-    the last row training no token (`RESPONSE_MASK_KEY` zero), whose scores are dropped. The rows are this
-    process's data share's, as many on every process, so a pool's processes score the same chunks in the same
-    order, each chunk placed over the mesh as a batch of its own."""
+    Over `mesh` a chunk is whole rows on each of this process's devices its rows split over, `chunk_rows`
+    rounded up to them. Every chunk is one shape, which one compiled program scores: a short last chunk is
+    filled with copies of the last row training no token (`RESPONSE_MASK_KEY` zero), whose scores are
+    dropped. The rows are this process's data share's, as many on every process, so a pool's processes score
+    the same chunks in the same order, each chunk placed over the mesh as a batch of its own."""
     rows = rows_of(packed)
+    if chunk_rows is not None and mesh is not None:
+        devices = math.prod(mesh.shape[axis] for axis in batch_axes(mesh)) // DataPartition.of(mesh).count
+        chunk_rows = -(-chunk_rows // devices) * devices
     if chunk_rows is None or rows <= chunk_rows:
         return score(packed)
     filled = -rows % chunk_rows
@@ -624,7 +631,7 @@ def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[
         scored = local_rows(rescore(held, placed, progress=progress))
         return (scored.astype(at_least_fp32(scored.dtype)) * rows[RESPONSE_MASK_KEY],)
 
-    (scored,) = _by_chunk(score, packed, chunk_rows)
+    (scored,) = _by_chunk(score, packed, chunk_rows, mesh)
     return scored
 
 
@@ -705,9 +712,9 @@ class RolloutScheduler:
       chains begin with is packed once (`pack`'s `share`); None packs each chain whole. `sampled`,
       `served` and `episodes` name their objective, `PPORollout` its own.
     - `rescore_chunk` is the rows of this process's a call scores at a time wherever it scores its packed
-      rows: the proximal rescoring and the reward's reference penalty, the last chunk filled to one shape
-      (`_by_chunk`); over a mesh a chunk splits over the process's devices as a batch does. None scores the
-      rows at once.
+      rows: the proximal rescoring and the reward's reference penalty, the last chunk filled to one shape;
+      over a mesh a chunk splits over the process's devices as a batch does, whole rows on each
+      (`_by_chunk`). None scores the rows at once.
 
     `metrics` holds the latest call's numbers, which the trainer logs as
     `rollout/<name>`.
