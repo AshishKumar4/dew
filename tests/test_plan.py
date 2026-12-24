@@ -483,6 +483,29 @@ def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplace
     assert int(trained.step) == 1 and INITIALIZED
 
 
+@pytest.mark.parametrize("peak, logged", [(-1, None), (3 << 30, 3.0)], ids=["no peak", "a peak"])
+def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkeypatch, peak, logged):
+    """CUDA's own pool, which Rime's plugin allocates from, states its size and not its largest free block,
+    which JAX gives as -1: its free bytes hold a program that takes all of them, one allocation or several,
+    where a block of -1 left it under half of what the pool may grow by. A peak it does not state is no
+    peak a run logs."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import placeable, placeable_in_turn
+    from dew.training.memory import admitted, peak_memory_gib
+
+    limit, used, beside = 64 << 30, 8 << 30, 6 << 30
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30, "peak_bytes_in_use": peak,
+        "largest_free_block_bytes": -1, "bytes_reserved": -1})
+    spare = limit - used
+    assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
+    memory = device_memory(jax.devices()[0])
+    assert placeable(memory) == spare
+    assert placeable_in_turn(memory, None, [spare - beside, beside])
+    assert not placeable_in_turn(memory, None, [spare - beside, beside + 1])
+    assert peak_memory_gib() == logged
+
+
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
     compile left of all of LIMIT free, taken from LIMIT. `run` compiles it; None compiles it for BATCH."""
@@ -1892,10 +1915,31 @@ OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
 """A GPU GEMM autotuner's config that ran out of device memory as it ran."""
 
 
-@pytest.mark.parametrize("backend, code, payloads, refused", [
+@contextlib.contextmanager
+def compiled_by(compiler: str) -> Iterator[None]:
+    """A block whose programs `compiler` compiles: XLA for a GPU or a TPU, Rime's PJRT plugin for its device,
+    or XLA for an assumed GPU in a process of that plugin's."""
+    from dew.nn.kernels import generation
+
+    class RimeDevice:
+        """A device of Rime's PJRT plugin for CUDA as a call's placement reads it (`placed_platform`)."""
+
+        platform = "rime_cuda"
+        compute_capability = "10.0"
+
+    placed = jax.default_device(RimeDevice()) if "rime" in compiler else contextlib.nullcontext()
+    target = {"gpu": "sm90", "tpu": "v5e", "rime": None, "gpu beside rime": "sm80"}[compiler]
+    with placed, contextlib.nullcontext() if target is None else generation.assumed(target):
+        yield
+
+
+@pytest.mark.parametrize("compiler, code, payloads, refused", [
     ("gpu", "RESOURCE_EXHAUSTED", allocation(host=False), True),
     ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
     ("tpu", "RESOURCE_EXHAUSTED", {}, True),
+    ("rime", "RESOURCE_EXHAUSTED", {}, True),
+    ("rime", "UNIMPLEMENTED", {}, False),
+    ("gpu beside rime", "RESOURCE_EXHAUSTED", {}, False),
     ("gpu", "RESOURCE_EXHAUSTED", {}, False),
     ("gpu", "RESOURCE_EXHAUSTED", allocation(host=True), False),
     ("gpu", "RESOURCE_EXHAUSTED", block_exceeded(), False),
@@ -1904,20 +1948,23 @@ OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
     ("gpu", "NOT_FOUND", autotuned(), False),
     ("gpu", "NOT_FOUND", {}, False),
 ], ids=["the device's allocation", "every autotuned config out of memory", "a TPU past its HBM",
+        "Rime's plugin past the device's memory", "an operation Rime's plugin lacks",
+        "an assumed GPU's registers beside Rime's plugin",
         "a GPU kernel's registers", "the host's allocation", "a kernel past a block",
         "an autotuned config that failed to compile", "a backend excluded", "no config tried",
         "no autotuner's"])
 def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(
-        backend, code, payloads, refused):
-    """A fit candidate's compile XLA refuses for device memory is a miss, which the search keeps and goes on
+        compiler, code, payloads, refused):
+    """A fit candidate's compile refused for device memory is a miss, which the search keeps and goes on
     from (`compiled_if_it_fits`): an allocation of the device that failed, a GPU GEMM autotuner whose every
-    config ran out of it, or a TPU's RESOURCE_EXHAUSTED, whose runtime states no cause. Any other failure is
-    raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's allocation, a
-    kernel asking more of a block than its GPU holds. Each is read from the causes XLA states beside its
-    message (`JaxRuntimeError.payloads`), never the message."""
+    config ran out of it, or a TPU's or Rime's plugin's RESOURCE_EXHAUSTED, whose runtimes state no cause. Any
+    other failure is raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's
+    allocation, a kernel asking more of a block than its GPU holds. Each is read from the causes XLA states
+    beside its message (`JaxRuntimeError.payloads`), never the message."""
     from dew.nn.kernels.templates import compiling
 
-    assert compiling.out_of_device_memory(code, payloads, backend=backend) is refused
+    with compiled_by(compiler):
+        assert compiling.out_of_device_memory(code, payloads) is refused
 
 
 @pytest.mark.parametrize("width, between", [
