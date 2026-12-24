@@ -615,23 +615,41 @@ def _split_delta_forward(length: int, devices: int) -> jax.stages.Lowered:
 
 def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice():
     """A gated delta net on a mesh splitting its sequence runs the recurrence on each device's slice, as its
-    lowered H100 program states it: over two devices and 384 tokens, every kernel call of the layer reads one
-    device's 192 tokens (the conv's its three-token halo too, beside them), each slice entering the memory
-    its summaries chain (the rule's write from zero, its transfer chained in XLA,
-    `recurrence_chunk.transferred`), where the rule ran the whole sequence on every device before (row 1437);
-    and its collectives are the halo's and the summaries' gathers alone, no activation reduced
-    (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the GEMM's) run on XLA's
-    mesh, not a map's."""
-    def kernels(lowered: jax.stages.Lowered) -> list[tuple]:
-        # The layer's own launches, each the arrays it reads (`_own_launches`).
-        return [call.signature[0] for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"])]
+    lowered H100 program states it: over two devices and 384 tokens, each of the layer's kernels launches as
+    it does over one device's 192 tokens alone, operand for operand: the conv once, reading its three-token
+    halo beside its slice (`linear.sequence_conv`), and each of the rule's launches twice, its summary's run
+    from zero and its slice's own, the states' walk of each entering a memory `[B, Hv, Dk, Dv]` fp32 beside
+    its operands (the summary's zero, the slice's the memory the summaries chain: their transfers chained in
+    XLA, `recurrence_chunk.transferred`), where the rule ran the whole sequence on every device before (row
+    1437); a kernel falling back to XLA leaves its launches out. Its collectives are the halo's and the
+    summaries' gathers alone, no activation reduced (`recurrence_chunk.entering_memory`); its projections
+    (the GEMM's) run on XLA's mesh, not a map's."""
+    from collections import Counter
+
+    def launched(lowered: jax.stages.Lowered) -> dict[str, Counter]:
+        # The layer's own launches by kernel, each the arrays it reads (`_own_launches`).
+        reads: dict[str, Counter] = {}
+        for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"]):
+            reads.setdefault(call.name, Counter())[call.signature[0]] += 1
+        return reads
+
+    def split(name: str, read: tuple, times: int) -> Counter:
+        if name.startswith("depthwise_conv1d"):
+            (shape, dtype), *rest = read
+            return Counter({(((shape[0], shape[1] + 3, *shape[2:]), dtype), *rest): times})
+        if name == "recurrence_chunk_h":
+            (keys, _), _, (values, _) = read[:3]
+            read = (*read, ((values[0], values[2], keys[3], values[3]), "f32"))
+        return Counter({read: 2 * times})
 
     sharded = _split_delta_forward(384, 2)
-    operations = _operations(sharded)
-    calls = kernels(sharded)
-    extents = {extent for call in calls for shape, _ in call for extent in shape}
-    assert calls and 384 not in extents and {192, 195} <= extents, calls
-    collectives = {_collective(name) for name, *_ in operations if _collective(name)}
+    calls, local = launched(sharded), launched(_split_delta_forward(192, 1))
+    rule = {"recurrence_chunk_wu", "recurrence_chunk_h", "recurrence_chunk_o"}
+    assert calls.keys() == local.keys() and rule < local.keys(), (calls, local)
+    for name, reads in local.items():
+        assert calls[name] == sum((split(name, read, times) for read, times in reads.items()), Counter()), (
+            name, calls[name], reads)
+    collectives = {_collective(name) for name, *_ in _operations(sharded) if _collective(name)}
     assert collectives <= {"all-gather", "collective-permute"}, collectives
 
 
