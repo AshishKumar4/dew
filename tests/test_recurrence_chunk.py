@@ -952,12 +952,12 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
     each document entering its slot of the table of memories (`Chunk.loads`; the chunk and forks tables its
-    walks read, laid from the documents' firsts, `rime_delta.document_tables`) and a storing one leaving its final in a held slot, its output, the row's last
-    memory and every operand's gradient, the given memories' included, a 16-bit call's (`narrowed_draw`), on
-    par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
-    the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
-    gradient's walk adding a document's entering gradient to its slot's and a held slot's to its leaver's
-    final, the same launches' arithmetic."""
+    walks read, laid from the documents' firsts, `rime_delta.document_tables`) and a storing one leaving its
+    final in a held slot, its output, the row's last memory and every operand's gradient, the given memories'
+    included, a 16-bit call's (`narrowed_draw`), on par from float64 with each document a call of its own on
+    the same rule from its slot's memory (check 1, the truth each alone the recurrence a token at a time): the
+    states' walk taking up a slot, and the gradient's walk adding a document's entering gradient to its slot's
+    and a held slot's to its leaver's final, the same launches' arithmetic."""
     from dew.nn.kernels import rime_delta
 
     def ours(operands):
