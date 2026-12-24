@@ -559,9 +559,33 @@ def mode_refused_server(args) -> dict:
             "drawn": drawn}
 
 
+def mode_crossed_loads(args) -> dict:
+    """A remote rollout server of each process, loaded at one version by both, then by each at a version of
+    its own, then by both again: the versions pushed, what the crossed load raised, and what was served after
+    it and at the end."""
+    import jax
+
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling import Sampling
+
+    pushed: list[int] = []
+    server = VLLMGenerateServer("http://localhost", Sampling(top_k=2),
+                                lambda variables, version: pushed.append(version), workers=1)
+    server.load({}, 1)
+    try:
+        server.load({}, 2 + jax.process_index())
+        raised = None
+    except ValueError as error:
+        raised = type(error).__name__
+    served = [server.version]
+    server.load({}, 4)
+    server.close()
+    return {"pushed": pushed, "raised": raised, "served": [*served, server.version]}
+
+
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
          "refused_server": mode_refused_server, "unread_server": mode_unread_server,
-         "lone_store": mode_lone_store, "moved": mode_moved}
+         "lone_store": mode_lone_store, "moved": mode_moved, "crossed_loads": mode_crossed_loads}
 
 
 if __name__ == "__main__":

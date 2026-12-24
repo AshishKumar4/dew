@@ -25,6 +25,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep
   running a layer at a time, since stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")`
   compiles every layer apart as before; training is unchanged.
+- A pool whose processes load a remote rollout engine at two versions at once, as threads of each may, is told
+  so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
+  stamped with the version they had asked for.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
