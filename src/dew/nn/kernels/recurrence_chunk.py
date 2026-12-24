@@ -2241,6 +2241,12 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                                  max_segments=max_segments, scale=1.0, delta=False,
                                  wide=not narrow, rounded=fast, **fused)
         output_dtype = operand if narrow else work
+        if kernel == 'rime':
+            # The linear rule on Rime's launches, its write gate the step, the skip added after in `work`.
+            out, final = rime_rule(query, key, value, g, beta, state, starts=starts,
+                                   max_segments=max_segments, scale=1.0, forked=documents, delta=False)
+            return recurrence.skipped(hooks, out, value.astype(work), {'skip': skip}, work).astype(
+                output_dtype), final
         if kernel in ('pallas', 'tpu'):
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
             head_dim, state_size = x.shape[-1], B.shape[-1]
@@ -2299,6 +2305,13 @@ class ScanCase:
     readout: bool = True
     apart: int = 0
     turns: int = 0
+    shard: tuple[int, int, tuple[int, int, int], int] | None = None
+    segments: int | None = None
+    slots: tuple[int, int, int] | None = None
+    """What Rime's linear rule plans a shard's call at (`RIME_SCAN`): its rows and tokens, its keys' width and
+    its heads' shape (key heads, value heads, the values' width) a shard (`shard`), its packed rows' documents
+    bound (`segments`; None, its rows' tokens in turn) and a forked call's table of memories (`slots`,
+    `PortCase.slots`)."""
 
 
 SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
@@ -2360,13 +2373,14 @@ math."""
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
               product: str = 'forward', forked: bool = False, dtype: jnp.dtype | None = None,
-              tables: int = 0) -> ScanCase:
+              tables: int = 0, shard=None, segments: int | None = None,
+              slots: tuple[int, int, int] | None = None) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
     (`scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
     (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`
     and the `product`; in `dtype`, the operands' common one the scan launches in (`_rated_scan`'s), `x`'s
-    where None."""
+    where None; Rime's plan keys where given (`shard`, `segments`, `slots`, `ScanCase.shard`)."""
     dtype = jnp.dtype(x.dtype if dtype is None else dtype)
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
@@ -2375,7 +2389,8 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
     return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,
-                    family=family, device=device, product=product, forked=forked)
+                    family=family, device=device, product=product, forked=forked, shard=shard,
+                    segments=segments, slots=slots)
 
 
 def fast_rounding(dtype) -> bool:
@@ -2436,23 +2451,49 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
     # The scan launches its operands in their common dtype (`_rated_scan`'s `launched`), which its rounding
     # reads.
     dtype = jnp.dtype(jnp.result_type(query, key, value))
-    call, _ = template_bind(
+    call, shards = template_bind(
         query, key, value, g, beta, state, starts, firsts, skip, forked, max_segments=max_segments, scale=1.0,
         delta=False, wide=wide, rounded=fast_rounding(dtype) if rounded is None else rounded, gate=gate,
         weight=weight, **({} if normed is None else {"normed": normed}))
     tables = (0 if forked is None or state is None
               else forked_tables(state.shape[1], forked.held, forked.entry, product))
+    _, shard_key, shard_value, *_ = shards
+    shard = (*shard_value.shape[:2], (key.shape[-1]), (shard_key.shape[-2], *shard_value.shape[-2:]))
+    segments = None if starts is None else value.shape[1] if max_segments is None else max_segments
     case = scan_case(value, key, chunk_size, padded=True, call=call, product=product,
-                     forked=forked is not None, dtype=dtype, tables=tables)
+                     forked=forked is not None, dtype=dtype, tables=tables, shard=shard, segments=segments,
+                     slots=_slots_entered(forked, state))
     return select(SCAN, case).kernel if report else selected(SCAN, case).name
 
 
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (_varying(), TPU_RATED, *TEMPLATE_SUPPORTS)),
-                               SSD_PORT, TPU_SCAN,
-                               Kernel('xla', (), generic=True)))
+
+def _rime_scan_plan(case: ScanCase, sm: str) -> bool:
+    """Whether Rime's own planner takes the linear rule's launches of the rated scan's shard
+    (`_rime_delta_plan`'s of the delta rule): its decay a head's, its write gate the step, the forward's and the
+    backward's where it trains."""
+    assert case.shard is not None, "a scan's case states its shard where its selector reads Rime's"
+    rows, tokens, key_width, heads = case.shard
+    return _rime_delta_planned(case.dtype, key_width, heads, (rows, tokens), case.segments, False, False,
+                               case.product == 'training', case.slots, False, sm)
+
+
+RIME_SCAN = rime_kernel(
+    (_varying(), Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
+                                                   and (not case.forked or case.slots is not None)),
+                             "a readout other than after the update, a group's or turns', or documents "
+                             "entering more than one slot each: Rime's linear rule computes the rest",
+                             row=INHERENT, kind='handoff')),
+    _rime_scan_plan, "Rime's chunked launches' planner refuses the rated scan on this target")
+"""Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:
+its values `x`, keys `B`, queries `C`, write gate the step and its decay the rate's), the skip added after."""
+
+SCAN: Op[ScanCase] = Op(Choice.SSD, (RIME_SCAN,
+                                     Kernel('mosaic_gpu', (_varying(), TPU_RATED, *TEMPLATE_SUPPORTS)),
+                                     SSD_PORT, TPU_SCAN,
+                                     Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`: its own dtypes, widths
 and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on
