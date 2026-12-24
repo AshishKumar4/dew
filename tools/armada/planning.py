@@ -31,11 +31,13 @@ if TYPE_CHECKING:
 
 
 CLASSES = ("GenuineIntel-6-106", "AuthenticAMD-25-17", "AuthenticAMD-25-1", "AuthenticAMD-26-2",
-           "GenuineIntel-6-173", "GenuineIntel-6-207")
+           "GenuineIntel-6-173", "GenuineIntel-6-207", "GenuineIntel-6-143", "GenuineIntel-6-85",
+           "AuthenticAMD-23-49")
 """The CPU classes CI's tasks land on where .armada.json pins none (the train CI's A10s, and the GitHub
-runners its stateless shards run on), as `cpu_class` names them: a row green on any of them is reused on any
-(a GPU/TPU library's CI is held by no CPU model), each row still recorded under the class it ran on. A class
-its tasks land on that is not here records rows no plan finds, which then run again each train."""
+runners and Modal containers its stateless shards run on), as `cpu_class` names them: a row green on any of
+them is reused on any (a GPU/TPU library's CI is held by no CPU model), each row still recorded under the
+class it ran on. A class its tasks land on that is not here records rows no plan finds, which then run again
+each train."""
 
 
 CPU_CLASSES = "DEW_CPU_CLASSES"
