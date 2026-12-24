@@ -469,8 +469,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
     thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
     while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
-    saying so (`dew._coordination.stop_at_exit`), so a run refused or stopped before taking it exits once the
-    compile ends, never through a compile XLA's exit tears down under it."""
+    saying so (`dew._coordination.finish_at_exit`), so a run refused or stopped before taking it exits once
+    the compile ends, never through a compile XLA's exit tears down under it."""
     from dew.nn.kernels.templates import compiling
 
     pallas_backends_imported()
@@ -483,9 +483,9 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
-    # Its compile runs inside jaxlib: the process's exit waits for it (`stop_at_exit`), so neither JAX's exit
-    # cleanup nor the C runtime's exit tears XLA down under it.
-    from dew._coordination import stop_at_exit
+    # Its compile runs inside jaxlib: the process's exit waits for it (`finish_at_exit`), so neither JAX's
+    # exit cleanup nor the C runtime's exit tears XLA down under it.
+    from dew._coordination import finish_at_exit
 
     def said() -> None:
         _log.warning("the process waits to exit for a program's compile it began beside its work, still "
@@ -507,7 +507,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
             withdraw()
 
     thread = threading.Thread(target=attempted, name="dew-compile-ahead", daemon=True)
-    withdraw = stop_at_exit(thread, said, timeout=None)
+    withdraw = finish_at_exit(thread, said)
     thread.start()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())

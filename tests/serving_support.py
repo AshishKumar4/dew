@@ -20,14 +20,17 @@ from dew.batch import Variables
 from dew.inference.loading import place
 from dew.inference.serving import Server
 from dew.inference.serving_rows import PagedRows
+from dew.inference.serving_sizes import Padding
 from dew.inference.tasks import RunProcessor, TextGeneration
 from dew.interop.decoder_parts import decoder_axes
+from dew.nn.attention_terms import RelativeBias
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation as kernels
 from dew.nn.kv_cache import KVCache
+from dew.nn.mixers import AttentionMixer
 from dew.nn.sharding import boxed
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import Sampling, Speculative
@@ -105,30 +108,39 @@ def flow_task(kind: str) -> TextGeneration:
     depths (`depths`, `priced` where a row drafts as deep as it pays), a stack of recurrent and attention
     layers with one (`hybrid depths`), a block drafter's (`drafter`; `ring drafter`, one of whose layers keeps
     each row's last few places in a ring of its own), and a loop's first passes (`loop`), of
-    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends)."""
+    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends). Not speculative, among the
+    rest: attention under a relative bias and each query's own sinks (`biased`), as Inkling 2's. Its weights
+    lie on the host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which
+    every stack holds one."""
     from model_support import decoder, initialized, moved
     from speculative_support import longrope_drafter
 
     from dew.nn.block_draft import MarkovBlockDraft
     from dew.quantization import Quantization
 
-    plain, looped = decoder().clone(max_seq_len=128), {"loop": Loop(3, step_norm=False)}
+    plain, looped = decoder().clone(max_seq_len=128, num_layers=2), {"loop": Loop(3, step_norm=False)}
     models = {
         "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
         "ring drafter": lambda: plain.clone(block_draft=MarkovBlockDraft(
-            layers=2, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32, block_size=3, taps=(0, 1),
+            layers=2, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32, block_size=3, taps=(0, 2),
             markov_rank=4, rope_theta=1e4, norm_eps=1e-6, local_layers=(0,), window=6)),
         "loop": lambda: plain.clone(**looped), "looped hybrid": lambda: hybrid_model().clone(**looped),
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
-        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2)}
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64),
+        "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
+                                           num_nextn_predict_layers=1),
+        "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
+                                      mixer=AttentionMixer(projected_sinks=True, relative_bias=RelativeBias(
+                                          rank=3, extent=5, clip=2.0)))}
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
+            "wide depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     policy = alternating() if kind == "guided" else Sampling(
@@ -136,7 +148,7 @@ def flow_task(kind: str) -> TextGeneration:
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
     # Over more tokens than the model has prediction depths.
     variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)
-    task = TextGeneration(model, variables, sampling=policy)
+    task = TextGeneration(model, jax.device_get(variables), sampling=policy)
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
@@ -152,8 +164,12 @@ def padded(prompt: Sequence[int]) -> ModelInputs:
 def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl: str | None = None,
                 target: str | None = None) -> tuple[list[int], int, bool]:
     """What `kind`'s task draws after `prompt` alone at `key`, under row keys of `impl` and the kernels of
-    `target` where given: its tokens, how many of them it drew, and whether a stop ended them."""
-    with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target):
+    `target` where given, each of its layers run apart: its tokens, how many of them it drew, and whether a
+    stop ended them."""
+    from dew.nn.kernels import generation
+
+    apart = contextlib.nullcontext() if target else generation.chosen(layer_scan="plain")
+    with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target), apart:
         return drew(flow_task(kind)(padded(prompt), budget, key=key), budget)
 
 
@@ -207,6 +223,8 @@ class Flow:
     admission: int = 2
     mesh: str | None = None
     apart: bool = False
+    narrows: bool = False
+    """Whether each step runs what its rows take from the next on (`narrowing`), not once that pays."""
     hits: int | tuple[int, ...] | None = None
     idle: int = 0
     preempts: bool = False
@@ -235,6 +253,27 @@ class Flow:
                                              **options})
 
 
+class _Free(Padding):
+    """A server's ledger of what its padding costs, every compile free: a smaller step is paid for as rows
+    first come to it."""
+
+    def paid(self, ran, smaller):
+        return next(iter(smaller), None)
+
+
+def narrowing(server: Server) -> Server:
+    """`server`, each smaller step compiling behind the others as its rows first come to it (`_Free`)."""
+    server.programs.padding = _Free()
+    return server
+
+
+def stepped(server: Server) -> None:
+    """One step of `server`, and what it left compiling behind it waited for."""
+    server.step()
+    if server.programs.behind is not None:
+        server.programs.behind[1].result()
+
+
 def assert_draws_alone(tickets: Sequence, flow: Flow, requests: Sequence[tuple], first: int = 0) -> None:
     """Each of `submitted`'s tickets drew what `flow`'s task draws of its request alone (`drawn_alone`)."""
     for key, (ticket, (prompt, budget)) in enumerate(zip(tickets, requests, strict=True), first):
@@ -252,6 +291,8 @@ def assert_flows(flow: Flow) -> Server:
 
     with kernels_of(flow.target), kernels.chosen(**flow.chosen):
         server, tickets, shared = flow.opened(), [], []
+        if flow.narrows:
+            narrowing(server)
         if flow.prepared:
             server.prepare({len(prompt) for requests in flow.rounds for prompt, _ in requests})
         with compiled_while(Server, "step") as compiled:
@@ -273,7 +314,7 @@ def assert_flows(flow: Flow) -> Server:
                 # A step that runs draws a token at least, some again after a preemption.
                 drawn = sum(budget for each in flow.rounds[:at + 1] for _, budget in each)
                 while server.busy:
-                    server.step()
+                    (stepped if flow.narrows else Server.step)(server)
                     assert_holds_what_it_writes(server)
                     assert server.steps <= 4 * server.decode_steps * drawn, "a request never ends"
                 shared.append(server.prefix_hits)

@@ -58,8 +58,9 @@ from ..pass_rules import (
     answers_refined,
     residual_reads,
 )
+from ..programs import hoisted, rebound
 from ..residuals import RESIDUALS, with_gathered
-from ..scoped import applied_in_scope
+from ..scoped import applied_in_scope, staged_scan
 from ..sharding import (
     constrained,
     microbatched,
@@ -1141,9 +1142,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     # (`_apart`): sliced by the scan, each layer's experts were copied out every step, 45% of a
     # Qwen3-30B-A3B decode step on an H100 (row 1346). A training or non-decode run scans them on their layer
     # axis: broadcast whole as a scan constant, reverse mode accumulates full-stack cotangents per layer and
-    # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which
-    # each iteration fetches its layer's alone (`fetched`): handed whole, every iteration would copy every
-    # layer's to the device.
+    # narrow copies never follow a scan's constants. A fetched run's kernels lie in host memory, of which each
+    # iteration fetches its layer's alone (`fetched`): handed whole, each would copy every layer's over.
     from dew.nn.dense import QUANTIZATION
 
     experts = (decode and not train and not quantized and not fetching
@@ -1151,21 +1151,21 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                and holds_experts(run.variables.get('params', {}), run.variables.get(QUANTIZATION)))
     whole = tuple(name for name, held in ((LAYER_ROWS, rows), (BANKED_EXPERTS, experts)) if held)
     # A decode carries the run's cache whole, each layer reading and writing its keys and values where the
-    # bank holds them, a step's tokens at their slots alone (a paged pool's at their layer, page and offset;
-    # an offloaded bank's layer brought over and back, `host_memory`), and its other leaves (a recurrent
-    # state, a cursor) as its slice written back (`dew.nn.kv_cache.cache_at_layer`), as the prefetched run
-    # carries it (`_prefetched_run`): scanned as the scan's input and output, each step wrote every layer's
-    # cache into a second bank, 4 MiB a gated delta net layer at Qwen3.5's widths, and the donated cache
-    # never stepped where it lies (row 14219).
+    # bank holds them (a step's tokens at their slots alone) and its other leaves as its slice written back,
+    # as the prefetched run carries it (`_prefetched_run`), but the cursor and table its layers hold alike
+    # (`kv_cache.cache_at_layer`). As the scan's input and output, each step wrote a second bank (row 14219).
     carried = decode and run.is_mutable_collection('cache') and bool(run.variables.get('cache'))
     # A regrouped call's rows (a beam's parents), each layer gathering its own slice as it steps.
     parents = regrouped_rows(run.path) if carried else None
+    entering = {'cache': run.variables['cache']} if carried else {}
 
     policy = _rows_recomputed(remat)
 
     def scanned(layer, carry, operands, *, store=store, step=step, rows=rows, inputs=inputs,
-                policy=policy, quantized=quantized, experts=experts, carried=carried, parents=parents):
+                policy=policy, quantized=quantized, experts=experts, carried=carried, parents=parents,
+                entering=entering):
         index, row = operands
+        carry, at = carry if carried else (carry, index)
         # The iteration's per-layer input, its layers along axis 2.
         per_layer_input = jax.tree.map(
             lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, axis=2, keepdims=False), inputs)
@@ -1174,22 +1174,24 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
             return step(layer, carry, per_layer_input, store, row=row)[0]
 
         if carried:
-            # The collections the mapping hands its functions, the run's cache alone.
             bank = {'cache': layer.variables['cache']}
-            layered = nn.map_variables(layered, 'cache', init=False, mutable=True,
-                                       trans_in_fn=functools.partial(cache_at_layer, layer=index,
-                                                                     rows=parents),
-                                       trans_out_fn=functools.partial(cache_from_layer, bank, layer=index))
+            layered = nn.map_variables(
+                layered, 'cache', init=False, mutable=True,
+                trans_in_fn=functools.partial(cache_at_layer, layer=at, rows=parents, hosted=index,
+                                              entering=entering),
+                trans_out_fn=functools.partial(cache_from_layer, bank, layer=at))
         if experts:
             layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
-                                       trans_in_fn=functools.partial(at_iteration, layer=index))
+                                       trans_in_fn=functools.partial(at_iteration, layer=at))
 
         if quantized:
-            # Its layer's params, sliced from the stacked rows: each scale held there alone.
             layered = nn.map_variables(layered, 'params', init=False, mutable=False,
                                        trans_in_fn=held_scales)
+        def left(stream) -> tuple:
+            return ((stream, at + 1) if carried else stream), None
+
         if not rows:
-            return layered(layer, carry), None
+            return left(layered(layer, carry))
 
         def read(layer, carry, index):
             with scanned_remat():
@@ -1200,7 +1202,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
         # product besides under none or one recomputing named residuals (`_rows_recomputed`), each
         # value a rung's to keep or drop as a block's; the rows it read it never keeps.
         rematted = nn.remat(read, policy=policy, prevent_cse=False)
-        return rematted(layer, carry, index), None
+        return left(rematted(layer, carry, index))
     # A parameter its module boxed (`nn.with_logical_partitioning`) stacks with an unnamed layer
     # axis, which the run's view cuts off again per layer (`_rows`). A decode step's rows it
     # broadcasts exist before the scan and it outputs nothing broadcast, so flax's trace of its body
@@ -1219,7 +1221,14 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                       if QUANTIZATION in run.variables else ('params', BANKED_EXPERTS))
         scanning = nn.map_variables(scanning, moved_cols, init=False, mutable=False,
                                     trans_in_fn=experts_apart)
-    return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
+    # What a decode's layers compute alike, their tokens' places and angles, is computed once.
+    if decode and not run.is_initializing():
+        scanning = staged_scan(scanning, hoisted)
+    # It counts its layers in the carry, which XLA takes for the loop's own counter, so a kernel reads its
+    # layer's keys and values where the bank holds them (`DynamicSliceFusionRewriterV2`), not a copy (row
+    # 19928). Host memory is sliced by the scan's index: XLA evaluates no counter past its barrier (`_entry`).
+    ended, _ = scanning(run, (x, jnp.int32(0)) if carried else x, (jnp.arange(repeats), read_rows))
+    return ended[0] if carried else ended
 
 
 def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, x,
@@ -1387,7 +1396,7 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
             if count == 1:
                 following = first_of(index + 1, x)
                 return (*layer(staged, state, cached, x, first_slice), following)
-            return _prefetched_run(reading, staged, state, cached, x, inputs, layer, count,
+            return _prefetched_run(reading, staged, state, cached, x, inputs, layer, count, once=decode,
                                    following=functools.partial(first_of, index + 1), in_place=in_place,
                                    parents=None if cached is None else regrouped_rows(run.path))
 
@@ -1473,50 +1482,48 @@ def _layer_reader(read: dict, count: int, stream) -> tuple[Callable[[Index, jax.
     return reading, in_place
 
 
-def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int, *, following,
+def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int, *, following, once: bool,
                     in_place=None, parents=None):
     """Run `count` layers under `jax.lax.scan`, read one layer at a time (`reading`, `_layer_reader`'s).
 
-    `primed` is layer 0's read-only variables, already on the device. Iteration
-    `i` issues layer `i + 1`'s copy, then computes layer `i`; the last layer is
-    computed after the loop and `following` stages the next run's first layer in
-    place of its copy. Each layer reads its slice of `state`, the caller's
-    opened collections, and their values come out stacked per iteration, as
-    flax's scan hands them out. The carry is the hidden state, the staged
-    variables and the cache, so a decode step holds one banked cache: each layer
-    reads and writes its keys and values where the bank holds them, a step's
-    tokens at their slots alone (`dew.nn.kv_cache.cache_at_layer`), and every other
-    leaf as its slice, written back; a cache the layers create comes out stacked
-    like `state`. `in_place` holds the variables each layer reads where they
-    lie in device memory (`_apart`), handed to every iteration whole with its
-    index rather than staged. `parents`, a regrouped call's rows, each layer's
-    cache gathers its own (`cache_at_layer`).
-    """
+    `primed` is layer 0's read-only variables, already on the device. Iteration `i` issues layer `i + 1`'s
+    copy, then computes layer `i`; the last layer is computed after the loop and `following` stages the next
+    run's first layer in place of its copy. Each layer reads its slice of `state`, the caller's opened
+    collections, and their values come out stacked per iteration, as flax's scan hands them out. The carry is
+    the hidden state, the staged variables and the cache, so a decode step holds one banked cache: each layer
+    reads and writes its keys and values where the bank holds them, a step's tokens at their slots alone, and
+    every other leaf as its slice, written back, but the cursor and table every layer is handed as the call
+    entered with them (`dew.nn.kv_cache.cache_at_layer`); a cache the layers create comes out stacked like
+    `state`. The carry counts the layers (`at`), and `once`, a decode's loop works out once what they compute
+    alike, as `_scanned_run`'s do. `in_place` holds the variables each layer reads where they lie in device
+    memory (`_apart`), handed to every iteration whole with its count rather than staged. `parents`, a
+    regrouped call's rows, each layer's cache gathers its own (`cache_at_layer`)."""
     in_place = in_place or {}
+    # The last layer too, which runs past the loop, where every layer's cursor is advanced already.
+    held_at = functools.partial(cache_at_layer, rows=parents, entering=cache)
+
     def body(carry, index):
-        hidden, current, held = carry
+        hidden, current, held, at = carry
         staged = reading(index + 1, hidden)
         per_layer_slice = None if inputs is None else inputs.layer(index)
-        hidden, changed = layer(_with(current, in_place, index), _layer_slice(state, index),
-                                None if held is None else cache_at_layer(held, index, parents),
-                                hidden, per_layer_slice)
+        hidden, changed = layer(_with(current, in_place, at), _layer_slice(state, index),
+                                None if held is None else held_at(held, at, hosted=index), hidden,
+                                per_layer_slice)
         if held is not None:
-            held = cache_from_layer(held, changed.pop('cache'), index)
-        return (hidden, staged, held), changed
+            held = cache_from_layer(held, changed.pop('cache'), at)
+        return (hidden, staged, held, at + 1), changed
 
-    (x, current, cache), sown = jax.lax.scan(body, (x, primed, cache), jnp.arange(count - 1))
+    scan = functools.partial(jax.lax.scan, body)
+    (x, current, carried, _), sown = (rebound(scan, hoisted) if once else scan)(
+        (x, primed, cache, jnp.int32(0)), jnp.arange(count - 1))
     last = count - 1
     staged = following(x)
     x, changed = layer(_with(current, in_place, last), _layer_slice(state, last),
-                       None if cache is None else cache_at_layer(cache, last, parents), x,
+                       None if cache is None else held_at(carried, last), x,
                        None if inputs is None else inputs.layer(last))
-    if cache is not None:
-        cache = cache_from_layer(cache, changed.pop('cache'), last)
-    changed = jax.tree.map(
-        lambda rows, final: jnp.concatenate([rows, final[None]]), sown, changed)
-    if cache is not None:
-        changed['cache'] = cache
-    return x, changed, staged
+    own = {} if cache is None else {'cache': cache_from_layer(carried, changed.pop('cache'), last)}
+    changed = jax.tree.map(lambda rows, final: jnp.concatenate([rows, final[None]]), sown, changed)
+    return x, {**changed, **own}, staged
 
 
 class StageSplit(NamedTuple):

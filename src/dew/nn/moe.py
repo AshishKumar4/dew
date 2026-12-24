@@ -102,6 +102,7 @@ from .expert_routes import (
     expert_order,
     expert_sizes,
     gathered,
+    slot_tokens,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
@@ -1722,7 +1723,8 @@ def _sorted_locally[Parameters](
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
-    order = expert_order(experts, num_experts)
+    ordered = expert_order(experts, num_experts)
+    order = ordered.slots
 
     @functools.cache
     def inverse() -> jax.Array:
@@ -1734,7 +1736,7 @@ def _sorted_locally[Parameters](
         # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may be.
         return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
 
-    sizes = jnp.bincount(experts, length=num_experts) if sizes is None else sizes
+    sizes = ordered.runs(num_experts)[1] if sizes is None else sizes
     if combined:
         assert input_weights is not None  # the slots' output weights, which `combined` sums them by
         # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the tokens),
@@ -1746,31 +1748,31 @@ def _sorted_locally[Parameters](
             # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
             combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]),
                                None if initial is None else initial.reshape(-1, initial.shape[-1]))
-            summed, observed = gathered_project(Gathered(tokens, order // top_k, combine, by_token=table),
-                                                sizes, experts[order], parameters)
+            rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table)
+            summed, observed = gathered_project(rows, sizes, ordered.ids, parameters)
             return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
-        rows = Gathered(tokens, order // top_k, None, by_token=table)
+        rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table)
         if gathered_project is None:
-            projected, observed = project(gathered(rows), sizes, experts[order], parameters)
+            projected, observed = project(gathered(rows), sizes, ordered.ids, parameters)
         else:
-            projected, observed = gathered_project(rows, sizes, experts[order], parameters)
-        projected = kept(projected, experts[order])
+            projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
+        projected = kept(projected, ordered.ids)
         summed = _combined_routes(projected, weights, order, inverse(),
                                   None if initial is None else initial.reshape(-1, initial.shape[-1]))
         return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
     weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     if gathered_project is not None:
-        rows = Gathered(tokens, order // top_k, order, weights)
-        projected, observed = gathered_project(rows, sizes, experts[order], parameters)
+        rows = Gathered(tokens, slot_tokens(order, top_k), order, weights)
+        projected, observed = gathered_project(rows, sizes, ordered.ids, parameters)
         projected = kept(projected, experts)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
     # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
     # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
-    grouped = _routes(tokens, order // top_k, inverse().reshape(-1, top_k))
+    grouped = _routes(tokens, slot_tokens(order, top_k), inverse().reshape(-1, top_k))
     if weights is not None:
         grouped = grouped * weights[:, None].astype(grouped.dtype)
-    projected, observed = project(grouped, sizes, experts[order], parameters)
-    projected = kept(projected, experts[order])
+    projected, observed = project(grouped, sizes, ordered.ids, parameters)
+    projected = kept(projected, ordered.ids)
     return _permute(projected, inverse(), order).reshape(*indices.shape, projected.shape[-1]), observed
 
 
@@ -1809,9 +1811,9 @@ def _exchange_shard[Parameters](
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
     share = min(most, exchange_share(slots, shards))
     updates = exchange_updates(share, num_experts)
-    order = expert_order(indices.ravel(), num_experts)
+    ordered = expert_order(indices.ravel(), num_experts)
+    order, experts = ordered
     inverse = _inverted(order)
-    experts = indices.ravel()[order]
 
     def routed() -> jax.Array:
         # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and
@@ -1823,8 +1825,7 @@ def _exchange_shard[Parameters](
 
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
     # and is sent to no shard), and its slots for every shard, `[sender, receiver]`.
-    counts = jax.lax.all_gather(jnp.bincount(experts, length=num_experts + 1)[:num_experts].astype(jnp.int32),
-                                EXPERT_AXIS, tiled=False)
+    counts = jax.lax.all_gather(ordered.runs(num_experts)[1], EXPERT_AXIS, tiled=False)
     rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
 
     def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array]]:
@@ -1931,12 +1932,12 @@ def _exchange_combined[Parameters](
     def routed() -> jax.Array:
         # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
         # reverse sums a token's routes wide (`_routes`).
-        return _routes(tokens, paired.order // top_k, paired.inverse.reshape(count, top_k))
+        return _routes(tokens, slot_tokens(paired.order, top_k), paired.inverse.reshape(count, top_k))
 
     # Each slot by its round, then by expert, as `_landed` moves a round's: its pair's peer, its pair's place
     # in the peer's run, and its weight.
     slot_order = expert_order((paired.slot_round * (num_experts + 1) + experts).ravel(),
-                              (-(-most // share) + 1) * (num_experts + 1))
+                              (-(-most // share) + 1) * (num_experts + 1)).slots
     peer = jnp.minimum(experts.ravel()[slot_order] // per_shard, shards - 1)
     index = paired.in_run[paired.placed.ravel()[slot_order]]
     weights = _permute(input_weights.reshape(-1), slot_order, _inverted(slot_order))
@@ -1983,12 +1984,11 @@ def _exchange_combined[Parameters](
         real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
         # padding slot past the round's (`held`), whose projection no sum reads and which weighs nothing.
-        keys = jnp.where(real, place, landing)
-        by_row = expert_order(keys, landing)
-        taken = jnp.bincount(keys, length=landing + 1)[:landing]
-        first = jnp.cumsum(taken) - taken
+        by_row = expert_order(jnp.where(real, place, landing), landing)
+        first, taken = by_row.runs(landing)
         rank = jnp.arange(reach, dtype=jnp.int32)
-        within = jnp.where(rank < taken[:, None], by_row[jnp.minimum(first[:, None] + rank, held - 1)], held)
+        within = jnp.where(rank < taken[:, None],
+                           by_row.slots[jnp.minimum(first[:, None] + rank, held - 1)], held)
         slot_index = jnp.append(jnp.where(real, place, 0), 0)
         expert_ids = jnp.append(grouped, per_shard)
         if isinstance(rows, formats.MxFp8):

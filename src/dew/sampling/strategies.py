@@ -16,6 +16,7 @@ import contextlib
 import dataclasses
 import functools
 import math
+import operator
 from collections.abc import Callable, Sequence
 from types import ModuleType
 from typing import NamedTuple, Protocol
@@ -34,6 +35,7 @@ from dew.layout import prefix_sum
 from dew.nn import categorical
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
+from dew.nn.kv_cache import pooled_as
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
 from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
@@ -718,11 +720,13 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         # their slices of its bank and step them in place (`donated_state`), the loop carrying the bank
         # whole, no copy of it (row 14271); an unrolled stack's layers write their next states apart, into
         # the buffers the loop carries, which their gather made states of their own, where stepped in place
-        # on the gathered rows the loop copied each back.
-        from dew.nn.backbones.decoder_stages import scanned
+        # on the gathered rows the loop copied each back. A run's bank holds its layers before its rows
+        # (`kv_cache.row_axis`), whichever way the stack came to scan.
         from dew.nn.kernels.templates.recurrence.step import donated_state
+        from dew.nn.kv_cache import row_axis
 
-        with donated_state() if scanned() else contextlib.nullcontext():
+        banked = any(row_axis(path) for path, _ in jax.tree_util.tree_leaves_with_path(carry.state.cache))
+        with donated_state() if banked else contextlib.nullcontext():
             state = regrouped_advance(ops, carry.state, rows, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)
@@ -941,6 +945,11 @@ class Speculative(_Speculating):
         """The most tokens a block feeds each of `rows` rows that step together (`schedule`)."""
         return next((block for least, block in reversed(self.schedule) if rows >= least), self.block)
 
+    def fed(self, rows: jax.Array) -> jax.Array:
+        """`scheduled` of a count the device holds."""
+        least, blocks = zip((0, self.block), *self.schedule, strict=True)
+        return jnp.asarray(blocks)[jnp.searchsorted(jnp.asarray(least), rows, side="right") - 1]
+
     def refused(self, ops: DecodeOps) -> None:
         """Refuse a model with no draft or no verify (`refuse_undrafted`), a draft of a loop's first passes
         (`draft_passes`) of a model that loops none of its layers, or a shared selection
@@ -1069,9 +1078,11 @@ class _Drafted(NamedTuple):
     (`decoding.Kept`), `likelihoods` the log probability
     it drew each with, and `steps` the `StepState` at each slot. `offered`
     marks the candidates the confidence criterion still let the draft make,
-    and `ending` whether a stopping criterion fired on each of them. The
-    drafter's own writes stay its pass's: the block verifies and reseeds from
-    the state before it (`block_step`).
+    and `ending` whether a stopping criterion fired on each of them. `state`
+    is the one the block verifies and reseeds from (`block_step`): the one
+    before the draft, over the slots the draft wrote (`pooled_as`). Those lie
+    past each row's cursor, where the verify writes its own, and the keys and
+    values of a paged server's every row were copied to keep them as they were.
     """
 
     candidates: list[jax.Array]
@@ -1081,100 +1092,164 @@ class _Drafted(NamedTuple):
     steps: list[StepState]
     offered: list[jax.Array]
     ending: list[jax.Array]
+    state: DecoderState
+
+
+class _Chain(NamedTuple):
+    """Where a draft stands before its next candidate: the state it drafts from and the `hidden` state its
+    last step left, the last `token` it proposed and the `step` past it, the rows still drafting (`live`)
+    and those whose every candidate so far the confidence criterion let stand (`sure`)."""
+
+    drafting: DecoderState
+    hidden: jax.Array | None
+    token: jax.Array
+    step: StepState
+    live: jax.Array
+    sure: jax.Array
+
+
+class _Candidate(NamedTuple):
+    """One drafted candidate (`_Drafted`, by its fields' names): the `StepState` at its slot, whether the
+    criteria `ended` a row at the token before it, the token, what the draft drew it from and with which log
+    probability, and the rows whose draft it is."""
+
+    step: StepState
+    ended: jax.Array
+    token: jax.Array
+    draft: jax.Array | Kept
+    likelihood: jax.Array
+    offered: jax.Array
 
 
 def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepState,
              keys: jax.Array, base: jax.Array, active: jax.Array, budget: int | jax.Array,
-             transform, stopping, pending: jax.Array, block_size: int) -> _Drafted:
+             transform, stopping, pending: jax.Array, block_size: int, most: jax.Array | None) -> _Drafted:
     """One block's `block_size` candidates: the row's pending token (`DecoderState.pending`, -1 for none),
     which its history holds, or an ordinary target draw, then the draft's, chained through the prediction
-    depths or drawn as a block drafter's pass reaches each position, as many as the row's own depth takes
-    (`DecoderState.acceptance`)."""
-    rows = step.rows
+    depths or drawn as a block drafter's pass reaches each position, the row's `most` at most where given."""
     held = pending >= 0
     origin = step.step - held.astype(jnp.int32)
 
-    def after(at: int, before: StepState) -> StepState:
+    def after(at: int | jax.Array, before: StepState, ended: jax.Array | None = None) -> StepState:
         """`before`, the state past `at` candidates, its `active` the rows whose request draws the token
         there, by the budget and the criteria: what the chain reads of a row whoever proposes its token, the
         target drawing where its draft stopped short among them (row 19431)."""
         drawing = before.active & active & (origin + at < budget)
-        return dataclasses.replace(before, active=drawing & ~ending[at - 1] if at else drawing)
+        return dataclasses.replace(before, active=drawing if ended is None else drawing & ~ended)
 
-    ending: list[jax.Array] = []
     opening = after(0, dataclasses.replace(step, active=active))
     first = transform(opening, state.logits.astype(jnp.float32))
     # A row holding its pending token draws none at the opening: its logits are those before the token, which
     # its history already holds (row 17289's review); it drafts on from it.
-    candidates = [jnp.where(held, pending, select(keys[:, 0], first, opening.active & ~held))]
-    drafts, likelihoods = [], []
-    offered = [jnp.ones(rows, bool)]
+    token = jnp.where(held, pending, select(keys[:, 0], first, opening.active & ~held))
+    every = jnp.ones(step.rows, bool)
     # A pending token's history already holds it: the criteria that saw it last block see it again.
-    states = [opening, opening.commit(candidates[0], active & ~held)]
-    live, sure = [opening.active], [jnp.ones(rows, bool)]
+    chain = _Chain(dataclasses.replace(state, selection={}) if plan.share_selection else state, state.hidden,
+                   token, opening.commit(token, active & ~held), opening.active, every)
+    made: list[_Candidate] = []
 
-    def reached(depth: int) -> jax.Array:
-        """The rows still drafting at `depth`, once the criteria saw the candidate before it: those drawing
-        there, no deeper than each one's own depth."""
-        ending.append(stopping(states[depth], candidates[depth - 1]).done)
-        states[depth] = after(depth, states[depth])
-        within = True if state.acceptance is None else depth < state.acceptance[:, 2]
-        live.append(live[-1] & states[depth].active & within)
-        return live[-1]
+    def reached(chain: _Chain, depth: jax.Array) -> tuple[_Chain, jax.Array]:
+        """`chain` at `depth`, once the criteria saw the candidate before it, and where they ended a row: the
+        rows still drafting are those drawing there, no deeper than each one's `most`."""
+        ended = stopping(chain.step, chain.token).done
+        there = after(depth, chain.step, ended)
+        within = True if most is None else depth < most
+        return chain._replace(step=there, live=chain.live & there.active & within), ended
 
-    def drawn_at(depth: int, logits: jax.Array) -> jax.Array:
-        """Candidate `depth`, drawn from the draft's logits for it; a row the chain leaves no draft token to
-        draw (a ban of every token the draft offers) offers none from here."""
+    def drawn(chain: _Chain, ended: jax.Array, logits: jax.Array, key: jax.Array
+              ) -> tuple[_Chain, _Candidate]:
+        """The candidate `chain` comes to, drawn by `key` from the draft's logits for it; a row the chain
+        leaves no draft token to draw (a ban of every token the draft offers) offers none from here."""
         wide = logits.astype(jnp.float32)
-        kept = transform.kept(states[depth], wide) if isinstance(transform, LogitsChain) else None
-        scores = transform(states[depth], wide) if kept is None else kept.scores
-        drafting = live[-1] & wellformed(scores)
-        place = select(keys[:, depth], scores, drafting)
+        kept = transform.kept(chain.step, wide) if isinstance(transform, LogitsChain) else None
+        scores = transform(chain.step, wide) if kept is None else kept.scores
+        drafting = chain.live & wellformed(scores)
+        place = select(key, scores, drafting)
         token = place if kept is None else jnp.take_along_axis(
             kept.ids, place[:, None], axis=1)[:, 0].astype(place.dtype)
-        drafts.append(scores if kept is None else kept)
-        likelihoods.append(categorical.token_log_probs(scores, place))
-        candidates.append(token)
-        offered.append(sure[-1] & drafting)
-        sure.append(sure[-1] & drafting & (jnp.exp(likelihoods[-1]) >= plan.confidence))
-        states.append(states[depth].commit(token, active))
-        return token
+        likelihood, offered = categorical.token_log_probs(scores, place), chain.sure & drafting
+        candidate = _Candidate(chain.step, ended, token, scores if kept is None else kept, likelihood,
+                               offered)
+        return chain._replace(token=token, step=chain.step.commit(token, active),
+                              sure=offered & (jnp.exp(likelihood) >= plan.confidence)), candidate
 
-    drafting = dataclasses.replace(state, selection={}) if plan.share_selection else state
-    if block_size == 1:
-        # Every row's own depth is its first token: there is nothing to draft.
-        pass
-    elif plan.draft_passes is not None:
-        # The loop's own first passes draft (`Speculative.draft_passes`): each candidate after the one
-        # before, from a state the verify, which runs from the state before the draft, never reads.
-        assert ops.shallow is not None, "a draft of the loop's first passes runs the model through them"
-        for depth in range(1, block_size):
-            drafting, logits = ops.shallow(drafting, candidates[depth - 1], reached(depth), plan.draft_passes)
-            drawn_at(depth, logits)
-    elif ops.draft is not None:
+    if block_size > 1 and plan.draft_passes is None and ops.draft is not None:
         def choose(index: int, logits: jax.Array) -> jax.Array:
-            depth = index + 1
-            if depth >= block_size:
+            nonlocal chain
+            if index + 1 >= block_size:
                 return jnp.argmax(logits, axis=-1)
-            reached(depth)
-            return drawn_at(depth, logits)
+            chain, ended = reached(chain, jnp.asarray(index + 1))
+            chain, candidate = drawn(chain, ended, logits, keys[:, index + 1])
+            made.append(candidate)
+            return candidate.token
 
-        ops.draft(state, candidates[0], choose)
-        if len(candidates) < block_size:
-            raise ValueError(f"the model's block drafter proposes {len(candidates) - 1} tokens a "
+        ops.draft(state, token, choose)
+        if len(made) + 1 < block_size:
+            raise ValueError(f"the model's block drafter proposes {len(made)} tokens a "
                              f"pass, fewer than a block of {block_size} candidates needs")
-    else:
-        assert state.hidden is not None, "a drafting pass reads the last hidden state"
-        hidden = state.hidden
-        for depth in range(1, block_size):
-            drafting, logits, hidden = _proposed(ops, drafting, hidden, candidates[depth - 1],
-                                                 reached(depth), base[:, depth - 1], depth)
-            drawn_at(depth, logits)
+    elif block_size > 1:
+        chain, made = _chained(plan, ops, chain, keys, base, block_size, reached, drawn)
     # Every candidate gets the real criterion, the last one included: a
     # block accepted whole must not draw its bonus behind a stop.
-    ending.append(stopping(states[block_size], candidates[block_size - 1]).done)
-    states[block_size] = after(block_size, states[block_size])
-    return _Drafted(candidates, first, drafts, likelihoods, states, offered, ending)
+    last = stopping(chain.step, chain.token).done
+    return _Drafted(
+        [token, *(each.token for each in made)], first, [each.draft for each in made],
+        [each.likelihood for each in made],
+        [opening, *(each.step for each in made), after(block_size, chain.step, last)],
+        [every, *(each.offered for each in made)], [*(each.ended for each in made), last],
+        dataclasses.replace(state, cache=pooled_as(state.cache, chain.drafting.cache)))
+
+
+def _chained(plan: Speculative, ops: DecodeOps, chain: _Chain, keys: jax.Array, base: jax.Array,
+             block_size: int, reached: Callable[[_Chain, jax.Array], tuple[_Chain, jax.Array]],
+             drawn: Callable[[_Chain, jax.Array, jax.Array, jax.Array], tuple[_Chain, _Candidate]]
+             ) -> tuple[_Chain, list[_Candidate]]:
+    """`chain` after the candidates of a block past its first, and each of them, one a step of the model: its
+    prediction depths in turn, or its loop's own first passes (`Speculative.draft_passes`), from a state of
+    which the verify reads the slots past its cursors alone, writing them first. A turn through the depths is
+    one loop body, whatever the block: unrolled, a program held each depth's block, or the loop's passes, once
+    for every token drafted. Drafts that share the first turn's choice of keys (`Speculative.share_selection`)
+    unroll: each adds the token it was fed to the keys the next reads, a state no loop carries."""
+    period = ops.depths if plan.draft_passes is None else 1
+    steps = (jnp.arange(1, block_size), jnp.moveaxis(keys[:, 1:block_size], 1, 0),
+             jnp.moveaxis(base[:, :block_size - 1], 1, 0))
+
+    def stepped(chain: _Chain, at: tuple, turn: int) -> tuple[_Chain, _Candidate]:
+        depth, key, place = at
+        chain, ended = reached(chain, depth)
+        if plan.draft_passes is not None:
+            assert ops.shallow is not None, "a draft of the loop's first passes runs the model through them"
+            drafting, logits = ops.shallow(chain.drafting, chain.token, chain.live, plan.draft_passes)
+            left = chain._replace(drafting=drafting)
+        else:
+            assert chain.hidden is not None, "a drafting pass reads the last hidden state"
+            drafting, logits, hidden = _proposed(ops, chain.drafting, chain.hidden, chain.token, chain.live,
+                                                 place, turn + 1)
+            left = chain._replace(drafting=drafting, hidden=hidden)
+        return drawn(left, ended, logits, key)
+
+    def cycle(chain: _Chain, at: tuple) -> tuple[_Chain, tuple[_Candidate, ...]]:
+        made = []
+        for turn in range(period):
+            chain, candidate = stepped(chain, jax.tree.map(operator.itemgetter(turn), at), turn)
+            made.append(candidate)
+        return chain, tuple(made)
+
+    made: list[_Candidate] = []
+
+    def one(at: int) -> None:
+        nonlocal chain
+        chain, candidate = stepped(chain, jax.tree.map(operator.itemgetter(at), steps), at % period)
+        made.append(candidate)
+
+    turns = 0 if plan.share_selection else (block_size - 1) // period
+    if turns > 1:
+        chain, found = lax.scan(cycle, chain, jax.tree.map(
+            lambda leaf: leaf[:turns * period].reshape(turns, period, *leaf.shape[1:]), steps))
+        made += [jax.tree.map(operator.itemgetter(turn), each) for turn in range(turns) for each in found]
+    for at in range(len(made), block_size - 1):
+        one(at)
+    return chain, made
 
 
 def _proposed(ops: DecodeOps, drafting: DecoderState, hidden: jax.Array, token: jax.Array, live: jax.Array,
@@ -1400,19 +1475,21 @@ def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated:
 
     A row keeps its accepted prefix and the token after it, within its
     budget, but the first slot of a row whose pending token it holds (`held`),
-    which the row emitted and committed last block. The slots are committed
-    one at a time, so every criterion sees the history it would have seen in
-    an ordinary loop, and the row stops at the first slot one fires on. A row
-    that ended or ran out of budget stops being active.
+    which the row emitted and committed last block. The criteria see the slots
+    one at a time, each over the history it would have seen in an ordinary
+    loop, and the row stops at the first slot one fires on. A row that ended or
+    ran out of budget stops being active. The slots a row keeps are committed at
+    once: no history between them is written where no criterion reads one.
     """
     active = step.active
     limit = jnp.where(active, jnp.minimum(matched + 1, budget - step.step + held.astype(jnp.int32)), 0)
-    walked, live, ended = step, active, terminated
+    walked, live, ended, keeping = step, active, terminated, []
     for at in range(block_size + 1):
-        kept = live & (at < limit) & ((at > 0) | ~held)
-        walked = walked.commit(emitted[:, at], kept)
+        keeping.append(live & (at < limit) & ((at > 0) | ~held))
+        walked = walked.commit(emitted[:, at], keeping[at])
         fired = stopping(walked, emitted[:, at])
-        ended, live = ended | (fired.ended & kept), live & ~(fired.done & kept)
+        ended, live = ended | (fired.ended & keeping[at]), live & ~(fired.done & keeping[at])
+    walked = step.commit(emitted, jnp.stack(keeping, axis=1))
     walked = dataclasses.replace(walked, active=live & ~ended & (walked.step < budget))
     return walked, walked.step - step.step, ended, active & ~live
 
@@ -1485,9 +1562,10 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     the block's one (ledger 3703: two rebuilds a block, each a whole prefill, compiled 27 s of DSpark's
     program): the row walks a token a block until its candidates are past it.
 
-    `width` is the tokens the step feeds a row, `plan.block` where None: as few as its deepest row drafts by
-    (`DecoderState.acceptance`), which draws the same tokens at any width that holds it, each slot's keys its
-    place's in the plan's own block; or fewer, where the plan's `schedule` cuts every row's block to it."""
+    `width` is the most tokens the step feeds a row, `plan.block` where None: as few as its deepest row drafts
+    by (`DecoderState.acceptance`), which draws the same tokens at any width that holds it, each slot's keys
+    its place's in the plan's own block; or fewer, where the plan's `schedule` cuts every row's block to it.
+    A step wider than the schedule gives the rows that draw in it feeds each no more than that."""
     plan.refused(ops)
     verify, block_size = ops.verify, plan.block if width is None else width
     assert verify is not None
@@ -1506,18 +1584,22 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     walking = (jnp.zeros(rows, bool) if ops.crosses is None or state.lengths is None else
                ops.crosses(state.lengths, state.lengths + plan.block))
 
-    if state.acceptance is not None and not plan.schedule:
-        checkify.check(jnp.all(~active | (state.acceptance[:, 2] <= block_size)),
-                       "a row drafts deeper than its step is wide")
+    # The tokens each row's block takes at most, None where the step's width alone bounds it.
+    most = None if state.acceptance is None else state.acceptance[:, 2]
+    if most is not None and not plan.schedule:
+        checkify.check(jnp.all(~active | (most <= block_size)), "a row drafts deeper than its step is wide")
+    if any(least <= rows and block < block_size for least, block in plan.schedule):
+        fed = jnp.broadcast_to(plan.fed(jnp.sum(active)), rows)
+        most = fed if most is None else jnp.minimum(most, fed)
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending,
-                       block_size)
-    states, candidates = drafted.steps, drafted.candidates
+                       block_size, most)
+    state, states, candidates = drafted.state, drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
     # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
     # token, which ends the row, is fed by none, and a row writes no slot past its footprint
     # (`dew.inference.serving_rows.written_slots`), nor feeds one past its own depth.
     fed = jnp.stack([active & (origin + at + 1 < budget) & ((at == 0) | ~walking)
-                     & (state.acceptance is None or at < state.acceptance[:, 2])
+                     & (most is None or at < most)
                      for at in range(block_size)], axis=1)
     after, verified, seen = verify(state, proposed, fed, staging=True)
 
