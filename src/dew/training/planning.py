@@ -62,6 +62,7 @@ from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
+    MEMORY_STATS,
     CodeBounded,
     LiveProfile,
     LiveSet,
@@ -388,9 +389,8 @@ class PlanRefused(RuntimeError):
         said = ""
         if read:
             tightest = min(read, key=placeable)
-            names = ('bytes_limit', 'bytes_in_use', 'largest_free_block_bytes', 'pool_bytes')
             said = " Its tightest device's allocator: " + ", ".join(
-                f"{name} {tightest[name] / gib:.2f} GiB" for name in names if name in tightest) + "."
+                f"{name} {tightest[name] / gib:.2f} GiB" for name in MEMORY_STATS if name in tightest) + "."
         for split, over in sorted(self.alone.items()):
             said += (f" At a split of {split}, its arguments alone (its state"
                      f"{' and what its update window keeps' if split > 1 else ''}, at no temporary, narrow "

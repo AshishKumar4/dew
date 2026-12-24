@@ -486,7 +486,8 @@ def step_admitted(executable: jax.stages.Compiled, devices: Sequence, held: int 
     return admitted(devices, *terms, placed=placed), terms
 
 
-MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'pool_bytes', 'largest_free_block_bytes', 'peak_bytes_in_use')
+MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'bytes_reserved', 'pool_bytes', 'largest_free_block_bytes',
+                'peak_bytes_in_use')
 
 
 def peak_memory_gib() -> float | None:
@@ -590,7 +591,8 @@ def first_run_failed(error: BaseException, step: int, fitted: JSON,
     (`dew.communicators.called`)."""
     now: list[JSON] = [{"id": device.id, "outside": outside_pool(device),
                         **{key: value for key, value in device_memory(device).items()
-                           if key in ('bytes_in_use', 'pool_bytes', 'largest_free_block_bytes')}}
+                           if key in ('bytes_in_use', 'bytes_reserved', 'pool_bytes',
+                                      'largest_free_block_bytes')}}
                        for device in local_devices(mesh)]
     return FirstRunFailed(step, error, fitted, now)
 
@@ -1547,12 +1549,14 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
     share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
     opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
-    the memory stated for them (`compile_only`), at the share their loading run takes."""
+    the memory stated for them (`compile_only`), at the share their loading run takes; a process with none of
+    the plan's states its own backend's."""
     limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
     shares = [pool_share() if (share := stated_share(device)) is None else share
               for device in devices if not attached(device)]
-    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
+    stated = ({"share": min(shares), "source": "compile_only"} if shares else
+              pool_statement(next(iter(devices or jax.local_devices()))))
     return {"limit": min(limits, default=None), **stated}
 
 def rewrite_record(made) -> dict[str, JSON]:

@@ -1953,7 +1953,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         pass short of room holds the windows its compile's memory reads room for (`admitted_shares`), each
         pass on its mesh then at most their tokens as its devices run them (whole device batches, `RowPlan`),
         a width above them admitted again; a pass whose compile alone was refused, a smaller declared one."""
-        from dew._devices import stated_share
+        from dew._devices import is_gpu, stated_share
         from dew.decision.walking import admitted_shares
 
         weights_mesh = mesh = mesh_of(variables)
@@ -1963,7 +1963,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             if isinstance(local, jax.Device):
                 mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
         if mesh is None or not any(
-                d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
+                is_gpu(d.platform) or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts], ()
         keys = [(mesh, text.program()) for text in texts]
         least = RowPlan.over(weights_mesh, 1).count
