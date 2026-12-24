@@ -63,8 +63,16 @@ def worker_start() -> tuple[float, int]:
     (`Loading.resolved`), the run reading in its process."""
     from multiprocessing import spawn
 
-    prepared = {key: value for key, value in spawn.get_preparation_data("dew-loading-worker").items()
-                if key != "authkey"}
+    try:
+        preparation = spawn.get_preparation_data("dew-loading-worker")
+    except RuntimeError as starting:
+        # A process still importing its main module as a spawned worker does (a read compiled at a script's
+        # module scope, which each loading worker runs again, row 19916) may start none, and reads nothing:
+        # the main code that would read never runs there.
+        _log.info("no loading worker starts while this process starts (%s): the read sizes none",
+                  str(starting))
+        return math.inf, WORKER_PROCESS_BYTES
+    prepared = {key: value for key, value in preparation.items() if key != "authkey"}
     began = time.perf_counter()
     try:
         done = subprocess.run([spawn.get_executable(), "-c", WORKER,
