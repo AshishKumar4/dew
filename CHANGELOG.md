@@ -7,8 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
-- A served or generating model whose steps scan its layers works out what the layers share once a step: its tokens'
-  positions, their rotary angles and its cache's cursor and page table. Each layer did, a launch or more apiece.
+- A served or generating model whose steps loop over its layers, or bring them from host memory or disk one at a
+  time, works out what the layers share once a step: its tokens' positions, their rotary angles and its cache's
+  cursor and page table. Each layer did, a launch or more apiece.
 - A multimodal model or DiffusionGemma under LoRA adapters that differ from layer to layer generates and serves
   over stacked layers. Its layers were stacked as if one adapter covered them all.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
@@ -19,7 +20,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A program that ends while a server still compiles a step behind the ones it runs waits for that compile to
   finish. The compile failed with `cannot schedule new futures`, which the exit logged.
 - A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers, where each
-  run's left gaps no stack fitted: a stack goes back to the device once its largest free block holds it. The
+  run's left gaps no stack fitted: a stack goes back to the device once its allocator has a block for it. The
   host holds one stack at a time where the device has room, and otherwise those that wait for a block, with as
   many of the ones already placed as it takes to free one.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.

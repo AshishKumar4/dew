@@ -81,10 +81,11 @@ def test_a_staged_scans_loop_computes_once_what_no_iteration_changes():
     """A stack's scan staged with its loop's unchanging work moved out (`staged_scan` by `programs.hoisted`)
     computes what Flax's own scan does, and its loop holds neither a value each layer works out of what
     entered the loop nor the sum each layer leaves alike in the carry; a table wider than a layer's share of
-    the carry stays with the layer that reads it."""
+    the carry stays with the layer that reads it, and what is worked out of the table alone does not."""
     def layer(module, carry, index):
         x, _, bank = carry
-        x = x + places * 3 + (places[:, None] - slots).max(axis=1) + index
+        table = places[:, None] - slots
+        x = x + places * 3 + table.max(axis=1) + (table + x[:, None]).min(axis=1) + index
         return (x, places.sum(), bank.at[index].set(x)), None
 
     class Stack(nn.Module):
@@ -104,5 +105,5 @@ def test_a_staged_scans_loop_computes_once_what_no_iteration_changes():
         traced = jax.make_jaxpr(functools.partial(Stack(once).apply, {}))(x)
         (loop,) = (each for each in programs.equations(traced.jaxpr) if each.primitive is jax.lax.scan_p)
         held[once] = {each.primitive.name for each in programs.scan_body(loop).eqns}
-    assert held[False] - held[True] >= {"mul", "reduce_sum"}
-    assert "sub" in held[True]
+    assert held[False] - held[True] >= {"mul", "reduce_sum", "reduce_max"}
+    assert {"sub", "reduce_min"} <= held[True]

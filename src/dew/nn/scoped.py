@@ -18,7 +18,7 @@ from flax.linen.transforms import lift_direct_transform
 from jax.extend import core as jcore
 
 from dew._cache import outside_pricing
-from dew.nn.programs import interpreted
+from dew.nn.programs import rebound
 
 _FANNED: contextvars.ContextVar[set[str] | None] = outside_pricing(
     contextvars.ContextVar("dew_fanned_streams", default=None))
@@ -103,10 +103,9 @@ def read_over[Model: nn.Module, Read](model: Model, store: Mapping, read: Callab
 
 
 def staged_scan(scan: Callable, bind: Callable[[jcore.JaxprEqn, list], Sequence]) -> Callable:
-    """Flax's `nn.scan` of a function, `scan(module, carry, xs)`, staged before any transformation reads it
-    and replayed with each of its own program's equations bound by `bind`, its loop's among them
-    (`dew.nn.programs.interpreted`): Flax's own splitting of its streams, counters, broadcast checks, stacking
-    of collections and carried cache stand as they are, and `bind` says how the loop runs."""
+    """Flax's `nn.scan` of a function, `scan(module, carry, xs)`, staged and replayed by `bind`
+    (`dew.nn.programs.rebound`): Flax's own splitting of its streams, counters, broadcast checks, stacking of
+    collections and carried cache stand as they are, and `bind` says how the loop runs."""
     def transform(fn, scope, carry, xs):
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             def pure(v_groups, r_groups, c_in, xs_in):
@@ -114,11 +113,7 @@ def staged_scan(scan: Callable, bind: Callable[[jcore.JaxprEqn, list], Sequence]
                 out = fn(s, c_in, xs_in)
                 return out, repack_fn(s)
 
-            closed, out_shape = jax.make_jaxpr(pure, return_shape=True)(
-                variable_groups, rng_groups, carry, xs)
-            flat_in = jax.tree.leaves((variable_groups, rng_groups, carry, xs))
-            flat_out = interpreted(closed.jaxpr, closed.consts, flat_in, bind)
-            return jax.tree.unflatten(jax.tree.structure(out_shape), flat_out)
+            return rebound(pure, bind)(variable_groups, rng_groups, carry, xs)
 
         return lift.pack(inner, (True,), (True,), (True,), name='staged_scan')(scope)
 

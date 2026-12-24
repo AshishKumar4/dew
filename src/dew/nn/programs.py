@@ -1384,10 +1384,10 @@ def scan_counts(equation: jcore.JaxprEqn) -> tuple[int, int]:
 def hoisted(equation: jcore.JaxprEqn, operands: Sequence) -> list:
     """`equation` bound over `operands`, a scan (`jax.lax.scan_p`) with what no iteration changes computed
     once before the loop and read in it as a constant: each of its body's equations that has no effect and
-    reads its constants, or the results of such equations, alone, and makes no value of more bytes than the
-    loop carries for each of its iterations (a layer's share of a decode's cache): one past that would be
-    held where the loop may never have written it out (a mask its reader forms as it reads). A value made of
-    nothing the program is given (a fill, a range) stays in the loop, where its reader folds it. A carried
+    reads its constants, or the results of such equations, alone. A value of more bytes than the loop carries
+    for each of its iterations (a layer's share of a decode's cache) the loop still makes for itself where it
+    reads it, or it would be held where the loop may never have written it out (a mask its reader forms as it
+    reads), and one made of nothing the program is given (a fill, a range), which its reader folds. A carried
     value the body leaves such a result in is that result past the loop, so a loop that reads it no more
     carries it no more (`partial_eval.dce_jaxpr`). XLA moves no such work out of a GPU's loops (its
     `WhileLoopInvariantCodeMotion` runs on a CPU's alone)."""
@@ -1396,7 +1396,7 @@ def hoisted(equation: jcore.JaxprEqn, operands: Sequence) -> list:
     body, (constants, carries) = scan_body(equation), scan_counts(equation)
     held = dict(zip(body.constvars, body.consts, strict=True))
     held.update(zip(body.invars[:constants], operands[:constants], strict=True))
-    given, filled, kept = set(held), set(), []
+    given, filled, wide, kept = set(held), set(), set(), []
     most = sum(map(_nbytes, body.invars[constants:constants + carries])) // equation.params["length"]
 
     def read(atom):
@@ -1404,17 +1404,19 @@ def hoisted(equation: jcore.JaxprEqn, operands: Sequence) -> list:
 
     for each in body.eqns:
         reads = [atom for atom in each.invars if computed(atom)]
-        still = not each.effects and all(atom in held for atom in reads)
-        if still and all(_nbytes(var) <= most for var in each.outvars):
+        if not each.effects and all(atom in held for atom in reads):
             held.update(zip(each.outvars, bound(each, list(map(read, each.invars))), strict=True))
-            if any(atom not in filled for atom in reads):
+            if all(atom in filled for atom in reads):
+                filled.update(each.outvars)
+            elif any(_nbytes(var) > most for var in each.outvars):
+                wide.update(each.outvars)
+            else:
                 continue
-            filled.update(each.outvars)
         kept.append(each)
     kept = live(kept, body.outvars)
     wanted = {atom for atom in (*(atom for each in kept for atom in each.invars), *body.outvars)
               if computed(atom)}
-    moved = [var for var in held if var in wanted and var not in given and var not in filled]
+    moved = [var for var in held if var in wanted and var not in given | filled | wide]
     _, carried, scanned = equation.params["ft_in"].unpack()
     made = with_equations(body, kept, invars=[*body.invars[:constants], *moved, *body.invars[constants:]])
     returned = bound(equation, [*operands[:constants], *map(read, moved), *operands[constants:]], {
@@ -1422,6 +1424,16 @@ def hoisted(equation: jcore.JaxprEqn, operands: Sequence) -> list:
         "ft_in": flattree.pack((flattree.nones(constants + len(moved)), carried, scanned))})
     return [read(atom) if slot < carries and computed(atom) and atom in held else value
             for slot, (atom, value) in enumerate(zip(body.outvars, returned, strict=True))]
+
+
+def rebound(function: Callable, bind: Callable[[jcore.JaxprEqn, list], Sequence]) -> Callable:
+    """`function` staged before any transformation reads it, and its program replayed with each of its own
+    equations bound by `bind` (`interpreted`), its loops' among them (`hoisted`)."""
+    def replayed(*args):
+        closed, shapes = jax.make_jaxpr(function, return_shape=True)(*args)
+        return jax.tree.unflatten(jax.tree.structure(shapes), interpreted(
+            closed.jaxpr, closed.consts, jax.tree.leaves(args), bind))
+    return replayed
 
 
 def loop_programs(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, jcore.Jaxpr]:
