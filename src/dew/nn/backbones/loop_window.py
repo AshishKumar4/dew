@@ -121,10 +121,11 @@ def counted_passes(looped, x, bank, passes, walk=None):
             if looped.exits_before(step):
                 exit_rng = looped.pass_rng(step, 0)
                 _, output, gated = (
-                    looped.exit_of(module, x, step - 1, stop=False, operands=given, left=left)
+                    looped.exit_of(module, x, step - 1, of=step - 1, stop=False, operands=given, left=left)
                     if exit_rng is None else with_rngs(
                         module, exit_rng,
-                        lambda m: looped.exit_of(m, x, step - 1, stop=False, operands=given, left=left)))
+                        lambda m: looped.exit_of(m, x, step - 1, of=step - 1, stop=False, operands=given,
+                                                 left=left)))
                 exited = (output, gated)
                 normed = output if looped.span[1] == module.num_layers and module.normed_output else None
             point, theta = bank, None
@@ -327,7 +328,7 @@ def held_exits(looped, entering, cut, buffers: tuple) -> tuple[tuple, dict]:
         state, step = step_inputs
 
         def exited(module):
-            selected, output, gated = looped.exit_of(module, state, None, stop=True)
+            selected, output, gated = looped.exit_of(module, state, None, of=step - 1, stop=True)
             return (selected if looped.exit_states else None, output if looped.exit_outputs else None, gated)
 
         return carry, _masked(looped, exited, step < cut)(module)

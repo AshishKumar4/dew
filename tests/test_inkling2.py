@@ -221,6 +221,9 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
             spelled: tensor for name, tensor in load_shards(directory).items()
             for spelled in ([spelling + name.removeprefix('model.llm.') for spelling in spellings]
                             if name.startswith('model.llm.') else [name])})
+    # Its packed products read their rows in bfloat16: a load computing in float32 is refused, not rounded.
+    with pytest.raises(ValueError):
+        Pretrained.load(directory, dtype='float32', packed_weights=True)
     abstract = Pretrained.load(directory, dtype='bfloat16', weights=False, packed_weights=True)
     dense = Pretrained.load(directory, dtype='bfloat16', packed_weights=False)
     packed = Pretrained.load(directory, dtype='bfloat16', packed_weights=True)
