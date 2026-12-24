@@ -229,6 +229,25 @@ def tiny_rollout(log=None):
     return objective, state, rollout, batch
 
 
+def test_rows_rescored_a_chunk_at_a_time_score_as_the_whole_batch():
+    """A call's five packed rows rescored a chunk at a time (`scored_rows`' `chunk_rows`) score as the whole
+    batch does, within the rounding a batch of another size may lay out otherwise: two at a time and three at
+    a time, a short last chunk filled to one shape with copies of the last row training no token, their
+    scores dropped. A whole chunk's rows score bit for bit as those rows do alone."""
+    from reference_error import assert_rows_near
+
+    objective, state, _, _ = tiny_rollout()
+    batches = [rollout_batch(seed) for seed in range(3)]
+    packed = {name: np.concatenate([np.asarray(batch[name]) for batch in batches])[:5] for name in batches[0]}
+    whole = scored_as(objective, state, packed)
+    for chunk in (2, 3):
+        chunked = scored_rows(objective, state.variables, packed, Progress(state.updates), chunk_rows=chunk)
+        assert chunked.shape == whole.shape
+        assert_rows_near(chunked, whole, f"rows scored {chunk} at a time", scaled=1e-5)
+        alone = scored_as(objective, state, {name: column[:chunk] for name, column in packed.items()})
+        np.testing.assert_array_equal(chunked[:chunk], alone)
+
+
 def test_a_rollout_after_the_first_reuses_its_programs_and_reads_only_what_it_scores():
     """Sampling a group of the same prompt width again runs the programs the first rollout compiled, and the
     host reads the drawn rows and the group advantages by name and nothing else (`steady_state`). The prompts

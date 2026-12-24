@@ -92,6 +92,7 @@ from dew.training.memory import (
 )
 from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
+from dew.training.rollout import rows_split
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
@@ -105,14 +106,16 @@ def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: La
                mesh: MeshSpec | Mesh) -> str | None:
     """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`): a
     custom `step`, a layout that keeps the variables on the host where the run states no split (no plan splits
-    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` or an
-    Explicit mesh axis that splits the devices (`typed_axes`; a singleton types no row). Refuses the arguments
-    no Trainer takes together."""
+    the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` that
+    does not state its batches split by row (`dew.training.rollout.RowSplit`) or an Explicit mesh axis that
+    splits the devices (`typed_axes`; a singleton types no row). Refuses the arguments no Trainer takes
+    together."""
     # Split under an Explicit axis, a step met a cotangent the split typed float32[16@data,16,16] against its
     # forward's float32[16,16,16].
     whole = ("a custom step owns its execution" if step is not None else
              "the layout keeps the variables on the host" if "variables" in layout.host and split is None else
-             "a rollout writes a batch of its own" if rollout is not None else
+             "the rollout states no batch a step may split by row (RowSplit)"
+             if rollout is not None and not rows_split(rollout) else
              "an Explicit mesh axis types the step's rows" if typed_axes(mesh) else None)
     if split is not None and whole is not None and split > 1:
         raise ValueError(f"split reads each step's batch in that many microbatches, only 1 where {whole}; "

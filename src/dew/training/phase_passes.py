@@ -540,7 +540,10 @@ class SampledPasses:
     (counts 1 to `cap`) with chance its `weight` over their sum (row 17375: `{1, 2, 4}` at weights of one's
     choosing). Each law takes its own parameters alone: a log-normal Poisson count its `mean` and
     `dispersion`, in their places as written before the discrete law (`SampledPasses(4.0, 0.5, 8)`), a
-    discrete one its `choices` and `weights`, by name. Its `cap` is stated (0, none, is refused)."""
+    discrete one its `choices` and `weights`, by name. Its `cap` is stated (0, none, is refused). `hold` is
+    the consecutive positions that share one draw, a microbatch's or a rollout run's steps: an engine whose
+    cohorts each run at one count changes it once a hold, and the counts keep the law's shares, each hold's
+    draw its own."""
 
     mean: float | None = None
     dispersion: float | None = None
@@ -549,6 +552,7 @@ class SampledPasses:
     _: KW_ONLY
     choices: tuple[int, ...] = ()
     weights: tuple[float, ...] = ()
+    hold: int = 1
 
     LAWS: ClassVar[tuple[str, ...]] = ("lognormal-poisson", "discrete")
 
@@ -558,6 +562,9 @@ class SampledPasses:
                              f"not {self.law!r}")
         if self.cap < 1:
             raise ValueError(f"a sampled pass count's cap is at least one pass, not {self.cap}")
+        if type(self.hold) is not int or self.hold < 1:
+            raise ValueError("a sampled pass count holds for a positive number of positions, "
+                             f"not {self.hold!r}")
         if self.law == "discrete":
             self._discrete()
             return
@@ -612,16 +619,20 @@ class SampledPasses:
     def record(self) -> dict[str, JSON]:
         """The law as a checkpoint's training record holds it (`PhasePasses.passes_record`): its cap and law
         and the parameters it draws by alone, a log-normal Poisson count's mean and dispersion, as its runs
-        recorded them before the discrete law, a discrete one's choices and weights."""
+        recorded them before the discrete law, a discrete one's choices and weights; and its `hold` where it
+        holds a draw past one position, as every run recorded the law before it held any."""
+        held: dict[str, JSON] = {} if self.hold == 1 else {"hold": self.hold}
         if self.law == "discrete":
             return {"cap": self.cap, "law": self.law, "choices": list(self.choices),
-                    "weights": list(self.weights)}
-        return {"mean": self.mean, "dispersion": self.dispersion, "cap": self.cap, "law": self.law}
+                    "weights": list(self.weights), **held}
+        return {"mean": self.mean, "dispersion": self.dispersion, "cap": self.cap, "law": self.law, **held}
 
     def count(self, key: Sequence[int], position: int) -> int:
         """The pass count of the run's microbatch at global `position` under the run's `key` (its words,
-        `jax.random.key_data`): the bounded law's inverse cumulative (`cumulative`) at one uniform draw."""
-        draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), int(position)])))
+        `jax.random.key_data`): the bounded law's inverse cumulative (`cumulative`) at one uniform draw, the
+        one every position of its `hold` reads."""
+        block = int(position) // self.hold
+        draws = np.random.Generator(np.random.Philox(np.random.SeedSequence([*map(int, key), block])))
         return 1 + int(np.searchsorted(self.cumulative, draws.random(), side="right"))
 
     @property
