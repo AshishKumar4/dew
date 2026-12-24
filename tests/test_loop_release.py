@@ -119,7 +119,7 @@ def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path)
     """A media wrapper whose language model loops by residual reads saves its loop under the language model's
     prefix (`model.language_model.`); a load of the language model alone (`text_only`) reads it under the
     text family's names, the loop and its own parameters as saved, every unexpected loop leaf refused."""
-    fixture = Path(__file__).parent / "fixtures" / "hf" / "qwen35-vision-tiny"
+    fixture = Path(__file__).parent / "fixtures" / "hf" / "qwen35-tiny-mm"
     source = Pretrained.load(fixture, dtype="float32")
     language = source.model.language_model
     looped_language = language.clone(loop=Loop(3, step_norm=False, layers=(1, language.num_layers),

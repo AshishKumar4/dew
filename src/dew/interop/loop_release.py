@@ -313,7 +313,7 @@ def looped_translation(translated: _Translated, stated: Mapping[str, object], te
 
     def loop_shapes(tree) -> dict[tuple[str, ...], tuple[int, ...]]:
         flat = flatten_dict(jax.tree.map(np.shape, dict(_decoder_params(model, tree))))
-        return {path: shape for path, shape in flat.items() if own(path)}
+        return {path: tuple(shape) for path, shape in flat.items() if own(path)}
 
     check_shapes(loop_shapes(variables).items(), loop_shapes(nn.unbox(boxed)))
     return translated._replace(built=built._replace(model=model, variables=variables, axes=boxed_axes(boxed)))
