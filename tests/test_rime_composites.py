@@ -1937,15 +1937,15 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta)
 @NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it():
-    """Mamba-2's chunked scan (`mamba2.chunk_ssd`: bf16 `x`, `B` and `C`, fp32 steps, rates and skip; four
-    heads of 64 reading one group's state of 64 over 256 tokens) trained as the automatic route gives it on
-    an H100: the scan's selector takes Rime's linear rule (`recurrence_chunk.RIME_SCAN`), each of its
-    forward's and backward's launches Rime's native kernel, none spilling, and no template launch beside
-    them."""
+    """Mamba-2's chunked scan as its layer runs it unsplit (`mamba2._chunked`, its output in the tokens'
+    dtype: bf16 `x`, `B` and `C`, fp32 steps, rates and skip; four heads of 64 reading one group's state of 64
+    over 256 tokens) trained as the automatic route gives it on an H100: the scan's selector takes Rime's
+    linear rule (`recurrence_chunk.RIME_SCAN`), each of its forward's and backward's launches Rime's native
+    kernel, none spilling, and no template launch beside them."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import assembled
-    from dew.nn.mixers.mamba2 import chunk_ssd
+    from dew.nn.mixers.mamba2 import _chunked
 
     tokens = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
     steps = jax.ShapeDtypeStruct((1, 256, 4), jnp.float32)
@@ -1954,7 +1954,7 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it():
 
     def trained(x, dt, rate, b, c, skip):
         def scan(*operands):
-            return chunk_ssd(*operands, chunk_size=64)
+            return _chunked(*operands, chunk_size=64, dtype=jnp.bfloat16)
         outputs, pulled = jax.vjp(scan, x, dt, rate, b, c, skip)
         return pulled(outputs)
 
