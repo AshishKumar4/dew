@@ -207,8 +207,9 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
                          precision: jax.lax.PrecisionLike, form: HeadForm) -> bool:
     """Whether a head's gradients (the bounded head's, `chunked._bounded_head_bwd`, and a tiled
-    distillation's) take Rime's GEMMs, its logits' cotangent formed in the first product's epilogue (`head_tile_gradients`),
-    which forms no term of its `form` but its rows' (`HeadForm.beyond`, its bias too): a bf16 head's
+    distillation's) take Rime's GEMMs, its logits' cotangent formed in the first product's epilogue
+    (`head_tile_gradients`), which forms no term of its `form` but its rows' (`HeadForm.beyond`, its bias
+    too): a bf16 head's
     (`BF16_HEAD`: its cotangent rounded to bf16 as both its backward products read it), wherever
     `LINEAR_CE_OP` takes its fused loss of `states` and `table` multiplied in `dtype`, the head's operands'
     (read, never converted here): asked unreported, the gradients' own products reporting what runs."""
