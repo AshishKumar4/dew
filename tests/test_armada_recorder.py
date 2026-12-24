@@ -420,8 +420,9 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
                                                                                cache_worker):
     """A public runner's green rows are reused as a fleet task's are, once a task that holds the cache's
     token keeps what they left (`left_ran`, `keep`): by what each executed and read, with what only its host
-    can tell as that host found it; a red leaves nothing, and one whose shared inputs are not this checkout's,
-    or that does not state an input its key names, is not kept."""
+    can tell as that host found it; a red leaves nothing, and one whose inputs beside its code are not this
+    checkout's, those every row shares among them, or that does not state what only its host can tell, is
+    not kept."""
     monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
@@ -437,8 +438,8 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     left, = [json.loads(path.read_text()) for path in (tmp_path / "ran").iterdir()]
     cached(monkeypatch, cache_worker[0])
     assert reusable_now(ci, tests) == [False, False]
-    unstated = {**left, "stated": {}}
-    assert ci.run_keys.keep([{**left, "common": "0" * 64}, unstated], ci.shared)["kept"] == 0
+    other = [{**left, "common": "0" * 64}, {**left, "stated": {}}, {**left, "beside": {"dist": "0" * 64}}]
+    assert ci.run_keys.keep(other, ci.shared)["kept"] == 0
     assert ci.run_keys.keep([left], ci.shared) == {"kept": 1} and reusable_now(ci, tests) == [True, False]
     module = (tmp_path / "src/m.py").read_text()
     for old, new, reused in (("return 2", "return 3", True), ("return 1", "return 0", False)):

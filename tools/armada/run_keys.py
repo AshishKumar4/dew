@@ -163,8 +163,8 @@ def key_parts(name: str, split: str, depends: list[str], reading: Reading | None
     lookup that misses says changed (`changed_parts`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
-    parts = [(path, path.encode() + (reading.part(path) if stated is None or followed.CODE in path
-                                     else bytes.fromhex(stated[path])))
+    parts = [(path, path.encode() + (bytes.fromhex(stated[path]) if stated is not None and path in stated
+                                     else reading.part(path)))
              for path in inputs(grading.owning(name), depends)]
     if "::" in name:
         parts.append(("node", name.encode()))
@@ -916,9 +916,10 @@ leaves what each green row of it ran on (`left_ran`)."""
 def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
              unkeyed: Container[str], changed: Collection[str]) -> None:
     """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
-    the cache's token records it (`keep`): each input its key would name, and what this host finds of all but
-    the code units, which any host digests alike of the commit's text and the commit's table holds. Its peak is
-    left out, as it is the runner's whole, other tasks' beside it."""
+    the cache's token records it (`keep`): each input its key would name, what this host finds of those no
+    other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
+    than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
+    peak is left out, as it is the runner's whole, other tasks' beside it."""
     executed = followed.recorded(log, installed(python), MIRRORED)
     if opened is not None:
         read = {read for ran in executed.values() for read in ran["depends"] or ()}
@@ -929,19 +930,35 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
         run = run_of(python, row_, row_["name"], executed, opened, changed)
         if file in unkeyed or run.ran["depends"] is None:
             continue
+        stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
         into.mkdir(parents=True, exist_ok=True)
         (into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.json").write_text(json.dumps(
             {"python": python, "common": common, "class": device_class(), "ran": run.ran,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
-             "stated": {path: reading.part(path).hex() for path in inputs(file, run.ran["depends"])
-                        if followed.CODE not in path}}))
+             "stated": stated, "beside": beside_code(file, run.ran["depends"], stated, reading)}))
+
+
+HOSTS = ("limit:", followed.LINKER_CACHE, followed.PROBED)
+"""The inputs whose answer is the host's own, whatever the commit and its locks: its limits, the libraries it
+links, and what stood where a run probed."""
+
+
+def beside_code(file: str, depends: list[str], stated: Container[str], reading: Reading) -> dict[str, str]:
+    """What `reading` finds of test file `file`'s inputs, given that its run executed or read `depends`, but
+    its code units, which are the commit's text, and those its host `stated`: a digest of each kind's."""
+    found = collections.defaultdict(hashlib.sha256)
+    for path in inputs(file, depends):
+        if followed.CODE not in path and path not in stated:
+            kind, named, _ = path.partition(":")
+            found[kind if named else "file"].update(path.encode() + reading.part(path))
+    return {kind: digest.hexdigest() for kind, digest in found.items()}
 
 
 def keep(left: Sequence[Mapping], shared: Callable[[str], str]) -> collections.Counter[str]:
     """Record each green run another host left of this commit (`left_ran`) as its own task would have, on that
-    host's class: its code units digested here, all else as that host stated it. One that shared other inputs
-    than this checkout's rows (`shared`, by Python), or whose epoch a red has ended or cannot be read, is not.
-    Returns how many were kept, and how many not, by why."""
+    host's class: its inputs digested here, but those only that host could tell. One that shared other inputs
+    than this checkout's rows (`shared`, by Python) or ran on others beside its code, or whose epoch a red has
+    ended or cannot be read, is not. Returns how many were kept, and how many not, by why."""
     token, reading = os.environ["DEW_XLA_CACHE_TOKEN"], Reading()
     commons = {python: shared(python) for python in {each["python"] for each in left}}
     kept = digest_table(token)
@@ -950,11 +967,12 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str]) -> collections.C
         python, row_, common = each["python"], each["row"], each["common"]
         if common != commons[python]:
             return "other shared inputs"
+        file = grading.owning(parsed_row(row_["name"])[1])
+        here = beside_code(file, each["ran"]["depends"], each["stated"], reading)
+        if differ := {kind for kind, _ in here.items() ^ each["beside"].items()}:
+            return f"other inputs of kind {', '.join(sorted(differ))}"
         run = Run(row_["name"], each["ran"], [], None, reading, each["stated"])
-        try:
-            key = hashed(common, run.parts or [])
-        except KeyError as unstated:
-            return f"an input its host did not state: {unstated}"
+        key = hashed(common, run.parts or [])
         current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
         if current in (None, UNREAD):
             return "no epoch of its own"
