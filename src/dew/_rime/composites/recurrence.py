@@ -148,31 +148,50 @@ def recurrence(*operands: jax.Array, stage: str = "inter_chunk_state", decay: st
         stage=stage, decay=decay, delta_rule=delta_rule, chunk_size=chunk_size, uses_pdl=uses_pdl)
 
 
+def _bthd_to_bh(x: jax.Array, repeat: int = 1) -> jax.Array:
+    """`x` `[B, T, H, ...]` (key heads repeated `repeat` times for GQA) laid out as `[B * H * repeat, T, ...]`."""
+    if repeat > 1:
+        x = jnp.repeat(x, repeat, axis=2)
+    b, seq, heads, *rest = x.shape
+    return jnp.swapaxes(x, 1, 2).reshape(b * heads, seq, *rest)
+
+
+def _bh_to_bthd(x: jax.Array, batch: int, heads: int) -> jax.Array:
+    """`x` `[B * H, T, ...]` back to `[B, T, H, ...]`."""
+    _, seq, *rest = x.shape
+    return jnp.swapaxes(x.reshape(batch, heads, seq, *rest), 1, 2)
+
+
 def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
                             has_state_out: bool, requested_chunk_size: int,
                             requested_value_block: int, accurate: bool,
                             uses_pdl: bool) -> tuple[jax.Array, ...]:
     """`rime.recurrence_chunk_bwd_dq_dh`'s reverse carry of the state's adjoint over the chunks (rime-ptx
-    `chunk_bwd.rs`, fla's `chunk_gated_delta_rule_bwd_dhu`), from the last chunk: each chunk's adjoint of
-    the state it leaves `dH_{c+1}` (`[BH, NC, Dk, Dv]`), the first's entry adjoint `dH_0`, and the adjoint
-    of each token's corrected value `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's causal decayed
-    scores, `K_dec = K 2^(g_end - g)`), each chunk's carry `dH_c = 2^g_end dH_{c+1} + Q_dec^T dO`, less
-    `W^T dV_new` under the delta rule (`V_new = U - W H_c`); in at least fp32."""
+    `chunk_bwd.rs`, fla's `chunk_gated_delta_rule_bwd_dhu`), over `[B, T, H, D]` operands (`q, k` `[B, T, Hk,
+    Dk]`, `dout` `[B, T, Hv, Dv]`): each chunk's exit adjoint `dH_{c+1}` (`[B, Hv, NC, Dk, Dv]`), the first's
+    entry adjoint `dH_0` (`[B, Hv, Dk, Dv]`), and each token's corrected-value adjoint `dV_new` (`[B, T, Hv,
+    Dv]`); in at least fp32."""
     del requested_value_block, accurate, uses_pdl
     q, k, dout = operands[:3]
     work = jnp.promote_types(q.dtype, jnp.float32)
-    bh, seq, dk = q.shape
-    dv = dout.shape[2]
+    batch, seq, hk, dk = q.shape
+    hv, dv = dout.shape[2], dout.shape[3]
+    group = hv // hk
+    bh = batch * hv
     nchunks = seq // (requested_chunk_size if requested_chunk_size > 0 else 64)
     (w_wy, g_opt, dh_opt), _ = _take_optional(operands, 3, delta_rule, decay != "none", has_state_out)
-    qc, kc, doc = (_chunks(x, nchunks, work) for x in (q, k, dout))
-    wc = _chunks(w_wy, nchunks, work) if w_wy is not None else jnp.zeros_like(kc)
-    gc = _chunk_decays(g_opt, decay, nchunks, work, qc.shape[:3])
+    q_bh, k_bh = _bthd_to_bh(q, group), _bthd_to_bh(k, group)
+    dout_bh = _bthd_to_bh(dout)
+    w_bh = None if w_wy is None else _bthd_to_bh(w_wy)
+    g_bh = None if g_opt is None else _bthd_to_bh(g_opt)
+    qc, kc, doc = (_chunks(x, nchunks, work) for x in (q_bh, k_bh, dout_bh))
+    wc = _chunks(w_bh, nchunks, work) if w_bh is not None else jnp.zeros_like(kc)
+    gc = _chunk_decays(g_bh, decay, nchunks, work, qc.shape[:3])
     scores = jnp.sum(qc[:, :, :, None, :] * kc[:, :, None, :, :] * _causal_decays(gc), axis=-1)
     g_end = gc[:, :, -1]
     k_dec = kc * jnp.exp2(g_end[:, :, None] - gc)
     q_dec = qc * jnp.exp2(gc)
-    dh_final = dh_opt.astype(work) if dh_opt is not None else jnp.zeros((bh, dk, dv), work)
+    dh_final = dh_opt.reshape(bh, dk, dv).astype(work) if dh_opt is not None else jnp.zeros((bh, dk, dv), work)
 
     def rev_chunk(dh: jax.Array, xs: tuple[jax.Array, ...]) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
         s_c, q_c, k_c, do_c, w_c, end = xs
@@ -184,8 +203,9 @@ def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
 
     dh0, (dh_chunks, dv_chunks) = lax.scan(rev_chunk, dh_final, tuple(
         jnp.swapaxes(x, 0, 1) for x in (scores, q_dec, k_dec, doc, wc, g_end)), reverse=True)
-    dh_chunks = jnp.swapaxes(dh_chunks, 0, 1)
-    dcorrected = jnp.swapaxes(dv_chunks, 0, 1).reshape(bh, seq, dv).astype(dout.dtype)
+    dh_chunks = jnp.swapaxes(dh_chunks, 0, 1).reshape(batch, hv, nchunks, dk, dv)
+    dh0 = dh0.reshape(batch, hv, dk, dv)
+    dcorrected = _bh_to_bthd(jnp.swapaxes(dv_chunks, 0, 1).reshape(bh, seq, dv), batch, hv).astype(dout.dtype)
     return dh_chunks, dh0, dcorrected
 
 
@@ -209,22 +229,27 @@ def _chunk_bwd_wy_key_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
                              requested_chunk_size: int, requested_value_block: int,
                              accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
     """`rime.recurrence_chunk_bwd_wy_key`'s gradients a chunk at a time (rime-ptx `chunk_bwd.rs`, fla's
-    `chunk_bwd_dqkwg`), of the queries, keys, corrected values `V_new`, the output's cotangent, each chunk's
-    exit state `H_{c+1}` (the first entering a zero state), its adjoint, and under the delta rule `dV_new`
-    (`chunk_bwd_dq_dh`'s), then the decay where there is one:
-    `dQ` and `dK` through the entry state and the chunk's causal decayed scores `dS = dO V_new^T`, `dW =
-    -dV_new H_c^T` under the delta rule, and the decay's `dG`, the gradient of the cumulative base-2 log
-    decay, `ln 2 (Q dQ - K dK)` with the chunk's end's term on its last row; in at least fp32."""
+    `chunk_bwd_dqkwg`), over `[B, T, H, D]` operands (`q, k` `[B, T, Hk, Dk]`, `v_new, dout` `[B, T, Hv, Dv]`,
+    each chunk's entering state `H_c` `[B, Hv, NC, Dk, Dv]`, exit adjoint `dH_{c+1}` `[B, Hv, NC, Dk, Dv]`,
+    and under the delta rule `dV_new` `[B, T, Hv, Dv]`, then optional decay `g` `[B, T, Hv[, Dk]]`): returns
+    per-value-head `dQ`, `dK` (`[B, T, Hv, Dk]`), optional `dW` (`[B, T, Hv, Dk]`), and optional `dG`; in at
+    least fp32."""
     del requested_chunk_size, requested_value_block, accurate, uses_pdl
     q, k, corrected, dout, h_chunks, dh_chunks = operands[:6]
     (dcorrected, g_opt), _ = _take_optional(operands, 6, delta_rule, decay != "none")
     work = jnp.promote_types(q.dtype, jnp.float32)
-    bh, seq, dk = q.shape
-    nchunks = h_chunks.shape[1]
-    qc, kc, vc, doc = (_chunks(x, nchunks, work) for x in (q, k, corrected, dout))
-    gc = _chunk_decays(g_opt, decay, nchunks, work, qc.shape[:3])
-    h_in = jnp.concatenate([jnp.zeros_like(h_chunks[:, :1]), h_chunks[:, :-1]], axis=1).astype(work)
-    dh = dh_chunks.astype(work)
+    batch, seq, hk, dk = q.shape
+    hv = dout.shape[2]
+    group = hv // hk
+    bh = batch * hv
+    nchunks = h_chunks.shape[2]
+    q_bh, k_bh = _bthd_to_bh(q, group), _bthd_to_bh(k, group)
+    v_bh, do_bh = _bthd_to_bh(corrected), _bthd_to_bh(dout)
+    g_bh = None if g_opt is None else _bthd_to_bh(g_opt)
+    qc, kc, vc, doc = (_chunks(x, nchunks, work) for x in (q_bh, k_bh, v_bh, do_bh))
+    gc = _chunk_decays(g_bh, decay, nchunks, work, qc.shape[:3])
+    h_in = h_chunks.reshape(bh, nchunks, dk, dout.shape[3]).astype(work)
+    dh = dh_chunks.reshape(bh, nchunks, dk, dout.shape[3]).astype(work)
     g_end = gc[:, :, -1:]
     within = _causal_decays(gc)
     ds = jnp.einsum("bctv,bcsv->bcts", doc, vc)
@@ -232,16 +257,19 @@ def _chunk_bwd_wy_key_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
     dq = (jnp.einsum("bctv,bckv->bctk", doc, h_in) * jnp.exp2(gc)
           + jnp.sum(ds[..., None] * kc[:, :, None] * within, axis=3))
     dk_out = dk_inter + jnp.sum(ds[..., None] * qc[:, :, :, None] * within, axis=2)
-    rets = [dq.reshape(bh, seq, dk).astype(q.dtype), dk_out.reshape(bh, seq, dk).astype(k.dtype)]
+    rets = [
+        _bh_to_bthd(dq.reshape(bh, seq, dk), batch, hv).astype(q.dtype),
+        _bh_to_bthd(dk_out.reshape(bh, seq, dk), batch, hv).astype(k.dtype),
+    ]
     if dcorrected is not None:
-        dw = -jnp.einsum("bctv,bckv->bctk", _chunks(dcorrected, nchunks, work), h_in)
-        rets.append(dw.reshape(bh, seq, dk).astype(k.dtype))
+        dw = -jnp.einsum("bctv,bckv->bctk", _chunks(_bthd_to_bh(dcorrected), nchunks, work), h_in)
+        rets.append(_bh_to_bthd(dw.reshape(bh, seq, dk), batch, hv).astype(k.dtype))
     if decay != "none":
         end = jnp.sum(kc * dk_inter, axis=2) + jnp.sum(h_in * dh, axis=-1) * jnp.exp2(g_end[:, :, 0])
         last = (jnp.arange(qc.shape[2]) == qc.shape[2] - 1)[:, None]
         terms = qc * dq - kc * dk_out + jnp.where(last, end[:, :, None, :], 0)
         dg = math.log(2.0) * (jnp.sum(terms, axis=-1) if decay == "per_head" else terms)
-        rets.append(dg.reshape(bh, seq, *dg.shape[3:]))
+        rets.append(_bh_to_bthd(dg.reshape(bh, seq, *dg.shape[3:]), batch, hv))
     return tuple(rets)
 
 
