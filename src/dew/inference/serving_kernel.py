@@ -1878,9 +1878,8 @@ class Dispatched:
     def lowered(self, *arguments) -> None:
         """Within a block that compiles its calls at once (`options.compiled_together`), lower the step a call
         with `arguments` runs, to compile beside the block's others, so `prepared` finds it compiled after.
-        Nothing where it is compiled already, or where a pool settles its picks, which every process does in
-        turn as it compiles."""
-        if self._key(arguments) in self._executables or (self.read_picks and self.pooled):
+        Nothing where it is compiled already. A pool's processes compile in turn (`Programs.compile`)."""
+        if self._key(arguments) in self._executables:
             return
         # Its weights stated settled, as `settled_executable` compiles it first.
         settled = (*arguments, True)
@@ -1897,7 +1896,8 @@ class Dispatched:
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
         failed to compile, so that every process holds the same (`Programs.drained`)."""
-        self._executables.pop(self._key(arguments), None)
+        if (held := self._executables.pop(self._key(arguments), None)) is not None:
+            self.program.forgotten(held[0])
 
     def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
         from dew.nn.kernels import tuning_run

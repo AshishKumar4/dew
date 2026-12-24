@@ -138,6 +138,7 @@ from dew.inference.serving_moves import (
     Places,
     abstract,
     by_group,
+    call_bytes,
     call_shapes,
     held_by_all,
     held_here,
@@ -588,9 +589,9 @@ class Server:
         back (`_copied`); empty for whole rows."""
         if isinstance(rows, PagedRows):
             page = page_shapes(self._resident, self._carried, 1)
-            moving: dict[Kind, Variables] = {"page": call_shapes(page, rows.width)}
+            moving: dict[Kind, Variables] = {"page": call_shapes(page, rows.width, call_bytes())}
             if self._state_shapes is not None:
-                moving["state"] = call_shapes(entry_shapes(self._state_shapes, 1), rows.states)
+                moving["state"] = call_shapes(entry_shapes(self._state_shapes, 1), rows.states, call_bytes())
             self._places = {kind: Places(kind, self.groups, self._local, shapes, rows.pages[0].store)
                             for kind, shapes in moving.items()}
             for part in rows.pages:

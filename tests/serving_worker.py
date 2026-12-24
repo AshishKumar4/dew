@@ -501,8 +501,64 @@ def mode_unread_server(args) -> dict:
     return {"raised": raised, "alone": failed}
 
 
+def mode_refused_server(args) -> dict:
+    """One server over the pool's devices, each stated to hold a GPU's memory, prepared for prompts of two
+    widths and then serving two on each process, where the last process's compiler alone refuses each program
+    that takes two prompts a group for want of it, with `prefill` their prefill on a mesh of its own, of two
+    devices a process, before their step; then, each device stated to hold more and none refused, serving two
+    more. The admissions this process holds a step of and those it has refused before that, the most prompts a
+    step admitted after, and what its prompts drew."""
+    import jax
+    import pytest
+    from model_support import initialized, serving_task
+    from test_serving_room import admits, refused_for_memory, sizes_run
+
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+    from dew.training.ahead import stand_in_gpus
+
+    rank, processes = jax.process_index(), jax.process_count()
+    # Each process's first device decodes, and its others prefill.
+    mine = [[device for device in jax.devices() if device.process_index == process]
+            for process in range(processes)]
+    devices, spare = [first for first, *_ in mine], [device for _, *rest in mine for device in rest]
+    bound = serving_task(capacity=192)
+    bound = bound.bind(initialized(bound.model, key=3))
+    with boxed(decoder_axes(bound.model)):
+        bound = bound.bind(place(bound.variables, MeshSpec().build(devices),
+                                 Layout(min_shard=1, tolerance=1.0)))
+    drawn: list[list[int]] = []
+
+    def serve(server) -> None:
+        tickets = [server.submit(str(1 + 2 * rank + at) * 40, 4, key=at) for at in range(2)]
+        server.run()
+        drawn.extend(ticket.result().host().tokens[0].tolist() for ticket in tickets)
+
+    with pytest.MonkeyPatch.context() as patch, stand_in_gpus(jax.devices(), 1 << 40, share=1.0):
+        if rank == processes - 1:
+            refused_for_memory(patch, lambda lowered: any(
+                admits(lowered, 2 * processes, width) for width in (64, 128)))
+        server = Server.from_task(bound, slots=2 * processes, capacity=192,
+                                  prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None)
+        server.prepare([40, 100])
+        held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (
+            [size for size, steps in server.programs.over.admits.items() if steps],
+            server.programs.over.refused))
+        serve(server)
+    with stand_in_gpus(jax.devices(), 1 << 41, share=1.0):
+        for _ in range(2):
+            server.programs.calls.clear()
+            serve(server)
+            server.programs.drained()
+    return {"held": held, "refused": refused, "most": max(size.rows for size in sizes_run(server)),
+            "drawn": drawn}
+
+
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
-         "unread_server": mode_unread_server,
+         "refused_server": mode_refused_server, "unread_server": mode_unread_server,
          "lone_store": mode_lone_store, "moved": mode_moved}
 
 

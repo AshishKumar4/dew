@@ -116,17 +116,27 @@ class PrefillMesh:
             left = self.program(*arguments)
         return moved(left, onto, phase="prefilled rows to the decoding mesh")
 
-    def prepared(self, *call, onto: Sharding
-                 ) -> tuple[jax.stages.Compiled, tuple[DecoderState, jax.Array], int]:
-        """The executable `prefilled` runs, compiled and not run; the shapes of what it leaves; and the bytes
-        each device of the mesh is sent for it, the admission and what its rows are lent."""
+    def prepared(self, *call) -> tuple[jax.stages.Compiled, int]:
+        """The executable `prefilled` runs, compiled and not run, and the bytes each device of the mesh is
+        sent for it, the admission and what its rows are lent."""
+        *static, admission, progress, lent = self._arguments(*call, shapes=True)
+        with self.running():
+            executable, _ = self.program.prepared(*static, admission, progress, lent)
+        return executable, placed_bytes((admission, lent))
+
+    def dropped(self, *call) -> None:
+        """Keep no executable of `prepared`'s, which its next call compiles again (`Dispatched.dropped`)."""
+        arguments = self._arguments(*call, shapes=True)
+        with self.running():
+            self.program.dropped(*arguments)
+
+    def left(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
+        """The shapes of what `prefilled` returns; it compiles nothing."""
         model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
         with self.running():
-            executable, _ = self.program.prepared(model, params, pad_id, placement, slots, *dynamic)
             left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
                 model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
-        admission, _, lent = dynamic
-        return executable, _shaped(left, onto), placed_bytes((admission, lent))
+        return _shaped(left, onto)
 
 
 def _shaped[T](tree: T, sharding: Sharding, *, phase: str = "") -> T:

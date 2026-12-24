@@ -24,6 +24,7 @@ from dew.inference.serving_kernel import Held
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import default_placement
+from dew.nn.kernels import generation
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import parameter_path, spec_partitions
 
@@ -130,18 +131,26 @@ def by_group(pairs: Sequence[tuple[int, int]], groups: int, slots: int, entries:
         yield columns[0], columns[1]
 
 
-CALL_BYTES = 4 << 20
-"""What a host link moves in about the time a copy's program takes to call (0.2 ms at 25 GB/s): the places one
-call pads itself to hold no more (`call_shapes`), so its padding costs no more than the call."""
+CALL_SECONDS = 2e-4
+"""About what a copy's program takes to call."""
 
 
-def call_shapes(place: Variables, most: int) -> Variables:
+def call_bytes() -> int:
+    """What this process's GPUs and their host move between them while a copy's program is called
+    (`CALL_SECONDS`, at `GpuTarget.host_link_rate`): the places a call pads itself to hold no more
+    (`call_shapes`), so its padding costs no more than the call. None is worth padding for where no table
+    states the link."""
+    link = generation.gpu_target().host_link_rate if generation.backend() == "gpu" else None
+    return int((link or 0) * CALL_SECONDS)
+
+
+def call_shapes(place: Variables, most: int, moved: int) -> Variables:
     """The shapes one call of a copy's program moves, of `place`, one place's (`[1, ...]` each leaf): as many
-    places as `CALL_BYTES` holds, at least one, and no more than the `most` a step may owe. A page of a few
+    places as `moved` bytes hold, at least one, and no more than the `most` a step may owe. A page of a few
     layers' keys goes several a call, a recurrent row's state alone: a call of as many places as a row's
     table names moved a state for every page of the longest context a server takes."""
     size = sum(math.prod(leaf.shape) * leaf.dtype.itemsize for leaf in jax.tree.leaves(place))
-    share = max(1, min(most, CALL_BYTES // size))
+    share = max(1, min(most, moved // size))
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((share, *leaf.shape[1:]), leaf.dtype), place)
 
 
@@ -152,6 +161,16 @@ class _Leaving(NamedTuple):
 
     leaves: list[jax.Array]
     kept: list[tuple[int, int, list[int], bytes | None]]
+
+    @property
+    def fills(self) -> set[tuple[int, int]]:
+        """The host slots its places go to, `(group, slot)` each."""
+        return {(group, slot) for group, _, slots, _ in self.kept for slot in slots}
+
+    @property
+    def home(self) -> bool:
+        """Whether every leaf has come home, so taking it waits for nothing."""
+        return all(isinstance(leaf, Settled) and leaf.is_ready() for leaf in self.leaves)
 
 
 class Places:
@@ -241,22 +260,25 @@ class Places:
 
     def land(self, reading: Collection[tuple[int, int]] | None = None) -> None:
         """Put the places copied out that have come home in their host slots, and hand the prefix store its
-        own, waiting for those still on their way: every one, or up to the last that fills one of the slots
-        `reading`, `(group, slot)` each."""
-        waited = len(self._leaving) if reading is None else max(
-            (count for count, (_, kept) in enumerate(self._leaving, 1)
-             if any((group, slot) in reading for group, _, slots, _ in kept for slot in slots)), default=0)
-        while self._leaving and (waited > 0 or all(isinstance(leaf, Settled) and leaf.is_ready()
-                                                   for leaf in self._leaving[0].leaves)):
-            waited -= 1
-            leaves, kept = self._leaving.popleft()
-            arrays = [held_here(leaf) for leaf in leaves]
-            for group, index, slots, digest in kept:
+        own, waiting for those still on their way: every one, or those alone that fill one of the slots
+        `reading`, `(group, slot)` each. A slot keeps the last place sent to it, whichever lands first."""
+        still: deque[_Leaving] = deque()
+        for call in self._leaving:
+            fills = call.fills
+            if not (reading is None or call.home or not fills.isdisjoint(reading)):
+                still.append(call)
+                continue
+            for earlier in still:
+                for group, _, slots, _ in earlier.kept:
+                    slots[:] = [slot for slot in slots if (group, slot) not in fills]
+            arrays = [held_here(leaf) for leaf in call.leaves]
+            for group, index, slots, digest in call.kept:
                 held = [leaf[group, index].copy() for leaf in arrays]
                 for slot in slots:
                     self._slots[group, slot] = held
                 if self.store is not None and digest is not None:
                     self.store.put(self.kind, digest, held)
+        self._leaving = still
 
 
 def abstract(tree):
