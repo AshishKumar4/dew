@@ -1077,11 +1077,11 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 """The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
+    TRANSITION,
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
-                                      and (case.erase in ('tied', 'read', 'untied') if case.delta
-                                           else not case.transition)
+                                      and (not case.delta or case.erase in ('tied', 'read', 'untied'))
                                       and (not case.forked or case.slots is not None)),
                 "a form other than the delta rule's erase along its keys or along reads of its own (a read "
                 "erase's, an untied one's laid tokens), or the linear rule's write at its gate, beside a "
