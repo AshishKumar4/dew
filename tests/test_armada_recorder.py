@@ -441,10 +441,12 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
 def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_path, monkeypatch,
                                                                        cache_worker):
     """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
-    key, which holds what ran before the fork and in the forked child alike."""
-    forks = ("import os, site, sys, sysconfig\nsite.addsitedir(sysconfig.get_paths()['purelib'])\n"
+    key, which holds what ran before the fork and in the forked child alike, though that child is killed."""
+    forks = ("import os, signal, site, sys, sysconfig\n"
+             "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
              "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
-             "if pid == 0:\n    m.after()\n    sys.exit(0)\nassert os.waitpid(pid, 0)[1] == 0\n")
+             "if pid == 0:\n    m.after()\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+             "assert os.waitpid(pid, 0)[1] == signal.SIGKILL\n")
     module = "def before():\n    return 1\n\n\ndef after():\n    return 2\n\n\ndef unused():\n    return 3\n"
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
