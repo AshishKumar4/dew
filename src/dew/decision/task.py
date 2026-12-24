@@ -1837,7 +1837,9 @@ class _ContinuedPlan:
     it (`_WirePlan`)."""
 
     def __init__(self, kept: KeptParts, whole: _WirePlan):
-        self.own = kept.decide.planned()
+        # Rows continuing a part read it from the cache, none joined over another (row 19902: a question's own
+        # document read as a second shared part).
+        self.own = kept.decide.planned(joins=False)
         self.whole = whole
         self.shared: SharedPart | None = None
         self.room = kept.decide.layout.max_len
@@ -1900,24 +1902,33 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
         shared = None if self.kept is None else shared_part(planned.rows[0].encoded)
-        if self.kept is not None and self.kept.continues(shared):
-            assert shared is not None
+        continued, whole = (False, True) if self.kept is None else self.kept.continues(shared)
+        scores: list[RowScores] = []
+        if continued:
+            assert self.kept is not None
+            # Every process continues its own part's cache, or, where its rows continue none beside a pool's
+            # that do, a padding row over a padding part (`KeptParts.continues`, `padding`).
             cache = self.kept.read(variables, shared, counted=self.passes)
-            return self.kept.decide._pass(planned.over([continuing(row.encoded) for row in planned.rows]),
-                                          variables, counted=self.passes, cache=cache)
-        # Rows over a part whose pool's other passes continue none run whole, as a server keeping none runs
-        # them (`KeptParts.continues`).
+            over = (planned.over([continuing(row.encoded) for row in planned.rows]) if shared is not None
+                    else self.kept.padding(planned.rows[0].encoded))
+            continuation = self.kept.decide._pass(self.kept.agreed(over), variables, counted=self.passes,
+                                                  cache=cache)
+            scores = continuation if shared is not None else scores
+        if not whole:
+            return scores
+        # The rows over no part run whole, as a server keeping none runs them; where the pool's other passes
+        # run them so, rows over a part pad that pass, their answers the continuation's.
         encoded = [row.encoded for row in planned.rows]
-        text = (planned.over(encoded) if shared is None else
-                self.decide._planned(encoded, joins=self.confidence_exit is None))
+        text = (planned.over(encoded) if shared is None else replace(
+            self.decide._planned(encoded, joins=self.confidence_exit is None), padding=True))
         (width,), _ = self._admitted(variables, [text])
         found = {}
         for indices, windows in text.parts(width):
-            scores = self.decide._pass(windows, variables, counted=self.passes,
-                                       confidence_exit=self.confidence_exit, depths=self.depths)
+            part = self.decide._pass(windows, variables, counted=self.passes,
+                                     confidence_exit=self.confidence_exit, depths=self.depths)
             if indices:
-                found.update(zip(indices, scores, strict=True))
-        return [found[i] for i in range(len(text))]
+                found.update(zip(indices, part, strict=True))
+        return scores if shared is not None else [found[i] for i in range(len(text))]
 
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]
                   ) -> tuple[list[int], Collection[PassShape]]:

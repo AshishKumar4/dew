@@ -538,22 +538,45 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
 
 @pytest.mark.parametrize("peer", ["holds no part", "continues none"])
 def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
-    """A server keeping parts over a pool's weights runs each pass as every process
-    does (`KeptParts.votes`, a peer's vote beside its own): a peer whose part is not held has it compute
-    its own again in that pass's fill, though it holds it; a peer whose pass continues no part has it score
-    its rows whole. Each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    """A server keeping parts over a pool's weights runs each pass as every process does (`KeptParts.votes`,
+    a peer's vote beside its own): a peer whose part is not held has the pool fill, this process keeping the
+    part it holds; a peer whose pass continues no part has it continue its held part still and pad the whole
+    pass the peer's rows run. Each answers as a server keeping none does (rows 19871, 19896, 19897: a pool's
+    server kept none, then one peer over no part discarded every process's held part)."""
     task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
     plain = ScoringServer(*task.scoring())
     scoring, variables = task.scoring(kept_parts=1)
     assert scoring.kept is not None
     vote = {"holds no part": True, "continues none": False}[peer]
-    scoring.kept.votes = lambda own: (own, vote)
+    scoring.kept.votes = lambda own: (own, [vote, *own[1:]])
     server = ScoringServer(scoring, variables)
     answers = [asked_one(server, TICKET, name) for name in ("team", "team", "urgent")]
     alone = [asked_one(plain, TICKET, name)[0] for name in ("team", "team", "urgent")]
-    assert [computed for _, computed in answers] == ([1, 2, 3] if peer == "holds no part" else [None] * 3)
+    assert [computed for _, computed in answers] == [1, 1, 1]
     for (answer, _), want in zip(answers, alone, strict=True):
         assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
+
+
+def test_a_kept_part_continues_sibling_questions_as_each_request_asks_them():
+    """Two requests over one kept state, each asking two questions of which the second reads the first
+    (`siblings`), answer in one pass over the part as a server keeping none answers them (row 19902: their
+    questions' own documents, read again for a shared part, joined the second request's to the first's and
+    read its first question off other tokens)."""
+    layout = replace(ASKED, shared_state=4, siblings=True)
+    task = replace(_task(seed=0), layout=layout, budget=Budget(options=4, lengths=2, counts=("most",)))
+    bodies = [{"state": TICKET, "questions": {name: WIRE[name] for name in names}}
+              for names in (("team", "urgent"), ("severity", "team"))]
+
+    def answered(server) -> list[dict]:
+        futures = [server.submit(body) for body in bodies]
+        server.run()
+        return [future.result() for future in futures]
+
+    kept = ScoringServer(*task.scoring(kept_parts=1))
+    for got, want in zip(answered(kept), answered(ScoringServer(*task.scoring())), strict=True):
+        for numbers, alone in zip(_numbers([got]), _numbers([want]), strict=True):
+            assert_rows_near(np.asarray(numbers), np.asarray(alone), "a kept sibling", scaled=1e-5)
+    assert kept.metrics().get("served/kept_parts/computed") == 1
 
 
 def test_kept_parts_hold_no_weights_a_reload_let_go():
