@@ -363,12 +363,15 @@ def test_experts_a_tensor_axis_splits_launch_rimes_grouped_products(stacked):
     assert "rime" in grouped and "xla" not in grouped, grouped
 
 
-def test_experts_a_tensor_axis_splits_read_their_packed_nvfp4_shares_where_they_lie():
+@pytest.mark.parametrize("past", [0, 32], ids=["whole", "padded hidden"])
+def test_experts_a_tensor_axis_splits_read_their_packed_nvfp4_shares_where_they_lie(past):
     """A decode's routed experts over two H100s of a tensor axis, their banks a served checkpoint's NVFP4
     codes: each device holds its half of every bank's codes, block scales and tensor scales, each leaf split
     as its matrix lies (`expert_shares.bank_shares`, `NvFp4.leaf_axes`), so each product reads its share's
     codes where they lie (`gemm.NVFP4`'s packed kernel), none decoded whole to bfloat16, which a bank split
-    by the partitioner was, at a decode's few rows a matrix."""
+    by the partitioner was, at a decode's few rows a matrix; a down bank whose codes hold its hidden depth
+    `past` its own (`NvFp4.depth`, gpt-oss's 2880 held as 3072) split along their whole depth, its rows zero
+    past theirs (`expert_shares._laid_depth`)."""
     from flax import linen as nn
 
     from dew.mesh import DEFAULT_RULES
@@ -377,13 +380,14 @@ def test_experts_a_tensor_axis_splits_read_their_packed_nvfp4_shares_where_they_
     from dew.nn.kernels import formats, gemm, generation
     from dew.training import MeshSpec
 
-    experts, width, hidden, tokens, shape = 8, 256, 256, 16, jax.ShapeDtypeStruct
+    experts, width, hidden, tokens, shape = 8, 256, 256 - past, 16, jax.ShapeDtypeStruct
     layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
 
     def bank(depth: int, out: int) -> formats.NvFp4:
-        return formats.NvFp4(shape((experts, out, depth // 8), jnp.uint32),
-                             shape((experts, out, depth // 16), jnp.float8_e4m3fn),
-                             shape((experts,), jnp.float32))
+        held = depth + past if depth == hidden else depth
+        return formats.NvFp4(shape((experts, out, held // 8), jnp.uint32),
+                             shape((experts, out, held // 16), jnp.float8_e4m3fn),
+                             shape((experts,), jnp.float32), depth=depth if held != depth else None)
 
     banks = {name: {"kernel": bank(*((hidden, width) if name == "down_proj" else (width, hidden)))}
              for name in ("gate_proj", "up_proj", "down_proj")}

@@ -5,23 +5,21 @@ import collections
 import contextlib
 import dataclasses
 import functools
-import itertools
 
 import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, generations, runs
+from generation_support import generations, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 
-from dew._rime import facts as cost
 from dew.nn import programs
-from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch
-from dew.nn.kernels.templates import mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import hooks, mosaic_tgmm, pricing, quantized, tiling
+from dew.nn.kernels import fused_gemm, gemm, generation
+from dew.nn.kernels.templates import product, resources, tail
+from dew.nn.kernels.templates.gemm import hooks
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -185,13 +183,6 @@ def _plain(case, *, truth: bool = False):
     return run
 
 
-COOPERATIVE = tiling.Tiles(128, 128, 64, 3, 1, warpgroups=2, family='wgmma')
-"""A tile two consumer warpgroups compute, on one multiprocessor."""
-
-FED = dataclasses.replace(COOPERATIVE, family=mosaic_sm90.FED.name)
-"""`COOPERATIVE` without a producer: its first consumer issues the rings' loads (`fed.ConsumerFed`)."""
-
-
 def _gradient_draw(case: Case, base=None):
     """`base`'s draw (`_draw` by default) of a case's inputs with a cotangent for each of its outputs, in the
     output's dtype, so each arm and the float64 truth pull back the same values."""
@@ -229,21 +220,6 @@ def test_the_templates_gradients_hold_check_1(generation_name, case):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients on {generation_name}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
-
-
-ROW_PARTIALS = (None, quantized.Form(64, transposed=True, summed=True))
-"""A product's outputs' forms where its second is its rows' partial sums: each 64-column block's."""
-
-
-def test_a_row_partials_form_types_its_outputs_whole_or_not_and_refuses_them_scattered():
-    """A cooperative tile's row partials (`quantized.formed`) type a bf16 and an fp32 output whole or not, and
-    refuse them scattered."""
-    staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
-    for whole in (True, False):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=whole)
-    with pytest.raises(ValueError):
-        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=False,
-                                scattered=True)
 
 
 def _copied_ahead(jaxpr) -> int:
@@ -369,86 +345,6 @@ def rms_norm(x, weight, epsilon=1e-6):
     wide = _wide(x)
     mean_square = jnp.mean(wide * wide, axis=-1, keepdims=True)
     return (wide * jax.lax.rsqrt(mean_square + epsilon) * weight).astype(x.dtype)
-
-
-TPU_WALKS = {
-    "forward, tiles of three steps": ("forward", (512, 384, 256), (512,)),
-    "forward, tiles of one step": ("forward", (384, 128, 256), (384,)),
-    "grouped forward, its groups ragged and its last empty":
-        ("forward", (512, 256, 256), (128, 0, 200, 184, 0)),
-    "kernel gradient, tiles of two steps": ("kernel gradient", (256, 256, 384), (256,)),
-    "grouped kernel gradient, its groups of one step, three, none and none last":
-        ("kernel gradient", (512, 256, 256), (128, 0, 384, 0)),
-}
-"""A TPU core's launches over several 128 x 128 x 128 tiles (`rows`, `depth`, `width`; its groups' rows):
-dense tiles each stored whole (both staging slots in turn), grouped tiles walking their groups' steps (one,
-three, none), a launch whose last tiles walk none."""
-
-
-@runs("v5e")
-@pytest.mark.parametrize("case", list(TPU_WALKS))
-def test_a_tpu_launch_copies_its_next_tiles_blocks_and_its_tiles_out_while_it_walks(case):
-    """A TPU core's persistent launch (`mosaic_tpu.VmemRings.persist`) copies each tile's first blocks under
-    the tile before it and each whole tile out under the tile after it, its results exactly a plain
-    product's: interpreted, every copy lands only where it is awaited, so a block or a tile read or rewritten
-    before its copy's wait reads another's. Integer operands, whose sums fp32 holds exactly."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu
-
-    role, (rows, depth, width), sizes = TPU_WALKS[case]
-    rng = np.random.default_rng(0)
-    groups = len(sizes)
-    dense = groups == 1
-    x = rng.integers(-7, 8, (rows, depth)).astype(np.float32)
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
-    starts = np.cumsum((0, *sizes))
-    with generation.assumed("v5e"):
-        if role == "forward":
-            w = rng.integers(-7, 8, (groups, depth, width)).astype(np.float32)
-            found = mosaic_gpu.gmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.bfloat16),
-                                   jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
-                                   out_dtype=jnp.bfloat16, multiprocessors=1, interpret=True, dense=dense)
-            spans = enumerate(itertools.pairwise(starts))
-            expected = np.concatenate([x[lo:hi] @ w[g] for g, (lo, hi) in spans])
-            expected = jnp.asarray(expected, jnp.bfloat16)
-        else:
-            dy = rng.integers(-7, 8, (rows, width)).astype(np.float32)
-            found = mosaic_tgmm.tgmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(dy, jnp.bfloat16),
-                                     jnp.asarray(sizes, jnp.int32), tiles=tiles, out_dtype=jnp.float32,
-                                     multiprocessors=1, interpret=True, dense=dense)
-            expected = np.stack([x[lo:hi].T @ dy[lo:hi] for lo, hi in itertools.pairwise(starts)])
-    np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
-
-
-KERNEL_GRADIENT_CELLS = [
-    pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), False, id="3-way split"),
-    pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=5, family="wgmma"), False, id="5-way split"),
-    pytest.param("sm90", tiling.Tiles(128, 128, 64, 2, 1, splits=2, family="wgmma"), False,
-                 id="dense 2-way split, H100", marks=runs("sm90")),
-    pytest.param("sm100", tiling.Tiles(128, 128, 64, 2, 1, splits=3, family="tcgen05"), False,
-                 id="dense 3-way split, B200", marks=runs("sm100")),
-    pytest.param(None, dataclasses.replace(FED, stages=2), False, id="fed, summed in turn"),
-    pytest.param(None, dataclasses.replace(FED, stages=2), True, id="fed, exact sums"),
-]
-"""`Tiles.splits` over groups of no whole step, empty, of one row, and with fewer blocks than runs;
-dense runs staged as their call's own (`rows_unstaged`); `FED`'s ring reused across steps and tiles."""
-
-
-@INTERPRETS
-@pytest.mark.parametrize(("gpu", "tiles", "exact_sums"), KERNEL_GRADIENT_CELLS)
-def test_a_kernel_gradient_at_its_tiles_holds_check_1(gpu, tiles, exact_sums):
-    """Interpreted, a kernel gradient at its tiles (`KERNEL_GRADIENT_CELLS`): each group's gradient on par
-    with XLA's over the draws (check 1), truth the plain kernel gradient on the draws widened to float64."""
-    dense = gpu is not None
-    sizes = None if dense else SIZES
-
-    def launched(x, dy):
-        return mosaic_tgmm.tgmm(x, dy, jnp.asarray([ROWS] if dense else SIZES, jnp.int32), tiles=tiles,
-                                out_dtype=jnp.float32, multiprocessors=1, dense=dense, exact_sums=exact_sums,
-                                interpret=grouped_launch.INTERPRETED)
-
-    with contextlib.nullcontext() if gpu is None else generation.assumed(gpu):
-        assert_as_exact(launched, jax.jit(functools.partial(_kernel_gradient, sizes=sizes)),
-                        _gradient_rows_draw, f"a kernel gradient at {tiles}", seeds=SEEDS)
 
 
 def _momentum(dw, momentum, decay, scale, rows):
@@ -627,13 +523,6 @@ def test_a_products_placement_keeps_a_later_dimensions_other_axes():
     assert dense.spec.partitions == ("fsdp", "tensor"), dense
 
 
-def _gradient_rows_draw(seed):
-    """Rows and a cotangent for a kernel gradient, both bf16."""
-    rng = np.random.default_rng(seed + 4)
-    return (jnp.asarray(rng.normal(size=(ROWS, DEPTH)), jnp.bfloat16),
-            jnp.asarray(rng.normal(size=(ROWS, WIDTH)), jnp.bfloat16))
-
-
 HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT
 
 
@@ -671,44 +560,6 @@ def test_the_planar_snake_walks_every_tile_once_in_its_bands(major, minor, width
     np.testing.assert_array_equal(np.stack(walk, axis=1), np.asarray(expected))
 
 
-def test_a_family_that_takes_no_pingpong_refuses_it():
-    """`mosaic.Family.takes_pingpong`: own producer loads every tile. A consumer-fed ring's first consumer
-    loads every step, its partner none past the primed stages; tcgen05's accumulators turn by tile."""
-    with pytest.raises(ValueError):
-        dataclasses.replace(FED, pingpong=True)
-    tcgen05 = pricing.family_of(tiling.Tiles(128, 128, 64, 3, 1, family="tcgen05"), jnp.bfloat16)
-    for family in (mosaic_sm90.FED, tcgen05):
-        with pytest.raises(ValueError):
-            family.persist_scratch(2, pingpong=True)
-
-
-def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic():
-    """`pricing.step_seconds`, its shared-memory bytes as each issuer reads them: a B200's single-CTA
-    tcgen05 step is shared memory's where a pair's is not."""
-    b200, h100 = generation.gpu_target("sm100"), generation.gpu_target("sm90")
-    wgmma = pricing.family_of(COOPERATIVE, jnp.bfloat16)
-    alone = dataclasses.replace(COOPERATIVE, warpgroups=1)
-    assert (pricing.step_shared_bytes(alone, wgmma, (2, 2))
-            == pricing.step_shared_bytes(COOPERATIVE, wgmma, (2, 2)))
-    one_cta = tiling.Tiles(128, 128, 64, 6, 8, warpgroups=1, family="tcgen05")
-    pair = tiling.Tiles(128, 128, 64, 5, 8, warpgroups=1, cluster=2, family="tcgen05.pair")
-
-    def per_flop(tiles, target):
-        family = pricing.family_of(tiles, jnp.bfloat16)
-        flops = 2 * tiles.block_m * pricing.tile_columns(tiles, family) * tiles.block_k
-        return pricing.step_seconds(tiles, target, (2, 2), issued=jnp.bfloat16) / flops
-
-    assert per_flop(pair, b200) < per_flop(one_cta, b200)
-    cooperative = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family="wgmma")
-    tensor = cost.rates(h100, device=False).tensor
-    assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
-    walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
-                            depth=24576, groups=None).priced(
-        operand_bytes=0, held=9216, width=2560, stored=2, uniform_depth=True, itemsizes=(2, 2),
-        multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
-    assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
-
-
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
     (jnp.bfloat16, HIGHEST, (jnp.float32,), True, None),
     (jnp.bfloat16, HIGHEST, (jnp.bfloat16,), False, None),
@@ -737,38 +588,3 @@ def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, preci
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)
 
-
-def test_a_matrix_a_mosaic_product_reads_ahead_is_refused_where_its_program_writes_over_it():
-    """`compiling.settled_reads`: Hopper's Mosaic grouped product, whose walk the scaled formats' launches
-    share (`grouped_quantized`), reads a settled matrix (`bodies.settled`, an engine's weights) ahead of its
-    wait. Compiled for a compile-only H100, the matrix an entry parameter its program never writes, or a
-    loop's state carried unchanged, takes it; donated and written over by an output, refused
-    (`SettledWritten`)."""
-    from dew.nn.kernels.grouped_mosaic import MosaicGmm
-    from dew.nn.kernels.templates import bodies, compiling
-
-    launch = MosaicGmm()
-    shapes = (((1, 2048), jnp.bfloat16), ((1, 2048, 2048), jnp.bfloat16), ((1,), jnp.int32))
-    options = {"out_dtype": "bfloat16", "trans_rhs": False, "interpret": False, "dense": True}
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        bound = launch.bind(*(jax.ShapeDtypeStruct(*each) for each in shapes), **options)
-        target = generation.gpu_target()
-        plain = dataclasses.replace(launch.derived(bound, target), swapped=False, splits=1)
-        assert launch.legal(bound, plain, target)
-
-    def stated(x, matrix, sizes):
-        with bodies.settled(matrix):
-            return launch.replace(config=plain)(x, matrix, sizes, **options)
-
-    on_gpu = jax.sharding.NamedSharding(Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",)),
-                                        jax.sharding.PartitionSpec())
-    placed = [jax.ShapeDtypeStruct(*each, sharding=on_gpu) for each in shapes]
-    looped = jax.jit(lambda x, matrix, sizes: jax.lax.fori_loop(
-        0, sizes[0], lambda _, rows: stated(rows, matrix, sizes), x))
-    donated = jax.jit(lambda x, matrix, sizes: (stated(x, matrix, sizes), matrix * 2), donate_argnums=1)
-    with generation.assumed("sm90"):
-        compiling.settled_reads(jax.jit(stated).trace(*placed).lower().compile())
-        compiling.settled_reads(looped.trace(*placed).lower().compile())
-        with pytest.raises(compiling.SettledWritten):
-            compiling.settled_reads(donated.trace(*placed).lower().compile())

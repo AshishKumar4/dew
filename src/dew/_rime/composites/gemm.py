@@ -427,12 +427,13 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
-                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
+                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None,
+                         hook: str | None = None) -> jax.Array:
     del uses_pdl, accurate
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
     has_scales = scale_mode != "none"
-    (a_scales, b_scales, gather_idx, accum), _ = _take_optional(
+    (a_scales, b_scales, gather_idx, accum), cursor = _take_optional(
         operands, 3, has_scales, has_scales, gather_mode == "gathered_steps", accumulate)
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
@@ -447,6 +448,15 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
         return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
 
     dw = jax.vmap(group_grad)(jnp.arange(groups, dtype=jnp.int32))
+    if hook is not None:
+        from dew._rime import hooks
+
+        # The epilogue program at each element of `[G, N, K]`, its sides the operands after every other.
+        _, rows, cols = dw.shape
+        (dw,) = hooks.apply(hook, [dw], operands[cursor:],
+                            rows=jnp.arange(rows, dtype=jnp.int32)[None, :, None],
+                            cols=jnp.arange(cols, dtype=jnp.int32)[None, None, :],
+                            groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
     if accum is not None:
         dw = dw + accum.astype(jnp.float32)
     return dw.astype(out_dt)
@@ -467,17 +477,19 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                  scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
                  uses_pdl: bool = False, accurate: bool = False,
-                 output_dtype: jnp.dtype | None = None) -> jax.Array:
+                 output_dtype: jnp.dtype | None = None, hook: str | None = None) -> jax.Array:
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
     transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
     offsets, blockwise FP8's each 128-row step's (`[M / 128, N]`, `[M / 128, K]`), or block-scaled codes laid
     transposed (`[N, M]`, `[K, M]`) with their blocks' scales along the rows (`[N, M / 32]`, `[K, M / 32]`,
-    NVFP4's sixteen; rank-4 where in their tiles)."""
+    NVFP4's sixteen; rank-4 where in their tiles); stored through the epilogue program `hook` where given
+    (its one output, each group's sums whole at each element of `[G, N, K]`, its sides the operands after
+    every other)."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
                  scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
                  accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
-                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None, hook=hook)
 
 
 def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
@@ -557,7 +569,8 @@ def syrk(a: jax.Array, *extra: jax.Array, accumulate: bool = False, uses_pdl: bo
 
 
 def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, emit_best: bool,
-                      accurate: bool, uses_pdl: bool, requested_tile_n: int) -> tuple[jax.Array, ...]:
+                      accurate: bool, uses_pdl: bool, requested_tile_n: int,
+                      store_logits: bool = False) -> tuple[jax.Array, ...]:
     del accurate, uses_pdl
     x, w, targets = operands[0], operands[1], operands[2]
     bias = operands[3] if has_bias else None
@@ -587,19 +600,25 @@ def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, 
         best_local = jnp.argmax(tiled, axis=-1).astype(jnp.int32)
         best_global = (jnp.arange(col_tiles, dtype=jnp.int32)[None, :] * requested_tile_n + best_local).T
         out.append(best_global)
+    if store_logits:
+        out.append(logits.astype(x.dtype))
     return tuple(out)
 
 
 def linear_ce(x: jax.Array, w: jax.Array, targets: jax.Array, *, bias: jax.Array | None = None,
               round_logits: bool = False, emit_best: bool = False, accurate: bool = False,
-              uses_pdl: bool = False, requested_tile_n: int | None = None) -> tuple[jax.Array, ...]:
-    """Emit `rime.linear_ce` returning tile summary tensors `[col_tiles, M]`."""
+              uses_pdl: bool = False, requested_tile_n: int | None = None,
+              store_logits: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.linear_ce` returning tile summary tensors `[col_tiles, M]`, each vocabulary tile's best
+    column too where `emit_best`, and where `store_logits` the `[M, V]` logits after them in `x`'s dtype,
+    each as its softmax read it (rounded where `round_logits`, its bias added)."""
     tile_n = int(requested_tile_n) if requested_tile_n is not None else (128 if w.shape[0] >= 128 else 64)
     ops = [a for a in (x, w, targets, bias) if a is not None]
     return _emit(
         "rime.linear_ce", _linear_ce_decomp, *ops,
         has_bias=bias is not None, round_logits=round_logits, emit_best=emit_best,
-        accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n)
+        accurate=accurate, uses_pdl=uses_pdl, requested_tile_n=tile_n,
+        store_logits=True if store_logits else None)
 
 
 def _linear_ce_merge_decomp(*operands: jax.Array, vocab_size: int, emit_best: bool,

@@ -640,7 +640,7 @@ class KernelOp(tokamax.Op):
         """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
         inferred: a function rewritten once by the algebra pass where it is traced (`prepared`); anything
         else as it is, a bundle of functions no call reaches whole being prepared in its op's own override
-        (a GEMM's `Hooks`, `grouped_launch`)."""
+        (a GEMM's `Hooks`)."""
         return prepared(value) if callable(value) else value
 
     def __call__(self, *args, **kwargs):

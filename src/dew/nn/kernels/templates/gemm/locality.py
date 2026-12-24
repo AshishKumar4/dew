@@ -363,81 +363,12 @@ class DenseProgram(FieldHook):
         return jax.tree.unflatten(jax.tree.structure(outputs), list(map(get, flat.outvars)))
 
 
-def needs_whole_axes(hooks):
-    from .quantized import QuantizedRows
-    for rule in map(_program, (hooks.prologue, hooks.epilogue)):
-        if isinstance(rule, QuantizedRows):
-            rule = rule.activation
-        if isinstance(rule, DenseProgram) and rule.row.cell is None:
-            return True
-    return False
-
-
-def dense_needs(hooks):
-    from .quantized import QuantizedRows
-    return any(isinstance(p, QuantizedRows) or (isinstance(p, DenseProgram) and p.row.cell is None)
-               for p in map(_program, (hooks.prologue, hooks.epilogue))) or _codec(hooks.epilogue) is not None
-
-
-def dense_hook_shape(hook, shape):
-    """The tile `hook` is traced at in place of a `shape` one: its program's whole inputs where it needs them
-    (`DenseProgram`), else `shape` widened to whole units of its columns: a codec's block, its output form's
-    (`RowProgram.unit`) and a unit it is declared local at (`hooks.local_unit`: a block-wise update's, row
-    17897), so no probe calls it at a part of one."""
-    from .hooks import local_unit
-    from .quantized import QuantizedRows
-
-    codec = _codec(hook)
-    if codec is not None:
-        return shape[0], math.lcm(shape[1], codec.block)
-    rule = _program(hook)
-    if isinstance(rule, QuantizedRows):
-        if isinstance(rule.activation, DenseProgram) and rule.activation.row.cell is None:
-            return rule.activation.row.inputs[0].shape
-        return shape[0], math.lcm(shape[1], rule.unit)
-    if isinstance(rule, DenseProgram) and rule.row.cell is None:
-        return rule.row.inputs[0].shape
-    # A restriction runs on whole output-form units of columns (`RowProgram.unit`).
-    rule = rule.row if isinstance(rule, DenseProgram) else rule
-    unit = rule.unit if isinstance(rule, RowProgram) else 1
-    return shape[0], math.lcm(shape[1], unit, local_unit(hook) or 1)
-
-
-def dense_fits(hooks, before, after):
-    from .quantized import QuantizedRows
-    for h, shape in ((hooks.prologue, before), (hooks.epilogue, after)):
-        rule = _program(h)
-        if isinstance(rule, (DenseProgram, QuantizedRows)) and not rule.fits(shape):
-            return False
-        codec = _codec(h)
-        if codec is not None and shape[1] % codec.block:
-            return False  # a fragment splitting a codec's block would scale its part alone
-    return True
-
-
-def _codec(hook):
-    """`hook`'s recipe codec (`quantized.BlockCodec`), its blocks wider than an entry, else None."""
-    from .hooks import _unsqueezed
-    from .quantized import BlockCodec
-
-    source = hook
-    while isinstance(source, tuning.Prepared) or (isinstance(source, functools.partial)
-                                                  and source.func is _unsqueezed):
-        # Its preparation and its squeezed sides given back, in either order: its encode the codec's.
-        source = source.source if isinstance(source, tuning.Prepared) else source.args[0]
-    return source if isinstance(source, BlockCodec) and source.block > 1 else None
-
-
 def _program(hook):
     from .hooks import ColumnLocal
     from .quantized import QuantizedRows
 
     if isinstance(hook, tuning.Prepared):
         hook = hook.source
-    if isinstance(hook, functools.partial):
-        from .mosaic_gpu import depth_masked
-        if hook.func is depth_masked:
-            return _program(hook.args[0])
     if isinstance(hook, ColumnLocal):
         hook = hook.hook
     if isinstance(hook, QuantizedRows):
@@ -455,30 +386,6 @@ def proven(rule) -> int | None:
     a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
     row = rule.row if isinstance(rule, DenseProgram) else rule
     return row.unit if isinstance(row, RowProgram) and row.cell is not None else None
-
-
-def tile_callable(hook) -> bool:
-    """Whether `hook`, as a launch holds it (`tuning.Prepared`'s), may be called at a tile's shape: Dew's own
-    restriction of a whole program (`_program`), or a hook its maker declares local (`_declared_local`) and
-    the launch hands its sides at their own shapes (no `hooks._unsqueezed` giving a side's dimensions of
-    one back across the tile); a user's hook otherwise, called only at its own call's signature."""
-    from .hooks import _unsqueezed
-
-    if isinstance(hook, tuning.Prepared):
-        hook = hook.source
-    if isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-        hook = hook.args[0]
-        return _restricts(hook)
-    return _restricts(hook) or _declared_local(hook)
-
-
-def _restricts(hook) -> bool:
-    """Whether `hook` is Dew's restriction of a whole program to a fragment (`_program`): a cell of rows that
-    computes it, never a whole program handed off (`RowProgram.cell` None), which is called only whole."""
-    rule = _program(hook)
-    if isinstance(rule, RowProgram):
-        return rule.cell is not None
-    return rule is not None
 
 
 def _declared_local(hook) -> bool:
@@ -714,7 +621,7 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
 def bound(hooks, ba, *, epilogue: bool | None = None):
     """`hooks` as a tiled launch of the call `ba` (its arguments) runs them: its prologue, and its
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
-    chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
+    chosen, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
     from dew.nn.kernels.templates.axes import entries, is_whole, run_of
 
@@ -920,23 +827,3 @@ def _restricts_whole(epilogue) -> bool:
         rule = rule.activation
     return not isinstance(rule, RowProgram) or rule.cell is not None
 
-
-def epilogue_restriction(ba):
-    """A grouped launch's epilogue as its launch runs it (`bound`'s restriction of the whole program to a
-    fragment; a hook its maker declares local as it is; a quantizer's block reader where its activation
-    restricts), None where no fragment computes it (`grouped_matmul._output_launch` then hands the call
-    to XLA's whole-output program)."""
-    held = bound(ba.arguments['hooks'], ba.arguments, epilogue=True)
-    return None if held.handed is not None else held.epilogue
-
-
-def effective_hooks(ba):
-    """`ba`'s hooks as its launch checks, prices and emits them: a grouped call's epilogue its restriction
-    (`epilogue_restriction`) where one exists, the call's own otherwise (handed off whole)."""
-    hooks = ba.arguments['hooks']
-    if ba.arguments.get('dense') or hooks.epilogue is None:
-        return hooks
-    restricted = epilogue_restriction(ba)
-    if restricted is None or restricted is hooks.epilogue:
-        return hooks
-    return dataclasses.replace(hooks, epilogue=restricted, epilogue_broadcast=())

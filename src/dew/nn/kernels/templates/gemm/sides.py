@@ -129,29 +129,6 @@ def _squeezed(array, where: tuple[int, ...]):
     return jnp.squeeze(array, where)
 
 
-def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
-    """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
-    reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
-    at once, its staged chunk): each piece whole `wide.UNIT`s, each holding every run's same columns, which
-    the hook splits (`wide.split`) and each run's tile meets at its own (a run's copy at an origin stated
-    a multiple of its width, `axes.run_columns`, which a warpgroup MMA's register load of it takes); on an
-    mma.sync issuer, whose warps may split a share's columns 16 or 32 at a time
-    (`mosaic_sm80.MmaIssuer.specialized`), no more than two runs, each `wide.GROUP`. None where it reads
-    none."""
-    from dew.nn.kernels.templates import mosaic_sm80
-    from dew.nn.kernels.templates.gemm import wide
-
-    ways = max(map(side_axes_of.runs_in, axes_of), default=1)
-    if ways == 1:
-        return None
-    if ways > 2 and isinstance(family, mosaic_sm80.MmaIssuer):
-        return f"an mma.sync tile's warps may split the {wide.run_columns(ways)}-column runs of {ways} sides"
-    if any(piece % wide.UNIT for piece in pieces):
-        return (f"a tile read out in {pieces} columns holds no whole {wide.UNIT}-column units of its sides' "
-                "runs")
-    return None
-
-
 def finished(epilogue: Hook) -> tuple[Callable, tuple[jax.Array, ...]]:
     """A finished product's epilogue as its launch takes it: its function, which it needs, and its side
     operands, each a tile of the output's (`[rows, columns]`, `LAUNCH_AXES['epilogue']`)."""

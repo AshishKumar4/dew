@@ -54,7 +54,7 @@ class Kernels:
     grouped_matmul: Literal['apart', 'rime', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
-    linear_ce: Literal['mosaic', 'xla'] | None = None
+    linear_ce: Literal['rime', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
     memory_blend: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)

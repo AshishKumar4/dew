@@ -742,16 +742,16 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
                 else [] if adapted else ["mixed_anchored"])
     assert calls == expected, (calls, all_calls)
     if adapted:
-        # The adapter's forward product is XLA's, no Rime GEMM taking its packed bias/shift epilogue yet (row
-        # 19967).
+        # A dense read's adapter product is one Rime GEMM taking its packed bias/shift tables in its epilogue
+        # (row 19967); a sparse read's shift forms its rows' products itself.
+        if not sparse:
+            assert {call.name.split("__")[0] for call in raw_calls} & RIME_PRODUCTS, raw_calls
         assert not any(name.startswith("mixed_anchored_adapted") for name in all_calls), all_calls
     # A dense adapted forward launches no kernel of its own.
     assert (binaries or (adapted and not sparse)) and not any(
         spills or frame for _, _, spills, frame in binaries), binaries
     temp = executable.memory_analysis().temp_size_in_bytes
-    # A dense adapted forward's XLA product materializes its tables: 190 MiB until row 19967's epilogue, 75
-    # after.
-    limit = (175 if sparse else 190 if adapted else 2) * 1024 * 1024
+    limit = (175 if sparse else 75 if adapted else 2) * 1024 * 1024
     assert temp < limit, (temp, limit)
     if adapted:
         def training_step(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
@@ -918,8 +918,8 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
     """Width 576 is not divisible by warpgroup row-walk tile widths, so 64-knot packed adapted reads stay
     on one fused whole-axis Rime GEMM epilogue with BF16 Rime kernel-gradient dB instead of
     writing a wide FP32 intermediate and falling back to dense portable bias contractions (row 18031);
-    unconstrained `active_rows=None` takes no sparse shift (row 18029), its forward's product XLA's until a
-    Rime GEMM takes its packed epilogue (row 19967)."""
+    unconstrained `active_rows=None` takes no sparse walk either (row 18029), its epilogue reading the 64
+    knots' tables of 4 sources whole XLA's until Rime's GEMM of matrix parts takes it (row 20045)."""
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
         dense_low = lowered_for(functools.partial(forward, active=None), specs, "sm103")
         dense_calls = {call.name.split("__")[0] for call in kernel_calls(dense_low, unrun=True)}
