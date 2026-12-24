@@ -928,6 +928,20 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
                     f"rime {hooks} a forked call's documents, against each alone", seeds=8, truth_fn=truth)
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks):
+    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call whose
+    documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the row's
+    last memory and every gradient on par from float64 with each document alone on Rime's route
+    (`assert_forked_on_par`, check 1)."""
+    from generation_support import interprets
+
+    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+        assert_forked_on_par('rime', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
+                             f"rime {hooks} a forked call's documents on its route", seeds=8, alone=True)
+
+
 @pytest.mark.check1_shards(seeds=80, per_task=40)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
