@@ -1067,9 +1067,11 @@ def assert_rime_delta_contract(per_key: bool, packed: bool, edge: str, taken: st
 @functools.cache
 def _rime_delta_arms(packed: bool) -> tuple:
     """The Rime delta rule's arms, `(rule, portable, recurrence)`, each its output and final state flattened,
-    jitted once a process for its documents (`packed`: a site constant), so the order programs
+    made once a process for its documents (`packed`: a site constant), so the order programs
     `contract_support` makes once a function serve every edge and order set: Rime's route and the portable
-    one on the queries, keys and values a layer hands a kernel, in bf16, and the token recurrence."""
+    one on the queries, keys and values a layer hands a kernel, in bf16, and the token recurrence. The routes
+    unjitted: a derivative traces each through its Python, its launches' rules selecting within the target
+    it assumes, where a jitted arm's jaxpr would run them after the assumption has closed."""
     starts = (jnp.zeros((1, 130), bool).at[0, list(RIME_DELTA_CUTS[1:])].set(True) if packed else None)
 
     def routed(kernel):
@@ -1081,7 +1083,7 @@ def _rime_delta_arms(packed: bool) -> tuple:
                     *tokens, *rest, starts=starts, max_segments=len(RIME_DELTA_CUTS) if packed else None)
             return out.astype(jnp.float32), final
 
-        return jax.jit(flattened(run))
+        return flattened(run)
 
     def recurrent(*operands):
         return delta_rule_support.recurrence(*operands, cuts=(RIME_DELTA_CUTS,) if packed else None)

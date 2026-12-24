@@ -541,7 +541,8 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
                                 value=sixteen(updates.value), beta=updates.beta)
     query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
     laid = dataclasses.replace(given, query=query, log_decay=g)
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with generation.assumed("sm90" if interprets() else None):
         out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
         every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
     assert out.shape == given.query.shape[:3] + given.value.shape[-1:]
