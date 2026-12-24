@@ -2158,7 +2158,8 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel languages.
+    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
+    # languages.
     rime = not on_tpus and compiler_of(devices) == "rime"
     with under_numerics(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
