@@ -222,13 +222,13 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("explicit", [(), ("fsdp",)], ids=["auto", "explicit"])
-def test_a_step_read_in_microbatches_over_rows_an_fsdp_axis_splits_trains_as_it_trains_whole(explicit):
-    """A run over two devices whose FSDP axis splits each step's 16 rows, Auto or Explicit (its rows' types
+@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit"])
+def test_a_step_read_in_microbatches_over_rows_a_data_axis_splits_trains_as_it_trains_whole(explicit):
+    """A run whose data axis splits each step's 16 rows over its devices, Auto or Explicit (its rows' types
     carrying the split), reads them in two microbatches (`split=2`) and lands at the weights the run reading
     them whole does (row 19888: an Explicit axis refused every split)."""
     def trained(split: int):
-        mesh = MeshSpec(fsdp=2, explicit=explicit)
+        mesh = MeshSpec(explicit=explicit)
         return make_trainer(objective=RowMeanRegression(), split=split, mesh=mesh).fit(
             dataset(train=lambda: Counting(16), batch=16), steps=3, log_every=3)
 
