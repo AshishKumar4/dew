@@ -50,8 +50,8 @@ class Shares(NamedTuple):
         if isinstance(stack, PACKED_BANKS):
             mesh = {"depth": self.depth or None, "width": self.width or None}
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
-            placed = dataclasses.replace(stack, **{name: P(*(mesh.get(axis) for axis in axes))
-                                                   for name, axes in leaves.items()})
+            placed = dataclasses.replace(stack, **{
+                name: P(*(mesh[axis] if axis in mesh else None for axis in axes)) for name, axes in leaves.items()})
         else:
             placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
         return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
@@ -75,7 +75,7 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
         codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
                          for name in list(leaves)[:2])
         experts, width, depth = codes
-        if codes != scales or (depth and getattr(stack, "depth", None) is not None):
+        if codes != scales or (depth and isinstance(stack, formats.NvFp4) and stack.depth is not None):
             return None
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
