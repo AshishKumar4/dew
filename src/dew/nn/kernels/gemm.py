@@ -1540,7 +1540,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
             pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
             rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                              for each, codes, scales in pairs)
-            sizes = (jnp.asarray(group_blocks) * SCALE_DEPTH).astype(jnp.int32)
+            sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
             return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values)
 
         # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
@@ -1637,7 +1637,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             from dew.nn.kernels import launches
 
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
-            sizes = (jnp.asarray(group_blocks) * SCALE_DEPTH).astype(jnp.int32)
+            sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
             mat_val = launches.tied(dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales),
                                     lhs_codes).decoded(decoded)
