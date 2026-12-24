@@ -83,10 +83,16 @@ def _fused_projection_training():
 
 
 def a_fused_projection_trains_its_producer_and_epilogue():
-    # Unpinned, as a run's stages are: each where Rime's GEMM takes it, the rest XLA's.
+    # At the default precision, as a run's products are: Rime's grouped GEMM runs the fused producer and
+    # epilogue and every product of the step (row 19989), and the step holds against the plain program.
     native, reference, draw = _fused_projection_training()
-    assert_as_exact(jax.jit(native), jax.jit(reference), draw,
-                    "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
+    with jax.default_matmul_precision("default"), generation.routes() as taken:
+        assert_as_exact(jax.jit(native), jax.jit(reference), draw,
+                        "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
+    grouped = {route.kernel for route in taken if route.choice == generation.Choice.GROUPED_MATMUL}
+    fused = {route.choice for route in taken if route.kernel == "fused"}
+    stages = {generation.Choice.GEMM_PROLOGUE, generation.Choice.GEMM_EPILOGUE}
+    assert grouped == {"rime"} and fused == stages, taken
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
