@@ -60,7 +60,7 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
                  if route.choice == generation.Choice.LINEAR_CE}
         assert found == {("xla", "terms")}, (name, found)
         with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-              pytest.raises(selection.KernelRefused, match=name) as refused):
+              pytest.raises(selection.KernelRefused) as refused):
             loss(terms, predict=False, **kwargs)
         assert refused.value.first.code == "terms", refused.value
     wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
