@@ -72,7 +72,7 @@ def routed(got, group, admitted, label):
 
 def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_gradient():
     """A grouped call of three groups (40, 0 and 70 rows of 160, the last 50 past them) whose groups read one
-    matrix (`[1, 64, 128]`, `templates.gemm.shares_matrix`): its groups its epilogue's coordinates alone, a
+    matrix (`[1, 64, 128]`, `grouped_rows.shares_matrix`): its groups its epilogue's coordinates alone, a
     column vector a group added to its rows' products (an adapted read's batch rows'), on XLA's route: every
     routed row its product with the one matrix plus its
     group's vector, and a row past the groups unrouted, its epilogue the last group's vector on no product
@@ -129,7 +129,7 @@ def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_e
     """A lossless bf16 window (`Bf16Window`, `[1, 256, 128]`: one step of its stages, 256 deep) its two
     groups share (40 and 70 rows of 128, the last 18 past them): its product (`gemm.window_product`) on its
     own launch (an H100's, interpreted) and named XLA's alike take its groups as one of the routed rows
-    (`templates.gemm.product_sizes`), where
+    (`grouped_rows.product_sizes`), where
     XLA's ragged dot was handed two groups of one decoded matrix and refused them (row 17892), a row past
     the groups none of it; and `gemm.gemm` of it through an epilogue of a column vector a group reads each
     logical group's vector, a row past the groups the last's; exact."""
@@ -168,7 +168,7 @@ def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_e
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused(kernel):
     """A grouped call of three groups over a bank of two matrices or of four, or a stack's layer of two, is
-    refused on every route before any route is taken for it (`templates.gemm.layer_matrices`: a matrix a
+    refused on every route before any route is taken for it (`grouped_rows.layer_matrices`: a matrix a
     group, or one they share); one matrix is the groups' shared one (row 17847)."""
     sizes = np.asarray([2, 3, 3], np.int32)
     rows = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16)

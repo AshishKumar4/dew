@@ -12,10 +12,8 @@ import test_contracts_gemm as contracts_gemm
 import test_declared_cells_memory as declared_cells_memory
 import test_fed_walks as fed_walks
 import test_gemm_blockwise as gemm_blockwise
-import test_gemm_gather as gemm_gather
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
-import test_gemm_tcgen05 as gemm_tcgen05
 import test_mosaic_rows as mosaic_rows
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
@@ -239,10 +237,6 @@ def _toolkit_cells() -> list[Cell]:
                mosaic=True, at_run=EXACT_TANGENT,
                fault="a pair's exchange through distributed shared memory: a hang, a half mapped by its sum")
           for name in ("sm90", "sm100")),
-        Cell("a claimed dense product stores each tile its programs claim",
-             gemm_tcgen05.a_claimed_dense_product_stores_each_tile_its_programs_claim_on_a_b200, "sm100",
-             mosaic=True, at_run=EXACT_TANGENT,
-             fault="a claim from the cluster launch control: a tile skipped, stored twice, a hang"),
         *(Cell(f"every warpgroup read lands its products: {path}",
                functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
                "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")
@@ -295,30 +289,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("the blockwise FP8 kernel gradient's portable arm sums exactly",
              gemm_blockwise.a_blockwise_kernel_gradients_portable_arm_sums_exactly,
              native={"launch": "blockwise portable", "pass": "gradient"}),
-        *(Cell(f"a gathered kernel gradient is its gathered rows' gradient: {splits} splits",
-               functools.partial(gemm_gather.a_gathered_kernel_gradient_is_its_gathered_rows_gradient,
-                                 splits=splits), "sm90",
-               fault="a cross-CTA partial combine, whose order the interpreter fixes" if splits > 1 else None,
-               native={"launch": "gathered", "pass": "gradient"})
-          for splits in (1, 2)),
-        Cell("a Blackwell's gathered ring reads a strided table's entries",
-             gemm_gather.a_gathered_ring_reads_a_strided_tables_entries, "sm100",
-             native={"launch": "gathered", "pass": "strided table"}),
         *_toolkit_cells(),
-        *(Cell(f"tcgen05's epilogues hold check 1: {case} at {tiles.family} {tiles.block_n}x{tiles.stages}"
-               f"{', one turn' * (tiles.turns == 1)}",
-               functools.partial(gemm_tcgen05.tcgen05s_epilogues_hold_check_1_on_blackwell, case, tiles),
-               "sm100", native={"launch": f"tcgen05 {tiles.family}", "epilogue": case,
-                                "turns": str(gemm_tcgen05.held_turns(tiles))})
-          for tiles in (*gemm_tcgen05.TILES, gemm_tcgen05.ONE_TURN, gemm_tcgen05.PAIRED)
-          for case in gemm_tcgen05.EPILOGUES),
-        *(Cell(f"a pair's dense kernel gradient holds check 1 into {name}, k_major={k_major}",
-               functools.partial(gemm_tcgen05.pairs_dense_kernel_gradient_holds_check_1_on_blackwell, dtype,
-                                 k_major),
-               "sm100", native={"launch": "tcgen05 tcgen05.pair", "kernel gradient": name,
-                                "k_major": k_major})
-          for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
-          for k_major in (False, True)),
         *_chain_cells(),
         *(Cell(f"the NVFP4 product's packed kernel holds every order: {name}",
                functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, "packed"),

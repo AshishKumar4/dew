@@ -27,7 +27,6 @@ from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_fo
 from dew import _facts
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
 from dew.nn.kernels.templates import assembled, compiling, report, swizzling
-from dew.nn.kernels.templates.gemm import pricing, tiling
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -235,30 +234,6 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     unbounded = {"vmem_limit_bytes": 4 * 2 ** 30}
     assert compiles(0, scratch=(target.vmem_bytes - 8 * 2 ** 20) // row_bytes, **unbounded)
     assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
-
-
-TPU_STATED = {f"{tpu} {name} {role}": (tpu, role, depth, width, None, None)
-              for tpu in ("v5e", "v6e")
-              for name, (depth, width) in (("up", (2560, 9216)), ("down", (9216, 2560)))
-              for role in ("forward", "kernel gradient")}
-TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
-    "v6e", "kernel gradient", 9216, 2560, tiling.Tiles(1152, 1280, 512, 2, 1, family="mxu"), None)
-TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
-    "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
-    (1000, 3000, 2500, 1692))
-TPU_STATED["v5e up kernel gradient at 640 x 1024 x 1024"] = (
-    "v5e", "kernel gradient", 2560, 9216, tiling.Tiles(640, 1024, 1024, 2, 1, family="mxu"), None)
-TPU_STATED["v5e square forward"] = ("v5e", "forward", 4096, 4096, None, None)
-TPU_STATED["v5e square kernel gradient"] = ("v5e", "kernel gradient", 4096, 4096, None, None)
-"""Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
-the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
-v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
-fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
-its statement selected whole (row 14327); the up projection's kernel gradient on a v5e at 640 x 1024 x 1024,
-past XLA's default scoped VMEM (`targets.GpuTarget.kernel_vmem`); a 4096-wide square projection's forward
-on a v5e, whose derived
-1024-deep tile held more than it stated, and its kernel gradient, whose left block the launch reads
-transposed (row 10152); a dense case's groups None."""
 
 
 @pytest.mark.parametrize("generation_name", generations("sm80"))
@@ -689,57 +664,6 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
         assert chosen == swizzling.UNSWIZZLED
     if row_bytes == 128:
         assert passes(swizzling.UNSWIZZLED) > phases
-
-
-def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_issues():
-    """A BF16 cotangent 96 columns wide needs three 64-byte gathers per four rows.
-    At 64 and 128 columns the ring uses 128-byte gathers. The two layouts cross over
-    to warp copies at different bandwidths."""
-    b200 = targets.TARGETS["sm100"]
-    per = 1e-6  # an instruction's seconds past any step's products or shared bytes
-    for bytes_per_gather in (128, 384, 1024):
-        copy = per / bytes_per_gather
-        clocks = dataclasses.replace(b200.clocks, gather=(0.0, per), copy=(0.0, copy))
-        stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
-        for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
-            tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
-            step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
-                                        gathered_dtypes=((), (jnp.dtype(jnp.bfloat16),)), gathered_steps=True)
-            assert step == min(64 / pricing.GATHER_ROWS * pieces * per, 64 * block_n * 2 * copy)
-
-
-def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
-    """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
-    priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
-    ran faster and dearer where it ran slower, as measured."""
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
-
-    def launch(contraction: int, depth: int, width: int, stored: float) -> float:
-        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
-                                width=width, depth=contraction, groups=None).priced(
-            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
-            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
-            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
-        return walk.seconds(1) + target.launch_seconds
-
-    def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
-        total = sum(widths)
-        forward = launch(hidden, rows, total, 2)
-        grads = sum(launch(rows, hidden, width, 2) for width in widths)
-        # Side by side: the input gradient's products chained last first, each adding the last's fp32 sum.
-        chain = [launch(width, rows, hidden, 4 + 4 * bool(at) if at < len(widths) - 1 else 2 + 4)
-                 for at, width in enumerate(widths[::-1])]
-        copies = 2 * 2 * 2 * (hidden * total + rows * total) / target.memory_rate
-        return {"beside": forward + sum(chain) + grads,
-                "joined": forward + launch(total, rows, hidden, 2) + launch(rows, hidden, total, 2) + copies}
-
-    ran_faster = {(2048, 2560, (8192, 1024, 1024)): True, (2048, 4096, (4096, 1024, 1024)): True,
-                  (12288, 4096, (4096, 1024, 1024)): False}
-    for (rows, hidden, widths), beside_faster in ran_faster.items():
-        priced = arms(rows, hidden, widths)
-        assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

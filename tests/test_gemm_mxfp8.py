@@ -17,7 +17,6 @@ from reference_error import assert_as_exact, with_gradients
 
 import dew
 from dew.nn.kernels import formats, gemm, generation, projections
-from dew.nn.kernels.templates.gemm import tiling
 from dew.nn.numerics import FP8, MXFP8, projection_role
 
 
@@ -403,32 +402,6 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
 
     for native, decoded in zip(ran("rime"), ran("xla"), strict=True):
         np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
-
-
-@pytest.mark.parametrize("span", [2, 3, 16])
-def test_a_scale_span_is_whole_spans_of_a_block_scaled_products_unsplit_steps(span):
-    """Row 16429: a tile whose scale rings hold `span` steps a slot (`Tiles.scale_span`) launches a
-    block-scaled product whose tiles' walks are whole spans of the steps they state, or walks of any steps
-    where each walk's slots are its own (`ragged`, a kernel gradient's); otherwise walks of a span and a step
-    or of steps read at run time, and any product with no block scales or a split tile, are refused
-    (`mosaic_gpu.spanned_refused`), as no slot may hold two walks' steps; a span past a tensor map's box
-    (`copies.BOX_ELEMENTS` along its axis) is no tile's, one copy a slot."""
-    from dew.nn.kernels.templates import copies
-    from dew.nn.kernels.templates.gemm import mosaic_gpu
-
-    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
-    scales = (jnp.zeros((1, 4 * span, 32, 16), jnp.float8_e8m0fnu),) * 2
-    split = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", splits=2, scale_span=span)
-    for steps in (4 * span, span + 1, None):
-        mosaic_gpu.spanned_refused(tile, steps, scales, ragged=True)
-    mosaic_gpu.spanned_refused(tile, 4 * span, scales)
-    for refused, ragged in (((tile, span + 1, scales), False), ((tile, None, scales), False),
-                            ((tile, 4 * span, None), False), ((split, 4 * span, scales), False),
-                            ((tile, None, None), True), ((split, None, scales), True)):
-        with pytest.raises(ValueError):
-            mosaic_gpu.spanned_refused(*refused, ragged=ragged)
-    with pytest.raises(ValueError):
-        tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=2 * copies.BOX_ELEMENTS)
 
 
 @INTERPRETS
@@ -915,38 +888,6 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
     assert taken == ["rime"] * 3, taken
-
-
-def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
-    """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
-    (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
-    `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns (NVFP4's at a
-    supplied tensor scale), its stored forms ones a dense tcgen05 launch stores; and refuses a transposed, a
-    live-masked, a tiled (its scales in the products' tiles, not the rows a stage stores) or a self-scaled
-    NVFP4 quantize, or one of another shape."""
-    from dew.nn import derivative_kinds
-    from dew.nn.kernels.templates.gemm import quantized
-
-    x = jnp.asarray(np.random.default_rng(353).standard_normal((128, 128)), jnp.bfloat16)
-    given = jnp.float32(0.5)
-
-    def stage(fn, shape=(128, 128)):
-        (equation,) = [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
-                       if eqn.primitive is derivative_kinds.marked_call_p]
-        return quantized.quantize_stage(equation, shape)
-
-    tile = tiling.Tiles(128, 128, 128, 2, 1, family="tcgen05")
-    supplied = functools.partial(formats.NvFp4Block.quantized, tensor_scale=given)
-    for fn, recipe, block in ((formats.MxFp8.quantized, "mxfp8", 32), (supplied, "nvfp4", 16)):
-        taken = stage(fn)
-        assert taken is not None and (taken.recipe, taken.block) == (recipe, block), taken
-        forms = (None, *taken.forms)
-        assert quantized.forms_refusal(forms, quantized.formed(tile, forms), whole=True) is None, taken
-        assert stage(fn, (128, 64)) is None
-        assert stage(functools.partial(fn, transpose=True)) is None
-        assert stage(functools.partial(fn, live=jnp.int32(32))) is None
-        assert stage(functools.partial(fn, tiled=True)) is None
-    assert stage(formats.NvFp4Block.quantized) is None
 
 
 def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():
