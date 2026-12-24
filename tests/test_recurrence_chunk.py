@@ -899,10 +899,11 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
     each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
     `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
-    memory and every operand's gradient, the given memories' included, as near each document a sequence of its
-    own the recurrence a token at a time as the portable math's forked walk over Rime's chunks of 64 (check
-    1): the states' walk taking up a slot, and the gradient's walk adding a document's entering gradient to
-    its slot's and a held slot's to its leaver's final."""
+    memory and every operand's gradient, the given memories' included, a 16-bit call's (`narrowed_draw`), on
+    par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
+    the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
+    gradient's walk adding a document's entering gradient to its slot's and a held slot's to its leaver's
+    final, the same launches' arithmetic."""
     from dew.nn.kernels import rime_delta
 
     def ours(operands):
@@ -912,15 +913,19 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
             None, forked.loads, forked.stores, segments=len(DOCUMENTS[0]), scale=hooks.scale, held=HELD)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    def alone(hooks, piece):
+        return rime_delta.local_rule(piece.query, piece.key, piece.value, piece.log_decay, piece.beta,
+                                     piece.state, segments=None, scale=hooks.scale)
+
     def theirs(operands):
-        out, final = chunk_on('xla', hooks, entering_documents(operands), chunk_size=64)
+        out, final = document_by_document(hooks, operands, jax.jit(alone, static_argnums=0))
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
     # The gate widens the truth's inputs (`reference_error._truth_and_terms`), its outputs theirs.
     truth = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands)))
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
-                    functools.partial(entered_draw, hooks), f"rime {hooks} a forked call's documents", seeds=8,
-                    truth_fn=truth)
+                    ShapedAlike(functools.partial(narrowed_draw, hooks)),
+                    f"rime {hooks} a forked call's documents, against each alone", seeds=8, truth_fn=truth)
 
 
 @pytest.mark.check1_shards(seeds=80, per_task=40)
