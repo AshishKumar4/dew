@@ -48,7 +48,8 @@ def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
     for name, tests in parted.items():
         if only is not None and name not in only:
             continue
-        if not (own := ci.run_keys.own_tests(name, tests)):
+        # A file rewritten since its record is weighed by its rows alone, and cut as one of no record.
+        if not (own := ci.run_keys.own_tests(name, tests)) or ci.session.rewritten(name, tests):
             continue
         nodes = list(own)
         unit_groups = ci.session.units(nodes)
