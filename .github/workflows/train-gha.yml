@@ -525,6 +525,7 @@ jobs:
           sparse-checkout: |
             .github/actions/bundle
             tools/armada/shard_task.py
+            tools/armada/compiled.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Stage workflow shard runner
@@ -534,7 +535,7 @@ jobs:
           wtools="$RUNNER_TEMP/workflow-tools"
           rm -rf "$wtools"
           mkdir -p "$wtools"
-          cp .gha-workflow-tools/tools/armada/shard_task.py "$wtools/"
+          cp .gha-workflow-tools/tools/armada/{shard_task,compiled}.py "$wtools/"
       - uses: astral-sh/setup-uv@v6
         with: *uv
       - id: pythons
@@ -568,12 +569,29 @@ jobs:
           HIT_314: ${{ steps.restore-venv-314.outputs.cache-hit }}
         shell: bash
         run: *install-locked-env
+      # The programs the last trains' shards compiled on this CPU class (tools/armada/compiled.py), read alone here:
+      # gha-compiled.yml keeps what this shard adds once its commit is main.
       - id: runner-class
         name: Name the runner's CPU class
         shell: bash
         run: |
           class=$(cd tools/armada && python3 -c 'import host; print(host.cpu_class())') || class=gha-ubuntu-latest
           echo "class=$class" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew-programs
+          key: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}
+          restore-keys: |
+            compiled-${{ steps.runner-class.outputs.class }}-
+      # A shard with none laid compiles its own, only slower: what a failure half wrote is removed, and it is said.
+      - name: Lay the kept programs where the shard's tests read them
+        shell: bash
+        run: |
+          if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/laid.json"; then
+            rm -rf ~/.cache/dew/xla
+            echo '[]' > "$RUNNER_TEMP/laid.json"
+            echo "::warning::the programs kept for this CPU class could not be laid: the shard compiles its own"
+          fi
       # As many bundles as end by the train's time, one a step: past the last a step takes none.
       - &bundle
         uses: ./.gha-workflow-tools/.github/actions/bundle
@@ -590,3 +608,16 @@ jobs:
       - *bundle
       - *bundle
       - *bundle
+      # The programs of the bundles that ended green, an archive each, which gha-compiled.yml fetches as the commit
+      # lands. In the minutes this takes at most, and after every verdict: what cannot leave costs the next train its
+      # compiling again.
+      - if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-${{ steps.runner-class.outputs.class }}-${{ inputs.sha }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/programs/*.tar
+          if-no-files-found: ignore
+          compression-level: 1
+          retention-days: 1

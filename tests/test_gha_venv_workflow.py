@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+import zstandard
 from tool_support import load
 
 ROOT = Path(__file__).parents[1]
@@ -277,7 +278,7 @@ def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, s
             code = 0
         else:
             code = subprocess.run(["bash", "-euc", step["run"]], cwd=temp, check=False, env={
-                **env, "GITHUB_OUTPUT": str(output),
+                **env, "GITHUB_OUTPUT": str(output), "SENT": " ".join(sent),
                 **{name: said(text) for name, text in step.get("env", {}).items()}}).returncode
         failed |= bool(code) and not step.get("continue-on-error")
         done[step.get("id", "")] = {"outcome": "failure" if code else "success", **{
@@ -287,11 +288,11 @@ def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, s
 
 
 @pytest.mark.parametrize("tests", ["green", "red"])
-def test_a_bundles_verdicts_leave_the_runner_that_claimed_it_first_red_or_green(
+def test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_became_of_either(
         tmp_path: Path, tests: str) -> None:
     """The steps of .github/actions/bundle, taken as GitHub takes them, leave the verdicts of the bundle a
-    runner claimed first, its tests red or green; a runner that was given none, or whose claim came second,
-    leaves none."""
+    runner claimed first, its tests red or green, before it packs their programs, which may fail or be
+    cut short; a runner that was given none, or whose claim came second, leaves none."""
     steps = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
     laid(tmp_path, {
         "workflow-tools/shard_task.py": (
@@ -301,7 +302,13 @@ def test_a_bundles_verdicts_leave_the_runner_that_claimed_it_first_red_or_green(
             "    case 'claim':\n        print('first=' + os.environ['FIRST'])\n"
             "    case 'run':\n        (out := temp / f'bundle-{sys.argv[2]}').mkdir()\n"
             "        (out / 'task.json').write_text('verdict')\n"
-            "        sys.exit(os.environ['TESTS'] == 'red')\n")})
+            "        sys.exit(os.environ['TESTS'] == 'red')\n"),
+        "workflow-tools/compiled.py": (
+            "import os, pathlib, sys\nif sys.argv[1] == 'pack':\n"
+            "    pathlib.Path(os.environ['RUNNER_TEMP'], 'packed-after').write_text(os.environ['SENT'])\n"
+            "    sys.exit('cut short')\n"),
+        ".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'})
+    (tmp_path / ".venv/bin/python").chmod(0o755)
     env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "HOME": str(tmp_path), "TESTS": tests}
 
     def sent(bundle: str, first: str) -> dict[str, list[str]]:
@@ -311,6 +318,165 @@ def test_a_bundles_verdicts_leave_the_runner_that_claimed_it_first_red_or_green(
 
     assert sent("", "true") == sent("4", "false") == {}
     assert sent("4", "true") == {"test-shard-n-4": ["verdict"]}
+    assert "test-shard-n-4" in (tmp_path / "packed-after").read_text()
+
+
+def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
+    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
+    each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
+    each bundle's own archive: not a red one's between them, though the packing before it was cut short (row
+    19754), a host's own readings nor a program a killed test left cut short; past their size they lose
+    first what no shard has read or written for longest: a program an older train compiled and this one read
+    outlives a later one nobody read."""
+    compiled = load("compiled", "tools/armada")
+    kept, day = tmp_path / ".cache/dew-programs", 86_400 * 10**9
+    program = bytes(range(256))
+    as_jax_writes = zstandard.compress(program)
+    leaving = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
+    running = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]["shards-run"]
+    keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
+    holding, packing = (step["run"] for step in leaving if step.get("id") in ("hold", "pack"))
+    [uploading] = [step for step in running["steps"]
+                   if step.get("with", {}).get("name", "").startswith("compiled-")]
+    [joining] = [step["run"] for step in keeping["steps"] if " join " in step.get("run", "")]
+
+    def ran(script: str, home: Path, **given: str) -> None:
+        subprocess.run(["bash", "-euc", script], check=True, cwd=ROOT if script is joining else home, env={
+            **os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "HOME": str(home),
+            "RUNNER_TEMP": str(home), **given})
+
+    def written(root: Path, **files: bytes) -> None:
+        for name, content in files.items():
+            path = root / "python3.12" / name.replace("__", "/").replace("_", "-")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def held() -> set[str]:
+        minor = kept / "python3.12"
+        return {path.relative_to(minor).as_posix() for path in minor.rglob("*") if path.is_file()}
+
+    written(kept, read_cache=program, unread_cache=program)
+    for age, name in enumerate(("read", "unread"), 1):
+        os.utime(kept / f"python3.12/{name}-cache", ns=(age * day, age * day))
+    for number, added in enumerate((({"first_cache": as_jax_writes}, {"dew_links__host": b"host"}),
+                                    ({"second_cache": as_jax_writes}, {"dew_derived__form": b"form",
+                                                                       "killed_cache": as_jax_writes[:-8]}))):
+        work = tmp_path / f"work-{number}"
+        shard = work / ".cache/dew/xla"
+        laid(work, {".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
+                    "workflow-tools/compiled.py": (ROOT / "tools/armada/compiled.py").read_text()})
+        (work / ".venv/bin/python").chmod(0o755)
+        compiled.lay(kept, shard, work / "laid.json")
+        read = shard / "python3.12/read-cache"
+        assert zstandard.decompress(read.read_bytes()) == program
+        os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
+        cut, red = ({f"{name}_cache": as_jax_writes} for name in ("cut", "red"))
+        for bundle, (code, programs) in enumerate(((0, added[0]), (None, cut), (1, red), (0, added[1]))):
+            ran(holding, work, BUNDLE=str(bundle))
+            written(shard, **programs)
+            archive = work / f"programs/{bundle}.tar"
+            if code is None:  # Green, and killed as it packs.
+                laid(work, {f"{archive.relative_to(work).with_suffix('.partial')}": "cut short"})
+            else:
+                verdicts = json.dumps({"3": {"exit": 0}, "4": {"exit": code}})
+                laid(work, {f"bundle-{bundle}/task.json": verdicts})
+                ran(packing, work, BUNDLE=str(bundle))
+            assert archive.is_file() == (code == 0)
+        (left := tmp_path / f"left/{number}").mkdir(parents=True)
+        for archive in glob.glob(uploading["with"]["path"].replace("${{ runner.temp }}", str(work))):
+            shutil.copy(archive, left)
+    whole = 4 * len(program) + len(b"form")
+    ran(joining, tmp_path, KEPT_BYTES=str(whole))
+    assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
+    assert (kept / "python3.12/first-cache").read_bytes() == program
+    assert compiled.join(kept, [], whole - 1) == whole - len(program)
+    assert held() == {"read-cache", "first-cache", "second-cache", "dew-derived/form"}
+
+
+GH = """#!{python}
+import json, pathlib, sys, zipfile
+world, words = json.loads(pathlib.Path({world!r}).read_text()), sys.argv[1:]
+if "DELETE" in words:
+    with open({deleted!r}, "a") as log:
+        print(words[-1].rpartition("/")[2], file=log)
+else:
+    path, _, query = words[1].removeprefix("repos/o/dew/").partition("?")
+    answer = world[path]
+    if key := dict(each.split("=") for each in query.split("&") if each).get("key"):
+        answer = {{"actions_caches": [each for each in answer if each["key"].startswith(key)]}}
+    if path.endswith("/zip"):
+        with zipfile.ZipFile(sys.stdout.buffer, "w") as archive:
+            archive.writestr("compiled.tar", answer)
+    else:
+        print(json.dumps([answer] if "--slurp" in words else answer))
+"""
+
+
+def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_landings(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A landed commit's programs are all those its shards left under its whole name, in every run of it,
+    stopped or not, as a train takes a stopped run's finished shards (row 19712): never one's that only
+    bears its title, another branch's workflow, another account's, another commit's of the same first nine
+    digits (row 19604); and never one that has expired. Once kept they replace their class's caches of
+    earlier landings and never a later landing's, after which an older one's job adds nothing (row
+    19605)."""
+    compiled, world, deleted = load("compiled", "tools/armada"), tmp_path / "world.json", tmp_path / "deleted"
+    landed, first, second, later = "abcdef012" + "3" * 31, "1" * 40, "2" * 40, "4" * 40
+    title = f"train-gha shards {landed[:9]}-shards-"
+    ours = {"head_branch": "main", "conclusion": "cancelled", "actor": {"login": "o"}}
+    runs = [{**ours, "head_branch": "ci/x"}, {**ours, "actor": {"login": "p"}}, ours, ours, ours]
+    left, expired = {0: landed, 1: landed, 2: landed, 3: landed[:9] + "9" * 31, 4: landed}, {22}
+    shards = ("compiled-A-1-{}-0", "compiled-A-1-{}-7", "compiled-B-{}-3")
+    kept = {1: f"compiled-A-1-{second}", 2: f"compiled-A-1-{first}", 3: f"compiled-A-17-{first}",
+            4: f"compiled-B-{later}", 5: f"compiled-B-{first}"}
+
+    def told(caches: dict[int, str]) -> None:
+        world.write_text(json.dumps({
+            "actions/workflows/train-gha.yml/runs": {"workflow_runs": [
+                {**ours, "id": 9, "display_title": "x"},
+                *({**run, "id": number, "display_title": f"{title}{number}"}
+                  for number, run in enumerate(runs))]},
+            **{f"actions/runs/{run}/artifacts": {"artifacts": [{"name": "test-shard-x-0"}, *(
+                {"name": name.format(left[run]), "id": 10 * run + at, "expired": 10 * run + at in expired}
+                for at, name in enumerate(shards) if run in left and run + at != 2)]} for run in range(5)},
+            **{f"actions/artifacts/{archive}/zip": str(archive) for archive in (21, 40)},
+            "actions/caches": [{"id": number, "key": key} for number, key in caches.items()],
+            **{f"compare/{each}...{landed}": {"status": stands} for each, stands in (
+                (first, "ahead"), (second, "ahead"), (landed, "identical"), (later, "behind"))}}))
+
+    def said(*words: str) -> list[str]:
+        compiled.main(words)
+        return capsys.readouterr().out.split("\n")[:-1]
+
+    (tmp_path / "gh").write_text(GH.format(python=sys.executable, world=str(world), deleted=str(deleted)))
+    (tmp_path / "gh").chmod(0o755)
+    for name, value in (("PATH", f"{tmp_path}:{os.environ['PATH']}"), ("GITHUB_REPOSITORY", "o/dew"),
+                        ("GITHUB_REPOSITORY_OWNER", "o"), ("GITHUB_SHA", landed), ("GITHUB_REF", "main")):
+        monkeypatch.setenv(name, value)
+    told(kept)
+    assert said("find") == [
+        'left=[{"class": "A-1", "archives": "21 40 41"}, {"class": "B", "archives": "42"}]']
+    # One GitHub lists and does not give is no archive to go without; once it lists it no more, it is.
+    with pytest.raises(subprocess.CalledProcessError):
+        said("fetch", str(tmp_path / "left"), "21", "41")
+    expired.add(41)
+    told(kept)
+    assert said("fetch", str(tmp_path / "left"), "21", "40", "41") == [
+        "::warning::archive 41 went before it was fetched: its programs are compiled again"]
+    assert {path.parent.name: path.read_text() for path in tmp_path.glob("left/*/compiled.tar")} == {
+        "21": "21", "40": "40"}
+    expired.clear()
+    assert [said("superseded", each) for each in ("A-1", "B", "C")] == [
+        ["superseded=false"], ["superseded=true"], ["superseded=false"]]
+    said("replace", "A-1")
+    assert not deleted.exists()
+    told({**kept, 6: f"compiled-A-1-{landed}", 7: f"compiled-B-{landed}"})
+    said("replace", "A-1")
+    said("replace", "B")
+    assert deleted.read_text().split() == ["1", "2", "5"]
+    del left[2], left[4]
+    told(kept)
+    assert said("find") == ["left=[]"]
 
 
 def test_a_lint_shards_gates_run_beside_each_other_and_each_answers(tmp_path: Path) -> None:

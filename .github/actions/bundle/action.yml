@@ -43,6 +43,14 @@ runs:
         CLAIM: ${{ steps.take.outputs.artifact-id }}
         GH_TOKEN: ${{ github.token }}
         NONCE: ${{ inputs.nonce }}
+    # What the runner's cache holds before the bundle's tests: what they add to it is the bundle's.
+    - id: hold
+      if: steps.claim.outputs.first == 'true'
+      continue-on-error: true
+      shell: bash
+      run: python3 "$RUNNER_TEMP/workflow-tools/compiled.py" hold ~/.cache/dew/xla "$RUNNER_TEMP/held-$BUNDLE.json"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
     - if: steps.claim.outputs.first == 'true'
       shell: bash
       run: python3 "$RUNNER_TEMP/workflow-tools/shard_task.py" run "$BUNDLE" "$CLASS"
@@ -56,3 +64,16 @@ runs:
         path: ${{ runner.temp }}/bundle-${{ steps.pick.outputs.bundle }}/*
         retention-days: 3
         if-no-files-found: ignore
+    # Its programs only once its verdicts are out, and beside them on the runner: they leave with every other bundle's
+    # as the runner ends (train-gha.yml). One archive a green bundle, written once.
+    - if: always() && steps.hold.outcome == 'success'
+      continue-on-error: true
+      id: pack
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/programs"
+        timeout 60 .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" pack ~/.cache/dew/xla \
+          "$RUNNER_TEMP/laid.json" "$RUNNER_TEMP/held-$BUNDLE.json" "$RUNNER_TEMP/programs/$BUNDLE.tar" \
+          "$RUNNER_TEMP/bundle-$BUNDLE"
+      env:
+        BUNDLE: ${{ steps.pick.outputs.bundle }}
