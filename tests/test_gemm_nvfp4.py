@@ -746,6 +746,37 @@ def test_a_looped_cores_decoded_banks_live_for_one_product_each():
     assert four - one < decoded, (one, four, decoded)
 
 
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("fmt", ["nvfp4", "ternary"])
+def test_a_packed_bank_decodes_in_one_pass_on_an_h100(fmt):
+    """A bank of 128 experts' matrices decoded whole for its product (`stage_values`), compiled for a
+    compile-only H100: one launch alone makes an array of the bank's every value, its codes made where the
+    depths' order lays them. Decoded word by word and then turned, a bank's codes were written whole in
+    float32 between launches."""
+    from dew.telemetry import hlo
+
+    experts, width, depth = 128, 2304, 1280
+
+    def made():
+        if fmt == "ternary":
+            return formats.TernaryWeights(jnp.zeros((experts, width, depth // 16), jnp.uint32),
+                                          jnp.zeros((experts,), jnp.float32))
+        # Its own depth short of its words', as `NvFp4.of` holds a depth of no whole stages.
+        return formats.NvFp4(jnp.zeros((experts, width, depth // 8), jnp.uint32),
+                             jnp.zeros((experts, width, depth // 16), jnp.float8_e4m3fn),
+                             jnp.zeros((experts,), jnp.float32), depth=1152)
+
+    def values(shape) -> int:
+        return max([int(np.prod(shape.dimensions)), *map(values, shape.tuple_shapes)])
+
+    bank = jax.eval_shape(made)
+    compiled = lowered_for(lambda bank: bank.stage_values(), (bank,), "sm90").compile()
+    launched = [each.name for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+                if each.entry and each.opcode not in ("parameter", "bitcast", "tuple", "get-tuple-element")
+                and values(each.proto.shape) >= int(np.prod(bank.shape))]
+    assert len(launched) == 1, launched
+
 @pytest.mark.parametrize("group_sizes", [None, (8, 8)], ids=["matrix", "expert bank"])
 def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_sizes):
     """An NVFP4 product at the H100's 16-row decode cell (`grouped_cells.NVFP4_CELLS`), a matrix's or an

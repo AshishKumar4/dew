@@ -395,13 +395,16 @@ def columns_of(leaf: jax.Array | np.ndarray, spans: Sequence[tuple[int, int]],
 
 
 def _e2m1_values(codes: jax.Array) -> jax.Array:
-    """E2M1 codes' values (`bits.nvfp4_coded`'s uint32 codes), float32, read from the codes' table
-    (`fake_quant.E2M1`): a selection, no arithmetic, each value placed where its code is (an Explicit
-    split's codes' placement, which JAX does not infer of a table read at them)."""
-    from dew.nn import fake_quant
-    from dew.nn.sharding import explicit_spec
-
-    return jnp.asarray(fake_quant.E2M1).at[codes].get(out_sharding=explicit_spec(codes))
+    """E2M1 codes' values (`bits.nvfp4_coded`'s codes, a nibble each), float32, formed from each code's
+    fields in integers: a normal code's exponent rebiased over its mantissa's one bit, a subnormal one 0.5 or
+    zero, its sign kept, a zero's too. Arithmetic on the codes alone, so XLA fuses it into what reads them
+    and each value lies where its code does; a read of the codes' table was a gather of its own."""
+    codes = jnp.asarray(codes, jnp.uint32)
+    exponent, mantissa = (codes >> 1) & jnp.uint32(3), codes & jnp.uint32(1)
+    # 1.0's exponent field is 127 at a code's exponent of one; 0.5's bits over the mantissa's one bit.
+    magnitude = jnp.where(exponent > 0, ((exponent + jnp.uint32(126)) << 23) | (mantissa << 22),
+                          mantissa * jnp.uint32(0x3F000000))
+    return jax.lax.bitcast_convert_type(((codes & jnp.uint32(8)) << 28) | magnitude, jnp.float32)
 
 
 def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32) -> jax.Array:
@@ -417,7 +420,7 @@ def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32
 def _unstaging(depth: int, group: int, code_width: int, depth_fn, label: str) -> tuple[int, ...]:
     """The order of a `depth`-deep staged matrix's axes `(group, word, code)` (its word rows' codes, as
     `_staged_rows` reads them) along the depths' own order: by the stride of the depth `depth_fn` declares
-    on each, the largest first, so codes reshaped `[groups, words, codes, ...]` and transposed so lie in the
+    on each, the largest first, so a group's codes laid by its words and their codes in that order lie in the
     depths' order, each group where it lay. Refused unless that transposition puts every staged code of
     every group at the very depth `_staged_rows` gives it, each depth once (a declaration no transposition
     of those axes states, which no reshape undoes; row 14097)."""
@@ -433,41 +436,44 @@ def _unstaging(depth: int, group: int, code_width: int, depth_fn, label: str) ->
 
 
 def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn, label: str) -> jax.Array:
-    """`codes_of(words)` (`[depth, width]`, the codes of staged `words`, `[depth * code_width / 32, width]`,
-    each word's in turn) in the depths' own order: each `group`-deep group's staged order undone where the
-    group lies, a transposition of its words and codes read from the depth `depth_fn` declares
-    (`_unstaging`), the one statement of the order its packing, native decode and form digest read
-    (`_staged_rows`). A depth an Explicit axis splits by whole groups keeps its placement; mesh axes that cut
-    a group (a 256-deep matrix split four ways) are gathered off the words while their groups are undone,
-    and the codes split by them again after, where a gather across the depth had no placement and a
-    reshape put them on fewer groups than devices (row 14097)."""
+    """The codes of K-major staged `words` (`[width, depth * code_width / 32]`) in the depths' own order,
+    `[width, depth]`: `codes_of(words, axis=)` makes each word's codes along a new axis, laid within its group
+    where the depth `depth_fn` declares has it (`_unstaging`, the one statement of the order its packing and
+    form digest read, `_staged_rows`). So the staged order is undone as each code is made, by broadcasts and
+    reshapes alone, and XLA decodes a matrix in one pass; made word by word and then transposed, a bank's
+    codes were written whole in float32 between passes. A depth an Explicit axis splits by whole groups
+    keeps its placement; mesh axes that cut a group (a 256-deep matrix split four ways) are gathered off the
+    words while their groups are undone, and the codes split by them again after, where a gather across the
+    depth had no placement and a reshape put them on fewer groups than devices (row 14097)."""
     from dew.mesh import mesh_axes
     from dew.nn.sharding import explicit_spec, spec_partitions
 
-    depth, width = words.shape[0] * 32 // code_width, words.shape[1]
-    # Its depth whole groups and its declaration a transposition of them, checked at this depth.
-    order = (*_unstaging(depth, group, code_width, depth_fn, label), 3)
+    width, depth = words.shape[0], words.shape[1] * 32 // code_width
+    # Its depth whole groups and its declaration a transposition of them, checked at this depth: a word's
+    # codes (axis 2 of a group's, words and codes) before its group's words or after them.
+    order = _unstaging(depth, group, code_width, depth_fn, label)
+    codes = functools.partial(codes_of, axis=1 + order.index(2))
     groups = depth // group
-    grouped = (groups, group * code_width // 32, 32 // code_width, width)
+    grouped = (width, groups, group * code_width // 32)
 
-    def unstage(codes: jax.Array, whole: jax.sharding.NamedSharding | None = None) -> jax.Array:
+    def unstage(words: jax.Array, whole: jax.sharding.NamedSharding | None = None) -> jax.Array:
         # `whole`, a depth split by whole groups, stated where the reshapes split and join it; any other
         # placement JAX keeps through them itself.
         if whole is None:
-            return jnp.transpose(codes.reshape(grouped), order).reshape(depth, width)
-        split, columns = spec_partitions(whole.spec, 2)
-        held = codes.reshape(grouped, out_sharding=jax.sharding.NamedSharding(
-            whole.mesh, whole.spec.update(partitions=(split, None, None, columns))))
-        return jnp.transpose(held, order).reshape(depth, width, out_sharding=whole)
+            return codes(words.reshape(grouped)).reshape(width, depth)
+        columns, split = spec_partitions(whole.spec, 2)
+        held = words.reshape(grouped, out_sharding=jax.sharding.NamedSharding(
+            whole.mesh, whole.spec.update(partitions=(columns, split, None))))
+        return codes(held).reshape(width, depth, out_sharding=whole)
 
     given = explicit_spec(words)
-    if given is None or spec_partitions(given.spec)[0] is None:
-        return unstage(codes_of(words))
+    if given is None or spec_partitions(given.spec)[1] is None:
+        return unstage(words)
     # The words' own placement, its reduction kept (`explicit_spec` states the entries alone), as every
     # reshape and reshard places it.
     placed = jax.sharding.NamedSharding(given.mesh, jax.typeof(words).sharding.spec.update(
         partitions=spec_partitions(given.spec)))
-    splitting, columns = mesh_axes(spec_partitions(given.spec)[0]), spec_partitions(given.spec)[1]
+    columns, splitting = spec_partitions(given.spec)[0], mesh_axes(spec_partitions(given.spec)[1])
     # The leading mesh axes whose devices together divide the groups split them whole; any after them cut.
     kept: list[str] = []
     for name in splitting:
@@ -475,11 +481,10 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
             break
         kept.append(name)
     if len(kept) == len(splitting):
-        return unstage(codes_of(words), placed)
+        return unstage(words, placed)
     entry = None if not kept else kept[0] if len(kept) == 1 else tuple(kept)
-    whole = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(partitions=(entry, columns)))
-    codes = codes_of(jax.sharding.reshard(words, whole))
-    return jax.sharding.reshard(unstage(codes, whole if kept else None), placed)
+    whole = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(partitions=(columns, entry)))
+    return jax.sharding.reshard(unstage(jax.sharding.reshard(words, whole), whole if kept else None), placed)
 
 
 def _staged_words(codes, xp=jnp):
@@ -1081,11 +1086,11 @@ def ternary_code_value(code2: jax.Array, dtype=jnp.float32) -> jax.Array:
     return jax.lax.bitcast_convert_type(f32_bits, jnp.float32).astype(dtype)
 
 
-def ternary_codes(words: jax.Array, dtype=jnp.float32) -> jax.Array:
-    """Decode 2-bit packed ternary `words` (`[depth / 16, columns]` uint32) to `[depth, columns]`."""
-    shifts = jnp.arange(16, dtype=jnp.uint32) * jnp.uint32(2)
-    code2 = (words[:, None, :] >> shifts[None, :, None]) & jnp.uint32(3)
-    return ternary_code_value(code2, dtype).reshape(words.shape[0] * 16, words.shape[-1])
+def ternary_word_codes(words: jax.Array, dtype=jnp.float32, *, axis: int) -> jax.Array:
+    """Each 2-bit packed ternary word's sixteen codes (`words` uint32 of any shape) along a new axis of the
+    result at `axis` (at least 0), in `dtype`, each made where its reader lays it (`_unstaged`)."""
+    shifts = 2 * jnp.arange(16, dtype=jnp.uint32).reshape(16, *(1,) * (words.ndim - axis))
+    return ternary_code_value((jnp.expand_dims(words, axis) >> shifts) & jnp.uint32(3), dtype)
 
 
 @jax.tree_util.register_dataclass
@@ -1156,26 +1161,31 @@ class TernaryWeights(_Packed):
         scale = columns_of(self.scale, spans, -1) if held in columned and width != 1 else self.scale
         return dataclasses.replace(self, words=columns_of(self.words, spans, -2), scale=scale)
 
-    def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
+def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
         """Decode packed `words` (`[..., width, depth // 16]`) back to `[..., depth, width]` ternary
-        `{-1, 0, +1}` in `dtype`."""
+        `{-1, 0, +1}` in `dtype` (`stage_values`' codes turned)."""
+        return jnp.swapaxes(self._codes(dtype), -1, -2)
+
+    def stage_values(self) -> jax.Array:
+        """Its codes unscaled in bfloat16 as its words lie (`[..., width, depth]`, K-major), decoded in one
+        pass (`_codes`), which a product reads transposed (`gemm.decoded_product`), its scale its product's
+        factor."""
+        return self._codes(jnp.bfloat16)
+
+    def _codes(self, dtype) -> jax.Array:
+        """Its codes `{-1, 0, +1}` in `dtype` as its words lie (`[..., width, depth]`): each matrix's made in
+        the depths' own order where each group lies (`_unstaged`), as each code is decoded."""
         words = jnp.asarray(self.words)
         *batches, width, wdepth = words.shape
         depth = 16 * wdepth
         batch = math.prod(batches)
         if batch == 0 or width == 0 or wdepth == 0:
-            return jnp.zeros((*batches, depth, width), dtype)
-        # Each matrix's codes unstaged where each group lies (`_unstaged`), as an NVFP4 matrix's are.
+            return jnp.zeros((*batches, width, depth), dtype)
         flat = words.reshape(batch, width, wdepth)
-        decoded = jax.vmap(lambda w: _unstaged(w.T, functools.partial(ternary_codes, dtype=jnp.float32),
+        decoded = jax.vmap(lambda w: _unstaged(w, functools.partial(ternary_word_codes, dtype=dtype),
                                                TERNARY_GROUP, 2, ternary_staged_depth,
                                                "ternary weight"))(flat)
-        return decoded.reshape(*batches, depth, width).astype(dtype)
-
-    def stage_values(self) -> jax.Array:
-        """Its codes unscaled in bfloat16 as its words lie (`[..., width, depth]`, K-major), which a product
-        reads transposed (`gemm.decoded_product`), its scale its product's factor."""
-        return jnp.swapaxes(self.unscaled(jnp.bfloat16), -1, -2)
+        return decoded.reshape(*batches, width, depth)
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
         """Decode the packed values in `dtype`: each code times its scale."""
