@@ -23,7 +23,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- P1 findings. [19588, 19665, 19759, 19773]
+- P1 findings. [19588, 19665, 19759, 19773, 19868]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
