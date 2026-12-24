@@ -45,6 +45,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
 - The `cuda12` and `cuda13` extras no longer install `dew-cutlass`: no kernel of Dew's runs from it.
+- What a server or a training run keeps for its next start is replaced in place, so a full compilation cache or a failed write no
+  longer loses both the old program and the new one. This needs the `replace` of Dew's jax 0.12.2.post41.
+  Machines pinned to an older one (Linux on Arm, a GH200 among them; macOS and Windows) keep nothing for a
+  restart, say so once, and trace a restarted process's programs again.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
@@ -133,6 +137,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
   steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
   three.
+- A training run you resume, or start again in the same checkpoint directory, takes the step its last process
+  compiled, and neither traces nor compiles it: the compilation cache keeps that step for the same run, Dew,
+  packages, devices and settings. A run without checkpoints, a step whose run states no key, and one that runs
+  on the host or under a profile are traced as before.
 - A restarted server, scorer or generation task traces and rewrites no program it ran before, nor the draw a
   checkpoint's load is checked against: the compilation cache keeps each as JAX exports it, beside its
   executable, for the same Dew, packages, device and settings. Programs that hold your own code are traced by

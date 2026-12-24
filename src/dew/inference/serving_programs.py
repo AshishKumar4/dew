@@ -170,8 +170,11 @@ class Programs:
         self._uncompiled: set[Step] = set()
         """The steps that did not compile behind the others."""
         self._refused_in: dict[AdmittedSize, int] = {}
-        """The most bytes this process's devices had to give as a compile refused each admitting step for
-        their memory, over any of its pools."""
+        """The most bytes this process's devices had to give as a compile that refused each admitting step for
+        their memory began, over any of its pools."""
+        self._asked: dict[AdmittedSize, int] = {}
+        """The admitting steps asked for again (`_asked_again`), none compiled since: the bytes each was
+        refused in, which its compile finds the devices with more than, or waits for (`_gone`)."""
         self.agreed_ready = False
         """Whether every process held a larger pool's programs ready as the last step agreed
         (`larger_ready`)."""
@@ -432,7 +435,8 @@ class Programs:
                 several = len(calls) > 1 or self.apart is not None
                 for call in calls if several and not self.pooled else ():
                     step = over.taken(call.placement, call.admission)
-                    if isinstance(step, Dispatched) and call.size not in over.refused:
+                    if (isinstance(step, Dispatched) and call.size not in over.refused
+                            and not self._gone(over, call.size, self._spare())):
                         step.lowered(*self._arguments(over, call))
         except jax.errors.JaxRuntimeError as refused:
             if not out_of_device_memory(refused.error_code_string, refused.payloads):
@@ -451,6 +455,14 @@ class Programs:
             over.movers[name] = compiled_for(program, *arguments)
         return len(moving)
 
+    def _gone(self, over: PoolPrograms, size: AdmittedSize | None, room: int) -> bool:
+        """Whether an admitting step of `size` asked for again (`_asked`) finds the devices with a `room` they
+        refused it in already, what it was asked for in gone since: refused there still, with no compile."""
+        if size is None or (then := self._asked.pop(size, None)) is None or room > then:
+            return False
+        over.refused[size] = then
+        return True
+
     def _refused(self, over: PoolPrograms, size: AdmittedSize | None, compiling: Callable) -> bool:
         """Whether `compiling`, a program of `over`'s admitting step of `size`, is refused for the devices'
         memory: they have no room for that step then (`PoolPrograms.refused`), as for one compiled that does
@@ -458,6 +470,9 @@ class Programs:
         does, or one of a step whose `StepSizes.whole` program compiled."""
         from dew.nn.kernels.templates.compiling import out_of_device_memory
 
+        room = self._spare()
+        if self._gone(over, size, room):
+            return True
         try:
             compiling()
         except jax.errors.JaxRuntimeError as refused:
@@ -465,7 +480,7 @@ class Programs:
                     or not out_of_device_memory(refused.error_code_string, refused.payloads)):
                 raise
             _log.info("a server admits no %s: %s", size, str(refused))
-            over.refused[size] = self._refused_in[size] = max(self._spare(), self._refused_in.get(size, 0))
+            over.refused[size] = self._refused_in[size] = max(room, self._refused_in.get(size, 0))
             return True
         return False
 
@@ -799,12 +814,13 @@ class Programs:
         """Forget each admitting step some process `said` it was refused, once every one that was has more to
         give than then, every process alike: a server that began beside a trainer's arrays admits as many
         rows as any once they are gone. What the others compiled of it goes too, so they compile a pool's
-        program together (row 19433)."""
+        program together (row 19433). Its compile waits for the one behind the steps, by when that room may be
+        gone: it then compiles none, and is asked for again as the room comes back (`_gone`)."""
         named = {name for held in said for name in held["refuses"]}
         still = {name for held in said for name, kept in held["refuses"].items() if kept}
         for size in {*self.over.refused, *self.over.admits} if named - still else ():
             if repr(size) in named - still:
-                self.over.refused.pop(size, None)
+                self._asked[size] = self.over.refused.pop(size, 0)
                 self.over.placed.pop(size, None)
                 for held in list(self.over.admits.get(size, ())):
                     self._dropped(self.over, size, held)

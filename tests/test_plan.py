@@ -424,9 +424,9 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     plan = trainer._compiled.planned
     sampled = plan.sampled.executable
     table = trainer._compiler._executables
-    sample_key = next(key for key in table if table[key] is sampled)
+    sample_key = next(key for key in table if table[key].executable is sampled)
     # The ordinary program can age out before the later inspection program.
-    table.pop(next(key for key in table if table[key] is plan.executable), None)
+    table.pop(next(key for key in table if table[key].executable is plan.executable), None)
     step, watched = (step_fits(program, trainer.device_mesh, plan.candidate.held)[1]
                      for program in (plan.executable, sampled))
     assert watched < step

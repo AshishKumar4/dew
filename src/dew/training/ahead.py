@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     from dew.data.pipeline import Dataset
     from dew.state import TrainState
     from dew.training._fit import FitArguments, FitPlan, Resumed, Start
+    from dew.training.candidate import ProgramRole
     from dew.training.compiler import HostStartup
     from dew.training.planning import Companion, Planned
     from dew.training.trainer import Trainer
@@ -371,6 +372,10 @@ class AheadOfTime:
     """The inspection variant, sharing the step's XLA options."""
     prepare: AheadProgram | None = None
     """The split `DeviceStep` + admission companion, sharing the step's XLA options (row 18939)."""
+    commit: AheadProgram | None = None
+    """The window's commit, of a step that runs it apart (`_candidates.commits_apart`): one a run compiled for
+    itself and kept (`dew.training.kept_steps`). None where the step's own program commits, as one compiled
+    ahead does."""
     built: BuildTarget | None = None
     """Compatibility facts checked before loading."""
     refusals: tuple = ()
@@ -383,6 +388,8 @@ class AheadOfTime:
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
     JAX, Rime, or Mosaic (row 18761); None on artifacts saved before pre-trace caching."""
+    own: bool = False
+    """Whether an earlier process of the run that takes it compiled it, on its own devices (`kept_steps`)."""
     copies: tuple[tuple[tuple[str, ...], str], ...] = ()
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
@@ -415,6 +422,7 @@ class AheadOfTime:
         if (
             sampled_program is not None
             or prepare_program is not None
+            or self.commit is not None
             or self.starts
             or self.copies
             or self.refusals
@@ -427,6 +435,8 @@ class AheadOfTime:
             }
             if prepare_program is not None:
                 bundle_fields["prepare"] = prepare_program
+            if self.commit is not None:
+                bundle_fields["commit"] = self.commit.program
             bundle_digest = _stated.config_key(
                 "dew.ahead.bundle.v1",
                 bundle_fields,
@@ -511,7 +521,12 @@ class AheadOfTime:
     @staticmethod
     def load(path: str | Path) -> AheadOfTime:
         """The step `save` wrote to `path`."""
-        step = _saved(path, AheadOfTime, "step")
+        return AheadOfTime.read(Path(path).read_bytes(), path)
+
+    @staticmethod
+    def read(whole: bytes, path: str | Path) -> AheadOfTime:
+        """The step a file at `path` holds as `whole` (`filed`)."""
+        step = _saved(whole, path, AheadOfTime, "step")
         if step.binding_version != _BINDING_VERSION:
             raise ValueError(
                 f"{path} holds a step with program binding version {step.binding_version!r} "
@@ -521,7 +536,8 @@ class AheadOfTime:
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
         companions: list[Executable] = []
-        for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion")):
+        for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion"),
+                                 (step.commit, "a window's commit")):
             if companion is not None:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
@@ -618,32 +634,28 @@ class AheadOfTime:
     def load_pretraced(
         self, *, devices: Sequence, has_sampled: bool, has_prepare: bool = False,
         load_exe: Callable[[Executable, list], jax.stages.Compiled | None] | None = None,
-    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
-        """Deserialize the step and its admitted companions (`sampled`, `prepare`) after `pretrace_admits`
-        was agreed across every rank (rows 18790, 18939, 18941)."""
-        found = list(devices)
-        loader = (lambda exe, devs: exe.loaded(devs)) if load_exe is None else load_exe
-        step_exe = loader(self.executable, found)
-        if step_exe is None:
+    ) -> dict[ProgramRole, jax.stages.Compiled] | None:
+        """Deserialize the step and its admitted companions, each by its role, after `pretrace_admits` was
+        agreed across every rank (rows 18790, 18939, 18941); None where one is missing or does not load."""
+        if has_prepare and self.prepare is None:
             return None
-        sampled_exe = None
-        if has_sampled and self.sampled is not None:
-            sampled_exe = loader(self.sampled.executable, found)
-            if sampled_exe is None:
+        companions: dict[ProgramRole, AheadProgram | None] = {
+            "sampled": self.sampled if has_sampled else None,
+            "prepare": self.prepare if has_prepare else None, "commit": self.commit}
+        asked: dict[ProgramRole, Executable] = {"step": self.executable, **{
+            role: held.executable for role, held in companions.items() if held is not None}}
+        found, loaded = list(devices), {}
+        for role, held in asked.items():
+            executable = held.loaded(found) if load_exe is None else load_exe(held, found)
+            if executable is None:
                 return None
-        prepare_exe = None
-        if has_prepare:
-            if self.prepare is None:
-                return None
-            prepare_exe = loader(self.prepare.executable, found)
-            if prepare_exe is None:
-                return None
-        return step_exe, sampled_exe, prepare_exe
+            loaded[role] = executable
+        return loaded
 
     def pretrace_loaded(
         self, live_key: dict[str, JSON] | None, *, devices: Sequence,
         has_sampled: bool, has_prepare: bool = False,
-    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
+    ) -> dict[ProgramRole, jax.stages.Compiled] | None:
         """Load the step and admitted companions without tracing JAX, Rime, or Mosaic when `pretrace_admits`
         holds (rows 18761, 18939); returns None on legacy artifacts or any mismatch so the caller falls back
         to trace-and-verify (`taken`)."""
@@ -653,9 +665,10 @@ class AheadOfTime:
         return self.load_pretraced(devices=devices, has_sampled=has_sampled, has_prepare=has_prepare)
 
 
-def autotune_digest(devices: Sequence) -> str:
+def autotune_digest(devices: Sequence, *, picks: bool = True) -> str:
     """Digest of autotune state affecting compiled executables: GPU `compiling.autotuned(devices)` plus any
-    loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
+    loaded autotune results file or, where `picks`, per-fusion autotune cache directory from `XLA_FLAGS` (row
+    18761)."""
     found = list(devices)
     tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
@@ -669,7 +682,7 @@ def autotune_digest(devices: Sequence) -> str:
                 parts.append((name, hashlib.sha256(path.read_bytes()).hexdigest()))
             else:
                 parts.append((name, str(path)))
-        elif name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
+        elif picks and name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
             path = Path(span.split("=", 1)[1].strip("'\""))
             if path.is_dir():
                 entries = sorted(
@@ -686,9 +699,12 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON], examples: int | None = None) -> dict[str, JSON] | None:
+                     rung: Mapping[str, JSON], examples: int | None = None, own: bool = False
+                     ) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
-    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994)."""
+    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994). A
+    run's `own` step (`AheadOfTime.own`) states no cache of XLA's picks: its executable holds those it took,
+    and the run's later programs, its validation's among them, add theirs (row 19952)."""
     if digest is None:
         return None
     found = list(devices)
@@ -709,7 +725,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "program": digest,
         "xla_flags": " ".join(computation_flags()),
         "topology": topology_record,
-        "autotune": autotune_digest(found),
+        "autotune": autotune_digest(found, picks=not own),
         "links": link_records,
         "gathered": gathered,
         "examples": examples,
@@ -996,7 +1012,7 @@ class AheadPrograms:
     @staticmethod
     def load(path: str | Path) -> AheadPrograms:
         """The programs `save` wrote to `path`."""
-        programs = _saved(path, AheadPrograms, "programs")
+        programs = _saved(Path(path).read_bytes(), path, AheadPrograms, "programs")
         if programs.kept is not None and programs.kept_binding_version != _BINDING_VERSION:
             raise ValueError(
                 f"{path} holds kept programs with binding key version {programs.kept_binding_version!r} "
@@ -1028,9 +1044,11 @@ class AheadPrograms:
         return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies"})
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own"})
 """Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
-defaults (`None`, `()`) so they still reach trace-and-fingerprint admission (row 18795)."""
+defaults (`None`, `()`, `False`) so they still reach trace-and-fingerprint admission (row 18795). A step that
+ran its commit apart was never saved before one could say so (`AheadOfTime.commit`), nor one its own run
+compiled (`AheadOfTime.own`)."""
 
 
 class _AheadUnpickler(pickle.Unpickler):
@@ -1047,12 +1065,13 @@ class _AheadUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
-def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Saved], what: str) -> Saved:
-    """What a `save` of `kind` wrote to `path`, refused where it is not one (`what` it holds), or where it
-    was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`), migrating known
-    optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
+def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, kind: type[Saved], what: str
+                                                ) -> Saved:
+    """What a `save` of `kind` wrote to `path`, the file's `whole`, refused where it is not one (`what` it
+    holds), or where it was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`),
+    migrating known optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
     try:
-        loaded = _AheadUnpickler(io.BytesIO(Path(path).read_bytes())).load()
+        loaded = _AheadUnpickler(io.BytesIO(whole)).load()
     except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
         raise ValueError(
             f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead again"
@@ -1448,8 +1467,16 @@ def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     if ahead is None:
         yield
         return
-    with refusals.scope(), assumed(ahead.derived_for(gpu_target())), stepping_whole():
+    with refusals.scope(), reproducing(ahead.derived_for(gpu_target())):
         refusals.refuse(ahead.refusals)
+        yield
+
+
+@contextlib.contextmanager
+def reproducing(target: GpuTarget) -> Iterator[None]:
+    """Within the block, a step is traced and stated as a run handed it reproduces it (`handed`): its launches
+    derived for `target`, its window committed in its own program."""
+    with assumed(target), stepping_whole():
         yield
 
 
@@ -1945,7 +1972,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
              **({FSDP_AXIS: stated[FSDP_AXIS]} if FSDP_AXIS in stated else {})}
     compiler = StepCompiler(phases.base, links, None, phases,
                             trainer.fit_policy.remat, executables=trainer._compiler._executables,
-                            remat_stated=trainer._compiler.remat_stated)
+                            remat_stated=trainer._compiler.remat_stated, run=trainer._compiler.run)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
         compiler._plan(stepping, state, batch, None, provisional=True)
@@ -2165,15 +2192,9 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
-    pretrace_info = trainer._compiler._last_pretrace
-    pretrace_key = None
-    if pretrace_info is not None:
-        pretrace_key = pretrace_key_for(
-            pretrace_info.digest, target=target, devices=devices,
-            mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
-            gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
-            sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
-            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples)
+    pretrace_info, mesh = trainer._compiler._last_pretrace, trainer.device_mesh
+    pretrace_key = None if pretrace_info is None else pretrace_info.key(
+        target=target, mesh=mesh, links=trainer._compiler.links(mesh), split=planned.split)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(
