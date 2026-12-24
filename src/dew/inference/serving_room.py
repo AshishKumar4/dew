@@ -1,6 +1,6 @@
 """How much of an admission a server's devices have room for (`dew.inference.serving.Server._sized`): how many
-times over they hold the workspace of a program they compiled, what one they did not would take, and the
-piece a prompt too long for them is cut to."""
+times over they hold the workspace of a program they compiled, what one they did not would take, the piece a
+prompt too long for them is cut to, and which compiled one takes the prompts whose own compiles."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from dew._devices import device_memory
-from dew.inference.serving_kernel import AdmittedSize
+from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.telemetry.instrumentation import compiled_memory
 from dew.telemetry.room import admission, spare_bytes, unclaimed
 
@@ -169,6 +169,44 @@ def next_size(candidates: Sequence[AdmittedSize], known: Mapping[AdmittedSize, S
                 not unread and (expected is None or expected >= 1)):
             return size
     return None
+
+
+class Waiting(NamedTuple):
+    """The prompt pieces that wait for a step, by what a program takes to prefill them (`stand_in`): the
+    `tokens` of the longest; `least`, the most of the shortest that each could be instead; `on`, the piece of
+    a program that prefills them and what their prompts hold after them, each piece going on from the last;
+    and whether each ends its prompt (`ending`)."""
+
+    tokens: int
+    least: int
+    on: Piece
+    ending: bool
+
+    def lasting(self, size: AdmittedSize) -> AdmittedSize:
+        """The admission of `size`'s rows and width that every later piece of their prompts can run in too:
+        what a server compiles that has nothing compiled for them (`stand_in`), so their first tokens wait
+        for one compile."""
+        if self.ending:
+            return size
+        return size._replace(piece=self.on._replace(width=size.piece.width), alone=False)
+
+
+def stand_in(size: AdmittedSize, waiting: Waiting, compiled: Iterable[AdmittedSize]) -> AdmittedSize | None:
+    """Which of `compiled` prefills the pieces `waiting` for the admission of `size` while that compiles, with
+    more rows or fewer, and each piece padded to its width or cut to it, the rest a later step's: the one that
+    computes the fewest tokens for them, padding among them, in the fewest steps. None where none takes them:
+    each prefills the fields it was compiled for, and one a cut goes on in is compiled for pieces that do."""
+    def takes(held: AdmittedSize) -> bool:
+        piece = size.piece if held.piece.width >= waiting.tokens else waiting.on
+        return (held.fields == size.fields and held.counted == size.counted and held.alone <= size.alone
+                and held.piece.width >= waiting.least and held.piece.slots >= piece.slots
+                and held.piece.continues >= piece.continues)
+
+    def computes(held: AdmittedSize) -> tuple[int, int, AdmittedSize]:
+        steps = -(-size.rows // held.rows) * -(-waiting.tokens // held.piece.width)
+        return steps * held.rows * held.piece.width, steps, held
+
+    return min(filter(takes, compiled), key=computes, default=None)
 
 
 def cut_piece(ends: Callable[..., int], start: int, end: int, cut: int) -> int:

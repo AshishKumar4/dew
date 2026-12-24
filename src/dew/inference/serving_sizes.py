@@ -18,7 +18,9 @@ from flax import linen as nn
 from dew.inference.serving_caches import SHARED_PAGES_FROM
 from dew.inference.serving_kernel import AdmittedSize, Held, Piece, Placement
 from dew.inference.serving_moves import held_by_all
-from dew.inference.serving_rows import PagedRows, Row, Rows, admission_counts, admitted_writes, call_writes
+from dew.inference.serving_room import Waiting
+from dew.inference.serving_rows import (NextPiece, PagedRows, Row, Rows, admission_counts, admitted_writes,
+                                        call_writes)
 from dew.inference.tasks import shape_bucket
 from dew.nn.protocols import WorksBySlot
 from dew.sampling.strategies import opening_acceptance
@@ -57,8 +59,8 @@ class StepSizes:
     repeatable: bool = False
     """Whether a step reads and runs what its rows take by the requests of its batch alone
     (`Server.from_task`), an admitting one every row, each size compiled as a step first needs it, none behind
-    the steps: else a step waits on no compile and runs a wider one already compiled, so the same requests run
-    other widths once more has compiled."""
+    the steps: else a step waits on no compile where a compiled one holds its rows, and its prompts run padded
+    or cut to that one (`stand_in`), so the same requests run other widths once more has compiled."""
 
     @property
     def whole(self) -> Held:
@@ -212,16 +214,27 @@ class StepSizes:
             self.decoding(held, counted=size.counted), alone=size.alone,
             continuing=self.continuing or (not self.apart and size.piece.continues))
 
-    def piece(self, spans: Sequence[tuple[int, int, int]]) -> Piece:
+    def piece(self, spans: Sequence[tuple[int, int, int]], through: int = 0) -> Piece:
         """What sizes the step that prefills each of `spans`, a prompt's tokens `(start, end)` a row and the
-        most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket."""
+        most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket;
+        and pieces that go on from those, up to the token `through`, where one is given."""
         width = max((min(shape_bucket(end - start, LEAST_PIECE), self.capacity,
                          most if end - start <= most else self.capacity) for start, end, most in spans),
                     default=0)
-        goes_on = any(start for start, _, _ in spans)
+        goes_on = through > 0 or any(start for start, _, _ in spans)
         if not self.apart:
             return Piece(width, continues=goes_on and not self.continuing)
-        return Piece(width, self.apart_slots(max(end for _, end, _ in spans)) if goes_on else width, goes_on)
+        if not goes_on:
+            return Piece(width, width)
+        return Piece(width, self.apart_slots(max(through, *(end for _, end, _ in spans))), continues=True)
+
+    def waiting(self, pieces: Sequence[NextPiece]) -> Waiting:
+        """What a program takes to prefill `pieces`, the next of their prompts (`stand_in`)."""
+        spans = [(piece.start, piece.end, piece.most) for piece in pieces]
+        return Waiting(max(piece.end - piece.start for piece in pieces),
+                       max(piece.least - piece.start for piece in pieces),
+                       self.piece(spans, max(piece.length for piece in pieces)),
+                       all(piece.final for piece in pieces))
 
     def apart_slots(self, end: int) -> int:
         """The slots of each row a prefill on a mesh of its own runs over whose pieces end by `end`; 0 where

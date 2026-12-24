@@ -29,7 +29,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   requests at a time and with a prefix cache: each row's window is kept as its state is.
 - A cold server on a device that states its memory compiles the one step that takes its first prompts, where it
   compiled two smaller ones first to judge its room by. Later, a prompt whose own step is not compiled yet runs
-  at once in a compiled one that takes more prompts of its width.
+  at once in a compiled one, padded to its width or in pieces of it.
 - A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
   rows, where it read it again for each token drafted.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates

@@ -157,16 +157,20 @@ class NextPiece(NamedTuple):
     """A seated row's next prompt piece as every process reads it to size a step (`Server._sized`): the tokens
     of its prompt it covers, `start` to `end`; `least`, the end of the shortest it could be instead; `most`,
     the tokens it is padded to at most where it holds no more of them than that (`Row.cut`, else the server's
-    `chunk`; 0 for no bound); whether it ends its prompt (`final`); the group `fields` it carries; and the
-    row's `seat`."""
+    `chunk`; 0 for no bound); its prompt's `length`; the group `fields` it carries; and the row's `seat`."""
 
     start: int
     end: int
     least: int
     most: int
-    final: bool
+    length: int
     fields: tuple[str, ...]
     seat: int
+
+    @property
+    def final(self) -> bool:
+        """Whether it ends its prompt."""
+        return self.end == self.length
 
 
 def group_spans(groups: Mapping[str, np.ndarray]) -> list[tuple[int, int]]:
@@ -282,9 +286,9 @@ class Row:
     """The slot the row is seated in, which a server moves it down from as rows below it end
     (`Server._compacted`)."""
     cut: int | None = None
-    """The tokens its next piece holds at most where its devices have room for no more as this step is sized
-    (`Server._sized`); None where the server's `chunk` alone bounds it, as at every later step until its own
-    room is read."""
+    """The tokens its next piece holds at most where its devices have room for no more as this step is sized,
+    or the compiled step that takes it no more (`Server._sized`); None where the server's `chunk` alone bounds
+    it, as at every later step until that is sized."""
     looking: Future[Found] | None = None
     """The look for the waiting row's prompt's pages in the server's prefix store (`PrefixStore.find`), None
     before it began and once the row is seated."""

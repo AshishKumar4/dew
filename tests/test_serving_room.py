@@ -690,7 +690,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
         server = Server.from_task(lone, slots=4, capacity=128)
         assert_drawn_alone(served(server, four), lone, four)
-        assert max(size.rows for size in sizes_run(server)) == 2
+        assert max(size.rows for size in sizes_run(server)) < 4
         server.prepare([40])
         assert {size.rows for size in server.programs.over.admits} == {1, 2}
         stated.clear()
@@ -774,6 +774,44 @@ def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(sta
         finally:
             released.set()
         server.programs.drained()
+    assert_drawn_alone(tickets, lone, turns)
+
+
+@pytest.mark.parametrize("served_first, then", [(40, 200), (200, 40)], ids=["cut", "padded"])
+def test_a_prompt_runs_in_a_compiled_step_of_another_width_while_its_own_compiles(
+        served_first, then, monkeypatch):
+    """A prompt whose own step is not compiled runs in the one an earlier prompt's width compiled, a longer
+    one in pieces of that width and a shorter one padded to it, while every compile behind the steps is held
+    back; once its own step has compiled, the next prompt of its length runs in that. Each draws what it draws
+    alone."""
+    lone, compiled, released = task(GREEDY, capacity=512), jax.stages.Lowered.compile, threading.Event()
+    stepping = threading.get_ident()
+
+    def slow(lowered, *args, **options):
+        if threading.get_ident() != stepping:
+            released.wait(120)
+        return compiled(lowered, *args, **options)
+
+    def turn(length, digits):
+        return (digits * 100)[:length], 6
+
+    def widths():
+        return {size.piece.width for size in sizes_run(server)}
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", slow)
+    turns = [turn(served_first, "12"), *(turn(then, digits) for digits in ("34", "56", "78"))]
+    server = Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, prefix_cache=True))
+    try:
+        tickets = [served(server, [each], first=key)[0] for key, each in enumerate(turns[:2])]
+        own, other = 256 if served_first > 64 else 64, 256 if then > 64 else 64
+        assert widths() == {own}
+    finally:
+        released.set()
+    server.programs.drained()
+    for key in (2, 3):
+        tickets += served(server, [turns[key]], first=key)
+        server.programs.drained()
+    assert widths() == {own, other}
     assert_drawn_alone(tickets, lone, turns)
 
 

@@ -100,21 +100,19 @@ def test_a_closed_session_leaves_the_prefix_others_read_as_any_prefix():
 @pytest.mark.parametrize("asleep", [False, True], ids=["reclaimed", "put-to-sleep"])
 @pytest.mark.parametrize("kind", ["attention", "hybrid"])
 def test_a_conversation_reads_its_history_back_from_the_host_to_the_bit(kind, asleep):
-    """A conversation's pages leave a pool of eight for the host tier, two other requests at once taking the
+    """A conversation's pages leave a pool of eight for the host tier, two other requests each taking the
     whole pool, or its session put to sleep first (`Server.sleep_session`): its next turn reads its whole
     history back, its row's recurrent state with it, and generates what it does over pages that never left
-    the devices, every field to the bit."""
+    the devices, every field to the bit. One slot, so every step is one program's on both servers."""
     lone = greedy(kind)
     states = {"prefix_states": 12} if kind == "hybrid" else {}
     generations = []
-    for server in (serving(lone, pages=64, slots=2, **states),
-                   serving(lone, pages=8, slots=2, host_pages=16, **states)):
+    for server in (serving(lone, pages=64, **states), serving(lone, pages=8, host_pages=24, **states)):
         _, history = turn(server, lone, prompt(0), NAME)
         if asleep:
             server.sleep_session(NAME)
-        for seeds in ((1, 2), (3, 4)):
-            for seed in seeds:
-                server.submit(prompt(seed), BUDGET, key=0)
+        for seed in (1, 2):
+            server.submit([*prompt(seed), *prompt(seed + 4), *prompt(seed)][:32 - BUDGET], BUDGET, key=0)
             server.run()
         before = server.prefix_hits
         ticket = server.submit([*history, 3, 4, 5], BUDGET, key=0, session_id=NAME)
