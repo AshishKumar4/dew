@@ -450,11 +450,11 @@ def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, has_bias: bool, has_silu:
     ds_cot = (dstate_out.astype(jnp.float32) if dstate_out is not None
               else jnp.zeros((x.shape[0], w.shape[1] - 1, x.shape[2]), dtype=jnp.float32))
     dx, dw, db, dsin = vjp_fn((dy.astype(jnp.float32), ds_cot))
-    rets: list[jax.Array] = [dx, dw]
+    rets: list[jax.Array] = [dx.astype(x.dtype), dw]
     if db is not None:
         rets.append(db)
     if dsin is not None:
-        rets.append(dsin)
+        rets.append(dsin.astype(state_in.dtype))
     return tuple(rets)
 
 
@@ -462,7 +462,8 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array, *,
                          bias: jax.Array | None = None, state_in: jax.Array | None = None,
                          d_state_out: jax.Array | None = None, has_silu: bool = False,
                          accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])` in f32."""
+    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`: `dx` and `dstate_in` in their
+    inputs' dtypes, as Rime's kernel writes them, `dw` and `db` in f32."""
     ops = [a for a in (x, weight, dy, bias, state_in, d_state_out) if a is not None]
     return _emit("rime.depthwise_conv1d_bwd", _depthwise_conv1d_bwd_decomp, *ops,
                  has_bias=bias is not None, has_silu=has_silu, has_state_in=state_in is not None,
