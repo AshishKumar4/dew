@@ -51,7 +51,7 @@ from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws,
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
 from dew.data.tokens import column_dtype, concatenate_columns
-from dew.data.workers import WORKER_PROCESS_BYTES, measured, worker_reports, worker_start
+from dew.data.workers import WORKER_PROCESS_BYTES, first_worker_bytes, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
 
@@ -409,8 +409,9 @@ class Host:
     """How long a loading worker takes to start here, in seconds; measured on this process's host where
     None (`worker_start`)."""
     worker_bytes: int | None = None
-    """The bytes a loading worker holds alone before it holds a batch; measured on this process's host where
-    None (`worker_start`)."""
+    """The bytes a loading worker holds alone before it holds a batch; where None, measured on this process's
+    host, at the least importing alone (`worker_start`), then of a read's first real worker once it has read
+    (`dew.data.workers.first_worker_bytes`)."""
 
     @property
     def started(self) -> float:
@@ -419,7 +420,8 @@ class Host:
 
     @property
     def worker_held(self) -> int:
-        """A loading worker's own bytes here, as stated or as this process's host measures them."""
+        """A loading worker's own bytes here, as stated or, at the least, as this process's host measures
+        them importing alone (`worker_start`)."""
         return worker_start()[1] if self.worker_bytes is None else self.worker_bytes
 
     @classmethod
@@ -544,7 +546,10 @@ class Loading:
         the read, times the `batches` the run reads (its planned steps), over a worker's start there
         (`Host.started`), at most as many as the CPUs and the memory hold. A short run, one whose batches
         take no Python to speak of, or one whose length nothing states (None), which no measure shows they
-        pay for, reads in the process. No sizing runs the main module again (`worker_start`).
+        pay for, reads in the process, as does one the least a worker holds fits none of; no sizing of those
+        runs the main module again (`worker_start` imports alone). A read that would start workers starts its
+        first, a real one, and sizes the rest by its bytes once it has read (`first_worker_bytes`): its main
+        module run as Grain runs it, its tables and the corpus it reads among them, none where they fit none.
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget
@@ -585,9 +590,11 @@ class Loading:
         budget = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
         read_buffer = min(self.read_buffer, budget // read)
         ahead = WORKER_BUFFER if self.worker_buffer is None else self.worker_buffer
+        # A worker's own bytes at the least (stated, or measured importing alone), which no real worker's are
+        # under: a read the floor fits no worker of, or no worker pays for, starts none.
         process = host.worker_held if batches is not None and cpus else WORKER_PROCESS_BYTES
-        held = process + ahead * batch + read_buffer * read
-        workers = 0 if batches is None else max(0, min(cpus, budget // held))
+        buffers = ahead * batch + read_buffer * read
+        workers = 0 if batches is None else max(0, min(cpus, budget // (process + buffers)))
         if workers and batches is not None and (started := host.started) > 0:
             # W workers started one after another, then reading P seconds of Python a batch over B batches,
             # cost W + R / W starts where the run waits on them, R = B * P / start: least at the integer
@@ -595,6 +602,11 @@ class Loading:
             paid = python * batches / started
             least = math.isqrt(int(paid))
             workers = 0 if paid < 1 else min(workers, least + 1 if paid > least * (least + 1) else least)
+        if workers and host.worker_bytes is None:
+            # The rest sized by the first real worker's own, its module tables and the corpus it reads among
+            # them (rows 19872, 19891), as many as the memory holds, none where it holds none (19892).
+            process = first_worker_bytes(records)
+            workers = min(workers, budget // (process + buffers))
         if workers and self.worker_buffer is None:
             room = budget // workers - process - read_buffer * read
             ahead = _ahead(python, slowest, room // batch)
@@ -604,8 +616,8 @@ class Loading:
         _log.info("automatic loading reads in %d workers holding %d reads and %d batches ahead, sized for %d "
                   "CPUs and %.2f GiB", workers, read_buffer, ahead, host.cpus, budget / 2**30)
         sized = Sized(sampled=len(sampled), python=python, slowest=slowest, batch_bytes=batch, cpus=host.cpus,
-                      budget=budget, batches=batches, buffers=ahead * batch + read_buffer * read,
-                      reports=worker_reports())
+                      budget=budget, batches=batches, worker_bytes=process,
+                      buffers=ahead * batch + read_buffer * read)
         return dataclasses.replace(self, workers=workers, read_buffer=read_buffer, worker_buffer=ahead,
                                    sized=sized)
 
@@ -614,15 +626,11 @@ class Loading:
         seconds: P seconds of Python a batch over W workers hand the step a batch every P / W seconds, so
         `ceil(P / step)` keep up with it and one more holds a slow batch's turn (Grain's workers hand on in
         turn), the rest only starts; at most as many as `resolved` sized, which counts no step and so reads
-        a slow step in many more workers than keep up with it, and, past the first, as many as the memory
-        holds of the bytes the read's first worker measured as it started (`dew.data.workers.measured`: its
-        main module run as Grain runs it, which no measure before a worker starts runs). As they are where no
-        step reads them (None) or nothing sized them (workers a chain or its loading states)."""
+        a slow step in many more workers than keep up with it. As they are where no step reads them (None) or
+        nothing sized them (workers a chain or its loading states)."""
         if step is None or self.sized is None or not self.worker_count:
             return self
         kept = min(self.worker_count, math.ceil(self.sized.python / step) + 1)
-        if (held := measured(self.sized.reports)) is not None:
-            kept = min(kept, max(1, self.sized.budget // (held + self.sized.buffers)))
         return self if kept == self.worker_count else dataclasses.replace(self, workers=kept)
 
     def unsized(self) -> Loading:

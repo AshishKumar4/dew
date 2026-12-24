@@ -1,19 +1,18 @@
 """What a loading worker of this process costs to start (`worker_start`): its seconds and the bytes it holds
 alone, measured once as Grain's spawned workers run, which automatic loading sizes its workers by
-(`dew.data.dataset.Host`, `Loading.resolved`); and what a read's own workers hold as they start
-(`reported`, `measured`), its main module run as Grain runs it, which sizes a reopened read past its first
-worker (`Loading.kept_up`)."""
+(`dew.data.dataset.Host`, `Loading.resolved`); and what a read's first real worker holds once it has read
+(`first_worker_bytes`), which sizes the read past it."""
 
 import base64
 import functools
 import logging
 import math
-import os
 import pickle
 import subprocess
-import tempfile
 import time
-from pathlib import Path
+
+import grain.python as pygrain
+import numpy as np
 
 _log = logging.getLogger(__name__)
 
@@ -53,10 +52,11 @@ run again there trained itself a second time inside the measure."""
 
 @functools.cache
 def worker_start() -> tuple[float, int]:
-    """How long a loading worker of this process takes to start and the bytes it then holds alone, measured
-    once in a fresh interpreter prepared as a worker of this process's is, its main module's top-level
-    imports made and none of its statements run (`WORKER`; row 19856: without them a worker
-    measured 220 MiB where a real one held 0.80 GiB): its seconds and its private bytes. Where no worker can
+    """How long a loading worker of this process takes to start and the least bytes it then holds alone,
+    measured once in a fresh interpreter prepared as a worker of this process's is, its main module's
+    top-level imports made and none of its statements run (`WORKER`): its seconds and its private bytes, a
+    floor under a real worker's, whose module tables and read corpus it holds none of (`first_worker_bytes`,
+    rows 19856, 19872, 19891). Where no worker can
     start here (a sandbox refusing a process its start, 2026-12-13: the refused measure failed every training
     cell; or a child that cannot import what a worker imports), infinite seconds, which size no worker
     (`Loading.resolved`), the run reading in its process."""
@@ -79,32 +79,48 @@ def worker_start() -> tuple[float, int]:
     return math.inf, WORKER_PROCESS_BYTES
 
 
-@functools.cache
-def _reports_root() -> tempfile.TemporaryDirectory:
-    """The directory this process's reads' worker reports lie under (`worker_reports`), gone as it exits."""
-    return tempfile.TemporaryDirectory(prefix="dew-workers-")
+def first_worker_bytes(records: pygrain.IterDataset) -> int:
+    """The private bytes (USS) a loading worker of `records` holds once it has read: one real worker started
+    as Grain starts a read's (`started_worker`, its main module run as Grain's spawned workers run it: its
+    module tables, its guarded imports), measured past its first record, `records` and the corpus or tables
+    they carry unpickled and read (row 19891: a worker's start holds none of them yet), then closed. What
+    automatic loading sizes a read by where nothing states a worker's bytes (`Loading.resolved`)."""
+    from dew.data.concurrent import started_worker
+    from dew.data.dataset import closed
+
+    one = pygrain.MultiprocessingOptions(num_workers=1, per_worker_buffer_size=1)
+    reading = iter(_FirstHeld(records).mp_prefetch(one, worker_init_fn=started_worker))
+    try:
+        return int(next(reading))
+    finally:
+        closed(reading)
 
 
-def worker_reports() -> str:
-    """A directory of a read's own, where each of its workers notes its own bytes as it starts (`reported`,
-    `measured`)."""
-    return tempfile.mkdtemp(dir=_reports_root().name)
+class _FirstHeld(pygrain.IterDataset):
+    """`records` read to its first record in a worker, which then hands on its own private bytes alone
+    (`first_worker_bytes`)."""
+
+    def __init__(self, records: pygrain.IterDataset):
+        super().__init__(records)
+        self._records = records
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        return _FirstHeldIterator(iter(self._records))
 
 
-def reported(directory: str) -> None:
-    """Note in `directory` this process's private bytes (USS), a loading worker's as it starts: its main
-    module run as Grain's spawned workers run it (module tables and guarded imports among it), before it
-    holds a batch. Staged, then moved into place, so a reader reads none half written."""
-    import psutil
+class _FirstHeldIterator(pygrain.DatasetIterator):
+    def __init__(self, parent: pygrain.DatasetIterator):
+        super().__init__(parent)
+        self._read = parent
 
-    path = Path(directory) / str(os.getpid())
-    staged = path.with_suffix(".staged")
-    staged.write_text(str(psutil.Process().memory_full_info().uss))
-    os.replace(staged, path)
+    def __next__(self) -> np.ndarray:
+        import psutil
 
+        next(self._read)
+        return np.asarray(psutil.Process().memory_full_info().uss, np.int64)
 
-def measured(directory: str) -> int | None:
-    """The most private bytes a worker of the read noted in `directory` as it started (`reported`); None
-    before any has started."""
-    return max((int(path.read_text()) for path in Path(directory).iterdir() if path.suffix != ".staged"),
-               default=None)
+    def get_state(self) -> dict:
+        return self._read.get_state()
+
+    def set_state(self, state: dict) -> None:
+        self._read.set_state(state)

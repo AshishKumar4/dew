@@ -326,40 +326,32 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     assert dict(kept.values)[1] - held[1] == 3, (dict(kept.values), held)
 
 
-def test_a_reopened_read_admits_past_its_first_worker_no_more_than_its_measured_bytes_fit(main_module):
-    """A read whose step wants every worker it sized, sized by a worker's start measured before any starts
-    (Host's stated bytes, one), reopens in no more workers than its memory holds of the bytes its first
-    worker held as it started (`dew.data.workers.measured`), its main module run as Grain runs it: here a
-    module table of 256 MiB, which each worker holds (row 19872: no measure before a worker starts counts
-    such a table, and the read admitted every worker by the import alone)."""
-    import math
 
-    import jax
-    import optax
-    from recording import RecordingTracker
-    from test_data_mixtures import Indexed, Regression
+def test_automatic_loading_sizes_its_workers_by_its_first_real_workers_bytes(main_module):
+    """A read that would start workers starts its first, a real one, and sizes the rest by the bytes it holds
+    once it has read (`dew.data.workers.first_worker_bytes`): its main module run as Grain runs it, here a
+    module table of 192 MiB (row 19872), and the corpus its records carry, 64 MiB read from memory (row
+    19891), as many as the memory holds; none where it holds none though it holds the least a worker holds
+    (row 19892)."""
+    import grain.python as pygrain
+    import numpy as np
 
-    from dew.data import Loading, Memory
-    from dew.data.compile import compile
-    from dew.data.pipeline import Pipeline
-    from dew.telemetry.records import ReadTimed
-    from dew.training import Layout, Trainer, TrainerAdvanced
+    from dew.data import Loading
 
-    main_module("held = bytearray(b'\\x01') * (256 * 2**20)\n")
-    host = Host(8, 64 * 2**30, worker_start=1e-6, worker_bytes=1)
-    chain = Pipeline(Memory(Indexed(1, 512))).shuffle(1).map(slowed).repeat(4).batch(8)
-    read = compile(chain, read="memory", loading=Loading(workers="auto", host=host, ram_budget_mb=2048),
-                   steps=20)
-    assert read.reading is not None and read.reading.loading.worker_count == 8
-    sized = read.reading.loading.sized
-    assert sized is not None
-    tracker = RecordingTracker()
-    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), tracker=tracker,
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-    trainer.fit(read, steps=20, log_every=1)
-    held = workers.measured(sized.reports)
-    assert held is not None and held >= 192 * 2**20, held
-    fits = sized.budget // (held + sized.buffers)
-    [reopened] = [value for _, value in tracker.artifacts if isinstance(value, ReadTimed)]
-    kept_up = min(8, math.ceil(reopened.python_seconds / reopened.step_seconds) + 1)
-    assert 1 < fits < kept_up and reopened.workers == fits, (fits, kept_up, reopened)
+    main_module("held = bytearray(b'\\x01') * (192 * 2**20)\n")
+    records = pygrain.MapDataset.source(np.ones((64, 2**18), np.float32)).to_iter_dataset()
+    host = Host(8, 64 * 2**30, worker_start=1e-6)
+
+    def sized(budget: int) -> Loading:
+        loading = Loading(workers="auto", host=host, ram_budget_mb=budget)
+        return loading.resolved(records, reads=1, batches=10**6)
+
+    spread = sized(1024)
+    assert spread.sized is not None
+    held, buffers = spread.sized.worker_bytes, spread.sized.buffers
+    assert held >= (192 + 48) * 2**20, held
+    assert 0 < spread.worker_count == spread.sized.budget // (held + buffers) < 8, (spread.worker_count, held)
+    # Room for the least a worker holds, which imports alone, and none for the first real one.
+    tight = sized((held + buffers) // 2**20 - 96)
+    assert tight.sized is not None and tight.worker_count == 0
+    assert tight.sized.worker_bytes + tight.sized.buffers > tight.sized.budget
