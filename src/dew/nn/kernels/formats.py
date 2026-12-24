@@ -1408,7 +1408,7 @@ class MxFp8Bank(_Packed):
     """Prepacked OCP MXFP8 expert weight bank (`[..., depth, width]` stored K-major as `codes`
     `[..., width, depth]` float8_e4m3fn and untiled `scales` `[..., width, depth // 32]` float8_e8m0fnu):
     1.03125 bytes/param, quantized once before serving (`dew.quantization.mxfp8_experts`) and consumed
-    directly by `mxfp8_grouped` without per-step weight quantization or 128-row block padding."""
+    directly by Rime's GEMM reading its planes where they lie (`gemm._rime_mxfp8`), never decoded a step."""
 
     codes: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray
