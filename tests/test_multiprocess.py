@@ -401,6 +401,21 @@ def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_
 
 
 @pytest.mark.distributed
+def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_together(tmp_path):
+    """A decision server over weights two processes hold keeps one shared part a process (`kept_parts`),
+    each process asking over its states in its own order, so the second and third passes find one process's
+    part held and the other's not: both fill together, every pass computing each process's own part, and
+    each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    from reference_error import assert_rows_near
+
+    reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
+                       script=Path(__file__).with_name("serving_pool_worker.py"))
+    for report in reports:
+        assert report["computed"] == [1, 2, 3], report
+        assert_rows_near(np.asarray(report["numbers"]), np.asarray(report["alone"]), "kept", scaled=1e-5)
+
+
+@pytest.mark.distributed
 def test_a_pool_draws_its_rollouts_ahead_from_one_server_it_steps_together(tmp_path):
     """A GRPO run over two processes whose rollouts are served (`RolloutScheduler.served`) draws them from
     one server over both processes' devices, which every process steps together on its run's own thread

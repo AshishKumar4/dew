@@ -533,6 +533,37 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
         _task(shared=False).scoring(kept_parts=1)
 
 
+def asked_one(server, state: str, name: str) -> tuple[dict, float | None]:
+    """`server`'s response to one request over `state` asking `name`, served alone, and how many parts it
+    has computed (`KeptParts.metrics`)."""
+    future = server.submit({"state": state, "questions": {name: WIRE[name]}})
+    server.run()
+    return future.result(), server.metrics().get("served/kept_parts/computed")
+
+
+@pytest.mark.parametrize("peer", ["holds no part", "continues none"])
+def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer, monkeypatch):
+    """A server keeping parts over a pool's weights (`KeptParts.pooled`) runs each pass as every process
+    does (`from_every_process`, a peer's vote beside its own): a peer whose part is not held has it compute
+    its own again in that pass's fill, though it holds it; a peer whose pass continues no part has it score
+    its rows whole. Each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    from dew.decision import kept_parts
+
+    task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
+    plain = ScoringServer(*task.scoring())
+    scoring, variables = task.scoring(kept_parts=1)
+    assert scoring.kept is not None
+    scoring.kept.pooled = True
+    votes = {"holds no part": True, "continues none": False}[peer]
+    monkeypatch.setattr(kept_parts, "from_every_process", lambda own: [own, votes])
+    server = ScoringServer(scoring, variables)
+    answers = [asked_one(server, TICKET, name) for name in ("team", "team", "urgent")]
+    alone = [asked_one(plain, TICKET, name)[0] for name in ("team", "team", "urgent")]
+    assert [computed for _, computed in answers] == ([1, 2, 3] if peer == "holds no part" else [None] * 3)
+    for (answer, _), want in zip(answers, alone, strict=True):
+        assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
+
+
 def test_kept_parts_hold_no_weights_a_reload_let_go():
     """The parts a server keeps (`KeptParts`) hold the weights that computed them weakly: weights let go, as
     a reload lets the served ones go, are freed before the next pass, which computes the part again under the
