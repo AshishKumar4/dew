@@ -5,6 +5,8 @@ by ci.py by its path, as its neighbours are; it loads the neighbours these read 
 the rest), which ci.py takes from it: one module of each serves both files, so a test that patches one
 patches every caller's."""
 
+import collections
+import concurrent.futures
 import dataclasses
 import functools
 import hashlib
@@ -151,16 +153,19 @@ drawn alone (`site_inputs`), so a judge's green recorded while they did not keys
 more."""
 
 
-def key_parts(name: str, split: str, depends: list[str],
-              reading: Reading | None = None) -> list[tuple[str, bytes]]:
+def key_parts(name: str, split: str, depends: list[str], reading: Reading | None = None,
+              stated: Mapping[str, str] | None = None) -> list[tuple[str, bytes]]:
     """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
-    named: each input by its path (`inputs`, its path and what `reading` finds of it), a test node by `node`,
+    named: each input by its path (`inputs`, its path and what `reading` finds of it, or, of a run on another
+    host, what that host `stated` of it: `left_ran`), a test node by `node`,
     a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
     a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
     lookup that misses says changed (`changed_parts`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
-    parts = [(path, path.encode() + reading.part(path)) for path in inputs(grading.owning(name), depends)]
+    parts = [(path, path.encode() + (bytes.fromhex(stated[path]) if stated is not None and path in stated
+                                     else reading.part(path)))
+             for path in inputs(grading.owning(name), depends)]
     if "::" in name:
         parts.append(("node", name.encode()))
     if not split:
@@ -741,17 +746,16 @@ def revocation_targets(
 
 def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) -> tuple[str, dict[str, str]]:
     """The row whose earlier greens red run `row_` revokes, and the name of the epoch it is to begin there on
-    each class it revokes them on, a fresh one, known before anything begins it: itself on its own class
-    `held`. A check-1 site's red (a map task's, its judge's, its run inline) revokes the site's
-    verdict, its judge's row (`_site_judge`), on every class beside a lookup reads (`classes`), as a judge on
-    any of them pooled draws of its class: a site pooled on one class and failing inline on another stands on
-    neither (2026-12-13). A judge that asks for its later map tasks (`more`) has given no verdict of the
-    site's yet."""
+    each class it revokes them on, a fresh one, known before anything begins it: itself, on its own class
+    `held` and every other a lookup reads (`classes`), as a green of any stands for them all. A check-1 site's
+    red (a map task's, its judge's, its run inline) revokes the site's verdict, its judge's row
+    (`_site_judge`). A judge that asks for its later map tasks (`more`) has given no verdict of the site's
+    yet, and revokes its own class's."""
     name = row_["name"]
     site = invocation.SITE.fullmatch(parsed_row(name)[2])
-    alone = site is None or (site["start"] is None and row_.get("more"))
+    asks = site is not None and site["start"] is None and row_.get("more")
     place = name if site is None or site["start"] is None else _site_judge(python, name)
-    return place, {each: uuid.uuid4().hex for each in ([held] if alone else [held, *classes])}
+    return place, {each: uuid.uuid4().hex for each in ([held] if asks else [held, *classes])}
 
 
 Reds = Mapping[str, tuple[str, dict[str, str]]]
@@ -892,6 +896,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
+        if os.environ.get(RAN):
+            left_ran(python, rows, log, common, opened, unkeyed, changed)
         return {r["name"] for r in rows if due(r) and head_commit() is not None}
     kept = digest_table(token, until)
     try:
@@ -899,6 +905,132 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
                        reds=reds, held_class=held_class)
     finally:
         kept()
+
+
+RAN = "DEW_RAN"
+"""The directory where a task whose host holds no token of the cache's (a public runner's, shard_task.py)
+leaves what each green row of it ran on (`left_ran`)."""
+
+
+def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
+             unkeyed: Container[str], changed: Collection[str]) -> None:
+    """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
+    the cache's token records it (`keep`): each input its key would name, what this host finds of those no
+    other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
+    than that task's is no plan's to reuse: with every input's own, a train's 571 rows came to 65 MB. Its
+    peak is left out, as it is the runner's whole, other tasks' beside it."""
+    executed = followed.recorded(log, installed(python), MIRRORED)
+    if opened is not None:
+        read = {read for ran in executed.values() for read in ran["depends"] or ()}
+        opened = opened | native_inputs(opened, read)
+    reading, into = Reading(), Path(os.environ[RAN])
+    for row_ in (each for each in rows if each["exitCode"] == 0):
+        file = grading.owning(parsed_row(row_["name"])[1])
+        run = run_of(python, row_, row_["name"], executed, opened, changed)
+        if file in unkeyed or run.ran["depends"] is None:
+            continue
+        stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
+        into.mkdir(parents=True, exist_ok=True)
+        part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
+        part.write_text(json.dumps(
+            {"python": python, "common": common, "class": device_class(), "ran": run.ran,
+             "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
+             "stated": stated, "beside": beside_code(file, run.ran["depends"], stated, reading)}))
+        part.replace(part.with_suffix(".json"))
+
+
+HOSTS = ("limit:", followed.LINKER_CACHE, followed.PROBED)
+"""The inputs whose answer is the host's own, whatever the commit and its locks: its limits, the libraries it
+links, and what stood where a run probed."""
+
+
+def beside_code(file: str, depends: list[str], stated: Container[str], reading: Reading) -> dict[str, str]:
+    """What `reading` finds of test file `file`'s inputs, given that its run executed or read `depends`, but
+    its code units, which are the commit's text, and those its host `stated`: a digest of each kind's."""
+    found = collections.defaultdict(hashlib.sha256)
+    for path in inputs(file, depends):
+        if followed.CODE not in path and path not in stated:
+            kind, named, _ = path.partition(":")
+            found[kind if named else "file"].update(path.encode() + reading.part(path))
+    return {kind: digest.hexdigest() for kind, digest in found.items()}
+
+
+def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequence[str],
+         since: float) -> tuple[list[dict], collections.Counter[str]]:
+    """Take what another host's runs of this commit's rows came to, as their own tasks would have. Each red,
+    of which `left` holds the row and its Python alone, ends its row's epoch on every class a lookup reads
+    (`classes`). Each green (`left_ran`) is recorded on that host's class: its inputs digested here, but those
+    only that host could tell. One that shared other inputs than this checkout's rows (`shared`, by Python) or
+    ran on others beside its code is not, nor one whose epoch cannot be read or began after `since`, the time
+    of its plan, as a red of it may have begun that. Returns the reds' rows, with what they ask of trainci's
+    outbox (`requested`), and how many greens were kept, and how many not, by why."""
+    token, reading = os.environ["DEW_XLA_CACHE_TOKEN"], Reading()
+    commons = {python: shared(python) for python in {each["python"] for each in left}}
+    greens, reds = [], []
+    for each in left:
+        python, row_ = each["python"], each["row"]
+        if row_["exitCode"] == 0:
+            greens.append(each)
+            continue
+        reds.append(row_)
+        place, names = revocation(python, row_, classes[0], classes)
+        if outboxed():
+            requested(python, [row_], {row_["name"]: (place, names)}, commons[python])
+        if UNREAD in revokers(python, row_, place, names, commons[python], token).values():
+            raise Unread(f"no epoch revoked for {row_['name']}: an earlier green of it may stand")
+    kept = digest_table(token)
+
+    def one(each: Mapping) -> str:
+        python, row_, common = each["python"], each["row"], each["common"]
+        if common != commons[python]:
+            return "other shared inputs"
+        file = grading.owning(parsed_row(row_["name"])[1])
+        here = beside_code(file, each["ran"]["depends"], each["stated"], reading)
+        if differ := {kind for kind, _ in here.items() ^ each["beside"].items()}:
+            return f"other inputs of kind {', '.join(sorted(differ))}"
+        run = Run(row_["name"], each["ran"], [], None, reading, each["stated"])
+        key = hashed(common, run.parts or [])
+        current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
+        if current in (None, UNREAD):
+            return "no epoch of its own"
+        if getattr(current, "at", 0.0) > since:  # One begun here just now is a bare name.
+            return "an epoch begun since its plan"
+        _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
+        return "kept" if green else "not written"
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            return reds, collections.Counter(pool.map(one, greens))
+    finally:
+        kept()
+
+
+def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: str, common: str,
+                 current: str | None, token: str, until: float | None) -> tuple[bytes, bool]:
+    """Row `row_`'s record of its `run` on class `held`, in epoch `current`, written where its key, its last
+    run's and its shared inputs' are read (`write_result`), and its key by itself for a green: its body, and
+    whether the store took it."""
+    ran, parts, green = run.ran, run.parts, row_["exitCode"] == 0
+    stated = (run.why or None) if key is None and green else None
+    # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
+    kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")}
+    body = json.dumps({"key": key, "why": stated,
+                       "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
+                       "parts": run.digests,
+                       **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
+                          else {}),
+                       "shared": SHARED_PARTS.get(common),
+                       **({"read": run.read} if ran["depends"] is None and run.read is not None else {}),
+                       "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
+                       "arena": ran.get("arena") if green else None,
+                       "epoch": current}).encode()
+    ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
+    kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
+    if kept_green and key is not None:
+        # Its key alone: the green itself is read where every green is (`green_key`), validated there.
+        written(records.last_green_key(python, row_["name"], held, common), token,
+                json.dumps({"key": key}).encode(), until=until)
+    return body, kept_green
 
 
 MIRRORED = (
@@ -989,25 +1121,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             current = None
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
-        stated = (why or None) if key is None and row_["exitCode"] == 0 else None
-        # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
-        kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")}
-        body = json.dumps({"key": key, "why": stated,
-                           "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
-                           "parts": run.digests,
-                           **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
-                              else {}),
-                           "shared": SHARED_PARTS.get(common),
-                           **({"read": run.read} if ran["depends"] is None and run.read is not None else {}),
-                           "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
-                           "arena": ran.get("arena") if row_["exitCode"] == 0 else None,
-                           "epoch": current}).encode()
-        ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
-        kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
-        if kept_green and key is not None:
-            # Its key alone: the green itself is read where every green is (`green_key`), validated there.
-            written(records.last_green_key(python, row_["name"], held, common), token,
-                    json.dumps({"key": key}).encode(), until=until)
+        body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until)
         if key is not None and row_["name"] not in unnamed:
             if due(row_):
                 if kept_green and not baselined(python, row_["name"], held, row_, green=key):
@@ -1032,12 +1146,17 @@ class Run:
     """Each reason those are unknown."""
     read: list[str] | None
     """What the run read, for a row that keys on nothing."""
+    reading: Reading | None = None
+    """What reads its inputs here, one its own where none is given."""
+    stated: Mapping[str, str] | None = None
+    """What the host it ran on stated of its inputs, where that is another (`left_ran`)."""
 
     @functools.cached_property
     def parts(self) -> list[tuple[str, bytes]] | None:
         """Its key's parts, None where its inputs are unknown."""
         _, name, split = parsed_row(self.place)
-        return None if self.ran["depends"] is None else key_parts(name, split, self.ran["depends"])
+        return None if self.ran["depends"] is None else key_parts(
+            name, split, self.ran["depends"], self.reading, self.stated)
 
     @functools.cached_property
     def digests(self) -> dict[str, str] | None:

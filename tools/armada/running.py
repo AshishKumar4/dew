@@ -326,8 +326,12 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
                 held_class: str | None = None, until: float | None = None) -> list[dict]:
     """The green rows of `tests` in `group` recorded on these inputs on this host's class (`reused`), those
     its plan kept read where it found them (`kept`), said, each one's run (its class and key) in `named` by
-    its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`)."""
+    its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`), its
+    modules' units those its commit's table holds (`read_tables`): digested again by each task, they took it
+    six seconds, a train's thousand tasks two core-hours."""
     kept = kept or {}
+    if (token := os.environ.get("DEW_XLA_CACHE_TOKEN")) and "DEW_XLA_CACHE_URL" in os.environ:
+        ci.run_keys.read_tables(token, until)
     reading = ci.run_keys.Reading() if reading is None else reading
     rows = [found for name in tests
             if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named,
@@ -853,7 +857,8 @@ def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, roo
         **environ, **ci.site_environment(site, tests), "DEW_EXECUTED_LOG": str(log),
         "PYTEST_DEBUG_TEMPROOT": root,
         "DEW_COLLECTED": str(collection), "DEW_UNRECORDED": str(unrecorded), "DEW_PYTEST_PID": str(pid),
-        "DEW_STACKS_READER": str(os.getpid()), **({ci.progress.SET_ASIDE: str(aside)} if aside else {}),
+        "DEW_STACKS_READER": str(os.getpid()), ci.run_keys.RAN: "",
+        **({ci.progress.SET_ASIDE: str(aside)} if aside else {}),
         **({ci.invocation.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})}), site)
     if network:
         return {key: value for key, value in environment.items() if key not in ci.invocation.CLOSED_HUB}
