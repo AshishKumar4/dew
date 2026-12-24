@@ -306,16 +306,21 @@ def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(p
     def whole(shape) -> jax.ShapeDtypeStruct:
         return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
 
+    router = Router(num_experts=experts, in_features=width, top_k=8)
+
+    def routed(params, x):
+        return router.apply({"params": params}, x, method=Router.logits)
+
+    def read(values, at, queries, bias):
+        return mixed_sources.portable_departure(values, (1.0, 0.5, 0.5), at, queries, bias=bias,
+                                                norm_eps=1e-6, scaled=True)[0]
+
     if product == "router":
-        router = Router(num_experts=experts, in_features=width, top_k=8)
         params = jax.tree.map(lambda leaf: whole(leaf.shape), nn.unbox(
             jax.eval_shape(router.init, jax.random.key(0), jnp.ones((16, width), jnp.float32)))["params"])
-        step, args, broadcast = (lambda params, x: router.apply({"params": params}, x, method=Router.logits),
-                                 (params, tokens), 8 * width * experts * 4)
+        step, args, broadcast = routed, (params, tokens), 8 * width * experts * 4
     else:
-        step = (lambda values, at, queries, bias: mixed_sources.portable_departure(
-            values, (1.0, 0.5, 0.5), at, queries, bias=bias, norm_eps=1e-6, scaled=True)[0])
-        args = ((tokens,) * 3, whole((knots,)), whole((knots, width)), whole((knots, 3, width)))
+        step, args = read, ((tokens,) * 3, whole((knots,)), whole((knots, width)), whole((knots, 3, width)))
         broadcast = 8 * knots * width * 4
     with compiling_for("sm80", mesh), nn.logical_axis_rules(DEFAULT_RULES):
         compiled = jax.jit(step).lower(*args).compile()
@@ -326,7 +331,7 @@ def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(p
                 if (each.custom_call_target or "").startswith("__cublas")]
     memory = compiled_memory(compiled)
     assert not moved and not products, (moved, products)
-    assert memory is not None and memory.temp_size_in_bytes < broadcast, (memory, broadcast)
+    assert memory is not None and memory.temp < broadcast, (memory, broadcast)
 
 def _expert_layer(kind: str):
     """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so

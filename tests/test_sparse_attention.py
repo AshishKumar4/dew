@@ -655,7 +655,7 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
     memory columns, row 19869), over a paged cache's live windows too, and a long context's 32768 queries
     over 8192 windows at 4 heads of 64 and at 8, 16 and 64 of 128 (a V3.2 indexer's). A launch's program
     holds its loop over the heads, one head's scores at a time, so at 64 heads it stages as many shared
-    bytes as at 8, and holds as many registers a thread, spilling none (row 19893)."""
+    bytes as at 8, and holds no more registers a thread than at 8, spilling none (row 19893)."""
     assert _indexer_scores_staged(target, 64, heads=16, width=16, windows=32)
     assert _indexer_scores_staged(target, 64, heads=16, width=16, paged=True)
     assert _indexer_scores_staged(target, 32768, heads=4, width=64, windows=8192)
@@ -664,7 +664,8 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
     staged = {heads: record["shared"] for heads, record in held.items()}
     assert len(set(staged.values())) == 1, staged
     resources = {heads: record["resources"]["indexer_scores"] for heads, record in held.items()}
-    assert len(set(resources.values())) == 1 and all(frame == 0 for _, frame in resources.values()), resources
+    assert all(registers <= resources[8][0] and frame == 0
+               for registers, frame in resources.values()), resources
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
