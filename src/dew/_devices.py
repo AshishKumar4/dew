@@ -322,13 +322,15 @@ def pool_statement() -> dict[str, JSON]:
     """The pool's share this process planned against and its source, which a plan records: `named`, a
     fraction the run named; `dew` or `sized`, Dew's share written as Dew prepared the process
     (`write_share`); `jax`, JAX's default, where the backend opened before anything wrote one; `platform`,
-    the platform's allocator, which holds no pool and no share; and a process that opens no CUDA backend of
-    XLA's, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
-    CPU's, ROCm's), or one JAX_PLATFORMS puts elsewhere beside it (the CPU, Rime's plugin)."""
-    if not cuda_plugin() or not runs_on_gpu(os.environ, XLA_GPU_PLATFORMS):
-        import jax
+    the platform's allocator, which holds no pool and no share; and a process whose backend is not XLA's CUDA
+    one, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
+    CPU's, ROCm's), or one JAX opened another backend for beside it (the CPU of a host with no GPU, or asked
+    for; Rime's plugin). Asked once the backend is open, which it opens otherwise."""
+    import jax
 
-        return {"share": None, "source": jax.default_backend()}
+    # JAX says 'gpu' of ROCm's backend too.
+    if (opened := jax.default_backend()) != "gpu" or not cuda_plugin():
+        return {"share": None, "source": opened}
     if allocator() == "platform":
         return {"share": None, "source": "platform"}
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)
