@@ -12,56 +12,16 @@ from jax import lax
 from .common import AttrInput, CompositeOut, _emit, _silu_f32, _take_optional
 
 
-def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
-                     g: jax.Array | None, beta: jax.Array | None, skip: jax.Array | None,
-                     *, decay: str, delta_rule: bool) -> tuple[jax.Array, jax.Array]:
-    # h: [..., Dk, Dv], q/k: [..., Dk], v: [..., Dv]; g is base-2 log decay (`ex2` in PTX).
-    if decay == "per_head" and g is not None:
-        h = h * jnp.exp2(g[..., None, None])
-    elif decay == "per_key_dim" and g is not None:
-        h = h * jnp.exp2(g[..., :, None])
-    if delta_rule and beta is not None:
-        pred = jnp.einsum("...k,...kv->...v", k, h)
-        upd = (v - pred) * beta[..., None]
-        h = h + jnp.einsum("...k,...v->...kv", k, upd)
-    else:
-        h = h + jnp.einsum("...k,...v->...kv", k, v)
-    y = jnp.einsum("...k,...kv->...v", q, h)
-    if skip is not None:
-        y = y + skip[..., None] * v
-    return y, h
-
-
-def _recurrence_step_decomp(*operands: jax.Array, decay: str, delta_rule: bool, has_skip: bool,
-                            has_state_in: bool, has_state_out: bool, has_active: bool = False,
-                            accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
-    del accurate, uses_pdl
-    q, k, v = operands[:3]
-    bsz, heads, dk = q.shape
-    dv = v.shape[2]
-    (h_opt, g_opt, b_opt, s_opt, act_opt), _ = _take_optional(
-        operands, 3, has_state_in, decay != "none", delta_rule, has_skip, has_active)
-    h_in = h_opt.astype(jnp.float32) if h_opt is not None else jnp.zeros((bsz, heads, dk, dv), jnp.float32)
-    g = g_opt.astype(jnp.float32) if g_opt is not None else None
-    beta = b_opt.astype(jnp.float32) if b_opt is not None else None
-    skip = s_opt.astype(jnp.float32)[None, :] if s_opt is not None else None
-    y, h_out = _step_update_f32(h_in, q.astype(jnp.float32), k.astype(jnp.float32),
-                                v.astype(jnp.float32), g, beta, skip,
-                                decay=decay, delta_rule=delta_rule)
-    y_io = y.astype(q.dtype)
-    if act_opt is not None:
-        active = act_opt.astype(jnp.bool_)
-        y_io = jnp.where(active[:, None, None], y_io, jnp.zeros((), y_io.dtype))
-        h_out = jnp.where(active[:, None, None, None], h_out, h_in)
-    return (y_io, h_out) if has_state_out else y_io
-
-
 def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
-                    decay: str = "per_head", delta_rule: bool = True, has_skip: bool = False,
-                    has_state_in: bool = True, has_state_out: bool = True,
-                    has_active: bool = False, accurate: bool = False,
+                    meaning: Callable[..., tuple[jax.Array, jax.Array]], decay: str = "per_head",
+                    delta_rule: bool = True, has_skip: bool = False, has_state_in: bool = True,
+                    has_state_out: bool = True, has_active: bool = False, accurate: bool = False,
                     uses_pdl: bool = False) -> CompositeOut:
-    """Emit `rime.recurrence_step` single-step decode update."""
+    """Emit `rime.recurrence_step`, a decode token's update of its formed queries, keys and values `[B, H,
+    D]`, the state `[B, H, Dk, Dv]`, the base-2 log decay, the write gate, the skip's `D` and the rows'
+    activity, each where its attribute states one; its results the output and the state. Its decomposition
+    is its caller's `meaning`, the decode step's own arithmetic
+    (`dew.nn.kernels.recurrence.step_reference`)."""
     attrs: dict[str, bool | str] = {
         "decay": decay,
         "delta_rule": delta_rule,
@@ -73,7 +33,7 @@ def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
     }
     if has_active:
         attrs["has_active"] = True
-    return _emit("rime.recurrence_step", _recurrence_step_decomp, q, k, v, *extra, **attrs)
+    return _emit("rime.recurrence_step", meaning, q, k, v, *extra, **attrs)
 
 
 def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
@@ -87,56 +47,6 @@ def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[ja
     conv, history `[S, B, K - 1, C]`. Its decomposition is its caller's `meaning`, the decode step's own
     arithmetic (`dew.nn.kernels.recurrence.steps`)."""
     return _emit("rime.recurrence_step_staged", meaning, *operands, **attrs)
-
-
-def _recurrence_step_pool_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
-                                 has_skip: bool, accurate: bool,
-                                 uses_pdl: bool) -> tuple[jax.Array, jax.Array]:
-    del accurate, uses_pdl
-    q, k, v, pool, src_slots, dst_slots = operands[:6]
-    (g_opt, b_opt, s_opt), _ = _take_optional(operands, 6, decay != "none", delta_rule, has_skip)
-    g = g_opt.astype(jnp.float32) if g_opt is not None else None
-    beta = b_opt.astype(jnp.float32) if b_opt is not None else None
-    skip = s_opt.astype(jnp.float32)[None, :] if s_opt is not None else None
-    h_in = pool[src_slots].astype(jnp.float32)
-    y, h_out = _step_update_f32(h_in, q.astype(jnp.float32), k.astype(jnp.float32),
-                                v.astype(jnp.float32), g, beta, skip,
-                                decay=decay, delta_rule=delta_rule)
-    return y.astype(q.dtype), pool.at[dst_slots].set(h_out)
-
-
-def recurrence_step_pool(q: jax.Array, k: jax.Array, v: jax.Array, pool: jax.Array,
-                         src_slots: jax.Array, dst_slots: jax.Array, *extra: jax.Array,
-                         decay: str = "per_head", delta_rule: bool = True, has_skip: bool = False,
-                         accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Emit `rime.recurrence_step_pool` slot-indexed state-pool decode."""
-    return _emit(
-        "rime.recurrence_step_pool", _recurrence_step_pool_decomp,
-        q, k, v, pool, src_slots, dst_slots, *extra,
-        decay=decay, delta_rule=delta_rule, has_skip=has_skip, accurate=accurate, uses_pdl=uses_pdl)
-
-
-def _recurrent_seq_f32(q: jax.Array, k: jax.Array, v: jax.Array, g: jax.Array | None,
-                       beta: jax.Array | None, skip: jax.Array | None, h0: jax.Array,
-                       *, decay: str, delta_rule: bool) -> tuple[jax.Array, jax.Array]:
-    # q, k: [BH, T, Dk], v: [BH, T, Dv], h0: [BH, Dk, Dv]
-    def scan_body(h: jax.Array, xs: tuple[jax.Array, ...]) -> tuple[jax.Array, jax.Array]:
-        qt, kt, vt, gt, bt = xs
-        y, h_next = _step_update_f32(h, qt, kt, vt, gt if decay != "none" else None,
-                                     bt if delta_rule else None, skip,
-                                     decay=decay, delta_rule=delta_rule)
-        return h_next, y
-
-    seq = q.shape[1]
-    dummy = jnp.zeros((seq,), dtype=jnp.float32)
-    g_seq = g.swapaxes(0, 1) if g is not None else dummy
-    b_seq = beta.swapaxes(0, 1) if beta is not None else dummy
-    h_final, ys = lax.scan(
-        scan_body,
-        h0,
-        (q.swapaxes(0, 1), k.swapaxes(0, 1), v.swapaxes(0, 1), g_seq, b_seq),
-    )
-    return ys.swapaxes(0, 1), h_final
 
 
 def _chunks(x: jax.Array, nchunks: int, work) -> jax.Array:
@@ -232,55 +142,6 @@ def recurrence(*operands: jax.Array, stage: str = "inter_chunk_state", decay: st
     return _emit(
         "rime.recurrence", _recurrence_decomp, *operands,
         stage=stage, decay=decay, delta_rule=delta_rule, chunk_size=chunk_size, uses_pdl=uses_pdl)
-
-
-def _recurrence_bwd_decomp(*operands: jax.Array, decay: str, delta_rule: bool, has_skip: bool,
-                           has_state_in: bool, has_state_out: bool, num_heads: int,
-                           accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
-    del has_state_in, accurate, uses_pdl
-    q, k, v, dout, h_states = operands[:5]
-    bh, _seq, dk = q.shape
-    dv = v.shape[2]
-    (dh_opt, g_opt, b_opt, s_opt), _ = _take_optional(
-        operands, 5, has_state_out, decay != "none", delta_rule, has_skip)
-    dh_final = (dh_opt.reshape(bh, dk, dv).astype(jnp.float32)
-                if dh_opt is not None else jnp.zeros((bh, dk, dv), jnp.float32))
-    g = g_opt.astype(jnp.float32) if g_opt is not None else None
-    beta = b_opt.astype(jnp.float32) if b_opt is not None else None
-    skip = s_opt.astype(jnp.float32) if s_opt is not None else None
-    skip_bh = jnp.tile(skip, bh // num_heads) if skip is not None else None
-    h0 = h_states[:, 0].reshape(bh, dk, dv).astype(jnp.float32)
-
-    def fwd_all(qi: jax.Array, ki: jax.Array, vi: jax.Array, h0i: jax.Array,
-                gi: jax.Array | None, bi: jax.Array | None,
-                si: jax.Array | None) -> tuple[jax.Array, jax.Array]:
-        return _recurrent_seq_f32(qi, ki, vi, gi, bi, si, h0i, decay=decay, delta_rule=delta_rule)
-
-    _, vjp_fn = jax.vjp(fwd_all, q.astype(jnp.float32), k.astype(jnp.float32), v.astype(jnp.float32),
-                        h0, g, beta, skip_bh)
-    dq, dk_out, dv_out, dh0, dg, dbeta, dskip = vjp_fn((dout.astype(jnp.float32), dh_final))
-    rets: list[jax.Array] = [dq.astype(q.dtype), dk_out.astype(k.dtype), dv_out.astype(v.dtype)]
-    if has_state_out:
-        rets.append(dh0.reshape(bh, dk * dv))
-    if dg is not None:
-        rets.append(dg)
-    if dbeta is not None:
-        rets.append(dbeta)
-    if dskip is not None:
-        rets.append(dskip)
-    return tuple(rets)
-
-
-def recurrence_bwd(q: jax.Array, k: jax.Array, v: jax.Array, dout: jax.Array,
-                   h_states: jax.Array, *extra: jax.Array, decay: str = "per_head",
-                   delta_rule: bool = True, has_skip: bool = False, has_state_in: bool = True,
-                   has_state_out: bool = False, num_heads: int = 1, accurate: bool = False,
-                   uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.recurrence_bwd` reverse recurrent backward."""
-    return _emit(
-        "rime.recurrence_bwd", _recurrence_bwd_decomp, q, k, v, dout, h_states, *extra,
-        decay=decay, delta_rule=delta_rule, has_skip=has_skip, has_state_in=has_state_in,
-        has_state_out=has_state_out, num_heads=num_heads, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
