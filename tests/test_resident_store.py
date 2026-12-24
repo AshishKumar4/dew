@@ -1,11 +1,11 @@
 """A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of like
-layers stacked there as its one-stage scan reads it, stacked by stage, before it is placed, and one a task
-owns on the devices (a load's) at its load, through the host, and the cache its holders open so, which each
-step reads and writes where they lie (row 14219), one body a run in the step's program, drawing what the
-stack run unrolled draws over the same store; a store a task borrows on the devices a layer at a time is
-read where the caller's arrays lie, its layers unrolled, as a host-memory layout's and a training split's
-are; the weights a released server's reload borrows are read where they lie where laid out as it holds
-them."""
+layers its decode scans stacked there as its one-stage scan reads it, stacked by stage, before it is placed,
+and one a task owns on the devices (a load's) at its load, through the host, and the cache its holders open
+so, which each step reads and writes where they lie (row 14219), one body a run in the step's program,
+drawing what the stack run unrolled draws over the same store; a store a task borrows on the devices a layer
+at a time is read where the caller's arrays lie, its layers unrolled, as a host-memory layout's and a
+training split's are; the weights a released server's reload borrows are read where they lie where laid out
+as it holds them."""
 
 import functools
 
@@ -66,17 +66,20 @@ def step_products(model: CausalTransformer, held) -> int:
     return sum(each.primitive.name == "dot_general" for each in programs.equations(traced.jaxpr))
 
 
-@pytest.mark.parametrize("stack", [periodic_hybrid_model, looped_model], ids=["periodic", "looped"])
-def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
-    """A decode over a store held on the host, its run naming no layer scan, holds each run of like layers
-    once: a stack twice as deep steps through as many products, and draws the tokens its layers draw
-    unrolled. A store borrowed on the devices stacks none: it steps through its layers one by one, each leaf
-    its caller holds read where it lies but the projections a call packs."""
+@pytest.mark.parametrize(("stack", "named"), [
+    (periodic_hybrid_model, {"layer_scan": "scanned"}), (looped_model, {})], ids=["periodic", "looped"])
+def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack, named):
+    """A decode over a store held on the host, where its run names the layer scan, or its decoder is looped
+    and its run names none, holds each run of like layers once: a stack twice as deep steps through as many
+    products, and draws the tokens its layers draw unrolled. No scan named, a store borrowed on the devices
+    stacks none: it steps through its layers one by one, each leaf its caller holds read where it lies but
+    the projections a call packs."""
     shallow, deep = (functools.partial(stack, periods=periods) for periods in (2, 4))
-    host = host_task(shallow), host_task(deep)
-    products = [step_products(task.model, resident(task.model, task.variables)) for task in host]
+    with generation.chosen(**named):
+        host = host_task(shallow), host_task(deep)
+        products = [step_products(task.model, resident(task.model, task.variables)) for task in host]
+        drawn = host[1](PROMPTS[0], BUDGETS[1], key=0).host()
     assert products[0] == products[1] > 0
-    drawn = host[1](PROMPTS[0], BUDGETS[1], key=0).host()
     with generation.chosen(layer_scan="plain"):
         unrolled = host_task(deep)(PROMPTS[0], BUDGETS[1], key=0).host()
     np.testing.assert_array_equal(drawn.tokens, unrolled.tokens)
@@ -91,6 +94,7 @@ def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
     assert all(leaf.unsafe_buffer_pointer() == own.unsafe_buffer_pointer() for leaf, own in read)
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
     """A store a task owns on the devices (a load's, `projections.staged_owned`) has each run its scan reads
     stacked by stage through the host; no decode step stacks a run of its weights or states again (row 14219,
@@ -124,7 +128,8 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
     packed = packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables))
     layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(packed)
               if "layers_" in jax.tree_util.keystr(path)]
-    expected = staged_owned(bound.model, jax.tree.map(jnp.array, packed))
+    with generation.chosen(layer_scan="scanned"):
+        expected = staged_owned(bound.model, jax.tree.map(jnp.array, packed))
     sizes = sorted((allocated_bytes(leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(expected)
                     if "stages" in jax.tree_util.keystr(path)), reverse=True)
     banks, left, put, early = [], [], jax.device_put, 2
@@ -151,7 +156,7 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
             free = free - size if 2 * size <= free else 0
         return free
 
-    with monkeypatch.context() as patched:
+    with monkeypatch.context() as patched, generation.chosen(layer_scan="scanned"):
         patched.setattr(jax, "device_put", placed)
         patched.setattr(jax.Device, "memory_stats", lambda _: {
             "bytes_limit": 1 << 40, "bytes_in_use": 0, "pool_bytes": 1 << 40,

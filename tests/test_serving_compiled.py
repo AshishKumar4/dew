@@ -133,6 +133,36 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     assert pools and not kept, (pools, kept)
 
 
+@pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
+@pytest.mark.parametrize("target", ["sm90", "sm103"])
+def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders_alone(target, admitting):
+    """A server over weights loaded on the host, of more rows than XLA's product takes (16), its step compiled
+    for a GPU, no scan named: nothing in it writes a matrix of its weights, which each kernel reads where it
+    lies. Its layers scanned by default, every such step, and every one that admits a prompt, copied each of
+    them out of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows
+    on an H100 still turns two a layer (row 20007). A looped decoder's layers, which each pass of its block
+    scans, are stacked once, as it loads."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    decoder = wide_decoder(num_layers=3, max_seq_len=1024)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    looped = TextGeneration(decoder.clone(loop=Loop(steps=2)), loaded, sampling=GREEDY)
+    assert "stages" in looped.placed["params"]
+    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=32, capacity=1024)
+    matrices = {leaf.shape[-2:] for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)
+                if leaf_name(path) == "kernel"}
+    assert matrices
+    (module,) = hlo.compiled_modules(step_compiled(server, target, admitting=admitting))
+    every = list(hlo.instructions(module))
+    fused = {name for each in every if each.opcode == "fusion" for name in each.called}
+    copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
+              and each.opcode in ("copy", "copy-done", "dynamic-slice", "fusion", "async-done")
+              for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+              if (*part.dimensions[-2:],) in matrices]
+    assert not copied, copied
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("admitting", [False, True], ids=["decoding", "admitting"])
 def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting):
     """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
@@ -168,6 +198,7 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     assert not written, written
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100():
     """A server over loaded weights whose cache lies in host memory (`KVCache.offloaded`), its step compiled
     for an H100: each layer's keys and values are brought over by the scan's own index, behind the barrier
