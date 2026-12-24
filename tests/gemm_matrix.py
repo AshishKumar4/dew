@@ -1,6 +1,6 @@
 """GEMM's check-1 matrix (tests/kernel_matrix.py): each grouped-matmul kernel's training step on par with the
-reference: Rime's launches on a CUDA GPU, and the word-packed matrices' Mosaic launch, which decodes a
-lossless bf16 window's or ternary weights' words in its stages (`WORDS`), a case's `kernel` (`KERNELS`). A
+reference: Rime's launches on a CUDA GPU, a word-packed matrix's (a lossless bf16 window's or ternary
+weights') reading its words where they lie (`WORDS`), a case's `kernel` (`KERNELS`). A
 TPU's grouped and dense products are XLA's (`ragged_dot`, `dot`), the reference itself, so the TPU tier has no
 GEMM cells.
 
@@ -21,8 +21,8 @@ no Rime launch takes) the selector's own pick is the route, and the case is serv
 kernel's. What the route serves is read from the selector, not listed (`supported`): the step traced
 abstractly as the generation a case names, which the selector's requirements of each product answer. A
 word-packed matrix is multiplied by its own op's product (`gemm.window_product`,
-`gemm.ternary_weight_product`), whose kernels are its launch and XLA's, on the selector's own route: its rows'
-gradient is a plain product of the step's, which no word launch takes.
+`gemm.ternary_weight_product`), whose kernels are Rime's read of its words and XLA's, on the selector's own
+route: its rows' gradient is a plain product of the step's.
 """
 
 import contextlib
@@ -52,13 +52,13 @@ REFERENCE = "xla"
 CHOICES = frozenset({"grouped_matmul"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that its routes run its case's kernel
 (`KERNELS`) and that any choice outside `CHOICES` runs at XLA, which none does."""
-KERNELS = {"grouped_matmul": frozenset({"rime", "mosaic"})}
-"""The kernels under test of each choice the cells run, a cell its case's `kernel`: Rime's launches, and the
-word-packed matrices' Mosaic launch (`WORDS`)."""
+KERNELS = {"grouped_matmul": frozenset({"rime"})}
+"""The kernels under test of each choice the cells run, a cell its case's `kernel`: Rime's launches, a
+word-packed matrix's reading its words (`WORDS`) among them."""
 WORDS = {"window": window.WINDOW, "ternary": ternary.TERNARY_WEIGHT}
 """The word-packed matrices a case's `matrix` names beside the layouts, by their products' op: a lossless bf16
 window (`Bf16Window`) and ternary weights (`TernaryWeights`), each a dense `[depth, width]` matrix its own op
-multiplies (`_words`), whose launch takes no hook."""
+multiplies (`_words`), taking no hook."""
 WORD_CASE = ("dense", "plain", "bfloat16")
 """The form, hook and dtype of a word-packed matrix's case: a dense call of bfloat16 rows, no hook."""
 
@@ -252,10 +252,7 @@ def _reported(case: dict[str, str], kernel: str | None, *,
 def route_of(case: dict[str, str]) -> str | None:
     """The kernel the cell names for `case`'s route (its `kernel`), or None where the selector decides: the
     case's kernel where it takes every product of the training step, the forward, the input gradient and the
-    kernel gradient (one that does not, named, raises); a word-packed matrix's the selector's own (`WORDS`):
-    naming its launch would name it for its rows' gradient's plain product too, which no word launch takes."""
-    if case["matrix"] in WORDS:
-        return None
+    kernel gradient (one that does not, named, raises)."""
     reported = _reported(case, case["kernel"], forward=False)
     return case["kernel"] if isinstance(reported, list) and set(reported) == {case["kernel"]} else None
 
@@ -277,14 +274,15 @@ def supported(case: dict[str, str]) -> bool:
 CASES = (
     ('sm90', 'rime', 'dense', 'n-major', 'plain', 'bfloat16'),
     ('sm80', 'rime', 'grouped', 'k-major', 'bias', 'float16'),
-    ('sm80', 'mosaic', 'dense', 'ternary', 'plain', 'bfloat16'),
     ('sm90', 'rime', 'dense', 'k-major', 'row-scale', 'float16'),
+    ('sm80', 'rime', 'dense', 'window', 'plain', 'bfloat16'),
     ('sm80', 'rime', 'grouped', 'n-major', 'row-scale', 'bfloat16'),
-    ('sm90', 'mosaic', 'dense', 'window', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'ternary', 'plain', 'bfloat16'),
     ('sm90', 'rime', 'dense', 'n-major', 'bias', 'bfloat16'),
     ('sm90', 'rime', 'grouped', 'n-major', 'plain', 'float16'),
     ('sm90', 'rime', 'dense', 'k-major', 'plain', 'bfloat16'),
-    ('sm90', 'mosaic', 'dense', 'ternary', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'window', 'plain', 'bfloat16'),
+    ('sm80', 'rime', 'dense', 'ternary', 'plain', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""

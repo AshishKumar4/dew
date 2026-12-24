@@ -108,8 +108,8 @@ import collections, contextvars, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.formats import Bf16Window
+from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
 
@@ -118,8 +118,9 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
                                    if "/dew/mosaic_gpu/lowerings/" in event else None)
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
-x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
-window = Bf16Window.of(jnp.ones((256, 256), jnp.bfloat16))
+placed = NamedSharding(devices, PartitionSpec())
+query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16, sharding=placed)
+key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16, sharding=placed)
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
@@ -128,8 +129,9 @@ with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_m
         token = opaque.set(object()) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                product = jax.jit(lambda a: gemm.window_product(a, window, out_dtype=jnp.bfloat16) + at)
-                product.trace(x).lower()
+                attended = jax.jit(lambda q, k, v: scaled_dot_product_attention(
+                    q, k, v, implementation="template", causal=True) + at)
+                attended.trace(query, key, key).lower()
         finally:
             if token is not None:
                 opaque.reset(token)

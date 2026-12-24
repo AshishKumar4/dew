@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from .common import (
@@ -171,21 +172,52 @@ def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prolog
     return split[0], split[1], split[2], bank_first, operands[at + int(first)] if scatter else None
 
 
+def packing(group: int, words: int, *planes: tuple[int, int, int]) -> str:
+    """A packed operand's packing as Rime reads it (`prologue_b_packing`, `gemm::Packing`): each `group`
+    depths of a row in `words` 32-bit words, holding each stream's codes (`planes`, at most two, each `(bits,
+    words, offset)`: codes of `bits` bits in blocks of `words` words, word `w` of a block holding its code `c`
+    at depth `words * c + w` of the block, the stream's blocks of a group consecutive from word `offset` on).
+    Each stream's code at a depth is a lane of the operand's program, unsigned (`hooks.program`'s
+    `unsigned`)."""
+    streams = " ".join(f"p{bits}.{held}.{offset}" for bits, held, offset in planes)
+    return f"g{group} w{words} {streams}"
+
+
+def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
+    """Each stream's code at each depth of `words` (`[..., rows, groups * words]` uint32, packed as `packed`
+    states, `packing`'s): `[..., rows, groups * group]` uint32 each, as Rime's kernels stage them."""
+    fields = packed.split(" ")
+    group, per_group = int(fields[0][1:]), int(fields[1][1:])
+    depth = words.shape[-1] // per_group * group
+    at = np.arange(depth)
+    lanes = []
+    for field in fields[2:]:
+        bits, held, offset = (int(part) for part in field[1:].split("."))
+        block = held * (32 // bits)
+        within = at % group
+        word = at // group * per_group + offset + within // block * held + within % block % held
+        shift = jnp.asarray(within % block // held * bits, jnp.uint32)
+        lanes.append((jnp.take(words, jnp.asarray(word), axis=-1) >> shift) & jnp.uint32((1 << bits) - 1))
+    return lanes
+
+
 def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array, ...],
-                  groups: jax.Array | None = None) -> jax.Array:
+                  groups: jax.Array | None = None, packed: str | None = None) -> jax.Array:
     """`matrix` (`[rows, K]`) read through its operand's program at each element (`dew._rime.hooks.apply`),
-    as the product multiplies it: of the program's output type, zero past K never arises here."""
+    as the product multiplies it: of the program's output type, zero past K never arises here. A packed
+    matrix (`packed`, `packing`'s) is its words, each stream's codes the program's lanes."""
     if program is None:
         return matrix
     from dew._rime import hooks
 
+    lanes = [matrix] if packed is None else _unpacked(matrix, packed)
     # A grouped matrix `[G, rows, K]` reads each group's at its group's place.
-    lead = (1,) * (matrix.ndim - 2)
-    rows = jnp.arange(matrix.shape[-2], dtype=jnp.int32).reshape(*lead, -1, 1)
-    cols = jnp.arange(matrix.shape[-1], dtype=jnp.int32).reshape(*lead, 1, -1)
-    if matrix.ndim == 3:
-        groups = jnp.arange(matrix.shape[0], dtype=jnp.int32)[:, None, None]
-    (made,) = hooks.apply(program, [matrix], sides, rows=rows, cols=cols, groups=groups)
+    lead = (1,) * (lanes[0].ndim - 2)
+    rows = jnp.arange(lanes[0].shape[-2], dtype=jnp.int32).reshape(*lead, -1, 1)
+    cols = jnp.arange(lanes[0].shape[-1], dtype=jnp.int32).reshape(*lead, 1, -1)
+    if lanes[0].ndim == 3:
+        groups = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None, None]
+    (made,) = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
     return made.astype(_program_type(program))
 
 
@@ -220,14 +252,15 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
                  b_layout: str = "nk", output_dtype: str | None = None,
                  out_tensor_scale: float | None = None, hook: str | None = None,
-                 prologue_a: str | None = None, prologue_b: str | None = None) -> CompositeOut:
+                 prologue_a: str | None = None, prologue_b: str | None = None,
+                 prologue_b_packing: str | None = None) -> CompositeOut:
     del persistent, uses_clc, uses_pdl, accurate
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
     a_eff = _read_through(a_eff, prologue_a, a_sides)
-    b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, b_sides)
+    b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, b_sides, packed=prologue_b_packing)
     acc = lax.dot_general(a_eff, b_rows, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
     if hook is not None:
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum)
@@ -267,11 +300,12 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          uses_pdl: bool = False, accurate: bool = False, round_pre_act: bool = False,
          b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None, hook: str | None = None, prologue_a: str | None = None,
-         prologue_b: str | None = None) -> CompositeOut:
+         prologue_b: str | None = None, prologue_b_packing: str | None = None) -> CompositeOut:
     """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): its
     element programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its
     further outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which
-    lie as their own types; each program's sides its operands after the product's own, in that order."""
+    lie as their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's
+    sides its operands after the product's own, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
@@ -285,7 +319,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
         b_layout=("kn" if b_layout == "kn" else None), output_dtype=out_tag,
         out_tensor_scale=(float(out_tensor_scale)
                           if (out_tag == "nvfp4" and out_tensor_scale is not None) else None),
-        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b,
+        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
     )
 
 
@@ -304,7 +338,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                         uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
                         b_layout: str = "nk", output_dtype: str | None = None, hook: str | None = None,
                         prologue_a: str | None = None, prologue_b: str | None = None,
-                        first: bool = False, scatter: bool = False) -> CompositeOut:
+                        prologue_b_packing: str | None = None, first: bool = False,
+                        scatter: bool = False) -> CompositeOut:
     from dew.nn.kernels.xla_products import ragged_placement
 
     del tiled_scales, persistent, uses_clc, uses_pdl, accurate
@@ -325,7 +360,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     group_ids, routed = _row_groups(offsets, a_eff.shape[0])
     a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None])
     # Each group's matrix as `[N, K]` rows, as a program reads them (`_read_through`), whichever way it lies.
-    w = _read_through(jnp.swapaxes(w, 1, 2) if b_layout == "kn" else w, prologue_b, b_sides)
+    w = _read_through(jnp.swapaxes(w, 1, 2) if b_layout == "kn" else w, prologue_b, b_sides,
+                      packed=prologue_b_packing)
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
     acc = lax.ragged_dot(
@@ -364,12 +400,13 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
                 round_pre_act: bool = False, b_layout: str = "nk",
                 output_dtype: jnp.dtype | None = None, hook: str | None = None, prologue_a: str | None = None,
-                prologue_b: str | None = None, first: jax.Array | None = None,
-                scatter: jax.Array | None = None) -> CompositeOut:
-    """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`) or `W[G, K, N]` (`'kn'`): its element
-    programs as `gemm`'s; where `first` (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group
-    `g` multiplies; where `scatter` (an `int32[rows]` permutation) is given, the product's row `r` at the
-    output's row `scatter[r]`, every output alike; both after every other operand, in that order."""
+                prologue_b: str | None = None, prologue_b_packing: str | None = None,
+                first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
+    """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
+    `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`): its element programs as `gemm`'s; where `first`
+    (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an
+    `int32[rows]` permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output
+    alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
@@ -382,8 +419,8 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
         b_layout=("kn" if b_layout == "kn" else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
-        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, first=True if first is not None else None,
-        scatter=True if scatter is not None else None)
+        hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
+        first=True if first is not None else None, scatter=True if scatter is not None else None)
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: bool,

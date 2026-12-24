@@ -13,19 +13,18 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
 from reference_error import with_gradients
 
-from dew._rime import facts as cost
 from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
 from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
-from dew.nn.kernels.templates import axes, bundles, refusals
-from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
+from dew.nn.kernels.templates import axes, bundles
+from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
 from dew.nn.precision import twice_scaled
@@ -66,9 +65,10 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
     return bank, np.stack([values for _, values in matrices])
 
 
-def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
-    """`formats.NvFp4.quantized` against `bits.nvfp4_quantized`: words K-major in `formats.staged_rows`
-    order (within each 128 depths, word w holds depths w + 16j); `NvFp4.codes` reads back in depth order."""
+def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
+    """`formats.NvFp4.quantized` against `bits.nvfp4_quantized`: its codes, block scales and tensor scale,
+    words K-major in OCP's natural order (word w holds depths 8w..8w+7: `formats.staged_rows` each depth its
+    own), `NvFp4.codes` reading back in depth order."""
     x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
     matrix = formats.NvFp4.quantized(x)
     words, scales, scale = bits.nvfp4_quantized(x)
@@ -77,9 +77,7 @@ def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
     np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))
     assert float(matrix.scale) == float(scale)
     assert matrix.words.shape == (64, 256 // 8)
-    assert not np.array_equal(np.asarray(matrix.words.T), np.asarray(words))
-    order = formats.staged_rows(256)
-    assert sorted(order) == list(range(256)) and order[8 * 3 + 5] == 16 * 5 + 3 and order[128] == 128
+    np.testing.assert_array_equal(formats.staged_rows(256), np.arange(256))
 
 
 ROUTES = [(None, "nvfp4", "xla", jnp.bfloat16), ("sm80", "nvfp4", "packed", jnp.float32),
@@ -248,22 +246,6 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
 
 
-@INTERPRETS
-def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
-    """`gemm.nvfp4_product`, swapped tile: the matrix decoded in registers into the warpgroup MMA's left
-    operand, rows padded to 64 columns, read transposed (row 5387); the tile the call derives legal."""
-    matrix, values = nvfp4(13, 1024, 256, scale=0.25)
-    rows = _ints(14, 13, 1024)
-    swapped = tiling.Tiles(128, 64, 256, 3, 1, warpgroups=2, family="wgmma.fed", swapped=True)
-    launch = grouped_quantized.MosaicPackedGmm()
-    with generation.assumed("sm90"), generation.chosen(nvfp4="packed"), tuning.seen() as launches:
-        jax.eval_shape(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows)
-        assert all(launch.legal(observed.arguments, observed.config, generation.gpu_target())
-                   for observed in launches if isinstance(observed.op, grouped_quantized.MosaicPackedGmm))
-    with tuning.pinned({grouped_quantized.MosaicPackedGmm: swapped}):
-        _held(matrix, values, rows)
-
-
 @pytest.mark.parametrize("grouped", [False, True], ids=["matrix", "bank"])
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
 def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
@@ -291,7 +273,7 @@ def test_nvfp4_members_side_by_side_are_their_products_apart(kernel, grouped):
 
 def a_gathered_packed_nvfp4_bank_is_its_values_product():
     """`gemm.gemm`'s `gather` (a mixture of experts' tokens read where they lie) on Hopper's packed NVFP4
-    route, the mainloop decoding each stage in place (row 14111: the launch failed Mosaic's layout
+    route, Rime's GEMM reading the bank's words where they lie (row 14111: a launch failed its layout's
     inference on a GH200). Run by tests/test_gpu_gemm.py's cells."""
     bank, values = nvfp4_bank(14, 4, 512, 128)
     rng = np.random.default_rng(15)
@@ -454,126 +436,6 @@ def test_an_nvfp4_bank_packs_its_nibbles_on_the_host_as_its_values():
     np.testing.assert_array_equal(host.words, np.asarray(device.words))
 
 
-def _columned_case(rows: int, *, grouped: bool):
-    """Rows of a call and an NVFP4 matrix (or a bank of two experts with its group sizes) whose tensor scale
-    is one a column (`NvFp4.columned`)."""
-    rng = np.random.default_rng(13743)
-    experts = (2,) if grouped else ()
-    matrix = formats.NvFp4.of(jnp.asarray(rng.integers(-2, 3, (*experts, 512, 128)), jnp.float32),
-                              jnp.ones((*experts, 32, 128), jnp.float8_e4m3fn),
-                              jnp.asarray(np.exp2(rng.integers(-4, 4, (*experts, 128))), jnp.float32))
-    sizes = jnp.asarray([rows // 2, rows - rows // 2], jnp.int32) if grouped else None
-    return jax.ShapeDtypeStruct((rows, 512), jnp.bfloat16), matrix, sizes
-
-
-def _packed_launches(matrix, spec, sizes, pins=None, *, interpret: bool = True) -> list:
-    """The packed NVFP4 launches (their configs and bound calls) a trace of `matrix`'s product over `spec` on
-    an H100 took (`tuning.seen`), pinned as `pins` pin them."""
-    with (generation.assumed("sm90"), generation.chosen(nvfp4="packed"), tuning.pinned(pins or {}),
-          tuning.seen() as launched):
-        jax.eval_shape(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32,
-                                                    interpret_on_cpu=interpret), spec)
-    return [(observed.config, observed.arguments) for observed in launched
-            if isinstance(observed.arguments.op, grouped_quantized.MosaicPackedGmm)]
-
-
-def _finished(launches) -> list:
-    """Whether each packed launch took the call's finish in its epilogue (`gemm._packed_finish`)."""
-    return [ba.arguments["hooks"].epilogue is not None for _, ba in launches]
-
-
-def a_packed_nvfp4_prefills_finish_is_its_products_finished_apart():
-    """`gemm._packed_finish`, the scale and the owed 2^8 in the epilogue: the decoded product times each
-    column's scale, rounded once. On a GPU, run by tests/test_gpu_gemm.py's cells."""
-    rng = np.random.default_rng(13743)
-    codes = rng.integers(-2, 3, (2, 256, 128)).astype(np.float32) / 2
-    scales = np.tile(np.asarray([1.0, 0.25, 8.0], np.float32), 43)[:128]
-    scale = np.stack([scales, np.roll(scales, 1)])
-    bank = formats.NvFp4.of(jnp.asarray(codes), jnp.ones((2, 16, 128), jnp.float8_e4m3fn), jnp.asarray(scale))
-    rows = rng.integers(-1, 2, (256, 256)).astype(np.float32)
-    sizes = jnp.asarray([128, 128], jnp.int32)
-    with generation.chosen(nvfp4="packed"), tuning.seen() as launched:
-        out = np.asarray(jax.jit(lambda x: gemm.nvfp4_product(x, bank, sizes, out_dtype=jnp.float32))(
-            jnp.asarray(rows, jnp.bfloat16)))
-    finished = [observed.keyed.arguments["hooks"].epilogue for observed in launched
-                if isinstance(observed.op, grouped_quantized.MosaicPackedGmm)]
-    # The packed call's launch took the finish in its epilogue (else the finish was XLA's).
-    assert finished and all(epilogue is not None for epilogue in finished), finished
-    truth = np.concatenate([rows[group * 128:(group + 1) * 128].astype(np.float64) @ codes[group]
-                            * scale[group].astype(np.float64) for group in range(2)]).astype(np.float32)
-    np.testing.assert_array_equal(out.view(np.uint32), truth.view(np.uint32))
-
-
-def test_a_packed_nvfp4_call_finishes_its_scale_in_its_launch_where_it_varies_by_group():
-    """`gemm._packed_finish` (row 13743), with the decode's owed 2^8: a bank's scale a column of each expert
-    in the launch; a matrix's one scale left to XLA's output conversion, which the epilogue's finish only
-    slowed on a GH200; an interpreted launch's, and a decode's rows' (the receipts' decode cells,
-    `NVFP4_DECODE_ROWS`), after it."""
-    for rows, grouped, interpret, taken in ((256, True, False, True), (256, False, False, False),
-                                            (256, True, True, False), (16, True, False, False)):
-        spec, matrix, sizes = _columned_case(rows, grouped=grouped)
-        launches = _packed_launches(matrix, spec, sizes, interpret=interpret)
-        assert launches and all(finished == taken for finished in _finished(launches)), (rows, grouped)
-
-
-@pytest.mark.parametrize("interpret", [False, True], ids=["native", "interpretation asked on a GPU"])
-def test_a_packed_nvfp4_pin_its_finish_cannot_take_keeps_the_plain_launch(interpret):
-    """`gemm._packed_finish`: the optional finish bound as its native launch is (row 13743), where the
-    finish's pin, refused as a spill refuses it, would have raised; the factor is XLA's after it."""
-    spec, matrix, sizes = _columned_case(256, grouped=True)
-    launch = grouped_quantized.MosaicPackedGmm()
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with refusals.scope(), jax.sharding.use_abstract_mesh(mesh):
-        [(config, hooked)] = [(config, ba) for config, ba in _packed_launches(matrix, spec, sizes,
-                                                                             interpret=interpret)
-                              if ba.arguments["hooks"].epilogue is not None]
-        assert not hooked.arguments["interpret"]
-        plain = launch.bind(**{name: value for name, value in hooked.arguments.items()
-                               if name not in ("hooks", "epilogue_operands")})
-        with generation.assumed("sm90"):
-            assert launch.pinnable(plain, launch.completed(plain, config))
-            refusals.refuse_launch(launch, hooked, launch.completed(hooked, config), {launch.KERNEL})
-            assert launch.derived(hooked, generation.gpu_target()) not in (None, config)
-        after = _packed_launches(matrix, spec, sizes, {grouped_quantized.MosaicPackedGmm: config},
-                                 interpret=interpret)
-    assert after and not any(_finished(after)), after
-    assert all(taken == launch.completed(plain, config) for taken, _ in after), after
-
-
-def test_a_packed_steps_price_counts_its_decodes_integer_pipes():
-    """`pricing.step_seconds`, the form's work in its `Decoded` (row 14106): decodes on one pipe add, not
-    overlap, each pipe's work summed before the busiest is read (64x64x256: 384 clocks, not 192)."""
-    # The forms the packed launch itself prices a decode call's step by (`_operand_bytes`, not built by
-    # hand beside it): the tile the planner took for an 8-token call and the operand its consumers decode.
-    spec, matrix, _ = _columned_case(8, grouped=False)
-    launches = _packed_launches(matrix, spec, None)
-    assert launches, "the call took no packed launch"
-    (tile, bound), h100 = launches[0], generation.gpu_target("sm90")
-    itemsizes, forms = grouped_quantized.MosaicPackedGmm()._operand_bytes(bound, tile)
-    [(slot, form)] = [(slot, each) for slot, each in enumerate(forms) if each is not None]
-    assert form.work is not None
-
-    def held(work):
-        each = list(forms)
-        each[slot] = form._replace(work=work)
-        return tuple(each)
-
-    def priced(work):
-        return pricing.step_seconds(tile, h100, itemsizes, held(work), issued=jnp.bfloat16)
-
-    rates = cost.rates(h100, device=False)
-    assert priced(form.work) == priced(None)
-    # A decode of sixty-four times its work outlasts the shared bytes, and the step is priced at it.
-    heavy = cost.repeated(form.work, 64)
-    decoding = pricing.decode_seconds(tile, held(heavy), rates)
-    assert decoding > priced(None) and priced(heavy) == decoding
-    square = tiling.Tiles(64, 64, 256, 2, 1, family="wgmma")
-    one = pricing.Decoded(2, 1, form.work)
-    # The square tile's two operands alike, each decode's seconds the other's; doubled exactly.
-    left, right = (pricing.decode_seconds(square, forms, rates) for forms in ((one, None), (None, one)))
-    assert left == right and pricing.decode_seconds(square, (one, one), rates) == 2 * left
-
-
 @pytest.mark.parametrize("family, decoded", [("mma.sync", "stage"), ("wgmma", "stage"), ("wgmma", "gathered"),
                                              ("wgmma", "rows")])
 def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
@@ -664,19 +526,6 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     stores = [dtype for call in kernel_calls(lowered, unrun=True)
               for shape, dtype in call.signature[1] if shape == (groups, depth, width)]
     assert sorted(stores) == ["bf16", "f32"], stores
-
-
-@pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
-                                 pytest.param("sm90", marks=lowers("sm90"))])
-def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
-    """`gemm.nvfp4_product`, the tensor scale one a column of each of a bank's two experts, taken by the
-    launch's epilogue as a side each tile reads where it lands (row 13743)."""
-    spec, matrix, sizes = _columned_case(256, grouped=True)
-    with generation.chosen(nvfp4="packed"), tuning.seen() as launched:
-        lowered_for(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32), (spec,), gpu)
-    finished = _finished((None, observed.arguments) for observed in launched
-                         if isinstance(observed.arguments.op, grouped_quantized.MosaicPackedGmm))
-    assert finished and all(finished), finished
 
 
 def test_a_quantized_products_blocks_are_their_formats_quantized():
@@ -825,6 +674,29 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
             restored = _restore(tmp_path / name, wanted)["bank"]
             assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
             np.testing.assert_array_equal(np.asarray(restored.scales), np.asarray(stacked.scales))
+
+
+def test_a_bank_an_earlier_dew_packed_in_its_staged_form_restores_in_natural_order(tmp_path):
+    """A pre-cutover checkpoint's NVFP4 bank with no source weights beside it, its words an earlier Dew's
+    staged, bit-scrambled form (`formats.STAGED_FORM`: `bits.NVFP4_BFLOAT16_FORM`'s words of its codes in
+    the staged depth order, `formats.staged_depth`): `formats.restored` repacks each code at its own depth in
+    this Dew's natural order (`formats.FORM`), its block and tensor scales as stored, so the restored bank is
+    the one its codes make now."""
+    bank, _ = nvfp4_bank(3, 2, 256, 128)
+    words = np.asarray(bank.words)
+    # Its codes at their own depths (`[..., width, depth]` nibbles), then each staged position's depth's.
+    nibbles = ((words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 15).reshape(*words.shape[:-1], -1)
+    staged = formats.staged_form_rows(nibbles.shape[-1])
+    earlier = np.asarray(bits.packed(nibbles[..., staged].astype(np.uint32), bits.E2M1, np))
+    assert not np.array_equal(earlier, words)
+    _saved(tmp_path / "staged", {"bank": _EarlierBank(
+        jnp.asarray(earlier), jnp.asarray(bank.scales), jnp.asarray(bank.scale),
+        jnp.asarray(np.frombuffer(formats.STAGED_FORM, np.uint8)))})
+    restored = _restore(tmp_path / "staged", _template({"bank": bank}))["bank"]
+    assert isinstance(restored, formats.NvFp4) and restored.form == formats.FORM
+    np.testing.assert_array_equal(np.asarray(restored.words), words)
+    for got, want in ((restored.scales, bank.scales), (restored.scale, bank.scale)):
+        np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
