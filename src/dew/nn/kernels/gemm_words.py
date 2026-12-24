@@ -44,8 +44,8 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
     reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
              'prologue_b_packing': read.packing}
     if dense:
-        made = rime.gemm(rows, banks[0][0], *(bank[0] for bank in banks[1:]), output_dtype=jnp.dtype(jnp.float32),
-                         **reads)
+        made = rime.gemm(rows, banks[0][0], *(bank[0] for bank in banks[1:]),
+                         output_dtype=jnp.dtype(jnp.float32), **reads)
     else:
         offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
         made = rime.grouped_gmm(rows, banks[0], offsets, *banks[1:], output_dtype=jnp.dtype(jnp.float32),
