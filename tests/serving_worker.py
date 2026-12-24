@@ -455,28 +455,50 @@ def mode_measured_server(args) -> dict:
 def mode_unread_server(args) -> dict:
     """`pooled_server`, its last process's cache one of its own, in which the shapes kept for a restart are
     directories, and once more where the programs are: a read of one fails there alone, which JAX is asked to
-    raise. What each process raises, each time."""
+    raise. What each process raises, each time; and `alone`, before them, as it prepares a server of its own
+    that no other takes part in, the first process's kept for the last to read."""
     import shutil
+    import tempfile
 
     import jax
     from jax._src import compilation_cache
+    from jax.experimental.multihost_utils import sync_global_devices
+    from model_support import serving_task
 
-    raised, whole = [], jax.config.jax_compilation_cache_dir
+    from dew.inference.serving import Server
+
+    whole, last = jax.config.jax_compilation_cache_dir, jax.process_index() == jax.process_count() - 1
+
+    def unread(kind: str) -> None:
+        own = Path(tempfile.mkdtemp(dir=args.out.parent))
+        shutil.copytree(whole, own, dirs_exist_ok=True)
+        for kept in own.glob(f"dew-{kind}-*"):
+            kept.unlink()
+            kept.mkdir()
+        jax.config.update("jax_compilation_cache_dir", str(own))
+        compilation_cache.reset_cache()
+
+    def alone() -> str | None:
+        try:
+            Server.from_task(serving_task(), slots=1, capacity=16).prepare([4])
+        except OSError as error:
+            return type(error).__name__
+        return None
+
+    raised, failed = [], None if last else alone()
+    sync_global_devices("a server kept")
+    if last:
+        unread("shapes")
+        failed = alone()
     for kind in ("shapes", "program"):
-        if jax.process_index() == jax.process_count() - 1:
-            own = args.out.parent / f"no-{kind}"
-            shutil.copytree(whole, own)
-            for kept in own.glob(f"dew-{kind}-*"):
-                kept.unlink()
-                kept.mkdir()
-            jax.config.update("jax_compilation_cache_dir", str(own))
-            compilation_cache.reset_cache()
+        if last:
+            unread(kind)
         try:
             mode_pooled_server(args)
             raised.append(None)
         except Exception as error:
             raised.append(type(error).__name__)
-    return {"raised": raised}
+    return {"raised": raised, "alone": failed}
 
 
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,

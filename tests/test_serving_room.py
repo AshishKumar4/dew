@@ -95,7 +95,7 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process reads none, as
     one that measures its launches, both trace each program they share, and draw the same. Where one's read
     fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
-    other's vote (row 19840)."""
+    other's vote (row 19840), but where it starts a server of its own, which raises there (row 19880)."""
     kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
             "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
             # In every run, as a program is kept by JAX's configuration too.
@@ -115,6 +115,7 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     unread = run_pool("unread_server", tmp_path / "unread", 2, timeout=150, script=WORKER, devices=2,
                       fsdp_size=4, interleaved=True, environment=kept)
     assert [report["raised"] for report in unread] == [["RuntimeError"] * 2, ["IsADirectoryError"] * 2]
+    assert [report["alone"] for report in unread] == [None, "IsADirectoryError"]
 
 
 @pytest.mark.distributed
@@ -402,6 +403,37 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had(crossov
             tickets = served(server, [short] * 2) + served(server, [short], first=2)
     assert not [name for name in compiled if "step" in name], compiled
     assert_drawn_alone(tickets, lone, [short] * 3)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_larger_pool_holds_the_step_a_waiting_prompt_takes_in_whichever_group_seats_it(crossover):
+    """Two groups of a row each: a prompt waits whose first pages the first group's row keeps and the second's
+    does not, as the pool's next size compiles behind their steps. The second's row ends first, so the prompt
+    is admitted there whole, not from those pages on, by a step the larger pool holds (row 19873), and every
+    request draws what it draws alone."""
+    lone, requests = task(GREEDY, capacity=4 * crossover), [
+        ("1" * 100, 120), ("2" * 8, 60), ("1" * 100 + "3" * 200, 4)]
+    server, asked = Server.from_task(placed(lone, MESHES["groups"]()), slots=2, capacity=4 * crossover,
+                                     decode_steps=4, cache=PagedKV(prefix_cache=True)), []
+    compile_ahead = server.programs.compile_ahead
+
+    def watched(part, sizes=()):
+        asked.extend(sizes)
+        compile_ahead(part, sizes)
+
+    server.programs.compile_ahead = watched
+    tickets = submitted(server, requests)
+    while server.programs.ahead is None:
+        server.step()
+    assert not any(ticket.done() for ticket in tickets)
+    server.programs.ahead[1].result()
+    server.programs.calls.clear()
+    with compiled_on_this_thread() as compiled:
+        server.run()
+    widths = {size.piece.width for size in sizes_run(server)}
+    assert widths and min(widths) >= 300 and widths <= {size.piece.width for size in asked}, (widths, asked)
+    assert not [name for name in compiled if "step" in name], compiled
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(crossover):

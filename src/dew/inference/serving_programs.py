@@ -79,7 +79,7 @@ from dew.inference.serving_room import Fit, Terms, agreed_fits, fits_now, least_
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
 from dew.inference.serving_sizes import StepSizes
 from dew.mesh import batch_axes
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, restarts
 from dew.nn.kernels.options import Fetched, OuterProgram, compiled_together, compiler_options, shapes_of
 from dew.nn.numerics import Numerics
 from dew.nn.progress import Progress
@@ -124,6 +124,8 @@ class Programs:
         process; on a mesh over several, each process its own."""
         self.pooled = self._admitted is not None and not self._admitted.is_fully_addressable
         """Whether the server's mesh spans several processes, which step it together."""
+        self._processes = restarts.spanned(mesh)
+        """The processes whose work the server is (`restarts.within`)."""
         self.apart = apart
         """Where the prompts prefill, where that is a mesh of their own (`Server.from_task`)."""
         # Nothing of the server's own: dropping a server frees its cache and weights at once.
@@ -184,9 +186,10 @@ class Programs:
         made under (a banked stack's scan, `generation.chosen(layer_scan=...)`), which hold per thread. The
         model runs its stack and sequences whole (`whole`): on a mesh with a stage or sequence axis the
         training forward pipelines the stack or splits a sequence's positions, which one token a step leaves
-        nothing to do."""
+        nothing to do. What it compiles, over the mesh or on this process's devices alone, is the work of the
+        processes the mesh spans (`restarts.within`)."""
         with (self._made_under(), contextlib.nullcontext() if self.mesh is None else jax.set_mesh(self.mesh),
-              whole(),
+              restarts.within(self._processes), whole(),
               placing(None if self.mesh is None else FORWARD),
               contextlib.nullcontext() if self.precision is None
               else generation.run_precision(self.precision),

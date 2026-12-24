@@ -166,6 +166,7 @@ from dew.lora import adapter_names
 from dew.nn.backbones.layer_names import Stacked, restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
+from dew.nn.kernels import restarts
 from dew.nn.kernels.options import shapes_of
 from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, leaf_name, row_axis
 from dew.nn.numerics import Numerics
@@ -730,14 +731,13 @@ class Server:
         policy = task.controls()
         transforms, stopping, strategy = policy.components()
         groups = row_groups(mesh)
-        model, rows, room = served_rows(task, cache, strategy, chunk, slots, capacity, groups, decode_steps,
-                                        apart=prefill_mesh is not None, repeatable=repeatable)
         # Its run's kernel pins, which every step it serves traces under (`Programs.context`).
-        with task.pinned():
+        with restarts.within(restarts.spanned(mesh)), task.pinned():
+            model, rows, room = served_rows(
+                task, cache, strategy, chunk, slots, capacity, groups, decode_steps,
+                apart=prefill_mesh is not None, repeatable=repeatable)
             return cls(
-                model,
-                task.placed,
-                task.processor,
+                model, task.placed, task.processor,
                 # The caller's policy as the task holds it, its stop strings uncompiled and its criteria its
                 # own, so a server's draws are read against what ends them
                 # (`dew.inference.rollouts.check_ending`) and a caller reuses it whole; what it compiles to
@@ -746,9 +746,7 @@ class Server:
                 transforms=transforms,
                 stopping=stopping,
                 grammar=strategy.grammar if isinstance(strategy, Sample) else None,
-                rows=rows,
-                slots=slots,
-                capacity=room,
+                rows=rows, slots=slots, capacity=room,
                 admission=slots if admission is None else admission,
                 default_budget=task.max_new_tokens,
                 max_length=task.max_length,
@@ -1641,13 +1639,13 @@ class Server:
 
     def _waiting_sizes(self) -> list[tuple]:
         """The admitting steps this process's rows still prefilling come to (`StepSizes.admitted`), and its
-        waiting requests, as many as its slots, each by what is left of its prompt past the pages it shares
-        now, past those it will once another row has written them (`Pages.promised`) or the prefix store read
-        them (`Fetch.pages`; every full page of the prompt until the store has looked for them, begun or not:
-        a request behind the one just seated was planned as if none were stored), and past any fewer of the
-        store's, where a file proves gone or damaged (row 19582) or the deepest row state it holds lies at
-        fewer, which its look says: what a pool compiled behind the steps is compiled for beside the calls
-        made."""
+        waiting requests, as many as its slots, each by what is left of its prompt in each group of rows that
+        may seat it, whichever's slot comes free: past the group's pages it shares now, past those it will
+        once another row has written them (`Pages.promised`) or the prefix store read them (`Fetch.pages`;
+        every full page of the prompt until the store has looked for them, begun or not: a request behind the
+        one just seated was planned as if none were stored), and past any fewer of the store's, where a file
+        proves gone or damaged (row 19582) or the deepest row state it holds lies at fewer, which its look
+        says: what a pool compiled behind the steps is compiled for beside the calls made."""
         parts = self.rows.pages if isinstance(self.rows, PagedRows) else ()
         stored = [part for part in parts if part.store is not None]
 
@@ -1659,14 +1657,15 @@ class Server:
             return max((part.whole(len(row.prompt) - 1) for part in stored), default=0)
 
         def pieces(row: Row) -> Iterator[dict[Piece, bool]]:
-            read = unread(row)
-            now = max((len(part.shared(row.prompt, row.salt)) * part.size for part in parts), default=0)
-            partly = max((read * part.size for part in parts if part.states is None or row.fetch is None),
-                         default=0)
-            yield self._pieces(row, start=now, reaches=partly)
-            for start in {max(part.promised(row.prompt, row.salt), read) * part.size for part in parts}:
-                if start > now:
-                    yield self._pieces(row, start=start)
+            read, starts = unread(row), {} if parts else {0: 0}
+            for part in parts:
+                now = len(part.shared(row.prompt, row.salt)) * part.size
+                partly = read * part.size if part.states is None or row.fetch is None else 0
+                starts[now] = max(starts.get(now, 0), partly)
+                if (later := max(part.promised(row.prompt, row.salt), read) * part.size) > now:
+                    starts.setdefault(later, 0)
+            for start, reaches in starts.items():
+                yield self._pieces(row, start=start, reaches=reaches)
 
         # What a seated row shares its seat settled: its prompt goes on from where it is prefilled.
         prefilling = [(row, self._pieces(row, start=row.prefilled)) for row in self._rows.values()

@@ -17,8 +17,10 @@ from dew import _cache
 from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
+from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation, options, tuning
+from dew.nn.kv_cache import leaf_name
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
@@ -58,13 +60,12 @@ def step_rest(server: Server) -> tuple:
     return held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
 
 
-def admitting_compiled(server: Server, target: str, **named: str) -> jax.stages.Compiled:
-    """`server`'s step that admits a prompt piece of up to 128 tokens, compiled for `target` with the kernels
-    `named` for its ops."""
+def admitting_compiled(server: Server, target: str) -> jax.stages.Compiled:
+    """`server`'s step that admits a prompt piece of up to 128 tokens, compiled for `target`."""
     mesh, _, placed = on_gpus(target)
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
-    with compiling_for(target, mesh), generation.chosen(**named):
+    with compiling_for(target, mesh):
         formats, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(mesh, shapes), None, *rest)
@@ -159,14 +160,35 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
 
 @pytest.mark.skipif(not composites.rime_composites_supported(),
                     reason="this JAX build lowers no composite to Rime's native kernels")
-def test_a_server_named_on_rimes_gemms_admits_over_its_weights_as_stored():
-    """A bf16 server's admitting step compiled for a B300 under `grouped_matmul="rime"`: its dense products
-    run on Rime's GEMMs over the weights as they are stored, which a server lays out for no kernel."""
-    from dew.nn.kernels.templates.assembled import binaries
-
-    server = bf16_server(wide_decoder(emb_features=1024, mlp_features=1024), 4, capacity=256, admission=1)
-    ran = binaries(admitting_compiled(server, "sm103", grouped_matmul="rime"))
-    assert [each for each in ran if each.kind == "rime"], ran
+def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_stored():
+    """A bf16 server's programs opened for a B300, as a server opens them (`Programs.open`), under
+    `grouped_matmul="rime"`: the step that admits a prompt takes each dense matrix in the order a checkpoint
+    stores it, and nothing in it reads one but the Rime GEMM of its product, so no step copies, turns or
+    casts a weight first (rows 19791, 19874)."""
+    server = bf16_server(wide_decoder(emb_features=1024, mlp_features=1024), 2, capacity=256, admission=1)
+    mesh, _, placed = on_gpus("sm103")
+    variables, held = placed(server.variables), server.programs
+    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="rime"):
+        programs = Programs(
+            server.model, variables, server.sizes, slots=2, pad_id=server.pad_id, head=server.sampling.head,
+            transforms=held.transforms, stopping=held.stopping, grammar=server.grammar,
+            progress=server.progress, precision=None, mesh=mesh, apart=None, context=None)
+        with programs.context():
+            programs.open(server.model, programs.shapes(server.model, variables), variables)
+            size = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128))
+            (call,) = programs.admitting_calls({size: ()})
+            compiled = programs.compiled(programs.over, call)
+    assert compiled is not None
+    (module,) = hlo.compiled_modules(compiled)
+    step = [each for each in hlo.instructions(module) if each.entry]
+    stored = {(leaf.shape, (1, 0)) for path, leaf in jax.tree_util.tree_leaves_with_path(variables)
+              if leaf_name(path) == "kernel"}
+    taken = {each.name: held for each in step if each.opcode == "parameter" and (
+        held := ((*each.proto.shape.dimensions,), (*each.proto.shape.layout.minor_to_major,)))[0] in {
+            shape for shape, _ in stored}}
+    read = sorted((each.custom_call_target or each.opcode, taken[operand])
+                  for each in step for operand in each.operands if operand in taken)
+    assert read == [("__rime$kernel", matrix) for matrix in sorted(stored)], read
 
 
 @pytest.mark.parametrize("dtype, layout", [
