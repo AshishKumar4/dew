@@ -398,15 +398,16 @@ def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_
     return forward, gradient, kernel
 
 
-def _preferred_grouped(case: GroupedCase) -> str:
-    """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`); every
-    other call Rime's GEMMs (`RIME`) where they take it, else XLA's program: the preference names a kernel
-    that runs the call, so a step's price reads the product it launches."""
+def _preferred_grouped(case: GroupedCase) -> str | None:
+    """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`, which
+    beats a launch there); every other call Rime's GEMMs (`RIME`) where they take it, else no preference:
+    XLA's program takes it as the selector's last kernel, never as a preferred one, which a projection reads
+    as a local dot winning its price (`projections._launched_once`) and maps onto each device's rows."""
     if case.paired:
         return APART.name
     if _decode_dot(case):
         return XLA.name
-    return RIME.name if RIME.refused(case) is None else XLA.name
+    return RIME.name if RIME.refused(case) is None else None
 
 
 class Apart:
@@ -535,10 +536,11 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
 
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
     """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
-    found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`), the call then
-    selected again; a stage the call's launch must run (`required`) refused where XLA's program or its
-    products apart take it."""
-    if selected is None or (not case.whole and selected.kernel not in (XLA.name, APART.name)):
+    found it unless it names Rime's GEMMs where they refuse this call (`RIME`: its placement, its product
+    under this context's facts, a region's route decided under another's), the call then selected again; a
+    stage the call's launch must run (`required`) refused where XLA's program or its products apart take
+    it."""
+    if selected is None or (selected.kernel == RIME.name and RIME.refused(case) is not None):
         selected = selection.decided(GROUPED, case)
     stage = next(iter(case.required), None)
     if stage is None or selected.kernel == RIME.name or selected.forced == XLA.name or generation.draws():
