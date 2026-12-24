@@ -1807,7 +1807,10 @@ def _training_reader(
     kept = build.loading.kept_up(partition.step)
     if (kept.worker_count and kept.sized is not None and not kept.sized.stated
             and not pipeline.writes_workers):
-        kept = kept.fitted(build.first_worker(pipeline, partition))
+        held, mirrored = build.first_worker(pipeline, partition)
+        # Its reads a loading worker's, as the run counts each of its workers' (row 4339).
+        statistics.probed(mirrored)
+        kept = kept.fitted(held)
     if kept is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
         build = dataclasses.replace(build, loading=kept, pool=pool)

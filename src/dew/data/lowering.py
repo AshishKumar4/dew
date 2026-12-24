@@ -2210,10 +2210,10 @@ class _Build:
             loading = dataclasses.replace(loading, workers=min(loading.worker_count, passed))
         return self if loading is self.loading else dataclasses.replace(self, loading=loading)
 
-    def first_worker(self, pipeline: Pipeline, partition: DataPartition) -> int:
-        """What a loading worker of this read holds once it has read (`workers.first_worker_bytes`): one real
-        worker over this share's batches, which the reader owning the read's pool starts as it opens
-        (`Loading.fitted`)."""
+    def first_worker(self, pipeline: Pipeline, partition: DataPartition) -> tuple[int, dict[str, float]]:
+        """What a loading worker of this read holds once it has read, and what its mirrors did reading
+        (`workers.first_worker_bytes`): one real worker over this share's batches, which the reader owning the
+        read's pool starts as it opens (`Loading.fitted`)."""
         from dew.data.workers import first_worker_bytes
 
         with _closing(self._serial().batched(pipeline, partition)[0]) as rows:

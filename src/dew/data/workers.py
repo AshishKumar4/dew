@@ -88,12 +88,14 @@ def worker_start() -> tuple[float, int]:
     return math.inf, WORKER_PROCESS_BYTES
 
 
-def first_worker_bytes(records: pygrain.IterDataset) -> int:
+def first_worker_bytes(records: pygrain.IterDataset) -> tuple[int, dict[str, float]]:
     """The private bytes (USS) a loading worker of `records` holds once it has read: one real worker started
     as Grain starts a read's (`started_worker`, its main module run as Grain's spawned workers run it: its
     module tables, its guarded imports), measured past its first record, `records` and the corpus or tables
-    they carry unpickled and read (row 19891: a worker's start holds none of them yet), then closed. What
-    automatic loading sizes a read by where nothing states a worker's bytes (`Loading.resolved`)."""
+    they carry unpickled and read (row 19891: a worker's start holds none of them yet), then closed; and what
+    its process's mirrors did in that read (`dew.data.storage.Mirrored`), which the run counts as a loading
+    worker's (`dew.data.readers._Statistics.probed`). What automatic loading sizes a read by where nothing
+    states a worker's bytes (`Loading.fitted`)."""
     from dew.data.concurrent import absl_flags_parsed, started_worker
     from dew.data.dataset import closed
 
@@ -102,14 +104,15 @@ def first_worker_bytes(records: pygrain.IterDataset) -> int:
     one = pygrain.MultiprocessingOptions(num_workers=1, per_worker_buffer_size=1)
     reading = iter(_FirstHeld(records).mp_prefetch(one, worker_init_fn=started_worker))
     try:
-        return int(next(reading))
+        held = next(reading)
     finally:
         closed(reading)
+    return int(held["bytes"]), {name: float(count) for name, count in held["mirrors"].items()}
 
 
 class _FirstHeld(pygrain.IterDataset):
-    """`records` read to its first record in a worker, which then hands on its own private bytes alone
-    (`first_worker_bytes`)."""
+    """`records` read to its first record in a worker, which then hands on its own private bytes and what its
+    mirrors did reading it (`first_worker_bytes`)."""
 
     def __init__(self, records: pygrain.IterDataset):
         super().__init__(records)
@@ -121,14 +124,19 @@ class _FirstHeld(pygrain.IterDataset):
 
 class _FirstHeldIterator(pygrain.DatasetIterator):
     def __init__(self, parent: pygrain.DatasetIterator):
+        from dew.data.storage import Mirrored
+
         super().__init__(parent)
         self._read = parent
+        self._mirrored = Mirrored.now()
 
-    def __next__(self) -> np.ndarray:
+    def __next__(self) -> dict:
         import psutil
 
         next(self._read)
-        return np.asarray(psutil.Process().memory_full_info().uss, np.int64)
+        return {"bytes": np.asarray(psutil.Process().memory_full_info().uss, np.int64),
+                "mirrors": {name: np.asarray(count, np.float64)
+                            for name, count in self._mirrored.metrics().items()}}
 
     def get_state(self) -> Mapping[str, object]:
         return self._read.get_state()

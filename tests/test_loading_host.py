@@ -346,7 +346,7 @@ def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(mai
     sized = Loading(workers="auto", host=host, ram_budget_mb=1024).resolved(records, reads=1, batches=10**6)
     assert len(psutil.Process().children(recursive=True)) == before
     assert sized.worker_count > 0 and sized.sized is not None and not sized.sized.stated
-    held = first_worker_bytes(records)
+    held, _ = first_worker_bytes(records)
     assert held >= (192 + 48) * 2**20, held
     spread = sized.fitted(held)
     assert spread.sized is not None and spread.sized.stated and spread.sized.worker_bytes == held
