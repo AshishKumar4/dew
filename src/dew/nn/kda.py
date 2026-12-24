@@ -338,9 +338,9 @@ class KimiDeltaAttention(nn.Module):
         def built(sides, valid, starts):
             gates = {'log_decay': sides['g'], 'beta': sides['beta']}
             heads, width = self.num_heads, self.head_dim
-            return SteppedToken(KEY_STEP, taps, gates, valid, starts, parts=parts, heads=(heads, heads, heads),
-                                widths=(width, width, width), dtype=jnp.dtype(wide), several=is_staged(),
-                                kernel='rime')
+            return SteppedToken(KEY_STEP, taps, gates, valid, starts, parts=parts,
+                                heads=(heads, heads, heads), widths=(width, width, width),
+                                dtype=jnp.dtype(wide), several=is_staged(), kernel='rime')
         return built
 
     def _fused_token(self, taps, operand):

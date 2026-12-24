@@ -1372,8 +1372,8 @@ class SteppedToken:
         # The conv's queries, keys and values, each its own piece (`causal_conv1d`'s `parts`).
         convolved, moved = held_conv1d(mixed, self.taps, valid, history.astype(mixed.dtype), parts=self.parts,
                                        dtype=self.dtype, each=self.several and not last)
-        query, key, value = (jnp.asarray(part).reshape(batch, count, heads, width) for part, heads, width in zip(
-            convolved, self.heads, self.widths, strict=True))
+        query, key, value = (jnp.asarray(part).reshape(batch, count, heads, width)
+                             for part, heads, width in zip(convolved, self.heads, self.widths, strict=True))
         query, key = (repeat_kv_heads(x, self.heads[2]) for x in (query, key))
         work = at_least_fp32(value.dtype)
         given: dict[str, jax.Array] = {
