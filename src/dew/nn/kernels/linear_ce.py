@@ -29,16 +29,19 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 @dataclasses.dataclass(frozen=True)
 class LinearCECase:
     """A head's fused loss as its selector reads it: whether its operands are matching bfloat16 or float16
-    (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), and why Rime does
-    not run its launch (`declined`, asked once and only where the selector weighs it), None where it does."""
+    (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), its operands as
+    each device's launch reads them (`local`, `_local_head`; None where a mesh splits its contraction or its
+    vocabulary), and why Rime does not run that launch (`declined` of them, asked once and only where the
+    selector weighs it), None where it does."""
 
     dtype_ok: bool
     exact: bool
-    declined: Callable[[], str | None]
+    local: tuple | None
+    declined: Callable[..., str | None]
 
     @functools.cached_property
     def refusal(self) -> str | None:
-        return self.declined()
+        return self.declined(*self.local)
 
 
 LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR_CE, (
@@ -50,10 +53,14 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "precision", lambda case: case.exact,
             "a precision other than bf16/fp16 exact products with fp32 sums", generation.INHERENT),
         selection.Requirement(
+            "sharding", lambda case: case.local is not None,
+            "a mesh splits the head's contraction or its vocabulary: a device's logits are no row's whole to "
+            "normalize", "ledger 20044"),
+        selection.Requirement(
             "rime", lambda case: case.refusal is None,
             lambda case: f"Rime's fused loss does not take this head: {case.refusal}", generation.INHERENT),
-    )),
-    selection.Kernel("xla", (), generic=True),
+    ), rime=True),
+    selection.Kernel("xla", (), generic=True, portable=True),
 ))
 """The LM loss's fused linear cross-entropy selector, its own choice (`linear_ce`, row 12457): Rime's
 launches where they take the head, else the loss's chunked XLA program."""
@@ -77,15 +84,35 @@ def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best:
     return (*merged, *more)
 
 
+def _local_head(x, weight, targets, bias) -> tuple | None:
+    """The head's operands as each device's launch reads them: as they are where every device reads them
+    whole (`sharding.launched_whole`); each device's rows of `x` and `targets` beside the whole head, as
+    `gemm`'s device rows read a matrix, where every automatic mesh axis splits the rows
+    (`projections.rows_split`), each row's loss its own; None where a mesh splits the contraction or the
+    vocabulary, a row's logits then partial sums or a share of them."""
+    from dew.nn.kernels.projections import device_rows, rows_split
+    from dew.nn.sharding import launched_whole
+
+    if launched_whole(x, weight, targets, bias):
+        return x, weight, targets, bias
+    if (split := rows_split(x)) is None:
+        return None
+    rows = device_rows(x, split).shape[0]
+    return (jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype), weight,
+            jax.ShapeDtypeStruct((rows,), targets.dtype), bias)
+
+
 def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool) -> generation.Route:
-    """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`)."""
+    """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`), Rime's planned at the
+    operands each device's launch reads (`_local_head`)."""
     from dew._rime import composites as rime
 
     dtype_ok = (jnp.dtype(x.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
                 and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype))
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
-                        functools.partial(rime.declined_here, launch, *_abstract(x, weight, targets, bias)))
+                        _local_head(x, weight, targets, bias),
+                        lambda *local: rime.declined_here(launch, *_abstract(*local)))
     return selection.decided(LINEAR_CE_OP, case)
 
 
@@ -101,7 +128,18 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
                                         best=best))
     if route.kernel != "rime":
         return None
-    return _launch(x, weight, targets, bias, round_logits=precision is BF16_HEAD, logits=logits, best=best)
+    from dew.mesh import spec_partitions
+    from dew.nn.kernels.projections import rows_split
+    from dew.nn.sharding import launched_whole, on_shards
+
+    launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
+    operands = (x, weight, targets, bias)
+    if launched_whole(*operands):
+        return launch(*operands)
+    # Each device's rows (`_local_head`), the head whole on each; every output a row's.
+    split = rows_split(x)
+    return on_shards(launch, split, operands, whole=(1, 3),
+                     out_specs=jax.sharding.PartitionSpec(*spec_partitions(split)[:1]))
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,

@@ -918,11 +918,12 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
     """Width 576 is not divisible by warpgroup row-walk tile widths, so 64-knot packed adapted reads stay
     on one fused whole-axis Rime GEMM epilogue with BF16 Rime kernel-gradient dB instead of
     writing a wide FP32 intermediate and falling back to dense portable bias contractions (row 18031);
-    unconstrained `active_rows=None` also stays fused on one Rime GEMM epilogue (rows 18029, 19967)."""
+    unconstrained `active_rows=None` takes no sparse walk either (row 18029), its epilogue reading the 64
+    knots' tables of 4 sources whole XLA's until Rime's GEMM of matrix parts takes it (row 20045)."""
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
         dense_low = lowered_for(functools.partial(forward, active=None), specs, "sm103")
         dense_calls = {call.name.split("__")[0] for call in kernel_calls(dense_low, unrun=True)}
-    assert "mixed_anchored_shift" not in dense_calls and dense_calls & RIME_PRODUCTS, dense_calls
+    assert "mixed_anchored_shift" not in dense_calls, dense_calls
     w576 = 576
     specs_576 = (
         tuple(jax.ShapeDtypeStruct((1, 2048, w576), jnp.bfloat16) for _ in range(n + 1)),

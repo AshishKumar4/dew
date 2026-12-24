@@ -11,7 +11,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import lowers
-from kernel_compile import lowered_for
+from jax.sharding import PartitionSpec
+from kernel_compile import Expected, lowered_for
 from reference_error import as_given, assert_as_exact
 
 from dew.nn.kernels import generation, linear_ce, selection
@@ -97,6 +98,40 @@ def test_linear_cross_entropy_compiles_on_rimes_launches(gpu: str, with_bias: bo
         lowered = lowered_for(fn, (x, w, t, *((b,) if with_bias else ())), gpu)
     assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
     lowered.compile()
+
+
+@pytest.mark.parametrize("axes", [(("data", 2),), (("data", 2), ("tensor", 2))],
+                         ids=["rows", "rows and tensor"])
+def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_otherwise(axes):
+    """A head's fused loss on a compile-only sm100 mesh (row 20042): where every automatic axis splits its
+    rows, Rime's launches run on each device's rows (`linear_ce._local_head`), the head whole on each;
+    where an axis splits none (a tensor axis, splitting the head's vocabulary or contraction, its logits
+    partial on each device), its selector refuses Rime under `sharding` and the chunked XLA program runs
+    it, no Rime composite left to the partitioner."""
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((256,), jnp.int32)
+
+    def fn(a, weight, targets):
+        loss, _, _ = chunked.chunked_cross_entropy(
+            a, OutputTable(weight, vocab_major=True, precision=chunked.BF16), targets, chunks=2,
+            tile=(256, 256), predict=False)
+        return loss
+
+    rows = PartitionSpec("data")
+    with generation.routes() as routes:
+        lowered = lowered_for(fn, (x, w, t), "sm100", Expected(axes, (rows, None, rows), frozenset()))
+    found = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
+             if route.choice == generation.Choice.LINEAR_CE}
+    calls = kernel_calls(lowered)
+    if len(axes) == 1:
+        assert found == {("rime", None)}, found
+        # Each launch of a vocabulary tile's terms reads one device's 128 rows.
+        assert any(call.name.split("__")[0] == "linear_ce" and (128, 256) in call.operands
+                   for call in calls), calls
+    else:
+        assert found == {("xla", "sharding")}, found
+        assert not {call.name.split("__")[0] for call in calls} & LAUNCHES, calls
 
 
 def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
