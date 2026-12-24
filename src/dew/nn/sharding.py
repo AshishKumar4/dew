@@ -2293,29 +2293,20 @@ def stored_path(path) -> tuple:
     missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
     another's declaration. Read at the module's own scope, the map asked for each weight on its widest
     dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
-    return stored_repeats(path)[0]
-
-
-def stored_repeats(path) -> tuple[tuple, ...]:
-    """`stored_path`'s of the parameter a module reads by its own scope's `path`, and inside a decoder's
-    scanned run whose layers the store holds apart, of the same one in each later repeat of the run, which its
-    one trace reads for (the layers the run's name states, `group_layers`)."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
     names = parameter_path(path)
-    tails = [(*_STORED_AT.get(), *names[1:])]
+    tail = (*_STORED_AT.get(), *names[1:])
     for run, first, period in _SCANNED_RUNS.get():
-        tail, = tails
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
         rest = tail[len(run):]
-        repeat, layers = group_layers(rest[0]) if period > 1 else None, group_layers(run[-1])
+        repeat = group_layers(rest[0]) if period > 1 else None
         position = 0 if repeat is None else repeat.start
-        tails = [(*run[:-1], f"{LAYERS}{layer}", *(rest if period == 1 else rest[1:])) for layer in range(
-            first + position, first + max(period, 0 if layers is None else len(layers)), period)]
+        tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
-    return tuple(tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail)) for tail in tails)
+    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
 
 
 def with_stacked_axes(tree, count: int):

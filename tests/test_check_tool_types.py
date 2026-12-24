@@ -9,6 +9,7 @@ import types
 from pathlib import Path
 
 import pytest
+import wheels
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "check_tool_types.py"
 PINS = {"torch": {"torch": "2.14.0"}, "transformers": {"transformers": "5.22.2"},
@@ -137,6 +138,10 @@ def test_a_tools_key_moves_with_the_neighbour_its_execution_environment_imports(
 
 
 def test_a_relocated_tool_overlay_rebuilds_its_real_import_paths(gate, tmp_path, monkeypatch) -> None:
+    """A checkout's side of an environment names where that checkout and Dew's packages are; the releases it
+    pins are installed once, in Dew's cache, for every checkout of the machine."""
+    release = f"layered @ {wheels.wheel(tmp_path, 'layered', '1.0').as_uri()}"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     physical = tmp_path / "retained-overlay"
     physical.mkdir()
     site = tmp_path / "base-site"
@@ -149,13 +154,16 @@ def test_a_relocated_tool_overlay_rebuilds_its_real_import_paths(gate, tmp_path,
         tree.mkdir()
         (tree / gate.ENVIRONMENTS).symlink_to(physical, target_is_directory=True)
         monkeypatch.setattr(gate, "ROOT", tree)
-        python = gate.made([])
+        python = gate.made([release])
         if name == "old-install":
             (tree / gate.ENVIRONMENTS).unlink()
             continue
-        probe = [str(python), "-c", "import cohort_probe;print(cohort_probe.value)"]
-        result = gate.subprocess.check_output(probe, text=True).strip()
-        assert result == "from the installed base"
+        probe = "import cohort_probe, layered; print(cohort_probe.value, layered.__file__)"
+        said = gate.subprocess.check_output([str(python), "-c", probe], text=True)
+        value, _, held = said.strip().rpartition(" ")
+        assert value == "from the installed base"
+        [installed] = (tmp_path / "cache" / "dew" / "environments").glob("tool-types-*/lib/*/site-packages")
+        assert Path(held).is_relative_to(installed)
 
 
 def test_a_run_parses_each_shared_dependency_once(gate, tmp_path, monkeypatch) -> None:

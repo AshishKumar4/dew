@@ -297,6 +297,10 @@ print(drawn.tokens.shape, nudged.tokens.shape, searched.tokens.shape, drafted.to
 
 With `Speculative(price=...)` each row drafts as deep as its own accepted drafts have paid for. The price is what one more token of a block costs, as a share of a block of one token, and `Server.draft_price()` times it on an idle server's own steps.
 
+`Speculative(block=4, schedule=((5, 3), (33, 2)))` shortens the blocks as a server fills: here each block feeds a row up to four tokens, up to three from five rows on, and up to two from 33 rows on. Greedy draws are the same under any schedule. Sampled draws follow the same distribution, but which tokens a key gives depends on the rows it was served beside. A server whose narrower step has not compiled yet runs a wider one until it has, and `Server.prepare` compiles every width ahead.
+
+`Speculative(share_selection=True)` lets a sparse-attention (QSA) prediction depth choose its keys once a block instead of at every step it drafts. Only the drafts change: the target still chooses its own keys for every token it checks.
+
 The transforms port `transformers/generation/logits_process.py` from Transformers 5.16.1, with each row reading its own unpadded history instead of the batch's padded width.
 
 | Transform | Reference | Notes |

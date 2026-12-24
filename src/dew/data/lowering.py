@@ -2020,14 +2020,13 @@ class _Build:
         elif isinstance(stage, Workers):
             # A column too small for a shared segment of its own crosses pickled (`SHARED_BYTES`).
             options = gx.DatasetOptions(min_shm_size=SHARED_BYTES)
-            reports = None if self.loading.sized is None else self.loading.sized.reports
             mirrored = WorkerMirrors(_as_iter(rows, self.loading))
             absl_flags_parsed()
             rows = gx.WithOptionsIterDataset(mirrored, options).mp_prefetch(
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=functools.partial(started_worker, reports=reports),
+                worker_init_fn=started_worker,
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
@@ -2211,9 +2210,18 @@ class _Build:
             loading = dataclasses.replace(loading, workers=min(loading.worker_count, passed))
         return self if loading is self.loading else dataclasses.replace(self, loading=loading)
 
+    def first_worker(self, pipeline: Pipeline, partition: DataPartition) -> tuple[int, dict[str, float]]:
+        """What a loading worker of this read holds once read and what its mirrors did (`first_worker_bytes`):
+        one real worker over this share's batches, which its reader starts as it opens (`Loading.fitted`)."""
+        from dew.data.workers import first_worker_bytes
+
+        with _closing(self._serial().batched(pipeline, partition)[0]) as rows:
+            return first_worker_bytes(rows)
+
     def _serial(self) -> _Build:
+        # In the process, no worker (a pool's too) nor thread: a worker's read starts no process of its own.
         return dataclasses.replace(self, loading=dataclasses.replace(self.loading, workers=0, threads=0,
-                                                                     read_buffer=0))
+                                                                     read_buffer=0), pool=None)
 
     def pass_batches(self, pipeline: Pipeline) -> int | None:
         """The batches one pass over `pipeline` reads, where it ends (a pass that is no endless training

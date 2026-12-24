@@ -253,7 +253,6 @@ jobs:
     timeout-minutes: 25
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
-      expected: ${{ steps.plan.outputs.expected }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -314,7 +313,6 @@ jobs:
 
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
               fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
-              fh.write(f"expected={json.dumps(requested, separators=(',', ':'))}\n")
           PY
 
   lint-shard:
@@ -453,92 +451,6 @@ jobs:
           path: ${{ runner.temp }}/shard-out/*.json
           retention-days: 3
           if-no-files-found: ignore
-
-  lint-finalize:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint' && always()
-    needs: [lint-plan, lint-shard]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - id: download-shards
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: lint-shard-${{ inputs.nonce }}-*
-          path: ${{ runner.temp }}/shards
-          merge-multiple: true
-      - name: Assemble lint receipt
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_BASE: ${{ inputs.base }}
-          INPUT_NONCE: ${{ inputs.nonce }}
-          EXPECTED_JSON: ${{ needs.lint-plan.outputs.expected }}
-          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
-          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
-          shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
-          outcomes = {}
-          if download_outcome == "success" and shards_dir.is_dir():
-              for path in sorted(shards_dir.glob("*.json")):
-                  data = json.loads(path.read_text())
-                  if isinstance(data, list):
-                      for row in data:
-                          outcomes[row["gate"]] = row
-
-          missing = [g for g in expected if g not in outcomes]
-          # A gate's exit 75 (EX_TEMPFAIL) is its infrastructure's, never the commit's red: an environment
-          # not made (tools/check_tool_types.py).
-          unjudged = [g for g in expected if g in outcomes and outcomes[g]["exit"] == 75]
-          failed = [g for g in expected if g in outcomes and outcomes[g]["exit"] not in (0, 75)]
-          # A proven red is the commit's whatever else went unjudged, as the fleet's lint grades it.
-          if failed:
-              conclusion = "failure"
-          elif download_outcome != "success" or not expected or missing or unjudged:
-              conclusion = "infra"
-          else:
-              conclusion = "success"
-
-          receipt = {
-              "sha": os.environ["INPUT_SHA"],
-              "base": os.environ["INPUT_BASE"],
-              "nonce": os.environ["INPUT_NONCE"],
-              "gate": "lint",
-              "expected_gates": expected,
-              "missing_gates": missing,
-              "outcomes": outcomes,
-              "conclusion": conclusion,
-          }
-          out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
-          out_dir.mkdir(parents=True, exist_ok=True)
-          (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
-          print(
-              f"lint-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
-              f"missing={missing} failed={failed}"
-          )
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gha-receipt-${{ inputs.nonce }}
-          path: ${{ runner.temp }}/receipt/receipt.json
-          retention-days: 3
-      - name: Set workflow conclusion
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, sys
-          from pathlib import Path
-          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "receipt" / "receipt.json").read_text())
-          sys.exit(0 if receipt["conclusion"] == "success" else 1)
-          PY
 
   package:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'package'

@@ -91,10 +91,15 @@ def _gathered(group: list[jax.Array], held: bool) -> list[np.ndarray] | None:
 
 
 def pinned_get(leaves: list) -> list:
-    """`leaves` read home in one transfer (`jax.device_get`), each accelerator's array through its devices'
-    pinned host memory where they all have it: a GH200 read pageable host memory back at 27 GB/s and
-    pinned at 283 (a GH200 audit, 2026-11-02). A host's own arrays, and those already pinned, read back as
-    they are."""
+    """`leaves` read home in one transfer (`jax.device_get`), through pinned host memory (`pinned`)."""
+    return jax.device_get(pinned(leaves))
+
+
+def pinned(leaves: list) -> list:
+    """`leaves` on their way home, each accelerator's array to its devices' pinned host memory where they all
+    have it: a GH200 read pageable host memory back at 27 GB/s and pinned at 283 (a GH200 audit, 2026-11-02).
+    One over several processes begins the copy of its own shards here. A host's own arrays, and those already
+    pinned, as they are. Nothing waits for the copies."""
     staged = [index for index, leaf in enumerate(leaves) if _pinnable(leaf)]
     if staged:
         moved = jax.device_put([leaves[index] for index in staged],
@@ -102,7 +107,10 @@ def pinned_get(leaves: list) -> list:
         leaves = list(leaves)
         for index, leaf in zip(staged, moved, strict=True):
             leaves[index] = leaf
-    return jax.device_get(leaves)
+    for leaf in leaves:
+        if isinstance(leaf, jax.Array) and not leaf.is_fully_addressable:
+            leaf.copy_to_host_async()
+    return leaves
 
 
 def _pinnable(leaf) -> bool:
