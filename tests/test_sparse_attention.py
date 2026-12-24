@@ -231,9 +231,9 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
                                   expected)
 
 
-def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *, interpreted: bool) -> None:
-    """`top_k_keys`, its k-th key found with no sort (Rime's launch, `rime`, `interpreted` off a GPU as an
-    H100's, its meaning, or launched on the GPU it runs on; XLA's top-k of its order keys, `xla`), is
+def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *, traced: bool) -> None:
+    """`top_k_keys`, its k-th key found with no sort (Rime's launch, `rime`, `traced` off a GPU for an H100,
+    its meaning, or launched on the GPU it runs on; XLA's top-k of its order keys, `xla`), is
     `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer entries than k and one
     allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every number, each route alike,
     and keeps a quota its digit's last key closes from the next digit's keys under it (a radix pick's bin
@@ -259,7 +259,7 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     # 24 scores of 1 among 40 of 0.375: their order keys' top bytes are 0xBF and 0xBE, so the quota ends at
     # the last key of the top byte's bin with keys in the bin under it.
     closing = np.where(np.arange(64) % 8 < 3, 1.0, 0.375).astype(np.float32)[None, None]
-    assumed = generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext()
+    assumed = generation.assumed("sm90") if traced else contextlib.nullcontext()
     with assumed, generation.chosen(top_k=kernel):
         mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
         edges = top_k_keys(jnp.asarray(signed), jnp.ones(signed.shape, bool), 3)
@@ -297,7 +297,7 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
 def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
     """Each route off a GPU, Rime's by its launch's meaning traced for an H100: its decomposition, not the
     launch's own, which the attention kernels' GPU flow runs (tests/test_gpu_attention_kernels.py)."""
-    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, interpreted=kernel == "rime")
+    a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, traced=kernel == "rime")
 
 
 def test_a_selection_of_no_keys_packs_one_empty_word():
@@ -931,7 +931,7 @@ def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_sha
     else:
         mesh = jax.make_mesh((2, 2), ("data", "seq"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
         placed, held, rows = P("data"), P(None, "seq"), P("data", "seq")
-    with generation.assumed("sm90", interpreted=True), generation.chosen(top_k="rime"):
+    with generation.assumed("sm90"), generation.chosen(top_k="rime"):
         alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
         given = (jax.device_put(scores, NamedSharding(mesh, placed)),
                  jax.device_put(keep, NamedSharding(mesh, held)))

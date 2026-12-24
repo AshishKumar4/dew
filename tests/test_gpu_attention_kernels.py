@@ -58,6 +58,6 @@ def test_the_attention_kernels_run_on_this_gpu_part6():
              decode.a_decode_call_naming_cudnn_differentiates_under_deterministic_ops),
         Cell("a selection's top-k mask and its keys' bits by their launches are the sorted selection's",
              functools.partial(sparse.a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs, "rime",
-                               interpreted=False),
+                               traced=False),
              at_run="no check-1 site: its run compares the masks bit for bit with the sorted selection's"),
     ])
