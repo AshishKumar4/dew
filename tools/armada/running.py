@@ -326,8 +326,12 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
                 held_class: str | None = None, until: float | None = None) -> list[dict]:
     """The green rows of `tests` in `group` recorded on these inputs on this host's class (`reused`), those
     its plan kept read where it found them (`kept`), said, each one's run (its class and key) in `named` by
-    its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`)."""
+    its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`), its
+    modules' units those its commit's table holds (`read_tables`): digested again by each task, they took it six
+    seconds, a train's thousand tasks two core-hours."""
     kept = kept or {}
+    if (token := os.environ.get("DEW_XLA_CACHE_TOKEN")) and "DEW_XLA_CACHE_URL" in os.environ:
+        ci.run_keys.read_tables(token, until)
     reading = ci.run_keys.Reading() if reading is None else reading
     rows = [found for name in tests
             if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named,
