@@ -8,7 +8,7 @@ import sys
 import time
 
 import pytest
-from armada_support import commit, interpreter, lifetime_task, loaded, written
+from armada_support import ON_SRC, cached, commit, interpreter, lifetime_task, loaded, reusable_now, written
 
 
 @pytest.fixture
@@ -57,6 +57,30 @@ def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(c
         [row] = json.loads(out.read_text())["rows"]
         assert row["exitCode"] == 0, row["output"]
         assert len(set(pids.read_text().split())) == processes
+
+
+def test_a_row_run_past_a_recycle_is_keyed_by_what_each_of_its_processes_ran(ci, tmp_path, monkeypatch,
+                                                                             cache_worker):
+    """A row whose tests ran in two processes is reused, and runs again where code either of them, or a child
+    the first started, ran has changed: such a row kept no key, and the longest prepare ran in every train."""
+    monkeypatch.setattr(ci, "PLAIN_RECYCLE_AT", 1)
+    cached(monkeypatch, cache_worker[0])
+    module = "".join(f"def f{n}():\n    return {n}\n\n\n" for n in range(1, 5))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/m.py").write_text(module)
+    written(tmp_path, {
+        "test_plain.py": ON_SRC + "import subprocess, m\ndef test_a():\n    m.f1()\n"
+                         "    subprocess.run([sys.executable, 'tests/child.py'], check=True)\n"
+                         "def test_b():\n    m.f2()\n",
+        "child.py": ON_SRC + "import m\nm.f3()\n", "conftest.py": "import tier_wire\n",
+        "tier_wire.py": 'PREPARE_BY = "DEW_TIER_PREPARE_BY"\n'})
+    commit(tmp_path, "the commit")
+    interpreter(tmp_path, "3.12")
+    ci.task("3.12", ["tests/test_plain.py"], "", tmp_path / "verdict.json", 600.0)
+    assert reusable_now(ci, ["tests/test_plain.py"]) == [True]
+    for ran, held in ((4, True), (1, False), (2, False), (3, False)):
+        (tmp_path / "src/m.py").write_text(module.replace(f"return {ran}", "return 0"))
+        assert reusable_now(ci, ["tests/test_plain.py"]) == [held], ran
 
 
 def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch):

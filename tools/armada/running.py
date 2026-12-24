@@ -582,10 +582,8 @@ PLAIN_RECYCLE_AT = 4 << 30
 holds 4 GiB a process kept beside its next test's 5.2 GiB at most (row 13063's cold cases: 3.5 to 5.2 GiB
 each; train 1299's test_contracts_algebra.py#1/5 killed for memory beside its own earlier tests, green
 alone), what it holds after glibc returns its free pages (recycle.py's `trimmed`). A test that needs more is
-marked `fresh_process` (recycle.py's `FRESH`). A row run past a recycle is
-recorded as a blind watch's (`run_keys.record`), so a train runs it again; one that never passes the bound
-is one process's, as before. Coverage's runs are one process each, its data file whole, and the census's,
-whose files' selections a recycle would read as their own."""
+marked `fresh_process` (recycle.py's `FRESH`). Coverage's runs are one process each, its data file whole, and
+the census's, whose files' selections a recycle would read as their own."""
 
 
 def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], dict[str, str]],
@@ -599,7 +597,7 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     not what the one before it left (`restored`, beside the task's verdict `out`; row 13000); None where its
     time ran out before its first began. Only a process that ended as recycle.py ends one (pytest's
     interrupted exit, its report holding the test it ended after) is run past: any other end (a crash after
-    its report, a kill) is the last."""
+    its report, a kill) is the last. What they opened and wrote is all of theirs."""
     report, pid, collection = files
     python, tests, group = named
     elig_file = root / "eligibility.json"
@@ -618,6 +616,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     first_selected: list[str] = []
     first_elig: dict[str, Any] = {}
     recycles = 0
+    opens: list[set[str] | None] = []
+    writes: set[str] = set()
     before = ci.untracked() if recycle_at is not None else set()
     while True:
         # Each process's own sidecars: none an earlier one left reads as this one's.
@@ -637,6 +637,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
             command, environment, left, grace, pid, python, ci.evidence_name(python, tests, group), began)
         last = ran
         returncode, output, expired = last[0], last[1], last[2]
+        opens.append(last[4])
+        writes |= last[5]
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
             first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
@@ -650,9 +652,10 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         recycles += 1
         ci.restored(last[5], before, out)
         aside.write_text(json.dumps(sorted({ci.grading.node_of(case) for case in earlier})))
-    # Its last's result, its output every process's.
-    returncode, output, expired, dump, opened, wrote, evidence = last
-    last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, wrote, evidence)
+    # Its last's result, its output and what it opened and wrote every process's.
+    returncode, output, expired, dump, _, _, evidence = last
+    opened = None if None in opens else {path for each in opens for path in each or ()}
+    last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, writes, evidence)
     return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig)
 
 
@@ -796,7 +799,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     ran = judged(ran) if judged else ran
     _record_and_flush(
         python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
-        (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
+        (opened, set(wrote), written), publish_by,
         held_class, on_local_verdict,
     )
     return 0
@@ -811,9 +814,8 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
     begun by the names in `reds` (`run_keys.revocations`), with what its pytest read (`files`: its executed
     log and its unrecorded files' list; `reads`: what it opened, what it wrote, and each earlier process's
     checkout writes, `written`, which it adds its own to whether it records or not), `out` written again where
-    a green row's baseline was not taken (`unbaselined`). A row run in more than one process (what it opened
-    None, as a blind watch's) keeps no key, what each read being no one record's; its red still begins its
-    next epoch and its green still writes its baseline. Its records' reads and writes within `until` where one
+    a green row's baseline was not taken (`unbaselined`). A row run in more than one process is keyed by what
+    all of them ran and read (`ran_in_processes`). Its records' reads and writes within `until` where one
     is given. Not recording, it writes only the baselines the land queue's stale-row pass asks of this commit
     (`run_keys.BASELINES`). Returns whether `out` changed."""
     opened, wrote, written = reads
