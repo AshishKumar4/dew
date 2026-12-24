@@ -419,14 +419,15 @@ def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_
 def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_together(tmp_path):
     """A decision server over weights two processes hold keeps one shared part a process (`kept_parts`),
     each process asking over its states in its own order, so the second and third passes find one process's
-    part held and the other's not: both fill together, every pass computing each process's own part, and
-    each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    part held and the other's not: both fill together, each computing only the part it does not hold and
+    keeping the one it holds, and each answers as a server keeping none does (rows 19871, 19896: a pool's
+    server kept none, then each process took its own fill length into the one call)."""
     from reference_error import assert_rows_near
 
     reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
                        script=Path(__file__).with_name("serving_pool_worker.py"))
     for report in reports:
-        assert report["computed"] == [1, 2, 3], report
+        assert report["computed"] == [1, 1, 2], report
         for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
             assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
 
