@@ -243,7 +243,7 @@ MAINLOOP = selection.Op[_Pass](generation.Choice.ATTENTION_MAINLOOP, (
         'declined', lambda case: case.mosaic(), 'roadmap: the Mosaic template takes every call'))),
     selection.Kernel[_Pass]('triton', (_ON_GPU, selection.analysed(
         'spans', lambda case: case.triton(), generation.INHERENT))),
-    selection.Kernel[_Pass]('portable', (), generic=True),
+    selection.Kernel[_Pass]('portable', (), generic=True, portable=True),
 ), preferred=lambda case: 'mosaic' if case.on_mosaic else 'portable')
 """Attention mainloop selector: Mosaic (GPU/TPU), Triton (GPU fallback), or portable JAX."""
 

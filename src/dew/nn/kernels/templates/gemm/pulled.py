@@ -54,7 +54,7 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
         Requirement('locality', lambda case: case.program.cell is not None,
                     "the pullback reads other rows' or columns' entries, which a launch's tiles do not hold",
                     row=INHERENT))),
-    Kernel('xla', (), generic=True)))
+    Kernel('xla', (), generic=True, portable=True)))
 """The pullback's selector: the rows' launch, each element's cotangents from its own tiles, read and written
 once (a B200's XLA fusion of a SwiGLU's pullback ran at a third of the part's bandwidth: 605 us of a 973 us
 MoE down projection's input gradient); XLA's fusion of the same VJP where a call names it, or where the

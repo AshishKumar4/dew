@@ -1093,13 +1093,13 @@ PACKED = selection.Kernel[PackedCase]('packed', (
         'placement', lambda case: case.whole, "a mesh axis splits the product's operands, and the packed "
         "launch sees whole arrays (row 11642)", 'ledger 1306'),
     selection.Requirement('rime', lambda case: case.rime is None, lambda case: str(case.rime), 'ledger 3621'),
-))
+), rime=True)
 """The packed kernel: Rime's GEMM reading each tile of the packed matrix's words where they lie
 (`_rime_packed`)."""
 
 
 NVFP4: selection.Op[PackedCase] = selection.Op(generation.Choice.NVFP4, (
-    PACKED, selection.Kernel('xla', (), generic=True)),
+    PACKED, selection.Kernel('xla', (), generic=True, portable=True)),
     lambda case: PACKED.name if case.decode_sized else 'xla')
 """An NVFP4 product's selector (`nvfp4_product`): Rime's GEMM reading the packed matrix where it lies
 (`PACKED`) for a decode-sized call (`PackedCase.decode_sized`), its bytes read once; the matrix decoded once
@@ -1107,7 +1107,8 @@ a call for its product (`gemm`) elsewhere, or where it is named (`generation.cho
 
 
 MXFP8_BANK: selection.Op[PackedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    selection.Kernel[PackedCase]('rime', PACKED.supports), selection.Kernel('xla', (), generic=True)))
+    selection.Kernel[PackedCase]('rime', PACKED.supports, rime=True),
+    selection.Kernel('xla', (), generic=True, portable=True)))
 """An `MxFp8Bank`'s product's selector (`_mxfp8_served`), the grouped products' choice (`grouped_matmul`, an
 `ExpertMLP`'s `implementation`): Rime's GEMM reading the bank's codes and scales where they lie
 (`_rime_mxfp8`) wherever it takes the call, else the bank's layer decoded for the ordinary product (`gemm`),
@@ -1287,9 +1288,9 @@ def _rime_takes(product: str, kind: str = 'capability') -> selection.Requirement
         kind=kind)
 
 
-STEP_SCALED = selection.Kernel[ScaledCase]('rime', (_rime_takes("a blockwise FP8 product"),))
+STEP_SCALED = selection.Kernel[ScaledCase]('rime', (_rime_takes("a blockwise FP8 product"),), rime=True)
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True)))
+    STEP_SCALED, selection.Kernel('xla', (), generic=True, portable=True)))
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
 several outputs): Rime's step-scaled grouped GEMMs (`STEP_SCALED`: `rime.grouped_gmm`'s and
 `rime.grouped_tgmm`'s `step_scales_1x128`, each 128-deep step's fp32 partial scaled before it is added)
@@ -1477,8 +1478,8 @@ def _block_scaled_op(choice: generation.Choice, product: str, *, kind: str = 'ca
     (`block_scaled_mxfp8`, `block_scaled_nvfp4`: Blackwell's block-scaled tensor cores) wherever their
     planner takes the launch, tried first as any call's; else the decoded operands' product in XLA.
     `product` names the format in its refusal; `kind`, its requirement's (`_rime_takes`)."""
-    rime = selection.Kernel[ScaledCase](STEP_SCALED.name, (_rime_takes(product, kind),))
-    return selection.Op(choice, (rime, selection.Kernel('xla', (), generic=True)), None)
+    rime = selection.Kernel[ScaledCase](STEP_SCALED.name, (_rime_takes(product, kind),), rime=True)
+    return selection.Op(choice, (rime, selection.Kernel('xla', (), generic=True, portable=True)), None)
 
 
 MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")

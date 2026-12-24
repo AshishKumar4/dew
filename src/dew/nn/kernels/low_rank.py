@@ -54,7 +54,7 @@ LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
             'recipe', lambda case: not case.quantized,
             "the run's low-precision recipe takes this projection: its base product is the recipe's, the "
             "update apart", LOW_RANK_ROW))),
-    selection.Kernel('xla', (), generic=True)))
+    selection.Kernel('xla', (), generic=True, portable=True)))
 """An adapted projection's selector (`low_rank`'s caller, `dew.lora`, `LowRankCase`): one template product
 over the depth the rank extends (`low_rank`), its rounding one product's, on a GPU for a bf16 or fp32 adapter
 wherever the recipe takes none of it; else its base product and its update apart, the adapter's own

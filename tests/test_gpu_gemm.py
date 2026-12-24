@@ -83,17 +83,18 @@ def _fused_projection_training():
 def a_fused_projection_trains_its_producer_and_epilogue():
     # At the default precision, as a run's products are: Rime's grouped GEMM runs the fused producer and
     # epilogue and every product of the step (row 19989), and the step holds against the plain program.
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled
 
     native, reference, draw = _fused_projection_training()
     with jax.default_matmul_precision("default"), generation.routes() as taken:
         assert_as_exact(jax.jit(native), jax.jit(reference), draw,
                         "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
-        launched = [call.name for call in kernel_calls(jax.jit(native).lower(*draw(0)), unrun=True)]
+        compiled = jax.jit(native).lower(*draw(0)).compile()
     fused = {route.choice for route in taken if route.kernel == "fused"}
     assert fused == {generation.Choice.GEMM_PROLOGUE, generation.Choice.GEMM_EPILOGUE}, taken
-    # The step's compiled launches: Rime's grouped products, forward and kernel gradient alike.
-    assert {"grouped_gmm", "grouped_tgmm"} <= set(launched), launched
+    # The executable this GPU runs: Rime's grouped products, forward and kernel gradient alike (row 20004).
+    launched = {binary.kernel.split("__")[0] for binary in assembled.binaries(compiled)}
+    assert {"grouped_gmm", "grouped_tgmm"} <= launched, launched
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():

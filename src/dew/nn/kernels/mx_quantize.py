@@ -76,7 +76,7 @@ SUPPORTS = supports(MXFP8.depth)
 """What the MXFP8 launch needs of a quantization (`supports`)."""
 
 QUANTIZE: Op[QuantizeCase] = Op(
-    Choice.MX_QUANTIZE, (Kernel('pallas', SUPPORTS), Kernel('xla', (), generic=True)),
+    Choice.MX_QUANTIZE, (Kernel('pallas', SUPPORTS), Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'pallas' if takes_launch(generation.device_generation()) else 'xla')
 """The MXFP8 quantization's selector: the launch where the products it feeds run block-scaled
 (`takes_launch`) or a call names it, else XLA's passes (`formats.MxFp8.quantized`)."""

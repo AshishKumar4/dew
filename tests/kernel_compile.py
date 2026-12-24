@@ -496,9 +496,19 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["route"] = _route(lowered, made.module, mesh)
     record["thunks"] = [name for name, _ in made.thunks]
     if directory is None:
-        return assembled.launched_kernels(made.thunks), triton_kernels(lowered)
+        calls = triton_kernels(lowered)
+        record["resources"] = triton_resources(made.thunks, calls)
+        return assembled.launched_kernels(made.thunks), calls
     record["binaries"] = _executable_binaries(made.entries, modules, judge, decoded=decoded)
     return None
+
+
+def triton_resources(thunks: list[tuple[str, bytes]], calls: Mapping[str, int]) -> dict[str, tuple[int, int]]:
+    """Each Triton kernel a program `calls` (by name), its registers and its stack frame's bytes a thread
+    (spills and locals) as its executable's binary states them (`assembled.carried_entries` of its
+    `thunks`): what its launch holds, beside the shared bytes its launch asks (`triton_evidence`)."""
+    return {binary.kernel: (binary.registers, binary.frame)
+            for binary, _ in assembled.carried_entries(thunks, named=tuple(calls)) if binary.kind == "triton"}
 
 
 def _native_ptxas(generation: str) -> Path | None:
