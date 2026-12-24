@@ -355,3 +355,38 @@ def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(mai
     tight = dataclasses.replace(sized, sized=dataclasses.replace(
         sized.sized, budget=held + sized.sized.buffers - 96 * 2**20))
     assert tight.fitted(held).worker_count == 0
+
+
+MODULE_SCOPE_READ = """
+import jax
+import numpy as np
+import optax
+from affine_run import Regression
+
+from dew.data import Loading, Memory
+from dew.data.compile import compile
+from dew.data.dataset import Host
+from dew.data.pipeline import Pipeline
+from dew.training import Trainer
+
+x = np.ones((256, 3), np.float32)
+read = compile(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).shuffle(0).repeat().batch(16),
+               loading=Loading(workers="auto", host=Host(4, 8 * 2**30, worker_start=1e-6)), steps=4)
+
+if __name__ == "__main__":
+    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0)).fit(read, steps=4, log_every=4)
+"""
+"""A training script that compiles its automatic read at module scope and fits under its main guard, as a
+notebook's exported script does."""
+
+
+def test_a_script_compiling_its_read_at_module_scope_fits_in_its_workers(tmp_path):
+    """`MODULE_SCOPE_READ` run as a script fits: its read compiles at module scope, which its loading workers
+    run again as Grain spawns them, and no worker starts until the guarded fit's reader opens (row 19916:
+    sizing started one, whose module scope compiled the read again during its bootstrap, where Python
+    refuses a nested start)."""
+    from process_support import fresh_environment
+
+    (tmp_path / "train.py").write_text(MODULE_SCOPE_READ)
+    subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(), check=True,
+                   capture_output=True)
