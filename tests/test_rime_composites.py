@@ -12,6 +12,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 
 import jax
@@ -972,21 +973,21 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     mask = jnp.asarray([True, False], dtype=jnp.bool_)
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
     named = generation.chosen(delta_decode="rime") if supported else contextlib.nullcontext()
+    # A linear memory's write-gated step (`memory.py`'s on a dot objective) beside the delta rule's: its
+    # staged meaning reads its write gate as the launch does.
+    write_gated = recurrence.Hooks(decay='scalar', delta=False, write_gate=True)
     with jax.set_mesh(mesh):
         with generation.assumed("sm103"):
             with named:
-                for active in (None, mask):
-                    lowered = jax.jit(
-                        lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                            linear.decode_step(
-                                hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
-                    ).lower(state, query, key_t, value, log_g, beta)
+                for form, active in itertools.product((linear.STEP, write_gated), (None, mask)):
+                    stepped = functools.partial(linear.decode_step, form, active=active)
+                    lowered = jax.jit(stepped).lower(state, query, key_t, value, log_g, beta)
                     if supported:
                         assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
                     got_out, got_state = linear.decode_step(
-                        hooks, state, query, key_t, value, log_g, beta, active)
+                        form, state, query, key_t, value, log_g, beta, active)
                     ref_out, _, ref_state = recurrence.step_reference(
-                        hooks,
+                        form,
                         recurrence.Step(
                             state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
                             active=active))
