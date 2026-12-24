@@ -1553,12 +1553,14 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
     share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
     opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
-    the memory stated for them (`compile_only`), at the share their loading run takes."""
+    the memory stated for them (`compile_only`), at the share their loading run takes; a process with none of
+    the plan's states its own backend's."""
     limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
     shares = [pool_share() if (share := stated_share(device)) is None else share
               for device in devices if not attached(device)]
-    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
+    platform = next((device.platform for device in devices), None) or jax.default_backend()
+    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement(platform)
     return {"limit": min(limits, default=None), **stated}
 
 def rewrite_record(made) -> dict[str, JSON]:

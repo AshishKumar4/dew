@@ -318,19 +318,16 @@ def write_share(share: float, by: str) -> None:
     os.environ[WRITTEN] = f"{share}:{by}"
 
 
-def pool_statement() -> dict[str, JSON]:
-    """The pool's share this process planned against and its source, which a plan records: `named`, a
-    fraction the run named; `dew` or `sized`, Dew's share written as Dew prepared the process
-    (`write_share`); `jax`, JAX's default, where the backend opened before anything wrote one; `platform`,
-    the platform's allocator, which holds no pool and no share; and a process whose backend is not XLA's CUDA
-    one, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
-    CPU's, ROCm's), or one JAX opened another backend for beside it (the CPU of a host with no GPU, or asked
-    for; Rime's plugin). Asked once the backend is open, which it opens otherwise."""
-    import jax
-
-    # JAX says 'gpu' of ROCm's backend too.
-    if (opened := jax.default_backend()) != "gpu" or not cuda_plugin():
-        return {"share": None, "source": opened}
+def pool_statement(platform: str) -> dict[str, JSON]:
+    """The pool's share this process planned against on its devices of `platform` (`Device.platform`) and its
+    source, which a plan records: `named`, a fraction the run named; `dew` or `sized`, Dew's share written
+    as Dew prepared the process (`write_share`); `jax`, JAX's default, where the backend opened before
+    anything wrote one; `platform`, the platform's allocator, which holds no pool and no share; and of
+    devices that are not XLA's CUDA ones, which hold no such share, their platform's name (a CPU's, a TPU's,
+    ROCm's, Rime's plugin's), whatever other backend the process opened beside theirs."""
+    # JAX says 'gpu' of ROCm's devices too.
+    if platform != "gpu" or not cuda_plugin():
+        return {"share": None, "source": platform}
     if allocator() == "platform":
         return {"share": None, "source": "platform"}
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)
