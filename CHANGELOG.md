@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A run or release saved pinning the grouped matmul's `cutlass` kernel, or the retired `syrk` choice, loads
+  as unpinned, its products taking Rime's GEMMs. Such records failed to load.
 - Routed experts split over a tensor axis run the grouped matmul kernels on every device, each over its share
   of the hidden features. They fell to XLA's ragged product, which multiplies a layer's experts one at a time.
 - NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128

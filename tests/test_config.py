@@ -241,7 +241,8 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     run's batches apart from its updates at any (row 19499: it loaded as committed updates whatever its run
     counted; row 19531: as committed updates where one batch made an update), and saves as it loaded. Its
     kernel pins an earlier Dew saved of kernels since retired from their choices (the router's 'fused',
-    Sinkhorn's and SwiGLU's 'pallas', `_records.RETIRED_KERNELS`) load as no pin, every other pin as written:
+    Sinkhorn's and SwiGLU's 'pallas', the grouped product's 'cutlass', and the retired symmetric product's
+    choice whole, `_records.RETIRED_KERNELS`) load as no pin, every other pin as written:
     the loaded run's selectors choose as an unpinned run's (no route forced), so where Rime refuses a call (a
     jaxlib lowering no Rime composite, an aarch64 host's) its route states the refusal and takes XLA's, where
     a pin read as Rime's launch forced it and refused the call."""
@@ -270,7 +271,7 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     pinned = json.loads((tmp_path / "pinned" / "run.json").read_text())
     held = pins(pinned)
     assert held is not None, pinned
-    held.update(router="fused", sinkhorn="pallas", swiglu="pallas")
+    held.update(router="fused", sinkhorn="pallas", swiglu="pallas", grouped_matmul="cutlass", syrk="mosaic")
     (tmp_path / "pinned" / "run.json").write_text(json.dumps(pinned))
     loaded = LMRunConfig.load(str(tmp_path / "pinned"))
     assert loaded.diagnostics.kernels == Kernels(rms_norm="pallas")
