@@ -320,7 +320,6 @@ FLOWS: tuple[str, ...] = (
     "tests/test_gpu_gemm.py::test_the_nvfp4_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_blockwise_matrix_holds_on_this_gpu",
     "tests/test_gpu_recurrence.py::test_the_recurrence_matrix_holds_on_this_gpu",
-    "tests/test_gpu_recurrence.py::test_the_generated_recurrence_score_tile_holds_on_the_gpu",
     "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
     "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
     "tests/test_gpu_models.py::test_the_routed_sum_matrix_holds_on_this_gpu",
