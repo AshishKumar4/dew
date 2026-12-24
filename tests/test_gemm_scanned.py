@@ -80,8 +80,11 @@ def _decoder_gradient(**overrides):
     model = models.build("causal_transformer", **fields, dtype="bfloat16")
     tokens = jnp.zeros((2, length), jnp.int32)
     # Its attention XLA's, whose launch would plan and certify a Mosaic walk the products' scan never reads
-    # (a third of the trace's CPU): the weights a scan stacks are the projections'.
-    with generation.chosen(layer_scan="scanned", attention="xla"), nn.logical_axis_rules(DEFAULT_RULES):
+    # (a third of the trace's CPU), and its short conv XLA's, whose launch's pullback reads the taps the layer
+    # slices from its stored [D, 1, K] weight (a D x K residual a layer, apart from the products): the weights
+    # a scan stacks are the projections'.
+    with (generation.chosen(layer_scan="scanned", attention="xla", short_conv="xla"),
+          nn.logical_axis_rules(DEFAULT_RULES)):
         def staged(key):
             params = nn.unbox(model.init(key, tokens))["params"]
             params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16) if leaf.ndim >= 2 else leaf, params)
