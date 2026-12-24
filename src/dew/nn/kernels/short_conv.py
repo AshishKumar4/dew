@@ -20,6 +20,7 @@ sigmoid's quotient and the norm's root and inverse each rounded once (the compos
 """
 
 import dataclasses
+import functools
 from collections.abc import Sequence
 
 import jax
@@ -41,16 +42,18 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 @dataclasses.dataclass(frozen=True)
 class ConvCase:
     """A conv as the conv selector reads it (`CONV`): whether no mesh axis splits its operand (`whole`), the
-    operand's `shape` and `dtype`, the dtype it is written in (`out`), its `taps`, its pieces (`parts`,
-    `(width, head)` each), and whether it has a bias, an activation, a valid mask and packed documents."""
+    operand's `shape` and `dtype`, the dtype it is written in (`out`), its `taps` and their dtype
+    (`taps_dtype`), its pieces (`parts`, `(width, head)` each), its bias's dtype (None: no bias), and whether
+    it has an activation, a valid mask and packed documents."""
 
     whole: bool
     shape: tuple[int, ...]
     dtype: np.dtype
     out: np.dtype
     taps: int
+    taps_dtype: np.dtype
     parts: tuple[tuple[int, int | None], ...]
-    bias: bool = False
+    bias: np.dtype | None = None
     activation: bool = True
     valid: bool = False
     documents: bool = False
@@ -80,14 +83,30 @@ def conv_pieces_form(parts: Sequence[tuple[int, int | None]], dtype) -> tuple[tu
 
 
 def _rime_conv_plan(case: ConvCase, sm: str) -> bool:
-    tags = _rime_rows.io_dtype_tag(case.dtype), _rime_rows.io_dtype_tag(case.out)
-    if None in tags or len(case.shape) != 3:
-        return False
+    """Whether Rime's own planner takes the conv's forward and backward launches at its operands
+    (`composites.planned`, as XLA's pass plans them), under the run's numerics."""
+    return _rime_conv_planned(case, sm, generation.numerics().forms == "accurate")
+
+
+@functools.lru_cache(maxsize=512)
+def _rime_conv_planned(case: ConvCase, sm: str, accurate: bool) -> bool:
+    """`_rime_conv_plan` under `accurate` forms (the launches read the run's numerics themselves)."""
+    del accurate
     batch, seq_len, channels = case.shape
-    pieces = tuple((width, head or 0, tags[1]) for width, head in case.parts)
-    return _rime_rows.conv1d_planned(sm, batch, seq_len, channels, case.taps, tags[0], pieces=pieces,
-                                     has_bias=case.bias, has_silu=case.activation, has_valid=case.valid,
-                                     has_documents=case.documents)
+    masks = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32)
+    operands = (jax.ShapeDtypeStruct(case.shape, case.dtype),
+                jax.ShapeDtypeStruct((channels, case.taps), case.taps_dtype),
+                None if case.bias is None else jax.ShapeDtypeStruct((channels,), case.bias),
+                masks if case.valid else None, masks if case.documents else None)
+
+    def launches(x, taps, bias, valid, documents):
+        out = _forward(x, taps, bias, valid, documents, case.parts, case.activation, L2NORM_EPS, case.out)
+        return _backward(x, taps, bias, valid, documents, out, case.parts, case.activation, L2NORM_EPS,
+                         case.out)
+
+    with _rime_composites.planned(sm) as verdicts:
+        jax.eval_shape(launches, *operands)
+    return bool(verdicts) and all(reason is None for _, reason in verdicts)
 
 
 RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_plan,
@@ -96,8 +115,7 @@ RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_plan,
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,
     (RIME_CONV, Kernel('xla', (), generic=True)),
-    lambda case: 'rime' if generation.backend() == 'gpu' and _rime_rows.rime_planned(case, _rime_conv_plan)
-    else 'xla')
+    lambda case: 'rime' if generation.backend() == 'gpu' and RIME_CONV.refused(case) is None else 'xla')
 """The conv selector: Rime's kernels on a GPU where its requirements hold, else XLA's conv."""
 
 

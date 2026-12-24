@@ -242,18 +242,6 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
 
 
 @functools.lru_cache(maxsize=512)
-def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, io_dtype: str, *,
-                   pieces: tuple[tuple[int, int, str], ...], has_bias: bool, has_silu: bool, has_valid: bool,
-                   has_documents: bool) -> bool:
-    """Whether Rime's native emitters admit `depthwise_conv1d`'s forward and backward of `pieces` (each its
-    width, its normalised heads' width or zero, and its output's dtype tag) on `sm`."""
-    return all(
-        _accepts(emitter, sm, batch, seq_len, channels, taps, io_dtype=io_dtype, has_bias=has_bias,
-                 has_silu=has_silu, pieces=list(pieces), has_valid=has_valid, has_documents=has_documents)
-        for emitter in (_rime.codegen_emit_depthwise_conv1d_ptx, _rime.codegen_emit_depthwise_conv1d_bwd_ptx))
-
-
-@functools.lru_cache(maxsize=512)
 def diagonal_planned(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
                      gate_group: int, has_starts: bool) -> bool:
     """Whether Rime's native channel walk admits the diagonal recurrence's forward and backward

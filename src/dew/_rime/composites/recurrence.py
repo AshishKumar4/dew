@@ -446,6 +446,13 @@ def _depthwise_conv1d_fwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
     return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
 
+@functools.cache
+def _conv_fwd_of(pieces: ConvPieces) -> Callable[..., CompositeOut]:
+    """`_depthwise_conv1d_fwd_decomp` of one conv's pieces: one function a conv, so a plan (`common._plan_of`)
+    and a trace each key it once."""
+    return functools.partial(_depthwise_conv1d_fwd_decomp, pieces=pieces)
+
+
 def _conv_attrs(pieces: ConvPieces, x: jax.Array, valid: jax.Array | None, documents: jax.Array | None,
                 norm_eps: float) -> dict[str, AttrInput]:
     """A conv's attributes past a plain one's (`rime.depthwise_conv1d_*`): its pieces' heads where it has more
@@ -467,9 +474,9 @@ def depthwise_conv1d_fwd(x: jax.Array, weight: jax.Array, *, bias: jax.Array | N
     int32."""
     pieces = whole_conv(x) if pieces is None else pieces
     ops = [a for a in (x, weight, bias, state_in, valid, documents) if a is not None]
-    return _emit("rime.depthwise_conv1d_fwd", functools.partial(_depthwise_conv1d_fwd_decomp, pieces=pieces),
-                 *ops, has_bias=bias is not None, has_silu=has_silu, has_state_in=state_in is not None,
-                 has_state_out=has_state_out, accurate=accurate, uses_pdl=uses_pdl,
+    return _emit("rime.depthwise_conv1d_fwd", _conv_fwd_of(pieces), *ops, has_bias=bias is not None,
+                 has_silu=has_silu, has_state_in=state_in is not None, has_state_out=has_state_out,
+                 accurate=accurate, uses_pdl=uses_pdl,
                  **_conv_attrs(pieces, x, valid, documents, norm_eps))
 
 
@@ -503,6 +510,12 @@ def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
     return tuple(grad for grad in grads if grad is not None)
 
 
+@functools.cache
+def _conv_bwd_of(pieces: ConvPieces) -> Callable[..., tuple[jax.Array, ...]]:
+    """`_depthwise_conv1d_bwd_decomp` of one conv's pieces (`_conv_fwd_of`'s reason)."""
+    return functools.partial(_depthwise_conv1d_bwd_decomp, pieces=pieces)
+
+
 def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequence[jax.Array], *,
                          bias: jax.Array | None = None, state_in: jax.Array | None = None,
                          d_state_out: jax.Array | None = None, valid: jax.Array | None = None,
@@ -515,7 +528,7 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequen
     pieces = whole_conv(x) if pieces is None else pieces
     dys = [dy] if isinstance(dy, jax.Array) else list(dy)
     ops = [a for a in (x, weight, *dys, bias, state_in, d_state_out, valid, documents) if a is not None]
-    return _emit("rime.depthwise_conv1d_bwd", functools.partial(_depthwise_conv1d_bwd_decomp, pieces=pieces),
-                 *ops, has_bias=bias is not None, has_silu=has_silu, has_state_in=state_in is not None,
-                 has_state_out=d_state_out is not None, accurate=accurate, uses_pdl=uses_pdl,
+    return _emit("rime.depthwise_conv1d_bwd", _conv_bwd_of(pieces), *ops, has_bias=bias is not None,
+                 has_silu=has_silu, has_state_in=state_in is not None, has_state_out=d_state_out is not None,
+                 accurate=accurate, uses_pdl=uses_pdl,
                  **_conv_attrs(pieces, x, valid, documents, norm_eps))

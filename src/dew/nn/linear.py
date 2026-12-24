@@ -168,7 +168,8 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
         x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
         case = short_conv.ConvCase(whole=not automatic_axes(), shape=x.shape, dtype=jnp.dtype(x.dtype),
-                                   out=dtype, taps=kernel.shape[-1], parts=pieces, bias=bias is not None,
+                                   out=dtype, taps=kernel.shape[-1], taps_dtype=jnp.dtype(kernel.dtype),
+                                   parts=pieces, bias=None if bias is None else jnp.dtype(bias.dtype),
                                    activation=activation, valid=valid is not None,
                                    documents=segments is not None)
         if select(short_conv.CONV, case).kernel == 'rime':
