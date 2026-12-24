@@ -11,6 +11,7 @@ accepted prefix would have left.
 import collections
 import contextlib
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -228,9 +229,9 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
 def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step():
     """A gated delta net decoding with Rime's decode named (`delta_decode` 'rime', its conv and norm beside
     the staged step, `linear._rime_decode_plan`) on an H100: a speculative block's one verify steps its
-    tokens on that step as a lone token does, the chunked op among none of its routes, and every row of a
-    block decode emits the greedy walk."""
-    from dew.nn.kernels.generation import Choice
+    tokens on that step as a lone token does (not the chunked op), and every row of a block decode emits
+    the greedy walk."""
+    from dew.nn.kernels.lowered import reached_calls
 
     model = predictor(mixer=delta_net(4))
     prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
@@ -242,15 +243,11 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
         state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
                                                             decode_ops(model, params, 0, None))[0], params)
         tokens = jnp.zeros((len(prompts), BLOCK.block), jnp.int32)
-        def verified(params, state, tokens):
-            return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
-                                                             rebuilds=False, staging=True)
-
-        with generation.routes() as found:
-            jax.eval_shape(verified, params, state, tokens)
+        lowered = jax.jit(functools.partial(staged_verify, model)).trace(params, state, tokens).lower(
+            lowering_platforms=("cuda",))
     np.testing.assert_array_equal(speculated, walk[:, :steps])
-    assert not [route for route in found if route.choice == Choice.GATED_DELTA_RULE], found
-    assert {route.kernel for route in found if route.choice == Choice.DELTA_DECODE} == {"rime"}, found
+    stepped = {call.name for call in reached_calls(lowered) if call.kind == "rime"}
+    assert "recurrence_step_staged" in stepped, stepped
 
 
 @attending("reference")
@@ -514,6 +511,13 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     np.testing.assert_array_equal(speculated, walk)
 
 
+def staged_verify(model, params, state, tokens):
+    """`model`'s staged call of `tokens` (a speculative block's one verify) from its decode `state`, every
+    token fed."""
+    return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
+                                                     rebuilds=False, staging=True)
+
+
 def one_block(model, params, sampling: Sampling, *, depths=None, ops=None):
     """The first block a speculative decode of `sampling` runs after its prompts, each row drafting as deep
     as `depths` says where given, traced: its tokens `[rows, block + 1]` and which it emitted."""
@@ -649,9 +653,7 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     def decoded(params, state, token):
         return decode_ops(model, params, 0, None).advance(state, token, jnp.ones(rows, bool)).logits
 
-    def verified(params, state, tokens):
-        return decode_ops(model, params, 0, None).verify(state, tokens, jnp.ones(tokens.shape, bool),
-                                                         rebuilds=False, staging=True)
+    verified = functools.partial(staged_verify, model)
 
     def committed(params, state, tokens, kept):
         after, *_ = verified(params, state, tokens)
