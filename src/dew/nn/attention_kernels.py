@@ -553,11 +553,18 @@ RIME_SUPPORTS = (
 """What Rime's attention needs of a call (`attention_rime.attend`): one dtype of its operands, visibility as
 spans, a bias in one of its forms, an unsplit sequence, and its plan's admission."""
 
-TF32_PRODUCTS = _Need('products', lambda case: not case.fp32_products,
+def _rime_launches() -> bool:
+    """Whether Rime's attention launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off
+    one it runs its launch's meaning (`composites.attention_surface`'s decomposition), whose products state
+    no precision and take the run's, so they compute whatever it declares."""
+    return target_sm() is not None
+
+
+TF32_PRODUCTS = _Need('products', lambda case: not case.fp32_products or not _rime_launches(),
                       "the call's fp32 operands multiply in IEEE fp32 (`highest`, stated or the run's), and "
                       "Rime's attention multiplies them in TF32", row=INHERENT)
-"""Rime's attention's fp32 products, TF32's: a call declaring them in IEEE fp32 takes XLA's, which computes
-them (its decode's own products `PRODUCTS` states)."""
+"""Rime's attention's fp32 products, TF32's where it launches (`_rime_launches`): a call declaring them in
+IEEE fp32 takes XLA's, which computes them (its decode's own products `RIME_DECODE_PRODUCTS` states)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -791,17 +798,24 @@ def run_products(case: AttentionCase) -> bool:
     return not any(name.endswith(("_BF16", "_F16")) for name in names)
 
 
-PRODUCTS = _Need('products', run_products,
-                 lambda case: f"the run declares products ({_facts.matmul_precision()}) the "
-                              f"decode kernels do not compute for {case.dtype} operands: xla's attention "
-                              "honors them", row=INHERENT)
+def _unhonored(case: AttentionCase) -> str:
+    return (f"the run declares products ({_facts.matmul_precision()}) the decode kernels do not compute for "
+            f"{case.dtype} operands: xla's attention honors them")
+
+
+PRODUCTS = _Need('products', run_products, _unhonored, row=INHERENT)
+
+RIME_DECODE_PRODUCTS = _Need('products', lambda case: run_products(case) or not _rime_launches(), _unhonored,
+                             row=INHERENT)
+"""The decode kernels' products (`PRODUCTS`) where Rime launches them (`_rime_launches`); its launch's
+meaning, off a GPU, computes what the run declares."""
 
 DECODE_QUERIES = 16
 """The most query positions a call holds as a decode step (`decodes`): a step's token and its drafts; more
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, PRODUCTS, _RIME_RUNTIME), rime=True),
+    Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, RIME_DECODE_PRODUCTS, _RIME_RUNTIME), rime=True),
     Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, PRODUCTS), reverse_only=True),
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),

@@ -1232,8 +1232,11 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     with generation.run_precision(Numerics("32-true", matmul="highest")):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
-        # Rime's attention multiplies fp32 operands in TF32: the run's IEEE fp32 products take XLA's.
-        assert not attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
+        # Rime's attention multiplies fp32 operands in TF32 where it launches (an H100): the run's IEEE fp32
+        # products take XLA's there; off a GPU its launch's meaning computes them as declared.
+        with generation.assumed("sm90"):
+            assert not attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
+        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
         assert attention_kernels.TF32_PRODUCTS.holds(attention_case(*(query.astype(jnp.bfloat16),) * 2))
         assert precision_values.effective_precision(None) == "highest"
         assert not precision.rounds_products() and not recurrence_chunk.fast_rounding(jnp.float32)
