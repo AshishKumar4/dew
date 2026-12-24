@@ -6,12 +6,11 @@ test's body (`judged_from_records`, tests/map_judge.py)."""
 
 import dataclasses
 import functools
-import json
 import logging
 import os
 from collections.abc import Callable
 
-from check1_wire import DRAWS, STAGES
+from check1_wire import DRAWS, STAGES, judged
 from map_judge import PoolRefused, ask_later, manifests, pool_records, pooled, pooled_units
 
 from dew.parity import (
@@ -60,11 +59,8 @@ def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leave
         undecided = [{"look": at, "findings": [{"leaf": each.leaf, "rule": each.rule, "measure": each.measure,
                                                 "message": each.message} for each in findings]}
                      for at, findings in looks]
-        with open(path, "a", encoding="utf-8") as log:
-            log.write(json.dumps({"site": os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0],
-                                  "label": label, "stage": stage, "look": look, "verdict": verdict,
-                                  "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact,
-                                  "looks": undecided}) + "\n")
+        judged(path, label=label, stage=stage, look=look, verdict=verdict, narrow_leaves=narrow_leaves,
+               ynn=ynn, exact=exact, looks=undecided)
 
 
 def _with_mode(findings: list, refused: str | None) -> list:
