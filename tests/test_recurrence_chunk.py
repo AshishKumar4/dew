@@ -892,26 +892,26 @@ def test_fla_refuses_a_forked_call_named_or_handed_to_it():
 def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
     """Rime's chunked launches round a call's states and scores at the upstream's points, the run's fast
     forms' numbers (`RIME_FORMS`): a 16-bit forked delta rule at an H100's facts that its selector gives
-    Rime's launches under the fast forms is refused them under the accurate forms, named or not, its route
-    then a kernel that keeps them whole."""
-    from dew.nn.kernels.selection import KernelRefused
+    Rime's launches under the fast forms is handed on from them under the accurate forms, named or not, to
+    a kernel that keeps them whole, the forms its route's refusal."""
     from dew.nn.numerics import Numerics
 
     hooks = HOOKS[4]
     operands = entering_documents(narrowed_draw(hooks, 0, value_width=16)[0])
 
-    def routed():
-        with generation.routes() as found:
+    def routed(**named):
+        with generation.routes() as found, generation.chosen(**named):
             jax.eval_shape(lambda: chunk(hooks, operands, chunk_size=CHUNK))
-        return {route.kernel for route in found if route.choice == 'gated_delta_rule'}
+        return [route for route in found if route.choice == 'gated_delta_rule']
 
     with generation.assumed("sm90"):
-        assert routed() == {'rime'}
+        assert {route.kernel for route in routed()} == {'rime'}
         with generation.run_precision(Numerics(forms="accurate")):
-            assert routed() and 'rime' not in routed()
-            with pytest.raises(KernelRefused) as named:
-                jax.eval_shape(lambda: chunk_on('rime', hooks, operands, chunk_size=CHUNK))
-    assert named.value.first.code == 'forms', named.value
+            for named in ({}, {'gated_delta_rule': 'rime'}):
+                routes = routed(**named)
+                assert routes and all(route.kernel != 'rime' for route in routes), (named, routes)
+                assert all(route.refusal.code == 'forms' for route in routes if route.preferred == 'rime')
+                assert any(route.preferred == 'rime' for route in routes), (named, routes)
 
 
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
