@@ -63,7 +63,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - `Speculative(schedule=((rows, block), ...))` shortens a server's speculative blocks as more rows draw, and
   `Speculative(share_selection=True)` has a sparse-attention prediction depth choose its keys once a block.
 - A server draws on while it compiles behind its steps: the thread that serves is given Python's lock within a
-  tenth of a millisecond, where each of a step's reads of the device could wait the interpreter's 5 ms for it.
+  hundredth of a millisecond, where each of a step's reads of the device could wait the interpreter's 5 ms for it.
   A step's draws come home in one copy, where they took eight.
 - `PagedKV(host_pages=...)` copies a spilled page, or a recurrent row's state, by itself or with as many more
   as cost no more than the call that copies them, and no step waits for it. Each copy moved as many places as
