@@ -1119,7 +1119,9 @@ _cache.kernel_picks_path = lambda _kind: picks_path
 
 with generation.assumed("sm90"):
     timed_small, small_specs, ba = _trace_native_launch()
-    p_native = tuning_run._priced(timed_small, small_specs)
+    # The launch's native part alone (its quote), as a pure-native calibration row holds it.
+    priced = tuning_run._priced(timed_small, small_specs)
+    p_native = priced._replace(seconds=priced.native_seconds, xla_seconds=0.0)
     cfg = list(ba.autotuning_configs)[0]
 ident = _builds.tpu_compiler_identity()
 code = tuning_run._calibration_code(ba.op)
