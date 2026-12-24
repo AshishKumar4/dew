@@ -30,8 +30,8 @@ def saved_pipelines(tmp_path_factory):
 
 def run_checks(*checks: tuple[object, ...]) -> None:
     """Every check of `checks`, each a command line of the checker's, in one process, which starts and
-    compiles what they share once: one off its source is reported by name and leaves the rest to run. Its
-    verdicts are asserts (`reference_error`'s among them), which `PYTHONOPTIMIZE` would strip there."""
+    compiles what they share once: one off its source is reported by name and leaves the rest to run. Some
+    of its verdicts are asserts, which an inherited `PYTHONOPTIMIZE` would strip."""
     words = [str(word) for index, check in enumerate(checks)
              for word in (*(("--then",) * bool(index)), *check)]
     result = subprocess.run(
