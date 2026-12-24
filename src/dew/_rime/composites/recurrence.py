@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from .common import AttrInput, CompositeOut, _emit, _silu_f32, _take_optional
+from .common import AttrInput, CompositeOut, _emit, _take_optional
 
 
 def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
@@ -489,8 +489,8 @@ def _depthwise_conv1d_bwd_decomp(*operands: jax.Array, pieces: ConvPieces, has_b
         return _conv_meaning(xi, wi, bi, si, valid, documents, pieces=pieces, has_silu=has_silu,
                              norm_eps=norm_eps)
 
-    # The gradients as the kernel writes them: each summed in float32 at the conv's own arithmetic, which reads
-    # every input at least in float32, and rounded once to its operand's dtype.
+    # The gradients as the kernel writes them: each summed in float32 at the conv's own arithmetic, which
+    # reads every input at least in float32, and rounded once to its operand's dtype.
     wide = (x.astype(jnp.float32), w.astype(jnp.float32), None if bias is None else bias.astype(jnp.float32),
             None if state_in is None else state_in.astype(jnp.float32))
     (outputs, state_out), pulled = jax.vjp(conv, *wide)
@@ -508,8 +508,8 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequen
                          documents: jax.Array | None = None, pieces: ConvPieces | None = None,
                          has_silu: bool = False, norm_eps: float = 1e-6, accurate: bool = False,
                          uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`, each gradient in its operand's
-    dtype, from each piece's output gradient `dy` (one, or a sequence a piece) in its output's dtype
+    """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`, each gradient in its
+    operand's dtype, from each piece's output gradient `dy` (one, or a sequence a piece) in its output's dtype
     (`depthwise_conv1d_fwd`'s)."""
     pieces = whole_conv(x) if pieces is None else pieces
     dys = [dy] if isinstance(dy, jax.Array) else list(dy)

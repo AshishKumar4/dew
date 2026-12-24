@@ -248,10 +248,9 @@ def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, 
     """Whether Rime's native emitters admit `depthwise_conv1d`'s forward and backward of `pieces` (each its
     width, its normalised heads' width or zero, and its output's dtype tag) on `sm`."""
     return all(
-        _accepts(_rime.codegen_emit_depthwise_conv1d_ptx, sm, batch, seq_len, channels, taps,
-                 backward=backward, io_dtype=io_dtype, has_bias=has_bias, has_silu=has_silu,
-                 pieces=list(pieces), has_valid=has_valid, has_documents=has_documents)
-        for backward in (False, True))
+        _accepts(emitter, sm, batch, seq_len, channels, taps, io_dtype=io_dtype, has_bias=has_bias,
+                 has_silu=has_silu, pieces=list(pieces), has_valid=has_valid, has_documents=has_documents)
+        for emitter in (_rime.codegen_emit_depthwise_conv1d_ptx, _rime.codegen_emit_depthwise_conv1d_bwd_ptx))
 
 
 @functools.lru_cache(maxsize=512)
