@@ -380,8 +380,8 @@ def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, N
         first = op.kernel(preferred)
         candidates = [first, *(k for k in op.kernels if k is not first)]
     if not (candidates[0].portable or candidates[0].rime or generation.xla_lowers()):
-        # Where Rime compiles the program, its composites stand in for the kernel languages the target's kernel
-        # is in: a Rime kernel goes before the portable ones.
+        # Where Rime compiles the program, its composites stand in for the kernel languages of the target's
+        # kernel: a Rime kernel goes before the portable ones.
         candidates = [candidates[0], *sorted(candidates[1:], key=lambda k: not k.rime)]
     for kernel in candidates:
         failed = rejected.get(kernel.name) or kernel.refused(case)
