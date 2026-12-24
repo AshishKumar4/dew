@@ -424,12 +424,13 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
-                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
+                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None,
+                         hook: str | None = None) -> jax.Array:
     del uses_pdl, accurate
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
     has_scales = scale_mode != "none"
-    (a_scales, b_scales, gather_idx, accum), _ = _take_optional(
+    (a_scales, b_scales, gather_idx, accum), cursor = _take_optional(
         operands, 3, has_scales, has_scales, gather_mode == "gathered_steps", accumulate)
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
@@ -444,6 +445,15 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
         return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
 
     dw = jax.vmap(group_grad)(jnp.arange(groups, dtype=jnp.int32))
+    if hook is not None:
+        from dew._rime import hooks
+
+        # The epilogue program at each element of `[G, N, K]`, its sides the operands after every other.
+        _, rows, cols = dw.shape
+        (dw,) = hooks.apply(hook, [dw], operands[cursor:],
+                            rows=jnp.arange(rows, dtype=jnp.int32)[None, :, None],
+                            cols=jnp.arange(cols, dtype=jnp.int32)[None, None, :],
+                            groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
     if accum is not None:
         dw = dw + accum.astype(jnp.float32)
     return dw.astype(out_dt)
@@ -464,17 +474,19 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                  scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
                  uses_pdl: bool = False, accurate: bool = False,
-                 output_dtype: jnp.dtype | None = None) -> jax.Array:
+                 output_dtype: jnp.dtype | None = None, hook: str | None = None) -> jax.Array:
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
     transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
     offsets, blockwise FP8's each 128-row step's (`[M / 128, N]`, `[M / 128, K]`), or block-scaled codes laid
     transposed (`[N, M]`, `[K, M]`) with their blocks' scales along the rows (`[N, M / 32]`, `[K, M / 32]`,
-    NVFP4's sixteen; rank-4 where in their tiles)."""
+    NVFP4's sixteen; rank-4 where in their tiles); stored through the epilogue program `hook` where given
+    (its one output, each group's sums whole at each element of `[G, N, K]`, its sides the operands after
+    every other)."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
                  scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
                  accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
-                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None, hook=hook)
 
 
 def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
