@@ -99,6 +99,7 @@ from .sharding import (
     sums_taken,
     typed_mesh,
     whole_along,
+    widened_whole,
     with_partitions,
 )
 
@@ -204,7 +205,9 @@ def _row_split(x) -> MeshAxes | None:
 
 def _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows: MeshAxes):
     """`causal_conv1d` with each shard of `rows` convolving its own rows (`manual_map`): preserves `x`'s
-    `reduced` metadata on `row` and keeps `valid`/`segments` free of reduction metadata."""
+    `reduced` metadata on `row` and keeps `valid`/`segments` free of reduction metadata. Its taps and bias
+    whole on every shard, widened (`sharding.widened_whole`): their gradients' partials add over the shards
+    in fp32 and round once to their own dtype."""
     placed = explicit_placement(jax.typeof(x))
     row = P(rows, None, None) if placed is None else with_partitions(placed.spec, (rows, None, None))
     pieces = 1 if parts is None else len(tuple(parts))
@@ -217,7 +220,7 @@ def _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, r
     in_specs = (row, P(), None if bias is None else P(),
                 None if valid is None else mask_spec, None if segments is None else mask_spec)
     return manual_map(local, in_specs, row if parts is None else (row,) * pieces)(
-        x, kernel, bias, valid, segments)
+        x, widened_whole(kernel), widened_whole(bias), valid, segments)
 
 
 def _stream_order(valid):
@@ -921,17 +924,19 @@ class Heads(NamedTuple):
 def over_sequence(local, shards: int, tokens: tuple, whole: tuple, *, heads: Heads):
     """`local(*tokens, *whole)` on shards (`on_shards`) that split the rows and the sequence of each of
     `tokens` (`[B, S, ...]` or None) as the rule table places a `[batch, length, ...]` activation, `whole`
-    on every shard, and each operand `heads` names by its heads (`sharding.sequence_heads`: over the axes
-    the rows, the sequence and a pipeline stage leave the heads' rule, where the split divides their
-    groups), its output `[B, S, H, ...]` placed as the tokens are, its heads too: a recurrent mixer's conv
-    and scan over its shard's slice of whole training sequences (`sequence_conv`) and its share of the heads,
-    its projections and norms token by token outside with GSPMD."""
+    on every shard, widened (`sharding.widened_whole`: a conv's taps and bias, a mixer's heads' parameters,
+    whose gradients' partials add over the shards in fp32 and round once to their own dtype), and each
+    operand `heads` names by its heads (`sharding.sequence_heads`: over the axes the rows, the sequence and a
+    pipeline stage leave the heads' rule, where the split divides their groups), its output `[B, S, H, ...]`
+    placed as the tokens are, its heads too: a recurrent mixer's conv and scan over its shard's slice of
+    whole training sequences (`sequence_conv`) and its share of the heads, its projections and norms token by
+    token outside with GSPMD."""
     batch, length = tokens[0].shape[:2]
     if length % shards:
         raise LayoutRefused(f"the sequence of {length} tokens splits {shards} ways over the mesh's sequence "
                             f"axis, and it does not divide")
     rows, sequence, split = sequence_heads(batch, length, heads.number, heads.groups)
-    operands = (*tokens, *whole)
+    operands = (*tokens, *map(widened_whole, whole))
     return on_shards(local, P(rows, sequence), operands, whole=range(len(tokens), len(operands)),
                      heads=heads.at, split=split, out_specs=P(rows, sequence, split))
 
