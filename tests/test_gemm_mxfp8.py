@@ -369,6 +369,40 @@ def test_an_mxfp8_banks_product_runs_the_grouped_kernel_and_precision_its_call_a
     assert_fp32_reduction_bound(out, want, np.einsum("rk,rkn->rn", np.abs(held), np.abs(matrices)), 128)
 
 
+def test_an_mxfp8_banks_gathered_rows_gradient_is_summed_in_fp32_before_its_rounding():
+    """An `MxFp8Bank`'s product on Rime's read (`gemm.MXFP8_BANK`) of fp32 rows a gather reads twice each,
+    computed in bfloat16: each row's gradient is the packed products' (`gemm._packed`), each route's cotangent
+    times its decoded matrix's transpose summed in fp32 into the row it read before the row's one rounding,
+    the float64 sum's within fp32's reduction bound, where the bfloat16 cast's transpose rounded each route's
+    first (row 20041)."""
+    keys = jax.random.split(jax.random.key(20041), 3)
+    bank = formats.MxFp8Bank.of(jax.random.normal(keys[0], (2, 128, 128), jnp.float32))
+    rows = jax.random.normal(keys[1], (32, 128), jnp.float32)
+    table = np.concatenate([np.arange(32), np.arange(32)[::-1]]).astype(np.int32)  # each row read twice
+    sizes = jnp.asarray([24, 40], jnp.int32)
+    cotangent = jax.random.normal(keys[2], (64, 128), jnp.float32)
+
+    def pulled(rows):
+        made = gemm.gemm(rows, bank, sizes, gather=jnp.asarray(table), compute=jnp.bfloat16,
+                         out_dtype=jnp.float32)
+        return jnp.vdot(made, cotangent)
+
+    with (generation.assumed("sm100"), jax.default_matmul_precision("default"),
+          generation.routes() as routes):
+        got = jax.grad(pulled)(rows)
+    # Its product Rime's read; its transposes the decoded matrices' ordinary products.
+    grouped = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
+    assert "rime" in grouped, routes
+    # Each route's float64 cotangent times its group's decoded matrix's transpose, summed into its row.
+    matrices = np.asarray(bank.decoded(jnp.float32), np.float64)[np.repeat(np.arange(2), np.asarray(sizes))]
+    held = np.asarray(cotangent, np.float64)
+    want, magnitudes = np.zeros((32, 128)), np.zeros((32, 128))
+    np.add.at(want, table, np.einsum("rn,rkn->rk", held, matrices))
+    np.add.at(magnitudes, table, np.einsum("rn,rkn->rk", np.abs(held), np.abs(matrices)))
+    # The cotangent's bfloat16 parts' sums (`gemm.wide_transpose`), then each row's two routes.
+    assert_fp32_reduction_bound(got, want, magnitudes, 3 * 128 * 2)
+
+
 def test_a_block_scaled_projection_runs_rime_unnamed_on_a_blackwell():
     """`gemm.MXFP8`'s preference: on a Blackwell an MX projection's product, unnamed, is Rime's.
     `dew.jit`'s algebra pass, rewriting a recipe's body, keeps Rime's launch, its operands quantized by
