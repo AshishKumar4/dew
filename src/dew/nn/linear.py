@@ -98,8 +98,8 @@ from .sharding import (
     spec_partitions,
     sums_taken,
     typed_mesh,
-    widened_whole,
     whole_along,
+    widened_whole,
     with_partitions,
 )
 
