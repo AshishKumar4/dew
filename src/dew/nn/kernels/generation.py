@@ -1464,7 +1464,7 @@ def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]
     return {platform: lowered_by(platform) for platform in CUDA_LOWERINGS}
 
 
-def _rime_lowers(platform: str) -> bool:
+def _rime_lowers(platform: str | None) -> bool:
     """Whether Rime's plugin compiles what a call traces where it is placed on `platform`: the platform its
     branch traces for (`lowered_by_each`), else `platform`'s."""
     return (_LOWERED_FOR.get() or platform) in RIME_PLATFORMS

@@ -225,7 +225,7 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
             assert selection.decided(stage, fused_gemm.Tiling(())).kernel == "fused"
         adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
         assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
-    opened = {platform: None for platform in ("cpu", "cuda", "rime_cuda")}
+    opened = dict.fromkeys(("cpu", "cuda", "rime_cuda"))
     monkeypatch.setattr(xla_bridge, "backends", lambda: opened)
     branches = generation.lowered_by_each(lambda: generation.xla_lowers())
     assert {platform: branch() for platform, branch in branches.items()} == {"cuda": True, "rime_cuda": False}
