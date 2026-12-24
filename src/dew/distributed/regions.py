@@ -85,6 +85,21 @@ def joined(parts: Mapping[Region, jax.Array | np.ndarray], region: Region, dtype
     return made
 
 
+def joined_on(parts: Mapping[Region, jax.Array | np.ndarray], region: Region, dtype,
+              device: Device) -> jax.Array:
+    """The part `region` of an array made on `device` in `dtype`, of the `parts` of it at hand, zeros where
+    none holds it: each part's meeting slice moved to `device` and set in place there, none read home
+    (`joined`'s host copy, row 19920: a serving shard wider than the training FSDP shards round-tripped the
+    weights through host memory)."""
+    made = jax.device_put(jnp.zeros([end - begin for begin, end in region], dtype), device)
+    for held, values in parts.items():
+        meet = shared(held, region)
+        if size(meet):
+            made = made.at[_within(meet, region)].set(
+                jax.device_put(values[_within(meet, held)], device).astype(dtype))
+    return made
+
+
 def host_read(values: jax.Array | np.ndarray) -> np.ndarray:
     """`values` (a host array, or one device's shard) on the host, a shard read through an array of its own
     over its buffer, so the copy goes with it: JAX keeps a read's host copy on the array it read
@@ -278,9 +293,10 @@ def _reordered(layout: Layout | None) -> bool:
 def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool,
                  sent: Mapping[Region, jax.Array] | None = None) -> jax.Array:
     """`leaf` placed by `target`, each of this process's shards copied from the device that holds that part
-    of it, or joined on the host from the parts its devices hold (`held_where_placed`) and those other
-    processes' devices `sent` them (`_exchanged`); one on the device that holds its part already is that
-    buffer, where `borrowed`."""
+    of it, or joined from the parts its devices hold (`held_where_placed`) and those other processes'
+    devices `sent` them (`_exchanged`), on the device it lands on (`joined_on`) or, landing in host memory,
+    on the host (`joined`); one on the device that holds its part already is that buffer, where
+    `borrowed`."""
     lies, there = regions(leaf.sharding, leaf.shape), regions(target, leaf.shape)
     held = {**{lies[shard.device]: shard.data for shard in leaf.addressable_shards}, **(sent or {})}
     parts: dict[Region, jax.Array | np.ndarray] = {**held}
@@ -288,7 +304,12 @@ def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool,
     for device in target.addressable_devices_indices_map(leaf.shape):
         region = there[device]
         if region not in parts:
-            parts[region] = joined(held, region, leaf.dtype)
+            # Made on its accelerator where it lands in the device's own memory, on the host where it lands
+            # there (a host array's, a CPU device's).
+            kind = target.memory_kind
+            on_device = device.platform != "cpu" and kind in (None, device.default_memory().kind)
+            parts[region] = (joined_on(held, region, leaf.dtype, device) if on_device
+                             else joined(held, region, leaf.dtype))
         placed.append(jax.device_put(parts[region], make_single_device_sharding(
             device, memory_kind=target.memory_kind), may_alias=None if borrowed else False))
     return jax.make_array_from_single_device_arrays(leaf.shape, target, placed, dtype=leaf.dtype)

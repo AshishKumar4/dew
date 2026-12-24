@@ -283,6 +283,13 @@ def held_traced[Tree](held: Tree) -> Tree:
                         held)
 
 
+def held_untraced[Tree](traced: Tree) -> Tree:
+    """`held_traced`'s tree as the held tree it took: each row a trace reads where it lies (`BankRow`) the
+    bank's row it holds (`StoredRow`)."""
+    return jax.tree.map(lambda leaf: StoredRow(leaf.bank, leaf.index) if bank_row(leaf) else leaf, traced,
+                        is_leaf=bank_row)
+
+
 def held_read[Tree](held: Tree) -> Tree:
     """`held_traced`'s tree with each row read in device memory (`fetched_row`) by the trace reading it."""
     return jax.tree.map(lambda leaf: fetched_row(leaf) if bank_row(leaf) else leaf, held, is_leaf=bank_row)

@@ -970,3 +970,20 @@ def test_a_subclasss_own_initializer_starts_the_state_a_run_places():
     placed = trainer.place()[0]
     for state in (started, placed):
         assert not any(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(state.variables["params"]))
+
+    class Snapshot(LMObjective):
+        """Starts from a snapshot of its own, laid out as its held tree but other values (row 19919: the run's
+        start banked its held tree in the snapshot's place)."""
+
+        @property
+        def initializer(self):
+            held = self.held_variables()
+            return bound_draw(self, type(self).init, variables=jax.tree.map(lambda leaf: leaf + 1, held))
+
+    held = LMObjective(model, 8, ema_decay=None).init(jax.random.key(1))
+    trainer = Trainer(Snapshot(model, 8, ema_decay=None, variables=held), optax.sgd(0.1),
+                      key=jax.random.key(0))
+    for state in (trainer.initial_state(), trainer.place()[0]):
+        for got, want in zip(jax.tree.leaves(state.variables["params"]), jax.tree.leaves(held["params"]),
+                             strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want) + 1)

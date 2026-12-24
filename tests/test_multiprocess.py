@@ -633,10 +633,13 @@ def test_a_metric_reads_the_host_fields_of_every_process_share(tmp_path):
 @pytest.mark.distributed
 def test_a_depth_one_processs_evaluate_reports_alone_is_finalized_by_every_process(tmp_path):
     """`tests/test_whole_validation.py`'s pass whose host `evaluate` reports a depth on the last of a pool of
-    two alone, each process scoring its own devices' batch: both meet the depth's finalizing agreements
-    and end the pass, the root scoring its own rows (row 19827: the last process alone walked into them)."""
+    two alone, with its loss, each process scoring its own devices' batch: both meet the depth's finalizing
+    agreements and its loss's read home and end the pass, the root scoring its own rows and loss (rows 19827,
+    19918: the last process alone walked into them)."""
     reports = run_pool("host_depths", tmp_path / "out", 2)
-    assert "val/rows" in reports[0]["scores"] and "val/pass_3/rows" not in reports[0]["scores"], reports
+    scores = reports[0]["scores"]
+    assert "val/rows" in scores and "val/loss" in scores, reports
+    assert not any("pass_3" in name for name in scores), reports
 
 
 # --------------------------------------------------------------------------

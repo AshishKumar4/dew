@@ -2065,10 +2065,11 @@ def mode_whole_validation(args) -> dict:
 
 
 def mode_host_depths(args) -> dict:
-    """The scores `depth_reports` names on this pool, each process's pass over its own devices."""
+    """The scores `depth_reports` names on this pool, each process's pass over its own devices, its loss
+    asked."""
     from test_whole_validation import depth_reports
 
-    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()))}
+    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()), loss=True)}
 
 
 def mode_host_fields(args) -> dict:
