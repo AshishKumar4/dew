@@ -410,7 +410,7 @@ def _natural_codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Arra
     decode (row 8718), which reads the words where they lie."""
     shifts = 4 * jnp.arange(8, dtype=jnp.uint32)
     nibbles = (jnp.asarray(words, jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
-    return _e2m1_values(nibbles.reshape(*nibbles.shape[:-2], -1)).astype(dtype)
+    return _e2m1_values(nibbles.reshape(*nibbles.shape[:-2], 8 * nibbles.shape[-2])).astype(dtype)
 
 
 @functools.cache
