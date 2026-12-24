@@ -142,7 +142,8 @@ FLOWS = {
     "tight": Flow("guided", (OUTGROWING,), {"cache": PagedKV(page_size=4, pages=8), "decode_steps": 2},
                   slots=3, preempts=True),
     "tight, drafted": Flow("depths", ((((1, 2, 3, 4, 5, 6, 7), 24), ((1, 2, 3), 24)), OUTGROWING),
-                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg"),
+                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg",
+                           chosen=SCANNED),
     "seated as preempted": Flow("depths", tuple((((1, 2, 3, 4), 14), ((5, 6, 7, 8, 9, 1)[:length], 14))
                                                 for length in range(1, 7)),
                                 {"cache": unshared(26, page_size=1)}, slots=3, preempts=True),
@@ -178,6 +179,9 @@ FLOWS = {
     "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}, chosen=SCANNED),
     "offloaded, drafted": Flow("depths", (SHORT,), {"cache": PagedKV(
         layout=KVCache(page_size=16, offloaded=True))}, chosen=SCANNED),
+    # Its depths' keys stacked alike on the prefill's mesh, which holds none in host memory, and its own.
+    "apart, offloaded, drafted": Flow("depths", (SHORT,), {"chunk": 5, "cache": PagedKV(
+        layout=KVCache(page_size=16, offloaded=True))}, apart=True, chosen=SCANNED),
 }
 """Each flow, by what it is there for."""
 

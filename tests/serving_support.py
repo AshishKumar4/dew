@@ -291,6 +291,9 @@ def assert_flows(flow: Flow) -> Server:
 
     with kernels_of(flow.target), kernels.chosen(**flow.chosen):
         server, tickets, shared = flow.opened(), [], []
+        # Its layers lie as the scan it names reads them, whatever drew over its task before it (row 20001).
+        named = kernels.kernel_named(kernels.Choice.LAYER_SCAN) == "scanned"
+        assert ("stages" in server.variables["params"]) == (named or "loop" in flow.kind)
         if flow.narrows:
             narrowing(server)
         if flow.prepared:

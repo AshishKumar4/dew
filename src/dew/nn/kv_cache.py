@@ -443,10 +443,10 @@ def row_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
     `dew.nn.backbones.decoder_stack.StackView`), the first elsewhere. A paged pool keeps no rows; under a
     bank, its own axes follow the layers' too."""
     # The stack's naming imports the mixers, which import this module.
-    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.backbones.layer_names import stacks
 
-    banked = any(isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
-                 and len(group_layers(key.key) or ()) > 1 for key in path)
+    banked = any(isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str) and stacks(key.key)
+                 for key in path)
     return int(banked)
 
 
@@ -732,7 +732,7 @@ class Banked(struct.PyTreeNode):
 
 
 def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
-                   entering: Mapping, hosted: jax.Array | None = None) -> dict:
+                   entering: Mapping | None = None, hosted: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
     storage leaf (`POOLED`), and a page table, written as a prompt is admitted alone, the run's bank with the
     layer (`Banked`), read and written in place, one in host memory at the layer as `hosted` counts it where a
@@ -746,7 +746,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
 
     def at(path, leaf, entered):
         name = leaf_name(path)
-        bank, place = (entered, 0) if name in LAYERS_ALIKE else (leaf, layer)
+        bank, place = (entered, 0) if entering is not None and name in LAYERS_ALIKE else (leaf, layer)
         if name == TABLE:
             return Banked(bank, place)
         held = None if name in POOLED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
@@ -758,7 +758,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
         return held if held is not None else Banked(leaf, hosted if hosted is not None and on_host(leaf)
                                                     else layer)
 
-    return jax.tree_util.tree_map_with_path(at, cache, entering)
+    return jax.tree_util.tree_map_with_path(at, cache, cache if entering is None else entering)
 
 
 @dataclasses.dataclass
@@ -817,13 +817,12 @@ def deferred_runs(cache) -> frozenset[tuple[str, ...]] | None:
 
 def _run_of(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[str, ...]:
     """The keys of `path` through its scanned run's (the bank's key, `row_axis`), its module path."""
-    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.backbones.layer_names import stacks
 
     keys = []
     for key in path:
         keys.append(str(key.key) if isinstance(key, jax.tree_util.DictKey) else str(key))
-        if (isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
-                and len(group_layers(key.key) or ()) > 1):
+        if isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str) and stacks(key.key):
             return tuple(keys)
     raise ValueError(f"{jax.tree_util.keystr(path)} lies under no scanned run's bank")
 
@@ -843,14 +842,14 @@ def pooled_in(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
     return lambda path: leaf_name(path) in POOLED and path[:-1] in paged
 
 
-def cache_from_layer(cache: Mapping, written: Mapping, layer: Index) -> dict:
+def cache_from_layer(cache: Mapping, written: Mapping, layer: Index, *, alike: bool = False) -> dict:
     """The run's cache after its layer `layer`, handed it as `cache_at_layer` hands it, left `written`: each
-    bank as written in place, what the layer left of the cursor and table it was handed alike with the others
-    (`LAYERS_ALIKE`) as every layer's, and every other leaf's slice written back at the layer."""
+    bank as written in place, every other leaf's slice written back at the layer, but where the layers were
+    handed one cursor and table (`alike`, `entering`'s), what the layer left of them as every layer's."""
     def left(path, leaf, value):
         if isinstance(value, Banked):
             return value.bank
-        if leaf_name(path) in LAYERS_ALIKE:
+        if alike and leaf_name(path) in LAYERS_ALIKE:
             return jnp.broadcast_to(value, leaf.shape)
         return jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0)
     return jax.tree_util.tree_map_with_path(left, cache, written)
