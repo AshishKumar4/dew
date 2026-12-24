@@ -696,11 +696,17 @@ class Pages:
 
     def asleep(self, session: str) -> None:
         """Have `session`, whose next request is some while off, leave the device to others: the idle pages
-        its requests alone read are copied to the host behind the steps, a call's a step (`_written_back`),
-        and then the next to give way, their copies kept there as a live session's are."""
-        self._leaving.update(dict.fromkeys(self.owners.alone(session)))
-        if not self.host:
-            self._written_back()
+        its requests alone read are the next to give way, before a request seated after takes any other's,
+        and are copied to the host behind the steps, a call's a step (`_written_back`), or as they give way
+        sooner (`_take`), their copies kept there as a live session's are."""
+        for digest in self.owners.alone(session):
+            page = self._by_hash.get(digest)
+            # A request of the session's holds one, or a copy back is under way.
+            if page is None or page not in self._cached or page in self._landing:
+                continue
+            self._cached.yields(page)
+            if self.host:
+                self._leaving[digest] = None
 
     def _written_back(self) -> None:
         """Owe the copies to the host that go along with the step's own: a call's worth of the pages sleeping
@@ -709,16 +715,14 @@ class Pages:
         the tier no page of this step took, and at most half of it, so a small tier is not filled with what
         the device holds still."""
         spills = self.transfers.spills
-        while self._leaving and (not self.host or len(spills) < self.batch):
+        while self._leaving and len(spills) < self.batch:
             digest = next(iter(self._leaving))
             del self._leaving[digest]
             page = self._by_hash.get(digest)
-            if page is None or page not in self._cached or page in self._landing:
-                # A request of its session's holds it, or it left already.
-                continue
-            if self.host:
+            # A request holds it again, it left already, or its session closed since.
+            if page is not None and page in self._cached and not (
+                    page in self._landing or page in self._transient):
                 self._copied(page, digest)
-            self._cached.yields(page)
         along = min(self.batch, self.host // 2) - len(spills) if spills else 0
         for page in list(itertools.islice(self._cached, self.batch)) if along > 0 else ():
             digest = self._hash_of[page]

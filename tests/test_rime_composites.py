@@ -12,6 +12,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 
 import jax
@@ -956,6 +957,37 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
 
 
+def _check_plain_rime_step() -> None:
+    """A state past the staged step's plan (fp32, keys of 128 and values of 512 on an H100) takes the plain
+    `rime.recurrence_step`, its meaning given the composite's attributes as every decomposition is, against
+    `step_reference`."""
+    from dew.nn import linear
+    from dew.nn.kernels import generation, recurrence
+
+    batch_size, heads = 2, 2
+    prng = jax.random.key(42)
+    log_g = -jnp.abs(jax.random.normal(jax.random.fold_in(prng, 4), (batch_size, heads), jnp.float32)) * 0.2
+    beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
+    draw = functools.partial(jax.random.fold_in, prng)
+    wide_state = jax.random.normal(draw(21), (batch_size, heads, 128, 512), jnp.float32) * 0.1
+    wide_q, wide_k = (jax.random.normal(draw(at), (batch_size, heads, 128), jnp.bfloat16) * 0.2
+                      for at in (22, 23))
+    wide_v = jax.random.normal(draw(24), (batch_size, heads, 512), jnp.bfloat16)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(delta_decode="rime"):
+        plain = functools.partial(linear.decode_step, linear.STEP, active=None)
+        lowered = jax.jit(plain).lower(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+        assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+        got_out, got_state = plain(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+    ref_out, _, ref_state = recurrence.step_reference(linear.STEP, recurrence.Step(
+        wide_state, query=wide_q, key=wide_k, value=wide_v, log_decay=log_g, beta=beta))
+    assert_rows_near(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                     "plain_out", scaled=2e-2)
+    assert_rows_near(np.asarray(got_state, np.float32).reshape(-1, 512),
+                     np.asarray(ref_state, np.float32).reshape(-1, 512), "plain_state",
+                     scaled=2e-2)
+
+
 def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     from dew.nn import linear, pass_rules
     from dew.nn.kernels import generation, norm_swiglu, recurrence
@@ -973,32 +1005,33 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     mask = jnp.asarray([True, False], dtype=jnp.bool_)
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
     named = generation.chosen(delta_decode="rime") if supported else contextlib.nullcontext()
+    # A linear memory's write-gated step (`memory.py`'s on a dot objective) beside the delta rule's: its
+    # staged meaning reads its write gate as the launch does.
+    write_gated = recurrence.Hooks(decay='scalar', delta=False, write_gate=True)
     with jax.set_mesh(mesh):
-        with generation.assumed("sm103"), named:
-            for active in (None, mask):
-                lowered = jax.jit(
-                    lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                        linear.decode_step(
-                            hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
-                ).lower(state, query, key_t, value, log_g, beta)
-                if supported:
-                    assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
-                got_out, got_state = linear.decode_step(
-                    hooks, state, query, key_t, value, log_g, beta, active)
-                ref_out, _, ref_state = recurrence.step_reference(
-                    hooks,
-                    recurrence.Step(
-                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
-                        active=active))
-                assert_rows_near(
-                    np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
-                    "stepped_out", scaled=2e-2)
-                assert_rows_near(
-                    np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
-                    "stepped_state", scaled=2e-2)
-                if active is not None:
-                    np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
-                    np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+        with generation.assumed("sm103"):
+            with named:
+                for form, active in itertools.product((linear.STEP, write_gated), (None, mask)):
+                    stepped = functools.partial(linear.decode_step, form, active=active)
+                    lowered = jax.jit(stepped).lower(state, query, key_t, value, log_g, beta)
+                    if supported:
+                        assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
+                    got_out, got_state = linear.decode_step(
+                        form, state, query, key_t, value, log_g, beta, active)
+                    ref_out, _, ref_state = recurrence.step_reference(
+                        form,
+                        recurrence.Step(
+                            state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
+                            active=active))
+                    assert_rows_near(
+                        np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                        "stepped_out", scaled=2e-2)
+                    assert_rows_near(
+                        np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
+                        "stepped_state", scaled=2e-2)
+                    if active is not None:
+                        np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                        np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
             # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
             # through `decode_step` instead of attempting Mosaic with 2 heads.
@@ -1083,7 +1116,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
     their public flows' (router_matrix's cells, test_short_conv's narrow conv on Rime). Which kernel a call
     takes unnamed is its selector's measured choice, not this test's."""
     from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, projections, routed
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed, selection, short_conv
     from dew.nn.norms import RMSNorm, Squared
 
     supported = composites.rime_composites_supported()
@@ -1126,6 +1159,10 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         if supported:
             assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4) == "rime"
             assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
+            narrow_conv = short_conv.ConvCase(
+                whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
+                taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
@@ -1150,6 +1187,8 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
 
     _check_gdn64_model_decode(supported)
     _check_recurrence_step_and_blend(supported, monkeypatch)
+    if supported:
+        _check_plain_rime_step()
 
 
 @COMPILES_ON_CPU

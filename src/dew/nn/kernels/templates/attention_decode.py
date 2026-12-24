@@ -32,12 +32,30 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 
 def packable(hooks: Hooks | None) -> bool:
-    """Whether `hooks` can run on GQA-packed rows (no score params, no dropout, admissible output hook)."""
+    """Whether `hooks` can run on GQA-packed rows: score sides of the queries (`packed_side`), which each
+    packed row holds its own of, no dropout and an admissible output hook."""
     if hooks is None:
         return True
-    if hooks.score.sides or hooks.drop is not None:
+    if hooks.drop is not None or any("queries" not in side.axes for side in hooks.score.sides):
         return False
     return merged.output_hook_refusal(hooks.output) is None
+
+
+def _head_rows(x: jax.Array, kv_heads: int) -> jax.Array:
+    """What each query head's positions hold, `[B, H, T, ...]`, at the packed rows `grouped_rows` gives them,
+    `[B, KV, T*G, ...]`."""
+    batch, heads, positions, *rest = x.shape
+    group = heads // kv_heads
+    return jnp.swapaxes(x.reshape(batch, kv_heads, group, positions, *rest), 2, 3).reshape(
+        batch, kv_heads, positions * group, *rest)
+
+
+def packed_side(side: Side, heads: int, kv_heads: int) -> Side:
+    """A score side of the call's queries (`Kind.QUERY`, `TILE` or `BAND`, `[B, H, T, ...]`) at its packed
+    rows, one every head shares (`H` 1) at each head's row."""
+    if side.value.shape[1] > 1:
+        return Side(_head_rows(side.value, kv_heads), side.axes)
+    return Side(jnp.repeat(side.value, heads // kv_heads, axis=2), side.axes)
 
 
 def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bool,
@@ -59,8 +77,7 @@ def unpacked_places(score_mod: Callable, group: int, scores, q_pos, k_pos, *para
 def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | None = None
            ) -> tuple[jax.Array, KeySpans, Initial | None]:
     """Pack `[B, T, H, D]` query heads onto `[B, T*G, KV, D]` rows with matching `spans` and `initial`."""
-    batch, positions, heads, _ = query.shape
-    group = heads // kv_heads
+    group = query.shape[2] // kv_heads
     rows = grouped_rows(query, kv_heads)
     if spans.form != "full" and spans.query_ids is None and spans.start.ndim == 2:
         spans = KeySpans(spans.start, spans.end, None, spans.key_ids, spans.keys, "spans",
@@ -72,11 +89,7 @@ def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | 
             spans.query_ids, group, axis=1)
         spans = KeySpans(start, end, query_ids, spans.key_ids, spans.keys, form, excluded=spans.excluded)
     if initial is not None:
-        def heads_rows(x):
-            return jnp.swapaxes(x.reshape(batch, kv_heads, group, positions, *x.shape[3:]), 2, 3).reshape(
-                batch, kv_heads, positions * group, *x.shape[3:])
-
-        initial = jax.tree.map(heads_rows, initial)
+        initial = jax.tree.map(functools.partial(_head_rows, kv_heads=kv_heads), initial)
     return rows, spans, initial
 
 
@@ -504,9 +517,10 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
         whole = dataclasses.replace(hooks, initial=initial,
                                     output=dataclasses.replace(hooks.output, sides=packed_out))
     if hooks.score.fn is not None and group > 1:
-        # Each packed row's hook at its own query's place (`unpacked_places`).
-        whole = dataclasses.replace(whole, score=dataclasses.replace(
-            whole.score, fn=functools.partial(unpacked_places, hooks.score.fn, group)))
+        # Each packed row's hook at its own query's place (`unpacked_places`), its sides its own.
+        whole = dataclasses.replace(whole, score=Hook(
+            functools.partial(unpacked_places, hooks.score.fn, group),
+            tuple(packed_side(side, query.shape[2], kv_heads) for side in hooks.score.sides)))
     target = generation.gpu_target()
     # Its merge priced as the step's launch merges: a finished step's under the call's own output hook over
     # its heads (`merged_finished`), an unfinished one's to its state (`merged_padded`).
@@ -546,8 +560,8 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     if not finished and hooks.output.fn is not None:
         raise ValueError("an unfinished decode step returns a partial state and takes no output hook")
     if not packable(hooks):
-        raise NotImplementedError("the template's decode packs no score parameter, unsupported output "
-                                  "parameter or dropout (`packable`)")
+        raise NotImplementedError("the template's decode packs no score parameter but the queries' own, "
+                                  "unsupported output parameter or dropout (`packable`)")
     heads = query.shape[2]
     work, rows, row_spans, whole = planned(query, key, value, spans, hooks, scale=scale, table=table,
                                            sources=sources, scales=scales, in_key=in_key, finished=finished,

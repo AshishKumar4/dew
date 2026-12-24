@@ -6,6 +6,7 @@ is `dew.inference.serving_programs.Programs`'s, and which rows a step takes the 
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import itertools
@@ -34,6 +35,51 @@ from dew.sampling.strategies import opening_acceptance
 
 LEAST_PIECE = 64
 """The narrowest width an admission's pieces are padded to, the least of `shape_bucket`'s a server takes."""
+
+type Step = tuple[AdmittedSize | None, Held]
+"""A step a server compiles: the admission it takes, None for a decoding one, and what it reads and runs."""
+
+
+@dataclasses.dataclass
+class Padding:
+    """What a server's steps spend past what their rows take, by the smaller step that would not, which
+    compiles once that comes to what a compile costs (`paid`). So whatever requests come, a server's compiles
+    behind its steps take no longer than the padding they end had already taken, a size its rows pass through
+    compiles none, and one the persistent cache holds, whose compile is a read, comes at once. Every process
+    holds the same but its own clock (`last`, `read_at`): each other number is one they agreed on."""
+
+    compile_s: float = 0.0
+    """The seconds the last step compiled took, on the slowest process."""
+    took: dict[Step, float] = dataclasses.field(default_factory=dict)
+    """The least seconds each step has run for (`timed`)."""
+    spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
+    """The seconds each smaller step would have saved at most of those that ran in its place."""
+    last: tuple[Step, float] | None = None
+    """The step whose draws this process read last, and the seconds it ran for as this process saw it."""
+    read_at: float = 0.0
+    """When it read them."""
+
+    def ran(self, step: Step, launched: float, now: float) -> None:
+        """This process read at `now` the draws of `step`, which ran since it was `launched`, or since the
+        step before it ended."""
+        self.last, self.read_at = (step, now - max(launched, self.read_at)), now
+
+    def timed(self, step: Step, seconds: float) -> None:
+        """`step` ran for `seconds` on the slowest process, by every process's `last`. The least is its time:
+        a compile on the thread that steps, or a caller's pause between two steps, reads as the step's."""
+        self.took[step] = min(seconds, self.took.get(step, seconds))
+
+    def paid(self, ran: Step, smaller: Mapping[Step, float]) -> Step | None:
+        """The step to compile now that `ran` ran in place of each of `smaller`, given by the share of its
+        time that one would save at most (`StepSizes.spared`): of those whose padding comes to a compile, the
+        one with the most; None for none."""
+        for step, share in smaller.items():
+            self.spent[step] += share * self.took.get(ran, 0.0)
+        chosen = max(smaller, key=lambda step: self.spent[step], default=None)
+        if chosen is None or self.spent[chosen] < self.compile_s:
+            return None
+        del self.spent[chosen]
+        return chosen
 
 
 def reads_to_reach(model: nn.Module, rows: Rows) -> bool:
@@ -135,12 +181,28 @@ class StepSizes:
         that holds them, the plan's block at most, so a server compiles a handful."""
         return min(self.block, 1 << (deepest - 1).bit_length())
 
-    def counts(self) -> list[int]:
-        """The rows of a group `Server.prepare` compiles the decoding step for: every count of them a
-        repeatable server's come to (`run`), any other's all of them alone, which hold them while a step over
-        fewer compiles behind (`Programs.call_ahead`)."""
-        return (sorted({self.run(highest) for highest in range(1, self.group + 1)}) if self.repeatable
-                else [self.group])
+    def decoded(self) -> list[Held]:
+        """What the decoding steps `Server.prepare` compiles read and run: a repeatable server's at every
+        reach, width and count of rows its batches come to, any other's the `whole` one alone, which holds any
+        rows until a smaller one pays for its compile (`Padding`)."""
+        if not self.repeatable:
+            return [self.whole]
+        counts = sorted({self.run(highest) for highest in range(1, self.group + 1)})
+        return [Held(slots, fed, rows)
+                for rows in counts for slots in self.buckets() for fed in self.widths()]
+
+    def spared(self, ran: Step, smaller: Step) -> float:
+        """The most of the time of `ran` that `smaller` might save in its place, as a share: all but what its
+        fewer tokens over fewer slots come to, or where its longer or more pieces take several of `ran`, all
+        but one of those."""
+        def computes(size: AdmittedSize | None, held: Held) -> int:
+            fed = 0 if size is not None and size.alone else held.rows * held.tokens * self.iterations(size)
+            return held.slots * (fed + (0 if size is None else size.rows * size.piece.width))
+
+        (size, _), (other, _), steps = ran, smaller, 1
+        if size is not None and other is not None:
+            steps = -(-other.rows // size.rows) * -(-other.piece.width // size.piece.width)
+        return 1 - min(computes(*smaller) / (steps * computes(*ran)), 1 / steps)
 
     def buckets(self) -> list[int]:
         """The slots a step may read of each row, least first: each power of two its rows' extents take
@@ -250,15 +312,15 @@ class StepSizes:
 
     def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int
                  ) -> dict[AdmittedSize, set[Held]]:
-        """Every admitting step the prompts of `rows`, each with its pieces, come to where at most `most` of
-        them are seated together, by what it reads and feeds a row at the slots its prompts' own reach
-        (`reached`): the one plan `Server.prepare` and a pool compiled behind the steps
-        (`Programs.compile_ahead`) read, each running every row, as a step over fewer compiles behind the
-        steps that come to it (`Programs.call_ahead`), and a repeatable server's at every reach past the
-        prompts' own too, which rows drawing beside them take. Each number of them a step seats
-        (`admission_counts`), with the group fields each carries and those all do together, at rows' own
-        counts of a loop's passes where one gives one, and those that end no prompt alone where they may run
-        so (`Dense.alone`)."""
+        """The admitting steps the prompts of `rows`, each with its pieces, run in where at most `most` of
+        them are seated together, by what each reads and feeds a row: the one plan `Server.prepare` and a pool
+        compiled behind the steps (`Programs.compile_ahead`) read. A repeatable server's is every one they
+        come to: each number of them a step seats (`admission_counts`), at each reach from the prompts' own
+        on (`reached`), which rows drawing beside them take, and each width of a block. Any other's is each
+        number over the `whole` rows, of which it compiles one prompt's and the most its devices have room
+        for: those take every number between padded until its own step pays for its compile (`Padding`). With
+        the group fields each carries and those all do together, at rows' own counts of a loop's passes where
+        one gives one, and those that end no prompt alone where they may run so (`Dense.alone`)."""
         share = self.share
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
         any_counted = any(row.passes is not None for row, _ in rows)
@@ -269,7 +331,7 @@ class StepSizes:
         sizes: dict[AdmittedSize, set[Held]] = {}
         for row, held in rows:
             reach = self.reached(len(row.prompt) + writes) or self.capacity
-            reaches = [slots for slots in self.buckets() if slots >= reach] if self.repeatable else [reach]
+            reaches = [slots for slots in self.buckets() if slots >= reach]
             fields, counted = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = {
@@ -278,7 +340,8 @@ class StepSizes:
             for (piece, unended), count, carried, own in itertools.product(
                     (*beside.items(), *held.items()), counts, fields, counted):
                 for lone in {False, self.iterates and unended}:
-                    sizes.setdefault(AdmittedSize(count, piece, carried, own, lone), set()).update(
+                    sizes.setdefault(AdmittedSize(count, piece, carried, own, lone), set()).update([
                         Held(slots, fed, self.group) for slots in reaches
-                        for fed in ([self.block] if lone else self.widths()))
+                        for fed in ([self.block] if lone else self.widths())]
+                        if self.repeatable else [self.whole])
         return sizes

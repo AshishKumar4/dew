@@ -872,7 +872,8 @@ ENTERING = ('state', 'held')
 """The operands of a token that enter it from the ones before, not its own: its state and its history."""
 
 
-def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outputs: bool = True):
+def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outputs: bool = True,
+          kernel: str | None = None):
     """`(output [rows, S, Hv, Dv], histories [S, rows, K - 1, C] or None, states [S, rows, Hv, Dk, Dv])` of
     `S` decode tokens in turn, a speculative block's one verify (`kv_cache.staged`): `step`'s operands, each
     token's own on an axis after the rows (its `active` `[rows, S]`) and the first's `ENTERING` as `step`
@@ -882,8 +883,9 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
     a program of the template's step holds its block of the state in shared memory
     (`templates.recurrence.step.steps`), the state read once whatever `S` and, with `last`, written once,
     else a launch a token, each token's bits `step`'s either way; without `outputs` (a fold, `last`), the
-    output None, which the launch neither norms nor stores. Bound as `step` is, its meaning `step_reference`
-    a token at a time."""
+    output None, which the launch neither norms nor stores. Rime's staged step takes them first where it
+    admits them, unless the template is named (`kernel` 'step', as `step` names it). Bound as `step` is, its
+    meaning `step_reference` a token at a time."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"decode tokens of {hooks.ranks} ranks: a token's step takes one op token, "
                                   "its ranks the caller's (Mamba-3's `step_mamba3`)")
@@ -904,26 +906,27 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
             taken = read(hooks, given)
             bare, unconvolved = _untapped(hooks, hooks.conv, given, taken)
             out, _, state = _stepped_tokens(bare, unconvolved, dtype=taken['token'].dtype if dtype is None
-                                            else dtype, last=last, outputs=outputs)
+                                            else dtype, last=last, outputs=outputs, kernel=kernel)
             histories = held if last else jnp.broadcast_to(held, (state.shape[0], *held.shape))
             return out, histories, state
-        return _stepped_tokens(hooks, given, dtype=dtype, last=last, outputs=outputs)
+        return _stepped_tokens(hooks, given, dtype=dtype, last=last, outputs=outputs, kernel=kernel)
 
     stepped = bind(Statement("test_the_decode_step_holds_every_order", meaning=portable),
                    Realization(launched, launch=True))
     return stepped(*_parted(operands))
 
 
-def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool,
-                    outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
+def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bool,
+                    kernel: str | None) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
-    (`_rime_staged`) or a program's shared memory holds its block of the state (`_held_whole`), else a
-    launch a token (`_in_turn`)."""
-    staged = _rime_staged(hooks, _staged_call(hooks, given), dtype, last=last, outputs=outputs)
+    (`_rime_staged`, unless the template is named, `kernel` 'step') or a program's shared memory holds its
+    block of the state (`_held_whole`), else a launch a token (`_in_turn`) on the named kernel."""
+    staged = None if kernel == 'step' else _rime_staged(hooks, _staged_call(hooks, given), dtype, last=last,
+                                                         outputs=outputs)
     if staged is not None or _held_whole(hooks, given):
         return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs, staged=staged)
-    return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs), given, last=last,
-                    outputs=outputs)
+    return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs, kernel=kernel), given,
+                    last=last, outputs=outputs)
 
 
 def _in_turn(stepped, operands: Step, *, last: bool = False,
@@ -1234,7 +1237,6 @@ def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_o
     given = dict(zip(_staged_names(hooks, active=has_active, outputs=has_output), operands, strict=True))
     if 'log_decay' in given:
         given['log_decay'] = given['log_decay'] * jnp.float32(math.log(2.0))
-        hooks = dataclasses.replace(hooks, write_gate=False)
     if not has_output:
         hooks = dataclasses.replace(hooks, output=None)
     out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given), outputs=has_output)
@@ -1307,9 +1309,11 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
     decays, gated = log_g is not None, hooks.delta and beta is not None
 
-    def meaning(query, key, value, state, *extra):
+    def meaning(query, key, value, state, *extra, **form):
         # The step's own arithmetic (`step_reference`) of the formed operands: its prologue taken, its decay
-        # given (base 2 here) and its write gate formed.
+        # given (base 2 here) and its write gate formed; its attributes state `formed`'s form, as the
+        # composite hands them to its decomposition.
+        del form
         rest = iter(extra)
         given = {'log_decay': next(rest) * math.log(2) if decays else None,
                  'beta': next(rest) if gated else None, 'skip': next(rest) if hooks.skip else None,

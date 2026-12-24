@@ -115,15 +115,17 @@ class StepState:
         return _compact(self.tokens[:, :width], self.valid[:, :width])
 
     def commit(self, tokens: jax.Array, drawn: jax.Array) -> StepState:
-        """Return the state after the `drawn` rows append `tokens` at their next slot."""
-        rows = jnp.arange(self.rows)
-        slot = self.prompt_width + self.step
-        slot = jnp.where(slot < self.tokens.shape[1], slot, DROPPED)
+        """Return the state after the `drawn` rows append `tokens` at their next slot, `[rows]`, or each row
+        those of its several it drew, in their order, `[rows, T]`."""
+        tokens, drawn = tokens.reshape(self.rows, -1), drawn.reshape(self.rows, -1)
+        rows, counts = jnp.arange(self.rows)[:, None], jnp.cumsum(drawn, axis=1, dtype=jnp.int32)
+        slot = self.prompt_width + self.step[:, None] + counts - 1
+        slot = jnp.where(drawn & (slot < self.tokens.shape[1]), slot, DROPPED)
         return dataclasses.replace(
             self,
-            tokens=self.tokens.at[rows, slot].set(jnp.where(drawn, tokens, 0), mode="drop"),
-            valid=self.valid.at[rows, slot].set(drawn, mode="drop"),
-            step=self.step + drawn.astype(jnp.int32))
+            tokens=self.tokens.at[rows, slot].set(tokens, mode="drop"),
+            valid=self.valid.at[rows, slot].set(True, mode="drop"),
+            step=self.step + counts[:, -1])
 
 
 def _compact(tokens: jax.Array, valid: jax.Array) -> tuple[jax.Array, jax.Array]:
