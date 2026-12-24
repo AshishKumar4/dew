@@ -317,24 +317,40 @@ def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
 def routed_layers(loop: Loop | None, layers: int) -> int:
     """The entries a routing replay's record holds a token (`dew.nn.inputs.LayerInputs.experts`): one each
     time a layer runs, the stack's `layers` for its first pass and its coda, then each later pass's block
-    where that pass keeps its own (`pass_offset`), pass by pass, block by block, then where passes exit
+    where that pass keeps its own (`pass_offset`), block by block, pass by pass, then where passes exit
     before the last, each such pass's coda (`routed_exit_offset`), whatever count a call runs."""
+    return len(routed_physical(loop, layers))
+
+
+def routed_physical(loop: Loop | None, layers: int) -> tuple[int, ...]:
+    """The stack layer each entry of a routing record runs (`routed_layers`), in the record's order: a record
+    of one entry a stack layer (an engine's that replays a layer's choice on every pass) reads as this one,
+    each entry its layer's."""
     if loop is None:
-        return layers
-    return routed_exit_offset(loop, layers, loop.steps - 1 if _exit_codas(loop, layers) else 0)
+        return tuple(range(layers))
+    entries = list(range(layers))
+    for first, end in loop.schedule(layers):
+        entries += [*range(first, end)] * (loop.steps - 1)
+    if _exit_codas(loop, layers):
+        entries += [*range(_coda_start(loop, layers), layers)] * (loop.steps - 1)
+    return tuple(entries)
+
+
+def _coda_start(loop: Loop, layers: int) -> int:
+    """The first layer of the coda after the loop's last block (`Loop.schedule`)."""
+    return loop.schedule(layers)[-1][1]
 
 
 def _exit_codas(loop: Loop, layers: int) -> bool:
     """Whether a pass before the last runs the coda for its exit (`Loop.exiting`, a coda after the block)."""
-    return loop.exiting and loop.span(layers)[1] < layers
+    return loop.exiting and _coda_start(loop, layers) < layers
 
 
 def routed_exit_offset(loop: Loop, layers: int, of) -> int:
     """Where a routing record keeps the coda entries of the exit of pass `of` (from 0, static or traced)
     before the last (`routed_layers`): after every later pass's blocks, each exit's after the one before."""
-    _, end = loop.span(layers)
     later = sum((loop.steps - 1) * (stop - start) for start, stop in loop.schedule(layers))
-    return layers + later + of * (layers - end)
+    return layers + later + of * (layers - _coda_start(loop, layers))
 
 
 def _exit_view(loop: Loop, layers: int, inputs: dict, of) -> dict:
@@ -343,7 +359,7 @@ def _exit_view(loop: Loop, layers: int, inputs: dict, of) -> dict:
     layered = inputs.get("per_layer_input")
     if layered is None or layered.experts is None or not _exit_codas(loop, layers):
         return inputs
-    _, end = loop.span(layers)
+    end = _coda_start(loop, layers)
     own = routed_exit_offset(loop, layers, of)
     return {**inputs, "per_layer_input": layered.passed(end, layers - end, own)}
 

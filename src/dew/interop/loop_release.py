@@ -68,7 +68,7 @@ def unstated(model) -> tuple[str, ...]:
     """The fields of `model`'s loop its section cannot state (`section`), by path: its rule where it reads no
     residuals, its reads' times where they read by pass, more than the one memory lane its reader holds, a
     horizon other than the passes it serves, and every field reading the section back (`looped`) restates
-    otherwise."""
+    otherwise, its block as the stack resolves it (`Loop.span`: the whole stack where it states none)."""
     loop = model.loop
     if not isinstance(loop.rule, ResidualReads):
         return ("loop.rule",)
@@ -77,7 +77,8 @@ def unstated(model) -> tuple[str, ...]:
     lanes = ("loop.rule.memory_lanes",) if loop.rule.memory_lanes > 1 else ()
     # Its reader spreads a sampler's read times over the passes it serves; a horizon of others moves them.
     horizon = ("loop.horizon",) if loop.horizon not in (None, loop.steps) else ()
-    return (*lanes, *horizon, *_differing(looped(_stated(model), model), loop, "loop"))
+    resolved = dataclasses.replace(loop, layers=loop.span(model.num_layers))
+    return (*lanes, *horizon, *_differing(looped(_stated(model), model), resolved, "loop"))
 
 
 def section(model) -> Mapping[str, object]:
@@ -90,24 +91,38 @@ def section(model) -> Mapping[str, object]:
     return _stated(model)
 
 
+FIELDS = ("loop_start", "loop_end", "block_size", "num_passes", "knots", "sampler", "previous_weight",
+          "adapter_rank", "memory_lanes", "memory_timing", "identity_keys", "core_read", "anchor_shift",
+          "router_deltas", "scaled", "norm_eps")
+"""Every field a section states (`_stated`) and its reading reads (`looped`), each exactly once."""
+
+
 def _stated(model) -> Mapping[str, object]:
-    """The section `model`'s residual-read loop by time states (`section`), every field it holds."""
+    """The section `model`'s residual-read loop by time states (`section`), each of its `FIELDS`."""
     loop = model.loop
     reads = loop.rule
     first, end = loop.span(model.num_layers)
-    return {"loop_start": first, "loop_end": end, "block_size": reads.block_size, "num_passes": loop.steps,
-            "knots": reads.read_at.knots, "sampler": loop.sampler, "previous_weight": reads.previous_weight,
-            "adapter_rank": reads.adapter_rank, "memory_lanes": reads.memory_lanes,
-            "memory_timing": reads.memory_timing, "identity_keys": reads.identity_keys,
-            "core_read": reads.core_read, "anchor_shift": reads.read_at.anchor_shift,
-            "router_deltas": loop.router_deltas, "scaled": reads.scaled, "norm_eps": model.norm_eps}
+    stated = {"loop_start": first, "loop_end": end, "block_size": reads.block_size, "num_passes": loop.steps,
+              "knots": reads.read_at.knots, "sampler": loop.sampler, "previous_weight": reads.previous_weight,
+              "adapter_rank": reads.adapter_rank, "memory_lanes": reads.memory_lanes,
+              "memory_timing": reads.memory_timing, "identity_keys": reads.identity_keys,
+              "core_read": reads.core_read, "anchor_shift": reads.read_at.anchor_shift,
+              "router_deltas": loop.router_deltas, "scaled": reads.scaled, "norm_eps": model.norm_eps}
+    return {name: stated[name] for name in FIELDS}
 
 
 def looped(stated: Mapping[str, object], decoder) -> Loop:
     """The loop a config section states (`section`), over `decoder`, whose norms' epsilon the section states
-    too and must match."""
+    too and must match: each of its `FIELDS`, and a field past them (an option changing what the loop
+    computes that this extension reads none of) refused by name."""
     norm_eps = decoder.norm_eps
     held = _records.record(stated, SECTION)
+    unread, missing = sorted(set(held) - set(FIELDS)), [name for name in FIELDS if name not in held]
+    if unread:
+        raise ValueError(f"{SECTION} states {unread}, which the residual-read loop checkpoint extension reads "
+                         "none of: a loop computing by them is no loop it restates")
+    if missing:
+        raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension reads")
     if _records.number(held["norm_eps"], "norm_eps") != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")

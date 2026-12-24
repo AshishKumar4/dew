@@ -24,11 +24,10 @@ a core read and the anchor shift."""
 
 
 def _looped(source: Pretrained, reads=READS, **loop) -> Pretrained:
-    """`source` looping its layers after the first three times under `reads`, each later pass's routers
-    keeping their own change, every loop parameter drawn and moved off its draw."""
-    layers = source.model.num_layers
-    model = source.model.clone(loop=Loop(3, step_norm=False, layers=(1, layers), rule=reads,
-                                         router_deltas=True, **loop))
+    """`source` looping its layers after the first (or the `layers` given) three times under `reads`, each later
+    pass's routers keeping their own change, every loop parameter drawn and moved off its draw."""
+    loop.setdefault("layers", (1, source.model.num_layers))
+    model = source.model.clone(loop=Loop(3, step_norm=False, rule=reads, router_deltas=True, **loop))
     looped = source.with_model(model, key=3)
     params = flatten_dict(dict(looped.variables["params"]))
     rng = np.random.default_rng(7)
@@ -85,13 +84,28 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     import json
     import shutil
 
-    stale = tmp_path / "stale"
-    shutil.copytree(tmp_path / "release", stale)
-    config = json.loads((stale / "config.json").read_text())
-    config[loop_release.SECTION] = {**config[loop_release.SECTION], "router_deltas": False}
-    (stale / "config.json").write_text(json.dumps(config))
-    with pytest.raises(ValueError):
-        Pretrained.load(stale, dtype="float32")
+    # So is a section stating an option changing what the loop computes that the extension reads none of.
+    for name, edit in (("stale", {"router_deltas": False}), ("unread", {"exit_threshold": 0.9})):
+        edited = tmp_path / name
+        shutil.copytree(tmp_path / "release", edited)
+        config = json.loads((edited / "config.json").read_text())
+        config[loop_release.SECTION] = {**config[loop_release.SECTION], **edit}
+        (edited / "config.json").write_text(json.dumps(config))
+        with pytest.raises(ValueError):
+            Pretrained.load(edited, dtype="float32")
+
+
+def test_a_whole_stack_residual_read_loop_saves_and_loads_back(tmp_path):
+    """A loop over the whole stack, stating no block of its own, saves its section as the stack resolves it
+    and loads back as the loop it is, scoring as the decoder that saved it."""
+    looped = _looped(Pretrained.load(FIXTURE, dtype="float32"), layers=None)
+    looped.save(tmp_path / "release")
+    loaded = Pretrained.load(tmp_path / "release", dtype="float32")
+    layers = looped.model.num_layers
+    assert loaded.model.loop.span(layers) == looped.model.loop.span(layers) == (0, layers)
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, looped.model.vocab_size, (2, 9)), jnp.int32)
+    np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
+                                  np.asarray(looped.model.apply(looped.variables, ids)))
 
 
 @pytest.mark.parametrize(("lost", "reads", "loop"), [
