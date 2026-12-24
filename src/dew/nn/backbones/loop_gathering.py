@@ -185,8 +185,9 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     may write. A read computing with one as stored keeps it so: a router's fp32 kernel, a low-precision
     recipe's, a mixer built at a dtype of its own. Held per trace (`_READS`): a step traced again (a plan's
     next rung) reads its passes' matrices as before and traces no second pass. A matrix the caller hands a
-    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here, and a region
-    handed every one traces no pass (row 16599)."""
+    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here (row 16599); the
+    vectors are read here whatever the caller handed (row 20072), and a region with neither to read traces
+    no pass."""
     params = model.variables.get('params', {})
     handed = {path for path, _ in _named_leaves(model.variables.get(GATHERED_COPY, {}))}
     named = [(parameter_path(where), unboxed(value)) for where, value in jax.tree_util.tree_leaves_with_path(
@@ -194,13 +195,13 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     floating = [(path, raw) for path, raw in named
                 if path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
                 and not model.reads_in_place(path, raw.ndim)]
-    # The matrices the region sums, then the vectors it may (each read beside the rows its question), read
-    # off the pass a matrix not handed has traced: a region handed every matrix traces none (row 16599), its
-    # vectors read whole as before.
+    # The matrices the region sums but those handed, then the vectors it may (each read beside the rows its
+    # question), whatever it was handed: an accumulating split step's window hands every matrix, and its
+    # passes still reduce each vector's gradient once (row 20072). A region with neither traces none.
     summed = [(path, raw) for path, raw in floating if summed_reads(model.loop, span, path, raw.ndim)]
+    summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     if not summed:
         return PassReads({}, frozenset(), frozenset())
-    summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     unbound = model.clone(parent=None)
     held = None if store is None else dict(store)
     rngs = {name: jax.random.key(0) for name in model.scope.rngs}

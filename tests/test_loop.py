@@ -1935,12 +1935,14 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
+def test_a_gathered_region_handed_every_matrix_reads_its_vectors_alone_off_its_pass():
     """A gathered loop's region whose caller hands it a copy of every matrix its passes sum (`GATHERED_COPY`,
-    as an accumulating split step's window does) reads each as handed and holds no reading of a pass traced to
-    learn how its passes compute them (`loop_gathering.read_dtypes`, its readings `loop_gathering._READS`, row
-    16599); handed none, it holds the one reading of its pass. Rows of four, which no other step here reads,
-    so no reading held before stands in for this one's, split over the two devices."""
+    as an accumulating split step's window does) reads each as handed, its pass traced to learn how its
+    passes read its vectors alone (`loop_gathering.read_dtypes`, its readings `loop_gathering._READS`, row
+    16599), so each microbatch's passes still reduce a norm's scale once (row 20072: handed every matrix, it
+    read none and reduced it every pass); handed none, the one reading of its pass reads its matrices too.
+    Rows of four, which no other step here reads, so no reading held before stands in for this one's, split
+    over the two devices."""
     from dew.nn.backbones import loop_gathering
 
     model = tiny(loop=Loop(2, layers=(0, 2), gathered=True))
@@ -1948,7 +1950,8 @@ def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
     ids = tokens(jax.random.key(0), rows=4)
     variables = unboxed(model.init(jax.random.key(1), ids))
 
-    def read(handed: bool) -> int:
+    def read(handed: bool) -> list[tuple[int, ...]]:
+        # The ranks of the parameters each new reading read off its pass.
         def loss(params, other):
             if handed:
                 other = {**other, GATHERED_COPY: loop_gathering.handed_copies(params, ("fsdp",), mesh,
@@ -1959,10 +1962,10 @@ def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
             tree = jax.device_put(variables, layout.shardings(mesh, variables))
             jax.jit(jax.grad(loss)).trace(tree.pop("params"), tree)
-        return len(set(loop_gathering._READS) - held)
+        return [tuple(aval.ndim for _, aval in key[1]) for key in set(loop_gathering._READS) - held]
 
-    assert read(handed=True) == 0
-    assert read(handed=False) == 1
+    handed, own = read(handed=True), read(handed=False)
+    assert len(handed) == len(own) == 1 and set(handed[0]) == {1} and max(own[0]) == 2, (handed, own)
 
 
 @pytest.mark.mesh(devices=2)

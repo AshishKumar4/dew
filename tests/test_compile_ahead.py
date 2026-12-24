@@ -112,13 +112,15 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
-def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes():
+@pytest.mark.parametrize("split", [1, 2])
+def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes(split):
     """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
     gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
     often at four passes as at one: each pass's partial left unreduced in its norm's map
     (`weighed_rows.rows_weighed_first`), summed once where the region typed it reduced
     (`sharding.gathered_over`), where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32
-    all-reduces 23.6 times a K=1 step's)."""
+    all-reduces 23.6 times a K=1 step's); in an accumulating step of two microbatches too, whose window hands
+    the region every matrix (row 20072: its vectors went unread and reduced every pass)."""
     from sharded import between_devices
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -133,7 +135,7 @@ def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_p
         loop = Loop(steps, layers=(1, 3), step_norm=False, gathered=True, backprop_steps=steps)
         model = CausalTransformer(vocab_size=37, **{**TINY_DECODER, "num_layers": 4}, tie_embeddings=False,
                                   loop=loop, mixture=Mixture(experts=4, top_k=2))
-        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=1,
+        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=split,
                           mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
                           advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
         rows = token_rows(37, 8, 17)
