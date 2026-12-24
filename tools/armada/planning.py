@@ -985,8 +985,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                                                  heavy)]
         if python == ci.PYTHONS[0] and not census and on_emulated:
             entries += emulated_entries(python, on_emulated, timings, stamped, target=held)
-    # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
-    rest = [] if census or selected is not None else [name for name in every if name not in ci.NEWEST_FILES]
+    # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its
+    # own, those that run apart among them.
+    rest = [] if census or selected is not None else [name for name in (*every, *sorted(ci.SKIPPED))
+                                                      if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
     planned = entries + [{**entry, **stamped} for entry in collecting]
     told_over_cap(planned)

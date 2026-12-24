@@ -40,8 +40,8 @@ on:
           - lint
           - package
           - shards
-      gates_json:
-        description: JSON array of check_gates names to run (mode=lint)
+      lint_shards:
+        description: JSON array of jobs, each its name, gates, Python and whether it collects (mode=lint)
         required: false
         default: "[]"
         type: string
@@ -247,86 +247,15 @@ jobs:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
 
-  lint-plan:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    outputs:
-      shards: ${{ steps.plan.outputs.shards }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 1
-          persist-credentials: false
-      - id: plan
-        env:
-          INPUT_SHA: ${{ inputs.sha }}
-          INPUT_GATES_JSON: ${{ inputs.gates_json }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          actual=$(git rev-parse HEAD)
-          if [ "$actual" != "$INPUT_SHA" ]; then
-            echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
-            exit 1
-          fi
-          python3 - <<'PY'
-          import json, os, re
-          from pathlib import Path
-
-          registry = [
-              line.split("\t", 1)[0]
-              for line in Path("tools/check_gates").read_text().splitlines()
-              if line.strip() and not line.startswith("#")
-          ]
-          requested = json.loads(os.environ["INPUT_GATES_JSON"] or "[]")
-          if not isinstance(requested, list) or not all(isinstance(g, str) and g for g in requested):
-              raise SystemExit("gates_json must be a JSON array of gate names")
-          if not requested:
-              requested = registry
-          unknown = [g for g in requested if g not in set(registry)]
-          if unknown:
-              raise SystemExit(f"unknown check_gates entries: {unknown}")
-
-          # Each collection on its own Python and fixtures; the other slow gates grouped, so the lint's jobs stay
-          # few beside the test shards under GitHub's cap on concurrent jobs (each job pays minutes of setup
-          # before its gates): tools/ type checks in three shards, pyright with duplicate-structure, the tests'
-          # types with the copied text, the rest fast, which slop makes 4 of its 5 minutes.
-          tool_types = [gate for gate in requested if re.fullmatch(r"tool-types-[0-9]+", gate)]
-          grouped = {"collect-3.12": "collect-3.12", "collect-3.14": "collect-3.14", "pyright": "pyright",
-                     "duplicate-structure": "pyright", "test-types": "copies", "duplicate-text": "copies",
-                     **{gate: f"tool-types-{'abc'[3 * index // len(tool_types)]}"
-                        for index, gate in enumerate(tool_types)}}
-          held = {}
-          fast = []
-          for gate in requested:
-              if gate not in grouped:
-                  fast.append(gate)
-                  continue
-              name = grouped[gate]
-              held.setdefault(name, {"name": name, "gates": [], "python": "3.14" if name == "collect-3.14" else "",
-                                     "collects": name.startswith("collect-")})["gates"].append(gate)
-          shards = list(held.values())
-          if fast:
-              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "collects": False})
-
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
-              fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
-          PY
-
   lint-shard:
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
-      && needs.lint-plan.outputs.shards != '[]'
-    needs: lint-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: 14
       matrix:
-        shard: ${{ fromJson(needs.lint-plan.outputs.shards) }}
+        shard: ${{ fromJson(inputs.lint_shards) }}
     steps:
       - *free-disk
       - uses: actions/checkout@v4
