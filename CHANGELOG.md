@@ -12,6 +12,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   into a cache of 4096 asked for 48 GiB to index the bias.
 - A GPU server whose heads split over devices runs its mixed and speculative steps a device at a time. Models of
   plain attention took a launch there that raises on a split mesh.
+- A program that ends while a server still compiles a step behind the ones it runs waits for that compile to
+  finish. The compile failed with `cannot schedule new futures`, which the exit logged.
 - A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers: every layer
   leaves the device before the first stack is placed, where each run's left gaps no stack fitted. The host
   holds the stacked layers meanwhile.

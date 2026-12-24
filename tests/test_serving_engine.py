@@ -697,12 +697,15 @@ def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_
 
 
 ENDS = """
-import contextlib, json, time
+import contextlib, json, threading
+from concurrent.futures import ThreadPoolExecutor
 from dew.inference.engine import compiled_behind
 
 def compiling():
-    time.sleep(1.0)
-    print(json.dumps("compiled"), flush=True)
+    # The main thread is ending by now: the launches certified beside a trace go to a pool of their own.
+    threading.main_thread().join(1.0)
+    with ThreadPoolExecutor(1) as pool:
+        print(json.dumps(pool.submit(lambda: "compiled").result()), flush=True)
 
 compiled_behind(contextlib.nullcontext, compiling, name="behind")
 """
@@ -710,7 +713,8 @@ compiled_behind(contextlib.nullcontext, compiling, name="behind")
 
 def test_a_program_ending_waits_for_what_it_compiles_behind():
     """A program that ends with programs still compiling behind its steps (`compiled_behind`) exits once they
-    end, and cleanly: a thread still inside XLA as Python finalizes aborts the process."""
+    end, and cleanly: a thread still inside XLA as Python finalizes aborts the process, and one whose compile
+    submits to a thread pool still may (`stop_at_exit`), where Python had closed every pool first."""
     assert fresh(ENDS) == "compiled"
 
 
