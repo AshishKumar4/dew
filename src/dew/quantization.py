@@ -731,7 +731,7 @@ def _window(kernel: jax.Array | np.ndarray, site: str):
 def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, site: str, *, agree: bool):
     """A resident `[depth, width]` kernel's window encoded where it lives, as `frozen_fp8_leaves` packs one
     on its resident devices: each distinct shard's columns encoded from the shard its process holds by the
-    window's own codec (`formats.window_planes`, at its served layout, `packed.WINDOW`), each plane
+    window's own codec (`formats.window_planes`, at its served layout, `formats.WINDOW`), each plane
     `[width, groups * words]` placed on the kernel's devices as its columns are and in their memory (a
     column split the planes' rows; a kernel offloaded to the host keeps its planes there), a process
     holding none of them (one outside the kernel's devices) stating their dtype. With `agree`, every process
@@ -743,8 +743,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from jax.sharding import NamedSharding, make_single_device_sharding
 
     from dew._coordination import agreed
-    from dew.nn.kernels.formats import Bf16Window, window_planes
-    from dew.nn.kernels.templates.gemm.packed import WINDOW
+    from dew.nn.kernels.formats import WINDOW, Bf16Window, window_planes
     from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
     kernel = sums_taken(kernel)
